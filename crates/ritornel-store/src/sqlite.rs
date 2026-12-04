@@ -770,17 +770,18 @@ mod tests {
             .unwrap();
         let reader = Reader::open(&location);
         let (in_read_tx, in_read_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
         std::thread::scope(|scope| {
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
             // Hold a live read snapshot open while the writer attempts to checkpoint and close.
+            // `release_tx` lives inside the scope so an assertion failure drops it and wakes `holder`.
             let reader_ref = &reader;
             let holder = scope.spawn(move || {
                 reader_ref
                     .call(|connection| {
                         snapshot(connection, |connection| {
                             let _ = notes(connection)?;
-                            in_read_tx.send(()).unwrap();
-                            release_rx.recv().unwrap();
+                            let _ = in_read_tx.send(());
+                            let _ = release_rx.recv();
                             Ok(())
                         })
                     })
@@ -797,7 +798,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(matches!(writer.close(), Err(Error::CheckpointBusy)));
-            release_tx.send(()).unwrap();
+            let _ = release_tx.send(());
             holder.join().unwrap();
         });
     }

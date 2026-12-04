@@ -258,70 +258,50 @@ sql_row! {
 /// Matches SQLite's `json_extract(params_json, '$.trigger') IS NOT NULL`:
 /// rejects malformed JSON and inspects only the first `"trigger"` key in a
 /// top-level JSON object while validating the entire document.
-struct FirstTrigger(bool);
-
-impl<'de> serde::Deserialize<'de> for FirstTrigger {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct TriggerVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for TriggerVisitor {
-            type Value = FirstTrigger;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("valid JSON")
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(FirstTrigger(false))
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(FirstTrigger(false))
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(FirstTrigger(false))
-            }
-
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(FirstTrigger(false))
-            }
-
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(FirstTrigger(false))
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(FirstTrigger(false))
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(FirstTrigger(false))
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut first_trigger: Option<bool> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if first_trigger.is_none() && key == "trigger" {
-                        let value: Option<serde::de::IgnoredAny> = map.next_value()?;
-                        first_trigger = Some(value.is_some());
-                    } else {
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(FirstTrigger(first_trigger.unwrap_or(false)))
-            }
-        }
-
-        deserializer.deserialize_any(TriggerVisitor)
+fn has_json_trigger(params_json: &str) -> Result<bool, Error> {
+    if !params_json.trim_start().starts_with('{') {
+        serde_json::from_str::<serde::de::IgnoredAny>(params_json)
+            .map_err(|_| Error::Corrupt("malformed JSON in job.params_json"))?;
+        return Ok(false);
     }
+
+    struct FirstTrigger(bool);
+
+    impl<'de> serde::Deserialize<'de> for FirstTrigger {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct TriggerVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for TriggerVisitor {
+                type Value = FirstTrigger;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut first_trigger: Option<bool> = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if first_trigger.is_none() && key == "trigger" {
+                            let value: Option<serde::de::IgnoredAny> = map.next_value()?;
+                            first_trigger = Some(value.is_some());
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(FirstTrigger(first_trigger.unwrap_or(false)))
+                }
+            }
+
+            deserializer.deserialize_map(TriggerVisitor)
+        }
+    }
+
+    serde_json::from_str::<FirstTrigger>(params_json)
+        .map(|FirstTrigger(has)| has)
+        .map_err(|_| Error::Corrupt("malformed JSON in job.params_json"))
 }
 
 impl TryFrom<JobRow> for Job {
@@ -442,11 +422,13 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
         .collect::<rusqlite::Result<_>>()?;
     let mut latest_loads = Vec::with_capacity(raw_loads.len());
     for raw in raw_loads {
-        let value: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|_| Error::Corrupt("malformed JSON in server_setting handoff.load"))?;
-        if let serde_json::Value::String(command_id) = value {
-            latest_loads.push(command_id);
-        }
+        let command_id = serde_json::from_str::<String>(&raw)
+            .ok()
+            .and_then(|text| text.parse::<Id>().ok())
+            .ok_or(Error::Corrupt(
+                "invalid handoff.load marker in server_setting",
+            ))?;
+        latest_loads.push(command_id.to_string());
     }
     let latest_loads_json = serde_json::to_string(&latest_loads)?;
     connection.execute(
@@ -489,8 +471,19 @@ pub fn record_receipt(
         ),
     )?;
     // There is no timestamp index. Amortize the scan across new receipts.
+    // A corrupt handoff.load marker aborts before DELETE; skip the amortized
+    // sweep rather than wedging every subsequent server-local command.
     if transaction.last_insert_rowid() % RECEIPT_SWEEP_INTERVAL == 0 {
-        prune_receipts(transaction, now_ms)?;
+        match prune_receipts(transaction, now_ms) {
+            Ok(()) => {}
+            Err(Error::Corrupt(why)) => {
+                tracing::error!(
+                    reason = why,
+                    "skipping amortized receipt sweep after invalid handoff.load marker"
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -808,7 +801,7 @@ impl ServerStore {
     ) -> Result<Job, Error> {
         let ended = self
             .transact(move |transaction, now_ms, _| end(transaction, job, state, error, now_ms))?;
-        self.forget_cancel(job)?;
+        self.forget_cancel(job);
         Ok(ended)
     }
 
@@ -829,17 +822,23 @@ impl ServerStore {
             end(transaction, job, JobState::Succeeded, None, now_ms).map(Ok)
         })?;
         if ended.is_ok() {
-            self.forget_cancel(job)?;
+            self.forget_cancel(job);
         }
         Ok(ended)
     }
 
-    fn forget_cancel(&self, job: i64) -> Result<(), Error> {
-        self.cancels
-            .lock()
-            .map_err(|_| Error::Corrupt("job cancel set lock poisoned"))?
-            .remove(&job);
-        Ok(())
+    fn forget_cancel(&self, job: i64) {
+        match self.cancels.lock() {
+            Ok(mut cancels) => {
+                cancels.remove(&job);
+            }
+            Err(_) => {
+                tracing::error!(
+                    job,
+                    "job cancel set lock poisoned after job finished; leaving committed finish intact"
+                );
+            }
+        }
     }
 
     /// Marks `job` as cancelled in memory for deterministic cancellation tests.
@@ -919,10 +918,17 @@ impl ServerStore {
         if let Some(job) = &updated
             && job.state == JobState::Cancelling
         {
-            self.cancels
-                .lock()
-                .map_err(|_| Error::Corrupt("job cancel set lock poisoned"))?
-                .insert(job.id);
+            match self.cancels.lock() {
+                Ok(mut cancels) => {
+                    cancels.insert(job.id);
+                }
+                Err(_) => {
+                    tracing::error!(
+                        job = job.id,
+                        "job cancel set lock poisoned after cancel committed"
+                    );
+                }
+            }
         }
         Ok(updated)
     }
@@ -1010,9 +1016,7 @@ impl ServerStore {
             let mut rows = statement.query((kind, dedupe_key))?;
             while let Some(row) = rows.next()? {
                 let candidate = JobTriggerRow::decode(row)?;
-                let FirstTrigger(has_trigger) = serde_json::from_str(&candidate.params_json)
-                    .map_err(|_| Error::Corrupt("malformed JSON in job.params_json"))?;
-                if has_trigger {
+                if has_json_trigger(&candidate.params_json)? {
                     return job_by_row(connection, candidate.id).map(Some);
                 }
             }
@@ -1633,13 +1637,41 @@ mod tests {
         use super::*;
 
         #[test]
-        fn malformed_handoff_load_fails_sweep_and_retains_receipt() {
+        fn invalid_handoff_load_fails_sweep_and_retains_receipt() {
+            for bad_value in ["{malformed", "null", r#""bad-id""#] {
+                let clock = Arc::new(FixedClock::at(T0));
+                let store = store(&clock);
+                let cmd = command(0x41, "link.handoff.load");
+                let bad_value_owned = bad_value.to_owned();
+                store
+                    .transact(move |tx, now_ms, _| {
+                        record_receipt(tx, &cmd, "link.handoff.load", "null", now_ms)?;
+                        tx.execute(
+                            "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                            ("handoff.load.player-1", bad_value_owned),
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+
+                clock.set(T0 + RECEIPT_LIFE_MS + 1);
+                let swept = store.prune_receipts();
+                assert!(
+                    matches!(swept, Err(Error::Corrupt(_))),
+                    "{bad_value}: {swept:?}"
+                );
+                assert!(store.stored_result(cmd).unwrap().is_some(), "{bad_value}");
+            }
+        }
+
+        #[test]
+        fn invalid_handoff_load_does_not_wedge_amortized_receipt_sweep() {
             let clock = Arc::new(FixedClock::at(T0));
             let store = store(&clock);
-            let cmd = command(0x41, "link.handoff.load");
+            let expired = command(0x42, "link.handoff.load");
             store
                 .transact(move |tx, now_ms, _| {
-                    record_receipt(tx, &cmd, "link.handoff.load", "null", now_ms)?;
+                    record_receipt(tx, &expired, "link.handoff.load", "null", now_ms)?;
                     tx.execute(
                         "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
                         ("handoff.load.player-1", "{malformed"),
@@ -1649,9 +1681,22 @@ mod tests {
                 .unwrap();
 
             clock.set(T0 + RECEIPT_LIFE_MS + 1);
-            let swept = store.prune_receipts();
-            assert!(matches!(swept, Err(Error::Corrupt(_))), "{swept:?}");
-            assert!(store.stored_result(cmd).unwrap().is_some());
+            // Reach receipt rowid 256 (amortized sweep boundary) without failing the caller.
+            store
+                .transact(|tx, now_ms, _| {
+                    for index in 2u16..=256 {
+                        let mut bytes = [0u8; 16];
+                        bytes[..2].copy_from_slice(&index.to_be_bytes());
+                        let cmd = Command {
+                            id: Id::from_bytes(bytes),
+                            fingerprint: Fingerprint::of("test.cmd", &bytes),
+                        };
+                        record_receipt(tx, &cmd, "test.cmd", "null", now_ms)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(store.stored_result(expired).unwrap().is_some());
         }
     }
 
@@ -1690,6 +1735,32 @@ mod tests {
             newer.params_json = r#"{"trigger":null,"trigger":"timer"}"#.to_owned();
             let (newer_job, _) = store
                 .start_job(command(0x53, "new"), "scan.start", newer)
+                .unwrap();
+            store
+                .finish_job(newer_job.id, JobState::Succeeded, None)
+                .unwrap();
+
+            let found = store.last_automatic_job("scan", "main").unwrap().unwrap();
+            assert_eq!(found.id, older_job.id);
+        }
+
+        #[test]
+        fn large_non_object_number_skips_to_older_automatic_job() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let mut older = scan("main");
+            older.params_json = r#"{"trigger":"watch"}"#.to_owned();
+            let (older_job, _) = store
+                .start_job(command(0x54, "old"), "scan.start", older)
+                .unwrap();
+            store
+                .finish_job(older_job.id, JobState::Succeeded, None)
+                .unwrap();
+
+            let mut newer = scan("main");
+            newer.params_json = "1e999".to_owned();
+            let (newer_job, _) = store
+                .start_job(command(0x55, "num"), "scan.start", newer)
                 .unwrap();
             store
                 .finish_job(newer_job.id, JobState::Succeeded, None)
