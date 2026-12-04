@@ -1,48 +1,45 @@
 name: Prune caches
 
-# Runs each time CI or Post-merge finishes a run on main, so the run after
-# whichever finished last sees every cache both saved. Each run deletes only
-# caches a newer one of the same kind already replaced, so one that runs
-# before the other workflow has saved its caches deletes nothing that is
-# still the newest of its kind.
+# Runs each time Post-merge finishes a run on a trunk branch (`ci.yml` prunes
+# its own replaced caches at the end of trunk push runs so only one pruner
+# runs per workflow). Each run deletes only caches a newer one of the same kind
+# already replaced.
 on:
   workflow_run:
-    workflows: [CI, Post-merge]
+    workflows: [Post-merge]
     types: [completed]
-    branches: [main]
+    branches: [main, v0.2]
 
 permissions:
   actions: write
 
 jobs:
   prune-caches:
-    # Deletes each cache on main that a newer one of the same kind replaced,
-    # such as the whole set saved before Cargo.lock last changed. A PR
-    # restores the newest of a kind when its own key is not found, so nothing
-    # restores the older ones, and left to the quota they would evict newer
-    # caches instead. A pull request from a fork's main also has the head
-    # branch main, so only pushes count.
+    # Deletes each cache on the pushed trunk branch that a newer one of the
+    # same kind replaced, such as the whole set saved before Cargo.lock last
+    # changed. A PR restores the newest of a kind when its own key is not
+    # found, so nothing restores the older ones, and left to the quota they
+    # would evict newer caches instead. Only pushes count.
     name: Prune replaced caches
     if: >-
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.conclusion != 'cancelled'
-    # One prune at a time, so two never delete the same cache. A newer one
-    # waiting replaces an older one waiting, and sees everything it would
-    # have. On the job, not the workflow, so a run whose job is skipped never
-    # takes the waiting place from one that prunes.
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'v0.2')
+    # One prune at a time per branch, so two never delete the same cache.
     concurrency:
-      group: prune-caches
+      group: prune-caches-${{ github.event.workflow_run.head_branch }}
       cancel-in-progress: false
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          CACHE_REF: refs/heads/${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
           declare -A kept
-          gh api --paginate "repos/$GH_REPO/actions/caches?ref=refs/heads/main&per_page=100" \
+          gh api --paginate "repos/$GH_REPO/actions/caches?ref=$CACHE_REF&per_page=100" \
             --jq '.actions_caches[] | "\(.created_at) \(.id) \(.key)"' |
             sort -r |
             while read -r created id key; do

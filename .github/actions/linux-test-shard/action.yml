@@ -1,0 +1,37 @@
+name: Linux workspace test shard
+description: >-
+  Build the workspace tests with lld and run one nextest hash partition on Linux.
+
+inputs:
+  shard:
+    description: 1-based shard index.
+    required: true
+  total:
+    description: Total number of shards.
+    required: true
+  run-doc-tests:
+    description: Whether to run workspace doc tests after the shard.
+    default: 'false'
+  save-cache:
+    description: Whether this shard may save caches on trunk branches.
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup
+      with:
+        packages: lame lld pkg-config libasound2-dev
+        workspaces: .
+        shared-key: linux-test
+        save-cache: ${{ inputs.save-cache }}
+    - shell: bash
+      run: cargo nextest run --locked --workspace --all-features --no-run
+    - shell: bash
+      env:
+        SHARD: ${{ inputs.shard }}
+        TOTAL: ${{ inputs.total }}
+      run: cargo nextest run --locked --workspace --all-features --partition "hash:${SHARD}/${TOTAL}"
+    - if: inputs.run-doc-tests == 'true'
+      shell: bash
+      run: cargo test --locked --workspace --all-features --doc
