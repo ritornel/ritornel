@@ -11,12 +11,12 @@ use ritornel_engine::{JobState, ScanSettings, run_scan};
 use ritornel_lastfm::fake::FakeLastfm;
 use serde_json::{Value, json};
 
-use super::{Core, Scratch, Session, SetClock, T0, call, hello, key, server_at};
-use crate::lastfm::show_settled;
+use super::{Core, Scratch, Session, SetClock, T0, call, call_async, hello, key, server_at};
+use crate::lastfm::{CoreScrobbleStore, show_settled};
 use crate::session::SessionGrant;
 
 pub(super) struct Hub {
-    pub(super) core: Core,
+    pub(super) core: Arc<Core>,
     dir: Scratch,
     pub(super) clock: Arc<SetClock>,
     pub(super) cli: Arc<Session>,
@@ -29,6 +29,7 @@ impl Hub {
         let fake = FakeLastfm::start("someone", vec![]);
         let clock = Arc::new(SetClock::at(T0));
         let (core, dir) = server_at(&clock, fake.base_url());
+        let core = Arc::new(core);
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(1)).unwrap();
         let folder = dir.path().join("music");
@@ -74,23 +75,29 @@ impl Hub {
         }
     }
 
-    pub(super) fn sign_in(&self) {
-        self.sign_in_again(5);
+    pub(super) async fn sign_in(&self) {
+        self.sign_in_again(5).await;
     }
 
-    pub(super) fn sign_in_again(&self, byte: u8) {
+    pub(super) async fn sign_in_again(&self, byte: u8) {
         self.fake.approve_after(0);
-        let start = call(&self.core, &self.cli, "lastfm.signInStart", json!({})).unwrap();
+        let start = call_async(&self.core, &self.cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
         let mut finish = key(byte);
         finish["signIn"] = start["signIn"].clone();
-        let done = call(&self.core, &self.cli, "lastfm.signInFinish", finish).unwrap();
+        let done = call_async(&self.core, &self.cli, "lastfm.signInFinish", finish)
+            .await
+            .unwrap();
         assert_eq!(done["account"], "someone");
     }
 
-    pub(super) fn switch(&self, byte: u8, on: bool) {
+    pub(super) async fn switch(&self, byte: u8, on: bool) {
         let mut params = key(byte);
         params["on"] = json!(on);
-        call(&self.core, &self.cli, "lastfm.setScrobbling", params).unwrap();
+        call_async(&self.core, &self.cli, "lastfm.setScrobbling", params)
+            .await
+            .unwrap();
     }
 
     pub(super) fn peer(&self, byte: u8, own: bool) -> Arc<Session> {
@@ -130,15 +137,19 @@ impl Hub {
         call(&self.core, peer, "link.event", report).unwrap();
     }
 
-    fn settle(&self) {
+    async fn settle(&self) {
         let settled = Instant::now() + Duration::from_secs(2);
+        let lastfm = self.core.lastfm().unwrap();
+        let store = CoreScrobbleStore(Arc::clone(&self.core));
         assert!(
             show_settled(
-                &self.core,
-                self.core.lastfm().unwrap(),
+                lastfm,
+                &store,
+                lastfm.client().ok(),
                 || settled,
                 &AtomicBool::new(false)
             )
+            .await
             .is_none()
         );
     }
@@ -152,20 +163,20 @@ impl Hub {
     }
 }
 
-#[test]
-fn the_hub_sends_in_start_order_and_cancels_only_the_affected_player() {
+#[tokio::test]
+async fn the_hub_sends_in_start_order_and_cancels_only_the_affected_player() {
     let h = Hub::new();
-    h.sign_in();
-    h.switch(6, true);
+    h.sign_in().await;
+    h.switch(6, true).await;
     let a = h.peer(10, false);
     let b = h.peer(11, false);
     let first = h.songs[0]["title"].as_str().unwrap();
     let second = h.songs[1]["title"].as_str().unwrap();
     h.began(&a, 0);
     h.began(&b, 1);
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [first, second]);
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [first, second]);
     let sent = &h.fake.now_playing()[0];
     assert_eq!(sent["artist"], "Moss Arcade");
@@ -175,26 +186,26 @@ fn the_hub_sends_in_start_order_and_cancels_only_the_affected_player() {
     h.began(&a, 0);
     h.began(&b, 1);
     h.state(&a, "paused", Some(0));
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [first, second, second]);
     h.began(&b, 1);
     h.began(&a, 0);
     h.state(&b, "stopped", None);
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [first, second, second, first]);
 
     h.began(&b, 1);
     h.began(&a, 0);
     let own = h.peer(10, true);
     h.began(&own, 0);
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [first, second, second, first, second]);
 
     let back = h.peer(10, false);
     // A snapshot after report loss can cancel an obsolete start. It never creates a send.
     h.began(&back, 1);
     h.state(&back, "playing", Some(0));
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [first, second, second, first, second]);
     h.began(&back, 0);
     h.began(&b, 1);
@@ -202,29 +213,29 @@ fn the_hub_sends_in_start_order_and_cancels_only_the_affected_player() {
     h.core.close_session(&a);
     h.core.close_session(&own);
     h.core.close_session(&b);
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [first, second, second, first, second, first]);
 }
 
-#[test]
-fn a_satellite_start_requires_an_enabled_session_and_a_restored_library_must_import_first() {
+#[tokio::test]
+async fn a_satellite_start_requires_an_enabled_session_and_a_restored_library_must_import_first() {
     let h = Hub::new();
     let desk = h.peer(10, false);
     h.began(&desk, 0);
-    h.settle();
+    h.settle().await;
     h.began(&desk, 0);
-    h.sign_in();
+    h.sign_in().await;
     h.began(&desk, 0);
-    h.settle();
-    h.switch(6, true);
+    h.settle().await;
+    h.switch(6, true).await;
     h.began(&desk, 0);
-    h.sign_in();
-    h.settle();
+    h.sign_in().await;
+    h.settle().await;
     assert!(h.titles().is_empty());
     h.began(&desk, 0);
-    h.switch(7, false);
-    h.switch(8, true);
-    h.settle();
+    h.switch(7, false).await;
+    h.switch(8, true).await;
+    h.settle().await;
     assert!(h.titles().is_empty());
     assert!(
         ritornel_engine::backup::hold_sending(&h.dir.path().join("data/library.db"), T0).unwrap()
@@ -242,42 +253,55 @@ fn a_satellite_start_requires_an_enabled_session_and_a_restored_library_must_imp
         })
         .unwrap();
     h.began(&desk, 0);
-    h.settle();
+    h.settle().await;
     h.core
         .with_library(|_, library| assert!(library.release_hold(account).unwrap()))
         .unwrap();
-    h.settle();
+    h.settle().await;
     assert!(h.titles().is_empty());
     h.began(&desk, 1);
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [h.songs[1]["title"].as_str().unwrap()]);
     assert!(h.fake.scrobbled().is_empty());
 }
 
-#[test]
-fn a_start_waits_through_a_busy_session_but_buffering_sign_out_and_refusal_suppress_it() {
+#[tokio::test]
+async fn a_start_waits_through_a_busy_session_but_buffering_sign_out_and_refusal_suppress_it() {
     use ritornel_lastfm::fake::SESSION_KEY;
     let h = Hub::new();
-    h.sign_in();
-    h.switch(6, true);
+    h.sign_in().await;
+    h.switch(6, true).await;
     let desk = h.peer(10, false);
     let lastfm = h.core.lastfm().unwrap();
+    let store = CoreScrobbleStore(Arc::clone(&h.core));
     h.began(&desk, 0);
-    let change = lastfm.hold();
+    let change = lastfm.hold().await;
     let settled = Instant::now() + Duration::from_secs(2);
-    assert!(show_settled(&h.core, lastfm, || settled, &AtomicBool::new(false)).is_some());
+    assert!(
+        show_settled(
+            lastfm,
+            &store,
+            lastfm.client().ok(),
+            || settled,
+            &AtomicBool::new(false)
+        )
+        .await
+        .is_some()
+    );
     assert!(h.titles().is_empty());
     drop(change);
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles().len(), 1);
     h.began(&desk, 0);
     h.state(&desk, "buffering", Some(0));
-    h.settle();
+    h.settle().await;
     h.began(&desk, 0);
-    call(&h.core, &h.cli, "lastfm.signOut", key(12)).unwrap();
-    h.settle();
-    h.sign_in();
-    h.switch(13, true);
+    call_async(&h.core, &h.cli, "lastfm.signOut", key(12))
+        .await
+        .unwrap();
+    h.settle().await;
+    h.sign_in().await;
+    h.switch(13, true).await;
     h.began(&desk, 1);
     h.core
         .with_stores(|stores| {
@@ -287,15 +311,15 @@ fn a_start_waits_through_a_busy_session_but_buffering_sign_out_and_refusal_suppr
                 .unwrap()
         })
         .unwrap();
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles().len(), 1);
 }
 
-#[test]
-fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance() {
+#[tokio::test]
+async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance() {
     let h = Hub::new();
-    h.sign_in();
-    h.switch(6, true);
+    h.sign_in().await;
+    h.switch(6, true).await;
     let desk = h.peer(10, false);
     let id =
         |i: usize, field: &str| serde_json::from_value::<Id>(h.songs[i][field].clone()).unwrap();
@@ -329,7 +353,7 @@ fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance() {
     for snapshot in [Some(0), None] {
         h.began(&desk, 1);
         h.state(&desk, "playing", snapshot);
-        h.settle();
+        h.settle().await;
     }
     let canonical = h.songs[1]["title"].as_str().unwrap();
     assert_eq!(h.titles(), [canonical, canonical]);
@@ -338,23 +362,34 @@ fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance() {
     }
 }
 
-#[test]
-fn shutdown_of_the_local_player_cancels_only_its_start() {
+#[tokio::test]
+async fn shutdown_of_the_local_player_cancels_only_its_start() {
     let h = Hub::new();
-    h.sign_in();
-    h.switch(6, true);
+    h.sign_in().await;
+    h.switch(6, true).await;
     let desk = h.peer(10, false);
     h.began(&desk, 0);
     let lastfm = h.core.lastfm().unwrap();
+    let store = CoreScrobbleStore(Arc::clone(&h.core));
     lastfm.began(
         h.core.server_id(),
         serde_json::from_value(h.songs[1]["appearanceId"].clone()).unwrap(),
         40_000,
     );
     let settled = Instant::now() + Duration::from_secs(2);
-    assert!(show_settled(&h.core, lastfm, || settled, &AtomicBool::new(true)).is_none());
+    assert!(
+        show_settled(
+            lastfm,
+            &store,
+            lastfm.client().ok(),
+            || settled,
+            &AtomicBool::new(true)
+        )
+        .await
+        .is_none()
+    );
     assert!(h.titles().is_empty());
     h.core.shutdown_player();
-    h.settle();
+    h.settle().await;
     assert_eq!(h.titles(), [h.songs[0]["title"].as_str().unwrap()]);
 }

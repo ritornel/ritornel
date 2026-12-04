@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::now_playing::Hub;
 use super::{MINUTE, SERVICE, T0, call, key, set_zone};
-use crate::lastfm::{run_sync, scrobble_once};
+use crate::lastfm::{CoreScrobbleStore, run_sync, scrobble_once};
 
 const BOOT: Id = Id::from_bytes([0xb0; 16]);
 
@@ -84,7 +84,7 @@ fn listen(hub: &Hub, start: i64) {
 
 /// Runs an import of the whole history, asked for by hand, to its end. The
 /// hub's clock is set in the past, so the last fortnight is not enough.
-fn import(hub: &Hub, byte: u8) {
+async fn import(hub: &Hub, byte: u8) {
     let mut full = key(byte);
     full["full"] = json!(true);
     call(&hub.core, &hub.cli, "lastfm.sync", full).unwrap();
@@ -94,7 +94,7 @@ fn import(hub: &Hub, byte: u8) {
         .unwrap()
         .unwrap()
         .unwrap();
-    run_sync(&hub.core, job, &Arc::new(AtomicBool::new(false)));
+    run_sync(&hub.core, job, &Arc::new(AtomicBool::new(false))).await;
 }
 
 fn counts(hub: &Hub) -> Vec<(String, i64)> {
@@ -110,19 +110,16 @@ fn counts(hub: &Hub) -> Vec<(String, i64)> {
         .unwrap()
 }
 
-fn scrobble(hub: &Hub) {
-    scrobble_once(
-        &hub.core,
-        hub.core.lastfm().unwrap(),
-        &AtomicBool::new(false),
-    );
+async fn scrobble(hub: &Hub) {
+    let store = CoreScrobbleStore(Arc::clone(&hub.core));
+    scrobble_once(hub.core.lastfm().unwrap(), &store, &AtomicBool::new(false)).await;
 }
 
 /// A hub with one play that was lost on its way, and when it began.
-fn lost() -> (Hub, i64) {
+async fn lost() -> (Hub, i64) {
     let hub = Hub::new();
-    hub.sign_in();
-    hub.switch(0x60, true);
+    hub.sign_in().await;
+    hub.switch(0x60, true).await;
     set_zone(&hub.core, &hub.cli);
     let start = T0 + MINUTE;
     hub.clock.set(start + MINUTE);
@@ -143,13 +140,13 @@ fn lost() -> (Hub, i64) {
     (hub, start)
 }
 
-#[test]
-fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_without_it() {
-    let (hub, start) = lost();
-    scrobble(&hub);
+#[tokio::test]
+async fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_without_it() {
+    let (hub, start) = lost().await;
+    scrobble(&hub).await;
     // An import that lists nothing at all shows nothing.
-    import(&hub, 0x61);
-    scrobble(&hub);
+    import(&hub, 0x61).await;
+    scrobble(&hub).await;
     assert!(hub.fake.scrobbled().is_empty());
     assert_eq!(counts(&hub), [("unknown".to_owned(), 1)]);
 
@@ -161,14 +158,14 @@ fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_wi
             .add([FakeScrobble::new(at_s, "Calla Brandt", "Glasshouse", title)]);
     }
     hub.fake.unlist_at(before + 600);
-    import(&hub, 0x64);
-    scrobble(&hub);
+    import(&hub, 0x64).await;
+    scrobble(&hub).await;
     assert!(hub.fake.scrobbled().is_empty());
     assert_eq!(counts(&hub), [("unknown".to_owned(), 1)]);
 
     hub.fake.remove_at(before + 600);
-    import(&hub, 0x62);
-    scrobble(&hub);
+    import(&hub, 0x62).await;
+    scrobble(&hub).await;
     assert_eq!(
         hub.fake
             .scrobbled()
@@ -180,17 +177,17 @@ fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_wi
     assert_eq!(counts(&hub), [("accepted".to_owned(), 1)]);
 
     // Its echo joins its play, and nothing more is sent.
-    import(&hub, 0x63);
-    scrobble(&hub);
+    import(&hub, 0x63).await;
+    scrobble(&hub).await;
     assert_eq!(hub.fake.scrobbled().len(), 1);
     assert_eq!(counts(&hub), [("accepted".to_owned(), 1)]);
     let plays = call(&hub.core, &hub.cli, "lastfm.report", json!({})).unwrap();
     assert_eq!(plays["echoes"], 1, "{plays}");
 }
 
-#[test]
-fn a_scrobble_to_be_sent_again_is_not_once_the_session_is_refused() {
-    let (hub, start) = lost();
+#[tokio::test]
+async fn a_scrobble_to_be_sent_again_is_not_once_the_session_is_refused() {
+    let (hub, start) = lost().await;
     let before = u64::try_from(T0 / 1000).unwrap() - 3_600;
     hub.fake.add([FakeScrobble::new(
         before,
@@ -199,7 +196,7 @@ fn a_scrobble_to_be_sent_again_is_not_once_the_session_is_refused() {
         "Low Tide",
     )]);
     // It is to be sent again, and Last.fm refuses the session first.
-    import(&hub, 0x61);
+    import(&hub, 0x61).await;
     hub.core
         .with_stores(|stores| {
             let server = stores.server();
@@ -209,14 +206,14 @@ fn a_scrobble_to_be_sent_again_is_not_once_the_session_is_refused() {
                 .unwrap();
         })
         .unwrap();
-    import(&hub, 0x62);
+    import(&hub, 0x62).await;
     // Signed in again, it waits for an import to show it is missing still.
-    hub.sign_in_again(0x65);
-    scrobble(&hub);
+    hub.sign_in_again(0x65).await;
+    scrobble(&hub).await;
     assert!(hub.fake.scrobbled().is_empty());
     assert_eq!(counts(&hub), [("unknown".to_owned(), 1)]);
-    import(&hub, 0x63);
-    scrobble(&hub);
+    import(&hub, 0x63).await;
+    scrobble(&hub).await;
     assert_eq!(
         hub.fake.scrobbled()[0].at_s,
         u64::try_from(start / 1000).unwrap()

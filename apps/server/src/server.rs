@@ -88,13 +88,13 @@ impl Drop for Task {
 pub struct Server {
     core: Arc<Core>,
     transcodes: Arc<crate::dispatch::Transcodes>,
-    /// The thread that runs jobs.
+    /// The worker that runs jobs.
     worker: Worker,
     /// The player's control loop and the delivery of listens.
     playback: playback::Workers,
-    /// The thread that scrobbles.
+    /// The task that scrobbles.
     scrobbler: crate::lastfm::Scrobbler,
-    /// The thread that watches the hub's folders.
+    /// The task that watches the hub's folders.
     watcher: crate::watch::Watcher,
     /// The threads that tend the players and folders synced from here.
     #[cfg(feature = "portable-sync")]
@@ -413,9 +413,8 @@ impl Server {
         let worker = Worker::start(Arc::clone(&core), boot_id, run.scan).map_err(Error::Runtime)?;
         let playback = playback::Workers::start(Arc::clone(&core), run.playback, boot_id)
             .map_err(Error::Runtime)?;
-        let scrobbler =
-            crate::lastfm::Scrobbler::start(Arc::clone(&core)).map_err(Error::Runtime)?;
-        let watcher = crate::watch::Watcher::start(Arc::clone(&core)).map_err(Error::Runtime)?;
+        let scrobbler = crate::lastfm::Scrobbler::start(Arc::clone(&core));
+        let watcher = crate::watch::Watcher::start(Arc::clone(&core));
         let hub = Task(tokio::spawn(crate::uplink::follow(Arc::clone(&core))));
         let devices = Task(tokio::spawn(crate::dispatch::follow_devices(Arc::clone(
             &core,
@@ -662,10 +661,7 @@ impl Server {
         }
         // The watcher first, so that it queues no scan the worker would
         // leave behind.
-        let watcher = self.watcher;
-        tokio::task::spawn_blocking(move || watcher.stop())
-            .await
-            .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
+        self.watcher.stop().await;
         // The worker ends after the file it is reading or the write it is
         // making. A job it leaves is taken up again by the next run.
         let worker = self.worker;
@@ -679,11 +675,8 @@ impl Server {
             .await
             .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
         // The scrobbler ends after the batch it is sending.
-        let scrobbler = self.scrobbler;
         // Before the stores close: see `lastfm::Turn`.
-        tokio::task::spawn_blocking(move || scrobbler.stop())
-            .await
-            .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
+        self.scrobbler.stop().await;
         // Closing waits for calls that are using the database, and then
         // empties its log, so it is not done on an async worker either.
         let core = Arc::clone(&self.core);

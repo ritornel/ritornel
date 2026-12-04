@@ -19,6 +19,11 @@
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+/// A boxed `Send` future returned by async plugin trait methods.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What a source says a play was of, as text. It is all a source with no
 /// files can say, and it is what a play of it is matched to the library by.
@@ -156,7 +161,7 @@ pub struct Synced {
 }
 
 /// Where a source writes, and what it asks of the core.
-pub trait Sink {
+pub trait Sink: Send {
     /// The cursor the last stored batch left, if any batch is stored.
     fn cursor(&mut self) -> Result<Option<String>, Error>;
     /// Stores a batch and its cursor, in one transaction. A record stored
@@ -174,11 +179,15 @@ pub trait Sink {
 
 /// Something that brings plays in from elsewhere: Last.fm, later a device's
 /// log.
-pub trait HistorySource {
+pub trait HistorySource: Send + Sync {
     /// Reads what is new since the sink's cursor, and hands it to the sink
     /// a batch at a time. With `full` it reads everything again; what is
     /// stored already writes nothing.
-    fn sync(&self, sink: &mut dyn Sink, full: bool) -> Result<Synced, Error>;
+    fn sync<'a>(
+        &'a self,
+        sink: &'a mut dyn Sink,
+        full: bool,
+    ) -> BoxFuture<'a, Result<Synced, Error>>;
 }
 
 /// One question a catalogue is asked.
@@ -213,7 +222,7 @@ pub trait Catalogue: fmt::Debug + Send + Sync {
     fn disc(&self, disc_id: &str) -> Question;
     /// Asks a question and returns the reply. A failure is an error of the
     /// source: the catalogue could not be reached, was busy, or refused.
-    fn ask(&self, question: &Question) -> Result<Reply, Error>;
+    fn ask<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<Reply, Error>>;
 
     /// Called at shutdown to interrupt network waits and refuse future requests.
     fn stop(&self) {}

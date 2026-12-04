@@ -29,8 +29,8 @@
 use std::collections::{HashMap, HashSet};
 
 use ritornel_source::{
-    Batch, Error, HistorySource, Identifiers, ImportRecord, Love, Progress, Sink, Span, Synced,
-    TrackText,
+    Batch, BoxFuture, Error, HistorySource, Identifiers, ImportRecord, Love, Progress, Sink, Span,
+    Synced, TrackText,
 };
 use scrobl::history::Window;
 use scrobl::model::Scrobble;
@@ -204,7 +204,7 @@ async fn read(
     from: u64,
     to: u64,
     page_size: u32,
-    sink: &dyn Sink,
+    sink: &mut dyn Sink,
 ) -> Result<Option<Vec<Scrobble>>, Error> {
     let mut attempt = 1;
     loop {
@@ -261,7 +261,7 @@ async fn mend(
     user: &str,
     mut scrobbles: Vec<Scrobble>,
     split: Vec<u64>,
-    sink: &dyn Sink,
+    sink: &mut dyn Sink,
 ) -> Result<Option<Vec<Scrobble>>, Unread> {
     for second in split {
         let Some((again, still_split)) = scan(client, user, second, second + 1, SECOND_PAGE, sink)
@@ -300,7 +300,7 @@ async fn scan(
     from: u64,
     to: u64,
     page_size: u32,
-    sink: &dyn Sink,
+    sink: &mut dyn Sink,
 ) -> Result<Option<(Vec<Scrobble>, Vec<u64>)>, scrobl::Error> {
     let mut scan = client
         .user(user)
@@ -361,7 +361,11 @@ impl LovedPaging {
 
 /// Read the loved list before replacing it. Inconsistent paging or a
 /// repeated track can mean another track slipped across a page boundary.
-async fn loved(client: &Client, user: &str, sink: &dyn Sink) -> Result<Option<Vec<Love>>, Error> {
+async fn loved(
+    client: &Client,
+    user: &str,
+    sink: &mut dyn Sink,
+) -> Result<Option<Vec<Love>>, Error> {
     let mut loves = Vec::new();
     let mut first_paging = None;
     let mut page_number = 1;
@@ -558,8 +562,12 @@ impl LastfmSource<'_> {
 }
 
 impl HistorySource for LastfmSource<'_> {
-    fn sync(&self, sink: &mut dyn Sink, full: bool) -> Result<Synced, Error> {
-        self.lastfm.block(self.run(sink, full))
+    fn sync<'a>(
+        &'a self,
+        sink: &'a mut dyn Sink,
+        full: bool,
+    ) -> BoxFuture<'a, Result<Synced, Error>> {
+        Box::pin(self.run(sink, full))
     }
 }
 

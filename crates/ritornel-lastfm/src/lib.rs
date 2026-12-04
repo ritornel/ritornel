@@ -35,7 +35,6 @@ mod platform;
 mod scrobble;
 mod source;
 
-use std::future::Future;
 use std::time::Duration;
 
 use scrobl::Client;
@@ -106,23 +105,6 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The runtime is taken only by `drop`, after which nothing is called.
-#[cold]
-fn unreachable_runtime() -> ! {
-    unreachable!("the client's runtime is gone")
-}
-
-impl Drop for Lastfm {
-    /// Lets the runtime go without waiting for it, so that the client may
-    /// be dropped anywhere, an async task included, where dropping a
-    /// runtime that waits would panic.
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
 /// A sign-in in progress: the address where the listener approves it, and
 /// the token that is exchanged for a session once they have. Its `Debug`
 /// shows neither.
@@ -153,12 +135,10 @@ pub struct Account {
     pub subscriber: bool,
 }
 
-/// Last.fm, with this server's API key and secret: a runtime for
-/// `scrobl`'s async client, and the client.
+/// Last.fm, with this server's API key and secret: `scrobl`'s async client,
+/// driven on the caller's Tokio runtime.
 #[derive(Debug)]
 pub struct Lastfm {
-    /// Always there until the client is dropped, which takes it.
-    runtime: Option<tokio::runtime::Runtime>,
     client: Client,
     writer: scrobl::Writer,
     settings: Settings,
@@ -167,12 +147,6 @@ pub struct Lastfm {
 impl Lastfm {
     /// Builds the client. Nothing is sent.
     pub fn new(credentials: ApiCredentials, settings: Settings) -> Result<Self, Error> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("ritornel-lastfm")
-            .enable_all()
-            .build()
-            .map_err(|error| Error(format!("cannot start Last.fm's runtime: {error}")))?;
         let (key, secret) = credentials.into_parts();
         let mut builder = Client::builder(key)
             .secret(secret)
@@ -185,28 +159,20 @@ impl Lastfm {
         // The read-only client inside the writer shares its pacing clock.
         let client = Client::clone(&writer);
         Ok(Self {
-            runtime: Some(runtime),
             client,
             writer,
             settings,
         })
     }
 
-    /// Runs a future on this crate's runtime and waits for it, from a
-    /// thread that is not one of that runtime's.
-    fn block<T>(&self, future: impl Future<Output = T>) -> T {
-        match &self.runtime {
-            Some(runtime) => runtime.block_on(future),
-            None => unreachable_runtime(),
-        }
-    }
-
     /// Starts the desktop sign-in: asks Last.fm for a token, and makes the
     /// address where the listener approves it.
-    pub fn begin_sign_in(&self) -> Result<SignIn, Error> {
+    pub async fn begin_sign_in(&self) -> Result<SignIn, Error> {
         let auth = self.client.auth();
-        let token = self
-            .block(auth.token().send())
+        let token = auth
+            .token()
+            .send()
+            .await
             .map_err(|error| Error::of(&error))?
             .into_value();
         Ok(SignIn {
@@ -218,9 +184,13 @@ impl Lastfm {
     /// Exchanges an approved token for the listener's session. `None`
     /// while they have not approved it yet: the same call can be made
     /// again.
-    pub fn finish_sign_in(&self, token: &AuthToken) -> Result<Option<Account>, Error> {
+    pub async fn finish_sign_in(&self, token: &AuthToken) -> Result<Option<Account>, Error> {
         let session = self
-            .block(self.client.auth().session(token).send())
+            .client
+            .auth()
+            .session(token)
+            .send()
+            .await
             .map_err(|error| Error::of(&error))?;
         Ok(session.map(|session| {
             let session = session.into_value();
@@ -255,17 +225,33 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn signing_in_waits_for_approval_and_gives_the_account_and_a_hidden_key() {
+    #[tokio::test]
+    async fn signing_in_waits_for_approval_and_gives_the_account_and_a_hidden_key() {
         let fake = FakeLastfm::start("someone", Vec::new());
         fake.approve_after(2);
         let lastfm = lastfm(&fake);
-        let sign_in = lastfm.begin_sign_in().unwrap();
+        let sign_in = lastfm.begin_sign_in().await.unwrap();
         assert!(sign_in.approval_url.contains(TOKEN));
         assert!(!format!("{sign_in:?}").contains(TOKEN));
-        assert!(lastfm.finish_sign_in(&sign_in.token).unwrap().is_none());
-        assert!(lastfm.finish_sign_in(&sign_in.token).unwrap().is_none());
-        let account = lastfm.finish_sign_in(&sign_in.token).unwrap().unwrap();
+        assert!(
+            lastfm
+                .finish_sign_in(&sign_in.token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            lastfm
+                .finish_sign_in(&sign_in.token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let account = lastfm
+            .finish_sign_in(&sign_in.token)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(account.name, "someone");
         assert_eq!(account.key.expose(), SESSION_KEY);
         assert!(!format!("{account:?}").contains(SESSION_KEY));
@@ -276,8 +262,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_batch_is_sent_once_and_each_play_gets_its_own_outcome() {
+    #[tokio::test]
+    async fn a_batch_is_sent_once_and_each_play_gets_its_own_outcome() {
         let fake = FakeLastfm::start("someone", Vec::new());
         let lastfm = lastfm(&fake);
         let plays = [
@@ -302,6 +288,7 @@ mod tests {
         ];
         let sent = lastfm
             .scrobble(&SessionKey::new(SESSION_KEY), &plays)
+            .await
             .unwrap();
         assert_eq!(
             sent,
@@ -319,29 +306,33 @@ mod tests {
         assert_eq!(fake.scrobbled().len(), 2);
         let refused = lastfm
             .scrobble(&SessionKey::new("WRONG"), &plays)
+            .await
             .unwrap_err();
         assert!(matches!(refused, Unsent::SignInAgain(_)), "{refused:?}");
         assert_eq!(fake.scrobbled().len(), 2);
         fake.set_reply_timestamps(&[(0, 42)]);
         let partial = lastfm
             .scrobble(&SessionKey::new(SESSION_KEY), &plays)
+            .await
             .unwrap();
         assert!(matches!(&partial[1], Outcome::Accepted { title, .. } if title == "Second"));
         assert!(matches!(partial[0], Outcome::Unknown));
         fake.set_reply_timestamps(&[(0, plays[1].timestamp_s)]);
         let ambiguous = lastfm
             .scrobble(&SessionKey::new(SESSION_KEY), &plays)
+            .await
             .unwrap();
         assert_eq!(ambiguous, [Outcome::Unknown, Outcome::Unknown]);
         fake.set_reply_timestamps(&[(0, plays[1].timestamp_s), (1, 42)]);
         let shifted = lastfm
             .scrobble(&SessionKey::new(SESSION_KEY), &plays)
+            .await
             .unwrap();
         assert_eq!(shifted, [Outcome::Unknown, Outcome::Unknown]);
     }
 
-    #[test]
-    fn album_details_distinguish_two_plays_of_the_same_song() {
+    #[tokio::test]
+    async fn album_details_distinguish_two_plays_of_the_same_song() {
         let fake = FakeLastfm::start("someone", Vec::new());
         let lastfm = lastfm(&fake);
         let play = ToScrobble {
@@ -370,21 +361,24 @@ mod tests {
             fake.set_reply_timestamps(&[(0, second.timestamp_s), (1, play.timestamp_s)]);
             let sent = lastfm
                 .scrobble(&SessionKey::new(SESSION_KEY), &[play.clone(), second])
+                .await
                 .unwrap();
             assert_eq!(sent, [Outcome::Unknown, Outcome::Unknown]);
         }
     }
 
-    #[test]
-    fn a_batch_rejected_before_sending_is_not_retried() {
+    #[tokio::test]
+    async fn a_batch_rejected_before_sending_is_not_retried() {
         let fake = FakeLastfm::start("someone", Vec::new());
-        let result = lastfm(&fake).scrobble(&SessionKey::new(SESSION_KEY), &[]);
+        let result = lastfm(&fake)
+            .scrobble(&SessionKey::new(SESSION_KEY), &[])
+            .await;
         assert!(matches!(result, Err(Unsent::Refused(_))), "{result:?}");
         assert!(fake.seen().is_empty());
     }
 
-    #[test]
-    fn reads_and_writes_observe_one_interval() {
+    #[tokio::test]
+    async fn reads_and_writes_observe_one_interval() {
         let fake = FakeLastfm::start("someone", Vec::new());
         let interval = Duration::from_millis(200);
         let service = Lastfm::new(
@@ -397,7 +391,7 @@ mod tests {
         )
         .unwrap();
         let started = std::time::Instant::now();
-        service.begin_sign_in().unwrap();
+        service.begin_sign_in().await.unwrap();
         let play = Playing {
             artist: "Invented".into(),
             title: "One".into(),
@@ -408,12 +402,13 @@ mod tests {
         };
         service
             .now_playing(&SessionKey::new(SESSION_KEY), &play)
+            .await
             .unwrap();
         assert!(started.elapsed() >= interval);
     }
 
-    #[test]
-    fn now_playing_is_sent_once_with_the_names_a_scrobble_carries() {
+    #[tokio::test]
+    async fn now_playing_is_sent_once_with_the_names_a_scrobble_carries() {
         let fake = FakeLastfm::start("someone", Vec::new());
         let lastfm = lastfm(&fake);
         let playing = Playing {
@@ -426,6 +421,7 @@ mod tests {
         };
         lastfm
             .now_playing(&SessionKey::new(SESSION_KEY), &playing)
+            .await
             .unwrap();
         let sent = fake.now_playing();
         assert_eq!(sent.len(), 1);
@@ -441,10 +437,13 @@ mod tests {
 
         let refused = lastfm
             .now_playing(&SessionKey::new("WRONG"), &playing)
+            .await
             .unwrap_err();
         assert!(matches!(refused, NotShown::SignInAgain(_)), "{refused:?}");
         fake.refuse_now_playing(4);
-        let revoked = lastfm.now_playing(&SessionKey::new(SESSION_KEY), &playing);
+        let revoked = lastfm
+            .now_playing(&SessionKey::new(SESSION_KEY), &playing)
+            .await;
         assert!(
             matches!(revoked, Err(NotShown::SignInAgain(_))),
             "{revoked:?}"

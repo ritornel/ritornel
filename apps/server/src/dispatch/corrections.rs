@@ -417,16 +417,23 @@ impl Core {
         stored(LibrarySetSettings::NAME, &written.result_json)
     }
 
-    fn lookup_library<T>(
-        &self,
-        work: impl FnOnce(&ritornel_engine::LibraryStore) -> Result<T, RpcError>,
+    async fn lookup_library_async<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&ritornel_engine::LibraryStore) -> Result<T, RpcError> + Send + 'static,
     ) -> Result<T, RpcError> {
         let stopping = || RpcError::new(ErrorCode::Unavailable, "the server is stopping");
         if super::lock(&self.sessions).closed {
             return Err(stopping());
         }
-        self.with_stores(|stores| Self::library(stores, work))
-            .ok_or_else(stopping)?
+        let core = Arc::clone(self);
+        Self::blocking_rpc(move || {
+            if super::lock(&core.sessions).closed {
+                return Err(stopping());
+            }
+            core.with_stores(|stores| Self::library(stores, work))
+                .ok_or_else(stopping)?
+        })
+        .await
     }
 
     /// `corrections.lookup`: asks the catalogue about the discs of one
@@ -436,19 +443,24 @@ impl Core {
     /// request, so a lookup turned off on the way stops there. The replies
     /// and the receipt are kept in one write: a call sent again with its
     /// key is answered from the receipt and asks nothing.
-    pub(super) fn corrections_lookup(
-        &self,
+    ///
+    /// Awaits the catalogue natively on the Tokio runtime and offloads SQLite
+    /// steps and JSON reply validation to the blocking pool, so a lookup never
+    /// occupies a blocking thread while awaiting HTTP or DNS resolution.
+    pub(super) async fn corrections_lookup_async(
+        self: &Arc<Self>,
         session: &Session,
-        params: &LookupParams,
+        params: LookupParams,
     ) -> Result<LookupDone, RpcError> {
         let key = params.idempotency_key;
         let command = Command {
             id: key,
-            fingerprint: fingerprint::<CorrectionsLookup>(params)?,
+            fingerprint: fingerprint::<CorrectionsLookup>(&params)?,
         };
-        let _one_at_a_time = self.lookup.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(done) =
-            self.lookup_library(|library| library.replay(&command).map_err(refused))?
+        let _one_at_a_time = self.lookup.lock().await;
+        if let Some(done) = self
+            .lookup_library_async(move |library| library.replay(&command).map_err(refused))
+            .await?
         {
             return stored(CorrectionsLookup::NAME, &done.result_json);
         }
@@ -472,13 +484,18 @@ impl Core {
             )
             .with_detail("reason", "lookups_off")
         };
-        let enabled = || self.lookup_library(|library| library.lookups_enabled().map_err(refused));
-        if !enabled()? {
+        if !self
+            .lookup_library_async(|library| library.lookups_enabled().map_err(refused))
+            .await?
+        {
             return Err(off());
         }
         let (album, root, folder) = (params.album, params.root.clone(), params.folder.clone());
-        let discs =
-            self.lookup_library(|library| library.discs_of(album, root, folder).map_err(refused))?;
+        let discs = self
+            .lookup_library_async(move |library| {
+                library.discs_of(album, root, folder).map_err(refused)
+            })
+            .await?;
         let Some(first) = discs.first() else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
@@ -495,25 +512,43 @@ impl Core {
         let mut outcomes: Vec<(LookupOutcome, Option<String>)> = Vec::new();
         let mut replies = Vec::new();
         for disc in &discs {
-            let had =
-                self.lookup_library(|library| library.replied(asked, disc).map_err(refused))?;
+            let disc_check = disc.clone();
+            let had = self
+                .lookup_library_async(move |library| {
+                    library.replied(asked, &disc_check).map_err(refused)
+                })
+                .await?;
             if had && !params.again {
                 outcomes.push((LookupOutcome::Kept, None));
                 continue;
             }
-            if !enabled()? {
+            if !self
+                .lookup_library_async(|library| library.lookups_enabled().map_err(refused))
+                .await?
+            {
                 return Err(off());
             }
-            let reply = catalogue.ask(&catalogue.disc(disc)).and_then(|reply| {
-                // Only what reads as a reply about this disc is one.
-                if reads_as_disc_reply(disc, reply.status, &reply.body) {
-                    Ok(reply)
-                } else {
-                    Err(ritornel_source::Error::source(
-                        "MusicBrainz's reply could not be read",
-                    ))
+            let question = catalogue.disc(disc);
+            let reply = match catalogue.ask(&question).await {
+                Ok(reply) => {
+                    // MusicBrainz replies can be up to 16 MiB of JSON; validate
+                    // off async workers so parsing never stalls unrelated tasks.
+                    let disc_id = disc.clone();
+                    let (valid, reply) = Self::blocking_rpc(move || {
+                        let valid = reads_as_disc_reply(&disc_id, reply.status, &reply.body);
+                        Ok((valid, reply))
+                    })
+                    .await?;
+                    if valid {
+                        Ok(reply)
+                    } else {
+                        Err(ritornel_source::Error::source(
+                            "MusicBrainz's reply could not be read",
+                        ))
+                    }
                 }
-            });
+                Err(error) => Err(error),
+            };
             match reply {
                 Ok(reply) => {
                     let outcome = if reply.status == 404 {
@@ -537,30 +572,32 @@ impl Core {
             client: session.client(),
         };
         let keys = discs.clone();
-        let written = self.lookup_library(|library| {
-            library
-                .keep_replies(request, asked, replies, keys, move |rev, mut albums| {
-                    let done = LookupDone {
-                        receipt: Receipt {
-                            command_id: key,
-                            status: ReceiptStatus::Done,
-                            revision: Some(revision(rev)),
-                        },
-                        discs: discs
-                            .into_iter()
-                            .zip(outcomes)
-                            .map(|(disc_id, (outcome, failure))| DiscLookup {
-                                albums: albums.remove(&disc_id).unwrap_or_default(),
-                                disc_id,
-                                outcome,
-                                failure,
-                            })
-                            .collect(),
-                    };
-                    serde_json::to_string(&done).unwrap_or_default()
-                })
-                .map_err(refused)
-        })?;
+        let written = self
+            .lookup_library_async(move |library| {
+                library
+                    .keep_replies(request, asked, replies, keys, move |rev, mut albums| {
+                        let done = LookupDone {
+                            receipt: Receipt {
+                                command_id: key,
+                                status: ReceiptStatus::Done,
+                                revision: Some(revision(rev)),
+                            },
+                            discs: discs
+                                .into_iter()
+                                .zip(outcomes)
+                                .map(|(disc_id, (outcome, failure))| DiscLookup {
+                                    albums: albums.remove(&disc_id).unwrap_or_default(),
+                                    disc_id,
+                                    outcome,
+                                    failure,
+                                })
+                                .collect(),
+                        };
+                        serde_json::to_string(&done).unwrap_or_default()
+                    })
+                    .map_err(refused)
+            })
+            .await?;
         stored(CorrectionsLookup::NAME, &written.result_json)
     }
 }
@@ -572,14 +609,14 @@ mod tests {
 
     use ritornel_contract::{CONTRACT_VERSION, ErrorCode, Frame, Request, RequestId};
     use ritornel_engine::{OsEntropy, ScanSettings, ServerStore, SystemClock, run_scan};
-    use ritornel_source::{Catalogue, Error, Question, Reply};
+    use ritornel_source::{BoxFuture, Catalogue, Error, Question, Reply};
     use serde_json::{Value, json};
 
     use super::{Core, Stores};
     use crate::Bounds;
     use crate::data_dir::DataDir;
     use crate::session::{Session, SessionGrant};
-    use crate::testing::Scratch;
+    use crate::testing::{Scratch, SetClock};
 
     /// The engine's invented disc: three tracks of 75, 120 and 90 sectors.
     const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
@@ -592,7 +629,12 @@ mod tests {
         replies: Mutex<HashMap<String, (u16, String)>>,
         asked: Mutex<Vec<String>>,
         failing: Mutex<bool>,
-        gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        gate: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
     }
 
     impl Catalogue for Recorded {
@@ -608,26 +650,55 @@ mod tests {
             }
         }
 
-        fn ask(&self, question: &Question) -> Result<Reply, Error> {
-            self.asked.lock().unwrap().push(question.key.clone());
-            if let Some((entered, release)) = self.gate.lock().unwrap().take() {
-                entered.send(()).unwrap();
-                release
-                    .recv_timeout(std::time::Duration::from_secs(60))
-                    .expect("catalogue was never released");
-            }
-            if *self.failing.lock().unwrap() {
-                return Err(Error::source("MusicBrainz is busy (503): ask again later"));
-            }
-            let (status, body) = self
-                .replies
-                .lock()
-                .unwrap()
-                .get(&question.key)
-                .cloned()
-                .unwrap_or((404, r#"{"error":"Not Found"}"#.to_owned()));
-            Ok(Reply { status, body })
+        fn ask<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<Reply, Error>> {
+            let key = question.key.clone();
+            Box::pin(async move {
+                self.asked.lock().unwrap().push(key.clone());
+                let gate = self.gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    entered.send(()).unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(60), release)
+                        .await
+                        .expect("catalogue was never released")
+                        .expect("catalogue gate dropped");
+                }
+                if *self.failing.lock().unwrap() {
+                    return Err(Error::source("MusicBrainz is busy (503): ask again later"));
+                }
+                let (status, body) = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or((404, r#"{"error":"Not Found"}"#.to_owned()));
+                Ok(Reply { status, body })
+            })
         }
+    }
+
+    async fn call_async(
+        core: &Arc<Core>,
+        session: &Arc<Session>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, (ErrorCode, Value)> {
+        let request = Request {
+            id: RequestId::Number(1),
+            method: method.to_owned(),
+            params: Some(params),
+        };
+        let Frame::Response(response) =
+            Core::dispatch_request_async(Arc::clone(core), Arc::clone(session), request).await
+        else {
+            panic!("a request gets a response");
+        };
+        response.outcome.map_err(|error| {
+            (
+                error.data.code,
+                serde_json::to_value(&error.data.details).unwrap(),
+            )
+        })
     }
 
     fn call(
@@ -729,25 +800,33 @@ mod tests {
 
     /// A hub with a library of one folder: the invented disc and its log,
     /// scanned. The catalogue is recorded, so nothing is sent anywhere.
-    fn hub(catalogue: Option<Arc<Recorded>>) -> (Core, Scratch, Arc<Session>) {
+    fn hub(catalogue: Option<Arc<Recorded>>) -> (Arc<Core>, Scratch, Arc<Session>) {
+        hub_with_clock(catalogue, Arc::new(SystemClock))
+    }
+
+    fn hub_with_clock(
+        catalogue: Option<Arc<Recorded>>,
+        clock: Arc<dyn ritornel_engine::Clock>,
+    ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let scratch = Scratch::new();
         write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
 
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
-        let clock = Arc::new(SystemClock);
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
-        let core = Core::new(
-            Stores::new(store, None),
-            &identity,
-            &dir,
-            verifier,
-            clock,
-            Arc::new(OsEntropy),
-            Bounds::default(),
-        )
-        .unwrap();
+        let core = Arc::new(
+            Core::new(
+                Stores::new(store, None),
+                &identity,
+                &dir,
+                verifier,
+                clock,
+                Arc::new(OsEntropy),
+                Bounds::default(),
+            )
+            .unwrap(),
+        );
         if let Some(catalogue) = catalogue {
             core.set_catalogue(catalogue);
         }
@@ -797,18 +876,19 @@ mod tests {
         (core, scratch, session)
     }
 
-    fn lookup(
-        core: &Core,
-        session: &Session,
+    async fn lookup(
+        core: &Arc<Core>,
+        session: &Arc<Session>,
         byte: u8,
         again: bool,
     ) -> Result<Value, (ErrorCode, Value)> {
-        call(
+        call_async(
             core,
             session,
             "corrections.lookup",
             json!({ "idempotencyKey": key(byte), "folder": "Moss Arcade/Tin Weather", "again": again }),
         )
+        .await
     }
 
     fn switch(core: &Core, session: &Session, byte: u8, enabled: bool) {
@@ -825,38 +905,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shutdown_can_close_the_stores_while_a_lookup_waits_for_the_catalogue() {
+    #[tokio::test]
+    async fn shutdown_can_close_the_stores_while_a_lookup_waits_for_the_catalogue() {
         let catalogue = Arc::new(Recorded::default());
-        let (entered, waiting) = std::sync::mpsc::channel();
-        let (release, gate) = std::sync::mpsc::channel();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
         *catalogue.gate.lock().unwrap() = Some((entered, gate));
         let (core, _scratch, session) = hub(Some(catalogue));
         switch(&core, &session, 1, true);
-        std::thread::scope(|threads| {
-            let request = threads.spawn(|| lookup(&core, &session, 2, false));
-            waiting
-                .recv_timeout(std::time::Duration::from_secs(60))
-                .expect("lookup never reached the catalogue");
-            core.close_sessions();
-            core.close_store().unwrap();
-            release.send(()).unwrap();
-            assert_eq!(
-                request.join().unwrap().unwrap_err().0,
-                ErrorCode::Unavailable
-            );
+        let request = tokio::spawn({
+            let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+            async move { lookup(&core, &session, 2, false).await }
         });
+        waiting.await.expect("lookup never reached the catalogue");
+        core.close_sessions();
+        core.close_store().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            request.await.unwrap().unwrap_err().0,
+            ErrorCode::Unavailable
+        );
     }
 
-    #[test]
-    fn nothing_is_asked_until_the_library_says_it_may_be() {
+    #[tokio::test]
+    async fn nothing_is_asked_until_the_library_says_it_may_be() {
         let catalogue = Arc::new(Recorded::default());
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
         assert_eq!(
             call(&core, &session, "library.settings", json!({})).unwrap(),
             json!({ "lookups": { "value": false, "setBy": "default" } })
         );
-        let refused = lookup(&core, &session, 1, false).unwrap_err();
+        let refused = lookup(&core, &session, 1, false).await.unwrap_err();
         assert_eq!(refused.0, ErrorCode::Unavailable);
         assert_eq!(refused.1["reason"], "lookups_off");
         // A change that names no setting is refused.
@@ -874,25 +953,25 @@ mod tests {
         switch(&core, &session, 2, true);
         switch(&core, &session, 3, false);
         assert_eq!(
-            lookup(&core, &session, 4, false).unwrap_err().1["reason"],
+            lookup(&core, &session, 4, false).await.unwrap_err().1["reason"],
             "lookups_off"
         );
         assert!(catalogue.asked.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn a_server_built_without_musicbrainz_says_so() {
+    #[tokio::test]
+    async fn a_server_built_without_musicbrainz_says_so() {
         let (core, _scratch, session) = hub(None);
         switch(&core, &session, 2, true);
-        let refused = lookup(&core, &session, 1, false).unwrap_err();
+        let refused = lookup(&core, &session, 1, false).await.unwrap_err();
         assert_eq!(
             (refused.0, refused.1["reason"].clone()),
             (ErrorCode::Unavailable, json!("no_catalogue"))
         );
     }
 
-    #[test]
-    fn a_disc_is_asked_about_once_and_its_reply_names_the_album() {
+    #[tokio::test]
+    async fn a_disc_is_asked_about_once_and_its_reply_names_the_album() {
         let catalogue = Arc::new(Recorded::default());
         catalogue
             .replies
@@ -902,7 +981,7 @@ mod tests {
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
         switch(&core, &session, 2, true);
 
-        let done = lookup(&core, &session, 3, false).unwrap();
+        let done = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(done["status"], "done");
         let disc = &done["discs"][0];
         assert_eq!(
@@ -915,25 +994,25 @@ mod tests {
                      "artist": "Moss Arcade", "firstYear": 2004, "releases": 2 }])
         );
         // Sent again with its key: the same answer, and nothing asked.
-        assert_eq!(lookup(&core, &session, 3, false).unwrap(), done);
+        assert_eq!(lookup(&core, &session, 3, false).await.unwrap(), done);
         // Asked again with a new key: the reply is kept, so it is not sent.
-        let kept = lookup(&core, &session, 4, false).unwrap();
+        let kept = lookup(&core, &session, 4, false).await.unwrap();
         assert_eq!(kept["discs"][0]["outcome"], "kept");
         assert_eq!(kept["discs"][0]["albums"], disc["albums"]);
         assert_eq!(*catalogue.asked.lock().unwrap(), [DISC]);
         // Unless asked to.
-        lookup(&core, &session, 5, true).unwrap();
+        lookup(&core, &session, 5, true).await.unwrap();
         assert_eq!(catalogue.asked.lock().unwrap().len(), 2);
     }
 
-    #[test]
-    fn no_such_disc_is_kept_as_a_reply_and_a_failure_is_not() {
+    #[tokio::test]
+    async fn no_such_disc_is_kept_as_a_reply_and_a_failure_is_not() {
         let catalogue = Arc::new(Recorded::default());
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
         switch(&core, &session, 2, true);
 
         *catalogue.failing.lock().unwrap() = true;
-        let failed = lookup(&core, &session, 3, false).unwrap();
+        let failed = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(failed["discs"][0]["outcome"], "failed");
         assert_eq!(
             failed["discs"][0]["failure"],
@@ -941,40 +1020,42 @@ mod tests {
         );
 
         *catalogue.failing.lock().unwrap() = false;
-        let unknown = lookup(&core, &session, 4, false).unwrap();
+        let unknown = lookup(&core, &session, 4, false).await.unwrap();
         assert_eq!(unknown["discs"][0]["outcome"], "not_found");
         assert_eq!(unknown["discs"][0]["albums"], json!([]));
         // "Not found" is an answer: it is not asked again.
         assert_eq!(
-            lookup(&core, &session, 5, false).unwrap()["discs"][0]["outcome"],
+            lookup(&core, &session, 5, false).await.unwrap()["discs"][0]["outcome"],
             "kept"
         );
         assert_eq!(catalogue.asked.lock().unwrap().len(), 2);
     }
 
-    #[test]
-    fn an_album_names_one_folder_or_one_release_and_must_have_a_disc() {
+    #[tokio::test]
+    async fn an_album_names_one_folder_or_one_release_and_must_have_a_disc() {
         let catalogue = Arc::new(Recorded::default());
         let (core, _scratch, session) = hub(Some(catalogue));
         switch(&core, &session, 2, true);
-        let neither = call(
+        let neither = call_async(
             &core,
             &session,
             "corrections.lookup",
             json!({ "idempotencyKey": key(3) }),
-        );
+        )
+        .await;
         assert_eq!(neither.unwrap_err().0, ErrorCode::Invalid);
-        let nowhere = call(
+        let nowhere = call_async(
             &core,
             &session,
             "corrections.lookup",
             json!({ "idempotencyKey": key(4), "folder": "Elsewhere" }),
-        );
+        )
+        .await;
         assert_eq!(nowhere.unwrap_err().1["reason"], "no_discs");
     }
 
-    #[test]
-    fn a_release_names_the_discs_of_the_folders_its_files_are_in() {
+    #[tokio::test]
+    async fn a_release_names_the_discs_of_the_folders_its_files_are_in() {
         let catalogue = Arc::new(Recorded::default());
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
         switch(&core, &session, 2, true);
@@ -987,26 +1068,28 @@ mod tests {
         .unwrap();
         let release = found["songs"][0]["releaseId"].clone();
         assert!(release.is_string(), "{found}");
-        let done = call(
+        let done = call_async(
             &core,
             &session,
             "corrections.lookup",
             json!({ "idempotencyKey": key(3), "album": release }),
         )
+        .await
         .unwrap();
         assert_eq!(done["discs"][0]["discId"], DISC);
         assert_eq!(*catalogue.asked.lock().unwrap(), [DISC]);
-        let unknown = call(
+        let unknown = call_async(
             &core,
             &session,
             "corrections.lookup",
             json!({ "idempotencyKey": key(4), "album": key(0x77) }),
-        );
+        )
+        .await;
         assert_eq!(unknown.unwrap_err().0, ErrorCode::NotFound);
     }
 
-    #[test]
-    fn a_folder_two_roots_have_is_asked_about_only_in_the_root_named() {
+    #[tokio::test]
+    async fn a_folder_two_roots_have_is_asked_about_only_in_the_root_named() {
         let catalogue = Arc::new(Recorded::default());
         let (core, scratch, session) = hub(Some(catalogue.clone()));
         switch(&core, &session, 2, true);
@@ -1035,20 +1118,21 @@ mod tests {
             run_scan(job, server, library, ScanSettings::default()).unwrap();
         })
         .unwrap();
-        let either = lookup(&core, &session, 3, false).unwrap_err();
+        let either = lookup(&core, &session, 3, false).await.unwrap_err();
         assert_eq!(either.0, ErrorCode::Invalid);
         assert!(catalogue.asked.lock().unwrap().is_empty());
-        let named = call(
+        let named = call_async(
             &core,
             &session,
             "corrections.lookup",
             json!({ "idempotencyKey": key(4), "folder": "Moss Arcade/Tin Weather", "root": "other" }),
-        );
+        )
+        .await;
         assert_eq!(named.unwrap()["discs"][0]["outcome"], "not_found");
     }
 
-    #[test]
-    fn a_reply_that_does_not_read_as_one_about_the_disc_is_a_failure_and_is_not_kept() {
+    #[tokio::test]
+    async fn a_reply_that_does_not_read_as_one_about_the_disc_is_a_failure_and_is_not_kept() {
         let catalogue = Arc::new(Recorded::default());
         catalogue.replies.lock().unwrap().insert(
             DISC.to_owned(),
@@ -1056,21 +1140,21 @@ mod tests {
         );
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
         switch(&core, &session, 2, true);
-        let failed = lookup(&core, &session, 3, false).unwrap();
+        let failed = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(failed["discs"][0]["outcome"], "failed");
         assert_eq!(
             failed["discs"][0]["failure"],
             "MusicBrainz's reply could not be read"
         );
         // Nothing was kept, so it is asked again.
-        lookup(&core, &session, 4, false).unwrap();
+        lookup(&core, &session, 4, false).await.unwrap();
         assert_eq!(catalogue.asked.lock().unwrap().len(), 2);
     }
 
     /// The real client against a fake MusicBrainz on loopback.
     #[cfg(feature = "musicbrainz")]
-    #[test]
-    fn the_server_asks_musicbrainz_through_its_client() {
+    #[tokio::test]
+    async fn the_server_asks_musicbrainz_through_its_client() {
         use ritornel_musicbrainz::USER_AGENT;
         use ritornel_musicbrainz::fake::FakeMusicBrainz;
 
@@ -1079,7 +1163,7 @@ mod tests {
         let (core, _scratch, session) = hub(None);
         core.set_catalogue(super::catalogue(Some(&fake.base_url())).unwrap());
         switch(&core, &session, 2, true);
-        let done = lookup(&core, &session, 3, false).unwrap();
+        let done = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(done["discs"][0]["albums"][0]["title"], "Tin Weather");
         let seen = fake.seen();
         assert_eq!(seen.len(), 1);
@@ -1088,7 +1172,173 @@ mod tests {
     }
 
     #[test]
-    fn a_disc_asked_about_is_proposed_and_previewed_and_the_preview_writes_nothing() {
+    fn lookup_does_not_starve_blocking_pool_work_on_single_blocking_thread() {
+        /// Catalogue that spawns a blocking task (as reqwest's DNS resolver
+        /// does) while answering `ask`.
+        #[derive(Debug)]
+        struct DnsLikeCatalogue;
+
+        impl Catalogue for DnsLikeCatalogue {
+            fn name(&self) -> &'static str {
+                "musicbrainz"
+            }
+
+            fn disc(&self, disc_id: &str) -> Question {
+                Question {
+                    kind: "disc",
+                    key: disc_id.to_owned(),
+                    includes: "artist-credits+release-groups+recordings",
+                }
+            }
+
+            fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Result<Reply, Error>> {
+                Box::pin(async move {
+                    let body = tokio::task::spawn_blocking(|| REPLY.to_owned())
+                        .await
+                        .unwrap();
+                    Ok(Reply { status: 200, body })
+                })
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (core, _scratch, session) = hub(None);
+            core.set_catalogue(Arc::new(DnsLikeCatalogue));
+            switch(&core, &session, 2, true);
+            let done = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                lookup(&core, &session, 3, false),
+            )
+            .await
+            .expect("lookup starved the single blocking thread needed for DNS")
+            .unwrap();
+            assert_eq!(done["discs"][0]["outcome"], "replied");
+        });
+    }
+
+    #[tokio::test]
+    async fn linked_lookup_records_peer_activity_and_keeps_hub_awake() {
+        let catalogue = Arc::new(Recorded::default());
+        catalogue
+            .replies
+            .lock()
+            .unwrap()
+            .insert(DISC.to_owned(), (200, REPLY.to_owned()));
+        let t0 = 1_700_000_000_000;
+        let t1 = t0 + 10_000;
+        let clock = Arc::new(SetClock::at(t0));
+        let (core, _scratch, owner) = hub_with_clock(Some(catalogue), clock.clone());
+        switch(&core, &owner, 2, true);
+
+        let peer = ritornel_contract::Id::from_bytes([0x6a; 16]);
+        let link = core.open_link(peer, SessionGrant::OWNER).unwrap();
+        let hello = json!({
+            "name": "satellite",
+            "kind": "server",
+            "version": "1",
+            "contractVersion": CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+        });
+        call(&core, &link, "server.hello", hello).unwrap();
+
+        clock.set(t1);
+        assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t0));
+        let awake_before = {
+            let awake = super::super::lock(&core.awake);
+            crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+        };
+        assert!(!awake_before);
+
+        let done = lookup(&core, &link, 3, false).await.unwrap();
+        assert_eq!(done["discs"][0]["outcome"], "replied");
+        assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t1));
+        let awake_after = {
+            let awake = super::super::lock(&core.awake);
+            crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+        };
+        assert!(awake_after);
+    }
+
+    #[test]
+    fn revoking_a_linked_session_while_lookup_is_queued_refuses_without_activity_or_catalogue_call()
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let catalogue = Arc::new(Recorded::default());
+            catalogue
+                .replies
+                .lock()
+                .unwrap()
+                .insert(DISC.to_owned(), (200, REPLY.to_owned()));
+            let t0 = 1_700_000_000_000;
+            let t1 = t0 + 10_000;
+            let clock = Arc::new(SetClock::at(t0));
+            let (core, _scratch, owner) =
+                hub_with_clock(Some(Arc::clone(&catalogue)), clock.clone());
+            switch(&core, &owner, 2, true);
+
+            let peer = ritornel_contract::Id::from_bytes([0x6b; 16]);
+            let link = core.open_link(peer, SessionGrant::OWNER).unwrap();
+            let hello = json!({
+                "name": "satellite",
+                "kind": "server",
+                "version": "1",
+                "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+            });
+            call(&core, &link, "server.hello", hello).unwrap();
+
+            clock.set(t1);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            started_rx.await.unwrap();
+
+            let fut = lookup(&core, &link, 3, false);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("lookup should wait behind the occupied blocking pool"),
+                _ = tokio::task::yield_now() => {}
+            }
+
+            link.close();
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+                .await
+                .expect("lookup should finish once blocking thread is released")
+                .unwrap_err();
+            assert_eq!(err.0, ErrorCode::Unavailable);
+            assert!(catalogue.asked.lock().unwrap().is_empty());
+            assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t0));
+            let awake_after = {
+                let awake = super::super::lock(&core.awake);
+                crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+            };
+            assert!(!awake_after);
+            let summary = call(&core, &owner, "corrections.summary", json!({})).unwrap();
+            assert_eq!(summary["open"].as_u64(), Some(0));
+        });
+    }
+
+    #[tokio::test]
+    async fn a_disc_asked_about_is_proposed_and_previewed_and_the_preview_writes_nothing() {
         let catalogue = Arc::new(Recorded::default());
         catalogue
             .replies
@@ -1102,7 +1352,7 @@ mod tests {
             (Some(0), Some(false))
         );
         switch(&core, &session, 2, true);
-        lookup(&core, &session, 3, false).unwrap();
+        lookup(&core, &session, 3, false).await.unwrap();
         let summary = call(&core, &session, "corrections.summary", json!({})).unwrap();
         assert_eq!(
             (summary["open"].as_u64(), summary["lookups"].as_bool()),
@@ -1149,8 +1399,8 @@ mod tests {
         assert_eq!(unknown.unwrap_err().0, ErrorCode::NotFound);
     }
 
-    #[test]
-    fn a_yes_is_kept_refused_when_stale_listed_and_undone() {
+    #[tokio::test]
+    async fn a_yes_is_kept_refused_when_stale_listed_and_undone() {
         let catalogue = Arc::new(Recorded::default());
         catalogue
             .replies
@@ -1159,7 +1409,7 @@ mod tests {
             .insert(DISC.to_owned(), (200, REPLY.to_owned()));
         let (core, _scratch, session) = hub(Some(catalogue));
         switch(&core, &session, 2, true);
-        lookup(&core, &session, 3, false).unwrap();
+        lookup(&core, &session, 3, false).await.unwrap();
         let list = call(&core, &session, "corrections.list", json!({})).unwrap();
         let proposal = list["proposals"][0].clone();
         let answer = |fingerprint: &serde_json::Value, byte: u8| {
@@ -1198,8 +1448,8 @@ mod tests {
         assert_eq!(list["proposals"][0]["proposalId"], proposal["proposalId"]);
     }
 
-    #[test]
-    fn a_yes_waits_for_a_scan_that_is_running() {
+    #[tokio::test]
+    async fn a_yes_waits_for_a_scan_that_is_running() {
         let catalogue = Arc::new(Recorded::default());
         catalogue
             .replies
@@ -1208,7 +1458,7 @@ mod tests {
             .insert(DISC.to_owned(), (200, REPLY.to_owned()));
         let (core, _scratch, session) = hub(Some(catalogue));
         switch(&core, &session, 2, true);
-        lookup(&core, &session, 3, false).unwrap();
+        lookup(&core, &session, 3, false).await.unwrap();
         let list = call(&core, &session, "corrections.list", json!({})).unwrap();
         let proposal = list["proposals"][0].clone();
         let answer = |byte: u8| {

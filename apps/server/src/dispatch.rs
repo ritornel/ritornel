@@ -132,7 +132,7 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// What became of a frame a transport handed over.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Received {
-    /// A request to answer on a blocking thread with [`Core::dispatch_request`].
+    /// A request to answer with [`Core::dispatch_request_async`].
     Request(Request),
     /// Handled already: a reply to a hub call, a notification, or a
     /// malformed frame whose error response was queued.
@@ -304,7 +304,7 @@ pub(crate) struct Core {
     rotating: Mutex<()>,
     /// Held by a lookup from its receipt's check to its commit, so that no
     /// two lookups ask the same thing at once.
-    lookup: Mutex<()>,
+    lookup: tokio::sync::Mutex<()>,
     /// Held by a yes, an undo or a keep-apart from its check that no scan
     /// runs to the end of its write, and by the job worker while it claims
     /// a job, so that no scan is claimed between the two.
@@ -491,7 +491,7 @@ impl Core {
             lastfm: std::sync::OnceLock::new(),
             staging,
             catalogue: std::sync::OnceLock::new(),
-            lookup: Mutex::new(()),
+            lookup: tokio::sync::Mutex::new(()),
             answering: Mutex::new(()),
             watch: std::sync::OnceLock::new(),
             backups: std::sync::OnceLock::new(),
@@ -529,7 +529,7 @@ impl Core {
     }
 
     /// The runtime the server runs on.
-    #[cfg(feature = "portable-sync")]
+    #[cfg(any(feature = "portable-sync", feature = "lastfm"))]
     pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
     }
@@ -1207,8 +1207,8 @@ impl Core {
     /// it on its own codec, so an oversized message is never buffered.
     ///
     /// Malformed frames, notifications and replies to hub calls are handled
-    /// immediately; requests are returned to be answered on a blocking thread
-    /// with [`Self::dispatch_request`].
+    /// immediately; requests are returned to be answered with
+    /// [`Self::dispatch_request_async`].
     pub(crate) fn receive(&self, session: &Session, text: &str) -> Received {
         if text.len() > MAX_MESSAGE_BYTES {
             debug!(
@@ -1236,56 +1236,169 @@ impl Core {
     /// response frame.
     pub(crate) fn dispatch_request(&self, session: &Session, request: Request) -> Frame {
         let outcome = self.call(session, &request.method, request.params);
+        Self::finish_request(session, request.id, outcome)
+    }
+
+    /// Maps a [`MethodId`] to the subset of RPC methods dispatched natively
+    /// async in [`Core::dispatch_request_async`].
+    fn async_method(method: MethodId) -> Option<AsyncMethod> {
+        match method {
+            MethodId::CorrectionsLookup => Some(AsyncMethod::CorrectionsLookup),
+            MethodId::LastfmSignInStart => Some(AsyncMethod::LastfmSignInStart),
+            MethodId::LastfmSignInFinish => Some(AsyncMethod::LastfmSignInFinish),
+            MethodId::LastfmSignOut => Some(AsyncMethod::LastfmSignOut),
+            MethodId::LastfmSetScrobbling => Some(AsyncMethod::LastfmSetScrobbling),
+            _ => None,
+        }
+    }
+
+    /// Answers one decoded request asynchronously.
+    ///
+    /// Local hub execution of outbound HTTP and session-turn methods
+    /// (`corrections.lookup` and the session-mutating Last.fm calls) runs
+    /// natively async so network I/O, DNS resolution, and the scrobbler's turn
+    /// lock do not occupy a blocking pool thread; satellite `Forward` routes
+    /// and every other method run on Tokio's blocking pool.
+    pub(crate) async fn dispatch_request_async(
+        core: Arc<Core>,
+        session: Arc<Session>,
+        request: Request,
+    ) -> Frame {
+        if let Some(async_method) =
+            MethodId::from_name(&request.method).and_then(Self::async_method)
+        {
+            let outcome = core
+                .dispatch_async_method(&session, &request.method, async_method, request.params)
+                .await;
+            return Self::finish_request(&session, request.id, outcome);
+        }
+        let id = request.id.clone();
+        match tokio::task::spawn_blocking(move || core.dispatch_request(&session, request)).await {
+            Ok(frame) => frame,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(_) => Frame::Response(Response {
+                id: Some(id),
+                outcome: Err(RpcError::new(
+                    ErrorCode::Unavailable,
+                    "the server is stopping",
+                )),
+            }),
+        }
+    }
+
+    /// Runs a blocking store, parsing, or satellite-forwarding closure off
+    /// async workers, propagating any panic so the transport ends the caller's
+    /// session as required.
+    pub(super) async fn blocking_rpc<T: Send + 'static>(
+        work: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
+    ) -> Result<T, RpcError> {
+        match tokio::task::spawn_blocking(work).await {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(_) => Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the server is stopping",
+            )),
+        }
+    }
+
+    fn finish_request(
+        session: &Session,
+        id: ritornel_contract::RequestId,
+        outcome: Result<Value, RpcError>,
+    ) -> Frame {
         if let Err(failed) = &outcome
             && failed.kind() == ErrorCode::Internal
         {
             error!(session = session.id(), error = %failed.message, "a call failed");
         }
         Frame::Response(Response {
-            id: Some(request.id),
+            id: Some(id),
             outcome,
         })
     }
 
-    /// Answers one decoded frame from a session.
-    ///
-    /// It may read the disk and the database and so may wait. A transport
-    /// runs it where waiting is allowed, never on an async worker.
-    #[cfg(test)]
-    pub(crate) fn dispatch(&self, session: &Session, frame: Frame) -> Option<Frame> {
-        match frame {
-            Frame::Request(request) => Some(self.dispatch_request(session, request)),
-            Frame::Response(response) => {
-                session.answered(response);
-                None
-            }
-            Frame::Notification(_) => None,
-        }
-    }
-
-    fn call(
-        &self,
-        session: &Session,
+    async fn dispatch_async_method(
+        self: &Arc<Core>,
+        session: &Arc<Session>,
         method: &str,
+        async_method: AsyncMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        #[cfg(feature = "media-session")]
-        let plays = media_target::plays_on(method, params.as_ref());
-        let answer = self.call_with_known_tracks(session, method, params, false)?;
-        #[cfg(feature = "media-session")]
-        if let Some(player) = plays {
-            self.media_follows_play(session, player);
+        // For linked callers, authorize and record activity in the same
+        // blocking closure so a link revoked while queued cannot record
+        // activity or proceed to outbound work.
+        let (method_id, params) = if let Some(peer) = session.peer() {
+            let (core, session, method) =
+                (Arc::clone(self), Arc::clone(session), method.to_owned());
+            Self::blocking_rpc(move || {
+                let method_id = core.check_call(&session, &method, params.as_ref())?;
+                core.note_peer_call(peer, method_id.info().name);
+                Ok((method_id, params))
+            })
+            .await?
+        } else {
+            (self.check_call(session, method, params.as_ref())?, params)
+        };
+        if let Some(uplink) = self.uplink() {
+            match method_id.info().on_satellite {
+                OnSatellite::Local => {}
+                OnSatellite::Forward => {
+                    let (core, session, method) =
+                        (Arc::clone(self), Arc::clone(session), method.to_owned());
+                    return Self::blocking_rpc(move || {
+                        core.forward_session(&uplink, &session, &method, params)
+                    })
+                    .await;
+                }
+                OnSatellite::Refused(what) => {
+                    return Err(
+                        RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
+                            .with_detail("reason", "on_the_hub"),
+                    );
+                }
+            }
         }
-        Ok(answer)
+        match async_method {
+            AsyncMethod::CorrectionsLookup => {
+                run_async::<methods::CorrectionsLookup, _>(params, |params| {
+                    self.corrections_lookup_async(session, params)
+                })
+                .await
+            }
+            AsyncMethod::LastfmSignInStart => {
+                run_async::<methods::LastfmSignInStart, _>(params, |_| {
+                    self.lastfm_sign_in_start_async()
+                })
+                .await
+            }
+            AsyncMethod::LastfmSignInFinish => {
+                run_async::<methods::LastfmSignInFinish, _>(params, |params| {
+                    self.lastfm_sign_in_finish_async(session, params)
+                })
+                .await
+            }
+            AsyncMethod::LastfmSignOut => {
+                run_async::<methods::LastfmSignOut, _>(params, |params| {
+                    self.lastfm_sign_out_async(params)
+                })
+                .await
+            }
+            AsyncMethod::LastfmSetScrobbling => {
+                run_async::<methods::LastfmSetScrobbling, _>(params, |params| {
+                    self.lastfm_set_scrobbling_async(params)
+                })
+                .await
+            }
+        }
     }
 
-    fn call_with_known_tracks(
+    fn check_call(
         &self,
         session: &Session,
         method: &str,
-        mut params: Option<Value>,
-        tracks_known: bool,
-    ) -> Result<Value, RpcError> {
+        params: Option<&Value>,
+    ) -> Result<MethodId, RpcError> {
         let Some(method_id) = MethodId::from_name(method) else {
             return Err(RpcError::new(
                 ErrorCode::Unsupported,
@@ -1327,18 +1440,68 @@ impl Core {
         // A satellite's link carries only what a satellite sends, whatever
         // its permissions. Checked before anything it asks is acted on, or
         // keeps this hub awake.
-        if session.peer().is_some() && !link::from_a_link(row, params.as_ref()) {
+        if session.peer().is_some() && !link::from_a_link(row, params) {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
                 format!("{} is not a call a satellite's link carries", row.name),
             ));
         }
-        // What a linked server asks keeps this hub awake for a while.
-        if let Some(peer) = session.peer() {
-            self.peer_seen(peer);
-            if crate::awake::is_activity(row.name) {
-                self.linked_server_called(peer);
+        Ok(method_id)
+    }
+
+    /// Records linked-peer activity and keeps the hub awake when the call
+    /// counts as activity. Must run off async workers because the `awake`
+    /// mutex can spawn the OS wake helper or wait behind a SQLite read.
+    fn note_peer_call(&self, peer: Id, method_name: &str) {
+        self.peer_seen(peer);
+        if crate::awake::is_activity(method_name) {
+            self.linked_server_called(peer);
+        }
+    }
+
+    /// Answers one decoded frame from a session.
+    ///
+    /// It may read the disk and the database and so may wait. A transport
+    /// runs it where waiting is allowed, never on an async worker.
+    #[cfg(test)]
+    pub(crate) fn dispatch(&self, session: &Session, frame: Frame) -> Option<Frame> {
+        match frame {
+            Frame::Request(request) => Some(self.dispatch_request(session, request)),
+            Frame::Response(response) => {
+                session.answered(response);
+                None
             }
+            Frame::Notification(_) => None,
+        }
+    }
+
+    fn call(
+        &self,
+        session: &Session,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        #[cfg(feature = "media-session")]
+        let plays = media_target::plays_on(method, params.as_ref());
+        let answer = self.call_with_known_tracks(session, method, params, false)?;
+        #[cfg(feature = "media-session")]
+        if let Some(player) = plays {
+            self.media_follows_play(session, player);
+        }
+        Ok(answer)
+    }
+
+    fn call_with_known_tracks(
+        &self,
+        session: &Session,
+        method: &str,
+        mut params: Option<Value>,
+        tracks_known: bool,
+    ) -> Result<Value, RpcError> {
+        let method_id = self.check_call(session, method, params.as_ref())?;
+        let row = method_id.info();
+        if let Some(peer) = session.peer() {
+            self.note_peer_call(peer, row.name);
         }
         // Route diagnostic calls targeting a linked satellite before taking the stores.
         if matches!(
@@ -1416,11 +1579,15 @@ impl Core {
             None => Ok(Arc::clone(&self.own)),
         };
         match method_id {
-            // Calls that do not acquire the stores lock (network/disk walks,
-            // session subscriptions, or cross-player coordination).
-            MethodId::CorrectionsLookup => run::<methods::CorrectionsLookup>(params, |params| {
-                self.corrections_lookup(session, &params)
-            }),
+            // Calls handled natively async in `dispatch_request_async`.
+            MethodId::CorrectionsLookup
+            | MethodId::LastfmSignInStart
+            | MethodId::LastfmSignInFinish
+            | MethodId::LastfmSignOut
+            | MethodId::LastfmSetScrobbling => Err(RpcError::new(
+                ErrorCode::Internal,
+                "async RPC method requires dispatch_request_async",
+            )),
             MethodId::LinkHandoff => Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "only the verified hub can hand off a queue",
@@ -1904,31 +2071,11 @@ impl Core {
                     self.lastfm_status(stores)
                 })
             }
-            MethodId::LastfmSignInStart => {
-                self.run_stored::<methods::LastfmSignInStart>(external, params, |_, _| {
-                    self.lastfm_sign_in_start()
-                })
-            }
-            MethodId::LastfmSignInFinish => self.run_stored::<methods::LastfmSignInFinish>(
-                external,
-                params,
-                |stores, params| self.lastfm_sign_in_finish(stores, session, &params),
-            ),
-            MethodId::LastfmSignOut => {
-                self.run_stored::<methods::LastfmSignOut>(external, params, |stores, params| {
-                    self.lastfm_sign_out(stores, &params)
-                })
-            }
             MethodId::LastfmSync => {
                 self.run_stored::<methods::LastfmSync>(external, params, |stores, params| {
                     self.lastfm_sync(stores, session, &params, show_paths)
                 })
             }
-            MethodId::LastfmSetScrobbling => self.run_stored::<methods::LastfmSetScrobbling>(
-                external,
-                params,
-                |stores, params| self.lastfm_set_scrobbling(stores, &params),
-            ),
             MethodId::ImportsStage => {
                 self.run_stored::<methods::ImportsStage>(external, params, |stores, params| {
                     self.imports_stage(stores, &params)
@@ -2435,6 +2582,30 @@ fn run<M: Method>(
     handler: impl FnOnce(M::Params) -> Result<M::Result, RpcError>,
 ) -> Result<Value, RpcError> {
     serde_json::to_value(handler(read_params::<M>(params)?)?).map_err(|error| {
+        RpcError::new(
+            ErrorCode::Internal,
+            format!("the result of {} could not be written: {error}", M::NAME),
+        )
+    })
+}
+
+#[derive(Clone, Copy)]
+enum AsyncMethod {
+    CorrectionsLookup,
+    LastfmSignInStart,
+    LastfmSignInFinish,
+    LastfmSignOut,
+    LastfmSetScrobbling,
+}
+
+async fn run_async<M: Method, Fut>(
+    params: Option<Value>,
+    handler: impl FnOnce(M::Params) -> Fut,
+) -> Result<Value, RpcError>
+where
+    Fut: std::future::Future<Output = Result<M::Result, RpcError>>,
+{
+    serde_json::to_value(handler(read_params::<M>(params)?).await?).map_err(|error| {
         RpcError::new(
             ErrorCode::Internal,
             format!("the result of {} could not be written: {error}", M::NAME),
@@ -3730,13 +3901,30 @@ mod tests {
         assert_eq!(last["state"], newest);
     }
 
-    #[test]
-    fn every_method_in_the_table_has_a_handler() {
+    #[tokio::test]
+    async fn every_method_in_the_table_has_a_handler() {
         let (core, _scratch) = core();
+        let core = Arc::new(core);
         with_player(&core);
         let session = greeted(&core, SessionGrant::OWNER);
         for method in METHODS {
-            let outcome = call(&core, &session, method.name, None);
+            let request = Request {
+                id: RequestId::Number(1),
+                method: method.name.to_owned(),
+                params: None,
+            };
+            let Frame::Response(response) =
+                Core::dispatch_request_async(Arc::clone(&core), Arc::clone(&session), request)
+                    .await
+            else {
+                panic!("a request gets a response");
+            };
+            let outcome = response.outcome.map_err(|error| {
+                (
+                    error.data.code,
+                    serde_json::to_value(&error.data.details).unwrap(),
+                )
+            });
             // Answered, with the reason there is nothing to answer with.
             if method.name.starts_with("devices.")
                 && matches!(&outcome, Err((ErrorCode::Unsupported, details))

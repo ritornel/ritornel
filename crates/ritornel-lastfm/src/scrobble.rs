@@ -142,7 +142,11 @@ fn matches_play(outcome: &scrobl::model::Outcome, play: &ToScrobble) -> bool {
 impl Lastfm {
     /// Tells Last.fm that the account whose session this is is playing
     /// `playing` now, once.
-    pub fn now_playing(&self, session: &SessionKey, playing: &Playing) -> Result<(), NotShown> {
+    pub async fn now_playing(
+        &self,
+        session: &SessionKey,
+        playing: &Playing,
+    ) -> Result<(), NotShown> {
         let writer = self.writer.with_session(session.clone());
         let mut query = writer.now_playing(&playing.artist, &playing.title);
         if let Some(album) = &playing.album {
@@ -157,7 +161,7 @@ impl Lastfm {
         if let Some(ms) = playing.duration_ms.and_then(|ms| u64::try_from(ms).ok()) {
             query = query.duration(Duration::from_millis(ms));
         }
-        match self.block(query.send()) {
+        match query.send().await {
             Ok(_) => Ok(()),
             Err(error)
                 if matches!(
@@ -174,7 +178,11 @@ impl Lastfm {
     /// Sends up to [`MAX_BATCH`] plays as the account whose session this
     /// is, once. Their times must differ: Last.fm's answer ties an outcome
     /// to a play by time alone.
-    pub fn scrobble(&self, session: &SessionKey, plays: &[ToScrobble]) -> Result<Sent, Unsent> {
+    pub async fn scrobble(
+        &self,
+        session: &SessionKey,
+        plays: &[ToScrobble],
+    ) -> Result<Sent, Unsent> {
         let mut timestamps = std::collections::HashSet::new();
         if plays
             .iter()
@@ -186,7 +194,7 @@ impl Lastfm {
         }
         let writer = self.writer.with_session(session.clone());
         let batch: Vec<Play> = plays.iter().map(play).collect();
-        let report = match self.block(writer.scrobble(&batch).send()) {
+        let report = match writer.scrobble(&batch).send().await {
             Ok(report) => report.into_value(),
             Err(error) => {
                 let message = error.to_string();

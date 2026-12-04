@@ -3,26 +3,29 @@
 //! artist pictures without an import by hand. See "Watching" in
 //! docs/internals/identity.md.
 //!
-//! One thread watches every music root and picture folder through the
-//! system: FSEvents on macOS, inotify on Linux. Once a folder's changes
-//! settle it queues the ordinary scan job for a music root, which reads only
-//! what changed and writes nothing when nothing did, or has a picture folder
-//! imported again on a thread of its own. A timer rescans as well, for
-//! folders the system says nothing about, such as a network share, and for
+//! One async task watches every music root and picture folder through the
+//! system: FSEvents on macOS, inotify on Linux, and ReadDirectoryChangesW on
+//! Windows. Once a folder's changes settle it queues the ordinary scan job for
+//! a music root, which reads only what changed and writes nothing when nothing
+//! did, or runs a picture folder's re-import on Tokio's blocking pool so the
+//! watcher keeps hearing events and queueing scans. A timer rescans as well,
+//! for folders the system says nothing about, such as a network share, and for
 //! what changed while the hub was not running. Only the hub watches: it is
 //! the library's one writer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{AutoRun, AutoTrigger, Id, JobState, WatchState, WatchedKind};
 use ritornel_engine::folder_id;
-use tracing::{info, warn};
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{error, info, warn};
 
 use crate::dispatch::Core;
 
@@ -112,50 +115,67 @@ pub(crate) enum Signal {
     Wake,
 }
 
-/// Where signals are sent to the watching thread. A signal that finds the
+/// Where signals are sent to the watcher task. A signal that finds the
 /// channel full is dropped and noted, so that no sender ever waits on the
-/// thread and what waits for it stays bounded.
+/// task and what waits for it stays bounded.
 #[derive(Debug, Clone)]
 pub(crate) struct Signals {
-    sender: SyncSender<Signal>,
+    sender: Sender<Signal>,
     dropped: Arc<AtomicBool>,
 }
 
 impl Signals {
     fn new() -> (Self, Receiver<Signal>) {
-        let (sender, receiver) = mpsc::sync_channel(SIGNALS);
+        let (sender, receiver) = mpsc::channel(SIGNALS);
         let dropped = Arc::new(AtomicBool::new(false));
         (Self { sender, dropped }, receiver)
     }
 
     fn send(&self, signal: Signal) {
-        // The thread has gone only if the server is stopping.
+        // The task has gone only if the server is stopping.
         if let Err(TrySendError::Full(_)) = self.sender.try_send(signal) {
             self.dropped.store(true, Ordering::SeqCst);
-            // Should the thread have emptied the channel before the drop was
+            // Should the task have emptied the channel before the drop was
             // noted, this wakes it to take the note in.
             let _ = self.sender.try_send(Signal::Wake);
         }
     }
 }
 
-/// Takes in what reached the thread: the first signal, waiting up to `wait`
-/// for it, then those already there, no more than `most` in all ([`SIGNALS`]
-/// on the thread), so that a storm of changes never keeps the thread from
-/// acting on what it heard. Whether any signal was dropped since the last
+/// Takes in what reached the watcher task: the first signal, waiting up to
+/// `wait` for it, then those already there, no more than `most` in all
+/// ([`SIGNALS`] on the task), so that a storm of changes never keeps the task
+/// from acting on what it heard. Whether any signal was dropped since the last
 /// time comes with them. `None` once no one can send.
-fn receive(
-    receiver: &Receiver<Signal>,
+///
+/// Cancel-safe: the only suspension point is the initial `recv()`, after which
+/// buffered signals are drained synchronously.
+async fn receive(
+    receiver: &mut Receiver<Signal>,
     dropped: &AtomicBool,
     wait: Duration,
     most: usize,
 ) -> Option<(Vec<Signal>, bool)> {
-    let mut taken = match receiver.recv_timeout(wait) {
-        Ok(signal) => vec![signal],
-        Err(RecvTimeoutError::Timeout) => Vec::new(),
-        Err(RecvTimeoutError::Disconnected) => return None,
+    let first = if wait.is_zero() {
+        match receiver.try_recv() {
+            Ok(signal) => Some(signal),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => return None,
+        }
+    } else {
+        match tokio::time::timeout(wait, receiver.recv()).await {
+            Ok(Some(signal)) => Some(signal),
+            Ok(None) => return None,
+            Err(_) => None,
+        }
     };
-    taken.extend(receiver.try_iter().take(most.saturating_sub(taken.len())));
+    let mut taken: Vec<Signal> = first.into_iter().collect();
+    while taken.len() < most {
+        let Ok(signal) = receiver.try_recv() else {
+            break;
+        };
+        taken.push(signal);
+    }
     Some((taken, dropped.swap(false, Ordering::SeqCst)))
 }
 
@@ -907,6 +927,10 @@ pub(crate) struct Watching {
     /// The last scan claimed, and when, by the monotonic clock: before its
     /// walk. One worker runs scans, one at a time.
     claimed: Mutex<Option<(Id, i64)>>,
+    /// Incremented whenever watching is turned off, so a fast off/on toggle
+    /// between watcher passes still rotates the watch epoch and invalidates
+    /// earlier picture imports.
+    disabled_generation: AtomicU64,
 }
 
 impl Watching {
@@ -919,7 +943,16 @@ impl Watching {
             shown: Mutex::new((None, Vec::new())),
             began: Instant::now(),
             claimed: Mutex::new(None),
+            disabled_generation: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn note_disabled(&self) {
+        self.disabled_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn disabled_generation(&self) -> u64 {
+        self.disabled_generation.load(Ordering::SeqCst)
     }
 
     /// The monotonic clock's time, in milliseconds.
@@ -964,19 +997,23 @@ impl Watching {
     }
 }
 
-/// The thread that watches, and the one that imports picture folders for
-/// it.
+/// The async task that watches the hub's folders and dispatches picture
+/// folder imports off Tokio's async workers.
 #[derive(Debug)]
 pub(crate) struct Watcher {
     core: Arc<Core>,
-    stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    stop: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
 }
 
+const WATCHER_PANIC_STATUS: &str =
+    "the folder watcher stopped unexpectedly; restart the server to watch again";
+
 impl Watcher {
-    /// Starts the threads, on a run that watches.
-    pub(crate) fn start(core: Arc<Core>) -> std::io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
+    /// Starts the watcher task on the current Tokio runtime, on a run that
+    /// watches.
+    pub(crate) fn start(core: Arc<Core>) -> Self {
+        let (stop, stop_rx) = watch::channel(false);
         let receiver = core.watching().and_then(|watching| {
             watching
                 .receiver
@@ -985,52 +1022,31 @@ impl Watcher {
                 .take()
                 .filter(|_| watching.run.on)
         });
-        let mut threads = Vec::new();
-        if let Some(receiver) = receiver {
-            // An import can take a while: it runs on a thread of its own, so
-            // that the watcher goes on hearing changes and queuing scans.
-            let epoch = Arc::new(AtomicU64::new(0));
-            let (asks, asked) = mpsc::channel::<(ImportId, Folder, AutoTrigger)>();
-            let (done, imported) = mpsc::channel::<(Key, ImportId, Option<AutoRun>)>();
-            let (core_, stop_, epoch_) = (Arc::clone(&core), Arc::clone(&stop), Arc::clone(&epoch));
-            threads.push(
-                std::thread::Builder::new()
-                    .name("ritornel-pictures".to_owned())
-                    .spawn(move || import(&core_, &asked, &done, &epoch_, &stop_))?,
-            );
-            let lines = Lines {
-                signals: receiver,
-                asks,
-                imported,
-                epoch,
-            };
-            let (core_, stop_) = (Arc::clone(&core), Arc::clone(&stop));
-            threads.push(
-                std::thread::Builder::new()
-                    .name("ritornel-watch".to_owned())
-                    .spawn(move || watch(&core_, &lines, &stop_))?,
-            );
-        }
-        Ok(Self {
-            core,
-            stop,
-            threads,
-        })
+        let task = receiver.map(|receiver| {
+            let core = Arc::clone(&core);
+            tokio::spawn(async move { watch(core, receiver, stop_rx).await })
+        });
+        Self { core, stop, task }
     }
 
-    /// Stops the threads and waits for them: each ends after what it is
-    /// doing.
-    pub(crate) fn stop(mut self) {
+    /// Stops the watcher task and waits for it and any in-flight picture
+    /// import to finish.
+    pub(crate) async fn stop(mut self) {
         self.signal();
-        // The watcher first: once it has gone, nothing more is asked of the
-        // importer.
-        for thread in self.threads.drain(..).rev() {
-            let _ = thread.join();
+        if let Some(task) = self.task.take()
+            && let Err(error) = task.await
+            && error.is_panic()
+            && self
+                .core
+                .watching()
+                .is_none_or(|watching| watching.shown().0.as_deref() != Some(WATCHER_PANIC_STATUS))
+        {
+            error!(%error, "the folder watcher task panicked");
         }
     }
 
     fn signal(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.stop.send(true);
         self.core.wake_watch();
     }
 }
@@ -1039,43 +1055,6 @@ impl Drop for Watcher {
     fn drop(&mut self) {
         self.signal();
     }
-}
-
-/// Imports each picture folder the watcher asks for, and tells it when the
-/// import ends, until the watcher has gone.
-fn import(
-    core: &Core,
-    asked: &Receiver<(ImportId, Folder, AutoTrigger)>,
-    done: &Sender<(Key, ImportId, Option<AutoRun>)>,
-    epoch: &AtomicU64,
-    stop: &AtomicBool,
-) {
-    for (id, folder, trigger) in asked {
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        // Asked for before watching was turned off: the timer imports it
-        // when it is turned on again. The watcher is told all the same.
-        let run = (epoch.load(Ordering::SeqCst) == id.0 && core.watch_off().is_none())
-            .then(|| core.auto_import(&folder, trigger));
-        if done.send((folder.key(), id, run)).is_err() {
-            return;
-        }
-        core.wake_watch();
-    }
-}
-
-/// What the watching thread hears from and speaks to.
-struct Lines {
-    signals: Receiver<Signal>,
-    /// Imports for the importer.
-    asks: Sender<(ImportId, Folder, AutoTrigger)>,
-    /// Imports that have ended, or were not run.
-    imported: Receiver<(Key, ImportId, Option<AutoRun>)>,
-    /// Which watching session is current: bumped whenever watching stops or
-    /// starts, so queued imports and completions from an earlier session are
-    /// ignored.
-    epoch: Arc<AtomicU64>,
 }
 
 fn backend(run: &WatchRun, signals: Signals) -> Box<dyn Backend> {
@@ -1091,91 +1070,284 @@ fn backend(run: &WatchRun, signals: Signals) -> Box<dyn Backend> {
     }
 }
 
-fn watch(core: &Core, lines: &Lines, stop: &AtomicBool) {
-    let Some(watching) = core.watching() else {
-        return;
-    };
-    let mut state: Option<Watch> = None;
-    // The folders are read again when woken, and at least every minute.
-    let mut look = true;
-    let mut looked_ms = i64::MIN;
-    let now = || Now {
-        wall_ms: core.now_ms(),
-        mono_ms: watching.mono_ms(),
-    };
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        let at = now();
-        let wait = match core.watch_off() {
-            Some(why) => {
-                if state.take().is_some() {
-                    lines.epoch.fetch_add(1, Ordering::SeqCst);
-                    info!(why = %why, "stopped watching the library's folders");
-                }
-                watching.show(Some(why), Vec::new());
-                IDLE
-            }
-            None => {
-                let watch = state.get_or_insert_with(|| {
-                    info!("watching the library's folders");
-                    look = true;
-                    let epoch = lines.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                    let mut watch = Watch::in_epoch(
-                        backend(&watching.run, watching.signals.clone()),
-                        &watching.run,
-                        epoch,
-                    );
-                    watch.skip(core.data_dir());
-                    watch
-                });
-                for (key, id, run) in lines.imported.try_iter() {
-                    watch.imported(&key, id, run);
-                }
-                if look || at.mono_ms.saturating_sub(looked_ms) >= ms(IDLE) {
-                    if let Some(found) = core.watched_folders() {
-                        watch.refresh(found, at);
-                    }
-                    (look, looked_ms) = (false, at.mono_ms);
-                }
-                tick(core, watch, at);
-                for ask in watch.take_imports() {
-                    // The importer has gone only if the server is stopping.
-                    let _ = lines.asks.send(ask);
-                }
-                watching.show(None, watch.shown());
-                watch
-                    .next_wait(now().mono_ms)
-                    .map_or(IDLE, |wait| wait.min(IDLE))
-            }
+/// Mutable state carried across blocking watch passes.
+struct WatchPass {
+    state: Option<Watch>,
+    /// The folders are read again when woken, and at least every minute.
+    look: bool,
+    looked_ms: i64,
+    /// Last observed `Watching::disabled_generation`, so a fast off/on toggle
+    /// between passes tears down and rotates the epoch.
+    seen_disabled: u64,
+}
+
+type ImportAsk = (ImportId, Folder, AutoTrigger);
+type ImportDone = (Key, ImportId, Option<AutoRun>);
+
+struct ActiveImport {
+    key: Key,
+    id: ImportId,
+    trigger: AutoTrigger,
+    started_at: i64,
+    handle: JoinHandle<Option<AutoRun>>,
+}
+
+struct PassResult {
+    pass: WatchPass,
+    asks: Vec<ImportAsk>,
+    wait: Duration,
+}
+
+impl WatchPass {
+    fn apply(&mut self, core: &Core, batch: Vec<Signal>, overflowed: bool) -> bool {
+        let Some(watching) = core.watching() else {
+            return false;
         };
-        let Some((signals, dropped)) =
-            receive(&lines.signals, &watching.signals.dropped, wait, SIGNALS)
-        else {
-            return;
+        let at = Now {
+            wall_ms: core.now_ms(),
+            mono_ms: watching.mono_ms(),
         };
-        // Events that come while watching is off are dropped: the timer
-        // covers them when it is turned on again. Waking, or the system
-        // losing track, has the folders looked at again either way.
-        let at = now();
-        for signal in signals {
-            let again = match state.as_mut() {
+        // Events that come while watching is off are dropped: the timer covers
+        // them when it is turned on again. Waking, or the system losing track,
+        // has the folders looked at again either way.
+        for signal in batch {
+            self.look |= match self.state.as_mut() {
                 Some(watch) => watch.signal(signal, at),
                 None => matches!(signal, Signal::Wake | Signal::Lost(..)),
             };
-            look |= again;
         }
         // What the dropped signals said is not known: it may have been a wake
         // or that the system lost track, so the folders are looked at again
         // and, when watching is on, watched afresh and rescanned.
-        if dropped {
-            look = true;
-            if let Some(watch) = state.as_mut() {
+        if overflowed {
+            self.look = true;
+            if let Some(watch) = self.state.as_mut() {
                 let why = "too many changes came at once to hear each".to_owned();
-                look |= watch.signal(Signal::Lost(Vec::new(), why), at);
+                self.look |= watch.signal(Signal::Lost(Vec::new(), why), at);
             }
         }
+        true
+    }
+}
+
+/// Runs one blocking watch pass (store queries, filesystem checks, scan
+/// queueing, and status update) off Tokio's async workers.
+fn run_pass(
+    core: &Core,
+    mut pass: WatchPass,
+    finished: Vec<ImportDone>,
+    epoch: &AtomicU64,
+) -> PassResult {
+    let Some(watching) = core.watching() else {
+        return PassResult {
+            pass,
+            asks: Vec::new(),
+            wait: IDLE,
+        };
+    };
+    let now = || Now {
+        wall_ms: core.now_ms(),
+        mono_ms: watching.mono_ms(),
+    };
+    let disabled_gen = watching.disabled_generation();
+    if disabled_gen != pass.seen_disabled {
+        pass.seen_disabled = disabled_gen;
+        if pass.state.take().is_some() {
+            epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let at = now();
+    match core.watch_off() {
+        Some(why) => {
+            if pass.state.take().is_some() {
+                epoch.fetch_add(1, Ordering::SeqCst);
+                info!(why = %why, "stopped watching the library's folders");
+            }
+            watching.show(Some(why), Vec::new());
+            PassResult {
+                pass,
+                asks: Vec::new(),
+                wait: IDLE,
+            }
+        }
+        None => {
+            let watch = pass.state.get_or_insert_with(|| {
+                info!("watching the library's folders");
+                pass.look = true;
+                let epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut watch = Watch::in_epoch(
+                    backend(&watching.run, watching.signals.clone()),
+                    &watching.run,
+                    epoch,
+                );
+                watch.skip(core.data_dir());
+                watch
+            });
+            for (key, id, run) in finished {
+                watch.imported(&key, id, run);
+            }
+            if pass.look || at.mono_ms.saturating_sub(pass.looked_ms) >= ms(IDLE) {
+                if let Some(found) = core.watched_folders() {
+                    watch.refresh(found, at);
+                }
+                (pass.look, pass.looked_ms) = (false, at.mono_ms);
+            }
+            tick(core, watch, at);
+            let asks = watch.take_imports();
+            watching.show(None, watch.shown());
+            let wait = watch
+                .next_wait(now().mono_ms)
+                .map_or(IDLE, |wait| wait.min(IDLE));
+            PassResult { pass, asks, wait }
+        }
+    }
+}
+
+async fn next_import(
+    active: &mut Option<ActiveImport>,
+) -> Result<Option<AutoRun>, tokio::task::JoinError> {
+    match active {
+        Some(active) => (&mut active.handle).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn spawn_import(
+    core: Arc<Core>,
+    epoch: Arc<AtomicU64>,
+    stop: watch::Receiver<bool>,
+    expected_disabled: u64,
+    id: ImportId,
+    folder: Folder,
+    trigger: AutoTrigger,
+) -> ActiveImport {
+    let (key, started_at) = (folder.key(), core.now_ms());
+    let handle = tokio::task::spawn_blocking(move || {
+        (!*stop.borrow()
+            && epoch.load(Ordering::SeqCst) == id.0
+            && core
+                .watching()
+                .is_some_and(|w| w.disabled_generation() == expected_disabled)
+            && core.watch_off().is_none())
+        .then(|| core.auto_import(&folder, trigger))
+    });
+    ActiveImport {
+        key,
+        id,
+        trigger,
+        started_at,
+        handle,
+    }
+}
+
+async fn watch(core: Arc<Core>, mut signals: Receiver<Signal>, mut stop: watch::Receiver<bool>) {
+    let Some((dropped, seen_disabled)) = core
+        .watching()
+        .map(|w| (Arc::clone(&w.signals.dropped), w.disabled_generation()))
+    else {
+        return;
+    };
+    let epoch = Arc::new(AtomicU64::new(0));
+    let mut pass = WatchPass {
+        state: None,
+        look: true,
+        looked_ms: i64::MIN,
+        seen_disabled,
+    };
+    let mut pending_imports: VecDeque<ImportAsk> = VecDeque::new();
+    let mut finished_imports: Vec<ImportDone> = Vec::new();
+    let mut active_import: Option<ActiveImport> = None;
+
+    while !*stop.borrow() {
+        let (pass_core, pass_epoch, pass_done) = (
+            Arc::clone(&core),
+            Arc::clone(&epoch),
+            std::mem::take(&mut finished_imports),
+        );
+        let result = match tokio::task::spawn_blocking(move || {
+            run_pass(&pass_core, pass, pass_done, &pass_epoch)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if error.is_panic() {
+                    if let Some(watching) = core.watching() {
+                        watching.show(Some(WATCHER_PANIC_STATUS.to_owned()), Vec::new());
+                    }
+                    error!(%error, "the folder watcher pass panicked");
+                }
+                if let Some(active) = active_import {
+                    let _ = active.handle.await;
+                }
+                if error.is_panic() {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+                return;
+            }
+        };
+        pass = result.pass;
+        if *stop.borrow() {
+            break;
+        }
+
+        if pass.state.is_none() {
+            pending_imports.clear();
+        } else {
+            pending_imports.extend(result.asks);
+            let current_epoch = epoch.load(Ordering::SeqCst);
+            let expected_disabled = pass.seen_disabled;
+            while active_import.is_none() {
+                let Some((id, folder, trigger)) = pending_imports.pop_front() else {
+                    break;
+                };
+                if id.0 != current_epoch {
+                    continue;
+                }
+                active_import = Some(spawn_import(
+                    Arc::clone(&core),
+                    Arc::clone(&epoch),
+                    stop.clone(),
+                    expected_disabled,
+                    id,
+                    folder,
+                    trigger,
+                ));
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => break,
+            done = next_import(&mut active_import), if active_import.is_some() => {
+                if let Some(active) = active_import.take() {
+                    let run = match done {
+                        Ok(run) => run,
+                        Err(error) => {
+                            warn!(root = %active.key.0, %error, "a picture folder import task failed");
+                            Some(imported(active.trigger, active.started_at, core.now_ms(), false))
+                        }
+                    };
+                    finished_imports.push((active.key, active.id, run));
+                }
+                pass.look = true;
+            }
+            batch = receive(&mut signals, &dropped, result.wait, SIGNALS) => match batch {
+                Some((batch, overflowed)) => {
+                    if !pass.apply(&core, batch, overflowed) {
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+
+    if let Some(state) = pass.state {
+        let _ = tokio::task::spawn_blocking(move || drop(state)).await;
+    }
+    if let Some(active) = active_import {
+        let _ = active.handle.await;
     }
 }
 

@@ -854,20 +854,33 @@ fn a_folder_above_a_root_lost_or_changed_among_other_paths_rescans_it() {
     assert!(jobs[2].params_json.contains(r#""trigger":"change""#));
 }
 
-#[test]
-fn a_storm_of_signals_is_taken_in_bounded_batches_and_what_overflows_is_noted() {
-    let (signals, receiver) = Signals::new();
+#[tokio::test]
+async fn a_storm_of_signals_is_taken_in_bounded_batches_and_what_overflows_is_noted() {
+    let (signals, mut receiver) = Signals::new();
     for _ in 0..SIGNALS + 10 {
         signals.send(Signal::Wake);
     }
     // No more than asked for at once, however many wait. What was dropped
     // is said once.
-    let (taken, dropped) = receive(&receiver, &signals.dropped, Duration::ZERO, 100).unwrap();
+    let (taken, dropped) = receive(&mut receiver, &signals.dropped, Duration::ZERO, 100)
+        .await
+        .unwrap();
     assert_eq!((taken.len(), dropped), (100, true));
-    let (taken, dropped) = receive(&receiver, &signals.dropped, Duration::ZERO, SIGNALS).unwrap();
+    let (taken, dropped) = receive(&mut receiver, &signals.dropped, Duration::ZERO, SIGNALS)
+        .await
+        .unwrap();
     assert_eq!((taken.len(), dropped), (SIGNALS - 100, false));
     drop(signals);
-    assert!(receive(&receiver, &AtomicBool::new(false), Duration::ZERO, SIGNALS).is_none());
+    assert!(
+        receive(
+            &mut receiver,
+            &AtomicBool::new(false),
+            Duration::ZERO,
+            SIGNALS
+        )
+        .await
+        .is_none()
+    );
 
     // What the dropped signals said is not known, so it is taken as the
     // system losing track anywhere: every folder is watched afresh and
@@ -1555,4 +1568,128 @@ mod running {
         .await
         .unwrap();
     }
+}
+
+#[test]
+fn fast_off_on_watching_toggle_between_passes_rotates_epoch_and_discards_old_import() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{WatchPass, run_pass};
+
+    let mut rig = Rig::new();
+    let pictures = rig.scratch.path().join("pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    std::fs::write(
+        pictures.join("index.json"),
+        r#"{"format": 1, "artists": []}"#,
+    )
+    .unwrap();
+    let mut import = rig.key();
+    import["name"] = json!("pictures");
+    import["path"] = json!(pictures.to_str().unwrap());
+    rig.call("artists.importPictures", import);
+
+    let epoch = AtomicU64::new(0);
+    let pass = WatchPass {
+        state: None,
+        look: true,
+        looked_ms: i64::MIN,
+        seen_disabled: rig.core.watching().unwrap().disabled_generation(),
+    };
+    let first = run_pass(&rig.core, pass, Vec::new(), &epoch);
+    assert_eq!(epoch.load(Ordering::SeqCst), 1);
+    assert_eq!(first.asks.len(), 1);
+    let (old_id, old_folder, _) = first.asks[0].clone();
+    assert_eq!(old_id.0, 1);
+
+    // Toggle watching OFF then immediately ON between two watcher passes.
+    rig.core
+        .with_stores(|stores| {
+            rig.core.set_watching(stores, false).unwrap();
+            rig.core.set_watching(stores, true).unwrap();
+        })
+        .unwrap();
+
+    let stale_run = super::imported(AutoTrigger::Start, T0, T0 + 10, true);
+    let second = run_pass(
+        &rig.core,
+        first.pass,
+        vec![(old_folder.key(), old_id, Some(stale_run))],
+        &epoch,
+    );
+    // The epoch rotated past the off/on toggle and discarded the stale run.
+    assert!(epoch.load(Ordering::SeqCst) > old_id.0);
+    assert_eq!(second.asks.len(), 1);
+    assert_eq!(second.asks[0].0.0, epoch.load(Ordering::SeqCst));
+    let (_, shown) = rig.core.watching().unwrap().shown();
+    let pic = shown
+        .iter()
+        .find(|f| f.kind == WatchedKind::Pictures)
+        .unwrap();
+    assert_eq!(pic.imported, None);
+}
+
+#[test]
+fn queued_picture_import_does_not_start_after_watcher_stop() {
+    use std::sync::atomic::AtomicU64;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut rig = Rig::new();
+        let pictures = rig.scratch.path().join("pictures");
+        std::fs::create_dir_all(pictures.join(MOSS_ARCADE)).unwrap();
+        std::fs::write(
+            pictures.join("index.json"),
+            format!(
+                r#"{{"format": 1, "artists": [{{"mbid": "{MOSS_ARCADE}", "file": "{MOSS_ARCADE}/portrait.png"}}]}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(pictures.join(MOSS_ARCADE).join("portrait.png"), PNG).unwrap();
+        let mut import = rig.key();
+        import["name"] = json!("pictures");
+        import["path"] = json!(pictures.to_str().unwrap());
+        rig.call("artists.importPictures", import);
+
+        let core = Arc::new(rig.core);
+        let expected_disabled = core.watching().unwrap().disabled_generation();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        // Hold the runtime's single blocking thread so the spawned import
+        // closure sits queued in the blocking pool when shutdown is signalled.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.await.unwrap();
+
+        let active = super::spawn_import(
+            Arc::clone(&core),
+            Arc::clone(&epoch),
+            stop_rx,
+            expected_disabled,
+            (1, 1),
+            Folder {
+                name: "pictures".to_owned(),
+                path: pictures,
+                source: None,
+            },
+            AutoTrigger::Change,
+        );
+        // Signal watcher shutdown before the queued import starts executing.
+        let _ = stop_tx.send(true);
+        let _ = release_tx.send(());
+        blocker.await.unwrap();
+
+        // The queued closure observes stop and skips running `auto_import`.
+        assert_eq!(active.handle.await.unwrap(), None);
+    });
 }
