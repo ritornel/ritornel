@@ -2024,11 +2024,15 @@ impl DeviceSession for ZuneSession {
             };
 
             let send_res = if expected_bytes == 0 {
-                // EOF and empty digest were already verified in preflight;
-                // finish the zero-length SendObject without reading the source again.
-                self.transport.send_object_bytes(&[]).map(|()| {
-                    progress.written(0);
-                })
+                if progress.cancelled() {
+                    Err(DeviceError::Cancelled)
+                } else {
+                    // EOF and empty digest were already verified in preflight;
+                    // finish the zero-length SendObject without reading the source again.
+                    self.transport.send_object_bytes(&[]).map(|()| {
+                        progress.written(0);
+                    })
+                }
             } else {
                 self.transport.send_object_stream(
                     put.reader,

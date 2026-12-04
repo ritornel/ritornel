@@ -183,12 +183,13 @@ pub(crate) fn probe_eof(reader: &mut dyn Read, progress: &dyn Progress) -> Resul
     }
 }
 
-/// `Send + Unpin` chunk stream fed incrementally from the calling thread so
+/// `Send + Unpin` chunk stream fed on demand from the calling thread so
 /// synchronous [`Read`] sources stream directly to USB in O(1) memory while
-/// keeping cancellation observable until the transport takes each chunk.
+/// checking live cancellation whenever the transport requests a chunk.
 pub(crate) struct UploadStream {
     rx: mpsc::Receiver<std::result::Result<Bytes, io::Error>>,
     sent: Arc<AtomicU64>,
+    want_chunk: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     aborted: Arc<AtomicBool>,
 }
@@ -210,6 +211,10 @@ impl Stream for UploadStream {
             Poll::Ready(Some(Ok(chunk))) => {
                 self.sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Pending => {
+                self.want_chunk.store(true, Ordering::Relaxed);
+                Poll::Pending
             }
             other => other,
         }
@@ -289,11 +294,13 @@ where
 
     let (tx, rx) = mpsc::channel(0);
     let sent = Arc::new(AtomicU64::new(0));
+    let want_chunk = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(progress.cancelled()));
     let aborted = Arc::new(AtomicBool::new(false));
     let stream = UploadStream {
         rx,
         sent: Arc::clone(&sent),
+        want_chunk: Arc::clone(&want_chunk),
         cancelled: Arc::clone(&cancelled),
         aborted: Arc::clone(&aborted),
     };
@@ -330,8 +337,14 @@ where
             let Some(sender) = tx.as_mut() else {
                 return Poll::Pending;
             };
+            if !want_chunk.swap(false, Ordering::Relaxed) {
+                return Poll::Pending;
+            }
             match sender.poll_ready(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    want_chunk.store(true, Ordering::Relaxed);
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(_)) => {
                     tx = None;
                     continue;
@@ -1530,8 +1543,8 @@ mod tests {
                 .await;
                 assert_eq!(
                     read_sink.load(Ordering::Relaxed),
-                    UPLOAD_CHUNK_BYTES as u64,
-                    "producer must park after queuing one chunk while sink is busy"
+                    0,
+                    "producer must not read ahead before sink requests a chunk"
                 );
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk.map_err(DeviceError::Io)?;
@@ -1541,6 +1554,7 @@ mod tests {
                         lead_sink.fetch_max(lead, Ordering::Relaxed);
                     })
                     .await;
+                    assert_eq!(read_sink.load(Ordering::Relaxed), consumed);
                     received_sink.lock().unwrap().extend_from_slice(&chunk);
                 }
                 Ok::<(), DeviceError>(())
@@ -1588,11 +1602,13 @@ mod tests {
             move |mut stream| async move {
                 let first = stream.next().await.unwrap().map_err(DeviceError::Io)?;
                 received_sink.fetch_add(first.len() as u64, Ordering::Relaxed);
-                // Keep the sink busy until the producer has queued the final
-                // chunk and dropped tx, then cancel before polling it.
+                // Cancel on pause_sink's final poll, immediately before polling
+                // stream.next().await in the very same transport poll: demand-driven
+                // chunk production must observe live cancellation before reading or
+                // yielding the final chunk.
                 pause_sink(3, |remaining| {
-                    if remaining == 1 {
-                        assert_eq!(read_sink.load(Ordering::Relaxed), expected_len);
+                    assert_eq!(read_sink.load(Ordering::Relaxed), UPLOAD_CHUNK_BYTES as u64);
+                    if remaining == 0 {
                         cancel_sink.store(true, Ordering::Relaxed);
                     }
                 })
@@ -1609,6 +1625,10 @@ mod tests {
 
         assert!(matches!(err, DeviceError::Cancelled));
         assert_eq!(received.load(Ordering::Relaxed), UPLOAD_CHUNK_BYTES as u64);
+        assert_eq!(
+            read_bytes.load(Ordering::Relaxed),
+            UPLOAD_CHUNK_BYTES as u64
+        );
     }
 
     #[test]

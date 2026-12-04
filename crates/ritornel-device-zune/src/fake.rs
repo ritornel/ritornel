@@ -3522,6 +3522,77 @@ fn put_replaces_empty_object_without_reading_past_verified_eof() {
 }
 
 #[test]
+fn put_empty_replacement_cancels_before_deleting_original() {
+    struct CancelOnceNewHandleExists {
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl Progress for CancelOnceNewHandleExists {
+        fn cancelled(&self) -> bool {
+            self.state
+                .lock()
+                .unwrap()
+                .objects
+                .values()
+                .filter(|o| o.format == FMT_MP3)
+                .count()
+                >= 2
+        }
+
+        fn written(&self, _bytes: u64) {}
+    }
+
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut session = open_fake(Arc::clone(&state));
+    let auth = authorise_session(&mut session, 0x4a, 0x9a, 1);
+
+    let old_audio = vec![0x61u8; 4096];
+    let old_exp = expected_of(&old_audio);
+    let placed = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 Keep.mp3").unwrap(),
+                expected: old_exp,
+                replaces: None,
+                metadata: None,
+                reader: &mut io::Cursor::new(&old_audio),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+
+    let progress = CancelOnceNewHandleExists {
+        state: Arc::clone(&state),
+    };
+    let err = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 Empty.mp3").unwrap(),
+                expected: expected_of(&[]),
+                replaces: Some(Replaces {
+                    key: &placed.key,
+                    signature: old_exp.signature,
+                    delete_first: false,
+                }),
+                metadata: None,
+                reader: &mut io::Cursor::new(&[]),
+            },
+            &progress,
+        )
+        .unwrap_err();
+    assert!(matches!(err, DeviceError::Cancelled));
+    let s = state.lock().unwrap();
+    let mp3s: Vec<_> = s.objects.values().filter(|o| o.format == FMT_MP3).collect();
+    assert_eq!(mp3s.len(), 1);
+    assert_eq!(
+        mp3s[0].bytes, old_audio,
+        "cancelled empty replacement must roll back the new handle and keep the original"
+    );
+}
+
+#[test]
 fn retag_enforces_cover_budget_with_duplicate_album_handles() {
     let state = Arc::new(Mutex::new(FakeState::default()));
     let mut session = open_fake(Arc::clone(&state));
