@@ -524,7 +524,7 @@ impl Rig {
             .server
             .read(|connection| {
                 let mut statement =
-                    connection.prepare("SELECT listen_id FROM listen_staging ORDER BY id")?;
+                    connection.prepare("SELECT listen_uuid FROM observation_outbox ORDER BY id")?;
                 let rows = statement.query_map([], |row| row.get(0))?;
                 Ok(rows.collect::<Result<_, _>>()?)
             })
@@ -977,7 +977,7 @@ fn a_stop_whose_listen_was_not_saved_stands_after_a_crash() {
     let mut rig = Rig::new();
     rig.play(0);
     rig.pass(20_000);
-    rig.break_writes("BEFORE UPDATE OF end_reason ON listen_staging");
+    rig.break_writes("BEFORE UPDATE OF end_reason ON observation_outbox");
     let request = rig.request("playback.stop");
     rig.player.stop(request, &rig.server).unwrap();
     rig.heal();
@@ -999,13 +999,13 @@ fn a_listen_not_saved_as_the_player_left_its_library_goes_to_no_other() {
     for saved_once in [false, true] {
         let mut rig = Rig::new();
         if !saved_once {
-            rig.break_writes("BEFORE INSERT ON listen_staging");
+            rig.break_writes("BEFORE INSERT ON observation_outbox");
         }
         rig.play(0);
         rig.pass(20_000);
         if saved_once {
             // Saved as it began, and not as it closes.
-            rig.break_writes("BEFORE UPDATE ON listen_staging");
+            rig.break_writes("BEFORE UPDATE ON observation_outbox");
         }
         rig.player.leave_library(&rig.server, Some(theirs)).unwrap();
         assert!(rig.player.save_failing().is_some());
@@ -1529,7 +1529,7 @@ fn a_close_that_cannot_be_saved_is_kept_whole_and_the_next_save_closes_it_as_it_
     rig.play(0);
     rig.pass(20_000);
     let stopped_at = rig.clock.now_ms();
-    rig.break_writes("BEFORE UPDATE OF end_reason ON listen_staging");
+    rig.break_writes("BEFORE UPDATE OF end_reason ON observation_outbox");
     // The stop is carried out; only the save of its listen waits.
     let request = rig.request("playback.stop");
     rig.player.stop(request, &rig.server).unwrap();
@@ -1579,7 +1579,7 @@ fn second(rig: &mut Rig) -> bool {
 #[test]
 fn frames_heard_while_the_listen_cannot_be_written_are_kept_with_its_start() {
     let mut rig = Rig::new();
-    rig.break_writes("BEFORE INSERT ON listen_staging");
+    rig.break_writes("BEFORE INSERT ON observation_outbox");
     rig.play(0);
     // A second is heard and the listen cannot be written; then it can.
     assert!(second(&mut rig));
@@ -1599,7 +1599,7 @@ fn frames_heard_while_the_listen_cannot_be_written_are_kept_with_its_start() {
 #[test]
 fn a_track_left_while_its_listen_cannot_be_written_keeps_what_it_played() {
     let mut rig = Rig::new();
-    rig.break_writes("BEFORE INSERT ON listen_staging");
+    rig.break_writes("BEFORE INSERT ON observation_outbox");
     rig.play(0);
     assert!(second(&mut rig));
     // Stopped before the listen could be written: what was heard is kept
@@ -4862,7 +4862,7 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
     )
     .unwrap();
     assert_eq!(first.quarantined.len(), 1);
-    assert_eq!(first.quarantined[0].0, listen_id);
+    assert_eq!(first.quarantined[0].0, Some(listen_id));
     assert_eq!(first.next_due_ms, None);
 
     // Advancing the clock far into the future still schedules zero retries.
@@ -4889,7 +4889,7 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
     assert_eq!(second.next_due_ms, None);
     let listed = rig.server.outbox_listens(true).unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].listen_id, listen_id);
+    assert_eq!(listed[0].listen_id, Some(listen_id));
     assert_eq!(listed[0].status, super::OutboxStatus::Quarantined);
 }
 

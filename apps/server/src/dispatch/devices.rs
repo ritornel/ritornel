@@ -742,7 +742,9 @@ impl Shown<'_> {
                 ejected_at_ms: if attached {
                     None
                 } else {
-                    self.server.sync_ejected_at(target.id).map_err(stored)?
+                    self.library
+                        .sync_ejected_at(target.id)
+                        .map_err(in_library)?
                 },
                 mode: probe
                     .and_then(|probe| probe.mode.as_deref())
@@ -1148,6 +1150,17 @@ fn ended_run(run: &SyncRun, show_paths: bool) -> SyncDeviceRun {
 }
 
 impl Core {
+    fn ensure_hub(&self) -> Result<(), RpcError> {
+        if !self.is_hub() {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                "this server syncs no devices: it holds no library",
+            )
+            .with_detail("reason", "no_devices"));
+        }
+        Ok(())
+    }
+
     /// One call, on the hub: its params are read first, so that a wrong call
     /// is told so whoever answers it.
     fn on_the_hub<M: Method>(
@@ -1157,13 +1170,7 @@ impl Core {
         work: impl FnOnce(&Shown<'_>, M::Params) -> Result<M::Result, RpcError>,
     ) -> Result<Value, RpcError> {
         run::<M>(params, |params| {
-            if !self.is_hub() {
-                return Err(RpcError::new(
-                    ErrorCode::Unsupported,
-                    "this server syncs no devices: it holds no library",
-                )
-                .with_detail("reason", "no_devices"));
-            }
+            self.ensure_hub()?;
             Self::library(stores, |library| {
                 let at = Shown {
                     core: self,
@@ -1222,14 +1229,13 @@ impl Core {
                     self.devices_add_folder(at, &registering, session, &p)
                 })
             }
-            DeviceMethod::Resolve => self
-                .on_the_hub::<DevicesResolve>(stores, params, |at, p| self.devices_resolve(at, &p)),
+            DeviceMethod::Resolve => self.on_the_hub::<DevicesResolve>(stores, params, |at, p| {
+                self.devices_resolve(at, session, &p)
+            }),
             DeviceMethod::Sync => self.on_the_hub::<DevicesSync>(stores, params, |at, p| {
                 self.devices_sync(at, stores, session, p, show_paths)
             }),
-            DeviceMethod::Eject => {
-                self.on_the_hub::<DevicesEject>(stores, params, |at, p| self.devices_eject(at, p))
-            }
+            DeviceMethod::Eject => run::<DevicesEject>(params, |p| self.devices_eject(stores, p)),
             DeviceMethod::Forget => {
                 let both = self.backups().map(Backups::writing_both);
                 self.on_the_hub::<DevicesForget>(stores, params, |at, p| {
@@ -2008,12 +2014,16 @@ impl Core {
     fn devices_resolve(
         &self,
         at: &Shown<'_>,
+        session: &Session,
         params: &ResolveSyncDeviceParams,
     ) -> Result<SyncDeviceUpdated, RpcError> {
         let command = Command {
             id: params.idempotency_key,
             fingerprint: fingerprint::<DevicesResolve>(params)?,
         };
+        if let Some(written) = at.library.replay(&command).map_err(in_library)? {
+            return self.changed_device(at, command.id, Some(written.revision), params.device_id);
+        }
         if at.server.device_command_done(&command).map_err(stored)? {
             return self.changed_device(at, command.id, None, params.device_id);
         }
@@ -2025,30 +2035,50 @@ impl Core {
         if params.choices.is_empty() == params.all.is_none() {
             return Err(invalid("choices", "give either choices or all"));
         }
-        at.server
-            .choose_sync(
-                command,
-                DevicesResolve::NAME,
+        let library_revision = {
+            // Serialize conflict resolution against concurrent `make_plan` and
+            // `for_run` for this device, dropping the guard before `replan_device`.
+            let _planning = device.planning();
+            match at.server.choose_sync(
+                at.library,
+                WriteRequest {
+                    method: DevicesResolve::NAME,
+                    command: Some(command),
+                    client: session.client(),
+                },
                 target.id,
                 params.plan_revision,
                 params.all,
                 &params.choices,
-            )
-            .map_err(|failed| match failed {
-                ChooseSyncError::PlanStale => plan_stale(),
-                ChooseSyncError::NotFound => {
-                    RpcError::new(ErrorCode::NotFound, "there is no such conflict")
+            ) {
+                Ok(rev) => rev,
+                Err(ChooseSyncError::PlanStale) => return Err(plan_stale()),
+                Err(ChooseSyncError::NotFound) => {
+                    return Err(RpcError::new(
+                        ErrorCode::NotFound,
+                        "there is no such conflict",
+                    ));
                 }
-                ChooseSyncError::Signature(action_id) => RpcError::new(
-                    ErrorCode::Conflict,
-                    "the device's file is not the one that was shown",
-                )
-                .with_detail("reason", "signature")
-                .with_detail("actionId", action_id.to_string()),
-                ChooseSyncError::Engine(error) => stored(error),
-            })?;
+                Err(ChooseSyncError::Signature(action_id)) => {
+                    return Err(RpcError::new(
+                        ErrorCode::Conflict,
+                        "the device's file is not the one that was shown",
+                    )
+                    .with_detail("reason", "signature")
+                    .with_detail("actionId", action_id.to_string()));
+                }
+                Err(ChooseSyncError::Engine(error)) => {
+                    drop(_planning);
+                    // `choose_sync` cleared the reserved preview before attempting
+                    // the database write; replan so a transient failure never
+                    // leaves the device without a plan for the client's retry.
+                    self.replan_device(at, &device);
+                    return Err(stored(error));
+                }
+            }
+        };
         self.replan_device(at, &device);
-        self.changed_device(at, command.id, None, target.id)
+        self.changed_device(at, command.id, library_revision, target.id)
     }
 
     fn devices_sync(
@@ -2164,9 +2194,11 @@ impl Core {
 
     fn devices_eject(
         &self,
-        at: &Shown<'_>,
+        stores: &Stores,
         params: SyncDeviceCommandParams,
     ) -> Result<SyncDeviceDone, RpcError> {
+        self.ensure_hub()?;
+        let server = stores.server();
         let command = Command {
             id: params.idempotency_key,
             fingerprint: fingerprint::<DevicesEject>(&params)?,
@@ -2180,17 +2212,30 @@ impl Core {
             Eject::Refused => Some(Err(attached_again())),
             Eject::Begun { .. } => None,
         };
+        // Hold `Backups::writing_both` (and `stores.library`) only around the
+        // paired `Done` + `ejected_at_ms` write, never across the slow OS
+        // eject call (`eject_claimed`), preserving `writing_both` -> library
+        // lock ordering.
+        let end_eject_guarded =
+            |came_to: Option<Eject>, stamp_at: Option<i64>| -> Result<Option<Eject>, RpcError> {
+                let _both = if matches!(came_to, Some(Eject::Done)) && stamp_at.is_some() {
+                    self.backups().map(Backups::writing_both)
+                } else {
+                    None
+                };
+                Self::library(stores, |library| {
+                    server
+                        .end_eject(library, command, came_to, stamp_at)
+                        .map_err(stored)
+                })
+            };
         let refuse = |fallback: fn() -> RpcError| -> Result<SyncDeviceDone, RpcError> {
-            let held = at
-                .server
-                .end_eject(command, Some(Eject::Refused), None)
-                .map_err(stored)?;
+            let held = end_eject_guarded(Some(Eject::Refused), None)?;
             held.as_ref()
                 .and_then(over)
                 .unwrap_or_else(|| Err(fallback()))
         };
-        if let Some(over) = at
-            .server
+        if let Some(over) = server
             .eject(&command)
             .map_err(stored)?
             .as_ref()
@@ -2198,7 +2243,12 @@ impl Core {
         {
             return over;
         }
-        let target = self.target(at, params.device_id)?;
+        let target = Self::library(stores, |library| {
+            library
+                .sync_target(params.device_id)
+                .map_err(in_library)?
+                .ok_or_else(no_device)
+        })?;
         let device = self.synced().known(target.id);
         if !target.removable {
             return Err(RpcError::new(
@@ -2231,7 +2281,7 @@ impl Core {
                     boot: in_boot,
                     arrival: at_arrival,
                     ..
-                }) = at.server.eject(&command).map_err(stored)?
+                }) = server.eject(&command).map_err(stored)?
                 && (in_boot != boot || at_arrival < arrival)
             {
                 return refuse(busy);
@@ -2240,7 +2290,7 @@ impl Core {
         };
         // Re-read the receipt while the device is claimed so no concurrent
         // eject on it can be in flight between `begin_eject` and `end_eject`.
-        let before = at.server.eject(&command).map_err(stored)?;
+        let before = server.eject(&command).map_err(stored)?;
         if let Some(over) = before.as_ref().and_then(over) {
             return over;
         }
@@ -2258,10 +2308,7 @@ impl Core {
                 && looked
             {
                 let stamp_at = (*at_ms > 0).then_some(*at_ms);
-                let held = at
-                    .server
-                    .end_eject(command, Some(Eject::Done), stamp_at)
-                    .map_err(stored)?;
+                let held = end_eject_guarded(Some(Eject::Done), stamp_at)?;
                 return held
                     .as_ref()
                     .and_then(over)
@@ -2308,8 +2355,7 @@ impl Core {
         // Another that was sent with this one may be over, or have been begun
         // at another arrival: this one ejects what it was asked of alone.
         let on_disk: Vec<Id> = disk.devices.iter().map(|one| one.id).collect();
-        let begun = at
-            .server
+        let begun = server
             .begin_eject(command, DevicesEject::NAME, boot, arrival, on_disk)
             .map_err(stored)?;
         if let Some(over) = over(&begun) {
@@ -2317,9 +2363,7 @@ impl Core {
         }
         let ejected = Self::eject_claimed(&device, &here);
         let ejected_at = ejected.is_ok().then(|| self.now_ms());
-        let ended =
-            at.server
-                .end_eject(command, ejected.is_ok().then_some(Eject::Done), ejected_at);
+        let ended = end_eject_guarded(ejected.is_ok().then_some(Eject::Done), ejected_at);
         if let Some(ejected_at) = ejected_at {
             for one in &disk.devices {
                 let mut state = one.state();
@@ -2330,7 +2374,7 @@ impl Core {
         }
         drop(disk);
         ejected?;
-        ended.map_err(stored)?;
+        ended?;
         Ok(done)
     }
 

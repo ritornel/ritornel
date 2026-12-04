@@ -246,16 +246,10 @@ fn a_policy_fits_the_kind_of_target_it_is_of() {
     }
 }
 
-/// An empty server database with the preview of one device's next sync.
+/// An empty server database at the current schema.
 fn server() -> Connection {
     let mut db = Connection::open_in_memory().unwrap();
     crate::migrate::run(&mut db, crate::migrate::SERVER, &FixedClock::at(0)).unwrap();
-    db.execute_batch(
-        "INSERT INTO sync_plan
-           (id, target_pid, inputs_hash, library_revision, basis, fits, summary_json, made_at_ms)
-         VALUES (1, randomblob(16), zeroblob(32), 8, 'live', 1, '{}', 1);",
-    )
-    .unwrap();
     db
 }
 
@@ -287,13 +281,6 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
            (cache_key, codec, size_bytes, file_hash, sampled_hash, created_at_ms, last_used_at_ms)
          VALUES (lower(hex(randomblob(32))), ?, 9, zeroblob(32), zeroblob(32), 1, 1)",
         &["mp3", "opus", "flac"],
-    );
-    open_vocabulary(
-        &db,
-        "INSERT INTO sync_plan_action
-           (plan_id, action_pid, ordinal, kind, reason, bytes, exact, detail_json)
-         SELECT 1, randomblob(16), count(*), ?, 'rule', 9, 1, '{}' FROM sync_plan_action",
-        &ACTION_KINDS,
     );
 
     let db = library();
@@ -490,43 +477,72 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
 }
 
 #[test]
-fn server_sync_tables_enforce_choice_eject_and_cache_invariants() {
-    let db = server();
-    refused(
-        &db,
-        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
-         VALUES (X'01', '{}', '[]', 1)",
-    );
-    refused(
-        &db,
-        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
-         VALUES (zeroblob(16), 'not-json', '[]', 1)",
-    );
+fn library_device_skip_choice_and_last_observed_enforce_schema_invariants() {
+    let db = library();
+
+    // Composite FK rejects a skip choice referencing another target's sync_object.
     db.execute_batch(
-        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
-         VALUES (zeroblob(16), '{}', '[]', 1);
-         DELETE FROM sync_plan WHERE id = 1;
-         INSERT INTO sync_plan (target_pid, inputs_hash, library_revision, basis, fits, summary_json, made_at_ms)
-         VALUES (zeroblob(16), zeroblob(32), 8, 'live', 1, '{}', 2);",
+        "INSERT INTO sync_target
+           (id, public_id, kind, family, removable, name, setup, format_json, id3v1, layout,
+            music_root, when_full, on_connect, read_plays, scrobble_plays, created_at_ms, rev)
+         VALUES (2, randomblob(16), 'player', 'rockbox', 1, 'Other player', 'ready', '{}', 0,
+                 'artist_album', 'Music', 'ask', 'nothing', 0, 0, 1, 8);",
     )
     .unwrap();
-    // AUTOINCREMENT id strictly increases past the deleted plan's id.
-    let next_id: i64 = db
-        .query_row("SELECT id FROM sync_plan", [], |row| row.get(0))
+    refused(
+        &db,
+        "INSERT INTO device_skip_choice
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+         VALUES (2, randomblob(16), 1, 'sig', 10, 9)",
+    );
+    // Empty signature or wrong action_uuid length are rejected.
+    refused(
+        &db,
+        "INSERT INTO device_skip_choice
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+         VALUES (1, randomblob(16), 1, '', 10, 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO device_skip_choice
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+         VALUES (1, X'01', 1, 'sig', 10, 9)",
+    );
+    db.execute_batch(
+        "INSERT INTO device_skip_choice
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+         VALUES (1, zeroblob(16), 1, '1:ab', 10, 9);",
+    )
+    .unwrap();
+    // Duplicate (target_id, action_uuid) rejected.
+    refused(
+        &db,
+        "INSERT INTO device_skip_choice
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+         VALUES (1, zeroblob(16), 1, '1:cd', 11, 9)",
+    );
+
+    // sync_object.last_observed_at_ms advances monotonically while live and freezes once ended.
+    db.execute_batch("UPDATE sync_object SET last_observed_at_ms = 100, rev = 9 WHERE id = 1")
         .unwrap();
-    assert_eq!(next_id, 2);
+    db.execute_batch("UPDATE sync_object SET last_observed_at_ms = 200, rev = 10 WHERE id = 1")
+        .unwrap();
     refused(
         &db,
-        "INSERT INTO sync_choice (target_pid, action_pid, sync_object_id, signature, choice, updated_at_ms)
-         VALUES (randomblob(16), randomblob(16), 1, 'sig', 'bogus', 1)",
+        "UPDATE sync_object SET last_observed_at_ms = 150, rev = 11 WHERE id = 1",
+    );
+    refused(
+        &db,
+        "UPDATE sync_object SET last_observed_at_ms = NULL, rev = 11 WHERE id = 1",
     );
     db.execute_batch(
-        "INSERT INTO sync_choice (target_pid, action_pid, sync_object_id, signature, choice, updated_at_ms)
-         VALUES (zeroblob(16), zeroblob(16), 1, 'sig', 'keep_library', 1);
-         INSERT INTO sync_eject (target_pid, ejected_at_ms) VALUES (zeroblob(16), 10);
-         INSERT INTO sync_eject_open (command_id, target_pid) VALUES (randomblob(16), zeroblob(16));",
+        "UPDATE sync_object SET ended_at_ms = 250, end_reason = 'removed', rev = 11 WHERE id = 1",
     )
     .unwrap();
+    refused(
+        &db,
+        "UPDATE sync_object SET last_observed_at_ms = 300, rev = 12 WHERE id = 1",
+    );
 }
 
 #[test]

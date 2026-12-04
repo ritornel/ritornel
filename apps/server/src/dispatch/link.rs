@@ -1449,8 +1449,10 @@ impl Core {
             )
             .inspect(|done| {
                 for (listen, reason) in &done.quarantined {
+                    let listen_id =
+                        listen.map_or_else(|| "<corrupt>".to_owned(), |id| id.to_string());
                     warn!(
-                        listen_id = %listen,
+                        %listen_id,
                         %reason,
                         "a listen was permanently rejected by the hub and quarantined in the outbox; inspect or discard it with `ritornel-server outbox`"
                     );

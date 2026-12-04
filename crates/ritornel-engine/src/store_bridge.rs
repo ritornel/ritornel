@@ -16,6 +16,18 @@ pub struct ServerStore {
     /// The next row ID for `queue_entry`, kept in memory so every player's
     /// entries draw unique row IDs during a run.
     pub(crate) next_entry_row: Mutex<i64>,
+    /// Ephemeral per-target sync previews, display caches, and non-skip
+    /// conflict choices (recomputed on demand; never stored in `server.db`).
+    #[cfg(feature = "portable-sync")]
+    pub(crate) sync_state: Mutex<crate::sync::SyncRuntimeState>,
+    /// Serializes `choose_sync` validation and commit without holding
+    /// `sync_state` across database writes.
+    #[cfg(feature = "portable-sync")]
+    pub(crate) choose_sync_lock: Mutex<()>,
+    /// Serializes clean-eject finalization against sibling attach/forget
+    /// cleanup so a reattaching device never receives a stale `ejected_at_ms`.
+    #[cfg(feature = "portable-sync")]
+    pub(crate) eject_transition: Mutex<()>,
 }
 
 impl Deref for ServerStore {
@@ -31,6 +43,12 @@ impl ServerStore {
         Self {
             inner,
             next_entry_row: Mutex::new(1),
+            #[cfg(feature = "portable-sync")]
+            sync_state: Mutex::new(crate::sync::SyncRuntimeState::default()),
+            #[cfg(feature = "portable-sync")]
+            choose_sync_lock: Mutex::new(()),
+            #[cfg(feature = "portable-sync")]
+            eject_transition: Mutex::new(()),
         }
     }
 

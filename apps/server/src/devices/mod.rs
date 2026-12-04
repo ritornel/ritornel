@@ -503,6 +503,10 @@ impl Device {
         lock(&self.state)
     }
 
+    pub(crate) fn planning(&self) -> MutexGuard<'_, ()> {
+        lock(&self.planning)
+    }
+
     /// Claims it for `activity`, unless something is done with it already.
     /// [`Devices::claim`] asks its disk too.
     fn claim(&self, activity: SyncDeviceActivity) -> bool {

@@ -1,0 +1,132 @@
+# Exhaustive table classification manifest for Ritornel SQLite schemas.
+#
+# Checked against `schema/server.sql` by `scripts/check-schema.py` and compiled
+# into `ritornel-store`'s `SQLITE_DENY` ops authorizer and fixed-template
+# `ops.table` queries. Every `secret_*` column must live in `server.db`, appear
+# in `secret_columns`, and never appear in `ops_public_columns`.
+
+[server.schema_migration]
+role = "durable_immutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["version", "name", "checksum", "applied_at_ms"]
+path_redacted_columns = []
+
+[server.server_identity]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = ["secret_signing_key"]
+ops_public_columns = ["id", "server_uuid", "public_key", "name", "role", "library_uuid", "created_at_ms"]
+path_redacted_columns = []
+
+[server.server_setting]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "key", "value_json"]
+path_redacted_columns = ["value_json"]
+
+[server.session]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = ["secret_token_hash", "secret_media_token_hash"]
+ops_public_columns = ["id", "public_uuid", "actor_kind", "label", "is_local_owner", "role", "permissions_json", "listener_uuid", "peer_server_uuid", "peer_public_key", "created_at_ms", "revoked_at_ms"]
+path_redacted_columns = []
+
+[server.service_session]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = ["secret_session_key"]
+ops_public_columns = ["id", "service", "service_account_uuid", "account_name", "subscriber", "signed_in_at_ms", "scrobble_from_ms", "sign_in_again"]
+path_redacted_columns = []
+
+[server.hub_link]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = ["secret_token"]
+ops_public_columns = ["id", "hub_server_uuid", "hub_public_key", "hub_name", "library_uuid", "hub_epoch", "routes_json", "linked_at_ms"]
+path_redacted_columns = []
+
+[server.root]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "kind", "name", "root_uuid", "abs_path", "created_at_ms", "updated_at_ms"]
+path_redacted_columns = ["abs_path"]
+
+[server.command_receipt]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "command_uuid", "request_fingerprint", "method", "result_json", "created_at_ms"]
+path_redacted_columns = ["result_json"]
+
+[server.job]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "public_uuid", "kind", "dedupe_key", "target_kind", "target_uuid", "params_json", "state", "claimed_boot_uuid", "heartbeat_at_ms", "step", "checkpoint_json", "cancel_requested_at_ms", "done", "total", "bytes", "failed_count", "skipped_count", "current_label", "error", "created_by_session_id", "created_at_ms", "started_at_ms", "finished_at_ms"]
+path_redacted_columns = ["params_json", "checkpoint_json", "current_label", "error"]
+
+[server.job_item]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "job_id", "item_ref", "state", "detail_json"]
+path_redacted_columns = ["item_ref", "detail_json"]
+
+[server.observation_outbox]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "listen_uuid", "queue_entry_uuid", "listener_uuid", "actor_session_id", "played_on_server_uuid", "player_uuid", "appearance_uuid", "asset_uuid", "copy_kind", "output_name", "platform", "hardware_kind", "via", "source_item_uuid", "source_revision_no", "started_at_ms", "zone_name", "started_mono_ms", "boot_uuid", "start_reason", "continues_listen_uuid", "start_position_ms", "track_duration_ms", "ms_played", "heard_ranges_json", "heard_ranges_approximate", "max_position_ms", "seek_count", "pause_count", "context_kind", "context_uuid", "shuffle", "checkpoint_position_ms", "checkpoint_at_ms", "checkpoint_mono_ms", "end_position_ms", "end_reason", "ended_at_ms", "ended_mono_ms", "attempts", "next_attempt_at_ms", "last_error", "queued_at_ms"]
+path_redacted_columns = ["last_error"]
+
+[server.queue_entry]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "player_uuid", "public_uuid", "appearance_uuid", "position", "shuffle_position", "context_kind", "context_uuid", "added_by_session_id", "failed_reason", "added_at_ms"]
+path_redacted_columns = []
+
+[server.playback_session]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "player_uuid", "queue_revision", "state_revision", "current_entry_id", "position_ms", "resume_listen_uuid", "volume", "muted", "shuffle", "repeat", "listener_uuid", "updated_at_ms"]
+path_redacted_columns = []
+
+[server.transcode_entry]
+role = "durable_mutable"
+layer = "rebuildable"
+backup = false
+replica = false
+secret_columns = []
+ops_public_columns = ["id", "cache_key", "present", "codec", "size_bytes", "file_hash", "sampled_hash", "created_at_ms", "last_used_at_ms"]
+path_redacted_columns = []

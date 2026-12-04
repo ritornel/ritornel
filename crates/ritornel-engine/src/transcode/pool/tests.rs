@@ -1,7 +1,7 @@
 use super::*;
+use crate::JobStop;
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::transcode::{FakeEncoder, tests::mp3};
-use crate::{Id, JobStop};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -31,8 +31,7 @@ impl Setup {
             )
             .unwrap(),
         );
-        let cache =
-            TranscodeCache::open(&store, dir.path(), Id::from_bytes([1; 16]), budget).unwrap();
+        let cache = TranscodeCache::open(&store, dir.path(), budget).unwrap();
         let pool =
             TranscodePool::new(store.clone(), cache, NonZeroUsize::new(workers).unwrap()).unwrap();
         Self {
@@ -346,7 +345,13 @@ fn scratch_files(setup: &Setup) -> usize {
 fn encodes(setup: &Setup) -> i64 {
     setup
         .store
-        .read(|db| Ok(db.query_row("SELECT count(*) FROM transcode_entry", [], |r| r.get(0))?))
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM transcode_entry WHERE present = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
         .unwrap()
 }
 
@@ -662,7 +667,13 @@ async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_o
     let Setup { pool, store, .. } = setup;
     drop(pool);
     let left: i64 = store
-        .read(|db| Ok(db.query_row("SELECT count(*) FROM transcode_entry", [], |r| r.get(0))?))
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM transcode_entry WHERE present = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
         .unwrap();
     assert_eq!(left, 0);
 }
@@ -807,6 +818,7 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
         &*tokio::time::timeout(WAIT, run).await.unwrap().unwrap_err(),
         Error::JobStopped(JobStop::Cancelled)
     ));
+    assert_eq!(setup.pool.cache().active_pins(), 0);
     drop(setup.pool);
     let child = Pid::from_raw(pid).unwrap();
     assert_eq!(
@@ -814,18 +826,17 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
         rustix::io::Errno::CHILD
     );
     assert_eq!(setup.dir.path().join("tmp").read_dir().unwrap().count(), 0);
-    let (entries, pins) = setup
+    let entries: i64 = setup
         .store
         .read(|db| {
             Ok(db.query_row(
-                "SELECT (SELECT count(*) FROM transcode_entry),
-                        (SELECT count(*) FROM transcode_pin)",
+                "SELECT count(*) FROM transcode_entry WHERE present = 1",
                 [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                |r| r.get(0),
             )?)
         })
         .unwrap();
-    assert_eq!((entries, pins), (0, 0));
+    assert_eq!(entries, 0);
 }
 
 #[tokio::test]
@@ -860,7 +871,11 @@ async fn dropping_an_incomplete_batch_releases_earlier_results_and_stops_the_las
             let count: i64 = setup
                 .store
                 .read(|db| {
-                    Ok(db.query_row("SELECT count(*) FROM transcode_entry", [], |row| row.get(0))?)
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM transcode_entry WHERE present = 1",
+                        [],
+                        |row| row.get(0),
+                    )?)
                 })
                 .unwrap();
             if count == 0 && setup.dir.path().join("tmp").read_dir().unwrap().count() == 0 {
@@ -892,7 +907,13 @@ async fn closing_the_pool_reports_a_failed_deferred_eviction() {
     ));
     let indexed: i64 = setup
         .store
-        .read(|db| Ok(db.query_row("SELECT count(*) FROM transcode_entry", [], |row| row.get(0))?))
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM transcode_entry WHERE present = 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
         .unwrap();
     assert_eq!(indexed, 1, "an unsuccessful unlink must be retryable");
 }

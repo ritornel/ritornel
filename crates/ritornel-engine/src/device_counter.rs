@@ -241,12 +241,11 @@ fn live_object(
 ) -> Result<Option<LiveObject>, Error> {
     connection
         .prepare_cached(
-            "SELECT so.id, so.epoch_id, so.appearance_id, so.source_item_id,
-                    so.written_at_ms, dco.observed_at_ms
-             FROM sync_object so
-             LEFT JOIN device_counter_observed dco ON dco.sync_object_id = so.id
-             WHERE so.target_id = ?1 AND so.object_key = ?2 AND so.ended_at_ms IS NULL
-             ORDER BY so.id DESC LIMIT 1",
+            "SELECT id, epoch_id, appearance_id, source_item_id,
+                    written_at_ms, last_observed_at_ms
+             FROM sync_object
+             WHERE target_id = ?1 AND object_key = ?2 AND ended_at_ms IS NULL
+             ORDER BY id DESC LIMIT 1",
         )?
         .query_row((target_row, object_key), |row| {
             Ok(LiveObject {
@@ -376,11 +375,10 @@ impl ToIngest {
         for object_id in observed {
             connection
                 .prepare_cached(
-                    "INSERT INTO device_counter_observed (sync_object_id, observed_at_ms, rev)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT (sync_object_id) DO UPDATE
-                       SET observed_at_ms = max(observed_at_ms, excluded.observed_at_ms),
-                           rev = excluded.rev",
+                    "UPDATE sync_object
+                     SET last_observed_at_ms = ?2, rev = ?3
+                     WHERE id = ?1 AND ended_at_ms IS NULL
+                       AND (last_observed_at_ms IS NULL OR last_observed_at_ms < ?2)",
                 )?
                 .execute((object_id, self.read_at_ms, write.rev()))?;
         }

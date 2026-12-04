@@ -718,7 +718,7 @@ async fn a_satellite_opens_a_socket_at_its_hub_with_its_link_session_and_no_tick
         let token = {
             let db =
                 rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
-            db.query_row("SELECT token FROM hub_link", [], |row| {
+            db.query_row("SELECT secret_token FROM hub_link", [], |row| {
                 row.get::<_, String>(0)
             })
             .unwrap()
@@ -1638,7 +1638,7 @@ fn session_of(scratch: &Scratch, name: &str, condition: &str) -> Vec<u8> {
     rusqlite::Connection::open(scratch.data_dir(name).join("server.db"))
         .unwrap()
         .query_row(
-            &format!("SELECT public_id FROM session WHERE revoked_at_ms IS NULL AND {condition}"),
+            &format!("SELECT public_uuid FROM session WHERE revoked_at_ms IS NULL AND {condition}"),
             [],
             |row| row.get(0),
         )
@@ -1649,7 +1649,7 @@ fn session_of(scratch: &Scratch, name: &str, condition: &str) -> Vec<u8> {
 fn by_satellite(scratch: &Scratch) -> Who {
     (
         Some("server".to_owned()),
-        Some(session_of(scratch, "hub", "peer_server_pid IS NOT NULL")),
+        Some(session_of(scratch, "hub", "peer_server_uuid IS NOT NULL")),
     )
 }
 
@@ -1657,9 +1657,11 @@ fn by_satellite(scratch: &Scratch) -> Who {
 /// outbox, read from its `server.db`.
 fn waiting(scratch: &Scratch) -> usize {
     let db = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
-    db.query_row("SELECT count(*) FROM outbox", [], |row| {
-        row.get::<_, i64>(0)
-    })
+    db.query_row(
+        "SELECT count(*) FROM observation_outbox WHERE next_attempt_at_ms IS NOT NULL",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
     .map(|count| usize::try_from(count).unwrap())
     .unwrap()
 }
@@ -1667,7 +1669,7 @@ fn waiting(scratch: &Scratch) -> usize {
 /// The listens a satellite has staged in all, delivered or not.
 fn staged(scratch: &Scratch) -> usize {
     let db = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
-    db.query_row("SELECT count(*) FROM listen_staging", [], |row| {
+    db.query_row("SELECT count(*) FROM observation_outbox", [], |row| {
         row.get::<_, i64>(0)
     })
     .map(|count| usize::try_from(count).unwrap())
@@ -1720,7 +1722,7 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
                 .unwrap();
         assert_eq!(
             queued,
-            session_of(&scratch, "desk", "subject_kind = 'person'")
+            session_of(&scratch, "desk", "actor_kind = 'person'")
         );
 
         // Played again, they are new listens, and each is taken once.
@@ -1822,7 +1824,7 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
         let token = {
             let db =
                 rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
-            db.query_row("SELECT token FROM hub_link", [], |row| {
+            db.query_row("SELECT secret_token FROM hub_link", [], |row| {
                 row.get::<_, String>(0)
             })
             .unwrap()
@@ -1900,7 +1902,7 @@ async fn a_satellite_pings_its_hub_and_only_the_hubs_own_machine_says_when_it_st
         let token = {
             let db =
                 rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
-            db.query_row("SELECT token FROM hub_link", [], |row| {
+            db.query_row("SELECT secret_token FROM hub_link", [], |row| {
                 row.get::<_, String>(0)
             })
             .unwrap()
@@ -2280,9 +2282,11 @@ impl Relay {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let seed: [u8; 32] = rusqlite::Connection::open(scratch.data_dir(name).join("server.db"))
             .unwrap()
-            .query_row("SELECT signing_key FROM server_identity", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT secret_signing_key FROM server_identity",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         let acceptor = ritornel_server::test_support::hub_tls(seed).unwrap();
         let endpoint = hub.endpoint();
@@ -2675,7 +2679,7 @@ async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
             .unwrap();
         let link: String = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
             .unwrap()
-            .query_row("SELECT token FROM hub_link", [], |r| r.get(0))
+            .query_row("SELECT secret_token FROM hub_link", [], |r| r.get(0))
             .unwrap();
         let local = std::fs::read_to_string(scratch.data_dir("hub").join("credential")).unwrap();
         let endpoint = hub.endpoint();
@@ -2845,7 +2849,7 @@ async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() 
         let (hub, hub_client, desk, desk_client) = two(&scratch).await;
         join(&desk_client, &invite(&hub, &hub_client).await).await.unwrap();
         let link: String = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
-            .unwrap().query_row("SELECT token FROM hub_link", [], |r| r.get(0)).unwrap();
+            .unwrap().query_row("SELECT secret_token FROM hub_link", [], |r| r.get(0)).unwrap();
         drop((hub_client, desk_client));
         desk.stop().await.unwrap();
         hub.stop().await.unwrap();
@@ -2853,7 +2857,9 @@ async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() 
         // Publish a synthetic file larger than the socket buffers while the hub is offline.
         let root = scratch.data_dir("hub");
         let store = ritornel_engine::ServerStore::open(&root.join("server.db"), Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
-        let cache = TranscodeCache::open(&store, &root.join("cache"), key(), TranscodeCache::DEFAULT_BUDGET).unwrap();
+        let cache =
+            TranscodeCache::open(&store, &root.join("cache"), TranscodeCache::DEFAULT_BUDGET)
+                .unwrap();
         let pin = Pin { id: key(), owner: PinOwner::SyncBatch };
         let entry = cache.derivative(&store, Derivative {
             asset:AudioAsset { scheme:1, hash:[81;32].into() },
@@ -2887,7 +2893,15 @@ async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() 
         hub.stop().await.unwrap(); // The client still holds its end of the transfer.
         assert!(!root.join("server.db-wal").exists());
         let db = rusqlite::Connection::open(root.join("server.db")).unwrap();
-        assert_eq!(db.query_row("SELECT count(*) FROM transcode_pin", [], |r| r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM transcode_entry WHERE present = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
     }).await;
 }
 
@@ -3401,7 +3415,7 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
         let contexts = {
             let db =
                 rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
-            db.prepare("SELECT context_kind, context_ref FROM queue_entry ORDER BY position")
+            db.prepare("SELECT context_kind, context_uuid FROM queue_entry ORDER BY position")
                 .unwrap()
                 .query_map([], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, Option<[u8; 16]>>(1)?))
@@ -3855,8 +3869,8 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
             rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
         while !desk_db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM listen_staging WHERE continues_listen_id IS NOT NULL
-             AND ended_at_utc_ms IS NULL)",
+                "SELECT EXISTS(SELECT 1 FROM observation_outbox WHERE continues_listen_uuid IS NOT NULL
+             AND ended_at_ms IS NULL)",
                 [],
                 |r| r.get::<_, bool>(0),
             )
@@ -3955,7 +3969,7 @@ async fn scripted_peer(
     use serde_json::json;
     let token: String = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
         .unwrap()
-        .query_row("SELECT token FROM hub_link", [], |r| r.get(0))
+        .query_row("SELECT secret_token FROM hub_link", [], |r| r.get(0))
         .unwrap();
     let mut c = Client::connect_peer_over(tls(hub).await, hub.endpoint(), &Credential::new(&token))
         .await
@@ -4016,7 +4030,7 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
         let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
         let open: i64 = db
             .query_row(
-                "SELECT count(*) FROM listen_staging WHERE ended_at_utc_ms IS NULL",
+                "SELECT count(*) FROM observation_outbox WHERE ended_at_ms IS NULL",
                 [],
                 |r| r.get(0),
             )
@@ -4395,7 +4409,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let player_token = {
             let db =
                 rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
-            db.query_row("SELECT token FROM hub_link", [], |row| {
+            db.query_row("SELECT secret_token FROM hub_link", [], |row| {
                 row.get::<_, String>(0)
             })
             .unwrap()

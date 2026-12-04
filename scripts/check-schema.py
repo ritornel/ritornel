@@ -11,6 +11,7 @@ import argparse
 import pathlib
 import re
 import sys
+import tomllib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import guardrails_lib as gl
@@ -44,6 +45,176 @@ JSON_SINGLE_ARROW_RE = re.compile(r"(?<!-)->(?!>)")
 # Unambiguous JSON path arrow even in bare column fragments without SQL keywords.
 JSON_PATH_SINGLE_ARROW_RE = re.compile(r"(?<!-)->(?!>)\s*''")
 BOUND_PARAM_RE = re.compile(r"^(?:\?\d*|[:@$][A-Za-z_][A-Za-z0-9_]*)$")
+
+CREATE_TABLE_HEAD_RE = re.compile(
+    r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*\(',
+    re.IGNORECASE,
+)
+CREATE_TRIGGER_RE = re.compile(
+    r'\bCREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))'
+    r'.*?\bON\s+(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\b',
+    re.IGNORECASE | re.DOTALL,
+)
+TABLE_CONSTRAINT_KEYWORDS = frozenset({"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"})
+VALID_ROLES = frozenset({"durable_immutable", "durable_mutable"})
+VALID_LAYERS = frozenset({"evidence", "decision", "rebuildable", "bookkeeping"})
+
+
+def _unquote_ident(groups: tuple[str | None, ...]) -> str:
+    return next(g for g in groups if g is not None)
+
+
+def parse_sql_schema(sql_text: str) -> tuple[dict[str, list[str]], dict[str, set[str]], bool]:
+    """Extract {table: [column_names]}, {table: {trigger_names}}, and has_autoincrement."""
+    cleaned = gl.mask_sql_string_literals(gl.strip_sql_comments(sql_text))
+    tables: dict[str, list[str]] = {}
+    pos = 0
+    while True:
+        m = CREATE_TABLE_HEAD_RE.search(cleaned, pos)
+        if m is None:
+            break
+        table = _unquote_ident(m.groups())
+        depth = 1
+        i = m.end()
+        n = len(cleaned)
+        while i < n and depth > 0:
+            ch = cleaned[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        body = cleaned[m.end() : i - 1]
+        cols: list[str] = []
+        for item in gl.split_top_level_commas(body):
+            item = item.strip()
+            if not item:
+                continue
+            head = re.match(r'^(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))', item)
+            if head is None:
+                continue
+            name = _unquote_ident(head.groups())
+            if name.upper() in TABLE_CONSTRAINT_KEYWORDS:
+                continue
+            cols.append(name)
+        tables[table] = cols
+        pos = i
+
+    triggers: dict[str, set[str]] = {}
+    for m in CREATE_TRIGGER_RE.finditer(cleaned):
+        trig = _unquote_ident(m.groups()[:4])
+        tbl = _unquote_ident(m.groups()[4:])
+        triggers.setdefault(tbl, set()).add(trig)
+
+    has_autoincrement = re.search(r"\bAUTOINCREMENT\b", cleaned, re.IGNORECASE) is not None
+    return tables, triggers, has_autoincrement
+
+
+def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
+    server_sql = root / "schema" / "server.sql"
+    library_sql = root / "schema" / "library.sql"
+    manifest_path = root / "schema" / "tables.toml"
+
+    if library_sql.exists():
+        lib_tables, _, _ = parse_sql_schema(library_sql.read_text(encoding="utf-8"))
+        for tbl, cols in sorted(lib_tables.items()):
+            for col in cols:
+                if col.startswith("secret_"):
+                    errors.append(
+                        f"schema/library.sql: secret column {tbl}.{col} is forbidden in library.db"
+                    )
+
+    if not server_sql.exists():
+        return
+
+    srv_tables, srv_triggers, has_autoinc = parse_sql_schema(server_sql.read_text(encoding="utf-8"))
+    if has_autoinc:
+        errors.append("schema/server.sql: AUTOINCREMENT is forbidden in server.db")
+
+    if not manifest_path.exists():
+        errors.append("schema/tables.toml: missing table classification manifest for schema/server.sql")
+        return
+
+    try:
+        manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        errors.append(f"schema/tables.toml: invalid TOML: {exc}")
+        return
+
+    declared = manifest.get("server")
+    if not isinstance(declared, dict):
+        errors.append("schema/tables.toml: missing [server.<table>] entries")
+        return
+
+    actual_names = set(srv_tables)
+    declared_names = set(declared)
+    for missing in sorted(actual_names - declared_names):
+        errors.append(f"schema/tables.toml: server.db table '{missing}' is not classified")
+    for extra in sorted(declared_names - actual_names):
+        errors.append(f"schema/tables.toml: [server.{extra}] does not exist in schema/server.sql")
+
+    for name in sorted(actual_names & declared_names):
+        entry = declared[name]
+        if not isinstance(entry, dict):
+            errors.append(f"schema/tables.toml: [server.{name}] must be a table")
+            continue
+        role = entry.get("role")
+        layer = entry.get("layer")
+        if role not in VALID_ROLES:
+            errors.append(f"schema/tables.toml: [server.{name}] invalid role {role!r}")
+        if layer not in VALID_LAYERS:
+            errors.append(f"schema/tables.toml: [server.{name}] invalid layer {layer!r}")
+        for bool_field in ("backup", "replica"):
+            if not isinstance(entry.get(bool_field), bool):
+                errors.append(f"schema/tables.toml: [server.{name}] missing bool '{bool_field}'")
+
+        secret_cols = entry.get("secret_columns")
+        public_cols = entry.get("ops_public_columns")
+        redacted_cols = entry.get("path_redacted_columns")
+        if not all(isinstance(v, list) and all(isinstance(s, str) for s in v) for v in (secret_cols, public_cols, redacted_cols)):
+            errors.append(
+                f"schema/tables.toml: [server.{name}] secret_columns, ops_public_columns, and path_redacted_columns must be string lists"
+            )
+            continue
+
+        assert isinstance(secret_cols, list) and isinstance(public_cols, list) and isinstance(redacted_cols, list)
+        if not public_cols:
+            errors.append(f"schema/tables.toml: [server.{name}] ops_public_columns must be non-empty")
+
+        secret_set = set(secret_cols)
+        public_set = set(public_cols)
+        redacted_set = set(redacted_cols)
+        actual_cols = set(srv_tables[name])
+
+        for col in sorted(secret_set):
+            if not col.startswith("secret_"):
+                errors.append(f"schema/tables.toml: [server.{name}] secret column '{col}' must start with secret_")
+        for col in sorted(public_set):
+            if col.startswith("secret_"):
+                errors.append(f"schema/tables.toml: [server.{name}] secret column '{col}' must not appear in ops_public_columns")
+        overlap = secret_set & public_set
+        if overlap:
+            errors.append(f"schema/tables.toml: [server.{name}] columns in both secret_columns and ops_public_columns: {sorted(overlap)}")
+        bad_redacted = redacted_set - public_set
+        if bad_redacted:
+            errors.append(f"schema/tables.toml: [server.{name}] path_redacted_columns not in ops_public_columns: {sorted(bad_redacted)}")
+
+        union_cols = secret_set | public_set
+        if union_cols != actual_cols:
+            missing_cols = sorted(actual_cols - union_cols)
+            extra_cols = sorted(union_cols - actual_cols)
+            errors.append(
+                f"schema/tables.toml: [server.{name}] columns mismatch schema/server.sql "
+                f"(missing={missing_cols}, extra={extra_cols})"
+            )
+
+        if role == "durable_immutable":
+            trigs = srv_triggers.get(name, set())
+            for req in (f"{name}_no_update", f"{name}_no_delete"):
+                if req not in trigs:
+                    errors.append(
+                        f"schema/server.sql: durable_immutable table '{name}' is missing trigger '{req}'"
+                    )
 
 
 def check_sql_fragment(raw_sql: str, location: str, errors: list[str], check_single_arrow: bool) -> None:
@@ -97,12 +268,14 @@ def main() -> None:
             check_single_arrow = SQL_CLAUSE_HINT_RE.search(lit) is not None
             check_sql_fragment(lit, f"{posix}:{start_line}", errors, check_single_arrow=check_single_arrow)
 
+    check_tables_manifest(root, errors)
+
     if errors:
         for e in errors:
             print(f"error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    print("Schema checks: ok (SQL JSON ban clean).")
+    print("Schema checks: ok (SQL JSON ban and tables.toml manifest clean).")
 
 
 if __name__ == "__main__":

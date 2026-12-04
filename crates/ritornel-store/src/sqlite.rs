@@ -88,13 +88,22 @@ impl Location {
         Ok(connection)
     }
 
-    fn open_reader(&self) -> Result<Connection, Error> {
+    pub(crate) fn open_reader(&self) -> Result<Connection, Error> {
         let connection = self.open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.pragma_update(None, "query_only", true)?;
         if matches!(self, Self::File(_)) {
             connection.pragma_update(None, "mmap_size", READER_MMAP_BYTES)?;
         }
         Ok(connection)
+    }
+
+    /// Ensures a file-backed database (and any WAL/SHM sidecars) is owner-only
+    /// (`0600` on Unix) before and after opening.
+    pub(crate) fn ensure_owner_only(&self, create: bool) -> Result<(), Error> {
+        let Self::File(path) = self else {
+            return Ok(());
+        };
+        crate::platform::ensure_owner_only(path, create)
     }
 
     /// Opens the write connection: the only one a process ever has for the

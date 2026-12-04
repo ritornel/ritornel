@@ -80,27 +80,27 @@ pub struct LinkSession {
 
 sql_row! {
     struct LinkSessionRow {
-        public_id: [u8; 16],
-        peer_server_pid: [u8; 16],
+        public_uuid: [u8; 16],
+        peer_server_uuid: [u8; 16],
         label: String,
-        token_hash: [u8; 32],
+        secret_token_hash: [u8; 32],
         created_at_ms: i64,
         peer_public_key: [u8; 32],
         role: Option<String>,
         permissions_json: String,
-        has_player: bool = "EXISTS (SELECT 1 FROM server_setting WHERE key = 'player.' || hex(session.peer_server_pid))",
+        has_player: bool = "EXISTS (SELECT 1 FROM server_setting WHERE key = 'player.' || hex(session.peer_server_uuid))",
     }
 }
 
 sql_row! {
     struct HubLinkRow {
-        hub_server_id: [u8; 16],
+        hub_server_uuid: [u8; 16],
         hub_public_key: [u8; 32],
         hub_name: String,
-        library_id: [u8; 16],
+        library_uuid: [u8; 16],
         hub_epoch: i64,
         routes_json: String,
-        token: String,
+        secret_token: String,
         linked_at_ms: i64,
     }
 }
@@ -135,7 +135,7 @@ impl ServerStore {
             match (identity.role, read_hub_link(transaction)?) {
                 // Whoever the player played for is not this library's.
                 (crate::Role::Unassigned, None) => {
-                    transaction.execute("UPDATE playback_session SET listener_pid = NULL", [])?;
+                    transaction.execute("UPDATE playback_session SET listener_uuid = NULL", [])?;
                 }
                 (crate::Role::Satellite, Some(held)) if held.is_of(&link) => {}
                 _ => {
@@ -146,12 +146,12 @@ impl ServerStore {
             }
             transaction.execute(
                 "INSERT INTO hub_link
-                   (id, hub_server_id, hub_public_key, hub_name, library_id, hub_epoch,
-                    routes_json, token, linked_at_ms)
+                   (id, hub_server_uuid, hub_public_key, hub_name, library_uuid, hub_epoch,
+                    routes_json, secret_token, linked_at_ms)
                  VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (id) DO UPDATE SET
                    hub_name = excluded.hub_name, hub_epoch = excluded.hub_epoch,
-                   routes_json = excluded.routes_json, token = excluded.token,
+                   routes_json = excluded.routes_json, secret_token = excluded.secret_token,
                    linked_at_ms = excluded.linked_at_ms",
                 (
                     link.hub.as_bytes(),
@@ -165,7 +165,7 @@ impl ServerStore {
                 ),
             )?;
             transaction.execute(
-                "UPDATE server_identity SET role = 'satellite', library_id = ?1 WHERE id = 1",
+                "UPDATE server_identity SET role = 'satellite', library_uuid = ?1 WHERE id = 1",
                 [link.library_id.as_bytes()],
             )?;
             record_receipt(transaction, &command, JOIN_METHOD, CARRIED_OUT, now_ms)?;
@@ -195,10 +195,10 @@ impl ServerStore {
             mark_listens_of(transaction, link.library_id)?;
             transaction.execute("DELETE FROM hub_link WHERE id = 1", [])?;
             transaction.execute(
-                "UPDATE server_identity SET role = 'unassigned', library_id = NULL WHERE id = 1",
+                "UPDATE server_identity SET role = 'unassigned', library_uuid = NULL WHERE id = 1",
                 [],
             )?;
-            transaction.execute("UPDATE playback_session SET listener_pid = NULL", [])?;
+            transaction.execute("UPDATE playback_session SET listener_uuid = NULL", [])?;
             record_receipt(transaction, &command, UNLINK_METHOD, CARRIED_OUT, now_ms)?;
             read_identity(transaction)?
                 .ok_or(Error::Corrupt("a server with no identity"))
@@ -222,7 +222,7 @@ impl ServerStore {
                 return Ok(None);
             }
             let replaced = transaction.execute(
-                "UPDATE hub_link SET token = ?1 WHERE id = 1 AND token = ?2",
+                "UPDATE hub_link SET secret_token = ?1 WHERE id = 1 AND secret_token = ?2",
                 (new.expose(), old.expose()),
             )? > 0;
             if replaced {
@@ -240,7 +240,7 @@ impl ServerStore {
             Ok(connection
                 .query_row(
                     "SELECT peer_public_key FROM session
-                     WHERE peer_server_pid = ?1 AND peer_public_key IS NOT NULL
+                     WHERE peer_server_uuid = ?1 AND peer_public_key IS NOT NULL
                      ORDER BY id DESC LIMIT 1",
                     [peer.as_bytes()],
                     sql_row::scalar,
@@ -272,7 +272,7 @@ impl ServerStore {
             let known: Option<[u8; 32]> = transaction
                 .query_row(
                     "SELECT peer_public_key FROM session
-                     WHERE peer_server_pid = ?1 AND peer_public_key IS NOT NULL
+                     WHERE peer_server_uuid = ?1 AND peer_public_key IS NOT NULL
                      ORDER BY id DESC LIMIT 1",
                     [peer.as_bytes()],
                     sql_row::scalar,
@@ -287,9 +287,9 @@ impl ServerStore {
             let session = new_id(now_ms, entropy)?;
             transaction.execute(
                 "INSERT INTO session
-                   (public_id, subject_kind, label, kind, role, permissions_json, token_hash,
-                    created_at_ms, peer_server_pid, peer_public_key)
-                 VALUES (?1, 'server', ?2, 'full', ?3, ?4, ?5, ?6, ?7, ?8)",
+                   (public_uuid, actor_kind, label, role, permissions_json, secret_token_hash,
+                    created_at_ms, peer_server_uuid, peer_public_key)
+                 VALUES (?1, 'server', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 (
                     session.as_bytes(),
                     &label,
@@ -325,8 +325,8 @@ impl ServerStore {
             let held: Option<i64> = transaction
                 .query_row(
                     "SELECT id FROM session
-                     WHERE public_id = ?1 AND revoked_at_ms IS NULL
-                       AND peer_server_pid IS NOT NULL",
+                     WHERE public_uuid = ?1 AND revoked_at_ms IS NULL
+                       AND peer_server_uuid IS NOT NULL",
                     [current.as_bytes()],
                     sql_row::scalar,
                 )
@@ -338,10 +338,10 @@ impl ServerStore {
             let session = new_id(now_ms, entropy)?;
             transaction.execute(
                 "INSERT INTO session
-                   (public_id, subject_kind, label, kind, role, permissions_json, token_hash,
-                    created_at_ms, peer_server_pid, peer_public_key)
-                 SELECT ?1, subject_kind, label, kind, role, permissions_json, ?2, ?3,
-                        peer_server_pid, peer_public_key
+                   (public_uuid, actor_kind, label, role, permissions_json, secret_token_hash,
+                    created_at_ms, peer_server_uuid, peer_public_key)
+                 SELECT ?1, actor_kind, label, role, permissions_json, ?2, ?3,
+                        peer_server_uuid, peer_public_key
                  FROM session WHERE id = ?4",
                 (session.as_bytes(), token.hash(), now_ms, row),
             )?;
@@ -360,8 +360,8 @@ impl ServerStore {
                 now_ms,
                 "EXISTS (
                     SELECT 1 FROM session AS used
-                    WHERE used.public_id = ?2 AND used.revoked_at_ms IS NULL
-                      AND used.peer_server_pid = session.peer_server_pid
+                    WHERE used.public_uuid = ?2 AND used.revoked_at_ms IS NULL
+                      AND used.peer_server_uuid = session.peer_server_uuid
                       AND used.id > session.id)",
                 &[session.as_bytes()],
             )
@@ -374,7 +374,7 @@ impl ServerStore {
             let revoked = revoke(
                 transaction,
                 now_ms,
-                "peer_server_pid IS NOT NULL AND public_id = ?2",
+                "peer_server_uuid IS NOT NULL AND public_uuid = ?2",
                 &[session.as_bytes()],
             )?;
             Ok(!revoked.is_empty())
@@ -397,7 +397,7 @@ impl ServerStore {
             let revoked = revoke(
                 transaction,
                 now_ms,
-                "peer_server_pid = ?2",
+                "peer_server_uuid = ?2",
                 &[peer.as_bytes()],
             )?;
             if revoked.is_empty() {
@@ -426,7 +426,7 @@ impl ServerStore {
         self.transact(move |transaction, _, _| {
             let changed = transaction.execute(
                 "UPDATE session SET label = ?1
-                 WHERE peer_server_pid = ?2 AND revoked_at_ms IS NULL AND label != ?1",
+                 WHERE peer_server_uuid = ?2 AND revoked_at_ms IS NULL AND label != ?1",
                 (&label, peer.as_bytes()),
             )?;
             Ok(changed > 0)
@@ -461,7 +461,7 @@ impl ServerStore {
             let rows = LinkSessionRow::query_all(
                 connection,
                 "FROM session
-                 WHERE peer_server_pid IS NOT NULL AND revoked_at_ms IS NULL
+                 WHERE peer_server_uuid IS NOT NULL AND revoked_at_ms IS NULL
                  ORDER BY id",
                 [],
             )?;
@@ -470,10 +470,10 @@ impl ServerStore {
                 let role = row.role.as_deref().and_then(TokenRole::parse);
                 let permissions = permissions_from_json(&row.permissions_json)?;
                 sessions.push(LinkSession {
-                    session: Id::from_bytes(row.public_id),
-                    peer: Id::from_bytes(row.peer_server_pid),
+                    session: Id::from_bytes(row.public_uuid),
+                    peer: Id::from_bytes(row.peer_server_uuid),
                     label: row.label,
-                    token_hash: row.token_hash,
+                    token_hash: row.secret_token_hash,
                     created_at_ms: row.created_at_ms,
                     public_key: row.peer_public_key,
                     role,
@@ -557,7 +557,7 @@ pub const LISTEN_LIBRARY: &str = "outbox.library.";
 fn mark_listens_of(transaction: &Transaction<'_>, library: Id) -> Result<(), Error> {
     transaction.execute(
         "INSERT INTO server_setting (key, value_json)
-         SELECT ?1 || hex(listen_id), json_quote(?2) FROM listen_staging WHERE true
+         SELECT ?1 || hex(listen_uuid), json_quote(?2) FROM observation_outbox WHERE true
          ON CONFLICT (key) DO NOTHING",
         (LISTEN_LIBRARY, library.to_string()),
     )?;
@@ -585,7 +585,7 @@ fn revoke(
 ) -> Result<Vec<Id>, Error> {
     let mut statement = transaction.prepare(&format!(
         "UPDATE session SET revoked_at_ms = ?1
-         WHERE revoked_at_ms IS NULL AND {which} RETURNING public_id"
+         WHERE revoked_at_ms IS NULL AND {which} RETURNING public_uuid"
     ))?;
     let mut all: Vec<&dyn rusqlite::ToSql> = vec![&now_ms];
     all.extend(params);
@@ -601,13 +601,13 @@ fn read_hub_link(connection: &Connection) -> Result<Option<HubLink>, Error> {
     let row = HubLinkRow::query_optional(connection, "FROM hub_link WHERE id = 1", [])?;
     row.map(|row| {
         Ok(HubLink {
-            hub: Id::from_bytes(row.hub_server_id),
+            hub: Id::from_bytes(row.hub_server_uuid),
             hub_public_key: row.hub_public_key,
             hub_name: row.hub_name,
-            library_id: Id::from_bytes(row.library_id),
+            library_id: Id::from_bytes(row.library_uuid),
             hub_epoch: row.hub_epoch,
             routes: serde_json::from_str(&row.routes_json)?,
-            token: SessionToken::new(row.token),
+            token: SessionToken::new(row.secret_token),
             linked_at_ms: row.linked_at_ms,
         })
     })
@@ -780,7 +780,7 @@ mod tests {
         store
             .transact(move |tx, now_ms, _| {
                 tx.execute(
-                    "INSERT INTO playback_session (player_pid, listener_pid, updated_at_ms)
+                    "INSERT INTO playback_session (player_uuid, listener_uuid, updated_at_ms)
                      VALUES (?1, ?2, ?3)",
                     (player.as_bytes(), [0x66_u8; 16], now_ms),
                 )?;
@@ -796,7 +796,7 @@ mod tests {
         let listener: Option<[u8; 16]> = store
             .read(|db| {
                 Ok(db.query_row(
-                    "SELECT listener_pid FROM playback_session WHERE player_pid = ?1",
+                    "SELECT listener_uuid FROM playback_session WHERE player_uuid = ?1",
                     [player.as_bytes()],
                     sql_row::scalar,
                 )?)

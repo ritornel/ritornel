@@ -15,9 +15,6 @@ use crate::playback::queue::{QueueWrite, Repeat};
 use crate::{Command, Error, Id, ServerStore};
 use std::sync::PoisonError;
 
-/// The kind of outbox row that delivers a listen to the hub.
-pub(crate) const DELIVER_LISTEN: &str = "history.ingest";
-
 /// Sentinel `next_attempt_at_ms` marking an outbox row as quarantined after a
 /// permanent rejection from the hub. Quarantined rows are skipped by automatic
 /// delivery passes until retried or discarded, while remaining visible in
@@ -50,7 +47,11 @@ impl OutboxStatus {
 /// record or why reconstruction failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxListen {
-    pub listen_id: Id,
+    /// Integer row ID in `observation_outbox` (present even when `listen_uuid`
+    /// is malformed on disk).
+    pub row_id: i64,
+    /// Decoded listen UUID, or `None` if `listen_uuid` is malformed on disk.
+    pub listen_id: Option<Id>,
     pub status: OutboxStatus,
     pub attempts: i64,
     pub created_at_ms: i64,
@@ -281,7 +282,9 @@ pub(crate) struct Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Delivery {
     pub(crate) row: i64,
-    pub(crate) listen_id: Id,
+    /// `None` when `listen_uuid` is malformed on disk so the delivery loop
+    /// can quarantine the row by integer `row` ID without blocking later rows.
+    pub(crate) listen_id: Option<Id>,
     pub(crate) attempts: i64,
 }
 
@@ -293,11 +296,20 @@ fn optional_id(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Id>> {
     Ok(row.get::<_, Option<[u8; 16]>>(column)?.map(Id::from_bytes))
 }
 
+fn decode_id_lossy(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Id>> {
+    Ok(row
+        .get_ref(column)?
+        .as_blob()
+        .ok()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .map(Id::from_bytes))
+}
+
 fn parsed<T>(text: String, parse: impl FnOnce(&str) -> Option<T>) -> rusqlite::Result<T> {
     parse(&text).ok_or(rusqlite::Error::InvalidQuery)
 }
 
-const ENTRY_COLUMNS: &str = "id, public_id, appearance_pid, context_kind, context_ref,
+const ENTRY_COLUMNS: &str = "id, public_uuid, appearance_uuid, context_kind, context_uuid,
     added_by_session_id, failed_reason, position, shuffle_position";
 
 fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
@@ -318,8 +330,8 @@ fn session(connection: &Connection, player: Id) -> Result<Session, Error> {
     Ok(connection
         .query_row(
             "SELECT queue_revision, state_revision, current_entry_id, position_ms,
-                    resume_listen_pid, listener_pid, shuffle, repeat, volume, muted
-             FROM playback_session WHERE player_pid = ?1",
+                    resume_listen_uuid, listener_uuid, shuffle, repeat, volume, muted
+             FROM playback_session WHERE player_uuid = ?1",
             [player.as_bytes()],
             |row| {
                 Ok(Session {
@@ -343,20 +355,20 @@ fn session(connection: &Connection, player: Id) -> Result<Session, Error> {
 /// Makes the player's session, if it has none stored yet.
 fn ensure_session(transaction: &Transaction<'_>, player: Id, now_ms: i64) -> Result<(), Error> {
     transaction.execute(
-        "INSERT INTO playback_session (player_pid, updated_at_ms) VALUES (?1, ?2)
-         ON CONFLICT (player_pid) DO NOTHING",
+        "INSERT INTO playback_session (player_uuid, updated_at_ms) VALUES (?1, ?2)
+         ON CONFLICT (player_uuid) DO NOTHING",
         (player.as_bytes(), now_ms),
     )?;
     Ok(())
 }
 
-const STAGED_COLUMNS: &str = "listen_id, listener_pid, actor_session_id, played_on_server_pid,
-    appearance_pid, asset_pid, source_item_pid, source_revision_no, started_at_utc_ms, zone_name,
-    started_mono_ms, boot_id, start_reason, continues_listen_id, start_position_ms,
+const STAGED_COLUMNS: &str = "listen_uuid, listener_uuid, actor_session_id, played_on_server_uuid,
+    appearance_uuid, asset_uuid, source_item_uuid, source_revision_no, started_at_ms, zone_name,
+    started_mono_ms, boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
     track_duration_ms, ms_played, heard_ranges_json, max_position_ms, seek_count, pause_count,
-    context_kind, context_ref, shuffle, end_position_ms, end_reason, ended_at_utc_ms,
-    checkpoint_at_ms, queue_entry_pid, ended_mono_ms, checkpoint_position_ms, checkpoint_mono_ms,
-    heard_ranges_approximate, player_pid, copy_kind, device_kind, via";
+    context_kind, context_uuid, shuffle, end_position_ms, end_reason, ended_at_ms,
+    checkpoint_at_ms, queue_entry_uuid, ended_mono_ms, checkpoint_position_ms, checkpoint_mono_ms,
+    heard_ranges_approximate, player_uuid, copy_kind, hardware_kind, via";
 
 fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
     let end_reason: Option<String> = row.get(25)?;
@@ -427,9 +439,9 @@ fn save_place(
     ensure_session(transaction, player, now_ms)?;
     transaction.execute(
         "UPDATE playback_session
-         SET current_entry_id = ?1, position_ms = ?2, resume_listen_pid = ?3,
+         SET current_entry_id = ?1, position_ms = ?2, resume_listen_uuid = ?3,
              state_revision = state_revision + 1, updated_at_ms = ?4
-         WHERE player_pid = ?5",
+         WHERE player_uuid = ?5",
         (
             current,
             position_ms,
@@ -456,8 +468,8 @@ fn insert_entries(
         let rows = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; batch.len()].join(", ");
         let mut insert = transaction.prepare_cached(&format!(
             "INSERT INTO queue_entry
-               (id, public_id, appearance_pid, position, shuffle_position, context_kind,
-                context_ref, added_by_session_id, added_at_ms, player_pid)
+               (id, public_uuid, appearance_uuid, position, shuffle_position, context_kind,
+                context_uuid, added_by_session_id, added_at_ms, player_uuid)
              VALUES {rows}"
         ))?;
         let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(batch.len() * 10);
@@ -489,13 +501,14 @@ fn close(
     now_ms: i64,
 ) -> Result<(), Error> {
     let closed = transaction.execute(
-        "UPDATE listen_staging
+        "UPDATE observation_outbox
          SET ms_played = ?2, heard_ranges_json = ?3, max_position_ms = ?4, seek_count = ?5,
-             pause_count = ?6, end_position_ms = ?7, end_reason = ?8, ended_at_utc_ms = ?9,
+             pause_count = ?6, end_position_ms = ?7, end_reason = ?8, ended_at_ms = ?9,
              ended_mono_ms = ?10, checkpoint_at_ms = ?11, checkpoint_position_ms = ?7,
              checkpoint_mono_ms = coalesce(?10, checkpoint_mono_ms),
-             heard_ranges_approximate = max(heard_ranges_approximate, ?12)
-         WHERE listen_id = ?1 AND ended_at_utc_ms IS NULL",
+             heard_ranges_approximate = max(heard_ranges_approximate, ?12),
+             next_attempt_at_ms = ?11, queued_at_ms = ?11
+         WHERE listen_uuid = ?1 AND ended_at_ms IS NULL",
         rusqlite::params![
             listen_id.as_bytes(),
             heard.ms_played,
@@ -514,17 +527,6 @@ fn close(
     if closed == 0 {
         return Err(Error::Corrupt("a listen to close that is not open"));
     }
-    deliver(transaction, listen_id, now_ms)
-}
-
-/// Queues a closed listen's delivery to the hub.
-fn deliver(transaction: &Transaction<'_>, listen_id: Id, now_ms: i64) -> Result<(), Error> {
-    transaction.execute(
-        "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
-         VALUES (?1, ?2, ?3, ?3)
-         ON CONFLICT (kind, dedupe_key) DO NOTHING",
-        (DELIVER_LISTEN, listen_id.as_bytes(), now_ms),
-    )?;
     Ok(())
 }
 
@@ -537,21 +539,23 @@ fn upsert(
     now_ms: i64,
 ) -> Result<(), Error> {
     let (started, heard, ended) = (&listen.started, &listen.heard, listen.ended.as_ref());
+    let queued = ended.map(|_| now_ms);
     let written = transaction
         .prepare_cached(
-            "INSERT INTO listen_staging
-               (listen_id, listener_pid, actor_session_id, played_on_server_pid, appearance_pid,
-                asset_pid, copy_kind, source_item_pid, source_revision_no, started_at_utc_ms,
-                zone_name, started_mono_ms, boot_id, start_reason, continues_listen_id,
-                start_position_ms, track_duration_ms, context_kind, context_ref, shuffle,
-                queue_entry_pid, ms_played, heard_ranges_json, heard_ranges_approximate,
+            "INSERT INTO observation_outbox
+               (listen_uuid, listener_uuid, actor_session_id, played_on_server_uuid, appearance_uuid,
+                asset_uuid, copy_kind, source_item_uuid, source_revision_no, started_at_ms,
+                zone_name, started_mono_ms, boot_uuid, start_reason, continues_listen_uuid,
+                start_position_ms, track_duration_ms, context_kind, context_uuid, shuffle,
+                queue_entry_uuid, ms_played, heard_ranges_json, heard_ranges_approximate,
                 max_position_ms, seek_count, pause_count, checkpoint_at_ms,
                 checkpoint_position_ms, checkpoint_mono_ms, end_position_ms, end_reason,
-                ended_at_utc_ms, ended_mono_ms, player_pid, device_kind, via)
+                ended_at_ms, ended_mono_ms, player_uuid, hardware_kind, via,
+                next_attempt_at_ms, queued_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                      ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                     ?33, ?34, ?35, ?36, ?37)
-             ON CONFLICT (listen_id) DO UPDATE SET
+                     ?33, ?34, ?35, ?36, ?37, ?38, ?39)
+             ON CONFLICT (listen_uuid) DO UPDATE SET
                ms_played = excluded.ms_played, heard_ranges_json = excluded.heard_ranges_json,
                heard_ranges_approximate =
                  max(heard_ranges_approximate, excluded.heard_ranges_approximate),
@@ -560,8 +564,10 @@ fn upsert(
                checkpoint_position_ms = excluded.checkpoint_position_ms,
                checkpoint_mono_ms = excluded.checkpoint_mono_ms,
                end_position_ms = excluded.end_position_ms, end_reason = excluded.end_reason,
-               ended_at_utc_ms = excluded.ended_at_utc_ms, ended_mono_ms = excluded.ended_mono_ms
-             WHERE listen_staging.ended_at_utc_ms IS NULL",
+               ended_at_ms = excluded.ended_at_ms, ended_mono_ms = excluded.ended_mono_ms,
+               next_attempt_at_ms = excluded.next_attempt_at_ms,
+               queued_at_ms = excluded.queued_at_ms
+             WHERE observation_outbox.ended_at_ms IS NULL",
         )?
         .execute(rusqlite::params![
             started.listen_id.as_bytes(),
@@ -603,6 +609,8 @@ fn upsert(
             started.player.as_bytes(),
             started.device_kind.map(DeviceKind::as_str),
             started.via.map(PlayedVia::as_str),
+            queued,
+            queued,
         ])?;
     if written == 0 {
         return Ok(());
@@ -610,10 +618,7 @@ fn upsert(
     if let Some(library) = started.library {
         mark_listen(transaction, started.listen_id, library)?;
     }
-    match ended {
-        Some(_) => deliver(transaction, started.listen_id, now_ms),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 impl ServerStore {
@@ -626,8 +631,8 @@ impl ServerStore {
     pub fn other_players(&self, own: Id) -> Result<Vec<Id>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT player_pid FROM playback_session WHERE player_pid <> ?1
-                 ORDER BY player_pid",
+                "SELECT player_uuid FROM playback_session WHERE player_uuid <> ?1
+                 ORDER BY player_uuid",
             )?;
             let rows =
                 statement.query_map([own.as_bytes()], |row| Ok(Id::from_bytes(row.get(0)?)))?;
@@ -639,7 +644,7 @@ impl ServerStore {
     pub(crate) fn queue(&self, player: Id) -> Result<Vec<Entry>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM queue_entry WHERE player_pid = ?1
+                "SELECT {ENTRY_COLUMNS} FROM queue_entry WHERE player_uuid = ?1
                  ORDER BY position, id"
             ))?;
             let rows = statement.query_map([player.as_bytes()], entry)?;
@@ -702,7 +707,7 @@ impl ServerStore {
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT id FROM session WHERE public_id = ?1",
+                    "SELECT id FROM session WHERE public_uuid = ?1",
                     [session.as_bytes()],
                     |row| row.get(0),
                 )
@@ -738,31 +743,31 @@ impl ServerStore {
                 // The session's entry may be among those that go; its
                 // place is saved again below.
                 transaction.execute(
-                    "UPDATE playback_session SET current_entry_id = NULL WHERE player_pid = ?1",
+                    "UPDATE playback_session SET current_entry_id = NULL WHERE player_uuid = ?1",
                     [player.as_bytes()],
                 )?;
             }
             if write.clear {
                 transaction.execute(
-                    "DELETE FROM queue_entry WHERE player_pid = ?1",
+                    "DELETE FROM queue_entry WHERE player_uuid = ?1",
                     [player.as_bytes()],
                 )?;
             }
-            let mut remove =
-                transaction.prepare("DELETE FROM queue_entry WHERE id = ?1 AND player_pid = ?2")?;
+            let mut remove = transaction
+                .prepare("DELETE FROM queue_entry WHERE id = ?1 AND player_uuid = ?2")?;
             for row in &write.remove {
                 remove.execute((row, player.as_bytes()))?;
             }
             drop(remove);
             if write.shuffle == Some(false) {
                 transaction.execute(
-                    "UPDATE queue_entry SET shuffle_position = NULL WHERE player_pid = ?1",
+                    "UPDATE queue_entry SET shuffle_position = NULL WHERE player_uuid = ?1",
                     [player.as_bytes()],
                 )?;
             }
             let mut moved = transaction.prepare(
                 "UPDATE queue_entry SET position = ?2, shuffle_position = ?3
-                 WHERE id = ?1 AND player_pid = ?4",
+                 WHERE id = ?1 AND player_uuid = ?4",
             )?;
             for (row, position, place) in &write.moved {
                 moved.execute((row, position, place, player.as_bytes()))?;
@@ -771,31 +776,31 @@ impl ServerStore {
             insert_entries(transaction, player, &write.insert, now_ms)?;
             if let Some(shuffle) = write.shuffle {
                 transaction.execute(
-                    "UPDATE playback_session SET shuffle = ?1 WHERE player_pid = ?2",
+                    "UPDATE playback_session SET shuffle = ?1 WHERE player_uuid = ?2",
                     (shuffle, player.as_bytes()),
                 )?;
             }
             if let Some(repeat) = change.repeat {
                 transaction.execute(
-                    "UPDATE playback_session SET repeat = ?1 WHERE player_pid = ?2",
+                    "UPDATE playback_session SET repeat = ?1 WHERE player_uuid = ?2",
                     (repeat.as_str(), player.as_bytes()),
                 )?;
             }
             if let Some(listener) = change.listener {
                 transaction.execute(
-                    "UPDATE playback_session SET listener_pid = ?1 WHERE player_pid = ?2",
+                    "UPDATE playback_session SET listener_uuid = ?1 WHERE player_uuid = ?2",
                     (listener.as_bytes(), player.as_bytes()),
                 )?;
             }
             if let Some((volume, muted)) = change.volume {
                 transaction.execute(
-                    "UPDATE playback_session SET volume = ?1, muted = ?2 WHERE player_pid = ?3",
+                    "UPDATE playback_session SET volume = ?1, muted = ?2 WHERE player_uuid = ?3",
                     (volume, muted, player.as_bytes()),
                 )?;
             }
             let revision = if change.bump { current + 1 } else { current };
             transaction.execute(
-                "UPDATE playback_session SET queue_revision = ?1 WHERE player_pid = ?2",
+                "UPDATE playback_session SET queue_revision = ?1 WHERE player_uuid = ?2",
                 (revision, player.as_bytes()),
             )?;
             save_place(transaction, player, change.place, now_ms)?;
@@ -838,7 +843,7 @@ impl ServerStore {
         self.transact(move |transaction, now_ms, _| {
             ensure_session(transaction, player, now_ms)?;
             transaction.execute(
-                "UPDATE playback_session SET listener_pid = ?1 WHERE player_pid = ?2",
+                "UPDATE playback_session SET listener_uuid = ?1 WHERE player_uuid = ?2",
                 (listener.as_bytes(), player.as_bytes()),
             )?;
             Ok(())
@@ -850,7 +855,7 @@ impl ServerStore {
     pub(crate) fn leave_listener(&self, player: Id, current: Option<i64>) -> Result<(), Error> {
         self.transact(move |transaction, now_ms, _| {
             transaction.execute(
-                "UPDATE playback_session SET listener_pid = NULL WHERE player_pid = ?1",
+                "UPDATE playback_session SET listener_uuid = NULL WHERE player_uuid = ?1",
                 [player.as_bytes()],
             )?;
             save_place(transaction, player, (current, 0, None), now_ms)
@@ -861,7 +866,7 @@ impl ServerStore {
     pub(crate) fn mark_failed(&self, player: Id, entry: i64, reason: String) -> Result<(), Error> {
         self.transact(move |transaction, _, _| {
             transaction.execute(
-                "UPDATE queue_entry SET failed_reason = ?2 WHERE id = ?1 AND player_pid = ?3",
+                "UPDATE queue_entry SET failed_reason = ?2 WHERE id = ?1 AND player_uuid = ?3",
                 (entry, &reason, player.as_bytes()),
             )?;
             Ok(())
@@ -873,7 +878,7 @@ impl ServerStore {
         self.transact(move |transaction, _, _| {
             transaction.execute(
                 "UPDATE queue_entry SET failed_reason = NULL
-                 WHERE id = ?1 AND player_pid = ?2 AND failed_reason IS NOT NULL",
+                 WHERE id = ?1 AND player_uuid = ?2 AND failed_reason IS NOT NULL",
                 (entry, player.as_bytes()),
             )?;
             Ok(())
@@ -922,8 +927,8 @@ impl ServerStore {
     fn close_crashed(&self, player: Option<Id>) -> Result<Vec<Id>, Error> {
         self.transact(move |transaction, now_ms, _| {
             let mut statement = transaction.prepare(&format!(
-                "SELECT {STAGED_COLUMNS} FROM listen_staging
-                 WHERE ended_at_utc_ms IS NULL AND (?1 IS NULL OR player_pid = ?1) ORDER BY id"
+                "SELECT {STAGED_COLUMNS} FROM observation_outbox
+                 WHERE ended_at_ms IS NULL AND (?1 IS NULL OR player_uuid = ?1) ORDER BY id"
             ))?;
             let open: Vec<Staged> = statement
                 .query_map([player.as_ref().map(Id::as_bytes)], staged)?
@@ -952,11 +957,11 @@ impl ServerStore {
                 // back whose own listen was not saved stands.
                 transaction.execute(
                     "UPDATE playback_session
-                     SET resume_listen_pid = ?1, position_ms = min(position_ms, ?2),
+                     SET resume_listen_uuid = ?1, position_ms = min(position_ms, ?2),
                          updated_at_ms = ?3
-                     WHERE player_pid = ?4
+                     WHERE player_uuid = ?4
                        AND current_entry_id = (SELECT id FROM queue_entry
-                                               WHERE player_pid = ?4 AND public_id = ?5)",
+                                               WHERE player_uuid = ?4 AND public_uuid = ?5)",
                     (
                         listen.started.listen_id.as_bytes(),
                         listen.checkpoint_position_ms,
@@ -974,9 +979,9 @@ impl ServerStore {
     pub(crate) fn staged_resumes(&self) -> Result<Vec<Staged>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare(&format!(
-                "SELECT {STAGED_COLUMNS} FROM listen_staging
-                 WHERE ended_at_utc_ms IS NOT NULL
-                   AND listen_id IN (SELECT resume_listen_pid FROM playback_session)
+                "SELECT {STAGED_COLUMNS} FROM observation_outbox
+                 WHERE ended_at_ms IS NOT NULL
+                   AND listen_uuid IN (SELECT resume_listen_uuid FROM playback_session)
                  ORDER BY id"
             ))?;
             Ok(statement.query_map([], staged)?.collect::<Result<_, _>>()?)
@@ -987,24 +992,41 @@ impl ServerStore {
     pub(crate) fn forget_resume(&self, listen_id: Id) -> Result<(), Error> {
         self.transact(move |transaction, now_ms, _| {
             transaction.execute(
-                "UPDATE playback_session SET resume_listen_pid = NULL, updated_at_ms = ?2
-                 WHERE resume_listen_pid = ?1",
+                "UPDATE playback_session SET resume_listen_uuid = NULL, updated_at_ms = ?2
+                 WHERE resume_listen_uuid = ?1",
                 (listen_id.as_bytes(), now_ms),
             )?;
             Ok(())
         })
     }
 
-    /// The staged listen with this ID.
+    /// The staged listen with this ID. Permanent row-decoding errors (such as
+    /// an unknown enum word or invalid UUID blob) classify as [`Error::Corrupt`]
+    /// so the delivery worker can quarantine the malformed row without stalling
+    /// later listens, while SQLite I/O or lock errors remain [`Error::Sqlite`].
     pub(crate) fn staged_listen(&self, listen_id: Id) -> Result<Option<Staged>, Error> {
         self.read(|connection| {
-            Ok(connection
+            match connection
                 .query_row(
-                    &format!("SELECT {STAGED_COLUMNS} FROM listen_staging WHERE listen_id = ?1"),
+                    &format!(
+                        "SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"
+                    ),
                     [listen_id.as_bytes()],
                     staged,
                 )
-                .optional()?)
+                .optional()
+            {
+                Ok(found) => Ok(found),
+                Err(
+                    rusqlite::Error::InvalidQuery
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::Utf8Error(..),
+                ) => Err(Error::Corrupt(
+                    "corrupt staged listen in observation_outbox",
+                )),
+                Err(other) => Err(Error::from(other)),
+            }
         })
     }
 
@@ -1020,29 +1042,23 @@ impl ServerStore {
     ) -> Result<(Vec<Delivery>, Option<i64>), Error> {
         const FOR_IT: &str = "NOT EXISTS (
             SELECT 1 FROM server_setting
-            WHERE key = ?4 || hex(outbox.dedupe_key) AND value_json != json_quote(?5))";
+            WHERE key = ?3 || hex(observation_outbox.listen_uuid) AND value_json != json_quote(?4))";
         let library = library.to_string();
         self.read(|connection| {
             let mut statement = connection.prepare(&format!(
-                "SELECT id, dedupe_key, attempts FROM outbox
-                 WHERE kind = ?1 AND next_attempt_at_ms <= ?2 AND next_attempt_at_ms < ?3
+                "SELECT id, listen_uuid, attempts FROM observation_outbox
+                 WHERE next_attempt_at_ms IS NOT NULL
+                   AND next_attempt_at_ms <= ?1 AND next_attempt_at_ms < ?2
                    AND {FOR_IT}
-                 ORDER BY id LIMIT ?6"
+                 ORDER BY id LIMIT ?5"
             ))?;
             let due = statement
                 .query_map(
-                    (
-                        DELIVER_LISTEN,
-                        now_ms,
-                        QUARANTINED_AT_MS,
-                        LISTEN_LIBRARY,
-                        &library,
-                        limit,
-                    ),
+                    (now_ms, QUARANTINED_AT_MS, LISTEN_LIBRARY, &library, limit),
                     |row| {
                         Ok(Delivery {
                             row: row.get(0)?,
-                            listen_id: id(row, 1)?,
+                            listen_id: decode_id_lossy(row, 1)?,
                             attempts: row.get(2)?,
                         })
                     },
@@ -1050,17 +1066,12 @@ impl ServerStore {
                 .collect::<Result<_, _>>()?;
             let next: Option<i64> = connection.query_row(
                 &format!(
-                    "SELECT min(next_attempt_at_ms) FROM outbox
-                     WHERE kind = ?1 AND next_attempt_at_ms > ?2 AND next_attempt_at_ms < ?3
+                    "SELECT min(next_attempt_at_ms) FROM observation_outbox
+                     WHERE next_attempt_at_ms IS NOT NULL
+                       AND next_attempt_at_ms > ?1 AND next_attempt_at_ms < ?2
                        AND {FOR_IT}"
                 ),
-                (
-                    DELIVER_LISTEN,
-                    now_ms,
-                    QUARANTINED_AT_MS,
-                    LISTEN_LIBRARY,
-                    &library,
-                ),
+                (now_ms, QUARANTINED_AT_MS, LISTEN_LIBRARY, &library),
                 |row| row.get(0),
             )?;
             Ok((due, next))
@@ -1071,14 +1082,14 @@ impl ServerStore {
     pub fn undelivered_listens(&self) -> Result<i64, Error> {
         self.read(|connection| {
             Ok(connection.query_row(
-                "SELECT count(*) FROM outbox WHERE kind = ?1",
-                [DELIVER_LISTEN],
+                "SELECT count(*) FROM observation_outbox WHERE next_attempt_at_ms IS NOT NULL",
+                [],
                 |row| row.get(0),
             )?)
         })
     }
 
-    /// Outbox depths at `now_ms` across all outbox rows (`pending` counts
+    /// Outbox depths at `now_ms` across all queued listens (`pending` counts
     /// non-quarantined rows, `ready` counts non-quarantined rows due by
     /// `now_ms`, and `quarantined` counts rows paused at [`QUARANTINED_AT_MS`]).
     pub fn outbox_depths(&self, now_ms: i64) -> Result<OutboxDepths, Error> {
@@ -1088,7 +1099,8 @@ impl ServerStore {
                      coalesce(sum(CASE WHEN next_attempt_at_ms < ?2 THEN 1 ELSE 0 END), 0),
                      coalesce(sum(CASE WHEN next_attempt_at_ms <= ?1 AND next_attempt_at_ms < ?2 THEN 1 ELSE 0 END), 0),
                      coalesce(sum(CASE WHEN next_attempt_at_ms >= ?2 THEN 1 ELSE 0 END), 0)
-                 FROM outbox",
+                 FROM observation_outbox
+                 WHERE next_attempt_at_ms IS NOT NULL",
                 (now_ms, QUARANTINED_AT_MS),
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
@@ -1100,16 +1112,11 @@ impl ServerStore {
         })
     }
 
-    /// The hub has the listen: its staging row and its outbox row go, in
-    /// one transaction.
+    /// The hub has the listen: its closed outbox row goes, in one transaction.
     pub(crate) fn delivered(&self, listen_id: Id) -> Result<(), Error> {
         self.transact(move |transaction, _, _| {
             transaction.execute(
-                "DELETE FROM outbox WHERE kind = ?1 AND dedupe_key = ?2",
-                (DELIVER_LISTEN, listen_id.as_bytes()),
-            )?;
-            transaction.execute(
-                "DELETE FROM listen_staging WHERE listen_id = ?1 AND ended_at_utc_ms IS NOT NULL",
+                "DELETE FROM observation_outbox WHERE listen_uuid = ?1 AND ended_at_ms IS NOT NULL",
                 [listen_id.as_bytes()],
             )?;
             forget_settings(transaction, listen_id)?;
@@ -1127,8 +1134,9 @@ impl ServerStore {
         let next_at_ms = next_at_ms.min(QUARANTINED_AT_MS - 1);
         self.transact(move |transaction, _, _| {
             transaction.execute(
-                "UPDATE outbox SET attempts = attempts + 1, last_error = ?2, next_attempt_at_ms = ?3
-                 WHERE id = ?1",
+                "UPDATE observation_outbox
+                 SET attempts = attempts + 1, last_error = ?2, next_attempt_at_ms = ?3
+                 WHERE id = ?1 AND next_attempt_at_ms IS NOT NULL",
                 (row, &error, next_at_ms),
             )?;
             Ok(())
@@ -1140,8 +1148,9 @@ impl ServerStore {
     pub(crate) fn delivery_quarantined(&self, row: i64, error: String) -> Result<(), Error> {
         self.transact(move |transaction, _, _| {
             transaction.execute(
-                "UPDATE outbox SET attempts = attempts + 1, last_error = ?2, next_attempt_at_ms = ?3
-                 WHERE id = ?1",
+                "UPDATE observation_outbox
+                 SET attempts = attempts + 1, last_error = ?2, next_attempt_at_ms = ?3
+                 WHERE id = ?1 AND next_attempt_at_ms IS NOT NULL",
                 (row, &error, QUARANTINED_AT_MS),
             )?;
             Ok(())
@@ -1154,9 +1163,10 @@ impl ServerStore {
     pub fn reschedule_transient_deliveries(&self, now_ms: i64) -> Result<usize, Error> {
         self.transact(move |transaction, _, _| {
             let updated = transaction.execute(
-                "UPDATE outbox SET next_attempt_at_ms = ?2
-                 WHERE kind = ?1 AND next_attempt_at_ms > ?2 AND next_attempt_at_ms < ?3",
-                (DELIVER_LISTEN, now_ms, QUARANTINED_AT_MS),
+                "UPDATE observation_outbox SET next_attempt_at_ms = ?1
+                 WHERE next_attempt_at_ms IS NOT NULL
+                   AND next_attempt_at_ms > ?1 AND next_attempt_at_ms < ?2",
+                (now_ms, QUARANTINED_AT_MS),
             )?;
             Ok(updated)
         })
@@ -1164,44 +1174,60 @@ impl ServerStore {
 
     /// Lists waiting listens in `server.db`'s outbox, oldest first, with each
     /// staged [`ListenRecord`](crate::ListenRecord) reconstructed for inspection
-    /// or JSONL export.
+    /// or JSONL export. Rows with a malformed `listen_uuid` on disk are
+    /// surfaced with `listen_id: None` and a `record` error instead of failing
+    /// the whole listing.
     pub fn outbox_listens(&self, quarantined_only: bool) -> Result<Vec<OutboxListen>, Error> {
+        struct RawOutboxRow {
+            row_id: i64,
+            listen_id: Option<Id>,
+            attempts: i64,
+            created_at_ms: i64,
+            next_attempt_at_ms: i64,
+            last_error: Option<String>,
+        }
+        let map_row = |row: &Row<'_>| -> rusqlite::Result<RawOutboxRow> {
+            Ok(RawOutboxRow {
+                row_id: row.get(0)?,
+                listen_id: decode_id_lossy(row, 1)?,
+                attempts: row.get(2)?,
+                created_at_ms: row.get(3)?,
+                next_attempt_at_ms: row.get(4)?,
+                last_error: row.get(5)?,
+            })
+        };
         self.read(move |connection| {
-            let rows: Vec<(Id, i64, i64, i64, Option<String>)> = if quarantined_only {
+            let rows: Vec<RawOutboxRow> = if quarantined_only {
                 let mut statement = connection.prepare(
-                    "SELECT dedupe_key, attempts, created_at_ms, next_attempt_at_ms, last_error
-                     FROM outbox WHERE kind = ?1 AND next_attempt_at_ms >= ?2 ORDER BY id",
+                    "SELECT id, listen_uuid, attempts, queued_at_ms, next_attempt_at_ms, last_error
+                     FROM observation_outbox
+                     WHERE next_attempt_at_ms IS NOT NULL AND next_attempt_at_ms >= ?1
+                     ORDER BY id",
                 )?;
                 statement
-                    .query_map((DELIVER_LISTEN, QUARANTINED_AT_MS), |row| {
-                        Ok((
-                            id(row, 0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    })?
+                    .query_map([QUARANTINED_AT_MS], map_row)?
                     .collect::<Result<_, _>>()?
             } else {
                 let mut statement = connection.prepare(
-                    "SELECT dedupe_key, attempts, created_at_ms, next_attempt_at_ms, last_error
-                     FROM outbox WHERE kind = ?1 ORDER BY id",
+                    "SELECT id, listen_uuid, attempts, queued_at_ms, next_attempt_at_ms, last_error
+                     FROM observation_outbox
+                     WHERE next_attempt_at_ms IS NOT NULL
+                     ORDER BY id",
                 )?;
                 statement
-                    .query_map([DELIVER_LISTEN], |row| {
-                        Ok((
-                            id(row, 0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    })?
+                    .query_map([], map_row)?
                     .collect::<Result<_, _>>()?
             };
             let mut out = Vec::with_capacity(rows.len());
-            for (listen_id, attempts, created_at_ms, next_attempt_at_ms, last_error) in rows {
+            for RawOutboxRow {
+                row_id,
+                listen_id,
+                attempts,
+                created_at_ms,
+                next_attempt_at_ms,
+                last_error,
+            } in rows
+            {
                 let quarantined = next_attempt_at_ms == QUARANTINED_AT_MS;
                 let status = if quarantined {
                     OutboxStatus::Quarantined
@@ -1210,44 +1236,54 @@ impl ServerStore {
                 } else {
                     OutboxStatus::Pending
                 };
-                let staged: Option<Staged> = connection
-                    .query_row(
-                        &format!("SELECT {STAGED_COLUMNS} FROM listen_staging WHERE listen_id = ?1"),
-                        [listen_id.as_bytes()],
-                        staged,
-                    )
-                    .optional()?;
-                let record = match staged {
-                    Some(ref staged) => {
-                        let actor = match staged.started.actor_session {
-                            Some(row) => connection
-                                .query_row(
-                                    "SELECT public_id FROM session WHERE id = ?1",
-                                    [row],
-                                    |r| r.get::<_, [u8; 16]>(0),
-                                )
-                                .optional()?
-                                .map(Id::from_bytes),
-                            None => None,
-                        };
-                        let pause = if staged.ended.as_ref().is_some_and(|end| {
-                            end.end_reason == ritornel_domain::history::EndReason::Shutdown
-                        }) {
-                            connection
-                                .query_row(
-                                    "SELECT CAST(value_json AS INTEGER) FROM server_setting WHERE key = ?1",
-                                    [format!("handoff.shutdown.{listen_id}")],
-                                    |r| r.get(0),
-                                )
-                                .optional()?
-                        } else {
-                            None
-                        };
-                        super::outbox::record(staged, actor, pause).map_err(|err| err.to_string())
+                let record = match listen_id {
+                    None => Err("corrupt listen_uuid in observation_outbox".to_owned()),
+                    Some(valid_id) => {
+                        let staged_result = connection
+                            .query_row(
+                                &format!(
+                                    "SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE id = ?1"
+                                ),
+                                [row_id],
+                                staged,
+                            )
+                            .optional();
+                        match staged_result {
+                            Ok(Some(ref staged)) => {
+                                let actor = match staged.started.actor_session {
+                                    Some(row) => connection
+                                        .query_row(
+                                            "SELECT public_uuid FROM session WHERE id = ?1",
+                                            [row],
+                                            |r| r.get::<_, [u8; 16]>(0),
+                                        )
+                                        .optional()?
+                                        .map(Id::from_bytes),
+                                    None => None,
+                                };
+                                let pause = if staged.ended.as_ref().is_some_and(|end| {
+                                    end.end_reason == ritornel_domain::history::EndReason::Shutdown
+                                }) {
+                                    connection
+                                        .query_row(
+                                            "SELECT CAST(value_json AS INTEGER) FROM server_setting WHERE key = ?1",
+                                            [format!("handoff.shutdown.{valid_id}")],
+                                            |r| r.get(0),
+                                        )
+                                        .optional()?
+                                } else {
+                                    None
+                                };
+                                super::outbox::record(staged, actor, pause)
+                                    .map_err(|err| err.to_string())
+                            }
+                            Ok(None) => Err("staged listen row is missing".to_owned()),
+                            Err(err) => Err(err.to_string()),
+                        }
                     }
-                    None => Err("staged listen row is missing".to_owned()),
                 };
                 out.push(OutboxListen {
+                    row_id,
                     listen_id,
                     status,
                     attempts,
@@ -1261,41 +1297,54 @@ impl ServerStore {
         })
     }
 
-    /// Removes the selected listens from `outbox` along with their closed
-    /// `listen_staging` rows (never touching an open listen). Returns the IDs
-    /// actually discarded, in outbox order.
-    pub fn discard_outbox_listens(&self, selection: OutboxSelection) -> Result<Vec<Id>, Error> {
+    /// Removes the selected closed listens from `observation_outbox` (never
+    /// touching an open listen), keying by integer row ID so malformed-UUID
+    /// rows can also be discarded. Returns the decoded listen ID (`None` for a
+    /// corrupt UUID) of each row discarded, in outbox order.
+    pub fn discard_outbox_listens(
+        &self,
+        selection: OutboxSelection,
+    ) -> Result<Vec<Option<Id>>, Error> {
         self.transact(move |transaction, _, _| {
-            let targets = select_outbox_ids(transaction, &selection)?;
-            for listen_id in &targets {
-                transaction.execute(
-                    "DELETE FROM outbox WHERE kind = ?1 AND dedupe_key = ?2",
-                    (DELIVER_LISTEN, listen_id.as_bytes()),
+            let targets = select_outbox_rows(transaction, &selection)?;
+            let mut discarded = Vec::with_capacity(targets.len());
+            for (row_id, listen_id) in targets {
+                let deleted = transaction.execute(
+                    "DELETE FROM observation_outbox
+                     WHERE id = ?1 AND ended_at_ms IS NOT NULL",
+                    [row_id],
                 )?;
-                transaction.execute(
-                    "DELETE FROM listen_staging
-                     WHERE listen_id = ?1 AND ended_at_utc_ms IS NOT NULL",
-                    [listen_id.as_bytes()],
-                )?;
-                forget_settings(transaction, *listen_id)?;
+                if deleted > 0 {
+                    if let Some(id) = listen_id {
+                        forget_settings(transaction, id)?;
+                    }
+                    discarded.push(listen_id);
+                }
             }
-            Ok(targets)
+            Ok(discarded)
         })
     }
 
-    /// Resets selected listens in `outbox` so the delivery worker tries them
-    /// again immediately with fresh backoff. Returns the IDs updated.
-    pub fn retry_outbox_listens(&self, selection: OutboxSelection) -> Result<Vec<Id>, Error> {
+    /// Resets selected listens in `observation_outbox` so the delivery worker
+    /// tries them again immediately with fresh backoff, keying by integer row
+    /// ID. Returns the decoded listen ID (`None` for a corrupt UUID) of each
+    /// row updated.
+    pub fn retry_outbox_listens(
+        &self,
+        selection: OutboxSelection,
+    ) -> Result<Vec<Option<Id>>, Error> {
         self.transact(move |transaction, now_ms, _| {
-            let targets = select_outbox_ids(transaction, &selection)?;
-            for listen_id in &targets {
+            let targets = select_outbox_rows(transaction, &selection)?;
+            let mut retried = Vec::with_capacity(targets.len());
+            for (row_id, listen_id) in targets {
                 transaction.execute(
-                    "UPDATE outbox SET attempts = 0, next_attempt_at_ms = ?3
-                     WHERE kind = ?1 AND dedupe_key = ?2",
-                    (DELIVER_LISTEN, listen_id.as_bytes(), now_ms),
+                    "UPDATE observation_outbox SET attempts = 0, next_attempt_at_ms = ?2
+                     WHERE id = ?1 AND next_attempt_at_ms IS NOT NULL",
+                    (row_id, now_ms),
                 )?;
+                retried.push(listen_id);
             }
-            Ok(targets)
+            Ok(retried)
         })
     }
 
@@ -1304,7 +1353,7 @@ impl ServerStore {
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT public_id FROM session WHERE id = ?1",
+                    "SELECT public_uuid FROM session WHERE id = ?1",
                     [row],
                     |row| row.get::<_, [u8; 16]>(0),
                 )
@@ -1327,39 +1376,48 @@ fn forget_settings(transaction: &Transaction<'_>, listen_id: Id) -> Result<(), E
     Ok(())
 }
 
-fn select_outbox_ids(
+fn select_outbox_rows(
     transaction: &Transaction<'_>,
     selection: &OutboxSelection,
-) -> Result<Vec<Id>, Error> {
+) -> Result<Vec<(i64, Option<Id>)>, Error> {
     match selection {
         OutboxSelection::Ids(ids) => {
             let mut found = Vec::new();
-            let mut check =
-                transaction.prepare("SELECT 1 FROM outbox WHERE kind = ?1 AND dedupe_key = ?2")?;
+            let mut check = transaction.prepare(
+                "SELECT id FROM observation_outbox
+                 WHERE listen_uuid = ?1 AND next_attempt_at_ms IS NOT NULL",
+            )?;
             for listen_id in ids {
-                if check.exists((DELIVER_LISTEN, listen_id.as_bytes()))?
-                    && !found.contains(listen_id)
+                if let Some(row_id) = check
+                    .query_row([listen_id.as_bytes()], |row| row.get::<_, i64>(0))
+                    .optional()?
+                    && !found.iter().any(|(existing, _)| *existing == row_id)
                 {
-                    found.push(*listen_id);
+                    found.push((row_id, Some(*listen_id)));
                 }
             }
             Ok(found)
         }
         OutboxSelection::Quarantined => {
             let mut statement = transaction.prepare(
-                "SELECT dedupe_key FROM outbox
-                 WHERE kind = ?1 AND next_attempt_at_ms >= ?2 ORDER BY id",
+                "SELECT id, listen_uuid FROM observation_outbox
+                 WHERE next_attempt_at_ms IS NOT NULL AND next_attempt_at_ms >= ?1
+                 ORDER BY id",
             )?;
             let rows = statement
-                .query_map((DELIVER_LISTEN, QUARANTINED_AT_MS), |row| id(row, 0))?
+                .query_map([QUARANTINED_AT_MS], |row| {
+                    Ok((row.get(0)?, decode_id_lossy(row, 1)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }
         OutboxSelection::All => {
-            let mut statement =
-                transaction.prepare("SELECT dedupe_key FROM outbox WHERE kind = ?1 ORDER BY id")?;
+            let mut statement = transaction.prepare(
+                "SELECT id, listen_uuid FROM observation_outbox
+                 WHERE next_attempt_at_ms IS NOT NULL ORDER BY id",
+            )?;
             let rows = statement
-                .query_map([DELIVER_LISTEN], |row| id(row, 0))?
+                .query_map([], |row| Ok((row.get(0)?, decode_id_lossy(row, 1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }
@@ -1527,18 +1585,19 @@ mod tests {
         let entry = queue[1].entry_id;
         store
             .transact(move |transaction, _, _| {
-                let stage = "INSERT INTO listen_staging (
-                       listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
-                       appearance_pid, asset_pid, copy_kind, source_item_pid,
-                       source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
-                       boot_id, start_reason, start_position_ms, track_duration_ms, ms_played,
+                let stage = "INSERT INTO observation_outbox (
+                       listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_no, started_at_ms, zone_name, started_mono_ms,
+                       boot_uuid, start_reason, start_position_ms, track_duration_ms, ms_played,
                        heard_ranges_json, max_position_ms, context_kind, shuffle,
                        checkpoint_position_ms, checkpoint_at_ms, checkpoint_mono_ms,
-                       end_position_ms, end_reason, ended_at_utc_ms, ended_mono_ms)
+                       end_position_ms, end_reason, ended_at_ms, ended_mono_ms,
+                       next_attempt_at_ms, queued_at_ms)
                      VALUES (?1, ?2, zeroblob(16), zeroblob(16), x'5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e', x'a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0',
                        zeroblob(16), 'master', zeroblob(16), 1, ?3, 'America/New_York', ?4,
                        x'babababababababababababababababa', 'user_pick', 0, ?5, ?6, ?7, ?6,
-                       'album', 0, ?8, ?9, NULL, ?10, ?11, ?12, NULL)";
+                       'album', 0, ?8, ?9, NULL, ?10, ?11, ?12, NULL, ?13, ?13)";
                 // Skipped at 1:40: closed, its place its end, no entry.
                 transaction.execute(
                     stage,
@@ -1555,12 +1614,8 @@ mod tests {
                         Some(100_000),
                         Some("next"),
                         Some(T0 + 100_000),
+                        Some(T0 + 100_000),
                     ],
-                )?;
-                transaction.execute(
-                    "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
-                     VALUES ('history.ingest', ?1, ?2, ?2)",
-                    (skipped.as_bytes(), T0 + 100_000),
                 )?;
                 // Open at its 10-second checkpoint when the run died.
                 transaction.execute(
@@ -1577,6 +1632,7 @@ mod tests {
                         T0 + 110_000,
                         None::<i64>,
                         None::<&str>,
+                        None::<i64>,
                         None::<i64>,
                     ],
                 )?;
@@ -1724,14 +1780,18 @@ mod tests {
                     (0x04u8, QUARANTINED_AT_MS), // quarantined
                 ] {
                     tx.execute(
-                        "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        (
-                            DELIVER_LISTEN,
-                            Id::from_bytes([tag; 16]).as_bytes(),
-                            next_at,
-                            T0,
-                        ),
+                        "INSERT INTO observation_outbox (
+                           listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                           appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                           source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                           start_reason, start_position_ms, track_duration_ms, context_kind,
+                           shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                           end_position_ms, end_reason, ended_at_ms,
+                           next_attempt_at_ms, queued_at_ms)
+                         VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                           zeroblob(16), 'master', zeroblob(16), 1, ?3, 0, zeroblob(16),
+                           'user_pick', 0, 1000, 'manual', 0, 0, ?3, 0, 'finished', ?3, ?2, ?3)",
+                        (Id::from_bytes([tag; 16]).as_bytes(), next_at, T0),
                     )?;
                 }
                 Ok(())

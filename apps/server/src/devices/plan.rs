@@ -296,12 +296,13 @@ fn basis(
 fn plan_of(
     core: &Core,
     server: &ServerStore,
+    library: &LibraryStore,
     target: &SyncTarget,
     description: &Description,
     inputs: &SyncInputs,
     basis: &Basis,
 ) -> Result<Plan, Error> {
-    let choices = server.sync_choices(target.id, &inputs.baselines)?;
+    let choices = server.sync_choices(library, target.id, &inputs.baselines)?;
     Ok(plan_with(
         core,
         target,
@@ -416,7 +417,15 @@ fn compute(
         &inputs.baselines,
         read.as_deref(),
     )?;
-    let plan = plan_of(core, server, &target, &description, &inputs, &basis)?;
+    let plan = plan_of(
+        core,
+        server,
+        library,
+        &target,
+        &description,
+        &inputs,
+        &basis,
+    )?;
     // What a device held before it was set up is not kept.
     if basis.basis == SyncDeviceBasis::Live && target.setup == SyncDeviceSetup::Ready {
         library.record_sync_unmanaged(target.id, &plan.unmanaged)?;
@@ -514,6 +523,7 @@ pub(crate) fn make_plan(
         return Err(NoPlan::NotYet("syncing"));
     }
     device.state().unplanned = false;
+    let choice_generation = server.sync_choice_generation(device.id);
     let computed = compute(core, server, library, device)?;
     let revision = server.save_sync_plan(
         computed.target.id,
@@ -525,6 +535,7 @@ pub(crate) fn make_plan(
             summary_json: serde_json::to_string(&computed.summary).map_err(Error::Json)?,
             cache: Some(computed.cache),
             rows: computed.rows.clone(),
+            choice_generation: Some(choice_generation),
         },
     )?;
     Ok(Planned {
@@ -798,7 +809,7 @@ pub(crate) fn format_offers(
         snapshot.baselines(),
         read.as_deref(),
     )?;
-    let choices = server.sync_choices(target.id, snapshot.baselines())?;
+    let choices = server.sync_choices(library, target.id, snapshot.baselines())?;
     let known = lazy_known(server, &transcodes);
     let master_cache: RefCell<HashMap<i64, Master>> = RefCell::new(HashMap::new());
     let mut offers = Vec::with_capacity(candidates.len());

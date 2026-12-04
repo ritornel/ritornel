@@ -69,7 +69,7 @@ impl ServerStore {
         self.transact(move |tx, _, _| {
             tx.execute(
                 "UPDATE command_receipt SET result_json=?2
-                 WHERE command_id=?1 AND method='playback.move'",
+                 WHERE command_uuid=?1 AND method='playback.move'",
                 (
                     movement.idempotency_key.as_bytes(),
                     serde_json::to_string(&result)?,
@@ -92,7 +92,7 @@ impl ServerStore {
                     && let Some(created) = db
                         .query_row(
                             "SELECT created_at_ms FROM command_receipt
-                             WHERE command_id = ?1 AND method = 'playback.move'",
+                             WHERE command_uuid = ?1 AND method = 'playback.move'",
                             [pending.movement.idempotency_key.as_bytes()],
                             |r| r.get::<_, i64>(0),
                         )

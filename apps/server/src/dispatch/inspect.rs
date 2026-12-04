@@ -122,7 +122,7 @@ impl Core {
         let server_sizes = db_file_sizes(&self.dir.server_db());
         let server = stores
             .server
-            .inspect_db(server_sizes)
+            .ops_db(server_sizes)
             .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))?;
         let srv_queues = stores
             .server
@@ -178,7 +178,7 @@ impl Core {
         match params.db {
             InspectDb::Server => stores
                 .server
-                .inspect_table(params, show_paths)
+                .ops_table(params, show_paths)
                 .map_err(map_inspect_error),
             InspectDb::Library => {
                 let library = stores

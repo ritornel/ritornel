@@ -71,7 +71,7 @@ pub fn recorded_id(path: &Path, database: Database) -> Result<Option<Id>, Error>
     let (table, query) = match database {
         Database::Server => (
             "server_identity",
-            "SELECT server_id FROM server_identity WHERE id = 1",
+            "SELECT server_uuid FROM server_identity WHERE id = 1",
         ),
         Database::Library => (
             "library_meta",
@@ -208,7 +208,7 @@ fn server_digest(db: &rusqlite::Connection, history: HistoryStart) -> Result<Str
         // server. Finished jobs and committed items do not change.
         if matches!(
             table.as_str(),
-            "job" | "job_item" | "listen_staging" | "queue_entry" | "outbox"
+            "job" | "job_item" | "observation_outbox" | "queue_entry"
         ) {
             // Separate aggregates let SQLite count the b-tree and seek its
             // last row without decoding every historical payload.
@@ -221,28 +221,46 @@ fn server_digest(db: &rusqlite::Connection, history: HistoryStart) -> Result<Str
             )?;
         }
         let sql = match table.as_str() {
-            // Closed listens are immutable until delivered. Include the
-            // latest listen's identity too: SQLite can reuse a deleted rowid.
-            "listen_staging" => "SELECT * FROM listen_staging WHERE ended_at_utc_ms IS NULL
-                UNION ALL SELECT * FROM listen_staging WHERE id = (SELECT max(id) FROM listen_staging)
-                ORDER BY id".to_owned(),
+            // Open listens update on checkpoints; retries update attempts/last_error;
+            // include the newest row too because SQLite can reuse a deleted rowid.
+            "observation_outbox" => "SELECT * FROM observation_outbox
+                WHERE ended_at_ms IS NULL OR attempts != 0
+                   OR id = (SELECT max(id) FROM observation_outbox)
+                ORDER BY id"
+                .to_owned(),
             // Queue edits advance their player's playback_session.queue_revision;
             // marking an unplayable entry can also change its reason independently.
-            "queue_entry" => "SELECT id, failed_reason FROM queue_entry WHERE failed_reason IS NOT NULL
-                ORDER BY id".to_owned(),
-            // New deliveries have zero attempts. A retry updates an existing
-            // row. Include the newest delivery even before its first attempt.
-            "outbox" => "SELECT * FROM outbox WHERE attempts != 0 OR id = (SELECT max(id) FROM outbox)
-                ORDER BY id".to_owned(),
+            "queue_entry" => {
+                "SELECT id, failed_reason FROM queue_entry WHERE failed_reason IS NOT NULL
+                ORDER BY id"
+                    .to_owned()
+            }
             "job_item" => continue,
-            "job" => format!("SELECT * FROM job WHERE id >= {} AND {ACTIVE_JOB} ORDER BY id", history.job),
-            // A move receipt can change from accepted to done with no new
-            // receipt. Its recovery journal may already be gone by the retry.
+            "job" => format!(
+                "SELECT * FROM job WHERE id >= {} AND {ACTIVE_JOB} ORDER BY id",
+                history.job
+            ),
+            // Move and eject receipts can change in place (accepted -> done,
+            // Begun -> Refused/Done, or open-eject sibling pruning) without
+            // adding a new receipt row.
             "command_receipt" => {
                 // A new receipt advances the last ID. Expiry of older receipts
                 // changes the row count even when no command has been issued.
-                hash_rows(db, "SELECT coalesce(max(id), 0) FROM command_receipt", &mut digest)?;
-                format!("SELECT id FROM command_receipt WHERE id >= {} AND {OPEN_MOVE} ORDER BY id", history.receipt)
+                hash_rows(
+                    db,
+                    "SELECT coalesce(max(id), 0) FROM command_receipt",
+                    &mut digest,
+                )?;
+                hash_rows(
+                    db,
+                    "SELECT id, result_json FROM command_receipt \
+                     WHERE method = 'devices.eject' ORDER BY id",
+                    &mut digest,
+                )?;
+                format!(
+                    "SELECT id FROM command_receipt WHERE id >= {} AND {OPEN_MOVE} ORDER BY id",
+                    history.receipt
+                )
             }
             _ => format!("SELECT * FROM {quoted} ORDER BY rowid"),
         };
@@ -418,8 +436,21 @@ mod tests {
         writer
             .execute_batch(
                 "PRAGMA journal_mode=DELETE;
-             INSERT INTO outbox(kind, dedupe_key, next_attempt_at_ms, created_at_ms)
-             VALUES ('history.ingest', x'01', 0, 0), ('history.ingest', x'02', 0, 0)",
+                 INSERT INTO observation_outbox (
+                   listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                   start_reason, start_position_ms, track_duration_ms, context_kind,
+                   shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                   end_position_ms, end_reason, ended_at_ms,
+                   next_attempt_at_ms, queued_at_ms)
+                 VALUES
+                   (x'01010101010101010101010101010101', zeroblob(16), zeroblob(16), zeroblob(16),
+                    zeroblob(16), zeroblob(16), 'master', zeroblob(16), 1, 0, 0, zeroblob(16),
+                    'user_pick', 0, 1, 'manual', 0, 0, 0, 0, 'finished', 0, 0, 0),
+                   (x'02020202020202020202020202020202', zeroblob(16), zeroblob(16), zeroblob(16),
+                    zeroblob(16), zeroblob(16), 'master', zeroblob(16), 1, 0, 0, zeroblob(16),
+                    'user_pick', 0, 1, 'manual', 0, 0, 0, 0, 'finished', 0, 0, 0)",
             )
             .unwrap();
         let state = || MigrationState::read(&path, &scratch.0.join("library.db")).unwrap();
@@ -427,19 +458,24 @@ mod tests {
         writer.execute_batch("PRAGMA journal_mode=WAL").unwrap();
         assert_eq!(state(), before);
         writer
-            .execute_batch("BEGIN; UPDATE outbox SET attempts = attempts + 1 WHERE id = 1")
+            .execute_batch(
+                "BEGIN; UPDATE observation_outbox SET attempts = attempts + 1 WHERE id = 1",
+            )
             .unwrap();
         assert_eq!(state(), before);
         writer.execute_batch("ROLLBACK").unwrap();
         assert_eq!(state(), before);
         writer
-            .execute("UPDATE outbox SET attempts = attempts + 1 WHERE id = 1", [])
+            .execute(
+                "UPDATE observation_outbox SET attempts = attempts + 1 WHERE id = 1",
+                [],
+            )
             .unwrap();
         assert_ne!(state(), before);
         writer
             .execute_batch(
                 r#"INSERT INTO command_receipt
-            (command_id, request_fingerprint, method, result_json, created_at_ms)
+            (command_uuid, request_fingerprint, method, result_json, created_at_ms)
             VALUES (zeroblob(16), zeroblob(32), 'playback.move', '{"status":"accepted"}', 0)"#,
             )
             .unwrap();
@@ -468,22 +504,22 @@ mod tests {
         let db = rusqlite::Connection::open(&server).unwrap();
         for player in [1_u8, 2] {
             db.execute(
-                "INSERT INTO playback_session (player_pid, updated_at_ms) VALUES (?1, 0)",
+                "INSERT INTO playback_session (player_uuid, updated_at_ms) VALUES (?1, 0)",
                 [[player; 16]],
             )
             .unwrap();
             db.execute(
                 "INSERT INTO queue_entry
-                   (player_pid, public_id, appearance_pid, position, context_kind, added_at_ms)
+                   (player_uuid, public_uuid, appearance_uuid, position, context_kind, added_at_ms)
                  VALUES (?1, zeroblob(16), zeroblob(16), 1, 'manual', 0)",
                 [[player; 16]],
             )
             .unwrap();
             db.execute(
-                "INSERT INTO listen_staging
-                   (listen_id, listener_pid, played_on_server_pid, player_pid, appearance_pid,
-                    asset_pid, copy_kind, source_item_pid, source_revision_no, started_at_utc_ms,
-                    started_mono_ms, boot_id, start_reason, start_position_ms, track_duration_ms,
+                "INSERT INTO observation_outbox
+                   (listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid,
+                    asset_uuid, copy_kind, source_item_uuid, source_revision_no, started_at_ms,
+                    started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
                     context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms)
                  VALUES (?1, zeroblob(16), zeroblob(16), ?1, zeroblob(16), zeroblob(16), 'master',
                          zeroblob(16), 1, 0, 0, zeroblob(16), 'user_pick', 0, 1, 'manual', 0, 0, 0)",
@@ -495,15 +531,15 @@ mod tests {
             for (table, change) in [
                 ("playback_session", "queue_revision = queue_revision + 1"),
                 ("queue_entry", "failed_reason = 'missing'"),
-                ("listen_staging", "ms_played = ms_played + 5000"),
+                ("observation_outbox", "ms_played = ms_played + 5000"),
                 (
-                    "listen_staging",
-                    "end_position_ms = 0, end_reason = 'crash', ended_at_utc_ms = 0",
+                    "observation_outbox",
+                    "end_position_ms = 0, end_reason = 'crash', ended_at_ms = 0, next_attempt_at_ms = 0, queued_at_ms = 0",
                 ),
             ] {
                 let before = MigrationState::read(&server, &library).unwrap();
                 db.execute(
-                    &format!("UPDATE {table} SET {change} WHERE player_pid = ?1"),
+                    &format!("UPDATE {table} SET {change} WHERE player_uuid = ?1"),
                     [[player; 16]],
                 )
                 .unwrap();
@@ -525,7 +561,7 @@ mod tests {
         let record = |key: u8, at_ms: i64| {
             db.execute(
                 "INSERT INTO command_receipt
-                 (command_id, request_fingerprint, method, result_json, created_at_ms)
+                 (command_uuid, request_fingerprint, method, result_json, created_at_ms)
                  VALUES (?1, zeroblob(32), 'queue.clear', 'null', ?2)",
                 ([key; 16], at_ms),
             )
@@ -803,7 +839,7 @@ mod tests {
         writer
             .execute(
                 "INSERT INTO server_identity
-                   (id, server_id, signing_key, public_key, name, created_at_ms)
+                   (id, server_uuid, secret_signing_key, public_key, name, created_at_ms)
                  VALUES (1, ?1, zeroblob(32), zeroblob(32), 'desk', 0)",
                 [vec![0x0a_u8; 16]],
             )
@@ -813,7 +849,7 @@ mod tests {
         // And a change not yet committed.
         writer
             .execute_batch(
-                "BEGIN; UPDATE server_identity SET server_id = zeroblob(16) WHERE id = 1",
+                "BEGIN; UPDATE server_identity SET server_uuid = zeroblob(16) WHERE id = 1",
             )
             .unwrap();
         let before = (std::fs::read(&path).unwrap(), std::fs::read(&log).unwrap());
@@ -871,5 +907,49 @@ mod tests {
         // And one that knows fewer would refuse to open it, so there is
         // nothing to copy for.
         assert_eq!(pending_in(&connection, &[]).unwrap(), None);
+    }
+
+    #[cfg(feature = "portable-sync")]
+    mod migration_state {
+        use super::*;
+
+        #[test]
+        fn eject_receipt_transition_invalidates_fingerprint() {
+            let dir = tempfile::tempdir().unwrap();
+            let server_path = dir.path().join("server.db");
+            let library_path = dir.path().join("library.db");
+            let server = open(&server_path);
+            let (identity, _) = server.ensure_identity("desk").unwrap();
+            let (library, _) = crate::LibraryStore::create_in_memory(
+                &identity,
+                crate::WriteRequest {
+                    method: "test.init",
+                    command: None,
+                    client: None,
+                },
+                |_| String::new(),
+                Arc::new(FixedClock::at(1_760_000_000_000)),
+                Arc::new(crate::testing::CountingEntropy::default()),
+            )
+            .unwrap();
+            let command = crate::Command {
+                id: Id::from_bytes([0x55; 16]),
+                fingerprint: crate::Fingerprint::of("devices.eject", b"target"),
+            };
+            let boot = Id::from_bytes([0x66; 16]);
+            let target = Id::from_bytes([0x77; 16]);
+            server
+                .begin_eject(command, "devices.eject", boot, 1, vec![target])
+                .unwrap();
+            let before = MigrationState::read(&server_path, &library_path).unwrap();
+            assert!(before.unchanged(&server_path, &library_path).unwrap());
+
+            // Only the in-place `Begun -> Refused` UPDATE runs after `before`
+            // is captured, proving the fingerprint covers eject receipt state.
+            server
+                .end_eject(&library, command, Some(crate::sync::Eject::Refused), None)
+                .unwrap();
+            assert!(!before.unchanged(&server_path, &library_path).unwrap());
+        }
     }
 }

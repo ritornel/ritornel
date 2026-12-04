@@ -32,6 +32,7 @@ pub use plan::{
     signature_text,
 };
 pub use policy::{BadFormat, Policy, PurposeDefaults, purpose_defaults};
+pub(crate) use preview::SyncRuntimeState;
 pub use preview::{
     ChooseSyncError, Eject, PlanPreview, PlanRow, RowConflict, RowDetail, StoredPlan, TargetCache,
     group_key,

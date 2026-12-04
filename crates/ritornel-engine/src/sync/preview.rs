@@ -1,21 +1,34 @@
-//! The preview of a target's next sync, in `server.db`: made again whenever
-//! it is wanted, and the record of nothing. Only a choice made on one of its
-//! conflicts outlives it, until a run has carried that out.
+//! The preview of a target's next sync, kept in memory while the server runs:
+//! recomputed on demand and the record of nothing. Persistent `skip` conflict
+//! choices live in `library.db` (`device_skip_choice`); clean-eject timestamps
+//! live in `library.db` (`sync_target.ejected_at_ms`), while eject command
+//! receipts remain in `server.db` (`command_receipt`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::PoisonError;
 
 use ritornel_contract::{
     Format, SyncDeviceActionErrorCode, SyncDeviceActionKind as Kind,
     SyncDeviceActionReason as Reason, SyncDeviceBasis, SyncDeviceChoice, SyncDeviceHow,
     SyncDeviceResolution,
 };
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::plan::{Action, Baseline, Choice, Plan, signature_text};
-use super::records::{SyncLabel, of_word, word};
-use super::store::sql_bytes;
-use crate::{Command, Error, Id, ServerStore};
+use super::records::SyncLabel;
+use crate::{Command, Error, Id, LibraryStore, ServerStore, WriteRequest};
+
+/// Key in `server_setting` holding the persisted monotonic floor for
+/// `planRevision`. Each boot (or exhausted 512-revision block) advances past
+/// this floor by a fresh 24-bit CSPRNG + millisecond multiple of
+/// `PLAN_BLOCK_STRIDE` (`1..=2^24` whole blocks), keeping revisions strictly
+/// increasing across ordinary saves and restarts (~2.1 million claims below
+/// `2^53`) while ensuring any two claims with distinct salts land in completely
+/// disjoint blocks (`2^-24` whole-block collision chance under OS entropy).
+const PLAN_REVISION_FLOOR_KEY: &str = "sync.plan_revision_floor";
+const PLAN_SALT_MASK: u64 = (1 << 24) - 1;
+const PLAN_BLOCK_STRIDE: u64 = 512;
+const PLAN_MAX_REVISION: u64 = (1 << 53) - 1;
 
 /// One row of a plan or of a run.
 #[derive(Debug, Clone, PartialEq)]
@@ -198,13 +211,18 @@ pub struct PlanPreview {
     pub cache: Option<TargetCache>,
     /// Its actions, in order.
     pub rows: Vec<PlanRow>,
+    /// Optional conflict-choice generation observed before computing this
+    /// preview (`ServerStore::sync_choice_generation`); when `Some(expected)`
+    /// and choices have since committed, `save_sync_plan` declines to install
+    /// the stale preview.
+    pub choice_generation: Option<u64>,
 }
 
 /// A preview that was kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPlan {
-    /// The `sync_plan.id` (`AUTOINCREMENT`), which stays stable while the
-    /// fingerprint matches and strictly increases across changes and deletes.
+    /// Strictly increasing revision assigned in memory: stays stable while the
+    /// fingerprint matches and advances across changes and deletes.
     pub revision: u64,
     /// Whether it is from an inventory taken then.
     pub basis: SyncDeviceBasis,
@@ -212,6 +230,45 @@ pub struct StoredPlan {
     pub fits: bool,
     /// What is said of it.
     pub summary_json: String,
+}
+
+#[derive(Debug, Clone)]
+struct MemoryPlan {
+    revision: u64,
+    fingerprint: [u8; 32],
+    basis: SyncDeviceBasis,
+    fits: bool,
+    summary_json: String,
+    rows: Vec<PlanRow>,
+}
+
+#[derive(Debug, Clone)]
+struct EphemeralChoice {
+    object: i64,
+    signature: String,
+    choice: SyncDeviceChoice,
+    updated_at_ms: i64,
+}
+
+/// Ephemeral per-target sync state kept in RAM on [`ServerStore`].
+#[derive(Debug, Default)]
+pub(crate) struct SyncRuntimeState {
+    /// Next revision to issue in the active boot epoch (`0` until lazily seeded
+    /// from `server_setting` on the first preview save of this boot).
+    next_revision: u64,
+    /// Exclusive upper bound of the current boot epoch's revision block.
+    revision_limit: u64,
+    plans: HashMap<Id, MemoryPlan>,
+    target_cache: HashMap<Id, TargetCache>,
+    ephemeral_choices: HashMap<(Id, Id), EphemeralChoice>,
+    /// Targets currently inside a `choose_sync` DB commit; while reserved here,
+    /// concurrent `save_sync_plan` calls do not install a consumable preview
+    /// and `consume_sync_plan` returns `false`.
+    resolving_targets: HashSet<Id>,
+    /// Per-target monotonic counter incremented whenever `choose_sync` commits
+    /// choices, so a planner that read choices before a commit cannot publish
+    /// a stale preview after the reservation is released.
+    choice_generations: HashMap<Id, u64>,
 }
 
 /// Why [`ServerStore::choose_sync`] refused a conflict resolution request.
@@ -246,6 +303,10 @@ pub enum Eject {
         /// When the eject was begun.
         #[serde(default)]
         at_ms: i64,
+        /// Targets sharing the disk being ejected that have not reattached or
+        /// been forgotten since the eject began.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        devices: Vec<Id>,
     },
     /// It is ejected.
     Done,
@@ -253,119 +314,144 @@ pub enum Eject {
     Refused,
 }
 
-fn upsert_target_cache(
-    tx: &rusqlite::Connection,
-    target: Id,
-    cache: &TargetCache,
-    now: i64,
-) -> Result<(), Error> {
-    tx.prepare_cached(
-        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (target_pid) DO UPDATE SET
-           room_json = excluded.room_json,
-           wanted_json = excluded.wanted_json,
-           updated_at_ms = excluded.updated_at_ms",
-    )?
-    .execute(params![
-        target.as_bytes(),
-        cache.room_json,
-        cache.wanted_json,
-        now,
-    ])?;
-    Ok(())
-}
-
 impl ServerStore {
-    /// Keeps the preview of a target's next sync in place of the one before,
-    /// and returns its `id` (`planRevision`). When the fingerprint matches the
-    /// stored row, updates it in place so `id` stays stable; when changed or
-    /// absent, deletes and inserts so `AUTOINCREMENT` strictly increases `id`.
-    /// Also upserts `sync_target_cache` when `preview.cache` is provided.
-    pub fn save_sync_plan(&self, target: Id, preview: PlanPreview) -> Result<u64, Error> {
-        self.transact(move |tx, now, _| {
-            if let Some(cache) = &preview.cache {
-                upsert_target_cache(tx, target, cache, now)?;
-            }
-            let before: Option<(i64, [u8; 32])> = tx
+    /// Lazily claims a strictly higher `PLAN_BLOCK_STRIDE`-revision block
+    /// above `sync.plan_revision_floor` by stepping forward by a fresh 24-bit
+    /// entropy + millisecond count of whole `PLAN_BLOCK_STRIDE`-sized blocks
+    /// (`1..=2^24`), so distinct salts yield completely non-overlapping blocks
+    /// after a backup restore while keeping every issued revision strictly
+    /// increasing on an intact database and safely within 53-bit JSON integers.
+    fn claim_plan_block(&self) -> Result<(u64, u64), Error> {
+        self.transact(|tx, now_ms, entropy| {
+            use rusqlite::OptionalExtension;
+            let raw: Option<String> = tx
                 .query_row(
-                    "SELECT id, inputs_hash FROM sync_plan WHERE target_pid = ?1",
-                    [target.as_bytes()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [PLAN_REVISION_FLOOR_KEY],
+                    |row| row.get(0),
                 )
                 .optional()?;
-            let plan = match before {
-                Some((id, hash)) if hash == preview.fingerprint => {
-                    tx.execute(
-                        "UPDATE sync_plan
-                         SET library_revision = ?2, basis = ?3, fits = ?4,
-                             summary_json = ?5, made_at_ms = ?6
-                         WHERE id = ?1",
-                        params![
-                            id,
-                            preview.library_revision,
-                            word(&preview.basis)?,
-                            preview.fits,
-                            preview.summary_json,
-                            now,
-                        ],
-                    )?;
-                    tx.execute("DELETE FROM sync_plan_action WHERE plan_id = ?1", [id])?;
-                    id
-                }
-                _ => {
-                    tx.execute(
-                        "DELETE FROM sync_plan WHERE target_pid = ?1",
-                        [target.as_bytes()],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO sync_plan
-                           (target_pid, inputs_hash, library_revision, basis, fits,
-                            summary_json, made_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![
-                            target.as_bytes(),
-                            preview.fingerprint,
-                            preview.library_revision,
-                            word(&preview.basis)?,
-                            preview.fits,
-                            preview.summary_json,
-                            now,
-                        ],
-                    )?;
-                    tx.last_insert_rowid()
-                }
+            let floor = match raw {
+                Some(text) => serde_json::from_str::<u64>(&text).map_err(|_| {
+                    Error::Corrupt("sync.plan_revision_floor is not an unsigned integer")
+                })?,
+                None => 0,
             };
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO sync_plan_action
-                   (plan_id, action_pid, ordinal, kind, reason, rule_pid, appearance_pid,
-                    album_pid, object_key, bytes, exact, detail_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?;
-            for (ordinal, row) in preview.rows.iter().enumerate() {
-                insert.execute(params![
-                    plan,
-                    row.id.as_bytes(),
-                    sql_bytes(ordinal as u64),
-                    word(&row.kind)?,
-                    word(&row.reason)?,
-                    row.rule.as_ref().map(Id::as_bytes),
-                    row.appearance.as_ref().map(Id::as_bytes),
-                    row.album.as_ref().map(Id::as_bytes),
-                    row.path,
-                    sql_bytes(row.bytes),
-                    row.exact,
-                    serde_json::to_string(&row.detail)?,
-                ])?;
+            let mut bytes = [0_u8; 8];
+            entropy.fill(&mut bytes)?;
+            let rand_bits = u64::from_le_bytes(bytes);
+            let time_bits = u64::from_le_bytes(now_ms.to_le_bytes());
+            let step_blocks = ((rand_bits ^ time_bits) & PLAN_SALT_MASK) + 1;
+            let step = step_blocks
+                .checked_mul(PLAN_BLOCK_STRIDE)
+                .ok_or(Error::Corrupt("sync.plan_revision_floor overflowed"))?;
+            let base = floor
+                .checked_add(step)
+                .ok_or(Error::Corrupt("sync.plan_revision_floor overflowed"))?;
+            let limit = base
+                .checked_add(PLAN_BLOCK_STRIDE)
+                .ok_or(Error::Corrupt("sync.plan_revision_floor overflowed"))?;
+            if limit - 1 > PLAN_MAX_REVISION {
+                return Err(Error::Corrupt(
+                    "sync.plan_revision_floor exceeded 53-bit JSON safe integer range",
+                ));
             }
-            Ok(u64::try_from(plan).unwrap_or(0))
+            tx.execute(
+                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                (PLAN_REVISION_FLOOR_KEY, limit.to_string()),
+            )?;
+            Ok((base, limit))
         })
+    }
+
+    /// Returns the current conflict-choice generation for `target`, used by
+    /// planners to detect whether a concurrent `choose_sync` committed between
+    /// reading choices and saving the resulting preview.
+    pub fn sync_choice_generation(&self, target: Id) -> u64 {
+        let state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.choice_generations.get(&target).copied().unwrap_or(0)
+    }
+
+    /// Keeps the preview of a target's next sync in place of the one before,
+    /// and returns its `planRevision`. When the fingerprint matches the stored
+    /// preview, updates it in place so `revision` stays stable; when changed
+    /// or absent, advances `revision` strictly across both saves and server
+    /// restarts. Also updates the target cache when `preview.cache` is provided.
+    ///
+    /// While `choose_sync` holds a reservation on `target`, or when
+    /// `preview.choice_generation` predates a committed `choose_sync`, a
+    /// concurrent save still advances `revision` and updates `target_cache`,
+    /// but does not install a consumable preview computed from old choices.
+    pub fn save_sync_plan(&self, target: Id, mut preview: PlanPreview) -> Result<u64, Error> {
+        for (ordinal, row) in preview.rows.iter_mut().enumerate() {
+            row.ordinal = ordinal as u64;
+        }
+        loop {
+            let needs_block = {
+                let mut state = self
+                    .sync_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(cache) = preview.cache.take() {
+                    state.target_cache.insert(target, cache);
+                }
+                let current_gen = state.choice_generations.get(&target).copied().unwrap_or(0);
+                let stale = state.resolving_targets.contains(&target)
+                    || preview
+                        .choice_generation
+                        .is_some_and(|expected| expected != current_gen);
+                if !stale
+                    && let Some(existing) = state.plans.get_mut(&target)
+                    && existing.fingerprint == preview.fingerprint
+                {
+                    existing.basis = preview.basis;
+                    existing.fits = preview.fits;
+                    existing.summary_json = preview.summary_json;
+                    existing.rows = preview.rows;
+                    return Ok(existing.revision);
+                }
+                if state.next_revision > 0 && state.next_revision < state.revision_limit {
+                    let revision = state.next_revision;
+                    state.next_revision += 1;
+                    if !stale {
+                        state.plans.insert(
+                            target,
+                            MemoryPlan {
+                                revision,
+                                fingerprint: preview.fingerprint,
+                                basis: preview.basis,
+                                fits: preview.fits,
+                                summary_json: preview.summary_json,
+                                rows: preview.rows,
+                            },
+                        );
+                    }
+                    return Ok(revision);
+                }
+                true
+            };
+            if needs_block {
+                let (base, limit) = self.claim_plan_block()?;
+                let mut state = self
+                    .sync_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.next_revision < base {
+                    state.next_revision = base;
+                    state.revision_limit = limit;
+                }
+            }
+        }
     }
 
     /// Atomically consumes a target's stored preview if it still stands at
     /// `plan_revision` (and matches `fingerprint`, when given). Returns `true`
-    /// iff a row was deleted. When consumed and `cache` is provided, updates
-    /// `sync_target_cache` in the same transaction.
+    /// iff a preview was consumed. When consumed and `cache` is provided,
+    /// updates the target cache under the same lock.
     pub fn consume_sync_plan(
         &self,
         target: Id,
@@ -373,340 +459,395 @@ impl ServerStore {
         fingerprint: Option<[u8; 32]>,
         cache: Option<TargetCache>,
     ) -> Result<bool, Error> {
-        self.transact(move |tx, now, _| {
-            let deleted = match fingerprint {
-                Some(hash) => tx.execute(
-                    "DELETE FROM sync_plan
-                     WHERE target_pid = ?1 AND id = ?2 AND inputs_hash = ?3",
-                    params![target.as_bytes(), sql_bytes(plan_revision), hash],
-                )?,
-                None => tx.execute(
-                    "DELETE FROM sync_plan WHERE target_pid = ?1 AND id = ?2",
-                    params![target.as_bytes(), sql_bytes(plan_revision)],
-                )?,
-            };
-            if deleted > 0
-                && let Some(cache) = &cache
-            {
-                upsert_target_cache(tx, target, cache, now)?;
-            }
-            Ok(deleted > 0)
-        })
+        let mut state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.resolving_targets.contains(&target) {
+            return Ok(false);
+        }
+        let matches = state.plans.get(&target).is_some_and(|plan| {
+            plan.revision == plan_revision
+                && fingerprint.is_none_or(|hash| plan.fingerprint == hash)
+        });
+        if !matches {
+            return Ok(false);
+        }
+        state.plans.remove(&target);
+        if let Some(cache) = cache {
+            state.target_cache.insert(target, cache);
+        }
+        Ok(true)
     }
 
     /// Drops a target's stored preview without touching its choices, eject
     /// state, or last-seen room/wanted cache (used on startup recovery when
     /// closing a crash-interrupted open run).
     pub fn clear_sync_plan(&self, target: Id) -> Result<(), Error> {
-        self.transact(move |tx, _, _| {
-            tx.execute(
-                "DELETE FROM sync_plan WHERE target_pid = ?1",
-                [target.as_bytes()],
-            )?;
-            Ok(())
-        })
+        let mut state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.plans.remove(&target);
+        Ok(())
     }
 
     /// The last-seen room and per-rule wanted amounts cached for `target`.
     pub fn sync_target_cache(&self, target: Id) -> Result<Option<TargetCache>, Error> {
-        self.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT room_json, wanted_json FROM sync_target_cache WHERE target_pid = ?1",
-                    [target.as_bytes()],
-                    |row| {
-                        Ok(TargetCache {
-                            room_json: row.get(0)?,
-                            wanted_json: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()?)
-        })
+        let state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(state.target_cache.get(&target).cloned())
     }
 
     /// The preview of a target's next sync, where one was made.
     pub fn sync_plan(&self, target: Id) -> Result<Option<StoredPlan>, Error> {
-        self.read(|db| {
-            db.query_row(
-                "SELECT id, basis, fits, summary_json
-                 FROM sync_plan WHERE target_pid = ?1",
-                [target.as_bytes()],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                    ))
-                },
-            )
-            .optional()?
-            .map(|(revision, basis, fits, summary_json)| {
-                Ok(StoredPlan {
-                    revision: u64::try_from(revision).unwrap_or(0),
-                    basis: of_word(basis)?,
-                    fits,
-                    summary_json,
-                })
-            })
-            .transpose()
-        })
+        let state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(state.plans.get(&target).map(|plan| StoredPlan {
+            revision: plan.revision,
+            basis: plan.basis,
+            fits: plan.fits,
+            summary_json: plan.summary_json.clone(),
+        }))
     }
 
     /// The actions of the preview at `revision`, in order: `None` where that
     /// is no longer the preview.
     pub fn sync_plan_rows(&self, target: Id, revision: u64) -> Result<Option<Vec<PlanRow>>, Error> {
-        self.read(|db| {
-            // One statement, so that what it reads is of one preview.
-            let mut statement = db.prepare_cached(
-                "SELECT a.action_pid, a.kind, a.reason, a.rule_pid, a.appearance_pid,
-                        a.album_pid, a.object_key, a.bytes, a.exact, a.detail_json, a.ordinal
-                 FROM sync_plan p LEFT JOIN sync_plan_action a ON a.plan_id = p.id
-                 WHERE p.target_pid = ?1 AND p.id = ?2
-                 ORDER BY a.ordinal",
-            )?;
-            let mut rows = statement.query((target.as_bytes(), sql_bytes(revision)))?;
-            let (mut found, mut there) = (Vec::new(), false);
-            while let Some(row) = rows.next()? {
-                there = true;
-                let Some(id) = row.get::<_, Option<[u8; 16]>>(0)? else {
-                    continue;
-                };
-                let of = |at: usize| -> Result<Option<Id>, Error> {
-                    Ok(row.get::<_, Option<[u8; 16]>>(at)?.map(Id::from_bytes))
-                };
-                found.push(PlanRow {
-                    id: Id::from_bytes(id),
-                    kind: of_word(row.get(1)?)?,
-                    reason: of_word(row.get(2)?)?,
-                    rule: of(3)?,
-                    appearance: of(4)?,
-                    album: of(5)?,
-                    path: row.get(6)?,
-                    bytes: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-                    exact: row.get(8)?,
-                    state: None,
-                    error: None,
-                    ended: false,
-                    ordinal: u64::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
-                    detail: serde_json::from_str(&row.get::<_, String>(9)?)?,
-                });
-            }
-            Ok(there.then_some(found))
-        })
+        let state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(state
+            .plans
+            .get(&target)
+            .filter(|plan| plan.revision == revision)
+            .map(|plan| plan.rows.clone()))
     }
 
-    /// Forgets a target's preview, cached display state, every choice on it,
-    /// and what it was in the middle of.
+    /// Forgets a target's in-memory preview, cached display state, ephemeral
+    /// choices, moving-root marker, and open eject entries. Durable `skip`
+    /// choices and `ejected_at_ms` are cleared in `library.db` by
+    /// [`LibraryStore::forget_sync_target`].
     pub fn delete_sync_plan(&self, target: Id) -> Result<(), Error> {
+        {
+            let mut state = self
+                .sync_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.plans.remove(&target);
+            state.target_cache.remove(&target);
+            state.ephemeral_choices.retain(|(t, _), _| *t != target);
+        }
+        let _eject = self
+            .eject_transition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.transact(move |tx, _, _| {
-            tx.execute(
-                "DELETE FROM sync_plan WHERE target_pid = ?1",
-                [target.as_bytes()],
-            )?;
-            tx.execute(
-                "DELETE FROM sync_target_cache WHERE target_pid = ?1",
-                [target.as_bytes()],
-            )?;
-            tx.execute(
-                "DELETE FROM sync_choice WHERE target_pid = ?1",
-                [target.as_bytes()],
-            )?;
-            tx.execute(
-                "DELETE FROM sync_eject WHERE target_pid = ?1",
-                [target.as_bytes()],
-            )?;
-            tx.execute(
-                "DELETE FROM sync_eject_open WHERE target_pid = ?1",
-                [target.as_bytes()],
-            )?;
             tx.execute(
                 "DELETE FROM server_setting WHERE key = ?1",
                 [super::store::moving_key(target)],
             )?;
-            Ok(())
+            prune_open_ejects_tx(tx, target)
         })
     }
 
     /// The choices made on a target's conflicts that are of the files it is
-    /// recorded to hold now. One whose file was replaced, removed or let go
-    /// of since has been carried out.
-    pub fn sync_choices(&self, target: Id, recorded: &[Baseline]) -> Result<Vec<Choice>, Error> {
+    /// recorded to hold now: persistent `skip` choices from `library.db`
+    /// merged with ephemeral non-skip choices from this run.
+    pub fn sync_choices(
+        &self,
+        library: &LibraryStore,
+        target: Id,
+        recorded: &[Baseline],
+    ) -> Result<Vec<Choice>, Error> {
         let open: HashSet<i64> = recorded.iter().map(|one| one.object).collect();
-        self.read(|db| {
-            let mut statement = db.prepare_cached(
-                "SELECT action_pid, sync_object_id, signature, choice
-                 FROM sync_choice WHERE target_pid = ?1 ORDER BY updated_at_ms, action_pid",
-            )?;
-            let rows = statement.query_map([target.as_bytes()], |row| {
-                Ok((
-                    Id::from_bytes(row.get(0)?),
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
-            let mut found = Vec::new();
-            for row in rows {
-                let (action, object, signature, choice) = row?;
-                if open.contains(&object) {
-                    found.push(Choice {
-                        action,
-                        signature,
-                        choice: of_word(choice)?,
-                    });
-                }
+        let mut found = library.device_skip_choices(target, recorded)?;
+        let state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut ephemeral: Vec<(i64, Id, Choice)> = state
+            .ephemeral_choices
+            .iter()
+            .filter(|((t, _), item)| *t == target && open.contains(&item.object))
+            .map(|((_, action), item)| {
+                (
+                    item.updated_at_ms,
+                    *action,
+                    Choice {
+                        action: *action,
+                        signature: item.signature.clone(),
+                        choice: item.choice,
+                    },
+                )
+            })
+            .collect();
+        ephemeral.sort_by_key(|(at_ms, action, _)| (*at_ms, *action));
+        for (_, action, choice) in ephemeral {
+            if let Some(existing) = found.iter_mut().find(|c| c.action == action) {
+                *existing = choice;
+            } else {
+                found.push(choice);
             }
-            Ok(found)
-        })
+        }
+        Ok(found)
     }
 
     /// Carries out the command that makes choices on a target's conflicts,
-    /// once, atomically validating that `plan_revision` is still the current
-    /// unspent preview, verifying conflict action IDs and signatures, recording
-    /// the choices, superseding that preview so competing resolves cannot
-    /// overwrite them, and recording the command receipt.
+    /// once, atomically validating and consuming `plan_revision` under the
+    /// RAM lock so no concurrent run can consume the same preview, verifying
+    /// conflict action IDs and signatures, recording durable `skip` choices
+    /// (and their `library_command` receipt) atomically in `library.db` or
+    /// recording a server-local receipt when only ephemeral choices change,
+    /// invalidating any preview saved during the write, and updating RAM
+    /// choices without holding `sync_state` across database writes.
+    ///
+    /// Returns `Ok(Some(rev))` when `library.db` committed (or replayed) a
+    /// library revision, or `Ok(None)` when only ephemeral choices were
+    /// recorded in `server.db`.
     pub fn choose_sync(
         &self,
-        command: Command,
-        method: &'static str,
+        library: &LibraryStore,
+        request: WriteRequest,
         target: Id,
         plan_revision: u64,
         all: Option<SyncDeviceChoice>,
         choices: &[SyncDeviceResolution],
-    ) -> Result<(), ChooseSyncError> {
-        let choices = choices.to_vec();
-        let rejected = self
-            .transact(move |tx, now, _| {
-                if crate::jobs::receipt(tx, &command)?.is_some() {
-                    return Ok(None);
-                }
-                let Some(plan_id): Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM sync_plan
-                         WHERE target_pid = ?1 AND id = ?2",
-                        params![target.as_bytes(), sql_bytes(plan_revision)],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                else {
-                    return Ok(Some(ChooseSyncError::PlanStale));
-                };
-                let mut conflicts_stmt = tx.prepare_cached(
-                    "SELECT action_pid, detail_json
-                     FROM sync_plan_action
-                     WHERE plan_id = ?1 AND kind = 'conflict'
-                     ORDER BY ordinal",
-                )?;
-                let conflict_rows: Vec<(Id, RowDetail)> = conflicts_stmt
-                    .query_map([plan_id], |row| {
-                        Ok((Id::from_bytes(row.get(0)?), row.get::<_, String>(1)?))
-                    })?
-                    .map(|row| {
-                        let (id, json) = row?;
-                        Ok::<_, Error>((id, serde_json::from_str(&json)?))
-                    })
-                    .collect::<Result<_, _>>()?;
-                drop(conflicts_stmt);
-                let file = |detail: &RowDetail| {
-                    let conflict = detail.conflict.as_ref()?;
-                    let signature =
-                        Some(conflict.signature.clone()).filter(|one| !one.is_empty())?;
-                    Some((conflict.object?, signature))
-                };
-                let made: Vec<(i64, Choice)> = match all {
-                    Some(choice) => conflict_rows
-                        .iter()
-                        .filter_map(|(id, detail)| {
-                            let (object, signature) = file(detail)?;
-                            Some((
-                                object,
-                                Choice {
-                                    action: *id,
-                                    signature,
-                                    choice,
-                                },
-                            ))
-                        })
-                        .collect(),
-                    None => {
-                        let mut out = Vec::with_capacity(choices.len());
-                        for one in &choices {
-                            let Some((_, detail)) =
-                                conflict_rows.iter().find(|(id, _)| *id == one.action_id)
-                            else {
-                                return Ok(Some(ChooseSyncError::NotFound));
-                            };
-                            let Some((object, _)) =
-                                file(detail).filter(|(_, signature)| *signature == one.signature)
-                            else {
-                                return Ok(Some(ChooseSyncError::Signature(one.action_id)));
-                            };
-                            out.push((
-                                object,
-                                Choice {
-                                    action: one.action_id,
-                                    signature: one.signature.clone(),
-                                    choice: one.choice,
-                                },
-                            ));
-                        }
-                        out
-                    }
-                };
-                let mut upsert = tx.prepare_cached(
-                    "INSERT INTO sync_choice
-                       (target_pid, action_pid, sync_object_id, signature, choice, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT (target_pid, action_pid) DO UPDATE SET
-                       sync_object_id = excluded.sync_object_id,
-                       signature = excluded.signature,
-                       choice = excluded.choice,
-                       updated_at_ms = excluded.updated_at_ms",
-                )?;
-                for (object, choice) in &made {
-                    upsert.execute(params![
-                        target.as_bytes(),
-                        choice.action.as_bytes(),
-                        object,
-                        choice.signature,
-                        word(&choice.choice)?,
-                        now,
-                    ])?;
-                }
-                drop(upsert);
-                // Consume this preview revision inside the same write
-                // transaction so a competing `devices.resolve` or `devices.sync`
-                // targeting the same revision fails with `plan_stale`.
-                let deleted = tx.execute(
-                    "DELETE FROM sync_plan WHERE target_pid = ?1 AND id = ?2",
-                    params![target.as_bytes(), plan_id],
-                )?;
-                if deleted == 0 {
-                    return Ok(Some(ChooseSyncError::PlanStale));
-                }
-                crate::jobs::record_receipt(tx, &command, method, &target.to_string(), now)?;
-                Ok(None)
-            })
-            .map_err(ChooseSyncError::Engine)?;
-        match rejected {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+    ) -> Result<Option<i64>, ChooseSyncError> {
+        self.choose_sync_inner(
+            library,
+            request,
+            (target, plan_revision),
+            all,
+            choices,
+            || {},
+        )
     }
 
-    /// Lets go of the choices that a run which did all of it has left nothing
-    /// for: those that destroy or give up a file. One to skip stays for as
-    /// long as its conflict does.
+    #[cfg(test)]
+    pub(crate) fn choose_sync_with_hook(
+        &self,
+        library: &LibraryStore,
+        request: WriteRequest,
+        target_plan: (Id, u64),
+        all: Option<SyncDeviceChoice>,
+        choices: &[SyncDeviceResolution],
+        after_reserve: impl FnOnce(),
+    ) -> Result<Option<i64>, ChooseSyncError> {
+        self.choose_sync_inner(library, request, target_plan, all, choices, after_reserve)
+    }
+
+    fn choose_sync_inner(
+        &self,
+        library: &LibraryStore,
+        request: WriteRequest,
+        (target, plan_revision): (Id, u64),
+        all: Option<SyncDeviceChoice>,
+        choices: &[SyncDeviceResolution],
+        after_reserve: impl FnOnce(),
+    ) -> Result<Option<i64>, ChooseSyncError> {
+        let _resolve = self
+            .choose_sync_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(command) = request.command {
+            if let Some(written) = library.replay(&command).map_err(ChooseSyncError::Engine)? {
+                return Ok(Some(written.revision));
+            }
+            if self
+                .read(move |db| Ok(crate::jobs::receipt(db, &command)?.is_some()))
+                .map_err(ChooseSyncError::Engine)?
+            {
+                return Ok(None);
+            }
+        }
+
+        // Validate against the current preview and remove it under the same
+        // brief RAM-only lock before releasing `sync_state`, so neither a
+        // concurrent run preflight (`consume_sync_plan`) nor another resolve
+        // can reuse `plan_revision` while database I/O runs.
+        let made: Vec<(i64, Choice)> = {
+            let mut state = self
+                .sync_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(plan) = state
+                .plans
+                .get(&target)
+                .filter(|plan| plan.revision == plan_revision)
+            else {
+                return Err(ChooseSyncError::PlanStale);
+            };
+            let conflict_rows: Vec<(Id, &RowDetail)> = plan
+                .rows
+                .iter()
+                .filter(|row| row.kind == Kind::Conflict)
+                .map(|row| (row.id, &row.detail))
+                .collect();
+            let file = |detail: &RowDetail| {
+                let conflict = detail.conflict.as_ref()?;
+                let signature = Some(conflict.signature.clone()).filter(|one| !one.is_empty())?;
+                Some((conflict.object?, signature))
+            };
+            let made = match all {
+                Some(choice) => conflict_rows
+                    .iter()
+                    .filter_map(|(id, detail)| {
+                        let (object, signature) = file(detail)?;
+                        Some((
+                            object,
+                            Choice {
+                                action: *id,
+                                signature,
+                                choice,
+                            },
+                        ))
+                    })
+                    .collect(),
+                None => {
+                    // Validate every item first, then collapse duplicate action
+                    // IDs to their final choice so library.db and RAM always
+                    // converge to the same state before and after restart.
+                    let mut validated = Vec::with_capacity(choices.len());
+                    for one in choices {
+                        let Some((_, detail)) =
+                            conflict_rows.iter().find(|(id, _)| *id == one.action_id)
+                        else {
+                            return Err(ChooseSyncError::NotFound);
+                        };
+                        let Some((object, _)) =
+                            file(detail).filter(|(_, signature)| *signature == one.signature)
+                        else {
+                            return Err(ChooseSyncError::Signature(one.action_id));
+                        };
+                        validated.push((
+                            object,
+                            Choice {
+                                action: one.action_id,
+                                signature: one.signature.clone(),
+                                choice: one.choice,
+                            },
+                        ));
+                    }
+                    let mut collapsed: Vec<(i64, Choice)> = Vec::with_capacity(validated.len());
+                    for (object, choice) in validated {
+                        if let Some(pos) = collapsed
+                            .iter()
+                            .position(|(_, c)| c.action == choice.action)
+                        {
+                            collapsed.remove(pos);
+                        }
+                        collapsed.push((object, choice));
+                    }
+                    collapsed
+                }
+            };
+            state.plans.remove(&target);
+            state.resolving_targets.insert(target);
+            made
+        };
+        struct TargetReserve<'a> {
+            store: &'a ServerStore,
+            target: Id,
+            active: bool,
+        }
+        impl Drop for TargetReserve<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut state = self
+                        .store
+                        .sync_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.resolving_targets.remove(&self.target);
+                }
+            }
+        }
+        let mut reserve = TargetReserve {
+            store: self,
+            target,
+            active: true,
+        };
+        after_reserve();
+
+        let mut skips = Vec::new();
+        let mut cleared_skips = Vec::new();
+        for (object, choice) in &made {
+            if choice.choice == SyncDeviceChoice::Skip {
+                skips.push((*object, choice.action, choice.signature.clone()));
+            } else {
+                cleared_skips.push(choice.action);
+            }
+        }
+
+        // Commit at most ONE database transaction: if durable skip rows change,
+        // `library.db` commits them together with `library_command`; otherwise
+        // `server.db` records `command_receipt` for the ephemeral choice.
+        let library_revision = library
+            .apply_device_skip_choices(request, target, &skips, &cleared_skips)
+            .map_err(ChooseSyncError::Engine)?;
+        let now = if library_revision.is_some() {
+            library.clock().now_ms()
+        } else if let Some(command) = request.command {
+            self.transact(move |tx, now, _| {
+                if crate::jobs::receipt(tx, &command)?.is_none() {
+                    crate::jobs::record_receipt(
+                        tx,
+                        &command,
+                        request.method,
+                        &target.to_string(),
+                        now,
+                    )?;
+                }
+                Ok(now)
+            })
+            .map_err(ChooseSyncError::Engine)?
+        } else {
+            library.clock().now_ms()
+        };
+
+        let mut state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (object, choice) in made {
+            if choice.choice == SyncDeviceChoice::Skip {
+                state.ephemeral_choices.remove(&(target, choice.action));
+            } else {
+                state.ephemeral_choices.insert(
+                    (target, choice.action),
+                    EphemeralChoice {
+                        object,
+                        signature: choice.signature,
+                        choice: choice.choice,
+                        updated_at_ms: now,
+                    },
+                );
+            }
+        }
+        state.plans.remove(&target);
+        state.resolving_targets.remove(&target);
+        let generation = state.choice_generations.entry(target).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        reserve.active = false;
+        Ok(library_revision)
+    }
+
+    /// Lets go of the ephemeral choices that a run which did all of it has left
+    /// nothing for: those that destroy or give up a file. Durable `skip`
+    /// choices in `library.db` stay for as long as their conflict does.
     pub fn choices_carried_out(&self, target: Id) -> Result<(), Error> {
-        self.transact(move |tx, _, _| {
-            tx.execute(
-                "DELETE FROM sync_choice WHERE target_pid = ?1 AND choice <> 'skip'",
-                [target.as_bytes()],
-            )?;
-            Ok(())
-        })
+        let mut state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.ephemeral_choices.retain(|(t, _), _| *t != target);
+        Ok(())
     }
 
     /// Whether a command of this server's own was carried out before.
@@ -740,17 +881,11 @@ impl ServerStore {
                 boot,
                 arrival,
                 at_ms: now,
+                devices,
             };
             let Some(held) = held_eject(tx, &command)? else {
                 let result = serde_json::to_string(&begun)?;
                 crate::jobs::record_receipt(tx, &command, method, &result, now)?;
-                let mut insert = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO sync_eject_open (command_id, target_pid)
-                     VALUES (?1, ?2)",
-                )?;
-                for target in &devices {
-                    insert.execute(params![command.id.as_bytes(), target.as_bytes()])?;
-                }
                 return Ok(begun);
             };
             if let Eject::Begun {
@@ -761,10 +896,6 @@ impl ServerStore {
                 && (*in_boot, *at_arrival) != (boot, arrival)
             {
                 put_eject(tx, &command, &Eject::Refused)?;
-                tx.execute(
-                    "DELETE FROM sync_eject_open WHERE command_id = ?1",
-                    [command.id.as_bytes()],
-                )?;
                 return Ok(Eject::Refused);
             }
             Ok(held)
@@ -776,49 +907,33 @@ impl ServerStore {
     /// stays, and is the result.
     ///
     /// When transitioning from [`Eject::Begun`] to [`Eject::Done`] with
-    /// `stamp_at = Some(at_ms)`, persists `sync_eject` for every device still
-    /// open under this eject command in the same transaction.
+    /// `stamp_at = Some(at_ms)`, persists `ejected_at_ms` in `library.db`
+    /// (`sync_target`) for every device still listed in `Begun.devices`.
     pub fn end_eject(
         &self,
+        library: &LibraryStore,
         command: Command,
         came_to: Option<Eject>,
         stamp_at: Option<i64>,
     ) -> Result<Option<Eject>, Error> {
+        let _eject = self
+            .eject_transition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(came_to, Some(Eject::Done))
+            && let Some(stamped) = stamp_at
+            && let Some(Eject::Begun { devices, .. }) =
+                self.read(move |db| held_eject(db, &command))?
+        {
+            library.set_sync_ejected_at(&devices, stamped)?;
+        }
         self.transact(move |tx, _, _| match held_eject(tx, &command)? {
             Some(Eject::Begun { .. }) => {
-                let devices: Vec<Id> = {
-                    let mut select = tx.prepare_cached(
-                        "SELECT target_pid FROM sync_eject_open WHERE command_id = ?1",
-                    )?;
-                    let rows = select.query_map([command.id.as_bytes()], |row| {
-                        Ok(Id::from_bytes(row.get(0)?))
-                    })?;
-                    rows.collect::<Result<_, _>>()?
-                };
-                tx.execute(
-                    "DELETE FROM sync_eject_open WHERE command_id = ?1",
-                    [command.id.as_bytes()],
-                )?;
                 match &came_to {
-                    Some(came_to) => {
-                        put_eject(tx, &command, came_to)?;
-                        if matches!(came_to, Eject::Done)
-                            && let Some(stamped) = stamp_at
-                        {
-                            let mut upsert = tx.prepare_cached(
-                                "INSERT INTO sync_eject (target_pid, ejected_at_ms)
-                                 VALUES (?1, ?2)
-                                 ON CONFLICT (target_pid) DO UPDATE
-                                   SET ejected_at_ms = excluded.ejected_at_ms",
-                            )?;
-                            for target in &devices {
-                                upsert.execute(params![target.as_bytes(), stamped])?;
-                            }
-                        }
-                    }
+                    Some(came_to) => put_eject(tx, &command, came_to)?,
                     None => {
                         tx.execute(
-                            "DELETE FROM command_receipt WHERE command_id = ?1",
+                            "DELETE FROM command_receipt WHERE command_uuid = ?1",
                             [command.id.as_bytes()],
                         )?;
                     }
@@ -829,35 +944,52 @@ impl ServerStore {
         })
     }
 
-    /// When `target` was cleanly ejected, if it has not been attached since.
-    pub fn sync_ejected_at(&self, target: Id) -> Result<Option<i64>, Error> {
-        self.read(move |db| {
-            Ok(db
-                .query_row(
-                    "SELECT ejected_at_ms FROM sync_eject WHERE target_pid = ?1",
-                    [target.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })
+    /// Atomically prunes `target` from any open `devices.eject` receipts and
+    /// clears its persisted `ejected_at_ms` under `eject_transition` so a
+    /// concurrent `end_eject` retry can never stamp a reattaching device.
+    pub fn clear_eject_on_attach(&self, library: &LibraryStore, target: Id) -> Result<(), Error> {
+        let _eject = self
+            .eject_transition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.transact(move |tx, _, _| prune_open_ejects_tx(tx, target))?;
+        library.clear_sync_ejected_at(target)
     }
+}
 
-    /// Clears any persisted clean-eject timestamp for `target`, and drops
-    /// `target` from any open eject command so a later crash-retry never
-    /// stamps a device that has since reattached.
-    pub fn clear_sync_ejected_at(&self, target: Id) -> Result<(), Error> {
-        self.transact(move |tx, _, _| {
-            tx.execute(
-                "DELETE FROM sync_eject WHERE target_pid = ?1",
-                [target.as_bytes()],
-            )?;
-            tx.execute(
-                "DELETE FROM sync_eject_open WHERE target_pid = ?1",
-                [target.as_bytes()],
-            )?;
-            Ok(())
-        })
+fn prune_open_ejects_tx(tx: &rusqlite::Connection, target: Id) -> Result<(), Error> {
+    let open: Vec<([u8; 16], String)> = {
+        let mut select = tx.prepare_cached(
+            "SELECT command_uuid, result_json FROM command_receipt WHERE method = 'devices.eject'",
+        )?;
+        let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mut update =
+        tx.prepare_cached("UPDATE command_receipt SET result_json = ?2 WHERE command_uuid = ?1")?;
+    for (command_uuid, result_json) in open {
+        let Ok(Eject::Begun {
+            boot,
+            arrival,
+            at_ms,
+            mut devices,
+        }) = serde_json::from_str::<Eject>(&result_json)
+        else {
+            continue;
+        };
+        let before = devices.len();
+        devices.retain(|id| *id != target);
+        if devices.len() != before {
+            let updated = serde_json::to_string(&Eject::Begun {
+                boot,
+                arrival,
+                at_ms,
+                devices,
+            })?;
+            update.execute((command_uuid, updated))?;
+        }
     }
+    Ok(())
 }
 
 fn held_eject(db: &rusqlite::Connection, command: &Command) -> Result<Option<Eject>, Error> {
@@ -867,7 +999,7 @@ fn held_eject(db: &rusqlite::Connection, command: &Command) -> Result<Option<Eje
 
 fn put_eject(db: &rusqlite::Connection, command: &Command, came_to: &Eject) -> Result<(), Error> {
     db.execute(
-        "UPDATE command_receipt SET result_json = ?2 WHERE command_id = ?1",
+        "UPDATE command_receipt SET result_json = ?2 WHERE command_uuid = ?1",
         (command.id.as_bytes(), serde_json::to_string(came_to)?),
     )?;
     Ok(())

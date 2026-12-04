@@ -17,7 +17,7 @@ fn server_db(scratch: &Scratch, name: &str) -> rusqlite::Connection {
 /// The token the satellite holds, as its `server.db` keeps it.
 fn token(scratch: &Scratch) -> String {
     server_db(scratch, "desk")
-        .query_row("SELECT token FROM hub_link", [], |row| row.get(0))
+        .query_row("SELECT secret_token FROM hub_link", [], |row| row.get(0))
         .unwrap()
 }
 
@@ -37,7 +37,7 @@ fn active(scratch: &Scratch) -> i64 {
     server_db(scratch, "hub")
         .query_row(
             "SELECT count(*) FROM session
-             WHERE peer_server_pid IS NOT NULL AND revoked_at_ms IS NULL",
+             WHERE peer_server_uuid IS NOT NULL AND revoked_at_ms IS NULL",
             [],
             |row| row.get(0),
         )
@@ -158,9 +158,11 @@ async fn forwards(desk_client: &Client) {
 /// The key the satellite holds.
 fn desk_signer(scratch: &Scratch) -> ritornel_engine::Signer {
     let seed: [u8; 32] = server_db(scratch, "desk")
-        .query_row("SELECT signing_key FROM server_identity", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT secret_signing_key FROM server_identity",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     ritornel_engine::Signer::from_seed(seed)
 }
@@ -503,7 +505,7 @@ async fn a_satellite_joins_its_hub_again_after_the_hub_is_restored() {
         drop(hub_client);
         hub.stop().await.unwrap();
         server_db(&scratch, "hub")
-            .execute("DELETE FROM session WHERE peer_server_pid IS NOT NULL", [])
+            .execute("DELETE FROM session WHERE peer_server_uuid IS NOT NULL", [])
             .unwrap();
         let hub = start(&scratch, "hub").await;
         let hub_client = client(&scratch, "hub", &hub).await;
@@ -597,7 +599,7 @@ async fn a_satellite_refuses_its_hub_with_another_library() {
         let held = token(&scratch);
         // As if the link had been made to another of the hub's libraries.
         server_db(&scratch, "desk")
-            .execute("UPDATE hub_link SET library_id = ?1", [[9_u8; 16]])
+            .execute("UPDATE hub_link SET library_uuid = ?1", [[9_u8; 16]])
             .unwrap();
         let refused = join(&desk_client, &invite(&hub, &hub_client).await)
             .await
@@ -703,7 +705,8 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         let outbox = || -> (Vec<u8>, i64, Option<String>) {
             server_db(&scratch, "desk")
                 .query_row(
-                    "SELECT dedupe_key, attempts, last_error FROM outbox",
+                    "SELECT listen_uuid, attempts, last_error FROM observation_outbox
+                     WHERE next_attempt_at_ms IS NOT NULL",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
@@ -1075,7 +1078,7 @@ async fn a_rotation_cut_short_is_finished_or_forgotten_by_the_next_run() {
         let old = token(&scratch);
         let kept = renew(&scratch, &hub, id, &old).await;
         server_db(&scratch, "desk")
-            .execute("UPDATE hub_link SET token = ?1", [&kept])
+            .execute("UPDATE hub_link SET secret_token = ?1", [&kept])
             .unwrap();
         assert!(takes(&hub, &old).await);
         let desk = start(&scratch, "desk").await;

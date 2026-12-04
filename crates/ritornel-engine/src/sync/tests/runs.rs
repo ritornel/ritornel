@@ -596,7 +596,31 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         summary_json: "{}".to_owned(),
         cache: None,
         rows,
+        choice_generation: None,
     };
+    // Seed a real live sync_object so device_skip_choice's composite FK holds.
+    at.frozen(1, 1, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.issue(1, vec![done(0)], &[]).unwrap();
+    at.library
+        .close_sync_run(
+            run_id(1),
+            SyncDeviceOutcome::Complete,
+            None,
+            Some(SyncDeviceStepName::Finish),
+            None,
+        )
+        .unwrap();
+    let live_object: i64 = at
+        .library
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id FROM sync_object WHERE ended_at_ms IS NULL LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
     let save = |preview| at.servers.save_sync_plan(at.target, preview).unwrap();
     let mut conflict = row(1, Kind::Conflict, Reason::ChangedOnDevice);
     conflict.detail.conflict = Some(RowConflict {
@@ -605,11 +629,11 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         device_ms: None,
         signature: "1:ab".to_owned(),
         choice: None,
-        object: Some(7),
+        object: Some(live_object),
     });
-    assert_eq!(save(preview(1, vec![conflict.clone()])), 1);
-    assert_eq!(save(preview(1, vec![conflict.clone()])), 1);
-    let rows = at.servers.sync_plan_rows(at.target, 1).unwrap().unwrap();
+    let rev1 = save(preview(1, vec![conflict.clone()]));
+    assert_eq!(save(preview(1, vec![conflict.clone()])), rev1);
+    let rows = at.servers.sync_plan_rows(at.target, rev1).unwrap().unwrap();
     assert_eq!((rows.len(), &rows[0].path), (1, &conflict.path));
     let command = |n: u8| Command {
         id: Id::from_bytes([n; 16]),
@@ -622,31 +646,41 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
             choice,
         };
         at.servers.choose_sync(
-            command(n),
-            "devices.resolve",
+            &at.library,
+            WriteRequest {
+                method: "devices.resolve",
+                command: Some(command(n)),
+                client: None,
+            },
             at.target,
             revision,
             None,
             &[one],
         )
     };
-    choose(1, 1, SyncDeviceChoice::Skip).unwrap();
+    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
     // A second resolve against the same superseded plan revision is rejected.
     assert!(matches!(
-        choose(2, 1, SyncDeviceChoice::KeepDevice),
+        choose(2, rev1, SyncDeviceChoice::KeepDevice),
         Err(ChooseSyncError::PlanStale)
     ));
     // Replaying command 1 succeeds without changing anything.
-    choose(1, 1, SyncDeviceChoice::Skip).unwrap();
+    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
     // Saving a fresh preview advances the revision and allows the next resolve.
-    assert_eq!(save(preview(1, vec![conflict.clone()])), 2);
-    choose(2, 2, SyncDeviceChoice::KeepDevice).unwrap();
+    let rev2 = save(preview(1, vec![conflict.clone()]));
+    assert!(rev2 > rev1);
+    assert!(
+        choose(2, rev2, SyncDeviceChoice::KeepDevice)
+            .unwrap()
+            .is_some()
+    );
     // Sent again after revision moved on, command 1 still changes nothing.
-    choose(1, 1, SyncDeviceChoice::Skip).unwrap();
-    assert_eq!(save(preview(2, Vec::new())), 3);
-    assert_eq!(at.servers.sync_plan_rows(at.target, 2).unwrap(), None);
+    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
+    let rev3 = save(preview(2, Vec::new()));
+    assert!(rev3 > rev2);
+    assert_eq!(at.servers.sync_plan_rows(at.target, rev2).unwrap(), None);
     assert_eq!(
-        at.servers.sync_plan_rows(at.target, 3).unwrap(),
+        at.servers.sync_plan_rows(at.target, rev3).unwrap(),
         Some(Vec::new())
     );
     // It is of the file that is recorded: once that is another, it has been
@@ -662,20 +696,22 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     };
     let choices = |object| {
         at.servers
-            .sync_choices(at.target, &[recorded(object)])
+            .sync_choices(&at.library, at.target, &[recorded(object)])
             .unwrap()
     };
-    assert_eq!(choices(7).len(), 1);
-    assert_eq!(choices(7)[0].choice, SyncDeviceChoice::KeepDevice);
-    assert!(choices(8).is_empty());
+    assert_eq!(choices(live_object).len(), 1);
+    assert_eq!(choices(live_object)[0].choice, SyncDeviceChoice::KeepDevice);
+    assert!(choices(live_object + 1).is_empty());
     at.servers.choices_carried_out(at.target).unwrap();
-    assert!(choices(7).is_empty());
-    assert_eq!(save(preview(3, vec![conflict.clone()])), 4);
-    choose(3, 4, SyncDeviceChoice::Skip).unwrap();
+    assert!(choices(live_object).is_empty());
+    let rev4 = save(preview(3, vec![conflict.clone()]));
+    assert!(rev4 > rev3);
+    assert!(choose(3, rev4, SyncDeviceChoice::Skip).unwrap().is_some());
     at.servers.choices_carried_out(at.target).unwrap();
-    assert_eq!(choices(7).len(), 1);
+    assert_eq!(choices(live_object).len(), 1);
+    at.library.forget_sync_target(request(), at.target).unwrap();
     at.servers.delete_sync_plan(at.target).unwrap();
-    assert!(choices(7).is_empty());
+    assert!(choices(live_object).is_empty());
     assert_eq!(at.servers.sync_plan(at.target).unwrap(), None);
 }
 
@@ -787,21 +823,24 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
             boot: run_id(9),
             arrival,
             at_ms: T0,
+            devices: vec![at.target],
         })
     };
     assert_eq!(of(1), None);
     begin(1, 3);
     assert_eq!(of(1), begun(3));
     // One that was not ejected may be asked for again.
-    at.servers.end_eject(command(1), None, None).unwrap();
+    at.servers
+        .end_eject(&at.library, command(1), None, None)
+        .unwrap();
     assert_eq!(of(1), None);
     begin(1, 4);
     begin(2, 4);
     at.servers
-        .end_eject(command(2), Some(Eject::Done), Some(T0))
+        .end_eject(&at.library, command(2), Some(Eject::Done), Some(T0))
         .unwrap();
     assert_eq!((of(1), of(2)), (begun(4), Some(Eject::Done)));
-    assert_eq!(at.servers.sync_ejected_at(at.target).unwrap(), Some(T0));
+    assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), Some(T0));
     // Asked again at the arrival it was begun at, it goes on.
     assert_eq!(Some(begin(1, 4)), begun(4));
     // At another, what it was asked of may have gone and come again.
@@ -813,7 +852,10 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
             assert_eq!(begin(n, arrival), came_to);
         }
         for said in [None, Some(Eject::Done), Some(Eject::Refused)] {
-            let held = at.servers.end_eject(command(n), said, None).unwrap();
+            let held = at
+                .servers
+                .end_eject(&at.library, command(n), said, None)
+                .unwrap();
             assert_eq!(held, Some(came_to.clone()));
         }
         assert_eq!(of(n), Some(came_to));
@@ -901,10 +943,16 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
         summary_json: "{}".to_owned(),
         cache: Some(cache(r#"{"basis":"lastSeen"}"#, "[1]")),
         rows: vec![row(1, Kind::Add, Reason::Rule)],
+        choice_generation: None,
     };
-    assert_eq!(at.servers.save_sync_plan(at.target, preview(1)).unwrap(), 1);
+    let rev1 = at.servers.save_sync_plan(at.target, preview(1)).unwrap();
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
-    assert!(at.servers.sync_plan_rows(at.target, 1).unwrap().is_some());
+    assert!(
+        at.servers
+            .sync_plan_rows(at.target, rev1)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         at.servers.sync_target_cache(at.target).unwrap(),
         Some(cache(r#"{"basis":"lastSeen"}"#, "[1]"))
@@ -913,12 +961,12 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
     // Wrong fingerprint or wrong revision leaves the plan untouched.
     assert!(
         !at.servers
-            .consume_sync_plan(at.target, 1, Some([9; 32]), None)
+            .consume_sync_plan(at.target, rev1, Some([9; 32]), None)
             .unwrap()
     );
     assert!(
         !at.servers
-            .consume_sync_plan(at.target, 2, Some([1; 32]), None)
+            .consume_sync_plan(at.target, rev1 + 1, Some([1; 32]), None)
             .unwrap()
     );
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
@@ -929,14 +977,14 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
         at.servers
             .consume_sync_plan(
                 at.target,
-                1,
+                rev1,
                 Some([1; 32]),
                 Some(cache(r#"{"basis":"lastSeen"}"#, "[2]")),
             )
             .unwrap()
     );
     assert!(at.servers.sync_plan(at.target).unwrap().is_none());
-    assert_eq!(at.servers.sync_plan_rows(at.target, 1).unwrap(), None);
+    assert_eq!(at.servers.sync_plan_rows(at.target, rev1).unwrap(), None);
     assert_eq!(
         at.servers.sync_target_cache(at.target).unwrap(),
         Some(cache(r#"{"basis":"lastSeen"}"#, "[2]"))
@@ -944,15 +992,21 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
     // A second consume on the same revision returns false.
     assert!(
         !at.servers
-            .consume_sync_plan(at.target, 1, Some([1; 32]), None)
+            .consume_sync_plan(at.target, rev1, Some([1; 32]), None)
             .unwrap()
     );
 
-    // A fresh save after consuming advances plan_revision via AUTOINCREMENT
-    // even if the fingerprint matches.
-    assert_eq!(at.servers.save_sync_plan(at.target, preview(1)).unwrap(), 2);
+    // A fresh save after consuming advances plan_revision strictly even when
+    // the fingerprint matches.
+    let rev2 = at.servers.save_sync_plan(at.target, preview(1)).unwrap();
+    assert!(rev2 > rev1);
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
-    assert!(at.servers.sync_plan_rows(at.target, 2).unwrap().is_some());
+    assert!(
+        at.servers
+            .sync_plan_rows(at.target, rev2)
+            .unwrap()
+            .is_some()
+    );
 
     // `clear_sync_plan` drops the plan row without touching `sync_target_cache`.
     at.servers.clear_sync_plan(at.target).unwrap();
@@ -1505,4 +1559,661 @@ fn record_sync_unmanaged_with_duplicate_names_is_idempotent() {
     let (total, files) = at.library.sync_unmanaged(at.target, 0, 10).unwrap();
     assert_eq!(total, 2);
     assert_eq!(files.len(), 2);
+}
+
+mod sync_preview {
+    use super::*;
+
+    fn seed_live_object(at: &Rig) -> i64 {
+        at.frozen(1, 1, true);
+        at.issue(1, Vec::new(), &[0]).unwrap();
+        at.issue(1, vec![done(0)], &[]).unwrap();
+        at.library
+            .close_sync_run(
+                run_id(1),
+                SyncDeviceOutcome::Complete,
+                None,
+                Some(SyncDeviceStepName::Finish),
+                None,
+            )
+            .unwrap();
+        at.library
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT id FROM sync_object WHERE ended_at_ms IS NULL LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    fn conflict_preview(fingerprint: u8, object: i64, sig: &str) -> (PlanPreview, PlanRow) {
+        let mut conflict = row(1, Kind::Conflict, Reason::ChangedOnDevice);
+        conflict.detail.conflict = Some(RowConflict {
+            library_bytes: Some(10),
+            device_bytes: 12,
+            device_ms: None,
+            signature: sig.to_owned(),
+            choice: None,
+            object: Some(object),
+        });
+        let preview = PlanPreview {
+            fingerprint: [fingerprint; 32],
+            library_revision: 1,
+            basis: SyncDeviceBasis::Live,
+            fits: true,
+            summary_json: "{}".to_owned(),
+            cache: None,
+            rows: vec![conflict.clone()],
+            choice_generation: None,
+        };
+        (preview, conflict)
+    }
+
+    #[test]
+    fn plan_revision_advances_across_restart_and_backup_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_path = dir.path().join("server.db");
+        let backup_path = dir.path().join("server.backup.db");
+        let backup_1ms_path = dir.path().join("server.backup.1ms.db");
+        let backup_same_ms_path = dir.path().join("server.backup.same_ms.db");
+        let clock = Arc::new(FixedClock::at(1_760_008_512_415));
+        let at = rig();
+        let live_object = seed_live_object(&at);
+
+        let boot1 = ServerStore::open(
+            &server_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let (preview1, _) = conflict_preview(1, live_object, "1:ab");
+        let rev_boot1 = boot1.save_sync_plan(at.target, preview1).unwrap();
+        assert!(rev_boot1 >= 1);
+        drop(boot1);
+
+        // Snapshot boot 1's server.db as an older backup before boot 2 runs.
+        std::fs::copy(&server_path, &backup_path).unwrap();
+        std::fs::copy(&server_path, &backup_1ms_path).unwrap();
+        std::fs::copy(&server_path, &backup_same_ms_path).unwrap();
+
+        // Reopen on the same server.db in the same clock second: boot 2 issues
+        // two changed previews (rev_boot2 and rev_boot2_second) strictly above boot 1.
+        let boot2 = ServerStore::open(
+            &server_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let (preview2, _) = conflict_preview(2, live_object, "2:cd");
+        let rev_boot2 = boot2.save_sync_plan(at.target, preview2).unwrap();
+        let (preview2b, _) = conflict_preview(20, live_object, "2b:cd");
+        let rev_boot2_second = boot2.save_sync_plan(at.target, preview2b).unwrap();
+        assert!(
+            rev_boot2 > rev_boot1 && rev_boot2_second == rev_boot2 + 1,
+            "rev_boot1={rev_boot1} rev_boot2={rev_boot2} rev_boot2_second={rev_boot2_second}"
+        );
+
+        assert!(
+            !boot2
+                .consume_sync_plan(at.target, rev_boot1, None, None)
+                .unwrap()
+        );
+        let resolve_err = boot2
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x41; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"stale"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev_boot1,
+                Some(SyncDeviceChoice::KeepLibrary),
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(resolve_err, ChooseSyncError::PlanStale));
+        drop(boot2);
+
+        // Case A: restore boot 1's backup just 1 millisecond later with the
+        // same deterministic entropy; whole-block stepping ensures boot 2's
+        // second revision cannot overlap the restored run's first revision.
+        clock.set(1_760_008_512_416);
+        let restored_1ms = ServerStore::open(
+            &backup_1ms_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let (preview_1ms, _) = conflict_preview(31, live_object, "31:ee");
+        let rev_restored_1ms = restored_1ms.save_sync_plan(at.target, preview_1ms).unwrap();
+        assert_ne!(rev_restored_1ms, rev_boot2);
+        assert_ne!(rev_restored_1ms, rev_boot2_second);
+        assert!(
+            !restored_1ms
+                .consume_sync_plan(at.target, rev_boot2_second, None, None)
+                .unwrap()
+        );
+        drop(restored_1ms);
+
+        // Case B: restore boot 1's backup 1 second later with identical
+        // deterministic test entropy.
+        clock.set(1_760_008_513_415);
+        let restored = ServerStore::open(
+            &backup_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let (preview3, _) = conflict_preview(3, live_object, "3:ef");
+        let rev_restored = restored.save_sync_plan(at.target, preview3).unwrap();
+        assert_ne!(rev_restored, rev_boot2);
+        assert_ne!(rev_restored, rev_boot2_second);
+        assert!(rev_restored > rev_boot1);
+        assert!(
+            !restored
+                .consume_sync_plan(at.target, rev_boot2, None, None)
+                .unwrap()
+        );
+        assert!(
+            !restored
+                .consume_sync_plan(at.target, rev_boot2_second, None, None)
+                .unwrap()
+        );
+        let stale_all = restored
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x4b; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"stale-backup"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev_boot2,
+                Some(SyncDeviceChoice::KeepLibrary),
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(stale_all, ChooseSyncError::PlanStale));
+        drop(restored);
+
+        // Case C: restore boot 1's backup at the exact same millisecond as
+        // boot 2 using OS entropy; fresh 24-bit whole-block salt avoids overlap.
+        clock.set(1_760_008_512_415);
+        let restored_same_ms =
+            ServerStore::open(&backup_same_ms_path, clock, Arc::new(crate::OsEntropy)).unwrap();
+        let (preview4, _) = conflict_preview(4, live_object, "4:01");
+        let rev_same_ms = restored_same_ms
+            .save_sync_plan(at.target, preview4)
+            .unwrap();
+        assert_ne!(rev_same_ms, rev_boot2);
+        assert_ne!(rev_same_ms, rev_boot2_second);
+        assert!(rev_same_ms > rev_boot1);
+        assert!(
+            !restored_same_ms
+                .consume_sync_plan(at.target, rev_boot2, None, None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn plan_revision_stays_strictly_increasing_past_16384_blocks_and_across_block_exhaustion() {
+        const JS_MAX_SAFE_INT: u64 = (1 << 53) - 1;
+        let dir = tempfile::tempdir().unwrap();
+        let server_path = dir.path().join("server.db");
+        let clock = Arc::new(FixedClock::at(1_760_008_512_415));
+        let at = rig();
+        let live_object = seed_live_object(&at);
+
+        // Seed the persisted floor past 16,383 24-bit block claims to prove
+        // there is no 14-bit epoch rollover on an intact database.
+        let seeded_floor: u64 = 16_383 * (1_u64 << 24) * 512;
+        let store1 = ServerStore::open(
+            &server_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        store1
+            .transact(move |tx, _, _| {
+                tx.execute(
+                    "INSERT INTO server_setting (key, value_json)
+                     VALUES ('sync.plan_revision_floor', ?1)
+                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                    [seeded_floor.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Exhaust an entire 512-revision block and cross into the next block
+        // in the same process: every single revision must strictly increase
+        // and stay within 53-bit JSON safe integers.
+        let mut prev = seeded_floor;
+        for step in 0..520_u32 {
+            let (mut preview, _) = conflict_preview(1, live_object, "1:ab");
+            preview.fingerprint[..4].copy_from_slice(&step.to_le_bytes());
+            let rev = store1.save_sync_plan(at.target, preview).unwrap();
+            assert!(rev > prev, "step={step} rev={rev} prev={prev}");
+            assert!(rev <= JS_MAX_SAFE_INT, "rev={rev} exceeded 2^53 - 1");
+            prev = rev;
+        }
+        let persisted_floor: u64 = store1
+            .read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT value_json FROM server_setting WHERE key = 'sync.plan_revision_floor'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok(raw.parse().unwrap())
+            })
+            .unwrap();
+        assert!(persisted_floor > prev);
+        drop(store1);
+
+        // Reopen (restart) on the same intact DB: revision continues strictly upward.
+        let store2 = ServerStore::open(
+            &server_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let (preview_after, _) = conflict_preview(9, live_object, "9:ff");
+        let rev_after = store2.save_sync_plan(at.target, preview_after).unwrap();
+        assert!(rev_after > prev + 1, "rev_after={rev_after} prev={prev}");
+        assert!(rev_after <= JS_MAX_SAFE_INT);
+        drop(store2);
+
+        // Boundary check: seeding the floor at 2^53 - 512 refuses to issue an
+        // out-of-range revision instead of wrapping around.
+        let store3 =
+            ServerStore::open(&server_path, clock, Arc::new(CountingEntropy::default())).unwrap();
+        let near_cap = JS_MAX_SAFE_INT - 512;
+        store3
+            .transact(move |tx, _, _| {
+                tx.execute(
+                    "INSERT INTO server_setting (key, value_json)
+                     VALUES ('sync.plan_revision_floor', ?1)
+                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                    [near_cap.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (preview_cap, _) = conflict_preview(10, live_object, "10:ff");
+        assert!(matches!(
+            store3.save_sync_plan(at.target, preview_cap),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn paused_resolve_blocks_concurrent_consume_and_replacement_and_recovers_on_write_error() {
+        let at = rig();
+        let live_object = seed_live_object(&at);
+        let (preview1, conflict) = conflict_preview(1, live_object, "1:ab");
+        let rev1 = at.servers.save_sync_plan(at.target, preview1).unwrap();
+
+        let (preview2, _) = conflict_preview(2, live_object, "1:ab");
+        let resolution = SyncDeviceResolution {
+            action_id: conflict.id,
+            signature: "1:ab".to_owned(),
+            choice: SyncDeviceChoice::Skip,
+        };
+        let mut replanned_rev = 0_u64;
+        let committed_rev = at
+            .servers
+            .choose_sync_with_hook(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x49; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"race"),
+                    }),
+                    client: None,
+                },
+                (at.target, rev1),
+                None,
+                std::slice::from_ref(&resolution),
+                || {
+                    // During the DB-write window after reservation, run
+                    // preflight must NOT be able to consume `rev1`.
+                    assert!(
+                        !at.servers
+                            .consume_sync_plan(at.target, rev1, Some([1; 32]), None)
+                            .unwrap()
+                    );
+                    // A concurrent replan saving a preview computed from old
+                    // choices advances the revision but MUST NOT become
+                    // consumable while the resolve is still in flight.
+                    replanned_rev = at.servers.save_sync_plan(at.target, preview2).unwrap();
+                    assert!(replanned_rev > rev1);
+                    assert!(at.servers.sync_plan(at.target).unwrap().is_none());
+                    assert!(
+                        !at.servers
+                            .consume_sync_plan(at.target, replanned_rev, Some([2; 32]), None)
+                            .unwrap()
+                    );
+                },
+            )
+            .unwrap();
+        assert!(committed_rev.is_some());
+        assert!(
+            !at.servers
+                .consume_sync_plan(at.target, replanned_rev, Some([2; 32]), None)
+                .unwrap()
+        );
+        assert!(at.servers.sync_plan(at.target).unwrap().is_none());
+
+        // Once the resolve finishes, a fresh replan succeeds and is consumable.
+        let (preview3, _) = conflict_preview(3, live_object, "1:ab");
+        let rev3 = at.servers.save_sync_plan(at.target, preview3).unwrap();
+        assert!(rev3 > replanned_rev);
+        assert!(at.servers.sync_plan(at.target).unwrap().is_some());
+
+        // If `choose_sync` fails on a DB write after reserving `target`, the
+        // target reservation is released so a subsequent replan immediately
+        // restores a consumable preview.
+        at.library
+            .write(request(), |write| {
+                write.connection().execute_batch(
+                    "CREATE TEMP TRIGGER fail_skip_write
+                     BEFORE INSERT ON device_skip_choice
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated write error');
+                     END;",
+                )?;
+                Ok(String::new())
+            })
+            .unwrap();
+        let write_err = at
+            .servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x4c; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"fail-write"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev3,
+                None,
+                &[resolution],
+            )
+            .unwrap_err();
+        assert!(matches!(write_err, ChooseSyncError::Engine(_)));
+        // Reservation dropped cleanly on error; saving a fresh preview installs it.
+        let (preview4, _) = conflict_preview(4, live_object, "1:ab");
+        let rev4 = at.servers.save_sync_plan(at.target, preview4).unwrap();
+        assert!(rev4 > rev3);
+        assert!(at.servers.sync_plan(at.target).unwrap().is_some());
+        assert!(
+            at.servers
+                .consume_sync_plan(at.target, rev4, Some([4; 32]), None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_planner_resuming_after_resolve_cannot_publish_or_be_resolved() {
+        let at = rig();
+        let live_object = seed_live_object(&at);
+        let (preview1, conflict) = conflict_preview(1, live_object, "1:ab");
+        let rev1 = at.servers.save_sync_plan(at.target, preview1).unwrap();
+
+        // Simulate a concurrent planner reading the choice generation before
+        // `choose_sync` runs and pausing before calling `save_sync_plan`.
+        let pre_resolve_gen = at.servers.sync_choice_generation(at.target);
+        let (mut stale_preview, _) = conflict_preview(2, live_object, "1:ab");
+        stale_preview.choice_generation = Some(pre_resolve_gen);
+
+        // `choose_sync` commits to completion and releases its reservation.
+        let resolution = SyncDeviceResolution {
+            action_id: conflict.id,
+            signature: "1:ab".to_owned(),
+            choice: SyncDeviceChoice::Skip,
+        };
+        at.servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x4d; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"commit-first"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev1,
+                None,
+                &[resolution],
+            )
+            .unwrap();
+        assert_ne!(
+            at.servers.sync_choice_generation(at.target),
+            pre_resolve_gen
+        );
+
+        // Now the paused planner resumes and attempts to publish its stale
+        // preview: it must NOT become visible, consumable, or resolvable.
+        let stale_rev = at.servers.save_sync_plan(at.target, stale_preview).unwrap();
+        assert!(stale_rev > rev1);
+        assert!(at.servers.sync_plan(at.target).unwrap().is_none());
+        assert!(
+            !at.servers
+                .consume_sync_plan(at.target, stale_rev, Some([2; 32]), None)
+                .unwrap()
+        );
+        let second_resolve = at
+            .servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x4e; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"second-resolve"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                stale_rev,
+                Some(SyncDeviceChoice::KeepLibrary),
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(second_resolve, ChooseSyncError::PlanStale));
+
+        // A fresh planner reading the post-resolve generation publishes cleanly.
+        let post_resolve_gen = at.servers.sync_choice_generation(at.target);
+        let (mut fresh_preview, _) = conflict_preview(3, live_object, "1:ab");
+        fresh_preview.choice_generation = Some(post_resolve_gen);
+        let fresh_rev = at.servers.save_sync_plan(at.target, fresh_preview).unwrap();
+        assert!(fresh_rev > stale_rev);
+        assert!(at.servers.sync_plan(at.target).unwrap().is_some());
+    }
+
+    #[test]
+    fn duplicate_conflict_choices_converge_across_library_and_ram() {
+        let at = rig();
+        let live_object = seed_live_object(&at);
+        let (preview, conflict) = conflict_preview(1, live_object, "1:ab");
+        let rev = at.servers.save_sync_plan(at.target, preview).unwrap();
+
+        let resolutions = [
+            SyncDeviceResolution {
+                action_id: conflict.id,
+                signature: "1:ab".to_owned(),
+                choice: SyncDeviceChoice::Skip,
+            },
+            SyncDeviceResolution {
+                action_id: conflict.id,
+                signature: "1:ab".to_owned(),
+                choice: SyncDeviceChoice::KeepLibrary,
+            },
+        ];
+        at.servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x42; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"dup"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev,
+                None,
+                &resolutions,
+            )
+            .unwrap();
+
+        // Final choice (KeepLibrary) won in RAM AND no stale Skip remains in library.db.
+        assert_eq!(at.count("SELECT count(*) FROM device_skip_choice"), 0);
+        let recorded = Baseline {
+            object: live_object,
+            appearance: 1,
+            id: Id::from_bytes([1; 16]),
+            album: None,
+            object_key: ObjectKey::Path(ObjectPath::new("Music/1.flac").unwrap()),
+            key: ProjectionKey::from_bytes([7; 32]),
+            signature: expected(1).signature,
+        };
+        let choices = at
+            .servers
+            .sync_choices(&at.library, at.target, &[recorded])
+            .unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].choice, SyncDeviceChoice::KeepLibrary);
+    }
+
+    #[test]
+    fn durable_skip_choice_replays_from_atomic_library_receipt() {
+        let at = rig();
+        let live_object = seed_live_object(&at);
+        let (preview, conflict) = conflict_preview(1, live_object, "1:ab");
+        let rev = at.servers.save_sync_plan(at.target, preview).unwrap();
+        let cmd = Command {
+            id: Id::from_bytes([0x43; 16]),
+            fingerprint: Fingerprint::of("devices.resolve", b"skip"),
+        };
+        let resolution = SyncDeviceResolution {
+            action_id: conflict.id,
+            signature: "1:ab".to_owned(),
+            choice: SyncDeviceChoice::Skip,
+        };
+        let initial_rev = at
+            .servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(cmd),
+                    client: None,
+                },
+                at.target,
+                rev,
+                None,
+                std::slice::from_ref(&resolution),
+            )
+            .unwrap()
+            .expect("durable skip returns committed library revision");
+
+        // Receipt committed atomically inside library_command (not split across server.db).
+        let stored_receipt = at.library.replay(&cmd).unwrap().unwrap();
+        assert_eq!(stored_receipt.revision, initial_rev);
+        assert!(!at.servers.device_command_done(&cmd).unwrap());
+        assert_eq!(at.count("SELECT count(*) FROM device_skip_choice"), 1);
+
+        // Even with a fresh ServerStore (no preview in RAM, no server.db receipt),
+        // replaying the same command returns the exact committed library revision.
+        let restarted = ServerStore::open_in_memory(
+            Arc::new(FixedClock::at(1_760_000_000_000)),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let replayed_rev = restarted
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(cmd),
+                    client: None,
+                },
+                at.target,
+                rev,
+                None,
+                &[resolution],
+            )
+            .unwrap();
+        assert_eq!(replayed_rev, Some(initial_rev));
+
+        // Pure ephemeral choice (no skip added or cleared) returns None and
+        // writes only a server.db command_receipt.
+        let (mut fresh_preview, conflict2) = conflict_preview(2, live_object, "2:cd");
+        fresh_preview.rows[0].id = Id::from_bytes([0xb9; 16]);
+        let rev2 = restarted.save_sync_plan(at.target, fresh_preview).unwrap();
+        let ephem_cmd = Command {
+            id: Id::from_bytes([0x4a; 16]),
+            fingerprint: Fingerprint::of("devices.resolve", b"ephem"),
+        };
+        let ephem_rev = restarted
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(ephem_cmd),
+                    client: None,
+                },
+                at.target,
+                rev2,
+                None,
+                &[SyncDeviceResolution {
+                    action_id: Id::from_bytes([0xb9; 16]),
+                    signature: conflict2.detail.conflict.unwrap().signature,
+                    choice: SyncDeviceChoice::KeepLibrary,
+                }],
+            )
+            .unwrap();
+        assert_eq!(ephem_rev, None);
+        assert!(at.library.replay(&ephem_cmd).unwrap().is_none());
+        assert!(restarted.device_command_done(&ephem_cmd).unwrap());
+    }
+
+    #[test]
+    fn clear_eject_on_attach_prevents_stale_eject_stamp() {
+        let at = rig();
+        let cmd = Command {
+            id: Id::from_bytes([0x44; 16]),
+            fingerprint: Fingerprint::of("devices.eject", b"eject"),
+        };
+        let boot = Id::from_bytes([0x45; 16]);
+        at.servers
+            .begin_eject(cmd, "devices.eject", boot, 1, vec![at.target])
+            .unwrap();
+
+        // Target reattaches before an absent-device eject retry finishes.
+        at.servers
+            .clear_eject_on_attach(&at.library, at.target)
+            .unwrap();
+        at.servers
+            .end_eject(&at.library, cmd, Some(Eject::Done), Some(9_999))
+            .unwrap();
+        assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), None);
+    }
 }
