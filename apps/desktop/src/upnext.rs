@@ -988,7 +988,7 @@ impl Render for UpNextCard {
             .occlude()
             .relative()
             .size_full()
-            .children(outside(shadow, WIDTH, height, RADIUS))
+            .children(outside(shadow, WIDTH, height, RADIUS, window))
             .child(
                 div()
                     .absolute()
@@ -1096,19 +1096,30 @@ fn css_shadow(y: f32, blur: f32, color: gpui::Rgba) -> BoxShadow {
     BoxShadow::new(px(0.), px(y), Hsla::from(color)).blur_radius(px(blur / 2.))
 }
 
-/// A box's outer shadow, drawn only outside it, as CSS draws one: GPUI
-/// draws a shadow under the box too, which would darken a see-through
-/// card from within. The shadow is clipped to four strips round the box,
-/// as far as GPUI draws it (three deviations of its blur past its shape),
-/// and to a square at each rounded corner. What of a square lies inside
-/// the curve is under the card's frost, which is opaque: it shows only
-/// faintly, while the card fades in or out.
-fn outside(shadow: BoxShadow, width: f32, height: f32, radius: f32) -> Vec<gpui::Div> {
-    let reach = 3. * f32::from(shadow.blur_radius)
-        + f32::from(shadow.spread_radius)
-        + f32::from(shadow.offset.x)
-            .abs()
-            .max(f32::from(shadow.offset.y).abs());
+/// A box's outer shadow, outside it as CSS draws one: GPUI draws a shadow
+/// under the box too, which would darken a see-through card from within.
+/// The shadow is clipped to four strips round the box, as far as GPUI
+/// draws it (three deviations of its blur past its shape), and to a square
+/// at each rounded corner, all on device pixels so that they meet without
+/// gap or overlap. A square only approximates its corner's curve: what of
+/// it lies inside is under the card's opaque frost, except partly along
+/// the curve's antialiased edge, and faintly while the card fades in or out.
+fn outside(
+    shadow: BoxShadow,
+    width: f32,
+    height: f32,
+    radius: f32,
+    window: &Window,
+) -> Vec<gpui::Div> {
+    let snap = |length: f32| f32::from(window.pixel_snap(px(length)));
+    let reach = snap(
+        3. * f32::from(shadow.blur_radius)
+            + f32::from(shadow.spread_radius)
+            + f32::from(shadow.offset.x)
+                .abs()
+                .max(f32::from(shadow.offset.y).abs()),
+    );
+    let (width, height, corner) = (snap(width), snap(height), snap(radius));
     let strip = |left: f32, top: f32, w: f32, h: f32| {
         div()
             .absolute()
@@ -1133,10 +1144,10 @@ fn outside(shadow: BoxShadow, width: f32, height: f32, radius: f32) -> Vec<gpui:
         strip(-reach, height, width + 2. * reach, reach),
         strip(-reach, 0., reach, height),
         strip(width, 0., reach, height),
-        strip(0., 0., radius, radius),
-        strip(width - radius, 0., radius, radius),
-        strip(0., height - radius, radius, radius),
-        strip(width - radius, height - radius, radius, radius),
+        strip(0., 0., corner, corner),
+        strip(width - corner, 0., corner, corner),
+        strip(0., height - corner, corner, corner),
+        strip(width - corner, height - corner, corner, corner),
     ]
 }
 
