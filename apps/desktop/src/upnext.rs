@@ -1096,35 +1096,44 @@ fn css_shadow(y: f32, blur: f32, color: gpui::Rgba) -> BoxShadow {
     BoxShadow::new(px(0.), px(y), Hsla::from(color)).blur_radius(px(blur / 2.))
 }
 
-/// A box's outer shadow, outside it as CSS draws one: GPUI draws a shadow
-/// under the box too, which would darken a see-through card from within.
-/// The shadow is painted into eight clips: four strips round the box, as
-/// far as GPUI draws it (three deviations of its blur past its shape), and
-/// a square at each rounded corner. A square only approximates its
-/// corner's curve: what of it lies inside is under the card's opaque frost,
-/// except partly along the curve's antialiased edge, and faintly while the
-/// card fades in or out. The clips lie on device pixels, each drawn in by a
-/// quarter of one, so that GPUI, rounding a clip out to whole pixels, sets
-/// neighbours edge to edge and never one over the other.
+/// A box's outer shadow, approximately as CSS draws one, outside the box:
+/// GPUI draws a shadow under the box too, which would darken a see-through
+/// card from within. The shadow is painted into eight clips: four strips
+/// round the box, as far as GPUI draws it (three deviations of its blur past
+/// its shape), and a square at each rounded corner. A square only
+/// approximates its corner's curve: what of it lies inside is under the
+/// card's opaque frost, except partly along the curve's antialiased edge,
+/// and faintly while the card fades in or out. The clips lie on device
+/// pixels, each drawn in by a quarter of one, so that GPUI, rounding a clip
+/// out to whole pixels, sets neighbours edge to edge and never one over the
+/// other.
 fn outside(shadow: BoxShadow, radius: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
             let scale = window.scale_factor();
-            let device = |length: f32| (length * scale).round();
-            let reach = device(
+            let device_px = |length: f32| (length * scale).round();
+            let reach = device_px(
                 3. * f32::from(shadow.blur_radius)
                     + f32::from(shadow.spread_radius)
                     + f32::from(shadow.offset.x)
                         .abs()
                         .max(f32::from(shadow.offset.y).abs()),
             );
-            let corner = device(radius);
-            let (left, top) = (device(bounds.left().into()), device(bounds.top().into()));
-            let (right, bottom) = (
-                device(bounds.right().into()),
-                device(bounds.bottom().into()),
+            let (left, top) = (
+                device_px(bounds.left().into()),
+                device_px(bounds.top().into()),
             );
+            let (right, bottom) = (
+                device_px(bounds.right().into()),
+                device_px(bounds.bottom().into()),
+            );
+            // Never past half a side, as a div's corners are, so that a
+            // short card's squares never overlap.
+            let corners = gpui::Corners::all(px(radius)).clamp_radii_for_quad_size(bounds.size);
+            let corner = device_px(corners.top_left.into())
+                .min(((right - left) / 2.).floor())
+                .min(((bottom - top) / 2.).floor());
             let clips = [
                 (left - reach, top - reach, right + reach, top),
                 (left - reach, bottom, right + reach, bottom + reach),
@@ -1141,11 +1150,7 @@ fn outside(shadow: BoxShadow, radius: f32) -> impl IntoElement {
                     gpui::point(px((r - 0.25) / scale), px((b - 0.25) / scale)),
                 );
                 window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
-                    window.paint_drop_shadows(
-                        bounds,
-                        gpui::Corners::all(px(radius)),
-                        std::slice::from_ref(&shadow),
-                    );
+                    window.paint_drop_shadows(bounds, corners, std::slice::from_ref(&shadow));
                 });
             }
         },
