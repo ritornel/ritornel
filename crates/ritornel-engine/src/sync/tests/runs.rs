@@ -1734,6 +1734,59 @@ mod sync_preview {
     }
 
     #[test]
+    fn plan_revision_stays_strictly_increasing_past_16384_blocks_and_across_block_exhaustion() {
+        const JS_MAX_SAFE_INT: u64 = (1 << 53) - 1;
+        let dir = tempfile::tempdir().unwrap();
+        let server_path = dir.path().join("server.db");
+        let clock = Arc::new(FixedClock::at(1_760_008_512_415));
+        let at = rig();
+        let live_object = seed_live_object(&at);
+
+        // Seed the persisted floor past 16,383 29-bit claims (~8.8e12) to prove
+        // there is no 14-bit epoch wraparound on an intact database.
+        let seeded_floor: u64 = 16_383 * (1_u64 << 29);
+        let store1 = ServerStore::open(
+            &server_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        store1
+            .transact(move |tx, _, _| {
+                tx.execute(
+                    "INSERT INTO server_setting (key, value_json)
+                     VALUES ('sync.plan_revision_floor', ?1)
+                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                    [seeded_floor.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Exhaust an entire 1,024-revision block and cross into the next block
+        // in the same process: every single revision must strictly increase
+        // and stay within 53-bit JSON safe integers.
+        let mut prev = seeded_floor;
+        for step in 0..1_030_u32 {
+            let (mut preview, _) = conflict_preview(1, live_object, "1:ab");
+            preview.fingerprint[..4].copy_from_slice(&step.to_le_bytes());
+            let rev = store1.save_sync_plan(at.target, preview).unwrap();
+            assert!(rev > prev, "step={step} rev={rev} prev={prev}");
+            assert!(rev <= JS_MAX_SAFE_INT, "rev={rev} exceeded 2^53 - 1");
+            prev = rev;
+        }
+        drop(store1);
+
+        // Reopen (restart) on the same intact DB: revision continues strictly upward.
+        let store2 =
+            ServerStore::open(&server_path, clock, Arc::new(CountingEntropy::default())).unwrap();
+        let (preview_after, _) = conflict_preview(9, live_object, "9:ff");
+        let rev_after = store2.save_sync_plan(at.target, preview_after).unwrap();
+        assert!(rev_after > prev, "rev_after={rev_after} prev={prev}");
+        assert!(rev_after <= JS_MAX_SAFE_INT);
+    }
+
+    #[test]
     fn paused_resolve_blocks_concurrent_consume_and_replacement_and_recovers_on_write_error() {
         let at = rig();
         let live_object = seed_live_object(&at);
