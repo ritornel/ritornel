@@ -66,6 +66,10 @@ shipped = true
 baseline_loc = 37911
 shipped = true
 
+[crates."crates/ritornel-audio"]
+baseline_loc = 0
+shipped = true
+
 [crates."crates/ritornel-build"]
 baseline_loc = 127
 shipped = true

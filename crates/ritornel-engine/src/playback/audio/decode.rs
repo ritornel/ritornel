@@ -26,7 +26,7 @@ use symphonia::core::errors::{Error as Symphonia, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::{MetadataOptions, StandardTag};
+use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
@@ -114,142 +114,8 @@ pub(crate) struct Source {
     pub(crate) packets: u64,
 }
 
-/// How far under full scale a gain held by its peak takes that peak: a
-/// decibel, the usual allowance for the peaks resampling makes between the
-/// samples.
-const PEAK_HEADROOM: f32 = 0.891;
-
-/// A ReplayGain tag pair: the gain in decibels and the peak it was
-/// measured with, as a fraction of full scale.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct GainTag {
-    pub gain_db: Option<f32>,
-    pub peak: Option<f32>,
-}
-
-/// A file's ReplayGain tags.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct GainTags {
-    pub track: GainTag,
-    pub album: GainTag,
-}
-
-impl GainTag {
-    /// This pair, or `other` if this has no gain: a gain and its peak are
-    /// measured together, so they are not taken from two tags. Where neither
-    /// has a gain, a peak that either has is kept.
-    pub(crate) fn or(self, other: Self) -> Self {
-        match (self.gain_db, other.gain_db) {
-            (Some(_), _) => self,
-            (None, Some(_)) => other,
-            (None, None) => Self {
-                gain_db: None,
-                peak: self.peak.or(other.peak),
-            },
-        }
-    }
-}
-
-impl GainTags {
-    /// These tags, and `other`'s where these have none.
-    pub(crate) fn or(self, other: Self) -> Self {
-        Self {
-            track: self.track.or(other.track),
-            album: self.album.or(other.album),
-        }
-    }
-
-    pub(crate) fn selected(&self, mode: ReplayGain) -> GainTag {
-        match mode {
-            ReplayGain::Off => GainTag::default(),
-            ReplayGain::Track => self.track,
-            ReplayGain::Album => self.album.or(self.track),
-        }
-    }
-
-    /// The factor a track plays at for `mode`. Limited by the peak, less a
-    /// decibel for what resampling adds between the samples, and with no
-    /// peak tag never above unity, since then nothing says how far it may
-    /// go. An untagged file plays unchanged.
-    pub(crate) fn factor(&self, mode: ReplayGain) -> f32 {
-        let tag = self.selected(mode);
-        let Some(db) = tag.gain_db.filter(|db| db.is_finite()) else {
-            return 1.0;
-        };
-        let gain = 10_f32.powf(db / 20.0);
-        let ceiling = match tag.peak {
-            Some(peak) if peak > 0.0 && peak.is_finite() => PEAK_HEADROOM / peak,
-            _ => 1.0,
-        };
-        // Tags past any real level can take it past what a float holds.
-        Some(gain.min(ceiling))
-            .filter(|factor| factor.is_finite())
-            .unwrap_or(1.0)
-    }
-}
-
-/// A ReplayGain value as taggers write it: "-6.02 dB", "+3.1", "0.988". What
-/// is no finite number is no value, and leaves room for one that is.
-pub(crate) fn gain_number(text: &str) -> Option<f32> {
-    let text = text.trim();
-    let text = text
-        .strip_suffix("dB")
-        .or_else(|| text.strip_suffix("db"))
-        .unwrap_or(text)
-        .trim();
-    let number: f32 = text.strip_prefix('+').unwrap_or(text).parse().ok()?;
-    number.is_finite().then_some(number)
-}
-
-/// The ReplayGain tags the reader found, in any block of metadata.
-fn gain_tags(format: &mut dyn FormatReader) -> GainTags {
-    let opus = format
-        .default_track(TrackType::Audio)
-        .and_then(|track| track.codec_params.as_ref()?.audio())
-        .is_some_and(|audio| audio.codec == CODEC_ID_OPUS);
-    let mut tags = GainTags::default();
-    let mut r128 = GainTags::default();
-    let mut log = format.metadata();
-    loop {
-        if let Some(revision) = log.current() {
-            // Each block of tags gives its own pairs, which the first block
-            // with a gain wins.
-            let mut found = GainTags::default();
-            let per_track = revision.per_track.iter().map(|track| &track.metadata);
-            for container in std::iter::once(&revision.media).chain(per_track) {
-                for tag in &container.tags {
-                    let (slot, value) = match &tag.std {
-                        Some(StandardTag::ReplayGainTrackGain(value)) => {
-                            (&mut found.track.gain_db, value)
-                        }
-                        Some(StandardTag::ReplayGainTrackPeak(value)) => {
-                            (&mut found.track.peak, value)
-                        }
-                        Some(StandardTag::ReplayGainAlbumGain(value)) => {
-                            (&mut found.album.gain_db, value)
-                        }
-                        Some(StandardTag::ReplayGainAlbumPeak(value)) => {
-                            (&mut found.album.peak, value)
-                        }
-                        _ => {
-                            if opus {
-                                super::opus::read_r128(&tag.raw, &mut r128);
-                            }
-                            continue;
-                        }
-                    };
-                    *slot = slot.or_else(|| gain_number(value));
-                }
-            }
-            tags = tags.or(found);
-        }
-        if log.is_latest() {
-            break;
-        }
-        log.pop();
-    }
-    tags.or(r128)
-}
+use ritornel_audio::gain::from_metadata;
+pub use ritornel_audio::gain::{GainTag, GainTags};
 
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -503,7 +369,7 @@ impl Source {
             hint.with_extension(extension);
         }
         let mut format = probe(Box::new(opened.reader(opened.len, wait)), &hint)?;
-        let mut tags = gain_tags(format.as_mut());
+        let mut tags = from_metadata(format.as_mut());
         // As the scan reads them: a tag after the last frame of an MP3 or
         // a FLAC is hidden, or its frame scanner would play it as audio.
         if matches!(
@@ -514,7 +380,7 @@ impl Source {
             format = probe(Box::new(opened.reader(opened.audio_end, wait)), &hint)?;
             // The tags before the audio come first. One after it, where
             // mp3gain and foobar2000 write theirs, gives what they lack.
-            tags = gain_tags(format.as_mut()).or(tags);
+            tags = from_metadata(format.as_mut()).or(tags);
         }
         let track = format
             .default_track(TrackType::Audio)
@@ -605,7 +471,7 @@ impl Source {
 
     /// Plays the track at the ReplayGain `mode` asks for.
     pub(crate) fn set_replay_gain(&mut self, mode: ReplayGain) {
-        self.gain = self.tags.factor(mode);
+        self.gain = mode.select(self.tags).factor();
     }
 
     fn seek_opus(&mut self, start_ms: u64, end: Option<u64>) -> Result<(), RenderError> {

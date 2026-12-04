@@ -2,7 +2,7 @@
 //! `source_item_revision`, and that claims are extracted from. See "Scanning
 //! and audio hashing" in docs/internals/identity.md.
 //!
-//! The reader is in the engine, where the files are. The types are here
+//! The engine opens the files and ritornel-audio reads their contents. The types are here
 //! because the extractor, which is pure, reads them.
 
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,9 @@ pub struct Audio {
     /// The FLAC STREAMINFO MD5, when it is not zero. Evidence only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flac_md5: Option<String>,
+    /// OpusHead output gain in signed Q7.8 dB, applied before ReplayGain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opus_output_gain_q8: Option<i16>,
 }
 
 impl Audio {

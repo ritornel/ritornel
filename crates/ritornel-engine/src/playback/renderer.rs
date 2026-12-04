@@ -20,6 +20,7 @@ use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
 
+use ritornel_audio::gain::{GainTag, GainTags};
 use ritornel_contract::{Id, OutputMode, OutputProblemReason};
 
 use crate::playback::arriving::Arriving;
@@ -263,6 +264,16 @@ pub enum ReplayGain {
     Track,
     /// The album's gain, or the track's where the album has none.
     Album,
+}
+
+impl ReplayGain {
+    pub(crate) fn select(self, tags: GainTags) -> GainTag {
+        match self {
+            Self::Off => GainTag::default(),
+            Self::Track => tags.track,
+            Self::Album => tags.album_or_track(),
+        }
+    }
 }
 
 /// Why an output cannot be played through, where that is known.

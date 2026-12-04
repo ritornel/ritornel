@@ -1,4 +1,4 @@
-# Fails if a dependency points the wrong way: contract <- domain <- engine <-
+# Fails if a dependency points the wrong way: contract <- domain <- audio <- engine <-
 # server, and contract <- client <- each client program. See "Workspace and
 # tooling" in docs/internals/server.md.
 #
@@ -38,11 +38,12 @@ def tree_args(manifest: str, *args: str) -> list[str]:
     return ["tree", "--manifest-path", manifest, "--edges", "normal", "--target", "all", "--all-features", *args]
 
 
-def forbid(package: str, *crates: str, manifest: str = "Cargo.toml") -> None:
+def forbid(package: str, *crates: str, manifest: str = "Cargo.toml", direct: bool = False) -> None:
     """The package is never built with these crates."""
     global failed
     # The first line is the package itself.
-    built_with = names(cargo(*tree_args(manifest, "--package", package, "--prefix", "none", "--format", "{p}")))[1:]
+    depth = ["--depth", "1"] if direct else []
+    built_with = names(cargo(*tree_args(manifest, "--package", package, "--prefix", "none", "--format", "{p}", *depth)))[1:]
     for crate in crates:
         if crate in built_with:
             print(f"error: {package} must not depend on {crate}. The path, from {crate} back to {package}:", file=sys.stderr)
@@ -55,16 +56,19 @@ def forbid(package: str, *crates: str, manifest: str = "Cargo.toml") -> None:
 members = names(cargo("tree", "--workspace", "--depth", "0", "--prefix", "none", "--format", "{p}"))
 
 
-def only(package: str, *allowed: str) -> None:
+def only(package: str, *allowed: str, direct: bool = False) -> None:
     """Of the workspace's crates, the package is built with these and no others."""
-    forbid(package, *(member for member in members if member != package and member not in allowed))
+    forbid(package, *(member for member in members if member != package and member not in allowed), direct=direct)
 
 
-# No client links the engine or SQLite.
-forbid("ritornelctl", "ritornel-engine", "rusqlite")
-forbid("ritornel-client", "ritornel-engine", "rusqlite")
-forbid("ritornel-desktop-gpui", "ritornel-engine", "rusqlite", manifest="apps/desktop/Cargo.toml")
+# Clients do not link the engine, audio reader, or SQLite.
+forbid("ritornelctl", "ritornel-engine", "ritornel-audio", "rusqlite")
+forbid("ritornel-client", "ritornel-engine", "ritornel-audio", "rusqlite")
+forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
 
+# Domain itself reaches contract. Audio must only reach contract through domain.
+only("ritornel-audio", "ritornel-domain", direct=True)
+forbid("ritornel-audio", "rusqlite", "tokio", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows")
 only("ritornel-build")
 only("ritornel-contract")
 only("ritornel-domain", "ritornel-contract")

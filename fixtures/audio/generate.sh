@@ -95,6 +95,8 @@ $FF -i "$tmp/a.wav" -c:a libvorbis -q:a 0 "${PLAIN[@]}" a.ogg
 $FF -i a.ogg -c copy -map_metadata -1 "${OTHER[@]}" a.retagged.ogg
 $FF -i "$tmp/a.wav" -c:a libopus -b:a 16k "${PLAIN[@]}" a.opus
 $FF -i a.opus -c copy -map_metadata -1 "${OTHER[@]}" a.retagged.opus
+$FF -i a.opus -c:a copy -bsf:a opus_metadata=gain=-1536 \
+    -metadata REPLAYGAIN_TRACK_GAIN="-3.00 dB" -metadata R128_ALBUM_GAIN=-2304 gain.opus
 
 # PCM.
 $FF -i "$tmp/a.wav" -c copy "${PLAIN[@]}" a.wav
