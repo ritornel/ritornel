@@ -288,9 +288,12 @@ fn artists(connection: &Connection) -> Result<Vec<Artist>, Error> {
     let mbids = artist_mbids(connection)?;
     // An ID claimed for a row merged into another is the other's.
     let mut by_canonical: HashMap<i64, String> = HashMap::new();
-    for (row, canonical) in rows(connection, "SELECT id, canonical_id FROM artist", |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-    })? {
+    for (row, canonical) in rows(
+        connection,
+        "SELECT a.id, coalesce(sa.successor_id, a.id) FROM artist a
+         LEFT JOIN entity_successor sa ON sa.entity_id = a.id",
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )? {
         if let Some(mbid) = mbids.get(&row) {
             let held = by_canonical
                 .entry(canonical)
@@ -305,13 +308,13 @@ fn artists(connection: &Connection) -> Result<Vec<Artist>, Error> {
         connection,
         &format!(
             "SELECT a.id, a.display_name FROM artist a
-             WHERE a.redirect_to_id IS NULL
+             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
                AND a.id IN (
-                 SELECT ca.canonical_id
+                 SELECT coalesce(sca.successor_id, acn.artist_id)
                  FROM release r
                  CROSS JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-                 CROSS JOIN artist ca ON ca.id = acn.artist_id
-                 WHERE r.redirect_to_id IS NULL AND {})
+                 LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
+                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND {})
              ORDER BY a.id",
             crate::list::REACHED_RELEASE_R
         ),
@@ -582,7 +585,10 @@ impl LibraryStore {
             for portrait in &found {
                 // An artist merged away since the read is left for next time.
                 let live: bool = connection.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM artist WHERE id = ?1 AND redirect_to_id IS NULL)",
+                    "SELECT EXISTS (
+                       SELECT 1 FROM artist a WHERE a.id = ?1
+                         AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
+                     )",
                     [portrait.artist],
                     |row| row.get(0),
                 )?;
@@ -645,7 +651,8 @@ impl LibraryStore {
                  FROM artist a
                  LEFT JOIN artist_picture ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
                  LEFT JOIN picture p ON p.id = ap.picture_id
-                 WHERE a.redirect_to_id IS NULL AND a.display_name IS NOT NULL",
+                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
+                   AND a.display_name IS NOT NULL",
             )?;
             let mut seen: HashMap<String, Option<Id>> = HashMap::new();
             let mut rows = statement.query([])?;

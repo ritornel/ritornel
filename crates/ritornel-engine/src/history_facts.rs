@@ -391,12 +391,13 @@ pub(crate) fn facts(gathered: &Gathered, today: Today) -> Vec<Fact> {
 /// The song an appearance is of, and its record: the recording's key, and
 /// the release it is on and that release's group, where it is on one.
 const APPEARANCE: &str = "
-SELECT r.canonical_id, rel.id, rel.release_group_id
+SELECT coalesce(sr.successor_id, cta.recording_id), rel.id, rel.release_group_id
 FROM track_appearance ta
-JOIN track_appearance cta ON cta.id = ta.canonical_id
-JOIN recording r ON r.id = cta.recording_id
-LEFT JOIN release heard ON heard.id = cta.release_id
-LEFT JOIN release rel ON rel.id = heard.canonical_id
+LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
+JOIN track_appearance cta ON cta.id = coalesce(sta.successor_id, ta.id)
+LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
+LEFT JOIN entity_successor srel ON srel.entity_id = cta.release_id
+LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, cta.release_id)
 WHERE ta.public_id = ?1";
 
 /// A song's plays, wherever heard, and the last of them: the play with the
@@ -421,17 +422,21 @@ WHERE listener_id = ?1 AND recording_id = ?2 AND counts = 1 AND excluded = 0";
 /// versions comes once for each. The last column says whether a file reaches the song there: only one
 /// that does is the record's song played most.
 const RECORD_SONGS: &str = "
-SELECT r.canonical_id, coalesce(ta.display_title, cr.display_title),
+SELECT cr.id, coalesce(ta.display_title, cr.display_title),
        (SELECT count(*) FROM play_event pe
-        WHERE pe.listener_id = ?1 AND pe.recording_id = r.canonical_id
+        WHERE pe.listener_id = ?1 AND pe.recording_id = cr.id
           AND pe.counts = 1 AND pe.excluded = 0),
-       ta.redirect_to_id IS NULL AND rel.redirect_to_id IS NULL AND {reached}
+       NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+         AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = rel.id)
+         AND {reached}
 FROM release rel
+LEFT JOIN entity_successor srel ON srel.entity_id = rel.id
 JOIN track_appearance ta ON ta.release_id = rel.id
-JOIN recording r ON r.id = ta.recording_id
-JOIN recording cr ON cr.id = r.canonical_id
+LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+JOIN recording cr ON cr.id = coalesce(sr.successor_id, ta.recording_id)
 WHERE rel.release_group_id = ?2
-ORDER BY rel.canonical_id = ?3 DESC, ta.display_disc_number, ta.display_track_number";
+ORDER BY coalesce(srel.successor_id, rel.id) = ?3 DESC,
+         ta.display_disc_number, ta.display_track_number";
 
 /// The listener's plays in each part of the day, by local hour.
 const PARTS_OF_DAY: &str = "
@@ -469,7 +474,8 @@ fn read_record(
     let size: i64 = connection
         .prepare_cached(&format!(
             "SELECT count(*) FROM track_appearance ta
-             WHERE ta.release_id = ?1 AND ta.redirect_to_id IS NULL AND {}",
+             WHERE ta.release_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND {}",
             crate::list::REACHED_TA
         ))?
         .query_row([release], |row| row.get(0))?;

@@ -25,13 +25,21 @@ fn lengths(toc: &Toc) -> Vec<u64> {
     toc.starts.iter().zip(ends).map(|(a, b)| b - a).collect()
 }
 
+fn item_key(id: i64) -> SourceItemKey {
+    SourceItemKey::from_raw(id)
+}
+
+fn rev_key(id: i64) -> SidecarRevisionKey {
+    SidecarRevisionKey::from_raw(id)
+}
+
 /// A folder of files with the spec's lengths, named `01 Track.flac` on.
 fn spec_files() -> Vec<AudioFile> {
     lengths(&spec())
         .into_iter()
         .zip(1..)
         .map(|(sectors, n)| AudioFile {
-            item: 100 + n as i64,
+            item: item_key(100 + n as i64),
             name: format!("{n:02} Track {n}.flac"),
             track: Some(n),
             title: Some(format!("Track {n}")),
@@ -42,7 +50,7 @@ fn spec_files() -> Vec<AudioFile> {
 
 fn sidecar(revision: i64, name: &str, text: &str) -> Sidecar {
     Sidecar {
-        revision,
+        revision: rev_key(revision),
         name: name.to_owned(),
         bytes: text.as_bytes().to_vec(),
     }
@@ -136,7 +144,7 @@ fn an_eac_log_in_utf16_gives_the_layout_and_places_each_file() {
         vec![(
             "Artist/Album",
             Sidecar {
-                revision: 7,
+                revision: rev_key(7),
                 name: "Album.log".to_owned(),
                 bytes,
             },
@@ -145,8 +153,8 @@ fn an_eac_log_in_utf16_gives_the_layout_and_places_each_file() {
     assert_eq!(found.len(), 1);
     let layout = &found[0];
     assert_eq!(layout.disc_id, SPEC_ID);
-    assert_eq!(layout.found, vec![(Method::Log, 7)]);
-    assert_eq!(layout.tracks, (101..=106).collect::<Vec<_>>());
+    assert_eq!(layout.found, vec![(Method::Log, rev_key(7))]);
+    assert_eq!(layout.tracks, (101..=106).map(item_key).collect::<Vec<_>>());
     assert!(!layout.provisional);
     assert_eq!(layout.whole_file, None);
 }
@@ -173,7 +181,7 @@ fn a_log_in_utf16_big_endian_and_in_windows_1252_reads_too() {
         vec![(
             "a",
             Sidecar {
-                revision: 1,
+                revision: rev_key(1),
                 name: "rip.log".to_owned(),
                 bytes: latin,
             },
@@ -197,7 +205,7 @@ fn an_xld_log_in_a_text_file_is_a_sidecar_and_a_text_file_that_is_not_is_not() {
         &vec![b'a'; SIDECAR_MAX_BYTES as usize + 1]
     ));
     let found = one("a", spec_files(), vec![("a", sidecar(3, "rip.txt", &xld))]);
-    assert_eq!(found[0].found, vec![(Method::Log, 3)]);
+    assert_eq!(found[0].found, vec![(Method::Log, rev_key(3))]);
 }
 
 #[test]
@@ -253,7 +261,7 @@ fn a_cue_sheet_and_the_files_exact_lengths_give_the_layout() {
     );
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].disc_id, SPEC_ID);
-    assert_eq!(found[0].found, vec![(Method::Cue, 4)]);
+    assert_eq!(found[0].found, vec![(Method::Cue, rev_key(4))]);
 }
 
 #[test]
@@ -350,7 +358,7 @@ fn a_cue_sheet_whose_cddb_id_disagrees_is_provisional() {
 #[test]
 fn a_whole_disc_image_and_its_cue_sheet_give_the_layout() {
     let file = AudioFile {
-        item: 9,
+        item: item_key(9),
         name: "Album.flac".to_owned(),
         track: None,
         title: None,
@@ -366,7 +374,7 @@ fn a_whole_disc_image_and_its_cue_sheet_give_the_layout() {
     let found = one("a", vec![file], vec![("a", sidecar(1, "Album.cue", &text))]);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].disc_id, SPEC_ID);
-    assert_eq!(found[0].whole_file, Some(9));
+    assert_eq!(found[0].whole_file, Some(item_key(9)));
     assert!(found[0].tracks.is_empty());
 }
 
@@ -388,10 +396,10 @@ fn a_drive_log_and_gap_stripped_files_give_two_layouts_of_one_disc() {
     );
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].disc_id, SPEC_ID);
-    assert_eq!(found[0].found, vec![(Method::Log, 1)]);
+    assert_eq!(found[0].found, vec![(Method::Log, rev_key(1))]);
     assert!(found[0].tracks.is_empty(), "the log's lengths fit no file");
     assert_ne!(found[1].disc_id, SPEC_ID);
-    assert_eq!(found[1].found, vec![(Method::Cue, 2)]);
+    assert_eq!(found[1].found, vec![(Method::Cue, rev_key(2))]);
     assert_eq!(found[1].tracks.len(), 6);
 }
 
@@ -407,7 +415,10 @@ fn a_log_and_a_cue_sheet_that_agree_are_one_layout_found_twice() {
         ],
     );
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].found, vec![(Method::Log, 2), (Method::Cue, 1)]);
+    assert_eq!(
+        found[0].found,
+        vec![(Method::Log, rev_key(2)), (Method::Cue, rev_key(1))]
+    );
 }
 
 #[test]
@@ -420,7 +431,7 @@ fn a_cue_sheet_of_renamed_files_is_matched_by_track_number() {
         ));
     }
     let found = one("a", files.clone(), vec![("a", sidecar(1, "a.cue", &text))]);
-    assert_eq!(found[0].found, vec![(Method::RenamedCue, 1)]);
+    assert_eq!(found[0].found, vec![(Method::RenamedCue, rev_key(1))]);
     assert_eq!(found[0].disc_id, SPEC_ID);
     // Titles that do not end the names it gave, and no CDDB ID: nothing.
     let mut wrong = files;
@@ -445,7 +456,7 @@ fn lengths_in_order_count_when_a_printed_accuraterip_id_agrees() {
         vec![("a", sidecar(5, "a.accurip", &report))],
     );
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].found, vec![(Method::AccurateRip, 5)]);
+    assert_eq!(found[0].found, vec![(Method::AccurateRip, rev_key(5))]);
     assert_eq!(found[0].disc_id, SPEC_ID);
     // A report that prints another ID gives nothing.
     let other = one(
@@ -524,7 +535,7 @@ fn lengths_in_order_count_when_the_cddb_id_of_a_sheet_for_other_files_agrees() {
         vec![("a", sidecar(2, "Album.cue", &text))],
     );
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].found, vec![(Method::Cddb, 2)]);
+    assert_eq!(found[0].found, vec![(Method::Cddb, rev_key(2))]);
     assert_eq!(found[0].disc_id, SPEC_ID);
 }
 
@@ -555,7 +566,7 @@ fn an_accuraterip_id_counts_the_pregap_its_report_prints() {
 #[test]
 fn a_disc_of_one_track_is_that_track_and_not_an_image() {
     let file = AudioFile {
-        item: 7,
+        item: item_key(7),
         name: "01 Long.flac".to_owned(),
         track: Some(1),
         title: None,
@@ -563,7 +574,7 @@ fn a_disc_of_one_track_is_that_track_and_not_an_image() {
     };
     let log = "Exact Audio Copy\n  1 | 0:00.00 | 0:13.25 | 0 | 999\n";
     let found = one("a", vec![file], vec![("a", sidecar(1, "a.log", log))]);
-    assert_eq!(found[0].tracks, [7]);
+    assert_eq!(found[0].tracks, [item_key(7)]);
     assert_eq!(found[0].whole_file, None);
 }
 
@@ -589,7 +600,7 @@ fn a_sheet_is_checked_by_its_own_cddb_id_and_not_another_sheets() {
     // lengths in order do, by the ID the other sheet prints.
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].disc_id, SPEC_ID);
-    assert_eq!(found[0].found, vec![(Method::Cddb, 2)]);
+    assert_eq!(found[0].found, vec![(Method::Cddb, rev_key(2))]);
     assert!(!found[0].provisional);
 }
 

@@ -252,14 +252,15 @@ fn facts(size: Option<i64>, mtime_ms: Option<i64>) -> FileFacts {
 /// with where they are, and another server's as away.
 fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRow>>, Error> {
     let mut statement = connection.prepare(
-        "SELECT ta.canonical_id, si.id, aa.id, aa.lossless, aa.sample_rate_hz, aa.bit_depth,
-                aa.bitrate_kbps, si.missing_since_ms IS NOT NULL, aa.codec,
+        "SELECT coalesce(sta.successor_id, ta.id), si.id, aa.id, aa.lossless, aa.sample_rate_hz,
+                aa.bit_depth, aa.bitrate_kbps, si.missing_since_ms IS NOT NULL, aa.codec,
                 json_extract(sr.payload_json, '$.container'), s.public_id = ?1, lr.name,
                 si.provider_key, aa.hash_scheme, aa.audio_hash, si.size_bytes, si.mtime_ms,
                 rg.revision_id IS NOT NULL, rg.track_gain_db, rg.track_peak, rg.album_gain_db,
                 rg.album_peak, si.public_id, sr.id, aa.duration_ms
          FROM assignment a
          JOIN track_appearance ta ON ta.id = a.appearance_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
          JOIN source_item si ON si.id = a.source_item_id
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
@@ -279,8 +280,8 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
             row.get::<_, i64>(0)?,
             CopyRow {
                 candidate: Candidate {
-                    source_item: row.get(1)?,
-                    asset: row.get(2)?,
+                    source_item: ritornel_domain::SourceItemKey::from_raw(row.get(1)?),
+                    asset: ritornel_domain::AudioAssetKey::from_raw(row.get(2)?),
                     // By the codec as well: an asset scanned under an earlier
                     // rule keeps what that said of it.
                     lossless: row.get::<_, bool>(3)? && lossless(&codec),
@@ -341,16 +342,18 @@ pub(super) fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Erro
                 ac.display_text, rel.display_title, rac.display_text, ta.display_disc_number,
                 ta.display_track_number, rel.display_year, pic.public_id, pic.content_hash,
                 (SELECT count(DISTINCT other.display_disc_number) FROM track_appearance other
-                 WHERE other.release_id = ta.release_id AND other.redirect_to_id IS NULL) > 1
+                 WHERE other.release_id = ta.release_id
+                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = other.id)) > 1
          FROM track_appearance ta
-         JOIN recording rec ON rec.id = (SELECT canonical_id FROM recording WHERE id = ta.recording_id)
-         LEFT JOIN release own ON own.id = ta.release_id
-         LEFT JOIN release rel ON rel.id = own.canonical_id
+         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+         JOIN recording rec ON rec.id = coalesce(sr.successor_id, ta.recording_id)
+         LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+         LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, ta.release_id)
          LEFT JOIN artist_credit ac
            ON ac.id = coalesce(ta.display_artist_credit_id, rec.display_artist_credit_id)
          LEFT JOIN artist_credit rac ON rac.id = rel.display_artist_credit_id
          LEFT JOIN picture pic ON pic.id = rel.display_picture_id
-         WHERE ta.redirect_to_id IS NULL",
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)",
     )?;
     let number = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<u32>> {
         Ok(row
@@ -492,10 +495,10 @@ fn baselines(
                 so.size_bytes, so.sampled_hash
          FROM sync_object so
          JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
-         JOIN track_appearance ta ON ta.id = so.appearance_id
-         JOIN track_appearance now ON now.id = ta.canonical_id
-         LEFT JOIN release own ON own.id = now.release_id
-         LEFT JOIN release rel ON rel.id = own.canonical_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = so.appearance_id
+         JOIN track_appearance now ON now.id = coalesce(sta.successor_id, so.appearance_id)
+         LEFT JOIN entity_successor srel ON srel.entity_id = now.release_id
+         LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, now.release_id)
          WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL ORDER BY so.object_key",
     )?;
     let rows = statement.query_map([target], |row| {
@@ -884,7 +887,7 @@ fn build_tracks(
                 // At least something, so that it is one to be made.
                 _ => one.copy.duration_ms.max(1),
             },
-            item: one.copy.candidate.source_item,
+            item: one.copy.candidate.source_item.raw(),
             revision: one.copy.revision,
             to: match one.sent {
                 Sent::AsIs(_) => from.clone(),
@@ -1113,14 +1116,17 @@ impl LibraryStore {
             let mut statement = connection.prepare_cached(
                 "SELECT s.public_id = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
                  FROM track_appearance asked
-                 JOIN track_appearance ta ON ta.canonical_id = asked.canonical_id
-                 JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
+                 LEFT JOIN entity_successor s_asked ON s_asked.entity_id = asked.id
+                 JOIN assignment a ON a.superseded_at_ms IS NULL AND a.appearance_id IS NOT NULL
+                 LEFT JOIN entity_successor sa ON sa.entity_id = a.appearance_id
                  JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
                  JOIN source_instance src ON src.id = si.source_instance_id
                  JOIN library_root lr ON lr.id = src.root_id AND lr.kind = 'master'
                  JOIN server s ON s.id = lr.server_id
-                 WHERE asked.public_id = ?1",
+                 WHERE asked.public_id = ?1
+                   AND coalesce(sa.successor_id, a.appearance_id)
+                     = coalesce(s_asked.successor_id, asked.id)",
             )?;
             let rows = statement.query_map((appearance.as_bytes(), server.as_bytes()), |row| {
                 let ours: bool = row.get(0)?;
@@ -1389,11 +1395,14 @@ impl LibraryStore {
                            ON se.id = sr.epoch_id
                           AND se.target_id = st.id
                           AND se.ended_at_ms IS NULL
-                         JOIN track_appearance ta ON ta.id = sa.appearance_id
+                         LEFT JOIN entity_successor s_sa ON s_sa.entity_id = sa.appearance_id
                          JOIN track_appearance wanted ON wanted.public_id = ?2
+                         LEFT JOIN entity_successor s_w ON s_w.entity_id = wanted.id
                          LEFT JOIN sync_object so ON so.id = sa.object_id
                          WHERE st.public_id = ?1
-                           AND ta.canonical_id = wanted.canonical_id
+                           AND sa.appearance_id IS NOT NULL
+                           AND coalesce(s_sa.successor_id, sa.appearance_id)
+                             = coalesce(s_w.successor_id, wanted.id)
                            AND sa.kind IN ('add', 'replace', 'remove')
                            AND sa.state IN ('done', 'failed')
                            AND NOT (

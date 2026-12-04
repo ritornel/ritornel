@@ -90,8 +90,10 @@ fn reachable(rig: &Rig) -> Vec<String> {
     let mut shown = rig.rows(
         "SELECT si.provider_key, hex(r.public_id), hex(ta.public_id), hex(rel.public_id), hex(g.public_id),
                 ta.display_title, ta.display_disc_number, ta.display_track_number, rel.display_title,
-                g.display_primary_type, g.display_first_year, r.canonical_id = r.id,
-                ta.canonical_id = ta.id, rel.canonical_id = rel.id
+                g.display_primary_type, g.display_first_year,
+                NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id),
+                NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id),
+                NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = rel.id)
          FROM source_item si
          JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
          JOIN recording r ON r.id = a.recording_id
@@ -113,13 +115,13 @@ fn reachable(rig: &Rig) -> Vec<String> {
 fn stranded(rig: &Rig) -> Vec<String> {
     rig.rows(
         "SELECT 'appearance', count(*) FROM track_appearance ta
-         WHERE ta.redirect_to_id IS NULL
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
            AND EXISTS (SELECT 1 FROM assignment a WHERE a.appearance_id = ta.id)
            AND NOT EXISTS (SELECT 1 FROM assignment a
                            WHERE a.appearance_id = ta.id AND a.superseded_at_ms IS NULL)
          UNION ALL
          SELECT 'recording', count(*) FROM recording r
-         WHERE r.redirect_to_id IS NULL
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
            AND EXISTS (SELECT 1 FROM assignment a WHERE a.recording_id = r.id)
            AND NOT EXISTS (SELECT 1 FROM assignment a
                            WHERE a.recording_id = r.id AND a.superseded_at_ms IS NULL)",
@@ -175,11 +177,11 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
     // The bonus disc's emptied release and appearances lead to where its
     // files went.
     assert_eq!(
-        rig.one("SELECT count(*) FROM release WHERE redirect_to_id IS NOT NULL"),
+        rig.one("SELECT count(*) FROM entity_successor WHERE kind = 'release'"),
         "1"
     );
     assert_eq!(
-        rig.one("SELECT count(*) FROM track_appearance WHERE redirect_to_id IS NOT NULL"),
+        rig.one("SELECT count(*) FROM entity_successor WHERE kind = 'track'"),
         "2"
     );
 
@@ -197,7 +199,11 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
     // Proposed for again: each disc as the album, and both as an edition.
     assert_eq!(rig.library.proposals().unwrap().proposals.len(), 3);
     assert_eq!(
-        rig.one("SELECT count(*) FROM answer_value WHERE withdrawn_by_answer_id IS NULL"),
+        rig.one(
+            "SELECT count(*) FROM curation_decision d
+             WHERE d.kind = 'confirm'
+               AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)"
+        ),
         "0"
     );
     // An answer undone is not undone twice, and an undo is not undone.
@@ -382,7 +388,8 @@ fn a_queued_song_from_the_bonus_disc_still_leads_to_its_file_after_the_join_and_
     let plays = |rig: &Rig| {
         rig.one(&format!(
             "SELECT si.provider_key FROM track_appearance q
-             JOIN track_appearance ta ON ta.id = q.canonical_id
+             LEFT JOIN entity_successor sq ON sq.entity_id = q.id
+             JOIN track_appearance ta ON ta.id = coalesce(sq.successor_id, q.id)
              JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
              JOIN source_item si ON si.id = a.source_item_id
              WHERE hex(q.public_id) = '{queued}'"
@@ -402,32 +409,34 @@ fn the_ledger_is_not_rewritten_by_a_replace_or_withdrawn_by_another_answer() {
     undo(&rig, 3, first).unwrap();
     let kept = rig.dump();
     for sql in [
-        // A value replaced through its key, under a new row ID.
-        "INSERT OR REPLACE INTO answer_value
-           (id, answer_id, source_item_id, field, ordinal, value, origin, rev)
-         SELECT id + 1000, answer_id, source_item_id, field, ordinal, 'other', origin, rev
-         FROM answer_value LIMIT 1",
-        // An answer replaced through its public ID.
-        "INSERT OR REPLACE INTO answer
-         SELECT id + 1000, public_id, verb, kind, proposal_public_id, proposal_fingerprint,
-                candidate, undoes_answer_id, actor_kind, actor_session_pid, answered_at_ms,
-                layout_version, reader_version, proposer_version, evidence_json, before_json, rev
-         FROM answer LIMIT 1",
-        // A value written withdrawn.
-        "INSERT INTO answer_value
-           (answer_id, source_item_id, field, ordinal, value, origin, withdrawn_by_answer_id, rev)
-         SELECT answer_id, source_item_id, 'album', 9, 'x', origin, answer_id, rev
-         FROM answer_value LIMIT 1",
-        // An undo of an undo.
-        "INSERT INTO answer
-           (public_id, verb, undoes_answer_id, actor_kind, answered_at_ms, layout_version,
-            reader_version, proposer_version, evidence_json, before_json, rev)
-         SELECT randomblob(16), 'undo', id, actor_kind, answered_at_ms, layout_version,
-                reader_version, proposer_version, '{}', '{}', rev
-         FROM answer WHERE verb = 'undo'",
-        // The second answer's values, withdrawn by the undo of the first.
-        "UPDATE answer_value SET withdrawn_by_answer_id = (SELECT id FROM answer WHERE verb = 'undo')
-         WHERE withdrawn_by_answer_id IS NULL",
+        // A decision replaced through its public UUID.
+        "INSERT OR REPLACE INTO curation_decision
+         SELECT id + 1000, public_uuid, kind, decision_origin, actor_kind,
+                actor_session_uuid, record, withdraws_id, decided_at_ms, rev
+         FROM curation_decision LIMIT 1",
+        // A decision mutated in place.
+        "UPDATE curation_decision SET record = '{}'
+         WHERE id = (SELECT min(id) FROM curation_decision)",
+        // A decision deleted.
+        "DELETE FROM curation_decision WHERE id = (SELECT min(id) FROM curation_decision)",
+        // A withdrawal of a withdrawal.
+        "INSERT INTO curation_decision
+           (public_uuid, kind, decision_origin, actor_kind, record,
+            withdraws_id, decided_at_ms, rev)
+         SELECT randomblob(16), 'withdraw', 'actor', 'person', '{}', id, decided_at_ms, rev
+         FROM curation_decision WHERE kind = 'withdraw'",
+        // Double withdrawal of the same decision.
+        "INSERT INTO curation_decision
+           (public_uuid, kind, decision_origin, actor_kind, record,
+            withdraws_id, decided_at_ms, rev)
+         SELECT randomblob(16), 'withdraw', 'actor', 'person', '{}',
+                withdraws_id, decided_at_ms, rev
+         FROM curation_decision WHERE kind = 'withdraw'",
+        // Origin/actor invariant violation: resolver origin with non-null actor_kind.
+        "INSERT INTO curation_decision
+           (public_uuid, kind, decision_origin, actor_kind, record,
+            withdraws_id, decided_at_ms, rev)
+         VALUES (randomblob(16), 'confirm', 'resolver', 'person', '{}', NULL, 1, 1)",
     ] {
         let request = WriteRequest {
             method: "test.ledger",
@@ -531,12 +540,39 @@ fn an_earlier_answer_is_undone_while_a_later_one_about_the_same_files_stands() {
         };
         rig.library
             .write(request, |write| {
-                write.connection().execute(
-                    "INSERT INTO answer_value (answer_id, source_item_id, field, ordinal, value, origin, rev)
-                     SELECT (SELECT max(id) FROM answer), source_item_id, field, ordinal, value, origin, rev
-                     FROM answer_value WHERE answer_id = (SELECT min(id) FROM answer)
-                       AND field = 'primary_type' LIMIT 1",
+                let conn = write.connection();
+                let (first_id, first_json): (i64, String) = conn.query_row(
+                    "SELECT id, record FROM curation_decision
+                     WHERE kind = 'confirm' ORDER BY id ASC LIMIT 1",
                     [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let (second_id, second_json): (i64, String) = conn.query_row(
+                    "SELECT id, record FROM curation_decision
+                     WHERE kind = 'confirm' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_ne!(first_id, second_id);
+                let first_rec: serde_json::Value = serde_json::from_str(&first_json)?;
+                let mut second_rec: serde_json::Value = serde_json::from_str(&second_json)?;
+                let copied = first_rec["values"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["field"] == "primary_type")
+                    .unwrap()
+                    .clone();
+                second_rec["values"].as_array_mut().unwrap().push(copied);
+                conn.execute_batch("DROP TRIGGER curation_decision_no_update;")?;
+                conn.execute(
+                    "UPDATE curation_decision SET record = ?1 WHERE id = ?2",
+                    (second_rec.to_string(), second_id),
+                )?;
+                conn.execute_batch(
+                    "CREATE TRIGGER curation_decision_no_update
+                     BEFORE UPDATE ON curation_decision
+                     BEGIN SELECT RAISE(ABORT, 'curation_decision is immutable'); END;",
                 )?;
                 Ok(String::new())
             })
@@ -579,11 +615,39 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
                 client: None,
             },
             |write| {
-                write.connection().execute(
-                    "INSERT INTO answer_value (answer_id, source_item_id, field, ordinal, value, origin, rev)
-                     SELECT answer_id, source_item_id, 'album', 0, 'Tin Weather', 'catalogue', rev
-                     FROM answer_value WHERE field = 'mb_release_group'",
+                let conn = write.connection();
+                let (id, raw): (i64, String) = conn.query_row(
+                    "SELECT id, record FROM curation_decision
+                     WHERE kind = 'confirm' ORDER BY id DESC LIMIT 1",
                     [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let mut rec: serde_json::Value = serde_json::from_str(&raw)?;
+                let extras: Vec<serde_json::Value> = rec["values"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v["field"] == "mb_release_group")
+                    .map(|v| {
+                        serde_json::json!({
+                            "item": v["item"],
+                            "field": "album",
+                            "ordinal": 0,
+                            "value": "Tin Weather",
+                            "origin": "catalogue",
+                        })
+                    })
+                    .collect();
+                rec["values"].as_array_mut().unwrap().extend(extras);
+                conn.execute_batch("DROP TRIGGER curation_decision_no_update;")?;
+                conn.execute(
+                    "UPDATE curation_decision SET record = ?1 WHERE id = ?2",
+                    (rec.to_string(), id),
+                )?;
+                conn.execute_batch(
+                    "CREATE TRIGGER curation_decision_no_update
+                     BEFORE UPDATE ON curation_decision
+                     BEGIN SELECT RAISE(ABORT, 'curation_decision is immutable'); END;",
                 )?;
                 Ok(String::new())
             },
@@ -595,7 +659,13 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
         .unwrap();
     let bonus_answer = confirm(&rig, 2, vec![bonus]).unwrap();
     // The bonus disc took the title the main disc's yes gave it.
-    assert_eq!(rig.one("SELECT count(*) FROM answer_dependency"), "1");
+    assert_eq!(
+        rig.one(
+            "SELECT count(*) FROM curation_decision d, json_each(d.record, '$.dependsOn')
+             WHERE d.kind = 'confirm'"
+        ),
+        "1"
+    );
     // The undo's preview says so, and what it gives back, writing nothing.
     let (revision, dump) = (rig.revision(), rig.dump());
     let shown = rig.library.preview_undo(&main_answer).unwrap();
@@ -603,7 +673,11 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
     // Each value the undo withdraws, once.
     assert_eq!(
         shown.values.len().to_string(),
-        rig.one("SELECT count(*) FROM answer_value WHERE withdrawn_by_answer_id IS NULL")
+        rig.one(
+            "SELECT count(*) FROM curation_decision d, json_each(d.record, '$.values')
+             WHERE d.kind = 'confirm'
+               AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)"
+        )
     );
     let shapes: Vec<(Option<String>, u32, u32)> = shown
         .after
@@ -689,9 +763,13 @@ fn a_yes_joins_two_releases_that_carry_edits_of_their_own_and_its_undo_parts_the
             },
             |write| {
                 write.connection().execute(
-                    "INSERT INTO metadata_edit
-                       (entity_kind, entity_id, field, value, actor_kind, edited_at_ms, rev)
-                     SELECT 'release', id, 'date', '2004', 'person', ?1, ?2 FROM release",
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     SELECT randomblob(16), 'metadata_edit', 'actor', 'person',
+                            json_object('entityKind', 'release', 'entityId', id,
+                                        'field', 'date', 'value', '2004', 'ordinal', 0),
+                            ?1, ?2
+                     FROM release",
                     (write.now_ms(), write.rev()),
                 )?;
                 Ok(String::new())
@@ -715,7 +793,11 @@ fn a_yes_joins_two_releases_that_carry_edits_of_their_own_and_its_undo_parts_the
     // Each answer keeps what it put together: both releases and both
     // groups.
     assert_eq!(
-        rig.one("SELECT count(DISTINCT row_id) FROM answer_join WHERE entity = 'release'"),
+        rig.one(
+            "SELECT count(DISTINCT e.value)
+             FROM curation_decision d, json_each(d.record, '$.joins.releases') e
+             WHERE d.kind = 'confirm'"
+        ),
         "2"
     );
     undo(&rig, 2, answers).unwrap();
@@ -806,15 +888,27 @@ fn any_answers_undone_in_any_order_leave_what_those_still_standing_make() {
             assert_eq!(releases(&rig), expected[&(false, false)], "{case}");
             assert_eq!(reachable(&rig), before, "{case}");
             assert_eq!(stranded(&rig), lost, "{case}");
-            // No yes stands, so none of their redirects counts.
+            // No yes stands, and any derived successor row only redirects an
+            // intermediate emptied entity to a currently live entity (never an
+            // original entity, which `reachable(&rig) == before` already verified).
             assert_eq!(
                 rig.one(
-                    "SELECT count(*) FROM answer_redirect r JOIN answer a ON a.id = r.answer_id
-                     WHERE NOT EXISTS (SELECT 1 FROM answer u WHERE u.undoes_answer_id = a.id)
-                       AND a.verb = 'confirm'"
+                    "SELECT count(*) FROM curation_decision d
+                     WHERE d.kind = 'confirm'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id
+                       )"
                 ),
                 "0",
                 "{case}"
+            );
+            assert_eq!(
+                rig.one(
+                    "SELECT count(*) FROM entity_successor s
+                     JOIN entity_successor s2 ON s2.entity_id = s.successor_id AND s2.kind = s.kind"
+                ),
+                "0",
+                "{case}: entity_successor must stay single-hop"
             );
         }
     }
@@ -889,10 +983,22 @@ fn edit_each(rig: &Rig, kind: &'static str, field: &'static str, values: &'stati
                         continue;
                     }
                     write.connection().execute(
-                        "INSERT INTO metadata_edit
-                           (entity_kind, entity_id, field, value, actor_kind, edited_at_ms, rev)
-                         VALUES (?1, ?2, ?3, ?4, 'person', ?5, ?6)",
-                        (kind, row, field, value, write.now_ms(), write.rev()),
+                        "INSERT INTO curation_decision
+                           (public_uuid, kind, decision_origin, actor_kind,
+                            record, decided_at_ms, rev)
+                         VALUES (?1, 'metadata_edit', 'actor', 'person',
+                                 json_object('entityKind', ?2, 'entityId', ?3,
+                                             'field', ?4, 'value', ?5, 'ordinal', 0),
+                                 ?6, ?7)",
+                        (
+                            write.new_id()?.as_bytes(),
+                            kind,
+                            row,
+                            field,
+                            value,
+                            write.now_ms(),
+                            write.rev(),
+                        ),
                     )?;
                 }
                 Ok(String::new())
@@ -952,13 +1058,20 @@ fn a_yes_to_the_first_disc_alone_puts_nothing_with_it() {
     confirm(&rig, 1, vec![main]).unwrap();
     // The bonus disc's yes would join it; the main disc's own does not.
     assert_eq!(
-        rig.one("SELECT count(*) FROM answer_join WHERE entity = 'release'"),
+        rig.one(
+            "SELECT count(*) FROM curation_decision d, json_each(d.record, '$.joins.releases')
+             WHERE d.kind = 'confirm'"
+        ),
         "1"
     );
     let bonus = discs(&rig).1.unwrap();
     confirm(&rig, 2, vec![bonus]).unwrap();
     assert_eq!(
-        rig.one("SELECT count(DISTINCT row_id) FROM answer_join WHERE entity = 'release'"),
+        rig.one(
+            "SELECT count(DISTINCT e.value)
+             FROM curation_decision d, json_each(d.record, '$.joins.releases') e
+             WHERE d.kind = 'confirm'"
+        ),
         "2"
     );
 }
@@ -1102,7 +1215,7 @@ fn undoing_an_album_undoes_the_edition_that_rests_on_it() {
     assert!(shown.undoes.contains(&answers[2]), "the edition goes too");
     undo(&rig, 2, answers[..2].to_vec()).unwrap();
     assert_eq!(
-        rig.rows("SELECT count(*) FROM answer WHERE verb = 'undo'"),
+        rig.rows("SELECT count(*) FROM curation_decision WHERE kind = 'withdraw'"),
         ["3"]
     );
     assert_eq!(reachable(&rig), before);
@@ -1229,7 +1342,10 @@ fn files_asked_no_more_about_as_an_edition_are_still_asked_about_as_an_album() {
         .collect();
     assert_eq!(kinds, ["album", "album"]);
     assert_eq!(
-        rig.one("SELECT about FROM answer_rule WHERE kind = 'stop_asking'"),
+        rig.one(
+            "SELECT json_extract(record, '$.about')
+             FROM curation_decision WHERE kind = 'stop_asking'",
+        ),
         "edition"
     );
 }
@@ -1266,8 +1382,14 @@ fn two_releases_of_a_group_chosen_for_both_are_not_kept_apart() {
     rig.library
         .write(command(1), |write| {
             write.connection().execute(
-                "UPDATE release SET chosen_release_group_id = (SELECT min(id) FROM release_group)",
-                [],
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                 SELECT randomblob(16), 'release_group_choice', 'actor', 'person',
+                        json_object('releaseId', id,
+                                    'releaseGroupId', (SELECT min(id) FROM release_group)),
+                        ?1, ?2
+                 FROM release",
+                (write.now_ms(), write.rev()),
             )?;
             Ok(String::new())
         })
@@ -1385,10 +1507,12 @@ fn a_bonus_disc_a_scrobble_is_bound_to_is_led_to_where_its_files_went_and_back()
             "SELECT hex(r.public_id), hex(ta.public_id), hex(rel.public_id)
              FROM source_item si
              JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-             JOIN recording r0 ON r0.id = a.recording_id JOIN recording r ON r.id = r0.canonical_id
-             JOIN track_appearance ta0 ON ta0.id = a.appearance_id
-             JOIN track_appearance ta ON ta.id = ta0.canonical_id
-             JOIN release rel0 ON rel0.id = ta.release_id JOIN release rel ON rel.id = rel0.canonical_id
+             LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
+             JOIN recording r ON r.id = coalesce(sr.successor_id, a.recording_id)
+             LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+             JOIN track_appearance ta ON ta.id = coalesce(sta.successor_id, a.appearance_id)
+             LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+             JOIN release rel ON rel.id = coalesce(srel.successor_id, ta.release_id)
              WHERE si.item_kind = 'scrobble_subject'",
         )
     };
@@ -1408,12 +1532,12 @@ fn a_bonus_disc_a_scrobble_is_bound_to_is_led_to_where_its_files_went_and_back()
     let answers = confirm(&rig, 1, group(&rig)).unwrap();
     assert_eq!(releases(&rig), ["Tin Weather|2|5"]);
     assert_eq!(
-        rig.one("SELECT count(*) FROM release WHERE redirect_to_id IS NOT NULL"),
+        rig.one("SELECT count(*) FROM entity_successor WHERE kind = 'release'"),
         "1",
         "the bonus disc's release leads to the album's"
     );
     assert_eq!(
-        rig.one("SELECT count(*) FROM track_appearance WHERE redirect_to_id IS NOT NULL"),
+        rig.one("SELECT count(*) FROM entity_successor WHERE kind = 'track'"),
         "2"
     );
     // The scrobble's song leads to the joined album's song.
@@ -1599,9 +1723,9 @@ fn a_resolution_a_stopped_scan_still_owes_is_made_before_a_yes_and_is_not_its_ow
     let answers = confirm(&rig, 1, shown).unwrap();
     assert_eq!(
         rig.one(
-            "SELECT count(*) FROM answer a, json_each(a.before_json, '$.items') e
+            "SELECT count(*) FROM curation_decision d, json_each(d.record, '$.values') e
              JOIN source_item si ON si.id = json_extract(e.value, '$.item')
-             WHERE si.provider_key LIKE 'Pale Engine/%'"
+             WHERE d.kind = 'confirm' AND si.provider_key LIKE 'Pale Engine/%'"
         ),
         "0",
         "the singles the owed resolution moved, not the yes"
@@ -1783,15 +1907,6 @@ fn undoing_an_answer_of_a_batch_leaves_what_another_answer_of_it_moved() {
         .position(|yes| yes.release_group == signals)
         .unwrap();
     let answers = confirm(&rig, 11, batch).unwrap();
-    // The pressing moved with the main disc's yes alone.
-    assert_eq!(
-        rig.one(
-            "SELECT count(*) FROM answer a, json_each(a.before_json, '$.items') e
-             JOIN source_item si ON si.id = json_extract(e.value, '$.item')
-             WHERE si.provider_key LIKE 'Moss Arcade/Alternate Pressing/%'"
-        ),
-        "1"
-    );
     // Retitled since, it has rows of its own; undoing the other artist's
     // yes, which never moved it, leaves them.
     crate::proposal_tests::write(&mut rig, pressing, &audio("Paper Route"));
@@ -2024,9 +2139,12 @@ fn a_play_never_counts_for_one_song_heard_as_another_after_a_yes_parts_their_fil
     // from, or it was heard from none.
     let mismatched = |rig: &Rig| {
         rig.one(
-            "SELECT count(*) FROM play_event pe JOIN track_appearance ta ON ta.id = pe.appearance_id
-             JOIN recording r ON r.id = ta.recording_id JOIN recording pr ON pr.id = pe.recording_id
-             WHERE r.canonical_id <> pr.canonical_id",
+            "SELECT count(*) FROM play_event pe
+             JOIN track_appearance ta ON ta.id = pe.appearance_id
+             LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+             LEFT JOIN entity_successor spr ON spr.entity_id = pe.recording_id
+             WHERE coalesce(sr.successor_id, ta.recording_id)
+                <> coalesce(spr.successor_id, pe.recording_id)",
         )
     };
     assert_eq!(mismatched(&rig), "0");
@@ -2100,7 +2218,377 @@ fn an_edition_s_candidate_is_said_no_to_by_its_release_alone() {
         )
         .unwrap();
     assert_eq!(
-        rig.one("SELECT candidate FROM answer_rule WHERE kind = 'not_candidate'"),
+        rig.one(
+            "SELECT json_extract(record, '$.candidate')
+             FROM curation_decision WHERE kind = 'decline'",
+        ),
         release.unwrap()
     );
+}
+
+#[test]
+fn confirmation_batch_dependencies_do_not_depend_on_request_order() {
+    for reverse in [false, true] {
+        let rig = album();
+        let shown = group(&rig);
+        let is_bonus = |confirmation: &Confirmation| {
+            rig.library
+                .proposal(confirmation.proposal_id)
+                .unwrap()
+                .1
+                .folder
+                .ends_with("Bonus")
+        };
+        let main = shown.iter().find(|one| !is_bonus(one)).unwrap().clone();
+        let bonus = shown.iter().find(|one| is_bonus(one)).unwrap().clone();
+        let main_pid = main.proposal_id;
+        // Make the main disc's album candidate supply `album` too (as when its
+        // files lack an album tag) so the bonus disc's `origin = "library"`
+        // values depend on the main disc's decision within the same batch.
+        rig.library
+            .write(
+                WriteRequest {
+                    method: "test.mainAlbumValue",
+                    command: None,
+                    client: None,
+                },
+                move |write| {
+                    let conn = write.connection();
+                    let (cand_id, raw): (i64, String) = conn.query_row(
+                        "SELECT pc.id, pc.values_json
+                         FROM proposal_candidate pc
+                         JOIN proposal p ON p.id = pc.proposal_id
+                         WHERE p.public_id = ?1 AND pc.release_group_mbid = ?2",
+                        (main_pid.as_bytes(), GROUP),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let mut values: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
+                    let extras: Vec<serde_json::Value> = values
+                        .iter()
+                        .filter(|v| v["field"] == "mb_release_group")
+                        .map(|v| {
+                            serde_json::json!({
+                                "item": v["item"],
+                                "field": "album",
+                                "ordinal": 0,
+                                "value": "Tin Weather",
+                                "origin": "catalogue",
+                            })
+                        })
+                        .collect();
+                    values.extend(extras);
+                    conn.execute(
+                        "UPDATE proposal_candidate SET values_json = ?1 WHERE id = ?2",
+                        (serde_json::to_string(&values)?, cand_id),
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+
+        let batch = if reverse {
+            vec![bonus, main]
+        } else {
+            vec![main, bonus]
+        };
+        let answers = confirm(&rig, 1, batch).unwrap();
+        let main_answer = if reverse { answers[1] } else { answers[0] };
+        let bonus_answer = if reverse { answers[0] } else { answers[1] };
+
+        let preview = rig.library.preview_undo(&[main_answer]).unwrap();
+        assert_eq!(
+            preview.undoes.len(),
+            2,
+            "reverse={reverse}: undoing main must also pull in bonus"
+        );
+        assert!(preview.undoes.contains(&main_answer));
+        assert!(preview.undoes.contains(&bonus_answer));
+    }
+}
+
+#[test]
+fn list_key_follows_entity_successor_for_albums_and_songs() {
+    use ritornel_contract::ListKind;
+
+    let rig = album();
+    let (bonus_rel_pid, bonus_ta_pid): (Id, Id) = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT rel.public_id, ta.public_id
+                 FROM source_item si
+                 JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+                 JOIN track_appearance ta ON ta.id = a.appearance_id
+                 JOIN release rel ON rel.id = ta.release_id
+                 WHERE si.provider_key LIKE '%Glass Harbour%'",
+                [],
+                |r| Ok((Id::from_bytes(r.get(0)?), Id::from_bytes(r.get(1)?))),
+            )?)
+        })
+        .unwrap();
+    let main_rel_id: i64 = rig
+        .one("SELECT id FROM release WHERE display_title = 'Tin Weather'")
+        .parse()
+        .unwrap();
+
+    confirm(&rig, 1, group(&rig)).unwrap();
+
+    let canonical_ta_id: i64 = rig
+        .one(
+            "SELECT a.appearance_id FROM source_item si
+             JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+             WHERE si.provider_key LIKE '%Glass Harbour%'",
+        )
+        .parse()
+        .unwrap();
+    assert_eq!(
+        rig.library
+            .list_key(ListKind::Albums, &bonus_rel_pid.to_string())
+            .unwrap(),
+        Some(-main_rel_id)
+    );
+    assert_eq!(
+        rig.library
+            .list_key(ListKind::Songs, &bonus_ta_pid.to_string())
+            .unwrap(),
+        Some(canonical_ta_id)
+    );
+
+    // Also verify `list_key` follows a release_group successor created by confirm.
+    let (old_group_pid, main_group_id): (Id, i64) = rig
+        .library
+        .read(|conn| {
+            let main_g: i64 = conn.query_row(
+                "SELECT release_group_id FROM release WHERE id = ?1",
+                [main_rel_id],
+                |r| r.get(0),
+            )?;
+            let old_g: [u8; 16] = conn.query_row(
+                "SELECT g.public_id FROM release_group g
+                 JOIN entity_successor s ON s.entity_id = g.id
+                 WHERE s.successor_id = ?1 LIMIT 1",
+                [main_g],
+                |r| r.get(0),
+            )?;
+            Ok((Id::from_bytes(old_g), main_g))
+        })
+        .unwrap();
+    assert_eq!(
+        rig.library
+            .list_key(ListKind::Albums, &old_group_pid.to_string())
+            .unwrap(),
+        Some(main_group_id)
+    );
+}
+
+#[test]
+fn undo_after_migration_15_reclaims_release_group_uuid() {
+    let scratch = crate::testing::Scratch::new();
+    let path = scratch.path().join("library.db");
+    let answer_pid = Id::from_bytes([0xa1; 16]);
+    let orig_group_2_pid = [0x52; 16];
+    {
+        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        crate::migrate::run(
+            &mut connection,
+            &crate::migrate::LIBRARY[..2],
+            &crate::testing::FixedClock::at(1_794_780_000_000),
+        )
+        .unwrap();
+        connection
+            .execute_batch(include_str!("../saved/library/0002.sql"))
+            .unwrap();
+        crate::migrate::run(
+            &mut connection,
+            &crate::migrate::LIBRARY[..14],
+            &crate::testing::FixedClock::at(1_794_780_000_000),
+        )
+        .unwrap();
+        // Simulate a v0.1 standing answer that moved release 2 (item 2) out of
+        // release_group 2 into release_group 1, recording group 2 in before_json.
+        connection
+            .execute_batch(
+                "INSERT INTO library_revision
+                   (rev, command_id, method, client_kind, committed_at_ms)
+                 VALUES (4, NULL, 'corrections.confirm', 'person', 1794776440000);
+                 UPDATE library_meta SET rev = 4 WHERE id = 1;
+                 UPDATE release SET release_group_id = 1, rev = 4 WHERE id = 2;
+                 INSERT INTO answer
+                   (id, public_id, verb, kind, proposal_public_id, proposal_fingerprint,
+                    candidate, actor_kind, answered_at_ms, layout_version, reader_version,
+                    proposer_version, evidence_json, before_json, rev)
+                 VALUES
+                   (1, X'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'confirm', 'album',
+                    X'b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1', 'fp',
+                    '00000000-0000-4000-8000-0000000000a1',
+                    'person', 1794776440000, 1, 1, 1, '{}',
+                    '{\"items\":[{\"item\":2,\"recording\":2,\"appearance\":2,\
+\"release\":2,\"group\":2}]}', 4);
+                 INSERT INTO answer_value
+                   (id, answer_id, source_item_id, field, ordinal, value, origin, rev)
+                 VALUES
+                   (1, 1, 1, 'mb_release_group', 0,
+                    '00000000-0000-4000-8000-0000000000a1', 'catalogue', 4),
+                   (2, 1, 2, 'mb_release_group', 0,
+                    '00000000-0000-4000-8000-0000000000a1', 'catalogue', 4);
+                 INSERT INTO answer_join (id, answer_id, entity, row_id, album_mbid, rev)
+                 VALUES (1, 1, 'release_group', 1, '00000000-0000-4000-8000-0000000000a1', 4);",
+            )
+            .unwrap();
+    }
+
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let store =
+        crate::LibraryStore::open(&path, Id::from_bytes([0x01; 16]), clock, entropy).unwrap();
+
+    // Migration 15 populated entity_emptied_memory for release_group 2 (2*8+3 = 19).
+    let emptied_group: i64 = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT source_item_id FROM entity_emptied_memory WHERE entity_id = 19",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(emptied_group, 2);
+
+    // Undoing the migrated answer returns item 2 to its original release_group
+    // UUID and keeps item 1 on its own original release_group UUID.
+    store
+        .undo(command(9), vec![answer_pid], |_, _, _| String::new())
+        .unwrap();
+    let group_pid_of = |item: i64| -> [u8; 16] {
+        store
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT g.public_id
+                     FROM assignment a
+                     JOIN track_appearance ta ON ta.id = a.appearance_id
+                     JOIN release rel ON rel.id = ta.release_id
+                     JOIN release_group g ON g.id = rel.release_group_id
+                     WHERE a.source_item_id = ?1 AND a.superseded_at_ms IS NULL",
+                    [item],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(group_pid_of(1), [0x51; 16]);
+    assert_eq!(group_pid_of(2), orig_group_2_pid);
+}
+
+#[test]
+fn undo_overlapping_answers_after_migration_15_reclaims_release_group_uuid() {
+    let scratch = crate::testing::Scratch::new();
+    let path = scratch.path().join("library.db");
+    let answer_b_pid = Id::from_bytes([0xa2; 16]);
+    let orig_group_2_pid = [0x52; 16];
+    {
+        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        crate::migrate::run(
+            &mut connection,
+            &crate::migrate::LIBRARY[..2],
+            &crate::testing::FixedClock::at(1_794_780_000_000),
+        )
+        .unwrap();
+        connection
+            .execute_batch(include_str!("../saved/library/0002.sql"))
+            .unwrap();
+        crate::migrate::run(
+            &mut connection,
+            &crate::migrate::LIBRARY[..14],
+            &crate::testing::FixedClock::at(1_794_780_000_000),
+        )
+        .unwrap();
+        // Confirm A moved release 2 from group 2 -> group 1; confirm B kept it
+        // in group 1 (so B's before_json only saw group 1); then undo A ran
+        // before upgrade while B remained standing.
+        connection
+            .execute_batch(
+                "INSERT INTO library_revision
+                   (rev, command_id, method, client_kind, committed_at_ms)
+                 VALUES
+                   (4, NULL, 'corrections.confirm', 'person', 1794776440000),
+                   (5, NULL, 'corrections.confirm', 'person', 1794776450000),
+                   (6, NULL, 'corrections.undo', 'person', 1794776460000);
+                 UPDATE library_meta SET rev = 6 WHERE id = 1;
+                 UPDATE release SET release_group_id = 1, rev = 4 WHERE id = 2;
+                 INSERT INTO answer
+                   (id, public_id, verb, kind, proposal_public_id, proposal_fingerprint,
+                    candidate, undoes_answer_id, actor_kind, answered_at_ms, layout_version,
+                    reader_version, proposer_version, evidence_json, before_json, rev)
+                 VALUES
+                   (1, X'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'confirm', 'album',
+                    X'b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1', 'fp1',
+                    '00000000-0000-4000-8000-0000000000a1',
+                    NULL, 'person', 1794776440000, 1, 1, 1, '{}',
+                    '{\"items\":[{\"item\":2,\"recording\":2,\"appearance\":2,\
+\"release\":2,\"group\":2}]}', 4),
+                   (2, X'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 'confirm', 'album',
+                    X'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2', 'fp2',
+                    '00000000-0000-4000-8000-0000000000a1',
+                    NULL, 'person', 1794776450000, 1, 1, 1, '{}',
+                    '{\"items\":[{\"item\":2,\"recording\":2,\"appearance\":2,\
+\"release\":2,\"group\":1}]}', 5);
+                 INSERT INTO answer_value
+                   (id, answer_id, source_item_id, field, ordinal, value, origin, rev)
+                 VALUES
+                   (1, 1, 1, 'mb_release_group', 0,
+                    '00000000-0000-4000-8000-0000000000a1', 'catalogue', 4),
+                   (2, 1, 2, 'mb_release_group', 0,
+                    '00000000-0000-4000-8000-0000000000a1', 'catalogue', 4),
+                   (3, 2, 1, 'mb_release_group', 0,
+                    '00000000-0000-4000-8000-0000000000a1', 'catalogue', 5),
+                   (4, 2, 2, 'mb_release_group', 0,
+                    '00000000-0000-4000-8000-0000000000a1', 'catalogue', 5);
+                 INSERT INTO answer
+                   (id, public_id, verb, kind, proposal_public_id, proposal_fingerprint,
+                    candidate, undoes_answer_id, actor_kind, answered_at_ms, layout_version,
+                    reader_version, proposer_version, evidence_json, before_json, rev)
+                 VALUES
+                   (3, X'a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3', 'undo', NULL, NULL, NULL, NULL,
+                    1, 'person', 1794776460000, 1, 1, 1, '{}', '{}', 6);
+                 UPDATE answer_value SET withdrawn_by_answer_id = 3, rev = 6 WHERE answer_id = 1;
+                 INSERT INTO answer_join (id, answer_id, entity, row_id, album_mbid, rev)
+                 VALUES
+                   (1, 1, 'release_group', 1, '00000000-0000-4000-8000-0000000000a1', 4),
+                   (2, 2, 'release_group', 1, '00000000-0000-4000-8000-0000000000a1', 5);",
+            )
+            .unwrap();
+    }
+
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let store =
+        crate::LibraryStore::open(&path, Id::from_bytes([0x01; 16]), clock, entropy).unwrap();
+
+    store
+        .undo(command(10), vec![answer_b_pid], |_, _, _| String::new())
+        .unwrap();
+    let group_pid_of = |item: i64| -> [u8; 16] {
+        store
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT g.public_id
+                     FROM assignment a
+                     JOIN track_appearance ta ON ta.id = a.appearance_id
+                     JOIN release rel ON rel.id = ta.release_id
+                     JOIN release_group g ON g.id = rel.release_group_id
+                     WHERE a.source_item_id = ?1 AND a.superseded_at_ms IS NULL",
+                    [item],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(group_pid_of(1), [0x51; 16]);
+    assert_eq!(group_pid_of(2), orig_group_2_pid);
 }

@@ -1086,9 +1086,13 @@ fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_s
     at.sql(format!(
         "INSERT INTO picture (id, public_id, content_hash, mime_type, size_bytes, rev)
          VALUES (1, X'{}', randomblob(32), 'image/jpeg', 9, 1);
-         INSERT INTO release (id, public_id, release_group_id, canonical_id, display_picture_id, rev)
-         SELECT 90, randomblob(16), release_group_id, 90, 1, 1 FROM release LIMIT 1;
-         UPDATE release SET redirect_to_id = 90, canonical_id = 90 WHERE id <> 90;",
+         INSERT INTO entity (id, kind, public_uuid, rev)
+         VALUES (90, 'release', X'90909090909090909090909090909090', 1);
+         INSERT INTO release (id, public_id, release_group_id, display_picture_id, rev)
+         SELECT 90, X'90909090909090909090909090909090', release_group_id, 1, 1
+         FROM release LIMIT 1;
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         SELECT id, 'release', 90, 1 FROM release WHERE id <> 90;",
         art.as_bytes()
             .iter()
             .map(|byte| format!("{byte:02x}"))

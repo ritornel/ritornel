@@ -858,15 +858,34 @@ fn a_recording_the_owner_excluded_is_never_bound_even_through_a_merge() {
                     [],
                     |row| row.get(0),
                 )?;
+                let pid = write.new_id()?;
                 connection.execute(
-                    "INSERT INTO recording (id, public_id, redirect_to_id, canonical_id, display_title, rev)
-                     VALUES (900, ?1, ?2, ?2, 'Paper Kites', ?3)",
-                    (write.new_id()?.as_bytes(), kept, write.rev()),
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (900, 'recording', ?1, ?2)",
+                    (pid.as_bytes(), write.rev()),
                 )?;
                 connection.execute(
-                    "INSERT INTO identity_exclusion (source_item_id, recording_id, actor_kind, created_at_ms, rev)
-                     SELECT id, 900, 'person', ?2, ?3 FROM source_item WHERE provider_key = ?1",
-                    (&key, write.now_ms(), write.rev()),
+                    "INSERT INTO recording (id, public_id, display_title, rev)
+                     VALUES (900, ?1, 'Paper Kites', ?2)",
+                    (pid.as_bytes(), write.rev()),
+                )?;
+                connection.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (900, 'recording', ?1, ?2)",
+                    (kept, write.rev()),
+                )?;
+                connection.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     SELECT ?4, 'exclude', 'actor', 'person',
+                            json_object('sourceItemId', id, 'recordingId', 900), ?2, ?3
+                     FROM source_item WHERE provider_key = ?1",
+                    (
+                        &key,
+                        write.now_ms(),
+                        write.rev(),
+                        write.new_id()?.as_bytes(),
+                    ),
                 )?;
                 Ok(String::new())
             },
@@ -943,17 +962,31 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
     let mut plain = record(T0 - HOUR, "Moss Arcade", "Paper Kites", 0);
     plain.track.album = None;
     rig.ingest(&batch(vec![plain], T0 - 2 * HOUR, T0));
+    let orig_rec: i64 = rig
+        .one("SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .parse()
+        .unwrap();
+    let orig_app: i64 = rig
+        .one("SELECT id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .parse()
+        .unwrap();
     // A second file of the song, once a recording of its own and since
     // merged into the first: the song is on two appearances, so a play
     // with no album binds to the recording and to neither.
     rig.exec(
-        "INSERT INTO recording (id, public_id, redirect_to_id, canonical_id, display_title, rev)
-           SELECT 900, randomblob(16), recording_id, recording_id, 'Paper Kites', ?1
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (900, 'recording', X'09000900090009000900090009000900', ?1);
+         INSERT INTO recording (id, public_id, display_title, rev)
+           VALUES (900, X'09000900090009000900090009000900', 'Paper Kites', ?1);
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+           SELECT 900, 'recording', recording_id, ?1
            FROM track_appearance WHERE display_title = 'Paper Kites';
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (901, 'track', X'09010901090109010901090109010901', ?1);
          INSERT INTO track_appearance
-           (id, public_id, recording_id, release_id, canonical_id, display_title, rev)
-           SELECT 900, randomblob(16), 900, release_id, 900, 'Paper Kites', ?1
-           FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 900;
+           (id, public_id, recording_id, release_id, display_title, rev)
+           SELECT 901, X'09010901090109010901090109010901', 900, release_id, 'Paper Kites', ?1
+           FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 901;
          INSERT INTO source_item
            (id, public_id, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
             first_seen_at_ms, rev)
@@ -965,7 +998,7 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
            VALUES (900, 'bind', 900, 'new', 1, 1, '{}', 'resolver', 0, ?1);
          INSERT INTO assignment
            (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           VALUES (900, 900, 900, 900, 0, ?1);",
+           VALUES (900, 900, 901, 900, 0, ?1);",
     );
     // The play was bound to the merged recording before the merge.
     rig.exec(
@@ -997,44 +1030,53 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
 
     // So too a binding to an appearance merged into another.
     rig.exec(
-        "UPDATE track_appearance SET redirect_to_id = 1, canonical_id = 1, rev = ?1 WHERE id = 900;
+        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+           SELECT 901, 'track', id, ?1 FROM track_appearance
+           WHERE display_title = 'Paper Kites' AND id <> 901;
          UPDATE assignment SET superseded_at_ms = 2, rev = ?1 WHERE decision_id = 901;
          INSERT INTO assignment
            (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           SELECT source_item_id, 900, 900, 901, 2, ?1 FROM identity_decision WHERE id = 901;",
+           SELECT source_item_id, 900, 901, 901, 2, ?1 FROM identity_decision WHERE id = 901;",
     );
     assert_eq!(
         rig.one(
-            "SELECT id FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 900"
+            "SELECT id FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 901"
         ),
-        "1"
+        orig_app.to_string()
     );
     let before = rig.revision();
     assert_eq!(rig.library.match_library_for(rig.account).unwrap(), 0);
     assert_eq!(rig.revision(), before);
-    assert_eq!(rig.one(bound), "900 900");
+    assert_eq!(rig.one(bound), "900 901");
     assert_eq!(rig.rematch(), "0");
-    assert_eq!(rig.one(bound), "900 900");
+    assert_eq!(rig.one(bound), "900 901");
 
     // But an appearance merged into one of another recording carries the
     // play to a recording it was never counted for: it is bound again.
     rig.exec(
-        "INSERT INTO recording (id, public_id, canonical_id, display_title, rev)
-           VALUES (950, randomblob(16), 950, 'Paper Kites', ?1);
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (950, 'recording', X'09500950095009500950095009500950', ?1);
+         INSERT INTO recording (id, public_id, display_title, rev)
+           VALUES (950, X'09500950095009500950095009500950', 'Paper Kites', ?1);
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (951, 'track', X'09510951095109510951095109510951', ?1);
          INSERT INTO track_appearance
-           (id, public_id, recording_id, release_id, redirect_to_id, canonical_id, display_title, rev)
-           SELECT 950, randomblob(16), 950, release_id, 1, 1, 'Paper Kites', ?1
-           FROM track_appearance WHERE id = 1;
+           (id, public_id, recording_id, release_id, display_title, rev)
+           SELECT 951, X'09510951095109510951095109510951', 950, release_id, 'Paper Kites', ?1
+           FROM track_appearance WHERE display_title = 'Paper Kites' AND id NOT IN (901, 951);
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+           SELECT 951, 'track', id, ?1 FROM track_appearance
+           WHERE display_title = 'Paper Kites' AND id NOT IN (901, 951);
          UPDATE assignment SET superseded_at_ms = 3, rev = ?1
            WHERE decision_id = 901 AND superseded_at_ms IS NULL;
          INSERT INTO assignment
            (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           SELECT source_item_id, 950, 950, 901, 3, ?1 FROM identity_decision WHERE id = 901;",
+           SELECT source_item_id, 950, 951, 901, 3, ?1 FROM identity_decision WHERE id = 901;",
     );
     assert_eq!(rig.library.match_library_for(rig.account).unwrap(), 1);
-    assert_eq!(rig.one(bound), "1 1");
+    assert_eq!(rig.one(bound), format!("{orig_rec} {orig_app}"));
     // And its play counts for the recording it is bound to now.
-    assert_eq!(rig.one(PLAYED), "1 1");
+    assert_eq!(rig.one(PLAYED), format!("{orig_rec} {orig_app}"));
 }
 
 /// The recording and song the play counts for.
@@ -1043,19 +1085,38 @@ const PLAYED: &str = "SELECT recording_id || ' ' || coalesce(appearance_id, '-')
 #[test]
 fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
     let rig = rig();
+    let orig_rec: i64 = rig
+        .one("SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .parse()
+        .unwrap();
     // The song is also on another record, as a recording once of its own
     // and merged into the first by way of a third.
     rig.exec(
-        "INSERT INTO recording (id, public_id, redirect_to_id, canonical_id, display_title, rev)
-           VALUES (971, randomblob(16), 1, 1, 'Paper Kites', ?1);
-         INSERT INTO recording (id, public_id, redirect_to_id, canonical_id, display_title, rev)
-           VALUES (970, randomblob(16), 971, 1, 'Paper Kites', ?1);
-         INSERT INTO release (id, public_id, release_group_id, canonical_id, display_title, rev)
-           SELECT 970, randomblob(16), release_group_id, 970, 'Night Drives', ?1
-           FROM release WHERE id = (SELECT release_id FROM track_appearance WHERE id = 1);
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (971, 'recording', X'09710971097109710971097109710971', ?1);
+         INSERT INTO recording (id, public_id, display_title, rev)
+           VALUES (971, X'09710971097109710971097109710971', 'Paper Kites', ?1);
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+           SELECT 971, 'recording', recording_id, ?1
+           FROM track_appearance WHERE display_title = 'Paper Kites';
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (970, 'recording', X'09700970097009700970097009700970', ?1);
+         INSERT INTO recording (id, public_id, display_title, rev)
+           VALUES (970, X'09700970097009700970097009700970', 'Paper Kites', ?1);
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+           SELECT 970, 'recording', recording_id, ?1
+           FROM track_appearance WHERE display_title = 'Paper Kites';
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (972, 'release', X'09720972097209720972097209720972', ?1);
+         INSERT INTO release (id, public_id, release_group_id, display_title, rev)
+           SELECT 972, X'09720972097209720972097209720972', release_group_id, 'Night Drives', ?1
+           FROM release
+           WHERE id = (SELECT release_id FROM track_appearance WHERE display_title = 'Paper Kites');
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (973, 'track', X'09730973097309730973097309730973', ?1);
          INSERT INTO track_appearance
-           (id, public_id, recording_id, release_id, canonical_id, display_title, rev)
-           VALUES (970, randomblob(16), 970, 970, 970, 'Paper Kites', ?1);
+           (id, public_id, recording_id, release_id, display_title, rev)
+           VALUES (973, X'09730973097309730973097309730973', 970, 972, 'Paper Kites', ?1);
          INSERT INTO source_item
            (id, public_id, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
             first_seen_at_ms, rev)
@@ -1067,7 +1128,7 @@ fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
            VALUES (970, 'bind', 970, 'new', 1, 1, '{}', 'resolver', 0, ?1);
          INSERT INTO assignment
            (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           VALUES (970, 970, 970, 970, 0, ?1);",
+           VALUES (970, 970, 973, 970, 0, ?1);",
     );
     let mut there = record(T0 - HOUR, "Moss Arcade", "Paper Kites", 0);
     there.track.album = Some("Night Drives".to_owned());
@@ -1076,19 +1137,27 @@ fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
     let bound = "SELECT a.recording_id || ' ' || coalesce(a.appearance_id, '-') FROM assignment a
                  JOIN source_item si ON si.id = a.source_item_id
                  WHERE si.item_kind = 'scrobble_subject' AND a.superseded_at_ms IS NULL";
-    assert_eq!(rig.one(bound), "970 970");
-    assert_eq!(rig.one(PLAYED), "1 970");
+    assert_eq!(rig.one(bound), "970 973");
+    assert_eq!(rig.one(PLAYED), format!("{orig_rec} 973"));
     // Judged again, by both passes, it is kept as it is.
     let before = rig.revision();
     assert_eq!(rig.library.match_library_for(rig.account).unwrap(), 0);
     assert_eq!(rig.revision(), before);
     assert_eq!(rig.rematch(), "0");
-    assert_eq!(rig.one(bound), "970 970");
+    assert_eq!(rig.one(bound), "970 973");
 }
 
 #[test]
 fn a_play_bound_to_a_song_no_file_reaches_is_bound_again() {
     let rig = rig();
+    let orig_rec: i64 = rig
+        .one("SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .parse()
+        .unwrap();
+    let orig_app: i64 = rig
+        .one("SELECT id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .parse()
+        .unwrap();
     rig.ingest(&batch(
         vec![record(T0 - HOUR, "Moss Arcade", "Paper Kites", 0)],
         T0 - 2 * HOUR,
@@ -1097,36 +1166,52 @@ fn a_play_bound_to_a_song_no_file_reaches_is_bound_again() {
     let bound = "SELECT a.recording_id || ' ' || coalesce(a.appearance_id, '-') FROM assignment a
                  JOIN source_item si ON si.id = a.source_item_id
                  WHERE si.item_kind = 'scrobble_subject' AND a.superseded_at_ms IS NULL";
-    assert_eq!(rig.one(bound), "1 1");
+    assert_eq!(rig.one(bound), format!("{orig_rec} {orig_app}"));
     // The song's file is retagged onto another copy of the record, as a
     // rescan would bind it: the song it left keeps its row, and no file
     // reaches it.
     rig.exec(
-        "INSERT INTO release (id, public_id, release_group_id, canonical_id, display_title, rev)
-           SELECT 960, randomblob(16), release_group_id, 960, 'Tin Weather', ?1
-           FROM release WHERE id = (SELECT release_id FROM track_appearance WHERE id = 1);
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (960, 'release', X'09600960096009600960096009600960', ?1);
+         INSERT INTO release (id, public_id, release_group_id, display_title, rev)
+           SELECT 960, X'09600960096009600960096009600960', release_group_id, 'Tin Weather', ?1
+           FROM release
+           WHERE id = (SELECT release_id FROM track_appearance WHERE display_title = 'Paper Kites');
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (961, 'track', X'09610961096109610961096109610961', ?1);
          INSERT INTO track_appearance
-           (id, public_id, recording_id, release_id, canonical_id, display_title, rev)
-           VALUES (960, randomblob(16), 1, 960, 960, 'Paper Kites', ?1);
+           (id, public_id, recording_id, release_id, display_title, rev)
+           SELECT 961, X'09610961096109610961096109610961', recording_id, 960, 'Paper Kites', ?1
+           FROM track_appearance WHERE display_title = 'Paper Kites';
          INSERT INTO identity_decision
            (id, action, source_item_id, method, resolver_version, normalizer_version,
             evidence_json, actor_kind, decided_at_ms, rev)
            SELECT 960, 'bind', source_item_id, 'tags_duration', 2, 2, '{}', 'resolver', 1, ?1
-           FROM assignment WHERE appearance_id = 1 AND superseded_at_ms IS NULL
+           FROM assignment
+           WHERE appearance_id = (
+             SELECT id FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 961
+           )
+             AND superseded_at_ms IS NULL
              AND source_item_id IN (SELECT id FROM source_item WHERE item_kind = 'file');
          UPDATE assignment SET superseded_at_ms = 1, rev = ?1
-           WHERE appearance_id = 1 AND superseded_at_ms IS NULL
+           WHERE appearance_id = (
+             SELECT id FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 961
+           )
+             AND superseded_at_ms IS NULL
              AND source_item_id IN (SELECT id FROM source_item WHERE item_kind = 'file');
          INSERT INTO assignment
            (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           SELECT source_item_id, 1, 960, 960, 1, ?1 FROM identity_decision WHERE id = 960;",
+           SELECT id.source_item_id, ta.recording_id, 961, 960, 1, ?1
+           FROM identity_decision id
+           JOIN track_appearance ta ON ta.id = 961
+           WHERE id.id = 960;",
     );
     // At the next judgement the play follows the song to the copy a file
     // reaches, and stays on its recording.
-    assert_eq!(rig.one(PLAYED), "1 1");
+    assert_eq!(rig.one(PLAYED), format!("{orig_rec} {orig_app}"));
     assert_eq!(rig.library.match_library_for(rig.account).unwrap(), 1);
-    assert_eq!(rig.one(bound), "1 960");
-    assert_eq!(rig.one(PLAYED), "1 960");
+    assert_eq!(rig.one(bound), format!("{orig_rec} 961"));
+    assert_eq!(rig.one(PLAYED), format!("{orig_rec} 961"));
     assert_eq!(rig.library.match_library_for(rig.account).unwrap(), 0);
 }
 
@@ -1190,16 +1275,21 @@ fn releasing_a_scrobble_binding_records_an_unbind_decision() {
     // Add a second distinct recording with the same artist and title so the
     // scrobble text becomes doubtful and its binding is released.
     rig.exec(
-        "INSERT INTO recording
-           (id, public_id, canonical_id, display_title, display_artist_credit_id, rev)
-         SELECT 990, randomblob(16), 990, display_title, display_artist_credit_id, ?1
-         FROM recording WHERE id = 1;
-         INSERT INTO track_appearance
-           (id, public_id, recording_id, release_id, canonical_id, display_title,
-            display_artist_credit_id, rev)
-         SELECT 990, randomblob(16), 990, release_id, 990, display_title,
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (990, 'recording', X'09900990099009900990099009900990', ?1);
+         INSERT INTO recording
+           (id, public_id, display_title, display_artist_credit_id, rev)
+         SELECT 990, X'09900990099009900990099009900990', display_title,
                 display_artist_credit_id, ?1
-         FROM track_appearance WHERE id = 1;
+         FROM recording WHERE display_title = 'Paper Kites' AND id <> 990;
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (991, 'track', X'09910991099109910991099109910991', ?1);
+         INSERT INTO track_appearance
+           (id, public_id, recording_id, release_id, display_title,
+            display_artist_credit_id, rev)
+         SELECT 991, X'09910991099109910991099109910991', 990, release_id, display_title,
+                display_artist_credit_id, ?1
+         FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 991;
          INSERT INTO source_item
            (id, public_id, source_instance_id, provider_key, item_kind, current_recording_id,
             first_seen_at_ms, rev)
@@ -1211,7 +1301,7 @@ fn releasing_a_scrobble_binding_records_an_unbind_decision() {
          VALUES (990, 'bind', 990, 'tags_duration', 2, 2, '{}', 'resolver', 1, ?1);
          INSERT INTO assignment
            (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-         VALUES (990, 990, 990, 990, 1, ?1);",
+         VALUES (990, 990, 991, 990, 1, ?1);",
     );
 
     assert_eq!(rig.library.match_library_for(rig.account).unwrap(), 1);
@@ -1256,8 +1346,16 @@ fn releasing_a_scrobble_binding_records_an_unbind_decision() {
     ));
     assert_eq!(rig2.bound(), ["Paper Kites -> Paper Kites"]);
     rig2.exec(
-        "INSERT INTO identity_exclusion (source_item_id, recording_id, actor_kind, created_at_ms, rev)
-         SELECT id, 1, 'person', 1, ?1 FROM source_item WHERE item_kind = 'scrobble_subject';",
+        "INSERT INTO curation_decision
+           (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+         SELECT randomblob(16), 'exclude', 'actor', 'person',
+                json_object(
+                  'sourceItemId', si.id,
+                  'recordingId', (
+                    SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'
+                  )
+                ), 1, ?1
+         FROM source_item si WHERE si.item_kind = 'scrobble_subject';",
     );
     assert_eq!(rig2.library.match_library_for(rig2.account).unwrap(), 1);
     assert_eq!(rig2.bound(), ["Paper Kites -> -"]);

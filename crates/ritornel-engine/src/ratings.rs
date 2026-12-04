@@ -52,13 +52,15 @@ fn said_where(
     // they were said, so that the last seen of each source and subject is
     // its answer. The table is small: one row for each thing said.
     let mut statement = connection.prepare_cached(
-        "SELECT lr.kind, coalesce(ra.canonical_id, rr.canonical_id), coalesce(lr.endpoint_id, -1),
+        "SELECT lr.kind,
+                coalesce(sra.successor_id, a.recording_id, srr.successor_id, lr.recording_id),
+                coalesce(lr.endpoint_id, -1),
                 coalesce(lr.source_item_id, -lr.recording_id), lr.value, lr.cleared
          FROM listener_rating lr
          LEFT JOIN assignment a ON a.source_item_id = lr.source_item_id
                                AND a.superseded_at_ms IS NULL
-         LEFT JOIN recording ra ON ra.id = a.recording_id
-         LEFT JOIN recording rr ON rr.id = lr.recording_id
+         LEFT JOIN entity_successor sra ON sra.entity_id = a.recording_id
+         LEFT JOIN entity_successor srr ON srr.entity_id = lr.recording_id
          WHERE lr.listener_id = (SELECT min(id) FROM listener)
          ORDER BY lr.id",
     )?;
@@ -127,7 +129,8 @@ impl LibraryStore {
             let found: Option<(i64, [u8; 16])> = connection
                 .query_row(
                     "SELECT r.id, c.public_id FROM recording r
-                     JOIN recording c ON c.id = r.canonical_id
+                     LEFT JOIN entity_successor s ON s.entity_id = r.id
+                     JOIN recording c ON c.id = coalesce(s.successor_id, r.id)
                      WHERE r.public_id = ?1",
                     [recording.as_bytes()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -301,9 +304,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(library.schema_version(), crate::LIBRARY_SCHEMA_VERSION);
-        let said = library.said_of(vec![1, 2]).unwrap();
-        assert_eq!((said[&1].rating, said[&1].loved), (Some(80), true));
-        assert_eq!(said[&2].rating, None);
+        let (rec1, rec2) = (8 + 2, 2 * 8 + 2);
+        let said = library.said_of(vec![rec1, rec2]).unwrap();
+        assert_eq!((said[&rec1].rating, said[&rec1].loved), (Some(80), true));
+        assert_eq!(said[&rec2].rating, None);
 
         for (kind, value) in [
             (SubjectKind::Person, 20),
@@ -325,7 +329,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                library.said_of(vec![2]).unwrap()[&2].rating,
+                library.said_of(vec![rec2]).unwrap()[&rec2].rating,
                 Some(i64::from(value))
             );
             library
@@ -337,12 +341,15 @@ mod tests {
                     &format!("Salt Lantern {value}"),
                 )
                 .unwrap();
-            for table in ["listener_rating", "metadata_edit"] {
+            for (table, session_col) in [
+                ("listener_rating", "actor_session_pid"),
+                ("curation_decision", "actor_session_uuid"),
+            ] {
                 let newest: (String, [u8; 16]) = library
                     .read(move |connection| {
                         Ok(connection.query_row(
                             &format!(
-                                "SELECT actor_kind, actor_session_pid FROM {table}
+                                "SELECT actor_kind, {session_col} FROM {table}
                                  ORDER BY id DESC LIMIT 1"
                             ),
                             [],
@@ -365,8 +372,10 @@ mod tests {
                 },
                 move |write| {
                     write.connection().execute(
-                        "UPDATE recording SET redirect_to_id = ?2, canonical_id = ?2 WHERE id = ?1",
-                        (from, into),
+                        "INSERT OR REPLACE INTO entity_successor
+                           (entity_id, kind, successor_id, rev)
+                         VALUES (?1, 'recording', ?2, ?3)",
+                        (from, into, write.rev()),
                     )?;
                     Ok(String::new())
                 },
@@ -384,7 +393,7 @@ mod tests {
                 },
                 move |write| {
                     write.connection().execute(
-                        "UPDATE recording SET redirect_to_id = NULL, canonical_id = id WHERE id = ?1",
+                        "DELETE FROM entity_successor WHERE entity_id = ?1 AND kind = 'recording'",
                         [row],
                     )?;
                     Ok(String::new())

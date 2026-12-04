@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use sha1::{Digest, Sha1};
 
 use crate::extract::{PRIMARY_TYPES, parse_date};
+use crate::key::{LookupReplyKey, SourceItemKey};
 use crate::library::{Item, Library, Noes};
 use crate::values::{Origin, Value};
 use crate::{Facts, Policy};
@@ -35,7 +36,7 @@ pub struct DiscLayout {
     /// The source items it places, in the order of their positions. Empty
     /// for a layout whose positions fit no file, such as a drive's log of
     /// a rip whose files lost their gaps.
-    pub items: Vec<i64>,
+    pub items: Vec<SourceItemKey>,
     /// The position on the disc of each of those items, from 1: its track.
     pub positions: Vec<u32>,
 }
@@ -53,7 +54,7 @@ pub struct FolderDiscs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyRelease {
     /// The reply it is read from, by the caller's key.
-    pub reply: i64,
+    pub reply: LookupReplyKey,
     /// The release's MusicBrainz ID.
     pub release: String,
     /// Its album: the release group's MusicBrainz ID.
@@ -123,7 +124,7 @@ pub struct Candidate {
     /// The files of the disc a yes joins this one onto, the album's first,
     /// when it joins it to another: what the yes puts together, and where
     /// it takes the album's title and credit from.
-    pub onto: Vec<i64>,
+    pub onto: Vec<SourceItemKey>,
     /// For an edition: the release's MusicBrainz ID. Its title and date
     /// are then the release's own, not the album's.
     pub release: Option<String>,
@@ -139,7 +140,7 @@ pub struct RestsOn {
     /// The layout's disc ID.
     pub disc_id: String,
     /// The current reply about it, by the caller's key.
-    pub reply: i64,
+    pub reply: LookupReplyKey,
     /// How the layouts of the disc ID were found, as shown.
     pub found: String,
 }
@@ -153,14 +154,14 @@ pub struct Proposal {
     /// Its kind: `album`, or `edition`.
     pub kind: &'static str,
     /// The first-seen file it is about.
-    pub anchor: i64,
+    pub anchor: SourceItemKey,
     /// The anchor of its group: the first-seen file among the discs whose
     /// likeliest candidate is the same album.
-    pub group: i64,
+    pub group: SourceItemKey,
     /// The folder, as [`Item::folder`] names it.
     pub folder: String,
     /// Its subject: the files of the disc.
-    pub items: Vec<i64>,
+    pub items: Vec<SourceItemKey>,
     /// What it rests on: the disc's own layouts and replies, and those of
     /// the other discs its candidates' values were worked out with.
     pub rests_on: Vec<RestsOn>,
@@ -180,9 +181,9 @@ struct Seen<'a> {
 /// One disc, as it is being proposed for.
 struct Disc<'a> {
     folder: &'a str,
-    items: Vec<i64>,
+    items: Vec<SourceItemKey>,
     /// Each file's track on the disc, from its first layout that places it.
-    tracks: HashMap<i64, u32>,
+    tracks: HashMap<SourceItemKey, u32>,
     /// Whether every layout of the folder places each file at the same
     /// track.
     tracks_agree: bool,
@@ -225,16 +226,16 @@ fn kind(text: &str) -> Option<String> {
 fn discs_of<'a>(
     folder: &'a FolderDiscs,
     replies: &'a HashMap<String, Vec<ReplyRelease>>,
-    eligible: &HashMap<i64, &Item>,
+    eligible: &HashMap<SourceItemKey, &Item>,
 ) -> Vec<Disc<'a>> {
     let usable = folder
         .layouts
         .iter()
         .filter(|layout| !layout.provisional && replies.contains_key(&layout.disc_id));
-    let mut sets: Vec<(BTreeSet<i64>, Vec<&DiscLayout>)> = Vec::new();
+    let mut sets: Vec<(BTreeSet<SourceItemKey>, Vec<&DiscLayout>)> = Vec::new();
     let mut loose: Vec<&DiscLayout> = Vec::new();
     for layout in usable {
-        let placed: BTreeSet<i64> = layout
+        let placed: BTreeSet<SourceItemKey> = layout
             .items
             .iter()
             .copied()
@@ -258,18 +259,18 @@ fn discs_of<'a>(
     if let [(_, layouts)] = sets.as_mut_slice() {
         layouts.extend(loose);
     }
-    let first_seen = |id: &i64| {
+    let first_seen = |id: &SourceItemKey| {
         eligible
             .get(id)
             .map_or((i64::MAX, *id), |item| (item.first_seen_ms, *id))
     };
     sets.into_iter()
         .map(|(items, layouts)| {
-            let mut items: Vec<i64> = items.into_iter().collect();
+            let mut items: Vec<SourceItemKey> = items.into_iter().collect();
             items.sort_by_key(first_seen);
             let mut albums: BTreeMap<&str, Vec<Seen<'_>>> = BTreeMap::new();
             let mut rests_on = Vec::new();
-            let mut tracks: HashMap<i64, u32> = HashMap::new();
+            let mut tracks: HashMap<SourceItemKey, u32> = HashMap::new();
             for layout in &layouts {
                 for (item, position) in layout.items.iter().zip(&layout.positions) {
                     // A whole-disc image is at no track of its own.
@@ -280,7 +281,7 @@ fn discs_of<'a>(
             }
             // Every layout of the folder, looked up or not, puts each file
             // at the same track, or makes it the whole disc in each.
-            let mut placed: HashMap<i64, u32> = HashMap::new();
+            let mut placed: HashMap<SourceItemKey, u32> = HashMap::new();
             let tracks_agree = folder
                 .layouts
                 .iter()
@@ -330,13 +331,13 @@ pub fn propose(
     library: &Library,
     folders: &[FolderDiscs],
     replies: &HashMap<String, Vec<ReplyRelease>>,
-    public_ids: &HashMap<i64, [u8; 16]>,
+    public_ids: &HashMap<SourceItemKey, [u8; 16]>,
     policy: &Policy,
 ) -> Vec<Proposal> {
     // The files' facts as the catalog reads them, after the disc rules.
     let projected = crate::discs::apply(library, policy);
     let library = projected.as_ref().unwrap_or(library);
-    let eligible: HashMap<i64, &Item> = library
+    let eligible: HashMap<SourceItemKey, &Item> = library
         .items
         .iter()
         .filter(|item| !item.retired)
@@ -346,13 +347,13 @@ pub fn propose(
     // album proposal: until it is undone, the answer is what it is. Its disc
     // is still one of that album's discs, which the others are joined to.
     let noes = &library.noes;
-    let answered = |id: &i64| {
+    let answered = |id: &SourceItemKey| {
         eligible
             .get(id)
             .filter(|item| item.held.contains(&"mb_release_group"))
             .and_then(|item| item.facts.release_group_mbid.as_deref())
     };
-    let first_seen = |id: &i64| {
+    let first_seen = |id: &SourceItemKey| {
         eligible
             .get(id)
             .map_or((i64::MAX, *id), |item| (item.first_seen_ms, *id))
@@ -361,7 +362,7 @@ pub fn propose(
     // album's title from a yes and no credit, and show under no artist
     // with songs named for their files: a disc with such a file is not
     // proposed for until its songs and credit can be answered too.
-    let unnamed = |id: &i64| {
+    let unnamed = |id: &SourceItemKey| {
         eligible.get(id).is_some_and(|item| {
             item.facts.album.is_none()
                 && item.facts.artist.is_empty()
@@ -375,7 +376,7 @@ pub fn propose(
         .collect();
     let mut proposals = Vec::new();
     for disc in &discs {
-        let subject: Vec<i64> = disc
+        let subject: Vec<SourceItemKey> = disc
             .items
             .iter()
             .copied()
@@ -467,7 +468,7 @@ pub fn propose(
     proposals.extend(editions(&discs, &eligible, public_ids, noes));
     // A group is every proposal whose likeliest candidate is the same
     // album, named by the first-seen anchor among them.
-    let mut groups: HashMap<String, i64> = HashMap::new();
+    let mut groups: HashMap<String, SourceItemKey> = HashMap::new();
     for proposal in &proposals {
         if let Some(top) = proposal.candidates.first() {
             let group = groups
@@ -497,16 +498,16 @@ pub fn propose(
 /// two copies of one disc, gets none.
 fn editions(
     discs: &[Disc<'_>],
-    eligible: &HashMap<i64, &Item>,
-    public_ids: &HashMap<i64, [u8; 16]>,
+    eligible: &HashMap<SourceItemKey, &Item>,
+    public_ids: &HashMap<SourceItemKey, [u8; 16]>,
     noes: &Noes,
 ) -> Vec<Proposal> {
-    let held = |id: &i64, field: &str| {
+    let held = |id: &SourceItemKey, field: &str| {
         eligible
             .get(id)
             .is_some_and(|item| item.held.contains(&field))
     };
-    let first_seen = |id: &i64| {
+    let first_seen = |id: &SourceItemKey| {
         eligible
             .get(id)
             .map_or((i64::MAX, *id), |item| (item.first_seen_ms, *id))
@@ -548,7 +549,7 @@ fn editions(
         if kept_apart {
             continue;
         }
-        let mut subject: Vec<i64> = members
+        let mut subject: Vec<SourceItemKey> = members
             .iter()
             .flat_map(|disc| disc.items.iter().copied())
             .filter(|id| !held(id, "mb_release") && !noes.stopped(*id, "edition"))
@@ -606,7 +607,7 @@ fn editions(
                 .filter_map(|disc| Some((disc, medium(disc, release)?)))
                 .collect();
             let copy = said.iter().any(|(_, number)| distinct.contains(number));
-            let mut onto: Vec<i64> = Vec::new();
+            let mut onto: Vec<SourceItemKey> = Vec::new();
             let mut other_release = false;
             for (disc, _) in said.iter().filter(|_| !copy) {
                 other_release |= disc.items.iter().any(|id| {
@@ -716,7 +717,7 @@ impl Noes {
     /// Whether a no stops these files being asked about for `kind`: a
     /// stop on an album proposal stops its editions too, which rest on a
     /// yes to the album.
-    fn stopped(&self, item: i64, kind: &str) -> bool {
+    fn stopped(&self, item: SourceItemKey, kind: &str) -> bool {
         self.stop_asking.iter().any(|(stopped, items)| {
             stopped
                 .as_deref()
@@ -728,8 +729,8 @@ impl Noes {
     /// Whether `candidate` was said no to for most of these files: a no
     /// still applies to a subject that has changed while most of it
     /// carries it.
-    fn declined(&self, subject: &[i64], candidate: &str) -> bool {
-        let said: BTreeSet<i64> = self
+    fn declined(&self, subject: &[SourceItemKey], candidate: &str) -> bool {
+        let said: BTreeSet<SourceItemKey> = self
             .not_candidate
             .iter()
             .filter(|(declined, _)| declined == candidate)
@@ -740,8 +741,10 @@ impl Noes {
     }
 
     /// Whether files of `one` and of `other` were kept apart.
-    fn apart(&self, one: &[i64], other: &[i64]) -> bool {
-        let any = |items: &[i64], side: &[i64]| items.iter().any(|item| side.contains(item));
+    fn apart(&self, one: &[SourceItemKey], other: &[SourceItemKey]) -> bool {
+        let any = |items: &[SourceItemKey], side: &[SourceItemKey]| {
+            items.iter().any(|item| side.contains(item))
+        };
         self.apart.iter().any(|(left, right)| {
             (any(one, left) && any(other, right)) || (any(one, right) && any(other, left))
         })
@@ -765,7 +768,7 @@ pub fn proposal_id(kind: &str, anchor: Option<&[u8; 16]>) -> [u8; 16] {
 
 /// A digest of everything a proposal shows: its folder, its group, its
 /// files, what it rests on, and every candidate with its values.
-fn fingerprint(proposal: &Proposal, public_ids: &HashMap<i64, [u8; 16]>) -> String {
+fn fingerprint(proposal: &Proposal, public_ids: &HashMap<SourceItemKey, [u8; 16]>) -> String {
     let mut hash = Sha1::new();
     hash.update(proposal.id);
     hash.update(proposal.folder.as_bytes());
@@ -776,7 +779,7 @@ fn fingerprint(proposal: &Proposal, public_ids: &HashMap<i64, [u8; 16]>) -> Stri
     }
     for rest in &proposal.rests_on {
         hash.update(rest.disc_id.as_bytes());
-        hash.update(rest.reply.to_be_bytes());
+        hash.update(rest.reply.raw().to_be_bytes());
         hash.update(rest.found.as_bytes());
         hash.update([0]);
     }
@@ -790,7 +793,7 @@ fn fingerprint(proposal: &Proposal, public_ids: &HashMap<i64, [u8; 16]>) -> Stri
         }
         None => hash.update([0]),
     };
-    let file = |item: &i64| public_ids.get(item).copied().unwrap_or_default();
+    let file = |item: &SourceItemKey| public_ids.get(item).copied().unwrap_or_default();
     for candidate in &proposal.candidates {
         // Every field, so that one added is hashed or named here.
         let Candidate {
@@ -860,23 +863,24 @@ fn credit_of(facts: &Facts) -> Option<Credit<'_>> {
 /// own differ. A file with no album title gets the album's.
 fn values_for<'a, 'b>(
     disc: &Disc<'_>,
-    subject: &[i64],
+    subject: &[SourceItemKey],
     cluster: &[&'b Disc<'a>],
     candidate: &Candidate,
-    items: &HashMap<i64, &Item>,
-) -> (Vec<Value>, Change, Vec<&'b Disc<'a>>, Vec<i64>) {
+    items: &HashMap<SourceItemKey, &Item>,
+) -> (Vec<Value>, Change, Vec<&'b Disc<'a>>, Vec<SourceItemKey>) {
     let group = candidate.release_group.as_str();
     let mut values = Vec::new();
     let mut change = Change::Knows;
-    let mut say = |item: i64, field: &'static str, ordinal: u32, value: Option<&str>, origin| {
-        values.push(Value {
-            item,
-            field,
-            ordinal,
-            value: value.map(str::to_owned),
-            origin,
-        });
-    };
+    let mut say =
+        |item: SourceItemKey, field: &'static str, ordinal: u32, value: Option<&str>, origin| {
+            values.push(Value {
+                item,
+                field,
+                ordinal,
+                value: value.map(str::to_owned),
+                origin,
+            });
+        };
     let positions: Vec<Option<u32>> = cluster.iter().map(|other| other.position(group)).collect();
     let distinct: BTreeSet<u32> = positions.iter().flatten().copied().collect();
     let joins = cluster.len() > 1 && distinct.len() == cluster.len();

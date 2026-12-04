@@ -1,17 +1,21 @@
-//! The resolver and the projector against `library.db`: reading the
-//! library as the resolver sees it, and writing what its resolution asks
-//! for. See "Recording resolution" and "Catalog projection and displayed
-//! metadata" in docs/internals/identity.md.
+//! The resolver and the projector against `library.db`: reading the library as
+//! the resolver sees it, and writing what its resolution asks for. See
+//! "Recording resolution" and "Catalog projection and displayed metadata" in
+//! docs/internals/identity.md.
 //!
-//! The resolution says what the catalog should be. [`Plan`] compares it
-//! with what the rows hold and keeps only what differs, so a resolution
-//! that changes nothing writes nothing, and takes no library revision.
+//! The resolution says what the catalog should be. [`Plan`] compares it with
+//! what the rows hold and keeps only what differs, so a resolution that changes
+//! nothing writes nothing, and takes no library revision.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use ritornel_domain::key::{
+    ArtistIdKey, AudioAssetKey, CreditKey, EntityKey, ImageKey, RecordingKey, ReleaseGroupKey,
+    ReleaseKey, SourceItemKey, TrackKey,
+};
 use ritornel_domain::library::{
     ArtistKeyKind, Current, Evidence, ExistingArtistKey, ExistingCredit, ExistingGroup,
-    ExistingRelease, Item, Kind, Library, Method, Ref, Resolution,
+    ExistingRelease, Item, Kind, Library, Method, Ref, Resolution, Successor,
 };
 use ritornel_domain::normalize::normalize;
 use ritornel_domain::{
@@ -24,19 +28,26 @@ use serde::Serialize;
 use crate::library_store::Write;
 use crate::scan_store::{PENDING_SETTING, VERSIONS_SETTING};
 use crate::walk::folder_of;
-use crate::{Error, Id, LibraryStore, WriteRequest, Written};
+use crate::{Error, Id, InvalidationSet, LibraryStore, WriteRequest, Written};
 
 type Text = Option<String>;
 
-/// What a release group shows: kind, marks, first date, first year, and
-/// the release shown.
-type GroupShown = (Text, String, Text, Option<i64>, Option<i64>);
+/// What a release group shows: kind, marks, first date, first year, the
+/// release shown, and its presentation setting.
+type GroupShown = (Text, String, Text, Option<i64>, Option<ReleaseKey>, Text);
 /// What a release shows: group, title, credit, date, year and picture.
-type ReleaseShown = (i64, Text, Option<i64>, Text, Option<i64>, Option<i64>);
+type ReleaseShown = (
+    ReleaseGroupKey,
+    Text,
+    Option<CreditKey>,
+    Text,
+    Option<i64>,
+    Option<ImageKey>,
+);
 /// What an appearance shows: title, credit, disc, track, duration, added.
 type AppearanceShown = (
     Text,
-    Option<i64>,
+    Option<CreditKey>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
@@ -46,30 +57,30 @@ type AppearanceShown = (
 /// What the rows show now, for the plan to compare with.
 #[derive(Debug, Default)]
 pub(crate) struct Shown {
-    artists: HashMap<i64, (Text, Text, Text)>,
-    artist_keys: HashMap<(ArtistKeyKind, String), (i64, Option<i64>)>,
-    edited_artists: HashSet<i64>,
-    stale_aliases: Vec<(i64, String, String, String, String)>,
-    recordings: HashMap<i64, (Text, Option<i64>)>,
-    groups: HashMap<i64, GroupShown>,
-    releases: HashMap<i64, ReleaseShown>,
-    appearances: HashMap<i64, AppearanceShown>,
-    search: HashMap<i64, (String, String, String)>,
+    artists: HashMap<ArtistIdKey, (Text, Text, Text)>,
+    artist_keys: HashMap<(ArtistKeyKind, String), (ArtistIdKey, Option<i64>)>,
+    recordings: HashMap<RecordingKey, (Text, Option<CreditKey>)>,
+    groups: HashMap<ReleaseGroupKey, GroupShown>,
+    releases: HashMap<ReleaseKey, ReleaseShown>,
+    appearances: HashMap<TrackKey, AppearanceShown>,
+    pub(crate) successors: HashMap<EntityKey, EntityKey>,
+    live_members: HashMap<EntityKey, BTreeSet<SourceItemKey>>,
+    emptied_entities: HashSet<EntityKey>,
+    unrecorded_empties: HashMap<EntityKey, BTreeSet<SourceItemKey>>,
+    search: HashMap<TrackKey, (String, String, String)>,
     versions: Text,
     /// The library revision all of this was read at.
     revision: i64,
 }
 
-/// The versions a library resolved by this resolver version records: the
-/// next resolution after any of them changes is owed.
+/// The versions a library resolved by this resolver version records: the next
+/// resolution after any of them changes is owed.
 fn versions(resolver: i64) -> String {
     format!(
         "{{\"extractor\":{EXTRACTOR_VERSION},\"resolver\":{resolver},\"normalizer\":{NORMALIZER_VERSION},\"catalog\":{CATALOG_VERSION}}}"
     )
 }
 
-/// A decision's evidence as it is stored: what the resolver gave, and a
-/// match it held back with the recording that match names as a row.
 #[derive(Serialize)]
 struct StoredEvidence<'a> {
     #[serde(flatten)]
@@ -119,8 +130,97 @@ pub(crate) fn load_in(connection: &Connection) -> Result<(Library, Shown), Error
     load_except(connection, &HashSet::new())
 }
 
-/// Reads the library as the resolver would see it with these answers
-/// undone: their values, and what they put together, left out.
+type MemberRow = (SourceItemKey, Option<i64>, [Option<EntityKey>; 4]);
+
+fn read_entity_members(connection: &Connection, live_only: bool) -> Result<Vec<MemberRow>, Error> {
+    let mut stmt = connection.prepare_cached(
+        "SELECT a.source_item_id, si.retired_at_ms, a.recording_id, a.appearance_id,
+                ta.release_id, rel.release_group_id
+         FROM assignment a
+         JOIN source_item si ON si.id = a.source_item_id
+         LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
+         LEFT JOIN release rel ON rel.id = ta.release_id
+         WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'
+           AND (?1 = 0 OR si.retired_at_ms IS NULL)",
+    )?;
+    let out = stmt
+        .query_map([i64::from(live_only)], |row| {
+            Ok((
+                SourceItemKey::from_raw(row.get(0)?),
+                row.get(1)?,
+                [
+                    Some(EntityKey::from_raw(row.get(2)?)),
+                    row.get::<_, Option<i64>>(3)?.map(EntityKey::from_raw),
+                    row.get::<_, Option<i64>>(4)?.map(EntityKey::from_raw),
+                    row.get::<_, Option<i64>>(5)?.map(EntityKey::from_raw),
+                ],
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(out)
+}
+
+/// Splits live (`retired_at_ms IS NULL`) and unrecorded retired-only entity
+/// membership in a single query.
+type LoadedMembers = (
+    HashMap<EntityKey, BTreeSet<SourceItemKey>>,
+    HashMap<EntityKey, BTreeSet<SourceItemKey>>,
+);
+
+fn load_entity_members(
+    connection: &Connection,
+    emptied: &HashSet<EntityKey>,
+) -> Result<LoadedMembers, Error> {
+    let mut live: HashMap<EntityKey, BTreeSet<SourceItemKey>> = HashMap::new();
+    let mut retired: Vec<(SourceItemKey, i64, [Option<EntityKey>; 4])> = Vec::new();
+    for (item, retired_at, entities) in read_entity_members(connection, false)? {
+        if let Some(at) = retired_at {
+            retired.push((item, at, entities));
+        } else {
+            for entity in entities.into_iter().flatten() {
+                live.entry(entity).or_default().insert(item);
+            }
+        }
+    }
+    let mut unrecorded: HashMap<EntityKey, (i64, BTreeSet<SourceItemKey>)> = HashMap::new();
+    for (item, retired_at, entities) in retired {
+        for entity in entities.into_iter().flatten() {
+            if live.contains_key(&entity) || emptied.contains(&entity) {
+                continue;
+            }
+            let entry = unrecorded
+                .entry(entity)
+                .or_insert_with(|| (retired_at, BTreeSet::new()));
+            if retired_at > entry.0 {
+                entry.0 = retired_at;
+                entry.1.clear();
+            }
+            if retired_at == entry.0 {
+                entry.1.insert(item);
+            }
+        }
+    }
+    Ok((
+        live,
+        unrecorded.into_iter().map(|(e, (_, s))| (e, s)).collect(),
+    ))
+}
+
+/// Live non-retired file members currently assigned to each entity.
+fn live_entity_members(
+    connection: &Connection,
+) -> Result<HashMap<EntityKey, BTreeSet<SourceItemKey>>, Error> {
+    let mut live: HashMap<EntityKey, BTreeSet<SourceItemKey>> = HashMap::new();
+    for (item, _, entities) in read_entity_members(connection, true)? {
+        for entity in entities.into_iter().flatten() {
+            live.entry(entity).or_default().insert(item);
+        }
+    }
+    Ok(live)
+}
+
+/// Reads the library as the resolver would see it with these curation
+/// decisions omitted.
 pub(crate) fn load_except(
     connection: &Connection,
     undone: &HashSet<i64>,
@@ -128,7 +228,7 @@ pub(crate) fn load_except(
     let mut library = Library::default();
     let mut shown = Shown::default();
 
-    let mut claims: HashMap<i64, Vec<Claim>> = HashMap::new();
+    let mut claims: HashMap<SourceItemKey, Vec<Claim>> = HashMap::new();
     for (identifier, table, column) in [
         (false, "metadata_claim", "field"),
         (true, "identifier_claim", "namespace"),
@@ -139,7 +239,7 @@ pub(crate) fn load_except(
         );
         let found = rows(connection, &sql, |row| {
             Ok((
-                row.get::<_, i64>(0)?,
+                SourceItemKey::from_raw(row.get(0)?),
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
@@ -162,24 +262,21 @@ pub(crate) fn load_except(
         }
     }
 
-    // The cover of a file: its embedded front cover, or else its folder's
-    // image, or else the first picture it carries.
-    let mut covers: HashMap<i64, (u8, i64)> = HashMap::new();
-    let pictures = rows(
+    let mut covers: HashMap<SourceItemKey, (u8, ImageKey)> = HashMap::new();
+    for (item, picture, embedded, kind) in rows(
         connection,
         "SELECT si.id, rp.picture_id, rp.source_kind = 'embedded', rp.picture_type
          FROM revision_picture rp JOIN source_item si ON si.current_revision_id = rp.revision_id
          ORDER BY si.id, rp.position",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
+                SourceItemKey::from_raw(row.get(0)?),
+                ImageKey::from_raw(row.get(1)?),
                 row.get::<_, bool>(2)?,
                 row.get::<_, Option<i64>>(3)?,
             ))
         },
-    )?;
-    for (item, picture, embedded, kind) in pictures {
+    )? {
         let rank = match (embedded, kind) {
             (true, Some(3)) => 0,
             (false, _) => 1,
@@ -191,11 +288,8 @@ pub(crate) fn load_except(
         }
     }
 
-    // The bindings of files: a scrobble's text-only item is bound by the
-    // scrobble matcher, never by this resolver, and its method is not one
-    // of the resolver's.
-    let mut current: HashMap<i64, Current> = HashMap::new();
-    let assignments = rows(
+    let mut current: HashMap<SourceItemKey, Current> = HashMap::new();
+    for (item, recording, appearance, method, actor, needs_review, across_albums) in rows(
         connection,
         "SELECT a.source_item_id, a.recording_id, a.appearance_id, d.method, d.actor_kind,
                 d.needs_review, json_extract(d.evidence_json, '$.across_albums') IS NOT NULL
@@ -204,17 +298,16 @@ pub(crate) fn load_except(
          WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?,
+                SourceItemKey::from_raw(row.get(0)?),
+                RecordingKey::from_raw(row.get(1)?),
+                row.get::<_, Option<i64>>(2)?.map(TrackKey::from_raw),
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, bool>(5)?,
                 row.get::<_, bool>(6)?,
             ))
         },
-    )?;
-    for (item, recording, appearance, method, actor, needs_review, across_albums) in assignments {
+    )? {
         current.insert(
             item,
             Current {
@@ -228,7 +321,7 @@ pub(crate) fn load_except(
         );
     }
 
-    let items = rows(
+    for (id, source, path, audio, lossless, retired, first_seen_ms) in rows(
         connection,
         "SELECT si.id, si.source_instance_id, si.provider_key, sr.audio_asset_id, coalesce(aa.lossless, 0),
                 si.retired_at_ms IS NOT NULL, si.first_seen_at_ms
@@ -239,17 +332,16 @@ pub(crate) fn load_except(
          ORDER BY si.first_seen_at_ms, si.id",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
+                SourceItemKey::from_raw(row.get(0)?),
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(3)?.map(AudioAssetKey::from_raw),
                 row.get::<_, bool>(4)?,
                 row.get::<_, bool>(5)?,
                 row.get::<_, i64>(6)?,
             ))
         },
-    )?;
-    for (id, source, path, audio, lossless, retired, first_seen_ms) in items {
+    )? {
         library.items.push(Item {
             id,
             folder: format!("{source}/{}", folder_of(&path)),
@@ -261,114 +353,99 @@ pub(crate) fn load_except(
             facts: Facts::from_claims(claims.get(&id).map_or(&[], Vec::as_slice)),
             held: Vec::new(),
             current: current.get(&id).copied(),
-            prior: None,
-            prior_recording: None,
         });
     }
 
-    for (id, canonical, title, credit) in rows(
+    for (id, title, credit) in rows(
         connection,
-        "SELECT id, canonical_id, display_title, display_artist_credit_id FROM recording",
+        "SELECT id, display_title, display_artist_credit_id FROM recording",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get(2)?,
-                row.get(3)?,
+                RecordingKey::from_raw(row.get(0)?),
+                row.get(1)?,
+                row.get::<_, Option<i64>>(2)?.map(CreditKey::from_raw),
             ))
         },
     )? {
-        if canonical != id {
-            library.recording_canonical.insert(id, canonical);
-        }
         shown.recordings.insert(id, (title, credit));
     }
-    for (id, canonical, recording, release, display) in rows(
+    for (id, recording, release, display) in rows(
         connection,
-        "SELECT id, canonical_id, recording_id, release_id, display_title, display_artist_credit_id,
+        "SELECT id, recording_id, release_id, display_title, display_artist_credit_id,
                 display_disc_number, display_track_number, display_duration_ms, display_added_at_ms
          FROM track_appearance",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<i64>>(3)?,
+                TrackKey::from_raw(row.get(0)?),
+                RecordingKey::from_raw(row.get(1)?),
+                row.get::<_, Option<i64>>(2)?.map(ReleaseKey::from_raw),
                 (
-                    row.get(4)?,
+                    row.get(3)?,
+                    row.get::<_, Option<i64>>(4)?.map(CreditKey::from_raw),
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
                     row.get(8)?,
-                    row.get(9)?,
                 ),
             ))
         },
     )? {
-        if canonical != id {
-            library.appearance_canonical.insert(id, canonical);
-        }
         library.appearances.insert(id, (recording, release));
         shown.appearances.insert(id, display);
     }
-    for (id, existing, display) in rows(
+    for (id, group, display) in rows(
         connection,
-        "SELECT id, canonical_id, chosen_release_group_id, release_group_id, display_title,
-                display_artist_credit_id, display_date, display_year, display_picture_id
+        "SELECT id, release_group_id, display_title, display_artist_credit_id,
+                display_date, display_year, display_picture_id
          FROM release",
         |row| {
-            let group: i64 = row.get(3)?;
+            let group = ReleaseGroupKey::from_raw(row.get(1)?);
             Ok((
-                row.get::<_, i64>(0)?,
-                ExistingRelease {
-                    canonical: row.get(1)?,
-                    chosen_group: row.get(2)?,
-                    group,
-                },
+                ReleaseKey::from_raw(row.get(0)?),
+                group,
                 (
                     group,
+                    row.get(2)?,
+                    row.get::<_, Option<i64>>(3)?.map(CreditKey::from_raw),
                     row.get(4)?,
                     row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
+                    row.get::<_, Option<i64>>(6)?.map(ImageKey::from_raw),
                 ),
             ))
         },
     )? {
-        library.releases.insert(id, existing);
+        library.releases.insert(
+            id,
+            ExistingRelease {
+                chosen_group: None,
+                group,
+            },
+        );
         shown.releases.insert(id, display);
     }
-    for (id, group, display) in rows(
+    for (id, display) in rows(
         connection,
-        "SELECT id, preferred_release_id, presentation IS NOT NULL, display_primary_type,
-                display_secondary_types_json, display_first_date, display_first_year,
-                display_release_id
+        "SELECT id, display_primary_type, display_secondary_types_json, display_first_date,
+                display_first_year, display_release_id, presentation
          FROM release_group",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                ExistingGroup {
-                    preferred_release: row.get(1)?,
-                    has_presentation: row.get(2)?,
-                },
+                ReleaseGroupKey::from_raw(row.get(0)?),
                 (
+                    row.get(1)?,
+                    row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
-                    row.get(5)?,
+                    row.get::<_, Option<i64>>(5)?.map(ReleaseKey::from_raw),
                     row.get(6)?,
-                    row.get(7)?,
                 ),
             ))
         },
     )? {
-        library.groups.insert(id, group);
+        library.groups.insert(id, ExistingGroup::default());
         shown.groups.insert(id, display);
     }
-    // A row is found by its durable key in `artist_key`. When the library was
-    // last resolved by another normaliser, stored name keys from that version
-    // are migrated through `artist_keys_by` so an artist with no ID keeps its
-    // row and public ID.
+
     library.artist_keys_by = connection
         .query_row(
             "SELECT json_extract(value_json, '$.normalizer') FROM library_setting WHERE key = ?1",
@@ -378,23 +455,18 @@ pub(crate) fn load_except(
         .optional()?
         .flatten()
         .filter(|stored| *stored != NORMALIZER_VERSION);
-    for (id, canonical, name, sort, match_name) in rows(
+    for (id, name, sort, match_name) in rows(
         connection,
-        "SELECT id, canonical_id, display_name, display_sort_name, match_name
-         FROM artist ORDER BY id",
+        "SELECT id, display_name, display_sort_name, match_name FROM artist ORDER BY id",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
+                ArtistIdKey::from_raw(row.get(0)?),
+                row.get::<_, Text>(1)?,
                 row.get::<_, Text>(2)?,
                 row.get::<_, Text>(3)?,
-                row.get::<_, Text>(4)?,
             ))
         },
     )? {
-        if canonical != id {
-            library.artist_canonical.insert(id, canonical);
-        }
         shown.artists.insert(id, (name, sort, match_name));
     }
     for (kind, value, artist, normalizer_version) in rows(
@@ -405,7 +477,7 @@ pub(crate) fn load_except(
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
+                ArtistIdKey::from_raw(row.get(2)?),
                 row.get::<_, Option<i64>>(3)?,
             ))
         },
@@ -421,11 +493,12 @@ pub(crate) fn load_except(
             normalizer_version,
         });
     }
-    let mut credits: HashMap<i64, ExistingCredit> = HashMap::new();
+
+    let mut credits: HashMap<CreditKey, ExistingCredit> = HashMap::new();
     for (id, text) in rows(
         connection,
         "SELECT id, display_text FROM artist_credit",
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        |row| Ok((CreditKey::from_raw(row.get(0)?), row.get::<_, String>(1)?)),
     )? {
         credits.insert(
             id,
@@ -442,8 +515,8 @@ pub(crate) fn load_except(
          FROM artist_credit_name ORDER BY artist_credit_id, position",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
+                CreditKey::from_raw(row.get(0)?),
+                ArtistIdKey::from_raw(row.get(1)?),
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
             ))
@@ -456,126 +529,83 @@ pub(crate) fn load_except(
     library.credits = credits.into_values().collect();
     library.credits.sort_by_key(|credit| credit.id);
 
-    library.exclusions = rows(
+    // Load member-anchored origin and emptied memory.
+    for (entity, kind, item) in rows(
         connection,
-        "SELECT source_item_id, recording_id FROM identity_exclusion",
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?
-    .into_iter()
-    .collect();
-    // Pairs the owner's own actions linked. What the resolver learned it
-    // learns again, in the order it learned it. A pair written under an older
-    // normaliser version is recomputed from its stored spellings (`spelling_a`,
-    // `spelling_b`) and scheduled for upgrade to `NORMALIZER_VERSION`.
-    let owner_aliases = rows(
-        connection,
-        "SELECT o.id, o.scope, o.name_a, o.name_b, o.spelling_a, o.spelling_b, o.normalizer_version
-         FROM alias_observation o
-         JOIN identity_decision d ON d.id = o.decision_id
-         WHERE d.actor_kind <> 'resolver'
-         ORDER BY o.id",
+        "SELECT m.entity_id, e.kind, m.source_item_id
+         FROM entity_origin_memory m
+         JOIN entity e ON e.id = m.entity_id
+         ORDER BY m.entity_id, m.source_item_id",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
+                EntityKey::from_raw(row.get(0)?),
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        },
-    )?;
-    // Track only owner aliases already at `NORMALIZER_VERSION` so a resolver
-    // observation never prevents an owner alias from upgrading in place. If
-    // another owner row already holds the recomputed pair at the current
-    // normaliser version, the alias still takes effect in memory without
-    // creating a duplicate current owner row.
-    let mut current_owner_aliases: HashSet<(String, String, String)> = owner_aliases
-        .iter()
-        .filter(|(_, _, _, _, _, _, ver)| *ver == NORMALIZER_VERSION)
-        .map(|(_, scope, a, b, ..)| (scope.clone(), a.clone(), b.clone()))
-        .collect();
-    for (id, scope, a, b, sa, sb, ver) in owner_aliases {
-        let kind = match scope.as_str() {
-            "title" => Kind::Recording,
-            "artist" => Kind::Artist,
-            _ => continue,
-        };
-        if ver == NORMALIZER_VERSION {
-            library.aliases.push((kind, a, b));
-            continue;
-        }
-        let (Some(sa), Some(sb)) = (sa, sb) else {
-            continue;
-        };
-        let (na, nb) = (normalize(&sa), normalize(&sb));
-        if na.is_empty() || nb.is_empty() || na == nb {
-            continue;
-        }
-        let (name_a, name_b, spelling_a, spelling_b) = if na < nb {
-            (na, nb, sa, sb)
-        } else {
-            (nb, na, sb, sa)
-        };
-        library.aliases.push((kind, name_a.clone(), name_b.clone()));
-        if current_owner_aliases.insert((scope, name_a.clone(), name_b.clone())) {
-            shown
-                .stale_aliases
-                .push((id, name_a, name_b, spelling_a, spelling_b));
-        }
-    }
-    // Active edits follow redirects through `canonical_id` where the kind has
-    // one, ordered oldest-to-newest so the newest active edit across a merged
-    // group wins while every row keeps the `entity_id` it originally named.
-    for (kind, raw_entity, entity, field, value) in rows(
-        connection,
-        "SELECT m.entity_kind,
-                m.entity_id,
-                CASE m.entity_kind
-                  WHEN 'recording'        THEN coalesce(rec.canonical_id, m.entity_id)
-                  WHEN 'track_appearance' THEN coalesce(ta.canonical_id, m.entity_id)
-                  WHEN 'release'          THEN coalesce(rel.canonical_id, m.entity_id)
-                  WHEN 'artist'           THEN coalesce(art.canonical_id, m.entity_id)
-                  ELSE m.entity_id
-                END,
-                m.field,
-                m.value
-         FROM metadata_edit m
-         LEFT JOIN recording rec        ON m.entity_kind = 'recording'        AND rec.id = m.entity_id
-         LEFT JOIN track_appearance ta  ON m.entity_kind = 'track_appearance' AND ta.id = m.entity_id
-         LEFT JOIN release rel          ON m.entity_kind = 'release'          AND rel.id = m.entity_id
-         LEFT JOIN artist art           ON m.entity_kind = 'artist'           AND art.id = m.entity_id
-         WHERE m.withdrawn_at_ms IS NULL AND m.ordinal = 0
-         ORDER BY m.id ASC",
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
+                SourceItemKey::from_raw(row.get(2)?),
             ))
         },
     )? {
-        let kind = match kind.as_str() {
-            "recording" => Kind::Recording,
-            "track_appearance" => Kind::TrackAppearance,
-            "release" => Kind::Release,
-            "release_group" => Kind::ReleaseGroup,
-            _ => Kind::Artist,
-        };
-        if kind == Kind::Artist && field == "name" {
-            shown.edited_artists.insert(raw_entity);
+        if let Some(kind) = Kind::parse_entity_kind(&kind) {
+            library
+                .origin_memory
+                .entry((kind, entity))
+                .or_default()
+                .push(item);
         }
-        library.edits.insert((kind, entity, field), value);
     }
+    let mut emptied_entities: HashSet<EntityKey> = HashSet::new();
+    for (entity, kind, item, rev) in rows(
+        connection,
+        "SELECT m.entity_id, e.kind, m.source_item_id, m.rev
+         FROM entity_emptied_memory m
+         JOIN entity e ON e.id = m.entity_id
+         ORDER BY m.entity_id, m.source_item_id",
+        |row| {
+            Ok((
+                EntityKey::from_raw(row.get(0)?),
+                row.get::<_, String>(1)?,
+                SourceItemKey::from_raw(row.get(2)?),
+                row.get::<_, i64>(3)?,
+            ))
+        },
+    )? {
+        emptied_entities.insert(entity);
+        if let Some(kind) = Kind::parse_entity_kind(&kind) {
+            let entry = library
+                .emptied_memory
+                .entry((kind, entity))
+                .or_insert_with(|| (rev, Vec::new()));
+            entry.0 = entry.0.max(rev);
+            entry.1.push(item);
+        }
+    }
+    let (live_members, unrecorded_empties) = load_entity_members(connection, &emptied_entities)?;
+    shown.live_members = live_members;
+    shown.emptied_entities = emptied_entities;
+    shown.unrecorded_empties = unrecorded_empties;
+
+    for (entity, successor) in rows(
+        connection,
+        "SELECT entity_id, successor_id FROM entity_successor",
+        |row| {
+            Ok((
+                EntityKey::from_raw(row.get(0)?),
+                EntityKey::from_raw(row.get(1)?),
+            ))
+        },
+    )? {
+        shown.successors.insert(entity, successor);
+    }
+
+    // Load all active curation decisions (edits, exclusions, aliases, merges,
+    // choices, joins, noes, and confirmed values).
+    crate::curation_store::load_active_decisions(connection, &mut library, undone)?;
+
     for (row, title, artist, album) in rows(
         connection,
         "SELECT rowid, title, artist, album FROM search_text",
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
+                TrackKey::from_raw(row.get(0)?),
                 row.get::<_, Text>(1)?,
                 row.get::<_, Text>(2)?,
                 row.get::<_, Text>(3)?,
@@ -602,17 +632,12 @@ pub(crate) fn load_except(
             |row| row.get(0),
         )
         .optional()?;
-    // The tag values answers put on files, in place of their own.
-    crate::answer_store::apply_in_force(connection, &mut library, undone)?;
-    library.answer_redirects = crate::answer_store::answer_redirects(connection)?;
-    library.answer_joins = crate::answer_store::joins_in_force(connection, undone)?;
-    library.noes = crate::answer_store::noes_in_force(connection, undone)?;
     Ok((library, shown))
 }
 
-/// Resolves the library in the write's own transaction, with `adjust`
-/// given the library first, and writes what differs; plays follow their
-/// files. It says what was written, and whether anything shown changed.
+/// Resolves the library in the write's own transaction, with `adjust` given
+/// the library first, and writes what differs. History inputs advance through
+/// `ritornel-store` whenever shown catalog state changes.
 pub(crate) fn resolve_in(
     write: &Write<'_>,
     adjust: impl FnOnce(&mut Library),
@@ -628,16 +653,14 @@ pub(crate) fn resolve_in(
     }
     let shown = plan.changes_shown();
     let resolved = plan.apply(write)?;
-    crate::history_store::catalog_changed(write)?;
     Ok((resolved, shown))
 }
 
-/// What a resolution changes: the resolution, and for each entry whether
-/// it differs from what its row holds.
+/// What a resolution changes: the resolution, and for each entry whether it
+/// differs from what its row holds.
 #[derive(Debug)]
 pub(crate) struct Plan {
     resolution: Resolution,
-    canonical: HashMap<i64, i64>,
     artists: Vec<bool>,
     recordings: Vec<bool>,
     groups: Vec<bool>,
@@ -645,27 +668,16 @@ pub(crate) struct Plan {
     releases: Vec<bool>,
     appearances: Vec<bool>,
     search: Vec<Option<(String, String, String)>>,
-    /// Appearances in the search index that no file is bound to any more.
-    unsearchable: Vec<i64>,
-    /// Artist rows no file credits now, keyed again after the normaliser
-    /// changed, so that their key is today's when their files return, or
-    /// given none.
-    rekeyed: Vec<(i64, Option<String>)>,
-    /// Durable artist keys (`artist_key`) to register for resolved artists
-    /// (index into `resolution.artists`, key kind, key value).
+    unsearchable: Vec<TrackKey>,
+    rekeyed: Vec<(ArtistIdKey, Option<String>)>,
     artist_key_writes: Vec<(usize, ArtistKeyKind, String)>,
-    /// Stale `artist_key` name rows (`(artist_id, old_key_value)`) to remove
-    /// before inserting updated keys for the current normaliser version.
-    stale_artist_key_deletes: Vec<(i64, String)>,
-    /// Owner `alias_observation` rows recomputed from their raw spellings for
-    /// the current normaliser version.
-    rekeyed_aliases: Vec<(i64, String, String, String, String)>,
+    stale_artist_key_deletes: Vec<(ArtistIdKey, String)>,
+    successors_changed: bool,
+    before_live: HashMap<EntityKey, BTreeSet<SourceItemKey>>,
+    emptied_entities: HashSet<EntityKey>,
+    unrecorded_empties: HashMap<EntityKey, BTreeSet<SourceItemKey>>,
     versions: bool,
-    /// The version of the policy that made the resolution, which its
-    /// decisions record.
     resolver: i64,
-    /// The library revision the plan was made from. A write at any other
-    /// is refused, because what the plan supersedes may have changed.
     based_on: i64,
 }
 
@@ -682,16 +694,25 @@ pub struct Resolved {
     pub displayed: u64,
 }
 
-fn as_row(r: Ref) -> Option<i64> {
-    match r {
-        Ref::Row(row) => Some(row),
-        Ref::New(_) => None,
+fn allocate_entity(write: &Write<'_>, kind: Kind) -> Result<(i64, Id), Error> {
+    let public_id = write.new_id()?;
+    write
+        .connection()
+        .prepare_cached("INSERT INTO entity (kind, public_uuid, rev) VALUES (?1, ?2, ?3)")?
+        .execute((kind.entity_kind(), public_id.as_bytes(), write.rev()))?;
+    Ok((write.connection().last_insert_rowid(), public_id))
+}
+
+fn same_ref<T: Copy + Eq>(wanted: Option<Ref<T>>, held: Option<T>) -> bool {
+    match wanted {
+        None => held.is_none(),
+        Some(Ref::Row(row)) => held == Some(row),
+        Some(Ref::New(_)) => false,
     }
 }
 
 impl Plan {
-    /// The plan for a resolution that the policy of version `resolver`
-    /// made.
+    /// The plan for a resolution that the policy of version `resolver` made.
     pub(crate) fn new(
         resolution: Resolution,
         library: &Library,
@@ -702,11 +723,6 @@ impl Plan {
             at.and_then(|at| resolution.credits.get(at))
                 .map(|credit| credit.r)
         };
-        // A reference that is a row and equals what the row holds.
-        let same = |wanted: Option<Ref>, held: Option<i64>| match wanted {
-            None => held.is_none(),
-            Some(wanted) => as_row(wanted).is_some() && as_row(wanted) == held,
-        };
         let artists = resolution
             .artists
             .iter()
@@ -716,16 +732,17 @@ impl Plan {
                     Some(out.sort_name.clone()),
                     Some(out.match_name.clone()),
                 );
-                as_row(out.r).and_then(|row| shown.artists.get(&row)) != Some(&wanted)
+                out.r.row().and_then(|row| shown.artists.get(&row)) != Some(&wanted)
             })
             .collect();
         let recordings = resolution
             .recordings
             .iter()
             .map(
-                |out| match as_row(out.r).and_then(|row| shown.recordings.get(&row)) {
+                |out| match out.r.row().and_then(|row| shown.recordings.get(&row)) {
                     Some((title, held)) => {
-                        out.projected && (*title != out.title || !same(credit(out.credit), *held))
+                        out.projected
+                            && (*title != out.title || !same_ref(credit(out.credit), *held))
                     }
                     None => true,
                 },
@@ -739,15 +756,16 @@ impl Plan {
         for out in &resolution.groups {
             let marks =
                 serde_json::to_string(&out.secondary_types).unwrap_or_else(|_| "[]".to_owned());
-            match as_row(out.r).and_then(|row| shown.groups.get(&row)) {
-                Some((kind, held_marks, date, year, shows)) => {
+            match out.r.row().and_then(|row| shown.groups.get(&row)) {
+                Some((kind, held_marks, date, year, shows, presentation)) => {
                     groups.push(
                         *kind != out.primary_type
                             || *held_marks != marks
                             || *date != out.first_date
-                            || *year != out.first_year,
+                            || *year != out.first_year
+                            || *presentation != out.presentation,
                     );
-                    group_shows.push(!same(release(out.display_release), *shows));
+                    group_shows.push(!same_ref(release(out.display_release), *shows));
                 }
                 None => {
                     groups.push(true);
@@ -760,11 +778,11 @@ impl Plan {
             .iter()
             .map(|out| {
                 let group = resolution.groups.get(out.group).map(|group| group.r);
-                match as_row(out.r).and_then(|row| shown.releases.get(&row)) {
+                match out.r.row().and_then(|row| shown.releases.get(&row)) {
                     Some((held_group, title, held_credit, date, year, picture)) => {
-                        !same(group, Some(*held_group))
+                        !same_ref(group, Some(*held_group))
                             || *title != out.title
-                            || !same(credit(out.credit), *held_credit)
+                            || !same_ref(credit(out.credit), *held_credit)
                             || *date != out.date
                             || *year != out.year
                             || *picture != out.picture
@@ -775,11 +793,11 @@ impl Plan {
             .collect();
         let (mut appearances, mut search) = (Vec::new(), Vec::new());
         for out in &resolution.appearances {
-            let held = as_row(out.r).and_then(|row| shown.appearances.get(&row));
+            let held = out.r.row().and_then(|row| shown.appearances.get(&row));
             appearances.push(match held {
                 Some((title, held_credit, disc, track, duration, added)) => {
                     *title != out.title
-                        || !same(credit(out.credit), *held_credit)
+                        || !same_ref(credit(out.credit), *held_credit)
                         || *disc != out.disc
                         || *track != out.track
                         || *duration != out.duration_ms
@@ -800,26 +818,31 @@ impl Plan {
                     .map(fold)
                     .unwrap_or_default(),
             );
-            let indexed = as_row(out.r).and_then(|row| shown.search.get(&row));
+            let indexed = out.r.row().and_then(|row| shown.search.get(&row));
             search.push((indexed != Some(&text)).then_some(text));
         }
-        let bound: std::collections::HashSet<i64> = resolution
+        let bound: HashSet<TrackKey> = resolution
             .items
             .iter()
-            .filter_map(|item| item.appearance.and_then(as_row))
+            .filter_map(|item| item.appearance.and_then(Ref::row))
             .collect();
-        let mut unsearchable: Vec<i64> = shown
+        let mut unsearchable: Vec<TrackKey> = shown
             .search
             .keys()
             .filter(|row| !bound.contains(row))
             .copied()
             .collect();
         unsearchable.sort_unstable();
-        // Durable `artist_key` writes for resolved artists, and removal of any
-        // stale earlier-normaliser name keys on those rows.
+
+        let successors_changed = resolution.successors.len() != shown.successors.len()
+            || resolution.successors.iter().any(|s| match s.successor {
+                Ref::Row(target) => shown.successors.get(&s.entity) != Some(&target),
+                Ref::New(_) => true,
+            });
+
         let mut artist_key_writes: Vec<(usize, ArtistKeyKind, String)> = Vec::new();
-        let mut stale_artist_key_deletes: Vec<(i64, String)> = Vec::new();
-        let mut reached_keyed_rows: HashSet<i64> = HashSet::new();
+        let mut stale_artist_key_deletes: Vec<(ArtistIdKey, String)> = Vec::new();
+        let mut reached_keyed_rows: HashSet<ArtistIdKey> = HashSet::new();
         for (idx, out) in resolution.artists.iter().enumerate() {
             let Some((kind, value)) = &out.key else {
                 continue;
@@ -828,7 +851,7 @@ impl Plan {
                 continue;
             }
             let expected_ver = (*kind == ArtistKeyKind::Name).then_some(NORMALIZER_VERSION);
-            let already = as_row(out.r).is_some_and(|row| {
+            let already = out.r.row().is_some_and(|row| {
                 shown.artist_keys.get(&(*kind, value.clone())) == Some(&(row, expected_ver))
             });
             if !already {
@@ -847,13 +870,7 @@ impl Plan {
             }
         }
 
-        // After the normaliser changed, a row with no ID that the
-        // resolution does not reach with a key is keyed again from its name,
-        // so its files find it when they return. It is given no key, and is
-        // never found again, when that is not safe: its name is the owner's
-        // edit, which its files never gave, or the key is one an artist of the
-        // resolution holds, or another such row would take it too.
-        let mut rekeyed: Vec<(i64, Option<String>)> = Vec::new();
+        let mut rekeyed: Vec<(ArtistIdKey, Option<String>)> = Vec::new();
         let has_stale_name_keys = library.artist_keys.iter().any(|entry| {
             entry.kind == ArtistKeyKind::Name
                 && entry.normalizer_version != Some(NORMALIZER_VERSION)
@@ -872,9 +889,13 @@ impl Plan {
                     held.insert(entry.value.as_str());
                 }
             }
-            // A name is trusted only when it gives back the key the row
-            // holds: an edit, in force or withdrawn, gives another.
-            let left: Vec<(i64, &String, Option<String>)> = library
+            let edited_artists: HashSet<ArtistIdKey> = library
+                .edits
+                .iter()
+                .filter(|e| e.kind == Kind::Artist && e.field == "name")
+                .map(|e| ArtistIdKey::from_raw(e.entity.raw()))
+                .collect();
+            let left: Vec<(ArtistIdKey, &String, Option<String>)> = library
                 .artist_keys
                 .iter()
                 .filter(|entry| {
@@ -886,10 +907,7 @@ impl Plan {
                     let row = entry.artist;
                     let stored = &entry.value;
                     let version = entry.normalizer_version.or(library.artist_keys_by);
-                    let edited = shown.edited_artists.contains(&row)
-                        || library
-                            .edits
-                            .contains_key(&(Kind::Artist, row, "name".to_owned()));
+                    let edited = edited_artists.contains(&row);
                     let name = shown
                         .artists
                         .get(&row)
@@ -922,13 +940,16 @@ impl Plan {
                 rekeyed.push((*row, key.cloned()));
             }
         }
+
         let mut plan = Self {
             unsearchable,
             rekeyed,
             artist_key_writes,
             stale_artist_key_deletes,
-            rekeyed_aliases: shown.stale_aliases.clone(),
-            canonical: library.recording_canonical.clone(),
+            successors_changed,
+            before_live: shown.live_members.clone(),
+            emptied_entities: shown.emptied_entities.clone(),
+            unrecorded_empties: shown.unrecorded_empties.clone(),
             artists,
             recordings,
             groups,
@@ -941,8 +962,6 @@ impl Plan {
             based_on: shown.revision,
             resolution,
         };
-        // The versions are written with the first thing written, and again
-        // only when they change.
         let stale = shown
             .versions
             .as_ref()
@@ -959,38 +978,25 @@ impl Plan {
     /// Whether the resolution asks for nothing: no write is made, and no
     /// library revision is taken.
     pub(crate) fn is_empty(&self) -> bool {
-        let none = |flags: &[bool]| flags.iter().all(|flag| !flag);
-        !self.versions
-            && self.resolution.items.iter().all(|item| !item.changed)
-            && self
-                .resolution
-                .credits
-                .iter()
-                .all(|credit| as_row(credit.r).is_some())
-            && none(&self.artists)
-            && none(&self.recordings)
-            && none(&self.groups)
-            && none(&self.group_shows)
-            && none(&self.releases)
-            && none(&self.appearances)
-            && self.search.iter().all(Option::is_none)
-            && self.unsearchable.is_empty()
+        !self.changes_shown()
+            && !self.versions
+            && self.unrecorded_empties.is_empty()
             && self.rekeyed.is_empty()
             && self.artist_key_writes.is_empty()
             && self.stale_artist_key_deletes.is_empty()
-            && self.rekeyed_aliases.is_empty()
     }
 
-    /// Whether it changes anything shown: a file's rows, what a row shows
-    /// or the search index. A version stamp or an artist key alone is not.
+    /// Whether it changes anything shown: a file's rows, what a row shows,
+    /// entity successors, or the search index.
     pub(crate) fn changes_shown(&self) -> bool {
         let any = |flags: &[bool]| flags.iter().any(|flag| *flag);
-        self.resolution.items.iter().any(|item| item.changed)
+        self.successors_changed
+            || self.resolution.items.iter().any(|item| item.changed)
             || self
                 .resolution
                 .credits
                 .iter()
-                .any(|credit| as_row(credit.r).is_none())
+                .any(|credit| credit.r.row().is_none())
             || any(&self.artists)
             || any(&self.recordings)
             || any(&self.groups)
@@ -1003,48 +1009,58 @@ impl Plan {
 
     /// Writes what differs, in the write's transaction.
     pub(crate) fn apply(self, write: &Write<'_>) -> Result<Resolved, Error> {
-        // The write takes the revision after the one it was planned at, or
-        // something was written in between.
         if write.rev() != self.based_on + 1 {
             return Err(Error::PlanStale);
         }
         let (connection, rev, now_ms) = (write.connection(), write.rev(), write.now_ms());
+        let changes_shown = self.changes_shown();
         let resolution = &self.resolution;
         let mut done = Resolved::default();
-        // A row that names itself as the end of its own redirect chain is
-        // given its key before it is inserted.
-        let next = |table: &str| -> Result<i64, Error> {
-            Ok(connection.query_row(
-                &format!("SELECT coalesce(max(id), 0) + 1 FROM {table}"),
-                [],
-                |row| row.get(0),
-            )?)
-        };
+        let mut created_entities: HashSet<EntityKey> = HashSet::new();
+        let mut created_any = false;
         let missing = || Error::Corrupt("a resolution that names an entry it does not have");
 
-        let mut next_artist = next("artist")?;
         let mut artist_rows = Vec::with_capacity(resolution.artists.len());
         for (out, dirty) in resolution.artists.iter().zip(&self.artists) {
             let row = match out.r {
                 Ref::Row(row) => {
                     if *dirty {
-                        connection.prepare_cached(
-                            "UPDATE artist SET display_name = ?2, display_sort_name = ?3, match_name = ?4, rev = ?5
-                             WHERE id = ?1",
-                        )?
-                        .execute((row, &out.name, &out.sort_name, &out.match_name, rev))?;
+                        connection
+                            .prepare_cached(
+                                "UPDATE artist
+                                 SET display_name = ?2, display_sort_name = ?3,
+                                     match_name = ?4, rev = ?5
+                                 WHERE id = ?1",
+                            )?
+                            .execute((
+                                row.raw(),
+                                &out.name,
+                                &out.sort_name,
+                                &out.match_name,
+                                rev,
+                            ))?;
                         done.displayed += 1;
                     }
-                    row
+                    row.raw()
                 }
                 Ref::New(_) => {
-                    connection.prepare_cached(
-                        "INSERT INTO artist (id, public_id, canonical_id, display_name, display_sort_name, match_name, rev)
-                         VALUES (?1, ?2, ?1, ?3, ?4, ?5, ?6)",
-                    )?
-                    .execute((next_artist, write.new_id()?.as_bytes(), &out.name, &out.sort_name, &out.match_name, rev))?;
-                    next_artist += 1;
-                    next_artist - 1
+                    let (id, public_id) = allocate_entity(write, Kind::Artist)?;
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO artist
+                               (id, public_id, display_name, display_sort_name, match_name, rev)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        )?
+                        .execute((
+                            id,
+                            public_id.as_bytes(),
+                            &out.name,
+                            &out.sort_name,
+                            &out.match_name,
+                            rev,
+                        ))?;
+                    created_any = true;
+                    id
                 }
             };
             artist_rows.push(row);
@@ -1055,7 +1071,7 @@ impl Plan {
                     "DELETE FROM artist_key
                      WHERE key_kind = 'name' AND artist_id = ?1 AND key_value = ?2",
                 )?
-                .execute((row, old_value))?;
+                .execute((row.raw(), old_value))?;
         }
         for (idx, kind, value) in &self.artist_key_writes {
             let row = artist_rows.get(*idx).copied().ok_or_else(missing)?;
@@ -1071,7 +1087,7 @@ impl Plan {
         for (row, key) in &self.rekeyed {
             connection
                 .prepare_cached("UPDATE artist SET match_name = ?2, rev = ?3 WHERE id = ?1")?
-                .execute((row, key, rev))?;
+                .execute((row.raw(), key, rev))?;
             if let Some(key) = key {
                 connection
                     .prepare_cached(
@@ -1079,14 +1095,14 @@ impl Plan {
                            (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
                          VALUES ('name', ?1, ?2, ?3, NULL, ?4)",
                     )?
-                    .execute((key, row, NORMALIZER_VERSION, rev))?;
+                    .execute((key, row.raw(), NORMALIZER_VERSION, rev))?;
             }
         }
 
         let mut credit_rows = Vec::with_capacity(resolution.credits.len());
         for out in &resolution.credits {
             let row = match out.r {
-                Ref::Row(row) => row,
+                Ref::Row(row) => row.raw(),
                 Ref::New(_) => {
                     connection
                         .prepare_cached(
@@ -1095,12 +1111,21 @@ impl Plan {
                         .execute((&out.text, rev))?;
                     let row = connection.last_insert_rowid();
                     for (position, (artist, name, join)) in out.names.iter().enumerate() {
-                        connection.prepare_cached(
-                            "INSERT INTO artist_credit_name
-                               (artist_credit_id, position, artist_id, credited_name, join_phrase, rev)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        )?
-                        .execute((row, position as i64, artist_rows.get(*artist).ok_or_else(missing)?, name, join, rev))?;
+                        connection
+                            .prepare_cached(
+                                "INSERT INTO artist_credit_name
+                                   (artist_credit_id, position, artist_id,
+                                    credited_name, join_phrase, rev)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            )?
+                            .execute((
+                                row,
+                                position as i64,
+                                artist_rows.get(*artist).ok_or_else(missing)?,
+                                name,
+                                join,
+                                rev,
+                            ))?;
                     }
                     row
                 }
@@ -1112,36 +1137,48 @@ impl Plan {
                 .transpose()
         };
 
-        let mut next_recording = next("recording")?;
         let mut recording_rows = Vec::with_capacity(resolution.recordings.len());
         for (out, dirty) in resolution.recordings.iter().zip(&self.recordings) {
             let row = match out.r {
                 Ref::Row(row) => {
                     if *dirty {
-                        connection.prepare_cached(
-                            "UPDATE recording SET display_title = ?2, display_artist_credit_id = ?3, rev = ?4 WHERE id = ?1",
-                        )?
-                        .execute((row, &out.title, credit(out.credit)?, rev))?;
+                        connection
+                            .prepare_cached(
+                                "UPDATE recording
+                                 SET display_title = ?2, display_artist_credit_id = ?3, rev = ?4
+                                 WHERE id = ?1",
+                            )?
+                            .execute((row.raw(), &out.title, credit(out.credit)?, rev))?;
                         done.displayed += 1;
                     }
-                    row
+                    row.raw()
                 }
                 Ref::New(_) => {
-                    connection.prepare_cached(
-                        "INSERT INTO recording (id, public_id, canonical_id, display_title, display_artist_credit_id, rev)
-                         VALUES (?1, ?2, ?1, ?3, ?4, ?5)",
-                    )?
-                    .execute((next_recording, write.new_id()?.as_bytes(), &out.title, credit(out.credit)?, rev))?;
-                    next_recording += 1;
+                    let (id, public_id) = allocate_entity(write, Kind::Recording)?;
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO recording
+                               (id, public_id, display_title, display_artist_credit_id, rev)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                        )?
+                        .execute((
+                            id,
+                            public_id.as_bytes(),
+                            &out.title,
+                            credit(out.credit)?,
+                            rev,
+                        ))?;
+                    created_entities.insert(EntityKey::from_raw(id));
+                    created_any = true;
                     done.recordings += 1;
-                    next_recording - 1
+                    id
                 }
             };
             recording_rows.push(row);
         }
-        let recording = |r: Ref| -> Result<i64, Error> {
+        let recording = |r: Ref<RecordingKey>| -> Result<i64, Error> {
             match r {
-                Ref::Row(row) => Ok(row),
+                Ref::Row(row) => Ok(row.raw()),
                 Ref::New(at) => recording_rows.get(at).copied().ok_or_else(missing),
             }
         };
@@ -1155,75 +1192,104 @@ impl Plan {
                         connection
                             .prepare_cached(
                                 "UPDATE release_group
-                             SET display_primary_type = ?2, display_secondary_types_json = ?3,
-                                 display_first_date = ?4, display_first_year = ?5, rev = ?6
-                             WHERE id = ?1",
+                                 SET display_primary_type = ?2, display_secondary_types_json = ?3,
+                                     display_first_date = ?4, display_first_year = ?5,
+                                     presentation = ?6, rev = ?7
+                                 WHERE id = ?1",
                             )?
                             .execute((
-                                row,
+                                row.raw(),
                                 &out.primary_type,
                                 &marks,
                                 &out.first_date,
                                 out.first_year,
+                                &out.presentation,
                                 rev,
                             ))?;
                         done.displayed += 1;
                     }
-                    row
+                    row.raw()
                 }
                 Ref::New(_) => {
-                    connection.prepare_cached(
-                        "INSERT INTO release_group
-                           (public_id, display_primary_type, display_secondary_types_json, display_first_date,
-                            display_first_year, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    )?
-                    .execute((write.new_id()?.as_bytes(), &out.primary_type, &marks, &out.first_date, out.first_year, rev))?;
-                    connection.last_insert_rowid()
+                    let (id, public_id) = allocate_entity(write, Kind::ReleaseGroup)?;
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO release_group
+                               (id, public_id, display_primary_type, display_secondary_types_json,
+                                display_first_date, display_first_year, presentation, rev)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        )?
+                        .execute((
+                            id,
+                            public_id.as_bytes(),
+                            &out.primary_type,
+                            &marks,
+                            &out.first_date,
+                            out.first_year,
+                            &out.presentation,
+                            rev,
+                        ))?;
+                    created_entities.insert(EntityKey::from_raw(id));
+                    created_any = true;
+                    id
                 }
             };
             group_rows.push(row);
         }
 
-        let mut next_release = next("release")?;
         let mut release_rows = Vec::with_capacity(resolution.releases.len());
         for (out, dirty) in resolution.releases.iter().zip(&self.releases) {
             let group = group_rows.get(out.group).copied().ok_or_else(missing)?;
             let row = match out.r {
                 Ref::Row(row) => {
                     if *dirty {
-                        connection.prepare_cached(
-                            "UPDATE release
-                             SET release_group_id = ?2, display_title = ?3, display_artist_credit_id = ?4,
-                                 display_date = ?5, display_year = ?6, display_picture_id = ?7, rev = ?8
-                             WHERE id = ?1",
-                        )?
-                        .execute((row, group, &out.title, credit(out.credit)?, &out.date, out.year, out.picture, rev))?;
+                        connection
+                            .prepare_cached(
+                                "UPDATE release
+                                 SET release_group_id = ?2, display_title = ?3,
+                                     display_artist_credit_id = ?4, display_date = ?5,
+                                     display_year = ?6, display_picture_id = ?7, rev = ?8
+                                 WHERE id = ?1",
+                            )?
+                            .execute((
+                                row.raw(),
+                                group,
+                                &out.title,
+                                credit(out.credit)?,
+                                &out.date,
+                                out.year,
+                                out.picture.map(ImageKey::raw),
+                                rev,
+                            ))?;
                         done.displayed += 1;
                     }
-                    row
+                    row.raw()
                 }
                 Ref::New(_) => {
-                    connection.prepare_cached(
-                        "INSERT INTO release
-                           (id, public_id, release_group_id, canonical_id, display_title, display_artist_credit_id,
-                            display_date, display_year, display_picture_id, rev)
-                         VALUES (?1, ?2, ?3, ?1, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    )?
-                    .execute((
-                        next_release,
-                        write.new_id()?.as_bytes(),
-                        group,
-                        &out.title,
-                        credit(out.credit)?,
-                        &out.date,
-                        out.year,
-                        out.picture,
-                        rev,
-                    ))?;
-                    next_release += 1;
+                    let (id, public_id) = allocate_entity(write, Kind::Release)?;
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO release
+                               (id, public_id, release_group_id, display_title,
+                                display_artist_credit_id, display_date, display_year,
+                                display_picture_id, rev)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        )?
+                        .execute((
+                            id,
+                            public_id.as_bytes(),
+                            group,
+                            &out.title,
+                            credit(out.credit)?,
+                            &out.date,
+                            out.year,
+                            out.picture.map(ImageKey::raw),
+                            rev,
+                        ))?;
+                    created_entities.insert(EntityKey::from_raw(id));
+                    created_any = true;
                     done.releases += 1;
-                    next_release - 1
+                    id
                 }
             };
             release_rows.push(row);
@@ -1247,7 +1313,6 @@ impl Plan {
             }
         }
 
-        let mut next_appearance = next("track_appearance")?;
         let mut appearance_rows = Vec::with_capacity(resolution.appearances.len());
         for ((out, dirty), search) in resolution
             .appearances
@@ -1258,38 +1323,42 @@ impl Plan {
             let row = match out.r {
                 Ref::Row(row) => {
                     if *dirty {
-                        connection.prepare_cached(
-                            "UPDATE track_appearance
-                             SET display_title = ?2, display_artist_credit_id = ?3, display_disc_number = ?4,
-                                 display_track_number = ?5, display_duration_ms = ?6, display_added_at_ms = ?7, rev = ?8
-                             WHERE id = ?1",
-                        )?
-                        .execute((
-                            row,
-                            &out.title,
-                            credit(out.credit)?,
-                            out.disc,
-                            out.track,
-                            out.duration_ms,
-                            out.added_at_ms,
-                            rev,
-                        ))?;
+                        connection
+                            .prepare_cached(
+                                "UPDATE track_appearance
+                                 SET display_title = ?2, display_artist_credit_id = ?3,
+                                     display_disc_number = ?4, display_track_number = ?5,
+                                     display_duration_ms = ?6, display_added_at_ms = ?7,
+                                     rev = ?8
+                                 WHERE id = ?1",
+                            )?
+                            .execute((
+                                row.raw(),
+                                &out.title,
+                                credit(out.credit)?,
+                                out.disc,
+                                out.track,
+                                out.duration_ms,
+                                out.added_at_ms,
+                                rev,
+                            ))?;
                         done.displayed += 1;
                     }
-                    row
+                    row.raw()
                 }
                 Ref::New(_) => {
+                    let (id, public_id) = allocate_entity(write, Kind::TrackAppearance)?;
                     connection
                         .prepare_cached(
                             "INSERT INTO track_appearance
-                           (id, public_id, recording_id, release_id, canonical_id, display_title,
-                            display_artist_credit_id, display_disc_number, display_track_number,
-                            display_duration_ms, display_added_at_ms, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                               (id, public_id, recording_id, release_id, display_title,
+                                display_artist_credit_id, display_disc_number, display_track_number,
+                                display_duration_ms, display_added_at_ms, rev)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         )?
                         .execute((
-                            next_appearance,
-                            write.new_id()?.as_bytes(),
+                            id,
+                            public_id.as_bytes(),
                             recording(out.recording)?,
                             release(out.release)?,
                             &out.title,
@@ -1300,17 +1369,20 @@ impl Plan {
                             out.added_at_ms,
                             rev,
                         ))?;
-                    next_appearance += 1;
-                    next_appearance - 1
+                    created_entities.insert(EntityKey::from_raw(id));
+                    created_any = true;
+                    id
                 }
             };
-            // The text search index, one row per appearance.
             if let Some((title, artist, album)) = search {
                 connection
                     .prepare_cached("DELETE FROM search_text WHERE rowid = ?1")?
                     .execute([row])?;
                 connection
-                    .prepare_cached("INSERT INTO search_text (rowid, title, artist, album) VALUES (?1, ?2, ?3, ?4)")?
+                    .prepare_cached(
+                        "INSERT INTO search_text (rowid, title, artist, album)
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )?
                     .execute((row, title, artist, album))?;
             }
             appearance_rows.push(row);
@@ -1319,30 +1391,46 @@ impl Plan {
         for row in &self.unsearchable {
             connection
                 .prepare_cached("DELETE FROM search_text WHERE rowid = ?1")?
-                .execute([row])?;
+                .execute([row.raw()])?;
         }
 
-        for (id, name_a, name_b, spelling_a, spelling_b) in &self.rekeyed_aliases {
-            connection
-                .prepare_cached(
-                    "UPDATE alias_observation
-                     SET name_a = ?2, name_b = ?3, spelling_a = ?4, spelling_b = ?5,
-                         normalizer_version = ?6, rev = ?7
-                     WHERE id = ?1",
-                )?
-                .execute((
-                    id,
-                    name_a,
-                    name_b,
-                    spelling_a,
-                    spelling_b,
-                    NORMALIZER_VERSION,
-                    rev,
-                ))?;
+        // Resolve derived entity_successor map before updating source_item.current_recording_id.
+        let mut resolved_successors: BTreeMap<i64, (&'static str, i64)> = BTreeMap::new();
+        for Successor {
+            kind,
+            entity,
+            successor,
+        } in &resolution.successors
+        {
+            let target = match *successor {
+                Ref::Row(row) => row.raw(),
+                Ref::New(idx) => {
+                    let list = match kind {
+                        Kind::Artist => &artist_rows,
+                        Kind::Recording => &recording_rows,
+                        Kind::ReleaseGroup => &group_rows,
+                        Kind::Release => &release_rows,
+                        Kind::TrackAppearance => &appearance_rows,
+                    };
+                    list.get(idx).copied().ok_or_else(missing)?
+                }
+            };
+            if target != entity.raw() {
+                resolved_successors.insert(entity.raw(), (kind.entity_kind(), target));
+            }
+        }
+        if self.successors_changed {
+            connection.execute("DELETE FROM entity_successor", [])?;
+            let mut ins = connection.prepare_cached(
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (&entity, &(kind, target)) in &resolved_successors {
+                ins.execute((entity, kind, target, rev))?;
+            }
         }
 
-        // Bindings: a decision and an assignment for each item whose result
-        // differs. The row it replaces is superseded, never updated.
+        // Bindings: a decision and an assignment for each item whose result differs.
         for out in resolution.items.iter().filter(|out| out.changed) {
             let (Some(bound), Some(decision)) = (out.recording, &out.decision) else {
                 continue;
@@ -1351,7 +1439,7 @@ impl Plan {
             let withheld = match &decision.evidence.withheld {
                 Some(withheld) => Some(StoredWithheld {
                     cause: withheld.cause.as_str(),
-                    item: withheld.item,
+                    item: withheld.item.raw(),
                     recording: withheld.recording.map(&recording).transpose()?,
                 }),
                 None => None,
@@ -1361,33 +1449,42 @@ impl Plan {
                 withheld,
             };
             let appearance = match out.appearance {
-                Some(Ref::Row(row)) => Some(row),
+                Some(Ref::Row(row)) => Some(row.raw()),
                 Some(Ref::New(at)) => Some(appearance_rows.get(at).copied().ok_or_else(missing)?),
                 None => None,
             };
-            connection.prepare_cached(
-                "INSERT INTO identity_decision
-                   (action, source_item_id, method, resolver_version, normalizer_version, score, runner_up_gap,
-                    penalty_vector_json, evidence_json, needs_review, actor_kind, decided_at_ms, rev)
-                 VALUES ('bind', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'resolver', ?10, ?11)",
-            )?
-            .execute((
-                out.item,
-                decision.method.as_str(),
-                self.resolver,
-                NORMALIZER_VERSION,
-                decision.score,
-                decision.runner_up_gap,
-                decision.penalties.as_ref().map(serde_json::to_string).transpose()?,
-                serde_json::to_string(&evidence)?,
-                decision.needs_review,
-                now_ms,
-                rev,
-            ))?;
+            connection
+                .prepare_cached(
+                    "INSERT INTO identity_decision
+                       (action, source_item_id, method, resolver_version, normalizer_version,
+                        score, runner_up_gap, penalty_vector_json, evidence_json, needs_review,
+                        actor_kind, decided_at_ms, rev)
+                     VALUES ('bind', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'resolver', ?10, ?11)",
+                )?
+                .execute((
+                    out.item.raw(),
+                    decision.method.as_str(),
+                    self.resolver,
+                    NORMALIZER_VERSION,
+                    decision.score,
+                    decision.runner_up_gap,
+                    decision
+                        .penalties
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    serde_json::to_string(&evidence)?,
+                    decision.needs_review,
+                    now_ms,
+                    rev,
+                ))?;
             let decided = connection.last_insert_rowid();
             let superseded: Option<i64> = connection
-                .prepare_cached("SELECT id FROM assignment WHERE source_item_id = ?1 AND superseded_at_ms IS NULL")?
-                .query_row([out.item], |row| row.get(0))
+                .prepare_cached(
+                    "SELECT id FROM assignment
+                     WHERE source_item_id = ?1 AND superseded_at_ms IS NULL",
+                )?
+                .query_row([out.item.raw()], |row| row.get(0))
                 .optional()?;
             if let Some(old) = superseded {
                 connection
@@ -1396,55 +1493,102 @@ impl Plan {
                     )?
                     .execute((old, now_ms, rev))?;
             }
-            connection.prepare_cached(
-                "INSERT INTO assignment (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?
-            .execute((out.item, bound, appearance, decided, now_ms, rev))?;
+            connection
+                .prepare_cached(
+                    "INSERT INTO assignment
+                       (source_item_id, recording_id, appearance_id, decision_id,
+                        effective_from_ms, rev)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute((out.item.raw(), bound, appearance, decided, now_ms, rev))?;
             if let Some(old) = superseded {
                 connection
                     .prepare_cached("UPDATE assignment SET superseded_by_id = ?2 WHERE id = ?1")?
                     .execute((old, connection.last_insert_rowid()))?;
             }
+            let effective_recording = resolved_successors
+                .get(&bound)
+                .map_or(bound, |(_, target)| *target);
             connection
                 .prepare_cached(
                     "UPDATE source_item SET current_recording_id = ?2, rev = ?3 WHERE id = ?1",
                 )?
-                .execute((
-                    out.item,
-                    self.canonical.get(&bound).copied().unwrap_or(bound),
-                    rev,
-                ))?;
-            for alias in &decision.aliases {
-                let scope = if alias.kind == Kind::Artist {
-                    "artist"
-                } else {
-                    "title"
-                };
-                connection.prepare_cached(
-                    "INSERT INTO alias_observation
-                       (scope, name_a, name_b, spelling_a, spelling_b, normalizer_version,
-                        decision_id, observed_at_ms, rev)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
-                     WHERE NOT EXISTS (SELECT 1 FROM alias_observation
-                                       WHERE scope = ?1 AND name_a = ?2 AND name_b = ?3 AND normalizer_version = ?6)",
-                )?
-                .execute((
-                    scope,
-                    &alias.name_a,
-                    &alias.name_b,
-                    &alias.spelling_a,
-                    &alias.spelling_b,
-                    NORMALIZER_VERSION,
-                    decided,
-                    now_ms,
-                    rev,
-                ))?;
-            }
+                .execute((out.item.raw(), effective_recording, rev))?;
             done.assignments += 1;
         }
 
-        // The resolution that was owed has been made.
+        // Keep source_item.current_recording_id aligned for all items (files
+        // and imported subjects) when successors change without replacing an
+        // item's assignment row (e.g. manual recording merge).
+        if self.successors_changed {
+            connection.execute(
+                "UPDATE source_item
+                 SET current_recording_id = (
+                   SELECT coalesce(s.successor_id, a.recording_id)
+                   FROM assignment a
+                   LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+                   WHERE a.source_item_id = source_item.id AND a.superseded_at_ms IS NULL
+                 ),
+                 rev = ?1
+                 WHERE EXISTS (
+                   SELECT 1 FROM assignment a
+                   LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+                   WHERE a.source_item_id = source_item.id AND a.superseded_at_ms IS NULL
+                     AND source_item.current_recording_id
+                         IS NOT coalesce(s.successor_id, a.recording_id)
+                 )",
+                [rev],
+            )?;
+        }
+
+        // Maintain immutable origin memory and mutable emptied memory.
+        let after_live = live_entity_members(connection)?;
+        let mut ins_origin = connection.prepare_cached(
+            "INSERT OR IGNORE INTO entity_origin_memory (entity_id, source_item_id, rev)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for entity in created_entities {
+            for item in after_live.get(&entity).into_iter().flatten() {
+                ins_origin.execute((entity.raw(), item.raw(), rev))?;
+            }
+        }
+        let mut del_emptied =
+            connection.prepare_cached("DELETE FROM entity_emptied_memory WHERE entity_id = ?1")?;
+        let mut ins_emptied = connection.prepare_cached(
+            "INSERT OR IGNORE INTO entity_emptied_memory (entity_id, source_item_id, rev)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for &entity in self
+            .emptied_entities
+            .iter()
+            .filter(|e| after_live.contains_key(*e))
+        {
+            del_emptied.execute([entity.raw()])?;
+        }
+        for (entity, departed, replace) in self
+            .before_live
+            .iter()
+            .filter(|(e, d)| !after_live.contains_key(*e) && !d.is_empty())
+            .map(|(e, d)| (*e, d, true))
+            .chain(
+                self.unrecorded_empties
+                    .iter()
+                    .filter(|(e, d)| {
+                        !after_live.contains_key(*e)
+                            && !self.before_live.contains_key(*e)
+                            && !d.is_empty()
+                    })
+                    .map(|(e, d)| (*e, d, false)),
+            )
+        {
+            if replace {
+                del_emptied.execute([entity.raw()])?;
+            }
+            for item in departed {
+                ins_emptied.execute((entity.raw(), item.raw(), rev))?;
+            }
+        }
+
         connection.execute(
             "DELETE FROM library_setting WHERE key = ?1",
             [PENDING_SETTING],
@@ -1456,12 +1600,35 @@ impl Plan {
                 (VERSIONS_SETTING, versions(self.resolver), rev),
             )?;
         }
+
+        let mut touched = InvalidationSet::NONE;
+        if done.assignments > 0
+            || created_any
+            || self.successors_changed
+            || !self.unsearchable.is_empty()
+        {
+            touched |= InvalidationSet::MEMBERSHIP;
+        }
+        if done.displayed > 0
+            || self.search.iter().any(Option::is_some)
+            || self.group_shows.iter().any(|&dirty| dirty)
+        {
+            touched |= InvalidationSet::METADATA;
+        }
+        if !touched.is_empty() {
+            write.touch(touched);
+        }
+        // Plans that only rekey artist_key do not affect heard_artist (which
+        // matches on folded display names), so only visible changes advance
+        // history_input_revision.
+        if changes_shown {
+            write.advance_history_input_revision();
+        }
         Ok(done)
     }
 }
 
-/// Removes the mark that a resolution is owed, in the write's transaction,
-/// once one has been made.
+/// Removes the mark that a resolution is owed, in the write's transaction.
 pub(crate) fn settle_pending_in(write: &Write<'_>) -> Result<(), Error> {
     write.connection().execute(
         "DELETE FROM library_setting WHERE key = ?1",
@@ -1470,8 +1637,7 @@ pub(crate) fn settle_pending_in(write: &Write<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether anything is waiting on the resolver (see
-/// [`LibraryStore::needs_resolving`]).
+/// Whether anything is waiting on the resolver.
 pub(crate) fn owes_resolution(connection: &Connection) -> Result<bool, Error> {
     let stored: Text = connection
         .query_row(
@@ -1507,20 +1673,13 @@ impl LibraryStore {
         self.read(load)
     }
 
-    /// Whether anything is waiting on the resolver: a readable file with
-    /// no binding, or a library last resolved by another version of the
-    /// extractor, the resolver, the normaliser or the catalog. A new resolver version
-    /// makes the next scan resolve every item again by the policy in force,
-    /// and write a decision of that version for each whose result differs.
+    /// Whether anything is waiting on the resolver.
     pub(crate) fn needs_resolving(&self) -> Result<bool, Error> {
         self.read(owes_resolution)
     }
 
     /// Resolves the whole library by the policy scans use and writes what
-    /// differs, in one transaction. It returns `None`, and writes nothing, when the
-    /// resolution asks for no change.
-    /// A plan that something else's write made stale is made again, a few
-    /// times.
+    /// differs, in one transaction.
     pub fn resolve(&self, request: WriteRequest) -> Result<Option<(Written, Resolved)>, Error> {
         self.resolve_with(request, None)
     }
@@ -1545,15 +1704,12 @@ impl LibraryStore {
         }
     }
 
-    /// Resolves the whole library by the policy scans use and plans what
-    /// differs. `None` when nothing does.
+    /// Resolves the whole library by the policy scans use and plans what differs.
     pub(crate) fn plan(&self) -> Result<Option<Plan>, Error> {
         self.plan_by(&Policy::current())
     }
 
-    /// Resolves the whole library by a policy and plans what differs. Only
-    /// tests apply a policy other than the current one: to make a library
-    /// as an earlier version left it.
+    /// Resolves the whole library by a policy and plans what differs.
     pub(crate) fn plan_by(&self, policy: &Policy) -> Result<Option<Plan>, Error> {
         let (library, shown) = self.load()?;
         let resolution = ritornel_domain::resolve(&library, policy);
@@ -1561,9 +1717,6 @@ impl LibraryStore {
         Ok((!plan.is_empty()).then_some(plan))
     }
 
-    /// A resolution that asks for nothing still completes what was owed:
-    /// the pending mark is removed, which is a write. With no mark there is
-    /// nothing to write.
     fn settle_pending(
         &self,
         request: WriteRequest,
@@ -1586,7 +1739,6 @@ impl LibraryStore {
         Ok(Some((written, Resolved::default())))
     }
 
-    /// Writes what a plan asks for, in one transaction.
     #[cfg(test)]
     pub(crate) fn apply_plan(
         &self,
@@ -1603,10 +1755,11 @@ impl LibraryStore {
         cancel: Option<crate::JobCancel>,
     ) -> Result<(Written, Resolved), Error> {
         let written = self.write_guarded(request, cancel, move |write| {
+            let shown = plan.changes_shown();
             let resolved = plan.apply(write)?;
-            // Plays follow their source items' new bindings, and what each
-            // was heard as follows the catalog.
-            crate::history_store::catalog_changed(write)?;
+            if !shown {
+                write.changes_nothing_shown();
+            }
             Ok(serde_json::to_string(&resolved)?)
         })?;
         let resolved = serde_json::from_str(&written.result_json)?;
@@ -1614,9 +1767,8 @@ impl LibraryStore {
     }
 
     /// Clears every derived display column on live catalog rows and the search
-    /// index, then re-projects the whole catalog from claims, edits, durable
-    /// keys and redirects in one transaction. Rows reachable only through
-    /// retired/unreadable files or history keep their last-known display.
+    /// index, then re-projects the whole catalog from claims, curation
+    /// decisions, and durable keys in one transaction.
     pub fn rebuild_display(&self, request: WriteRequest) -> Result<(Written, Resolved), Error> {
         let written = self.write(request, move |write| {
             let connection = write.connection();
@@ -1643,26 +1795,27 @@ impl LibraryStore {
                 }
             }
 
-            // Clear derived display columns only on entities reached by live,
-            // readable files (including canonical merge targets of those
-            // artists and releases), leaving history-only and retired-file
-            // rows intact.
             let live_apps = "SELECT a.appearance_id
                 FROM assignment a
                 JOIN source_item si ON si.id = a.source_item_id
                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                WHERE a.superseded_at_ms IS NULL
-                  AND si.item_kind = 'file'
-                  AND si.retired_at_ms IS NULL
-                  AND sr.audio_asset_id IS NOT NULL
+                WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'
+                  AND si.retired_at_ms IS NULL AND sr.audio_asset_id IS NOT NULL
                   AND a.appearance_id IS NOT NULL";
             let live_rels = format!(
                 "SELECT ta.release_id FROM track_appearance ta
                  WHERE ta.id IN ({live_apps}) AND ta.release_id IS NOT NULL
                  UNION
-                 SELECT rel.canonical_id FROM track_appearance ta
-                 JOIN release rel ON rel.id = ta.release_id
+                 SELECT s.successor_id FROM track_appearance ta
+                 JOIN entity_successor s ON s.entity_id = ta.release_id
                  WHERE ta.id IN ({live_apps})"
+            );
+            let live_credits = format!(
+                "SELECT ta.display_artist_credit_id FROM track_appearance ta
+                 WHERE ta.id IN ({live_apps})
+                 UNION
+                 SELECT rel.display_artist_credit_id FROM release rel
+                 WHERE rel.id IN ({live_rels})"
             );
             connection.execute(
                 &format!(
@@ -1670,19 +1823,11 @@ impl LibraryStore {
                      SET display_name = NULL, display_sort_name = NULL, match_name = NULL, rev = ?1
                      WHERE id IN (
                        SELECT acn.artist_id FROM artist_credit_name acn
-                       WHERE acn.artist_credit_id IN (
-                         SELECT ta.display_artist_credit_id FROM track_appearance ta WHERE ta.id IN ({live_apps})
-                         UNION
-                         SELECT rel.display_artist_credit_id FROM release rel WHERE rel.id IN ({live_rels})
-                       )
+                       WHERE acn.artist_credit_id IN ({live_credits})
                        UNION
-                       SELECT a.canonical_id FROM artist a
-                       JOIN artist_credit_name acn ON acn.artist_id = a.id
-                       WHERE acn.artist_credit_id IN (
-                         SELECT ta.display_artist_credit_id FROM track_appearance ta WHERE ta.id IN ({live_apps})
-                         UNION
-                         SELECT rel.display_artist_credit_id FROM release rel WHERE rel.id IN ({live_rels})
-                       )
+                       SELECT s.successor_id FROM entity_successor s
+                       JOIN artist_credit_name acn ON acn.artist_id = s.entity_id
+                       WHERE acn.artist_credit_id IN ({live_credits})
                      )"
                 ),
                 [rev],
@@ -1694,12 +1839,12 @@ impl LibraryStore {
                    SELECT 1 FROM assignment a
                    JOIN source_item si ON si.id = a.source_item_id
                    JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                   JOIN recording r ON r.id = a.recording_id
+                   LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
                    WHERE a.superseded_at_ms IS NULL
                      AND si.item_kind = 'file'
                      AND si.retired_at_ms IS NULL
                      AND sr.audio_asset_id IS NOT NULL
-                     AND r.canonical_id = recording.id
+                     AND coalesce(s.successor_id, a.recording_id) = recording.id
                  )",
                 [rev],
             )?;
@@ -1708,7 +1853,7 @@ impl LibraryStore {
                     "UPDATE release_group
                      SET display_primary_type = NULL, display_secondary_types_json = '[]',
                          display_first_date = NULL, display_first_year = NULL,
-                         display_release_id = NULL, rev = ?1
+                         display_release_id = NULL, presentation = NULL, rev = ?1
                      WHERE id IN (
                        SELECT release_group_id FROM release WHERE id IN ({live_rels})
                      )"
@@ -1742,196 +1887,10 @@ impl LibraryStore {
             let resolution = ritornel_domain::resolve(&library, &policy);
             let plan = Plan::new(resolution, &library, &shown, policy.version);
             let resolved = plan.apply(write)?;
-            crate::history_store::catalog_changed(write)?;
+            write.advance_history_input_revision();
             Ok(serde_json::to_string(&resolved)?)
         })?;
         let resolved = serde_json::from_str(&written.result_json)?;
         Ok((written, resolved))
-    }
-
-    /// Records a metadata edit on the exact entity `entity` named (keeping its
-    /// own `id` even if it currently redirects to another row), withdraws any
-    /// prior active edit on that same named `(kind, entity, field)`, and
-    /// re-projects the catalog in the same transaction.
-    ///
-    /// Supported `(kind, field)` pairs:
-    /// - `Artist`: `"name"`
-    /// - `Recording`: `"title"`
-    /// - `TrackAppearance`: `"title"`
-    /// - `Release`: `"album"`, `"date"` (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`)
-    /// - `ReleaseGroup`: `"primary_type"` (`album`, `single`, `ep`, `broadcast`, `other`),
-    ///   `"original_date"` (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`)
-    pub fn set_metadata_edit(
-        &self,
-        request: WriteRequest,
-        kind: Kind,
-        entity: Id,
-        field: &str,
-        value: &str,
-    ) -> Result<Written, Error> {
-        if value.is_empty() {
-            return Err(Error::Invalid("an edit value may not be empty"));
-        }
-        match (kind, field) {
-            (Kind::Artist, "name")
-            | (Kind::Recording, "title")
-            | (Kind::TrackAppearance, "title")
-            | (Kind::Release, "album") => {}
-            (Kind::Release, "date") | (Kind::ReleaseGroup, "original_date") => {
-                if ritornel_domain::extract::parse_date(value).is_none() {
-                    return Err(Error::Invalid(
-                        "a date edit must be YYYY, YYYY-MM, or YYYY-MM-DD",
-                    ));
-                }
-            }
-            (Kind::ReleaseGroup, "primary_type") => {
-                if !matches!(value, "album" | "single" | "ep" | "broadcast" | "other") {
-                    return Err(Error::Invalid("unknown release-group primary_type"));
-                }
-            }
-            _ => {
-                return Err(Error::Invalid(
-                    "unsupported metadata edit field for entity kind",
-                ));
-            }
-        }
-        let field = field.to_owned();
-        let value = value.to_owned();
-        let (actor, session) = request.actor();
-        self.write(request, move |write| {
-            let connection = write.connection();
-            let (kind_str, table) = match kind {
-                Kind::Recording => ("recording", "recording"),
-                Kind::TrackAppearance => ("track_appearance", "track_appearance"),
-                Kind::Release => ("release", "release"),
-                Kind::ReleaseGroup => ("release_group", "release_group"),
-                Kind::Artist => ("artist", "artist"),
-            };
-            // Store the named row's own ID, never its canonical target, so
-            // undoing a merge leaves the edit on the entity that was edited.
-            let entity_id: Option<i64> = connection
-                .query_row(
-                    &format!("SELECT id FROM {table} WHERE public_id = ?1"),
-                    [entity.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(entity_id) = entity_id else {
-                return Err(Error::NotFound("no such entity"));
-            };
-            let now_ms = write.now_ms();
-            let rev = write.rev();
-            connection.execute(
-                "UPDATE metadata_edit
-                 SET withdrawn_at_ms = ?4, rev = ?5
-                 WHERE entity_kind = ?1 AND entity_id = ?2 AND field = ?3
-                   AND ordinal = 0 AND withdrawn_at_ms IS NULL",
-                (kind_str, entity_id, &field, now_ms, rev),
-            )?;
-            connection.execute(
-                "INSERT INTO metadata_edit
-                   (entity_kind, entity_id, field, value, ordinal, actor_kind,
-                    actor_session_pid, edited_at_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8)",
-                rusqlite::params![
-                    kind_str, entity_id, &field, &value, actor, session, now_ms, rev,
-                ],
-            )?;
-            let (library, mut shown) = load_in(connection)?;
-            shown.revision = rev - 1;
-            let policy = Policy::current();
-            let resolution = ritornel_domain::resolve(&library, &policy);
-            let plan = Plan::new(resolution, &library, &shown, policy.version);
-            if !plan.is_empty() {
-                plan.apply(write)?;
-                crate::history_store::catalog_changed(write)?;
-            }
-            Ok(serde_json::to_string(&rev)?)
-        })
-    }
-
-    /// Withdraws the active metadata edit on the exact entity `entity` named
-    /// and re-projects the catalog in the same transaction. Returns `Ok(None)`
-    /// without taking a revision when that named row has no active edit on
-    /// `field`.
-    ///
-    /// Withdrawing affects only the named row: if another row in the same
-    /// merged group still carries an active edit on `field`, that edit shows
-    /// through until it is also withdrawn or the merge is undone.
-    pub fn withdraw_metadata_edit(
-        &self,
-        request: WriteRequest,
-        kind: Kind,
-        entity: Id,
-        field: &str,
-    ) -> Result<Option<Written>, Error> {
-        if field.is_empty() {
-            return Err(Error::Invalid("an edit must name a field"));
-        }
-        let field = field.to_owned();
-        let (kind_str, table) = match kind {
-            Kind::Recording => ("recording", "recording"),
-            Kind::TrackAppearance => ("track_appearance", "track_appearance"),
-            Kind::Release => ("release", "release"),
-            Kind::ReleaseGroup => ("release_group", "release_group"),
-            Kind::Artist => ("artist", "artist"),
-        };
-        let check_field = field.clone();
-        let has_active: bool = self.read(move |connection| {
-            let entity_id: Option<i64> = connection
-                .query_row(
-                    &format!("SELECT id FROM {table} WHERE public_id = ?1"),
-                    [entity.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(entity_id) = entity_id else {
-                return Err(Error::NotFound("no such entity"));
-            };
-            Ok(connection.query_row(
-                "SELECT EXISTS (
-                   SELECT 1 FROM metadata_edit
-                   WHERE entity_kind = ?1 AND entity_id = ?2 AND field = ?3
-                     AND ordinal = 0 AND withdrawn_at_ms IS NULL
-                 )",
-                (kind_str, entity_id, &check_field),
-                |row| row.get(0),
-            )?)
-        })?;
-        if !has_active {
-            return Ok(None);
-        }
-        let written = self.write(request, move |write| {
-            let connection = write.connection();
-            let entity_id: Option<i64> = connection
-                .query_row(
-                    &format!("SELECT id FROM {table} WHERE public_id = ?1"),
-                    [entity.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(entity_id) = entity_id else {
-                return Err(Error::NotFound("no such entity"));
-            };
-            let rev = write.rev();
-            connection.execute(
-                "UPDATE metadata_edit
-                 SET withdrawn_at_ms = ?4, rev = ?5
-                 WHERE entity_kind = ?1 AND entity_id = ?2 AND field = ?3
-                   AND ordinal = 0 AND withdrawn_at_ms IS NULL",
-                (kind_str, entity_id, &field, write.now_ms(), rev),
-            )?;
-            let (library, mut shown) = load_in(connection)?;
-            shown.revision = rev - 1;
-            let policy = Policy::current();
-            let resolution = ritornel_domain::resolve(&library, &policy);
-            let plan = Plan::new(resolution, &library, &shown, policy.version);
-            if !plan.is_empty() {
-                plan.apply(write)?;
-                crate::history_store::catalog_changed(write)?;
-            }
-            Ok(serde_json::to_string(&rev)?)
-        })?;
-        Ok(Some(written))
     }
 }

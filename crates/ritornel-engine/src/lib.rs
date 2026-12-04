@@ -32,12 +32,12 @@
     )
 )]
 
-mod answer_store;
 #[cfg(test)]
 mod answer_tests;
 mod artist_pictures;
 pub mod backup;
 pub mod covers;
+mod curation_store;
 mod delivery_store;
 #[cfg(feature = "portable-sync")]
 mod device_counter;
@@ -55,7 +55,6 @@ mod history_size;
 mod history_store;
 mod history_stream;
 mod history_streams;
-mod identity_store;
 #[cfg(test)]
 mod identity_tests;
 mod import_store;
@@ -109,6 +108,7 @@ pub const SERVER_SCHEMA_VERSION: i64 = ritornel_store::SERVER_SCHEMA_VERSION;
 pub use artist_pictures::{
     KnownPictureFolder, LastPictureImport, PictureFolder, PicturesImported, check_picture_folder,
 };
+pub use curation_store::is_policy;
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, RECHECK_AFTER_MS, SEND_WITHIN_MS,
     Settled,
@@ -128,7 +128,6 @@ pub use history_store::{
     ListenRow, ListenerZones, Observations, PlayCursor, PlayRow, Rebuilt, SendStamps,
     ZonePeriodRow,
 };
-pub use identity_store::is_policy;
 pub use import_store::{
     Doubtful, ImportReport, LOVES_METHOD, LoveRow, MATCH_METHOD, SERVICES, ServiceAccount,
     TrackDetail,

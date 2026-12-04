@@ -35,7 +35,8 @@ fn library() -> Connection {
          INSERT INTO sync_object
            (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
             projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
-         VALUES (1, 1, 1, 1, 1, 1, 'Music/a.mp3', zeroblob(32), 9, zeroblob(32), zeroblob(32), 3, 8);",
+         VALUES (1, 1, 1, (SELECT id FROM track_appearance LIMIT 1), 1, 1, 'Music/a.mp3',
+                 zeroblob(32), 9, zeroblob(32), zeroblob(32), 3, 8);",
     )
     .unwrap();
     db
@@ -85,7 +86,7 @@ fn a_target_has_one_open_epoch_and_one_open_run() {
 fn nothing_is_asked_of_a_device_before_what_it_may_destroy_and_must_leave_is_written() {
     let db = library();
     // The file it makes: the track, its master and what it is told by.
-    const MADE: &str = "1, 1, 1, zeroblob(32)";
+    const MADE: &str = "(SELECT id FROM track_appearance LIMIT 1), 1, 1, zeroblob(32)";
     let action = |kind: &str, state: &str, old: bool, new: bool, made: &str| {
         let old = if old { "9, zeroblob(32)" } else { "NULL, NULL" };
         let new = if new {
@@ -114,8 +115,8 @@ fn nothing_is_asked_of_a_device_before_what_it_may_destroy_and_must_leave_is_wri
             for unmade in [
                 NOTHING,
                 "NULL, 1, 1, zeroblob(32)",
-                "1, NULL, NULL, zeroblob(32)",
-                "1, 1, 1, NULL",
+                "(SELECT id FROM track_appearance LIMIT 1), NULL, NULL, zeroblob(32)",
+                "(SELECT id FROM track_appearance LIMIT 1), 1, 1, NULL",
             ] {
                 refused(&db, &action(kind, state, old, true, unmade));
             }
@@ -128,11 +129,23 @@ fn nothing_is_asked_of_a_device_before_what_it_may_destroy_and_must_leave_is_wri
     // A revision is named with its item, and is that item's.
     refused(
         &db,
-        &action("add", "planned", false, false, "1, 1, NULL, NULL"),
+        &action(
+            "add",
+            "planned",
+            false,
+            false,
+            "(SELECT id FROM track_appearance LIMIT 1), 1, NULL, NULL",
+        ),
     );
     refused(
         &db,
-        &action("add", "planned", false, false, "1, 1, 2, NULL"),
+        &action(
+            "add",
+            "planned",
+            false,
+            false,
+            "(SELECT id FROM track_appearance LIMIT 1), 1, 2, NULL",
+        ),
     );
     // A plan need not know them yet.
     db.execute_batch(&action("replace", "planned", false, false, NOTHING))
@@ -655,7 +668,8 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
            (public_id, run_id, target_id, ordinal, kind, reason, appearance_id, source_item_id,
             source_revision_id, object_id, object_key, projection_key, expect_old_bytes,
             expect_old_sampled, bytes, state, issued_at_ms, detail_json, rev)
-         VALUES (randomblob(16), 1, 1, 13, 'retag', 'tags', 1, 1, 1, 1, '0000000000000001',
+         VALUES (randomblob(16), 1, 1, 13, 'retag', 'tags',
+                 (SELECT id FROM track_appearance LIMIT 1), 1, 1, 1, '0000000000000001',
                  zeroblob(32), 1000, zeroblob(32), 0, 'issued', 5, '{}', 9);",
     )
     .unwrap();
@@ -670,7 +684,8 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
         "INSERT INTO sync_object
            (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
             object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
-         VALUES (2, 1, 1, 1, 1, 1, '0000000000000002', zeroblob(32), 1000, zeroblob(32),
+         VALUES (2, 1, 1, (SELECT id FROM track_appearance LIMIT 1), 1, 1,
+                 '0000000000000002', zeroblob(32), 1000, zeroblob(32),
                  zeroblob(32), 2, 9);
          INSERT INTO device_counter_read (id, endpoint_id, read_at_ms, host_server_id, rev)
          VALUES (1, 90, 100, 1, 9);

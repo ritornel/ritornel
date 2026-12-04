@@ -475,8 +475,10 @@ fn collide(rig: &Rig) {
             |write| {
                 write.connection().execute_batch(
                     "UPDATE artist SET display_name = 'Collision/A' WHERE display_name = 'Various Artists';
-                     INSERT INTO artist (id, public_id, canonical_id, display_name, rev)
-                     VALUES (900, randomblob(16), 900, 'Collision:A', 1);
+                     INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (900, 'artist', X'90009000900090009000900090009000', 1);
+                     INSERT INTO artist (id, public_id, display_name, rev)
+                     VALUES (900, X'90009000900090009000900090009000', 'Collision:A', 1);
                      INSERT INTO artist_credit_name (artist_credit_id, position, artist_id, credited_name, rev)
                      SELECT display_artist_credit_id, 1, 900, 'Collision:A', 1
                      FROM release WHERE display_title = 'Night Drives';",
@@ -643,8 +645,13 @@ fn artist_portraits_by_name_returns_unique_portraits_and_drops_collisions() {
             },
             |write| {
                 write.connection().execute(
-                    "INSERT INTO artist (id, public_id, display_name, canonical_id, rev)
-                     VALUES (999, X'99999999999999999999999999999999', 'Moss Arcade', 999, ?1)",
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (999, 'artist', X'99999999999999999999999999999999', ?1)",
+                    [write.rev()],
+                )?;
+                write.connection().execute(
+                    "INSERT INTO artist (id, public_id, display_name, rev)
+                     VALUES (999, X'99999999999999999999999999999999', 'Moss Arcade', ?1)",
                     [write.rev()],
                 )?;
                 Ok(String::new())

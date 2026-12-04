@@ -328,18 +328,23 @@ impl LibraryStore {
             if let Some(album) = album {
                 let release: Option<i64> = connection
                     .query_row(
-                        "SELECT canonical_id FROM release WHERE public_id = ?1",
+                        "SELECT coalesce(s.successor_id, r.id) FROM release r
+                         LEFT JOIN entity_successor s ON s.entity_id = r.id
+                         WHERE r.public_id = ?1",
                         [album.as_bytes()],
                         |row| row.get(0),
                     )
                     .optional()?;
                 let release = release.ok_or(Error::NotFound("no such release"))?;
                 let mut statement = connection.prepare(
-                    "SELECT DISTINCT si.source_instance_id, si.provider_key FROM release rel
-                     JOIN track_appearance ta ON ta.release_id = rel.id
+                    "SELECT DISTINCT si.source_instance_id, si.provider_key
+                     FROM track_appearance ta
+                     LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
                      JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
                      JOIN source_item si ON si.id = a.source_item_id
-                     WHERE rel.canonical_id = ?1 AND si.item_kind = 'file'
+                     WHERE ta.release_id IS NOT NULL
+                       AND coalesce(srel.successor_id, ta.release_id) = ?1
+                       AND si.item_kind = 'file'
                        AND si.retired_at_ms IS NULL",
                 )?;
                 let paths = statement.query_map([release], |row| {

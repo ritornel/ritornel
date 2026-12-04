@@ -49,7 +49,7 @@ macro_rules! reached_release {
         concat!(
             "EXISTS (SELECT 1 FROM track_appearance y WHERE y.release_id = ",
             $r,
-            ".id AND y.redirect_to_id IS NULL AND ",
+            ".id AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = y.id) AND ",
             reached!("y"),
             ")"
         )
@@ -75,7 +75,7 @@ use std::fmt;
 use ritornel_contract::{
     AlbumPage, AlbumRef, ArtistRow, Id, ListKind, Query, Row, Section, SortKey,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Error, LibraryStore};
 
@@ -218,7 +218,9 @@ impl LibraryStore {
             if keys.len() > 4 * CHUNK {
                 let mut statement = connection.prepare(concat!(
                     "SELECT id, public_id FROM track_appearance
-                     WHERE redirect_to_id IS NULL AND ",
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+                     ) AND ",
                     reached!("track_appearance")
                 ))?;
                 let mut rows = statement.query([])?;
@@ -230,7 +232,10 @@ impl LibraryStore {
                     connection,
                     concat!(
                         "SELECT id, public_id FROM track_appearance
-                         WHERE id IN ({}) AND redirect_to_id IS NULL AND ",
+                         WHERE id IN ({})
+                           AND NOT EXISTS (
+                             SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+                           ) AND ",
                         reached!("track_appearance")
                     ),
                     keys,
@@ -280,9 +285,12 @@ pub(crate) fn row_tracks(
     let mut ids = open::resolve(connection, &plan, now_ms)?.ids;
     ids.truncate(limit.unwrap_or(usize::MAX));
     let mut statement = connection.prepare(concat!(
-        "SELECT ta.id, r.canonical_id FROM track_appearance ta
-         LEFT JOIN release r ON r.id = ta.release_id
-         WHERE ta.redirect_to_id IS NULL AND ",
+        "SELECT ta.id,
+                CASE WHEN ta.release_id IS NOT NULL
+                     THEN coalesce(srel.successor_id, ta.release_id) END
+         FROM track_appearance ta
+         LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
         reached!("ta"),
         " ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
                    ta.display_track_number IS NULL, ta.display_track_number, ta.id"
@@ -336,6 +344,24 @@ pub(crate) fn album_tiles(connection: &Connection, groups: &[i64]) -> Result<Vec
         return Ok(Vec::new());
     }
     rows::read(connection, ListKind::Albums, groups)
+}
+
+/// Canonical entity key for a catalog table row by public ID, following
+/// `entity_successor` when present.
+pub(super) fn canonical_id(
+    connection: &Connection,
+    table: &str,
+    id: Id,
+) -> Result<Option<i64>, Error> {
+    let sql = format!(
+        "SELECT coalesce(s.successor_id, t.id) FROM {table} t
+         LEFT JOIN entity_successor s ON s.entity_id = t.id
+         WHERE t.public_id = ?1"
+    );
+    Ok(connection
+        .prepare_cached(&sql)?
+        .query_row([id.as_bytes()], |row| row.get(0))
+        .optional()?)
 }
 
 /// `?, ?, ?` for `count` parameters.

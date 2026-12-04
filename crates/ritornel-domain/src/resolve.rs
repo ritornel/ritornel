@@ -20,9 +20,10 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::extract::Facts;
+use crate::key::{AudioAssetKey, RecordingKey, SourceItemKey};
 use crate::library::{
     AcrossAlbums, Candidate, Decision, Evidence, Item, Kind, LearnedAlias, Library, Method,
-    Penalties, Withheld, WithheldCause,
+    Penalties, Withheld, WithheldCause, follow_merge,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -261,8 +262,8 @@ impl Policy {
 /// Which recording of the fold an entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecKey {
-    /// A row that exists and is not redirected.
-    Row(i64),
+    /// A row that exists and is not merged away.
+    Row(RecordingKey),
     /// A new recording, made for the item at this index of the library.
     Founded(usize),
 }
@@ -273,7 +274,7 @@ pub(crate) struct Bound {
     /// The recording, as an index into [`Folded::recs`].
     pub(crate) rec: Option<usize>,
     /// The row the assignment names when it is left as it is.
-    pub(crate) keep_row: Option<i64>,
+    pub(crate) keep_row: Option<RecordingKey>,
     pub(crate) decision: Option<Decision>,
     /// Whether the recording differs from the current assignment's.
     pub(crate) rec_changed: bool,
@@ -296,7 +297,7 @@ pub(crate) struct Folded {
 /// One item's claims, as they are compared.
 #[derive(Debug, Clone)]
 struct Ev {
-    item: i64,
+    item: SourceItemKey,
     rec: usize,
     raw_title: Option<String>,
     raw_artist: Option<String>,
@@ -448,7 +449,12 @@ pub(crate) fn album_markers_of(album: &str) -> Vec<String> {
 }
 
 impl Ev {
-    fn of(item: i64, facts: &Facts, policy: &Policy, on_release: Option<&String>) -> Self {
+    fn of(
+        item: SourceItemKey,
+        facts: &Facts,
+        policy: &Policy,
+        on_release: Option<&String>,
+    ) -> Self {
         let key = |key: String| {
             if policy.fold_accents {
                 fold_accents(&key)
@@ -526,28 +532,34 @@ struct Fold<'a> {
     policy: &'a Policy,
     recs: Vec<Rec>,
     evs: Vec<Ev>,
-    by_row: HashMap<i64, usize>,
+    by_row: HashMap<RecordingKey, usize>,
     /// The rows that an item of this fold has taken as its own recording.
-    founded: HashSet<i64>,
+    founded: HashSet<RecordingKey>,
     /// The recordings, by canonical row, that items keeping their
     /// assignment hold whatever is decided: pinned, retired or unreadable
-    /// ones. An undo's hint never takes one of them.
-    kept: HashSet<i64>,
-    by_audio: HashMap<i64, usize>,
+    /// ones. Member-anchored re-identification never takes one of them.
+    kept: HashSet<RecordingKey>,
+    /// Recordings currently held by any item before this fold.
+    live_recordings: HashSet<RecordingKey>,
+    /// Recordings carrying an active owner edit or standing merge target.
+    owner_recordings: HashSet<RecordingKey>,
+    /// Member-anchored recording memory indexed by source item.
+    memory: crate::catalog::MemoryIndex<RecordingKey>,
+    by_audio: HashMap<AudioAssetKey, usize>,
     by_mbid: HashMap<String, Vec<usize>>,
     by_core: HashMap<String, Vec<usize>>,
     by_full: HashMap<String, Vec<usize>>,
     title_alias: Aliases,
     artist_alias: Aliases,
-    excluded: HashMap<i64, HashSet<i64>>,
+    excluded: HashMap<SourceItemKey, HashSet<RecordingKey>>,
     /// Set when an exclusion takes a candidate away from the item being
     /// decided.
     blocked: Cell<bool>,
-    /// The release each item is on, by its row, when the policy tells two
+    /// The release each item is on, by its key, when the policy tells two
     /// tracks of one release apart.
-    releases: HashMap<i64, String>,
+    releases: HashMap<SourceItemKey, String>,
     /// The sides of the pairs a person kept apart each item is on.
-    apart: HashMap<i64, Vec<(usize, bool)>>,
+    apart: HashMap<SourceItemKey, Vec<(usize, bool)>>,
 }
 
 enum Outcome {
@@ -576,13 +588,13 @@ struct Weighed {
     distance: f64,
     penalties: Penalties,
     rec: usize,
-    item: i64,
+    item: SourceItemKey,
     across: bool,
     /// How far apart the two lengths are, when both are known.
     apart_ms: Option<i64>,
     /// An item bound to this recording that is another track of the
     /// file's own release.
-    clash: Option<i64>,
+    clash: Option<SourceItemKey>,
 }
 
 impl Weighed {
@@ -616,14 +628,8 @@ fn aliased(aliases: &Aliases, a: &str, b: &str) -> bool {
 
 impl<'a> Fold<'a> {
     fn new(library: &'a Library, policy: &'a Policy) -> Self {
-        let canonical = |row: i64| {
-            library
-                .recording_canonical
-                .get(&row)
-                .copied()
-                .unwrap_or(row)
-        };
-        let mut excluded: HashMap<i64, HashSet<i64>> = HashMap::new();
+        let canonical = |row: RecordingKey| follow_merge(&library.recording_merges, row);
+        let mut excluded: HashMap<SourceItemKey, HashSet<RecordingKey>> = HashMap::new();
         for (item, recording) in &library.exclusions {
             excluded
                 .entry(*item)
@@ -643,6 +649,17 @@ impl<'a> Fold<'a> {
                 _ => {}
             }
         }
+        let live_recordings: HashSet<RecordingKey> = library
+            .items
+            .iter()
+            .filter_map(|item| item.current.map(|current| canonical(current.recording)))
+            .collect();
+        let owner_recordings = crate::catalog::owner_entities(
+            &library.edits,
+            Kind::Recording,
+            &library.recording_merges,
+        );
+        let memory = crate::catalog::MemoryIndex::new(library, Kind::Recording);
         Self {
             library,
             policy,
@@ -659,6 +676,9 @@ impl<'a> Fold<'a> {
                         .then(|| canonical(current.recording))
                 })
                 .collect(),
+            live_recordings,
+            owner_recordings,
+            memory,
             by_audio: HashMap::new(),
             by_mbid: HashMap::new(),
             by_core: HashMap::new(),
@@ -676,16 +696,12 @@ impl<'a> Fold<'a> {
         }
     }
 
-    fn canonical(&self, row: i64) -> i64 {
-        self.library
-            .recording_canonical
-            .get(&row)
-            .copied()
-            .unwrap_or(row)
+    fn canonical(&self, row: RecordingKey) -> RecordingKey {
+        follow_merge(&self.library.recording_merges, row)
     }
 
-    /// The fold's entry for a row, through its redirects.
-    fn rec_for_row(&mut self, row: i64) -> usize {
+    /// The fold's entry for a row, through its standing owner merges.
+    fn rec_for_row(&mut self, row: RecordingKey) -> usize {
         let row = self.canonical(row);
         if let Some(rec) = self.by_row.get(&row) {
             return *rec;
@@ -699,7 +715,7 @@ impl<'a> Fold<'a> {
         self.recs.len() - 1
     }
 
-    fn is_excluded(&self, item: i64, rec: usize) -> bool {
+    fn is_excluded(&self, item: SourceItemKey, rec: usize) -> bool {
         let excluded = match self.recs.get(rec).map(|rec| rec.key) {
             Some(RecKey::Row(row)) => self
                 .excluded
@@ -1011,7 +1027,7 @@ impl<'a> Fold<'a> {
             // Keep the closest evidence overall and the closest eligible to
             // bind. A runner-up can narrow the gap even above bind_max.
             let mut best: HashMap<usize, (Weighed, Option<Weighed>)> = HashMap::new();
-            let mut clashes: HashMap<usize, i64> = HashMap::new();
+            let mut clashes: HashMap<usize, SourceItemKey> = HashMap::new();
             for index in indexes {
                 let Some(ev) = self.evs.get(index) else {
                     continue;
@@ -1235,32 +1251,32 @@ impl<'a> Fold<'a> {
                     withheld = held;
                     // An item whose recording was made for it keeps it,
                     // unless the owner has said the item is not that
-                    // recording, wherever its redirects lead.
-                    let excluded = |fold: &Self, row: i64| {
+                    // recording, wherever its standing merges lead.
+                    let excluded = |fold: &Self, row: RecordingKey| {
                         fold.excluded
                             .get(&item.id)
                             .is_some_and(|recordings| recordings.contains(&fold.canonical(row)))
                     };
-                    // One an undo parts takes back the recording it had
-                    // before, where that leads nowhere else and no file
-                    // holds it.
-                    let prior = item
-                        .prior_recording
-                        .filter(|row| {
-                            self.canonical(*row) == *row
-                                && !self.by_row.contains_key(row)
-                                && !self.kept.contains(row)
-                                && !excluded(self, *row)
-                        })
-                        .filter(|row| self.founded.insert(*row));
-                    let own = match prior {
-                        Some(row) => Some(row),
-                        None => current
-                            .filter(|current| current.method == Method::New && !current.by_user)
-                            .map(|current| current.recording)
-                            .filter(|row| !excluded(self, *row))
-                            .filter(|row| self.founded.insert(*row)),
-                    };
+                    let own = current
+                        .filter(|current| current.method == Method::New && !current.by_user)
+                        .map(|current| current.recording)
+                        .filter(|row| !excluded(self, *row))
+                        .filter(|row| self.founded.insert(*row))
+                        .or_else(|| {
+                            let remembered = self.memory.best_remembered(
+                                item.id,
+                                &self.owner_recordings,
+                                |row| {
+                                    self.canonical(row) == row
+                                        && !self.live_recordings.contains(&row)
+                                        && !self.by_row.contains_key(&row)
+                                        && !self.kept.contains(&row)
+                                        && !self.founded.contains(&row)
+                                        && !excluded(self, row)
+                                },
+                            )?;
+                            self.founded.insert(remembered).then_some(remembered)
+                        });
                     let rec = match own {
                         Some(row) => self.rec_for_row(row),
                         None => {
@@ -1316,9 +1332,9 @@ pub(crate) fn fold(library: &Library, policy: &Policy) -> Folded {
 pub struct Replacement {
     /// The index, in the library's items, of the item at that path.
     pub index: usize,
-    /// The `audio_asset` row of the new audio, when the library has that
+    /// The `audio_asset` key of the new audio, when the library has that
     /// audio already.
-    pub audio: Option<i64>,
+    pub audio: Option<AudioAssetKey>,
     /// What the new file's claims say.
     pub facts: Facts,
 }
@@ -1365,10 +1381,10 @@ pub fn judge_replacements(
             };
             let as_new = Item {
                 // No row of its own: no exclusion and no assignment is its.
-                id: i64::MIN,
+                id: SourceItemKey::SYNTHETIC,
                 folder: String::new(),
                 // Audio the library has never seen matches no asset.
-                audio: Some(replacement.audio.unwrap_or(i64::MIN)),
+                audio: Some(replacement.audio.unwrap_or(AudioAssetKey::UNSEEN)),
                 lossless: false,
                 retired: false,
                 first_seen_ms: i64::MAX,
@@ -1376,8 +1392,6 @@ pub fn judge_replacements(
                 facts,
                 held: Vec::new(),
                 current: None,
-                prior: None,
-                prior_recording: None,
             };
             let probe = Ev::of(as_new.id, &as_new.facts, policy, None);
             matches!(fold.decide(&as_new, &probe, true), Outcome::Bind { rec, .. } if rec == had)

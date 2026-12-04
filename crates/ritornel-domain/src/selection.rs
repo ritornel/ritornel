@@ -7,13 +7,15 @@
 //! lossless first, then the higher sample rate and bit depth, then the
 //! higher bitrate, then the lowest asset.
 
+use crate::key::{AudioAssetKey, SourceItemKey};
+
 /// One copy the player could open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// The source item of the file.
-    pub source_item: i64,
+    pub source_item: SourceItemKey,
     /// The audio it holds.
-    pub asset: i64,
+    pub asset: AudioAssetKey,
     /// Whether that audio is lossless.
     pub lossless: bool,
     /// Its sample rate.
@@ -55,8 +57,8 @@ mod tests {
 
     fn copy(source_item: i64, asset: i64, lossless: bool, rate: i64) -> Candidate {
         Candidate {
-            source_item,
-            asset,
+            source_item: SourceItemKey::from_raw(source_item),
+            asset: AudioAssetKey::from_raw(asset),
             lossless,
             sample_rate_hz: rate,
             bit_depth: lossless.then_some(16),
@@ -80,7 +82,7 @@ mod tests {
             copy(3, 6, true, 44_100),
             missing,
         ]);
-        let order: Vec<i64> = chosen.iter().map(|copy| copy.source_item).collect();
+        let order: Vec<i64> = chosen.iter().map(|copy| copy.source_item.raw()).collect();
         assert_eq!(order, [4, 3, 2, 1]);
     }
 }

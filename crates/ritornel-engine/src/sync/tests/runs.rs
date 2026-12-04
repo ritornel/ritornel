@@ -899,7 +899,7 @@ fn sync_music_aggregates_duplicate_live_objects_by_canonical_appearance() {
     let target_before = at.library.sync_target(at.target).unwrap().unwrap();
     assert_eq!((target_before.tracks, target_before.albums), (2, 1));
 
-    // Point the second track_appearance at the first via canonical_id / redirect_to_id.
+    // Point the second track_appearance at the first via entity_successor.
     at.library
         .write(request(), |write| {
             let mut ids = write
@@ -907,8 +907,9 @@ fn sync_music_aggregates_duplicate_live_objects_by_canonical_appearance() {
                 .prepare("SELECT id FROM track_appearance ORDER BY id LIMIT 2")?;
             let pair: Vec<i64> = ids.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
             write.connection().execute(
-                "UPDATE track_appearance SET redirect_to_id = ?1, canonical_id = ?1 WHERE id = ?2",
-                (pair[0], pair[1]),
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (?2, 'track', ?1, ?3)",
+                (pair[0], pair[1], write.rev()),
             )?;
             Ok(String::new())
         })

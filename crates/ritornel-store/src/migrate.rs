@@ -118,6 +118,13 @@ pub const LIBRARY: &[Migration] = &[
         name: "0014_device_skip_choice",
         sql: include_str!("../../ritornel-engine/migrations/library/0014_device_skip_choice.sql"),
     },
+    Migration {
+        version: 15,
+        name: "0015_member_anchored_identity_and_curation_decision",
+        sql: include_str!(
+            "../../ritornel-engine/migrations/library/0015_member_anchored_identity_and_curation_decision.sql"
+        ),
+    },
 ];
 
 /// What a run did.
@@ -826,5 +833,542 @@ mod tests {
             assert!(said.is_err(), "{refused}");
         }
         assert_eq!(rows(&connection), before);
+    }
+
+    #[test]
+    fn migration_15_migrates_legacy_tables_and_enforces_invariants() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        at_schema_nine(&mut connection);
+        run(&mut connection, &LIBRARY[..14], &FixedClock::at(2_000)).unwrap();
+
+        // Seed additional legacy rows not present in 0009.sql so every branch
+        // of migration 0015 is exercised.
+        let owner_decision: i64 = connection
+            .query_row(
+                "SELECT id FROM identity_decision WHERE actor_kind <> 'resolver' LIMIT 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let resolver_decision: i64 = connection
+            .query_row(
+                "SELECT id FROM identity_decision WHERE actor_kind = 'resolver' LIMIT 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO alias_observation
+                   (scope, name_a, name_b, spelling_a, spelling_b, normalizer_version,
+                    decision_id, observed_at_ms, rev)
+                 VALUES
+                   ('artist', 'a wren', 'ada wren', 'A. Wren', 'Ada Wren', 2, ?1, 100, 8),
+                   ('artist', 'moss', 'moss arcade', 'Moss', 'Moss Arcade', 2, ?2, 100, 8)",
+                (owner_decision, resolver_decision),
+            )
+            .unwrap();
+        connection
+            .execute_batch(
+                "UPDATE release_group
+                 SET presentation = 'expanded', preferred_release_id = 1 WHERE id = 1;
+                 UPDATE release SET chosen_release_group_id = 1 WHERE id = 1;
+                 UPDATE artist SET redirect_to_id = 1, canonical_id = 1 WHERE id = 2;
+                 INSERT INTO identity_decision
+                   (id, action, source_item_id, method, resolver_version, normalizer_version,
+                    evidence_json, actor_kind, decided_at_ms, rev)
+                 VALUES
+                   (9, 'unbind', 2, 'tags_duration', 2, 1,
+                    '{\"withheld\":{\"cause\":\"other_album\",\"item\":1,\"recording\":1}}',
+                    'resolver', 1794776470000, 7);
+                 INSERT INTO release_group
+                   (id, public_id, display_primary_type, display_secondary_types_json, rev)
+                 VALUES (3, X'53535353535353535353535353535353', 'album', '[]', 5);
+                 INSERT INTO answer
+                   (id, public_id, verb, kind, proposal_public_id, proposal_fingerprint, candidate,
+                    actor_kind, answered_at_ms, layout_version, reader_version, proposer_version,
+                    evidence_json, before_json, rev)
+                 VALUES
+                   (8, X'a0a0a0a0a0a0a0a0a0a0a0a0a0a0a008', 'confirm', 'album',
+                    X'b0b0b0b0b0b0b0b0b0b0b0b0b0b0b008', 'fp8', 'group-1', 'person',
+                    1794776470000, 1, 1, 1, '{}',
+                    '{\"items\":[{\"item\":1,\"recording\":1,\"appearance\":1,\
+\"release\":1,\"group\":3}]}', 7);
+                 INSERT INTO recording
+                   (id, public_id, redirect_to_id, canonical_id, display_title,
+                    display_artist_credit_id, rev)
+                 VALUES
+                   (3, X'43434343434343434343434343434343', 2, 1, 'Paper Kites (Alt)', 1, 7),
+                   (4, X'44444444444444444444444444444444', NULL, 4, 'Emptied Song', 1, 7);
+                 UPDATE recording SET redirect_to_id = 1, canonical_id = 1, rev = 5 WHERE id = 2;
+                 INSERT INTO answer_redirect (id, answer_id, entity, row_id, to_id, rev)
+                 VALUES (2, 1, 'recording', 2, 1, 5);
+                 INSERT INTO identity_decision
+                   (id, action, entity_kind, entity_id, target_entity_id, method, resolver_version,
+                    normalizer_version, evidence_json, actor_kind, actor_session_pid,
+                    decided_at_ms, rev)
+                 VALUES
+                   (10, 'merge', 'recording', 3, 2, 'user', 2, 1, '{}', 'agent',
+                    X'6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b', 1794776471000, 7);
+                 INSERT INTO source_item
+                   (id, public_id, source_instance_id, item_kind, provider_key,
+                    retired_at_ms, first_seen_at_ms, rev)
+                 VALUES
+                   (4, X'94949494949494949494949494949494', 1, 'file',
+                    'Retired/01.flac', 200, 10, 7);
+                 INSERT INTO identity_decision
+                   (id, action, source_item_id, method, resolver_version, normalizer_version,
+                    evidence_json, actor_kind, decided_at_ms, rev)
+                 VALUES
+                   (11, 'bind', 1, 'new', 2, 1, '{}', 'resolver', 50, 7),
+                   (12, 'bind', 4, 'new', 2, 1, '{}', 'resolver', 60, 7);
+                 INSERT INTO assignment
+                   (id, source_item_id, recording_id, appearance_id, decision_id,
+                    effective_from_ms, superseded_at_ms, rev)
+                 VALUES
+                   (4, 1, 4, NULL, 11, 50, 100, 7),
+                   (5, 4, 4, NULL, 12, 60, NULL, 7);
+                 UPDATE source_item SET current_recording_id = 2 WHERE id = 3;
+                 INSERT INTO recording
+                   (id, public_id, redirect_to_id, canonical_id, display_title,
+                    display_artist_credit_id, rev)
+                 VALUES
+                   (5, X'45454545454545454545454545454545', 1, 1, 'Null Session Merge', 1, 7);
+                 INSERT INTO identity_decision
+                   (id, action, entity_kind, entity_id, target_entity_id, method, resolver_version,
+                    normalizer_version, evidence_json, actor_kind, actor_session_pid,
+                    decided_at_ms, rev)
+                 VALUES
+                   (13, 'merge', 'recording', 5, 1, 'user', 2, 1, '{}', 'person',
+                    NULL, 1794776472000, 7);
+                 INSERT INTO metadata_edit
+                   (id, entity_kind, entity_id, field, value, ordinal, actor_kind,
+                    actor_session_pid, edited_at_ms, withdrawn_at_ms, rev)
+                 VALUES
+                   (12, 'recording', 1, 'title', 'Withdrawn By Agent', 0, 'person',
+                    X'5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 1794776430000, 1794776460000, 7);",
+            )
+            .unwrap();
+
+        let migrated = run(&mut connection, LIBRARY, &FixedClock::at(3_000)).unwrap();
+        assert_eq!((migrated.applied, migrated.version), (1, 15));
+
+        let sound: String = connection
+            .query_row("PRAGMA integrity_check", [], sql_row::scalar)
+            .unwrap();
+        assert_eq!(sound, "ok");
+        let dangling: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(dangling, 0);
+
+        // `history_input_revision` was backfilled from `rev`.
+        let rev: i64 = connection
+            .query_row(
+                "SELECT rev FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let history_rev: i64 = connection
+            .query_row(
+                "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(history_rev, rev);
+
+        // All 10 legacy tables are dropped.
+        let present = tables(&connection);
+        for legacy in [
+            "answer",
+            "answer_value",
+            "answer_rule",
+            "answer_join",
+            "answer_dependency",
+            "answer_redirect",
+            "metadata_edit",
+            "identity_exclusion",
+            "alias_observation",
+        ] {
+            assert!(!present.iter().any(|t| t == legacy), "still has {legacy}");
+        }
+
+        // Entity registry contains every catalog row with remapped IDs.
+        let entity_count: i64 = connection
+            .query_row("SELECT count(*) FROM entity", [], sql_row::scalar)
+            .unwrap();
+        let catalog_count: i64 = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM artist)
+                      + (SELECT count(*) FROM recording)
+                      + (SELECT count(*) FROM release_group)
+                      + (SELECT count(*) FROM release)
+                      + (SELECT count(*) FROM track_appearance)",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(entity_count, catalog_count);
+
+        // Only the owner alias migrated (resolver aliases are dropped).
+        let alias_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM curation_decision WHERE kind = 'alias'",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(alias_count, 1);
+
+        // Migrated manual redirect, release_group_choice, presentation, preferred_release.
+        for kind in [
+            "confirm",
+            "withdraw",
+            "metadata_edit",
+            "exclude",
+            "alias",
+            "entity_merge",
+            "release_group_choice",
+            "group_presentation",
+            "group_preferred_release",
+        ] {
+            let count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM curation_decision WHERE kind = ?1",
+                    [kind],
+                    sql_row::scalar,
+                )
+                .unwrap();
+            assert!(count >= 1, "expected migrated {kind} decision");
+        }
+
+        // Entity successor carries the manual artist redirect (2*8+1=17 -> 1*8+1=9).
+        let succ: i64 = connection
+            .query_row(
+                "SELECT successor_id FROM entity_successor
+                 WHERE entity_id = 17 AND kind = 'artist'",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(succ, 9);
+
+        // `identity_decision.evidence_json` remaps `$.withheld.recording` (1 -> 1*8+2 = 10).
+        let withheld_rec: i64 = connection
+            .query_row(
+                "SELECT CAST(json_extract(evidence_json, '$.withheld.recording') AS INTEGER)
+                 FROM identity_decision WHERE id = 9",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(withheld_rec, 10);
+
+        // Standing `answer.before_json` seeds `entity_emptied_memory` for emptied
+        // release_group 3 (3*8+3 = 27).
+        let emptied_group_item: i64 = connection
+            .query_row(
+                "SELECT source_item_id FROM entity_emptied_memory WHERE entity_id = 27",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(emptied_group_item, 1);
+
+        // Manual recording merge 3 -> 2 (26 -> 18) preserves immediate target and
+        // agent attribution, excludes answer-owned 2 -> 1 (18), while entity_successor
+        // flattens both 26 and 18 to canonical recording 1 (10).
+        let merge_target: i64 = connection
+            .query_row(
+                "SELECT CAST(json_extract(record, '$.toEntityId') AS INTEGER)
+                 FROM curation_decision
+                 WHERE kind = 'entity_merge'
+                   AND CAST(json_extract(record, '$.fromEntityId') AS INTEGER) = 26",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(merge_target, 18);
+        let merge_actor_kind: String = connection
+            .query_row(
+                "SELECT actor_kind FROM curation_decision
+                 WHERE kind = 'entity_merge'
+                   AND CAST(json_extract(record, '$.fromEntityId') AS INTEGER) = 26",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let merge_session: [u8; 16] = connection
+            .query_row(
+                "SELECT actor_session_uuid FROM curation_decision
+                 WHERE kind = 'entity_merge'
+                   AND CAST(json_extract(record, '$.fromEntityId') AS INTEGER) = 26",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(
+            (merge_actor_kind.as_str(), merge_session),
+            ("agent", [0x6b; 16])
+        );
+        let answer_owned_merge: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM curation_decision
+                 WHERE kind = 'entity_merge'
+                   AND CAST(json_extract(record, '$.fromEntityId') AS INTEGER) = 18",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(answer_owned_merge, 0);
+        for from in [18_i64, 26] {
+            let flat: i64 = connection
+                .query_row(
+                    "SELECT successor_id FROM entity_successor WHERE entity_id = ?1",
+                    [from],
+                    sql_row::scalar,
+                )
+                .unwrap();
+            assert_eq!(flat, 10);
+        }
+
+        // `entity_emptied_memory` for recording 4 (4*8+2 = 34) remembers file 4
+        // (retired at 200), not file 1 (superseded earlier at 100).
+        let emptied_rec_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM entity_emptied_memory WHERE entity_id = 34",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(emptied_rec_count, 1);
+        let emptied_rec_item: i64 = connection
+            .query_row(
+                "SELECT source_item_id FROM entity_emptied_memory WHERE entity_id = 34",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(emptied_rec_item, 4);
+
+        // Stale legacy `source_item.current_recording_id` on scrobble_subject 3
+        // (seeded as 2 while live assignment points to recording 1) is recomputed
+        // to canonical recording 1 (1*8+2 = 10).
+        let recomputed_rec: i64 = connection
+            .query_row(
+                "SELECT current_recording_id FROM source_item WHERE id = 3",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(recomputed_rec, 10);
+
+        // Matched manual merge with NULL session (recording 5 -> 1, 42 -> 10) keeps
+        // NULL session instead of inheriting rev 7's agent session.
+        let null_merge_actor: String = connection
+            .query_row(
+                "SELECT actor_kind FROM curation_decision
+                 WHERE kind = 'entity_merge'
+                   AND CAST(json_extract(record, '$.fromEntityId') AS INTEGER) = 42",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let null_merge_session: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT actor_session_uuid FROM curation_decision
+                 WHERE kind = 'entity_merge'
+                   AND CAST(json_extract(record, '$.fromEntityId') AS INTEGER) = 42",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(null_merge_actor, "person");
+        assert_eq!(null_merge_session, None);
+
+        // Withdrawn metadata_edit 12 (created by person 5a..5a, withdrawn at rev 7 by
+        // agent 6b..6b) attributes the withdrawal to rev 7's agent + session while
+        // keeping the edit itself on the original person.
+        let edit_12_id: i64 = connection
+            .query_row(
+                "SELECT id FROM curation_decision
+                 WHERE kind = 'metadata_edit'
+                   AND json_extract(record, '$.value') = 'Withdrawn By Agent'",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let edit_12_actor: String = connection
+            .query_row(
+                "SELECT actor_kind FROM curation_decision WHERE id = ?1",
+                [edit_12_id],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let withdraw_12_actor: String = connection
+            .query_row(
+                "SELECT actor_kind FROM curation_decision WHERE withdraws_id = ?1",
+                [edit_12_id],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let withdraw_12_session: [u8; 16] = connection
+            .query_row(
+                "SELECT actor_session_uuid FROM curation_decision WHERE withdraws_id = ?1",
+                [edit_12_id],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(edit_12_actor, "person");
+        assert_eq!(
+            (withdraw_12_actor.as_str(), withdraw_12_session),
+            ("agent", [0x6b; 16])
+        );
+
+        // Composite FK rejects cross-kind successor (artist -> recording).
+        let cross_kind = connection.execute(
+            "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             VALUES (9, 'artist', 10, 9)",
+            [],
+        );
+        assert!(cross_kind.is_err());
+
+        // `curation_decision` CHECK constraints, unique withdrawal, and triggers.
+        let withdraw_id: i64 = connection
+            .query_row(
+                "SELECT id FROM curation_decision WHERE kind = 'withdraw' LIMIT 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let already_withdrawn: i64 = connection
+            .query_row(
+                "SELECT withdraws_id FROM curation_decision WHERE id = ?1",
+                [withdraw_id],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let non_withdraw_id: i64 = connection
+            .query_row(
+                "SELECT id FROM curation_decision WHERE kind = 'alias' LIMIT 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+
+        for invalid in [
+            // actor origin without actor_kind
+            "INSERT INTO curation_decision
+               (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+             VALUES (randomblob(16), 'alias', 'actor', NULL, '{}', 1, 9)"
+                .to_owned(),
+            // resolver origin with actor_kind
+            "INSERT INTO curation_decision
+               (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+             VALUES (randomblob(16), 'alias', 'resolver', 'person', '{}', 1, 9)"
+                .to_owned(),
+            // rule origin with actor_session_uuid
+            "INSERT INTO curation_decision
+               (public_uuid, kind, decision_origin, actor_kind, actor_session_uuid,
+                record, decided_at_ms, rev)
+             VALUES (randomblob(16), 'alias', 'rule', NULL, randomblob(16), '{}', 1, 9)"
+                .to_owned(),
+            // withdraw without withdraws_id
+            "INSERT INTO curation_decision
+               (public_uuid, kind, decision_origin, actor_kind, record,
+                withdraws_id, decided_at_ms, rev)
+             VALUES (randomblob(16), 'withdraw', 'actor', 'person', '{}', NULL, 1, 9)"
+                .to_owned(),
+            // non-withdraw with withdraws_id
+            format!(
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record,
+                    withdraws_id, decided_at_ms, rev)
+                 VALUES
+                   (randomblob(16), 'alias', 'actor', 'person', '{{}}', {non_withdraw_id}, 1, 9)"
+            ),
+            // double-withdraw
+            format!(
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record,
+                    withdraws_id, decided_at_ms, rev)
+                 VALUES
+                   (randomblob(16), 'withdraw', 'actor', 'person', '{{}}',
+                    {already_withdrawn}, 1, 9)"
+            ),
+            // withdrawing a withdraw
+            format!(
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record,
+                    withdraws_id, decided_at_ms, rev)
+                 VALUES
+                   (randomblob(16), 'withdraw', 'actor', 'person', '{{}}', {withdraw_id}, 1, 9)"
+            ),
+        ] {
+            let res = connection.execute(&invalid, []);
+            assert!(res.is_err(), "expected CHECK/trigger failure: {invalid}");
+        }
+
+        // Immutability triggers under PRAGMA recursive_triggers = ON.
+        connection
+            .execute_batch("PRAGMA recursive_triggers = ON")
+            .unwrap();
+        let origin_entity: i64 = connection
+            .query_row(
+                "SELECT entity_id FROM entity_origin_memory LIMIT 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        for forbidden in [
+            "UPDATE entity SET rev = 99 WHERE id = 9".to_owned(),
+            "DELETE FROM entity WHERE id = 9".to_owned(),
+            "INSERT OR REPLACE INTO entity SELECT * FROM entity WHERE id = 9".to_owned(),
+            format!("UPDATE entity_origin_memory SET rev = 99 WHERE entity_id = {origin_entity}"),
+            format!("DELETE FROM entity_origin_memory WHERE entity_id = {origin_entity}"),
+            format!(
+                "INSERT OR REPLACE INTO entity_origin_memory
+                 SELECT * FROM entity_origin_memory WHERE entity_id = {origin_entity} LIMIT 1"
+            ),
+            format!("UPDATE curation_decision SET rev = 99 WHERE id = {non_withdraw_id}"),
+            format!("DELETE FROM curation_decision WHERE id = {non_withdraw_id}"),
+            format!(
+                "INSERT OR REPLACE INTO curation_decision
+                 SELECT * FROM curation_decision WHERE id = {non_withdraw_id}"
+            ),
+        ] {
+            let res = connection.execute(&forbidden, []);
+            assert!(res.is_err(), "expected immutability trigger: {forbidden}");
+        }
+    }
+
+    #[test]
+    fn migration_15_refuses_nonzero_ordinal_metadata_edit() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        at_schema_nine(&mut connection);
+        run(&mut connection, &LIBRARY[..14], &FixedClock::at(2_000)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO metadata_edit
+                   (entity_kind, entity_id, field, value, ordinal, actor_kind, edited_at_ms, rev)
+                 VALUES ('recording', 1, 'genre', 'Post-Rock', 1, 'person', 1794776470000, 7)",
+                [],
+            )
+            .unwrap();
+        assert!(run(&mut connection, LIBRARY, &FixedClock::at(3_000)).is_err());
+        let version: i64 = connection
+            .query_row(
+                "SELECT max(version) FROM schema_migration",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(version, 14);
     }
 }

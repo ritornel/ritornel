@@ -13,6 +13,7 @@ use ritornel_contract::{
     ProposalCandidate, ProposalChange, ProposalEvidence, ProposalList,
 };
 use ritornel_domain::Policy;
+use ritornel_domain::key::{LookupReplyKey, SourceItemKey};
 use ritornel_domain::propose::{DiscLayout, FolderDiscs, PROPOSER_VERSION, ReplyRelease, propose};
 use ritornel_domain::values::{self, Value};
 use rusqlite::{Connection, OptionalExtension};
@@ -44,7 +45,7 @@ impl StoredValue {
     /// The value, when its field and origin are ones this build knows.
     pub(crate) fn value(&self) -> Option<Value> {
         Some(Value {
-            item: self.item,
+            item: SourceItemKey::from_raw(self.item),
             field: values::field(&self.field)?,
             ordinal: self.ordinal,
             value: self.value.clone(),
@@ -58,9 +59,9 @@ impl StoredValue {
 /// together.
 pub(crate) fn disagree(said: &[Vec<Value>]) -> bool {
     type Said<'a> = Vec<(u32, &'a Option<String>)>;
-    let mut given: HashMap<(i64, &str), Said<'_>> = HashMap::new();
+    let mut given: HashMap<(SourceItemKey, &str), Said<'_>> = HashMap::new();
     for one in said {
-        let mut fields: std::collections::BTreeMap<(i64, &str), Said<'_>> =
+        let mut fields: std::collections::BTreeMap<(SourceItemKey, &str), Said<'_>> =
             std::collections::BTreeMap::new();
         for value in one {
             fields
@@ -171,7 +172,7 @@ pub(crate) fn current_releases(
         } else {
             credit_text(&all("album_artist"), &all("album_artist_join"))
         };
-        let reply = reply_of.get(&key).copied().unwrap_or_default();
+        let reply = LookupReplyKey::from_raw(reply_of.get(&key).copied().unwrap_or_default());
         replies.entry(key).or_default().push(ReplyRelease {
             reply,
             release,
@@ -273,7 +274,7 @@ pub(crate) fn derive_proposals(write: &Write<'_>) -> Result<(), Error> {
                     .get(id)
                     .into_iter()
                     .flatten()
-                    .map(|(_, item)| *item)
+                    .map(|(_, item)| SourceItemKey::from_raw(*item))
                     .collect(),
                 positions: placed
                     .remove(id)
@@ -287,10 +288,15 @@ pub(crate) fn derive_proposals(write: &Write<'_>) -> Result<(), Error> {
         .into_iter()
         .map(|(folder, layouts)| FolderDiscs { folder, layouts })
         .collect();
-    let public_ids: HashMap<i64, [u8; 16]> = rows(
+    let public_ids: HashMap<SourceItemKey, [u8; 16]> = rows(
         connection,
         "SELECT id, public_id FROM source_item WHERE item_kind = 'file'",
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, [u8; 16]>(1)?)),
+        |row| {
+            Ok((
+                SourceItemKey::from_raw(row.get(0)?),
+                row.get::<_, [u8; 16]>(1)?,
+            ))
+        },
     )?
     .into_iter()
     .collect();
@@ -360,7 +366,7 @@ pub(crate) fn derive_proposals(write: &Write<'_>) -> Result<(), Error> {
             .execute((
                 proposal.id,
                 proposal.kind,
-                proposal.anchor,
+                proposal.anchor.raw(),
                 group_id,
                 source.parse::<i64>().unwrap_or_default(),
                 folder,
@@ -372,7 +378,7 @@ pub(crate) fn derive_proposals(write: &Write<'_>) -> Result<(), Error> {
         for item in &proposal.items {
             connection
                 .prepare_cached("INSERT INTO proposal_item (proposal_id, source_item_id, rev) VALUES (?1, ?2, ?3)")?
-                .execute((row, item, rev))?;
+                .execute((row, item.raw(), rev))?;
         }
         // Each reply once, whatever layouts of its disc came with it.
         let mut kept = HashSet::new();
@@ -385,14 +391,14 @@ pub(crate) fn derive_proposals(write: &Write<'_>) -> Result<(), Error> {
                     "INSERT INTO proposal_evidence (proposal_id, role, disc_id, lookup_response_id, rev)
                      VALUES (?1, 'rests_on', ?2, ?3, ?4)",
                 )?
-                .execute((row, &rest.disc_id, rest.reply, rev))?;
+                .execute((row, &rest.disc_id, rest.reply.raw(), rev))?;
         }
         for (ordinal, candidate) in (0..).zip(&proposal.candidates) {
             let stored: Vec<StoredValue> = candidate
                 .values
                 .iter()
                 .map(|value| StoredValue {
-                    item: value.item,
+                    item: value.item.raw(),
                     field: value.field.to_owned(),
                     ordinal: value.ordinal,
                     value: value.value.clone(),
@@ -770,7 +776,7 @@ impl LibraryStore {
             let mut each: Vec<Vec<Value>> = Vec::new();
             // What each choice would put together: its files, the first
             // disc it joins them onto, and its album.
-            let mut joining: Vec<(Vec<i64>, Vec<i64>, String)> = Vec::new();
+            let mut joining: Vec<(Vec<SourceItemKey>, Vec<SourceItemKey>, String)> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for choice in &choices {
                 if !seen.insert(choice.proposal_id) {
@@ -798,17 +804,17 @@ impl LibraryStore {
                     .optional()?;
                 let (json, onto, release_group) =
                     found.ok_or(Error::NotFound("no such candidate"))?;
-                let items: Vec<i64> = connection
+                let items: Vec<SourceItemKey> = connection
                     .prepare_cached(
                         "SELECT source_item_id FROM proposal_item WHERE proposal_id = ?1",
                     )?
-                    .query_map([row], |row| row.get(0))?
+                    .query_map([row], |row| Ok(SourceItemKey::from_raw(row.get(0)?)))?
                     .collect::<Result<_, _>>()?;
-                joining.push((
-                    items,
-                    serde_json::from_str::<Vec<i64>>(&onto)?,
-                    release_group,
-                ));
+                let onto_items: Vec<SourceItemKey> = serde_json::from_str::<Vec<i64>>(&onto)?
+                    .into_iter()
+                    .map(SourceItemKey::from_raw)
+                    .collect();
+                joining.push((items, onto_items, release_group));
                 let stored: Vec<StoredValue> = serde_json::from_str(&json)?;
                 each.push(stored.iter().filter_map(StoredValue::value).collect());
             }
@@ -834,7 +840,7 @@ impl LibraryStore {
             let shown = values::preview(&library, &chosen, &joins, &Policy::current());
             let shape = album_shape;
             let paths = paths(connection)?;
-            let facts: HashMap<i64, &ritornel_domain::Facts> = library
+            let facts: HashMap<SourceItemKey, &ritornel_domain::Facts> = library
                 .items
                 .iter()
                 .map(|item| (item.id, &item.facts))
@@ -854,7 +860,7 @@ impl LibraryStore {
                             .and_then(|facts| now_of(facts, value.field, value.ordinal));
                         file_value(
                             &paths,
-                            value.item,
+                            value.item.raw(),
                             value.field.to_owned(),
                             value.ordinal,
                             value.value,
@@ -875,81 +881,55 @@ impl LibraryStore {
         let answers = answers.to_vec();
         let rehearsed = self.rehearse(move |write| {
             let connection = write.connection();
-            // The revision before the rehearsal's, which is rolled back.
             let library_revision = unsigned(write.rev() - 1);
-            let asked = crate::answer_store::asked_to_undo(connection, &answers)?;
-            let all = crate::answer_store::with_dependents(connection, &asked)?;
-            // What the answers said, and every file they are about: those
-            // they gave values or a no, and those they moved.
-            let mut said: Vec<(i64, String, u32)> = Vec::new();
-            let mut touched: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-            for answer in &all {
-                said.extend(
-                    connection
-                        .prepare_cached(
-                            "SELECT source_item_id, field, ordinal FROM answer_value
-                             WHERE answer_id = ?1 AND withdrawn_by_answer_id IS NULL",
-                        )?
-                        .query_map([answer], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
-                touched.extend(
-                    connection
-                        .prepare_cached(
-                            "SELECT ri.source_item_id FROM answer_rule_item ri
-                             JOIN answer_rule r ON r.id = ri.rule_id WHERE r.answer_id = ?1",
-                        )?
-                        .query_map([answer], |row| row.get::<_, i64>(0))?
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
-                let before: String = connection.query_row(
-                    "SELECT before_json FROM answer WHERE id = ?1",
-                    [answer],
-                    |row| row.get(0),
-                )?;
-                let before: serde_json::Value = serde_json::from_str(&before)?;
-                touched.extend(
-                    before
-                        .get("items")
-                        .and_then(serde_json::Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|was| was.get("item")?.as_i64()),
-                );
-            }
-            touched.extend(said.iter().map(|(item, _, _)| *item));
-            let mut undoes = Vec::new();
-            for answer in &all {
-                let public: [u8; 16] = connection.query_row(
-                    "SELECT public_id FROM answer WHERE id = ?1",
-                    [answer],
-                    |row| row.get(0),
-                )?;
-                undoes.push(Id::from_bytes(public));
-            }
+            let asked = crate::curation_store::asked_to_undo(connection, &answers)?;
+            let all = crate::curation_store::with_dependents(connection, &asked)?;
+            let (said, mut touched, undoes) =
+                crate::curation_store::undo_preview_items(connection, &all)?;
             let (now, _) = load_in(connection)?;
             let request = crate::WriteRequest {
                 method: "corrections.preview",
                 command: None,
                 client: None,
             };
-            crate::answer_store::undo_in(write, &request, &answers)?;
+            crate::curation_store::undo_in(write, &request, &answers)?;
             let (after, _) = load_in(connection)?;
+            // Include any file whose recording, appearance, release, or group moved.
+            let pos = |lib: &ritornel_domain::library::Library,
+                       item: &ritornel_domain::library::Item| {
+                let cur = item.current?;
+                let rel = cur
+                    .appearance
+                    .and_then(|app| lib.appearances.get(&app))
+                    .and_then(|(_, rel)| *rel);
+                let grp = rel.and_then(|r| lib.releases.get(&r)).map(|r| r.group);
+                Some((cur.recording, cur.appearance, rel, grp))
+            };
+            let now_pos: HashMap<SourceItemKey, _> =
+                now.items.iter().map(|i| (i.id, pos(&now, i))).collect();
+            for item in &after.items {
+                if now_pos.get(&item.id).copied().flatten() != pos(&after, item) {
+                    touched.insert(item.id.raw());
+                }
+            }
             let paths = paths_of(connection, touched.iter().copied())?;
             Ok((library_revision, said, touched, undoes, now, after, paths))
         })?;
-        // Worked out once the rehearsal is rolled back, so the writer is
-        // held no longer than the undo itself takes.
         let (library_revision, said, touched, undoes, now, after, paths) = rehearsed;
-        let shown = values::preview_between(&now, &after, &touched, &Policy::current());
+        let touched_keys: std::collections::BTreeSet<SourceItemKey> = touched
+            .iter()
+            .copied()
+            .map(SourceItemKey::from_raw)
+            .collect();
+        let shown = values::preview_between(&now, &after, &touched_keys, &Policy::current());
         let shape = album_shape;
         let facts_of =
             |library: &ritornel_domain::library::Library| -> HashMap<i64, ritornel_domain::Facts> {
                 library
                     .items
                     .iter()
-                    .filter(|item| touched.contains(&item.id))
-                    .map(|item| (item.id, item.facts.clone()))
+                    .filter(|item| touched.contains(&item.id.raw()))
+                    .map(|item| (item.id.raw(), item.facts.clone()))
                     .collect()
             };
         let (facts_now, facts_after) = (facts_of(&now), facts_of(&after));

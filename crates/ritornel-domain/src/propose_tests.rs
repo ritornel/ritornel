@@ -2,16 +2,25 @@
 
 use super::*;
 use crate::Facts;
+use crate::key::{AudioAssetKey, LookupReplyKey, SourceItemKey};
 use crate::library::Item;
 use crate::values::{AlbumShape, preview};
 
 const GROUP: &str = "00000000-0000-4000-8000-0000000000b1";
 
+fn ik(id: i64) -> SourceItemKey {
+    SourceItemKey::from_raw(id)
+}
+
+fn iks(ids: &[i64]) -> Vec<SourceItemKey> {
+    ids.iter().copied().map(ik).collect()
+}
+
 fn file(id: i64, folder: &str, album: &str, track: i64, title: &str) -> Item {
     Item {
-        id,
+        id: ik(id),
         folder: format!("1/{folder}"),
-        audio: Some(id),
+        audio: Some(AudioAssetKey::from_raw(id)),
         lossless: true,
         retired: false,
         first_seen_ms: id,
@@ -27,8 +36,6 @@ fn file(id: i64, folder: &str, album: &str, track: i64, title: &str) -> Item {
         },
         held: Vec::new(),
         current: None,
-        prior: None,
-        prior_recording: None,
     }
 }
 
@@ -67,7 +74,7 @@ fn library() -> Library {
 
 fn release(id: &str, position: u32) -> ReplyRelease {
     ReplyRelease {
-        reply: 1,
+        reply: LookupReplyKey::from_raw(1),
         release: id.to_owned(),
         group: GROUP.to_owned(),
         group_title: Some("Tin Weather".to_owned()),
@@ -90,7 +97,7 @@ fn discs() -> Vec<FolderDiscs> {
                 disc_id: "main".to_owned(),
                 provisional: false,
                 found: String::new(),
-                items: vec![1, 2, 3],
+                items: iks(&[1, 2, 3]),
                 positions: vec![1, 2, 3],
             }],
         },
@@ -100,7 +107,7 @@ fn discs() -> Vec<FolderDiscs> {
                 disc_id: "bonus".to_owned(),
                 provisional: false,
                 found: String::new(),
-                items: vec![4, 5],
+                items: iks(&[4, 5]),
                 positions: vec![1, 2],
             }],
         },
@@ -125,15 +132,15 @@ fn albums(proposals: Vec<Proposal>) -> Vec<Proposal> {
         .collect()
 }
 
-fn ids() -> HashMap<i64, [u8; 16]> {
-    (1..=5).map(|id| (id, [id as u8; 16])).collect()
+fn ids() -> HashMap<SourceItemKey, [u8; 16]> {
+    (1..=5).map(|id| (ik(id), [id as u8; 16])).collect()
 }
 
 fn values_of(candidate: &Candidate, item: i64) -> Vec<(&'static str, &str)> {
     candidate
         .values
         .iter()
-        .filter(|value| value.item == item)
+        .filter(|value| value.item == ik(item))
         .map(|value| (value.field, value.value.as_deref().unwrap_or("")))
         .collect()
 }
@@ -149,9 +156,9 @@ fn each_disc_is_proposed_as_the_album_and_the_bonus_disc_joins_the_first() {
     ));
     assert_eq!(proposals.len(), 2);
     let (main, bonus) = (&proposals[0], &proposals[1]);
-    assert_eq!((main.anchor, bonus.anchor), (1, 4));
-    assert_eq!((main.group, bonus.group), (1, 1), "one group");
-    assert_eq!(main.items, [1, 2, 3]);
+    assert_eq!((main.anchor, bonus.anchor), (ik(1), ik(4)));
+    assert_eq!((main.group, bonus.group), (ik(1), ik(1)), "one group");
+    assert_eq!(main.items, iks(&[1, 2, 3]));
     // The bonus disc's own evidence, and the main disc's its join rests on.
     let rests: Vec<&str> = bonus
         .rests_on
@@ -160,7 +167,7 @@ fn each_disc_is_proposed_as_the_album_and_the_bonus_disc_joins_the_first() {
         .collect();
     assert_eq!(rests, ["bonus", "main"]);
     // The bonus disc is joined onto the main disc, the album's first.
-    assert_eq!(bonus.candidates[0].onto, [1, 2, 3]);
+    assert_eq!(bonus.candidates[0].onto, iks(&[1, 2, 3]));
     assert!(main.candidates[0].onto.is_empty());
     let candidate = &bonus.candidates[0];
     assert_eq!(candidate.release_group, GROUP);
@@ -300,7 +307,7 @@ fn a_value_holds_its_disc_number_and_title_against_the_disc_rules() {
         item.facts.album = Some("Tin Weather (Disc 2)".to_owned());
     }
     let values = vec![Value {
-        item: 1,
+        item: ik(1),
         field: "album",
         ordinal: 0,
         value: Some("Tin Weather (Disc 2)".to_owned()),
@@ -328,14 +335,14 @@ fn two_discs_in_one_folder_are_two_proposals_and_a_log_that_fits_no_file_joins_n
                 disc_id: "main".to_owned(),
                 provisional: false,
                 found: String::new(),
-                items: vec![1, 2, 3],
+                items: iks(&[1, 2, 3]),
                 positions: vec![1, 2, 3],
             },
             DiscLayout {
                 disc_id: "bonus".to_owned(),
                 provisional: false,
                 found: String::new(),
-                items: vec![4, 5],
+                items: iks(&[4, 5]),
                 positions: vec![1, 2],
             },
             // A log of some other disc, whose lengths fit none of these.
@@ -366,7 +373,7 @@ fn two_discs_in_one_folder_are_two_proposals_and_a_log_that_fits_no_file_joins_n
     assert_eq!(proposals.len(), 2);
     assert_eq!(
         (proposals[0].items.as_slice(), proposals[1].items.as_slice()),
-        (&[1, 2, 3][..], &[4, 5][..])
+        (iks(&[1, 2, 3]).as_slice(), iks(&[4, 5]).as_slice())
     );
     for proposal in &proposals {
         assert!(
@@ -421,7 +428,7 @@ fn a_join_takes_the_first_discs_whole_credit_and_clears_ids_it_lacks() {
     let cleared: Vec<&Value> = bonus
         .values
         .iter()
-        .filter(|value| value.item == 4 && value.field == "mb_album_artist")
+        .filter(|value| value.item == ik(4) && value.field == "mb_album_artist")
         .collect();
     assert_eq!(cleared.len(), 1);
     assert_eq!(cleared[0].value, None);
@@ -475,7 +482,7 @@ fn a_disc_answered_alone_is_proposed_for_no_more_and_the_other_still_joins_it() 
         &crate::Policy::current(),
     ));
     assert_eq!(proposals.len(), 1);
-    assert_eq!(proposals[0].anchor, 4);
+    assert_eq!(proposals[0].anchor, ik(4));
     let candidate = &proposals[0].candidates[0];
     assert_eq!(
         values_of(candidate, 4),
@@ -503,7 +510,7 @@ fn a_disc_with_one_file_answered_is_proposed_for_the_others() {
     let one: Vec<Value> = first[1].candidates[0]
         .values
         .iter()
-        .filter(|value| value.item == 4)
+        .filter(|value| value.item == ik(4))
         .cloned()
         .collect();
     crate::values::apply(&mut library, &one);
@@ -518,7 +525,7 @@ fn a_disc_with_one_file_answered_is_proposed_for_the_others() {
         .iter()
         .find(|proposal| proposal.folder.ends_with("Bonus"))
         .unwrap();
-    assert_eq!(bonus.items, [5]);
+    assert_eq!(bonus.items, [ik(5)]);
 }
 
 #[test]
@@ -530,7 +537,7 @@ fn a_disc_answered_as_another_album_is_not_joined_to_this_one() {
         crate::values::apply(
             &mut library,
             &[Value {
-                item: id,
+                item: ik(id),
                 field: "mb_release_group",
                 ordinal: 0,
                 value: Some("00000000-0000-4000-8000-0000000000b9".to_owned()),
@@ -599,7 +606,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
     let values: Vec<Value> = [1, 2, 3, 11, 12, 13]
         .into_iter()
         .map(|item| Value {
-            item,
+            item: ik(item),
             field: "mb_release_group",
             ordinal: 0,
             value: Some(GROUP.to_owned()),
@@ -614,7 +621,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
     let undone: Vec<Value> = [11, 12, 13]
         .into_iter()
         .map(|item| Value {
-            item,
+            item: ik(item),
             field: "mb_release_group",
             ordinal: 0,
             value: None,
@@ -629,7 +636,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
 fn a_disc_whose_files_name_no_album_and_no_artist_is_not_proposed_for() {
     // Files with no album title but an artist take the album's title.
     let mut library = library();
-    for item in library.items.iter_mut().filter(|item| item.id >= 4) {
+    for item in library.items.iter_mut().filter(|item| item.id >= ik(4)) {
         item.facts.album = None;
     }
     let proposals = albums(propose(
@@ -642,7 +649,7 @@ fn a_disc_whose_files_name_no_album_and_no_artist_is_not_proposed_for() {
     assert_eq!(proposals.len(), 2);
     // One that names no artist either would show under none: its disc
     // gets no proposal, and the other disc is proposed for alone.
-    for item in library.items.iter_mut().filter(|item| item.id == 5) {
+    for item in library.items.iter_mut().filter(|item| item.id == ik(5)) {
         item.facts.artist.clear();
         item.facts.album_artist.clear();
     }
@@ -654,7 +661,7 @@ fn a_disc_whose_files_name_no_album_and_no_artist_is_not_proposed_for() {
         &crate::Policy::current(),
     ));
     assert_eq!(proposals.len(), 1);
-    assert_eq!(proposals[0].items, [1, 2, 3]);
+    assert_eq!(proposals[0].items, iks(&[1, 2, 3]));
     assert!(proposals[0].candidates[0].onto.is_empty());
 }
 
@@ -665,10 +672,11 @@ fn answering_the_second_disc_alone_keeps_the_release_the_disc_rules_joined() {
     let mut library = library();
     library.items.truncate(5);
     for item in &mut library.items {
-        let disc = if item.id <= 3 { 1 } else { 2 };
+        let raw = item.id.raw();
+        let disc = if raw <= 3 { 1 } else { 2 };
         item.folder = format!("1/Moss Arcade/White Field Disk {disc}");
         item.facts.album = Some(format!("White Field Disk {disc} [Half-Speed]"));
-        item.facts.track = Some(if item.id <= 3 { item.id } else { item.id - 3 });
+        item.facts.track = Some(if raw <= 3 { raw } else { raw - 3 });
     }
     let discs = vec![
         FolderDiscs {
@@ -677,7 +685,7 @@ fn answering_the_second_disc_alone_keeps_the_release_the_disc_rules_joined() {
                 disc_id: "unknown".to_owned(),
                 provisional: false,
                 found: String::new(),
-                items: vec![1, 2, 3],
+                items: iks(&[1, 2, 3]),
                 positions: vec![1, 2, 3],
             }],
         },
@@ -687,7 +695,7 @@ fn answering_the_second_disc_alone_keeps_the_release_the_disc_rules_joined() {
                 disc_id: "bonus".to_owned(),
                 provisional: false,
                 found: String::new(),
-                items: vec![4, 5],
+                items: iks(&[4, 5]),
                 positions: vec![1, 2],
             }],
         },
@@ -735,8 +743,8 @@ fn the_two_discs_are_proposed_as_the_one_release_that_holds_both() {
     let editions = editions_of(all.clone());
     assert_eq!(editions.len(), 1);
     let edition = &editions[0];
-    assert_eq!(edition.items, [1, 2, 3, 4, 5]);
-    assert_eq!(edition.group, 1, "in the album's group");
+    assert_eq!(edition.items, iks(&[1, 2, 3, 4, 5]));
+    assert_eq!(edition.group, ik(1), "in the album's group");
     // Only the deluxe release holds the bonus disc.
     assert_eq!(edition.candidates.len(), 1);
     let candidate = &edition.candidates[0];
@@ -817,12 +825,12 @@ fn an_edition_several_releases_hold_alike_has_each_and_copies_of_one_disc_have_n
             disc_id: "main".to_owned(),
             provisional: false,
             found: String::new(),
-            items: vec![6, 7, 8],
+            items: iks(&[6, 7, 8]),
             positions: vec![1, 2, 3],
         }],
     });
     let mut ids = ids();
-    ids.extend((6..=8).map(|id| (id, [id as u8; 16])));
+    ids.extend((6..=8).map(|id| (ik(id), [id as u8; 16])));
     assert!(
         editions_of(propose(
             &library,
@@ -883,7 +891,7 @@ fn a_disc_whose_layouts_place_a_file_at_two_tracks_is_in_no_edition() {
         disc_id: "bonus-image".to_owned(),
         provisional: false,
         found: String::new(),
-        items: vec![4, 5],
+        items: iks(&[4, 5]),
         positions: vec![0, 2],
     });
     assert!(
@@ -901,7 +909,7 @@ fn a_disc_whose_layouts_place_a_file_at_two_tracks_is_in_no_edition() {
         disc_id: "bonus-other".to_owned(),
         provisional: false,
         found: String::new(),
-        items: vec![4, 5],
+        items: iks(&[4, 5]),
         positions: vec![2, 1],
     });
     // Whether or not the other layout has been looked up.
@@ -926,7 +934,7 @@ fn an_edition_for_a_disc_added_later_puts_it_with_those_answered_before() {
     // The main disc already said to be the deluxe release: the bonus
     // disc's edition is about its files, and puts them with the main's.
     let mut library = library();
-    for item in library.items.iter_mut().filter(|item| item.id <= 3) {
+    for item in library.items.iter_mut().filter(|item| item.id <= ik(3)) {
         item.facts.release_mbid = Some("deluxe".to_owned());
         item.held.push("mb_release");
     }
@@ -938,8 +946,8 @@ fn an_edition_for_a_disc_added_later_puts_it_with_those_answered_before() {
         &crate::Policy::current(),
     ));
     assert_eq!(editions.len(), 1);
-    assert_eq!(editions[0].items, [4, 5]);
-    assert_eq!(editions[0].candidates[0].onto, [1, 2, 3]);
+    assert_eq!(editions[0].items, iks(&[4, 5]));
+    assert_eq!(editions[0].candidates[0].onto, iks(&[1, 2, 3]));
 }
 
 #[test]
@@ -957,21 +965,21 @@ fn a_no_is_heard_a_candidate_declined_stops_and_discs_kept_apart_are_not_joined(
     };
     // Not this album for the bonus disc: it is offered none.
     let all = propose_with(crate::library::Noes {
-        not_candidate: vec![(GROUP.to_owned(), vec![4, 5])],
+        not_candidate: vec![(GROUP.to_owned(), iks(&[4, 5]))],
         ..Default::default()
     });
-    let bonus = all.iter().find(|proposal| proposal.anchor == 4);
+    let bonus = all.iter().find(|proposal| proposal.anchor == ik(4));
     assert!(bonus.is_none_or(|bonus| bonus.candidates.is_empty()));
     // Stop asking about the main disc: no proposal is about it.
     let all = propose_with(crate::library::Noes {
-        stop_asking: vec![(None, vec![1, 2, 3])],
+        stop_asking: vec![(None, iks(&[1, 2, 3]))],
         ..Default::default()
     });
-    assert!(all.iter().all(|proposal| !proposal.items.contains(&1)));
+    assert!(all.iter().all(|proposal| !proposal.items.contains(&ik(1))));
     // The two discs kept apart: each is the album alone, not joined, and
     // they are no one release.
     let all = propose_with(crate::library::Noes {
-        apart: vec![(vec![1, 2, 3], vec![4, 5])],
+        apart: vec![(iks(&[1, 2, 3]), iks(&[4, 5]))],
         ..Default::default()
     });
     assert!(editions_of(all.clone()).is_empty());
@@ -992,7 +1000,7 @@ fn a_disc_added_later_is_offered_only_the_release_those_answered_before_are() {
         vec![release("deluxe", 1), release("japan", 1)],
     );
     let mut library = library();
-    for item in library.items.iter_mut().filter(|item| item.id <= 3) {
+    for item in library.items.iter_mut().filter(|item| item.id <= ik(3)) {
         item.facts.release_mbid = Some("japan".to_owned());
         item.held.push("mb_release");
     }
@@ -1063,11 +1071,11 @@ fn a_second_copy_of_an_edition_answered_before_is_proposed_as_a_release_of_its_o
     }
     let mut discs = discs();
     for (folder, disc_id, items) in [
-        ("1/Moss Arcade/Tin Weather (copy)", "main", vec![6, 7, 8]),
+        ("1/Moss Arcade/Tin Weather (copy)", "main", iks(&[6, 7, 8])),
         (
             "1/Moss Arcade/Tin Weather Bonus (copy)",
             "bonus",
-            vec![9, 10],
+            iks(&[9, 10]),
         ),
     ] {
         let positions = (1..=items.len() as u32).collect();
@@ -1083,7 +1091,7 @@ fn a_second_copy_of_an_edition_answered_before_is_proposed_as_a_release_of_its_o
         });
     }
     let mut ids = ids();
-    ids.extend((6..=10).map(|id| (id, [id as u8; 16])));
+    ids.extend((6..=10).map(|id| (ik(id), [id as u8; 16])));
     let editions = editions_of(propose(
         &library,
         &discs,
@@ -1092,7 +1100,7 @@ fn a_second_copy_of_an_edition_answered_before_is_proposed_as_a_release_of_its_o
         &crate::Policy::current(),
     ));
     assert_eq!(editions.len(), 1);
-    assert_eq!(editions[0].items, [6, 7, 8, 9, 10]);
+    assert_eq!(editions[0].items, iks(&[6, 7, 8, 9, 10]));
     let candidate = &editions[0].candidates[0];
     assert_eq!(candidate.release.as_deref(), Some("deluxe"));
     assert!(candidate.onto.is_empty(), "not put with the first copy");
@@ -1102,7 +1110,7 @@ fn a_second_copy_of_an_edition_answered_before_is_proposed_as_a_release_of_its_o
 fn a_stop_on_an_edition_leaves_the_album_proposals_and_one_on_an_album_stops_both() {
     let propose_with = |kind: &str| {
         let mut library = library();
-        library.noes.stop_asking = vec![(Some(kind.to_owned()), vec![1, 2, 3, 4, 5])];
+        library.noes.stop_asking = vec![(Some(kind.to_owned()), iks(&[1, 2, 3, 4, 5]))];
         let kinds: Vec<&str> = propose(
             &library,
             &discs(),
@@ -1124,9 +1132,9 @@ fn a_stop_on_an_edition_leaves_the_album_proposals_and_one_on_an_album_stops_bot
 fn with_copies(
     said: &str,
     copies: &[(&str, &str, usize)],
-) -> (Library, Vec<FolderDiscs>, HashMap<i64, [u8; 16]>) {
+) -> (Library, Vec<FolderDiscs>, HashMap<SourceItemKey, [u8; 16]>) {
     let mut library = library();
-    library.items.retain(|item| item.id <= 3);
+    library.items.retain(|item| item.id <= ik(3));
     for item in &mut library.items {
         item.facts.release_mbid = Some(said.to_owned());
         item.held.push("mb_release");
@@ -1136,22 +1144,22 @@ fn with_copies(
     let mut ids = ids();
     let mut next = 6;
     for (folder, disc_id, files) in copies {
-        let items: Vec<i64> = (next..next + *files as i64).collect();
+        let raw_items: Vec<i64> = (next..next + *files as i64).collect();
         next += *files as i64;
-        for (track, id) in (1..).zip(&items) {
+        for (track, id) in (1..).zip(&raw_items) {
             let mut copy = file(*id, folder, "Tin Weather", track, "Song");
             copy.first_seen_ms = 100 + id;
             library.items.push(copy);
-            ids.insert(*id, [*id as u8; 16]);
+            ids.insert(ik(*id), [*id as u8; 16]);
         }
-        let positions = (1..=items.len() as u32).collect();
+        let positions = (1..=raw_items.len() as u32).collect();
         discs.push(FolderDiscs {
             folder: format!("1/{folder}"),
             layouts: vec![DiscLayout {
                 disc_id: (*disc_id).to_owned(),
                 provisional: false,
                 found: String::new(),
-                items,
+                items: raw_items.into_iter().map(ik).collect(),
                 positions,
             }],
         });
@@ -1207,7 +1215,7 @@ fn a_lone_second_copy_of_a_disc_is_put_with_none_of_the_first_copy_s_discs() {
         );
         copy.first_seen_ms = 100 + id;
         library.items.push(copy);
-        ids.insert(id, [id as u8; 16]);
+        ids.insert(ik(id), [id as u8; 16]);
     }
     discs.push(FolderDiscs {
         folder: "1/Moss Arcade/Bonus Copy".to_owned(),
@@ -1215,7 +1223,7 @@ fn a_lone_second_copy_of_a_disc_is_put_with_none_of_the_first_copy_s_discs() {
             disc_id: "bonus".to_owned(),
             provisional: false,
             found: String::new(),
-            items: vec![6, 7],
+            items: iks(&[6, 7]),
             positions: vec![1, 2],
         }],
     });

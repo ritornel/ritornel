@@ -118,7 +118,7 @@ fn device_read_clock_ok(
     let log_clock = ritornel_domain::history::LogClock::parse(&read.log_clock)
         .unwrap_or(ritornel_domain::history::LogClock::Local);
     Ok(ritornel_domain::history::clock_agrees(
-        listener,
+        ritornel_domain::key::ListenerKey::from_raw(listener),
         log_clock,
         device_ms,
         host_ms,
@@ -1052,10 +1052,13 @@ impl LibraryStore {
                 .query_row(
                     &format!(
                         "SELECT {NAMES}, ta.public_id FROM track_appearance ta
-                         JOIN recording r ON r.id = (SELECT canonical_id FROM recording WHERE id = ta.recording_id)
+                         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+                         JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
                          {NAME_JOINS}
                          WHERE ta.id =
-                           (SELECT canonical_id FROM track_appearance WHERE public_id = ?1)"
+                           (SELECT coalesce(s.successor_id, x.id) FROM track_appearance x
+                            LEFT JOIN entity_successor s ON s.entity_id = x.id
+                            WHERE x.public_id = ?1)"
                     ),
                     [appearance.as_bytes()],
                     |row| {
@@ -1070,8 +1073,8 @@ impl LibraryStore {
                     },
                 )
                 .optional()?;
-            Ok(
-                found.and_then(|(title, artist, album, album_artist, track_number, appearance)| {
+            Ok(found.and_then(
+                |(title, artist, album, album_artist, track_number, appearance)| {
                     Some(Playing {
                         appearance,
                         artist: artist?,
@@ -1080,8 +1083,8 @@ impl LibraryStore {
                         album_artist,
                         track_number,
                     })
-                }),
-            )
+                },
+            ))
         })
     }
 

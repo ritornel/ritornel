@@ -494,8 +494,9 @@ fn a_row_that_has_gone_since_the_view_was_opened_is_gone_at_its_index() {
                     |row| row.get(0),
                 )?;
                 connection.execute(
-                    "UPDATE release SET redirect_to_id = ?1, canonical_id = ?1 WHERE release_group_id = ?2",
-                    (other, group),
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT id, 'release', ?1, ?3 FROM release WHERE release_group_id = ?2",
+                    (other, group, write.rev()),
                 )?;
                 let other: i64 = connection.query_row(
                     "SELECT min(id) FROM artist WHERE id <> ?1",
@@ -503,8 +504,9 @@ fn a_row_that_has_gone_since_the_view_was_opened_is_gone_at_its_index() {
                     |row| row.get(0),
                 )?;
                 connection.execute(
-                    "UPDATE artist SET redirect_to_id = ?1, canonical_id = ?1 WHERE id = ?2",
-                    (other, artist),
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?2, 'artist', ?1, ?3)",
+                    (other, artist, write.rev()),
                 )?;
                 let other: i64 = connection.query_row(
                     "SELECT min(id) FROM track_appearance WHERE id <> ?1",
@@ -512,8 +514,9 @@ fn a_row_that_has_gone_since_the_view_was_opened_is_gone_at_its_index() {
                     |row| row.get(0),
                 )?;
                 connection.execute(
-                    "UPDATE track_appearance SET redirect_to_id = ?1, canonical_id = ?1 WHERE id = ?2",
-                    (other, song),
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?2, 'track', ?1, ?3)",
+                    (other, song, write.rev()),
                 )?;
                 Ok(String::new())
             },
@@ -786,7 +789,8 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     // copy of the song, so the two releases are one.
     rig.put("Moss Arcade/Tin Weather/07.flac", "b.flac");
     rig.scan();
-    // The release no file reaches, and its song.
+    // The release no file reaches, and its song (now linked via derived
+    // entity_successor to the live album its file joined).
     let reached =
         "EXISTS (SELECT 1 FROM assignment a JOIN source_item si ON si.id = a.source_item_id
                     WHERE a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
@@ -795,7 +799,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
         "SELECT r.id, rg.public_id, ta.id FROM release r
          JOIN release_group rg ON rg.id = r.release_group_id
          JOIN track_appearance ta ON ta.release_id = r.id
-         WHERE r.redirect_to_id IS NULL AND ta.redirect_to_id IS NULL AND NOT {reached}"
+         WHERE NOT {reached}"
     ));
     let [release, group, song] = ghost.split('|').collect::<Vec<_>>()[..] else {
         panic!("{ghost}")
@@ -840,18 +844,11 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
         );
         assert!(found.songs.len() <= 1, "{typed}: {:?}", found.songs);
     }
-    let group: Vec<u8> = (0..group.len())
+    let group_bytes: Vec<u8> = (0..group.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(&group[at..at + 2], 16).unwrap())
         .collect();
-    let page = rig
-        .library
-        .album_page(ritornel_contract::AlbumRef::ReleaseGroup {
-            id: ritornel_contract::Id::from_bytes(group.try_into().unwrap()),
-        })
-        .unwrap();
-    // The record's own group has no other version: it has no page.
-    assert!(page.is_none(), "{page:#?}");
+    let group_id = ritornel_contract::Id::from_bytes(group_bytes.try_into().unwrap());
     // Nor do portraits come for its artist.
     let pictured = rig
         .library
@@ -859,8 +856,8 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
         .unwrap();
     assert_eq!(pictured, [Some("Moss Arcade".to_owned())]);
 
-    // Nor is it played: not from a view opened before, nor by its ID, nor
-    // as a record.
+    // The superseded row is not in any list view, while direct lookups by its
+    // old ID follow the derived entity_successor to the live album it joined.
     assert_eq!(rig.library.song_ids(&[song]).unwrap(), [None]);
     let id = rig.one(&format!(
         "SELECT public_id FROM track_appearance WHERE id = {song}"
@@ -870,7 +867,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
         .map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap())
         .collect();
     let id = ritornel_contract::Id::from_bytes(id.try_into().unwrap());
-    assert_eq!(rig.library.unknown_appearance(&[id]).unwrap(), Some(id));
+    assert_eq!(rig.library.unknown_appearance(&[id]).unwrap(), None);
     let public = rig.one(&format!(
         "SELECT public_id FROM release WHERE id = {release}"
     ));
@@ -880,12 +877,23 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
         .collect();
     let public = ritornel_contract::Id::from_bytes(public.try_into().unwrap());
     let tracks = rig.library.release_tracks(public).unwrap();
-    assert!(tracks.as_ref().is_some_and(Vec::is_empty), "{tracks:?}");
+    assert_eq!(tracks.as_ref().map(Vec::len), Some(1), "{tracks:?}");
     let page = rig
         .library
         .album_page(ritornel_contract::AlbumRef::Release { id: public })
         .unwrap();
-    assert!(page.is_none(), "{page:#?}");
+    assert_eq!(
+        page.as_ref().and_then(|p| p.tile.title.as_deref()),
+        Some("Tin Weather")
+    );
+    let page = rig
+        .library
+        .album_page(ritornel_contract::AlbumRef::ReleaseGroup { id: group_id })
+        .unwrap();
+    assert_eq!(
+        page.as_ref().and_then(|p| p.tile.title.as_deref()),
+        Some("Tin Weather")
+    );
 
     // A group set to show the release, beside one a file reaches, shows
     // and is found by the one a file reaches.
@@ -965,7 +973,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     for recording in &recordings {
         assert!(!recording.appearances.is_empty(), "{recording:?}");
         for appearance in &recording.appearances {
-            assert_ne!(appearance.appearance, song, "{recording:?}");
+            assert_ne!(appearance.appearance.raw(), song, "{recording:?}");
         }
     }
 }
@@ -1227,10 +1235,13 @@ fn a_song_no_file_reaches_any_more_keeps_its_record_in_no_list() {
          SELECT asg.source_item_id FROM assignment asg
          JOIN track_appearance ta ON ta.id = asg.appearance_id
          WHERE asg.superseded_at_ms IS NULL AND ta.public_id = ";
-    let merged = "UPDATE track_appearance
-         SET (redirect_to_id, canonical_id) =
-           (SELECT o.id, o.id FROM track_appearance o WHERE o.id <> track_appearance.id LIMIT 1)
-         WHERE id IN (SELECT id FROM track_appearance WHERE public_id = ";
+    let merged = "INSERT OR IGNORE INTO entity_successor (entity_id, kind, successor_id, rev)
+         SELECT ta.id, 'track',
+           (SELECT o.id FROM track_appearance o WHERE o.id <> ta.id
+              AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = o.id)
+            LIMIT 1), 1
+         FROM track_appearance ta
+         WHERE ta.id IN (SELECT id FROM track_appearance WHERE public_id = ";
     for (query, gone) in [
         (&rated, retired),
         (&played, retired),

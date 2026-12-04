@@ -144,6 +144,19 @@ struct Looked {
 }
 
 impl Rig {
+    fn appearance_id(&self, index: usize) -> i64 {
+        let public = self.appearances[index];
+        self.library
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT id FROM track_appearance WHERE public_id = ?1",
+                    [public.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
     fn sql(&self, sql: &str) {
         let sql = sql.to_owned();
         self.library
@@ -989,6 +1002,12 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     let tracks = |ids: &[usize]| Predicate::Tracks {
         appearance_ids: ids.iter().map(|n| at.appearances[*n]).collect(),
     };
+    let a = [
+        at.appearance_id(0),
+        at.appearance_id(1),
+        at.appearance_id(2),
+        at.appearance_id(3),
+    ];
     at.rule(
         1,
         "in_order",
@@ -997,7 +1016,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         by(SortKey::Album),
         "2",
     );
-    assert_eq!(at.wanted(), [[1], [2]]);
+    assert_eq!(at.wanted(), [[a[0]], [a[1]]]);
     at.rule(
         2,
         "always",
@@ -1014,7 +1033,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         only(tracks(&[1])),
         "NULL",
     );
-    assert_eq!(at.wanted(), [[4], [1]]);
+    assert_eq!(at.wanted(), [[a[3]], [a[0]]]);
     // A whole album, taken from by the rule that excludes one.
     at.sql("DELETE FROM sync_rule WHERE role <> 'exclude'");
     at.rule(
@@ -1025,7 +1044,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         by(SortKey::Artist),
         "1",
     );
-    assert_eq!(at.wanted(), [[1, 3, 4]]);
+    assert_eq!(at.wanted(), [[a[0], a[2], a[3]]]);
     // What its filter names now, not when it was saved.
     at.sql("DELETE FROM sync_rule");
     let rated = only(Predicate::RatedAtLeast { rating: 60 });
@@ -1083,11 +1102,12 @@ fn only_albums(predicate: Predicate) -> Query {
 #[test]
 fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size() {
     let at = rig();
+    let (a0, a1) = (at.appearance_id(0), at.appearance_id(1));
     at.want_everything();
     let inputs = at.inputs().unwrap();
     let file = |inputs: &SyncInputs, n: i64| inputs.tracks[&n].file.clone().unwrap();
     // A FLAC within the ceilings is sent as it is, at its own length.
-    let as_is = file(&inputs, 1);
+    let as_is = file(&inputs, a0);
     assert_eq!(
         as_is.size,
         FileSize {
@@ -1096,7 +1116,7 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
         }
     );
     assert_eq!((as_is.encode_ms, as_is.to.codec.as_str()), (0, "flac"));
-    let (master, sent, tags, art) = inputs.recipe(1).unwrap();
+    let (master, sent, tags, art) = inputs.recipe(a0).unwrap();
     assert_eq!(master.path, at.master(ALBUM[0].file));
     assert!(matches!(sent, crate::transcode::Sent::AsIs(_)));
     assert_eq!(tags.title.as_deref(), Some("Paper Kites"));
@@ -1130,7 +1150,7 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
             .unwrap()
     };
     let inputs = known(false);
-    let first = file(&inputs, 1);
+    let first = file(&inputs, a0);
     let around = 4 * 1024 + 62_500;
     assert_eq!(
         first.size,
@@ -1143,7 +1163,7 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
     assert_eq!(first.to.sample_rate_hz, 44_100);
     assert_eq!(first.how, ritornel_contract::SyncDeviceHow::Resample);
     // Half its master's length, and then what the first really came to.
-    let second = file(&inputs, 2);
+    let second = file(&inputs, a1);
     assert_eq!(
         second.size,
         FileSize {
@@ -1151,7 +1171,7 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
             exact: false
         }
     );
-    assert_eq!(file(&known(true), 1).encode_ms, 0);
+    assert_eq!(file(&known(true), a0).encode_ms, 0);
     assert_ne!(first.key, as_is.key);
     assert_eq!(
         first.key.changed_since(&as_is.key),
@@ -1163,15 +1183,19 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
         "INSERT INTO sync_object
            (target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
             projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
-         VALUES (1, 1, 2, 2, 2, 'Music/x.flac', X'{}', 333, zeroblob(32), zeroblob(32), 1, 1);
-         UPDATE track_appearance SET display_title = 'Lanterns' WHERE id = 2;",
+         VALUES (1, 1, {a1}, 2, 2, 'Music/x.flac', X'{}', 333, zeroblob(32), zeroblob(32), 1, 1);
+         UPDATE track_appearance SET display_title = 'Lanterns' WHERE id = {a1};",
         hex(second.key.as_bytes())
     ));
-    at.sql("UPDATE track_appearance SET display_title = 'Lanternfish' WHERE id = 2");
-    let unchanged = file(&at.inputs().unwrap(), 2).size;
+    at.sql(&format!(
+        "UPDATE track_appearance SET display_title = 'Lanternfish' WHERE id = {a1}"
+    ));
+    let unchanged = file(&at.inputs().unwrap(), a1).size;
     assert_eq!((unchanged.bytes, unchanged.exact), (333, true));
-    at.sql("UPDATE track_appearance SET display_title = 'Lanterns' WHERE id = 2");
-    let third = file(&at.inputs().unwrap(), 2);
+    at.sql(&format!(
+        "UPDATE track_appearance SET display_title = 'Lanterns' WHERE id = {a1}"
+    ));
+    let third = file(&at.inputs().unwrap(), a1);
     assert_eq!(
         third.size,
         FileSize {
@@ -1188,6 +1212,7 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
 #[test]
 fn a_plan_waits_for_replay_gain_and_refuses_a_format_the_device_does_not_play() {
     let at = rig();
+    let (a0, a1) = (at.appearance_id(0), at.appearance_id(1));
     at.want_everything();
     let plays = |plays: &[&'static str]| {
         let device = FolderDriver::new(plays.to_vec(), None).description();
@@ -1200,8 +1225,8 @@ fn a_plan_waits_for_replay_gain_and_refuses_a_format_the_device_does_not_play() 
     at.sql("UPDATE audio_asset SET lossless = 0, codec = 'aac' WHERE id = 1");
     at.sql("UPDATE source_item SET missing_since_ms = 5 WHERE id = 2");
     let inputs = plays(PLAYS).unwrap();
-    assert_eq!(inputs.tracks[&1].file, Err(Unmade::NoFormat));
-    assert_eq!(inputs.tracks[&2].file, Err(Unmade::NoMaster));
+    assert_eq!(inputs.tracks[&a0].file, Err(Unmade::NoFormat));
+    assert_eq!(inputs.tracks[&a1].file, Err(Unmade::NoMaster));
     at.sql("DELETE FROM revision_replay_gain WHERE revision_id = 3");
     assert!(plays(PLAYS).is_err());
 }

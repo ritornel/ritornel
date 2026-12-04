@@ -65,8 +65,8 @@ fn credits(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, Credit>
         connection,
         "SELECT acn.artist_credit_id, ca.public_id
          FROM artist_credit_name acn
-         JOIN artist a ON a.id = acn.artist_id
-         JOIN artist ca ON ca.id = a.canonical_id
+         LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+         JOIN artist ca ON ca.id = coalesce(sa.successor_id, acn.artist_id)
          WHERE acn.artist_credit_id IN ({})
          ORDER BY acn.artist_credit_id, acn.position",
         keys,
@@ -107,7 +107,8 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     for_each_in(
         connection,
         "SELECT id, public_id, display_name, display_sort_name FROM artist
-         WHERE id IN ({}) AND redirect_to_id IS NULL",
+         WHERE id IN ({})
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = artist.id)",
         keys,
         |row| {
             found.insert(row.get(0)?, (id(row.get(1)?), row.get(2)?, row.get(3)?));
@@ -126,15 +127,16 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     for_each_in(
         connection,
         concat!(
-            "SELECT ca.canonical_id, r.id, r.release_group_id, rg.presentation,
-                rg.display_release_id, coalesce(rg.display_first_year, r.display_year),
-                r.display_title, p.public_id
-         FROM artist ca
-         JOIN artist_credit_name acn ON acn.artist_id = ca.id
+            "SELECT coalesce(sca.successor_id, acn.artist_id), r.id, r.release_group_id,
+                rg.presentation, rg.display_release_id,
+                coalesce(rg.display_first_year, r.display_year), r.display_title, p.public_id
+         FROM artist_credit_name acn
+         LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
          JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
          JOIN release_group rg ON rg.id = r.release_group_id
          LEFT JOIN picture p ON p.id = r.display_picture_id
-         WHERE r.redirect_to_id IS NULL AND ca.canonical_id IN ({}) AND ",
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+           AND coalesce(sca.successor_id, acn.artist_id) IN ({}) AND ",
             reached_release!("r")
         ),
         &live,
@@ -256,7 +258,9 @@ pub(super) fn track_counts(
         connection,
         concat!(
             "SELECT release_id, count(*), total(display_duration_ms) FROM track_appearance
-             WHERE redirect_to_id IS NULL AND release_id IN ({}) AND ",
+             WHERE NOT EXISTS (
+               SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+             ) AND release_id IN ({}) AND ",
             reached!("track_appearance"),
             " GROUP BY release_id"
         ),
@@ -309,7 +313,8 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
         connection,
         concat!(
             "SELECT id, public_id, release_group_id FROM release
-             WHERE id IN ({}) AND redirect_to_id IS NULL AND ",
+             WHERE id IN ({})
+               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = release.id) AND ",
             reached_release!("release")
         ),
         &expanded,
@@ -330,7 +335,9 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
         connection,
         concat!(
             "SELECT release_group_id, id FROM release
-             WHERE redirect_to_id IS NULL AND release_group_id IN ({}) AND ",
+             WHERE NOT EXISTS (
+               SELECT 1 FROM entity_successor WHERE entity_id = release.id
+             ) AND release_group_id IN ({}) AND ",
             reached_release!("release")
         ),
         &all_groups,
@@ -391,7 +398,9 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
         connection,
         concat!(
             "SELECT id, release_id, display_duration_ms FROM track_appearance
-             WHERE redirect_to_id IS NULL AND release_id IN ({}) AND ",
+             WHERE NOT EXISTS (
+               SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+             ) AND release_id IN ({}) AND ",
             reached!("track_appearance")
         ),
         &shown_keys,
@@ -558,10 +567,11 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 ta.display_track_number, r.display_year, ta.display_duration_ms,
                 ta.display_added_at_ms
          FROM track_appearance ta
-         JOIN recording rc ON rc.id = ta.recording_id
-         JOIN recording crc ON crc.id = rc.canonical_id
+         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+         JOIN recording crc ON crc.id = coalesce(sr.successor_id, ta.recording_id)
          LEFT JOIN release r ON r.id = ta.release_id
-         WHERE ta.id IN ({}) AND ta.redirect_to_id IS NULL AND ",
+         WHERE ta.id IN ({})
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
             reached!("ta")
         ),
         keys,

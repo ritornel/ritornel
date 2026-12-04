@@ -31,6 +31,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::discs::disc_in_title;
+use crate::key::{RecordingKey, TrackKey};
 use crate::normalize::{core, fold_accents, normalize};
 use crate::resolve::{album_markers_of, markers_of, part_number};
 
@@ -43,10 +44,10 @@ pub const MATCHER_VERSION: i64 = 2;
 /// One appearance of a recording: on which record, and credited to whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Appearance {
-    /// The appearance's row.
-    pub appearance: i64,
-    /// Its own recording's row, which a binding to it names.
-    pub recording: i64,
+    /// The appearance's key.
+    pub appearance: TrackKey,
+    /// Its own recording's key, which a binding to it names.
+    pub recording: RecordingKey,
     /// The title it shows.
     pub title: Option<String>,
     /// The artist credit it shows.
@@ -58,8 +59,8 @@ pub struct Appearance {
 /// One recording the library has files for, with what it shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recording {
-    /// The recording's row: a canonical one.
-    pub recording: i64,
+    /// The recording's key: a canonical one.
+    pub recording: RecordingKey,
     /// The title it shows.
     pub title: Option<String>,
     /// The artist credit it shows.
@@ -129,12 +130,12 @@ impl Rule {
 pub enum Verdict {
     /// It is this recording, and this appearance where one is known.
     Bind {
-        /// The recording's row: the appearance's own recording when there
+        /// The recording's key: the appearance's own recording when there
         /// is an appearance, else the canonical one.
-        recording: i64,
+        recording: RecordingKey,
         /// The appearance, when the album or the recording having only one
         /// says which.
-        appearance: Option<i64>,
+        appearance: Option<TrackKey>,
         /// How many recordings the artist and title named.
         candidates: usize,
         /// How the artist and title matched.
@@ -145,7 +146,7 @@ pub enum Verdict {
         /// Why.
         doubt: Doubt,
         /// What it nearly matched.
-        candidates: Vec<i64>,
+        candidates: Vec<RecordingKey>,
     },
     /// Nothing in the library comes close.
     Absent,
@@ -602,7 +603,7 @@ impl Catalog {
         self.recordings.is_empty()
     }
 
-    fn rows(&self, found: &BTreeSet<usize>) -> Vec<i64> {
+    fn rows(&self, found: &BTreeSet<usize>) -> Vec<RecordingKey> {
         found
             .iter()
             .filter_map(|at| self.recordings.get(*at))
@@ -617,7 +618,11 @@ impl Catalog {
 
     /// The same, with these canonical recordings no candidates: those the
     /// owner said the scrobble is not.
-    pub fn judge_except(&self, scrobbled: Scrobbled<'_>, except: &HashSet<i64>) -> Verdict {
+    pub fn judge_except(
+        &self,
+        scrobbled: Scrobbled<'_>,
+        except: &HashSet<RecordingKey>,
+    ) -> Verdict {
         let (artist, title) = (scrobbled.artist, scrobbled.title);
         let albums = Album::read(scrobbled.album, artist);
         let allowed = |found: &BTreeSet<usize>| -> BTreeSet<usize> {
@@ -730,16 +735,24 @@ impl Catalog {
 mod tests {
     use super::*;
 
+    fn rk(row: i64) -> RecordingKey {
+        RecordingKey::from_raw(row)
+    }
+
+    fn tk(row: i64) -> TrackKey {
+        TrackKey::from_raw(row)
+    }
+
     fn recording(row: i64, artist: &str, title: &str, albums: &[(i64, &str)]) -> Recording {
         Recording {
-            recording: row,
+            recording: rk(row),
             title: Some(title.to_owned()),
             artist: Some(artist.to_owned()),
             appearances: albums
                 .iter()
                 .map(|(appearance, album)| Appearance {
-                    appearance: *appearance,
-                    recording: row,
+                    appearance: tk(*appearance),
+                    recording: rk(row),
                     title: None,
                     artist: None,
                     album: Some((*album).to_owned()),
@@ -777,8 +790,8 @@ mod tests {
         assert_eq!(
             judge("the quiet harbour", Some("LOW TIDE"), "LANTERNS!"),
             Verdict::Bind {
-                recording: 1,
-                appearance: Some(11),
+                recording: rk(1),
+                appearance: Some(tk(11)),
                 candidates: 1,
                 rule: Rule::Exact,
             }
@@ -788,8 +801,8 @@ mod tests {
         assert_eq!(
             judge("The Quiet Harbour", Some("best of"), "Paper Boats"),
             Verdict::Bind {
-                recording: 2,
-                appearance: Some(22),
+                recording: rk(2),
+                appearance: Some(tk(22)),
                 candidates: 1,
                 rule: Rule::Exact,
             }
@@ -797,7 +810,7 @@ mod tests {
         assert_eq!(
             judge("The Quiet Harbour", None, "Paper Boats"),
             Verdict::Bind {
-                recording: 2,
+                recording: rk(2),
                 appearance: None,
                 candidates: 1,
                 rule: Rule::Exact,
@@ -810,8 +823,8 @@ mod tests {
         assert_eq!(
             judge("Mira Vale", Some("Glass"), "Echo"),
             Verdict::Bind {
-                recording: 3,
-                appearance: Some(31),
+                recording: rk(3),
+                appearance: Some(tk(31)),
                 candidates: 2,
                 rule: Rule::Exact,
             }
@@ -820,7 +833,7 @@ mod tests {
             judge("Mira Vale", Some("Another"), "Echo"),
             Verdict::Doubtful {
                 doubt: Doubt::Several,
-                candidates: vec![3, 4]
+                candidates: vec![rk(3), rk(4)]
             }
         );
     }
@@ -833,7 +846,7 @@ mod tests {
             judge("The Quiet Harbour", Some("Acoustic Sessions"), "Lanterns"),
             Verdict::Doubtful {
                 doubt: Doubt::Album,
-                candidates: vec![1]
+                candidates: vec![rk(1)]
             }
         );
         // An edition note, spacing or punctuation is still the same album.
@@ -846,8 +859,8 @@ mod tests {
             assert_eq!(
                 judge("The Quiet Harbour", Some(album), "Lanterns"),
                 Verdict::Bind {
-                    recording: 1,
-                    appearance: Some(11),
+                    recording: rk(1),
+                    appearance: Some(tk(11)),
                     candidates: 1,
                     rule: Rule::Exact,
                 },
@@ -866,14 +879,14 @@ mod tests {
             assert!(
                 matches!(
                     judge("The Quiet Harbour", Some(album), "Lanterns"),
-                    Verdict::Bind { recording: 1, .. }
+                    Verdict::Bind { recording, .. } if recording == rk(1)
                 ),
                 "{album}"
             );
         }
         assert!(matches!(
             judge("Mira Vale", Some("S/T"), "Mira Vale"),
-            Verdict::Bind { recording: 6, .. }
+            Verdict::Bind { recording, .. } if recording == rk(6)
         ));
         // Nor is a subtitle or an edition after two words or more.
         for album in [
@@ -885,7 +898,7 @@ mod tests {
             assert!(
                 matches!(
                     judge("The Quiet Harbour", Some(album), "Lanterns"),
-                    Verdict::Bind { recording: 1, .. }
+                    Verdict::Bind { recording, .. } if recording == rk(1)
                 ),
                 "{album}"
             );
@@ -940,7 +953,7 @@ mod tests {
                 judge("The Quiet Harbour", Some(album), "Lanterns"),
                 Verdict::Doubtful {
                     doubt: Doubt::Album,
-                    candidates: vec![1]
+                    candidates: vec![rk(1)]
                 },
                 "{album}"
             );
@@ -969,8 +982,8 @@ mod tests {
                     title: "Undertow",
                 }),
                 Verdict::Bind {
-                    recording: 7,
-                    appearance: Some(72),
+                    recording: rk(7),
+                    appearance: Some(tk(72)),
                     candidates: 1,
                     rule: Rule::Exact,
                 },
@@ -980,7 +993,7 @@ mod tests {
         // With no album, one recording binds as before.
         assert!(matches!(
             judge("The Quiet Harbour", None, "Lanterns"),
-            Verdict::Bind { recording: 1, .. }
+            Verdict::Bind { recording, .. } if recording == rk(1)
         ));
     }
 
@@ -1001,7 +1014,7 @@ mod tests {
                 album: Some("Glass"),
                 title: "Night Drives (+) (Deluxe)",
             }),
-            Verdict::Bind { recording: 14, .. }
+            Verdict::Bind { recording, .. } if recording == rk(14)
         ));
     }
 
@@ -1027,7 +1040,7 @@ mod tests {
                 album: Some("Blue Water"),
                 title: "Undertow",
             }),
-            Verdict::Bind { recording: 15, .. }
+            Verdict::Bind { recording, .. } if recording == rk(15)
         ));
         assert!(matches!(
             catalog.judge(Scrobbled {
@@ -1035,7 +1048,7 @@ mod tests {
                 album: Some("\u{21c4} Blue Water"),
                 title: "Lanterns",
             }),
-            Verdict::Bind { recording: 16, .. }
+            Verdict::Bind { recording, .. } if recording == rk(16)
         ));
     }
 
@@ -1077,7 +1090,7 @@ mod tests {
                 album: Some("Blue Water"),
                 title: "Undertow",
             }),
-            Verdict::Bind { recording: 12, .. }
+            Verdict::Bind { recording, .. } if recording == rk(12)
         ));
     }
 
@@ -1094,7 +1107,7 @@ mod tests {
         }) {
             Verdict::Bind {
                 recording, rule, ..
-            } => Some((recording, rule)),
+            } => Some((recording.raw(), rule)),
             _ => None,
         };
         assert_eq!(bound("\u{21c4} (Lock and Key)"), Some((8, Rule::Exact)));
@@ -1117,7 +1130,7 @@ mod tests {
             album: Some("Glass"),
             title,
         }) {
-            Verdict::Bind { recording, .. } => Some(recording),
+            Verdict::Bind { recording, .. } => Some(recording.raw()),
             _ => None,
         };
         assert_eq!(bound_the("The Lock and Key"), Some(10));
@@ -1168,7 +1181,7 @@ mod tests {
         let bound = |artist, album, title| match judge(artist, album, title) {
             Verdict::Bind {
                 recording, rule, ..
-            } => Some((recording, rule)),
+            } => Some((recording.raw(), rule)),
             _ => None,
         };
         assert_eq!(
@@ -1247,7 +1260,7 @@ mod tests {
             assert!(
                 matches!(
                     catalog.judge(Scrobbled { artist: "Mira Vale", album: Some(album), title: "Ember" }),
-                    Verdict::Bind { appearance: Some(found), .. } if found == appearance
+                    Verdict::Bind { appearance: Some(found), .. } if found == tk(appearance)
                 ),
                 "{album}"
             );
@@ -1259,10 +1272,10 @@ mod tests {
         assert!(matches!(
             judge("Mira Vale", Some("Live at the Hall (Expanded)"), "Echo"),
             Verdict::Bind {
-                recording: 4,
-                appearance: Some(41),
+                recording,
+                appearance: Some(app),
                 ..
-            }
+            } if recording == rk(4) && app == tk(41)
         ));
     }
 
@@ -1272,7 +1285,7 @@ mod tests {
             judge("Eleonore", None, "Ete (Remastered 2011)"),
             Verdict::Doubtful {
                 doubt: Doubt::Near,
-                candidates: vec![5]
+                candidates: vec![rk(5)]
             }
         );
         assert_eq!(judge("Nobody We Have", None, "Lanterns"), Verdict::Absent);
@@ -1285,12 +1298,12 @@ mod review_cases {
 
     fn on(row: i64, artist: &str, title: &str, album: &str) -> Recording {
         Recording {
-            recording: row,
+            recording: RecordingKey::from_raw(row),
             title: Some(title.to_owned()),
             artist: Some(artist.to_owned()),
             appearances: vec![Appearance {
-                appearance: row * 10,
-                recording: row,
+                appearance: TrackKey::from_raw(row * 10),
+                recording: RecordingKey::from_raw(row),
                 title: None,
                 artist: None,
                 album: Some(album.to_owned()),
@@ -1308,7 +1321,7 @@ mod review_cases {
             },
             &except,
         ) {
-            Verdict::Bind { recording, .. } => Some(recording),
+            Verdict::Bind { recording, .. } => Some(recording.raw()),
             _ => None,
         }
     }
@@ -1461,11 +1474,14 @@ mod review_cases {
             }
         ));
         assert!(matches!(
-            catalog.judge_except(scrobbled, &HashSet::from([2])),
-            Verdict::Bind { recording: 1, .. }
+            catalog.judge_except(scrobbled, &HashSet::from([RecordingKey::from_raw(2)])),
+            Verdict::Bind { recording, .. } if recording == RecordingKey::from_raw(1)
         ));
         assert!(matches!(
-            catalog.judge_except(scrobbled, &HashSet::from([1, 2])),
+            catalog.judge_except(
+                scrobbled,
+                &HashSet::from([RecordingKey::from_raw(1), RecordingKey::from_raw(2)])
+            ),
             Verdict::Absent
         ));
     }

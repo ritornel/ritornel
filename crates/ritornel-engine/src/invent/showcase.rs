@@ -379,8 +379,11 @@ pub fn seed_showcase(
             };
             let (_, credit) =
                 rows.artist(write, &mut statements, &by.name, by.sort_name.as_deref())?;
-            let recording = rows.key("recording");
+            let recording = rows.key("entity");
             let public_id = rows.public_id();
+            statements
+                .entity
+                .execute((recording, "recording", public_id, write.rev()))?;
             statements
                 .recording
                 .execute((recording, public_id, title, credit, write.rev()))?;
@@ -389,6 +392,7 @@ pub fn seed_showcase(
                 write,
                 &mut statements,
                 Track {
+                    group: None,
                     release: None,
                     recording,
                     credit,

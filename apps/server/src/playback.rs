@@ -708,31 +708,57 @@ mod tests {
             )
             .unwrap();
             let credit = lib.last_insert_rowid();
+            let group_pid = Id::from_bytes([0x23; 16]);
             lib.execute(
-                "INSERT INTO release_group (public_id, rev) VALUES (?1, 1)",
-                [Id::from_bytes([0x23; 16]).as_bytes()],
+                "INSERT INTO entity (kind, public_uuid, rev) VALUES ('release_group', ?1, 1)",
+                [group_pid.as_bytes()],
             )
             .unwrap();
             let group = lib.last_insert_rowid();
             lib.execute(
-                "INSERT INTO release (id, public_id, release_group_id, canonical_id, display_title, rev)
-                 VALUES (1, ?1, ?2, 1, 'Tin Weather', 1)",
-                (Id::from_bytes([0x24; 16]).as_bytes(), group),
+                "INSERT INTO release_group (id, public_id, rev) VALUES (?1, ?2, 1)",
+                (group, group_pid.as_bytes()),
+            )
+            .unwrap();
+            let release_pid = Id::from_bytes([0x24; 16]);
+            lib.execute(
+                "INSERT INTO entity (kind, public_uuid, rev) VALUES ('release', ?1, 1)",
+                [release_pid.as_bytes()],
+            )
+            .unwrap();
+            let release = lib.last_insert_rowid();
+            lib.execute(
+                "INSERT INTO release (id, public_id, release_group_id, display_title, rev)
+                 VALUES (?1, ?2, ?3, 'Tin Weather', 1)",
+                (release, release_pid.as_bytes(), group),
+            )
+            .unwrap();
+            let recording_pid = Id::from_bytes([0x25; 16]);
+            lib.execute(
+                "INSERT INTO entity (kind, public_uuid, rev) VALUES ('recording', ?1, 1)",
+                [recording_pid.as_bytes()],
+            )
+            .unwrap();
+            let recording = lib.last_insert_rowid();
+            lib.execute(
+                "INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
+                 VALUES (?1, ?2, 'Paper Kites', ?3, 1)",
+                (recording, recording_pid.as_bytes(), credit),
             )
             .unwrap();
             lib.execute(
-                "INSERT INTO recording (id, public_id, canonical_id, display_title, display_artist_credit_id, rev)
-                 VALUES (1, ?1, 1, 'Paper Kites', ?2, 1)",
-                (Id::from_bytes([0x25; 16]).as_bytes(), credit),
+                "INSERT INTO entity (kind, public_uuid, rev) VALUES ('track', ?1, 1)",
+                [app_id.as_bytes()],
             )
             .unwrap();
+            let appearance = lib.last_insert_rowid();
             lib.execute(
                 "INSERT INTO track_appearance
-                   (id, public_id, recording_id, release_id, canonical_id, display_title,
+                   (id, public_id, recording_id, release_id, display_title,
                     display_artist_credit_id, display_disc_number, display_track_number,
                     display_duration_ms, rev)
-                 VALUES (1, ?1, 1, 1, 1, 'Paper Kites', ?2, 1, 1, 240000, 1)",
-                (app_id.as_bytes(), credit),
+                 VALUES (?1, ?2, ?3, ?4, 'Paper Kites', ?5, 1, 1, 240000, 1)",
+                (appearance, app_id.as_bytes(), recording, release, credit),
             )
             .unwrap();
             lib.execute(
@@ -763,9 +789,9 @@ mod tests {
             .unwrap();
             let revision = lib.last_insert_rowid();
             lib.execute(
-                "UPDATE source_item SET current_revision_id = ?2, current_recording_id = 1
+                "UPDATE source_item SET current_revision_id = ?2, current_recording_id = ?3
                  WHERE id = ?1",
-                (item, revision),
+                (item, revision, recording),
             )
             .unwrap();
             lib.execute(
@@ -780,8 +806,8 @@ mod tests {
             lib.execute(
                 "INSERT INTO assignment
                    (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-                 VALUES (?1, 1, 1, ?2, 0, 1)",
-                (item, decision),
+                 VALUES (?1, ?2, ?3, ?4, 0, 1)",
+                (item, recording, appearance, decision),
             )
             .unwrap();
         }

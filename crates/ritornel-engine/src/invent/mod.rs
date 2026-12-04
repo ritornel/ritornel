@@ -568,12 +568,8 @@ struct Rows {
 }
 
 const TABLES: &[&str] = &[
-    "artist",
+    "entity",
     "artist_credit",
-    "recording",
-    "release_group",
-    "release",
-    "track_appearance",
     "audio_asset",
     "source_item",
     "source_item_revision",
@@ -652,9 +648,12 @@ impl Rows {
         if let Some(found) = self.credits.get(name) {
             return Ok(*found);
         }
-        let (artist, credit) = (self.key("artist"), self.key("artist_credit"));
+        let (artist, credit) = (self.key("entity"), self.key("artist_credit"));
         let public_id = self.public_id();
         let match_name = ritornel_domain::normalize::normalize(name);
+        statements
+            .entity
+            .execute((artist, "artist", public_id, write.rev()))?;
         statements.artist.execute((
             artist,
             public_id,
@@ -735,7 +734,7 @@ impl Rows {
             Some(painted) => Some(self.picture(write, statements, painted)?),
             None => None,
         };
-        let group = self.key("release_group");
+        let group = self.key("entity");
         let group_id = self.public_id();
         let primary = album.typed.then_some(match album.kind {
             Kind::Album => "album",
@@ -752,10 +751,12 @@ impl Rows {
                 .join(",")
         );
         let first_year = album.dated.then_some(album.first_year);
-        let first_release = self.next.get("release").copied().unwrap_or(1);
         // Parents go in before what points at them, so that no foreign key
         // is ever outstanding: SQLite would otherwise search every child
         // table on each insert until it was resolved.
+        statements
+            .entity
+            .execute((group, "release_group", group_id, rev))?;
         statements.release_group.execute((
             group,
             group_id,
@@ -770,7 +771,7 @@ impl Rows {
         // The recordings, which every version shares.
         let mut recordings = Vec::with_capacity(album.recordings.len());
         for (title, _, by) in &album.recordings {
-            let key = self.key("recording");
+            let key = self.key("entity");
             let public_id = self.public_id();
             let track_credit = match by.and_then(|index| artists.get(index)) {
                 Some(by) => {
@@ -780,16 +781,26 @@ impl Rows {
                 None => credit,
             };
             statements
+                .entity
+                .execute((key, "recording", public_id, rev))?;
+            statements
                 .recording
                 .execute((key, public_id, title, track_credit, rev))?;
             recordings.push((key, track_credit));
         }
 
         let mut tracks = 0;
+        let mut first_release: Option<i64> = None;
         for (number, version) in album.versions.iter().enumerate() {
-            let release = self.key("release");
+            let release = self.key("entity");
+            if first_release.is_none() {
+                first_release = Some(release);
+            }
             let public_id = self.public_id();
             let year = album.dated.then_some(version.year);
+            statements
+                .entity
+                .execute((release, "release", public_id, rev))?;
             statements.release.execute((
                 release,
                 public_id,
@@ -836,6 +847,7 @@ impl Rows {
                     write,
                     statements,
                     Track {
+                        group: Some(group),
                         release: Some(release),
                         recording: *recording,
                         credit: *track_credit,
@@ -856,7 +868,9 @@ impl Rows {
                 tracks += 1;
             }
         }
-        statements.shows.execute((first_release, group))?;
+        if let Some(first_release) = first_release {
+            statements.shows.execute((first_release, group))?;
+        }
         Ok(tracks)
     }
 
@@ -867,8 +881,11 @@ impl Rows {
         track: Track<'_>,
     ) -> Result<(), Error> {
         let rev = write.rev();
-        let appearance = self.key("track_appearance");
+        let appearance = self.key("entity");
         let appearance_id = self.public_id();
+        statements
+            .entity
+            .execute((appearance, "track", appearance_id, rev))?;
         statements.track_appearance.execute((
             appearance,
             appearance_id,
@@ -944,6 +961,17 @@ impl Rows {
             track.added,
             rev,
         ))?;
+        for entity in [
+            Some(track.recording),
+            Some(appearance),
+            track.release,
+            track.group,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            statements.origin_memory.execute((entity, item, rev))?;
+        }
         if let Some(picture) = track.picture {
             statements
                 .revision_picture
@@ -962,6 +990,7 @@ impl Rows {
 /// The statements an invented library is written with, prepared once a
 /// write.
 struct Statements<'a> {
+    entity: rusqlite::Statement<'a>,
     artist: rusqlite::Statement<'a>,
     artist_credit: rusqlite::Statement<'a>,
     artist_credit_name: rusqlite::Statement<'a>,
@@ -975,6 +1004,7 @@ struct Statements<'a> {
     source_item_revision: rusqlite::Statement<'a>,
     identity_decision: rusqlite::Statement<'a>,
     assignment: rusqlite::Statement<'a>,
+    origin_memory: rusqlite::Statement<'a>,
     revision_picture: rusqlite::Statement<'a>,
     search_text: rusqlite::Statement<'a>,
     shows: rusqlite::Statement<'a>,
@@ -990,8 +1020,14 @@ impl<'a> Statements<'a> {
             current_revision: connection.prepare(
                 "UPDATE source_item SET current_revision_id = ?1 WHERE id = ?2",
             )?,
-            artist: connection.prepare("INSERT INTO artist (id, public_id, canonical_id, display_name, display_sort_name, match_name, rev)
-                 VALUES (?1, ?2, ?1, ?3, ?4, ?5, ?6)")?,
+            entity: connection.prepare(
+                "INSERT INTO entity (id, kind, public_uuid, rev) VALUES (?1, ?2, ?3, ?4)",
+            )?,
+            artist: connection.prepare(
+                "INSERT INTO artist
+                   (id, public_id, display_name, display_sort_name, match_name, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?,
             artist_credit: connection.prepare("INSERT INTO artist_credit (id, display_text, rev) VALUES (?1, ?2, ?3)")?,
             artist_credit_name: connection.prepare("INSERT INTO artist_credit_name (artist_credit_id, position, artist_id, credited_name, rev)
                  VALUES (?1, 0, ?2, ?3, ?4)")?,
@@ -1001,17 +1037,24 @@ impl<'a> Statements<'a> {
                                             display_first_date, display_first_year, rev,
                                             display_secondary_types_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?,
-            recording: connection.prepare("INSERT INTO recording (id, public_id, canonical_id, display_title, display_artist_credit_id, rev)
-                     VALUES (?1, ?2, ?1, ?3, ?4, ?5)")?,
-            release: connection.prepare("INSERT INTO release (id, public_id, release_group_id, canonical_id, display_title,
-                                          display_artist_credit_id, display_date, display_year,
-                                          display_picture_id, rev)
-                     VALUES (?1, ?2, ?3, ?1, ?4, ?5, ?6, ?7, ?8, ?9)")?,
-            track_appearance: connection.prepare("INSERT INTO track_appearance (id, public_id, recording_id, release_id, canonical_id,
-                                               display_title, display_artist_credit_id,
-                                               display_disc_number, display_track_number,
-                                               display_duration_ms, display_added_at_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?,
+            recording: connection.prepare(
+                "INSERT INTO recording
+                   (id, public_id, display_title, display_artist_credit_id, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?,
+            release: connection.prepare(
+                "INSERT INTO release
+                   (id, public_id, release_group_id, display_title, display_artist_credit_id,
+                    display_date, display_year, display_picture_id, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?,
+            track_appearance: connection.prepare(
+                "INSERT INTO track_appearance
+                   (id, public_id, recording_id, release_id, display_title,
+                    display_artist_credit_id, display_disc_number, display_track_number,
+                    display_duration_ms, display_added_at_ms, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?,
             audio_asset: connection.prepare("INSERT INTO audio_asset (id, public_id, hash_scheme, audio_hash, codec, sample_rate_hz,
                                           channel_layout, bit_depth, bitrate_kbps, lossless, duration_ms, rev)
                  VALUES (?1, ?2, 1, ?3, ?4, ?5, 'stereo', ?6, ?7, ?8, ?9, ?10)")?,
@@ -1029,6 +1072,10 @@ impl<'a> Statements<'a> {
             assignment: connection.prepare("INSERT INTO assignment (id, source_item_id, recording_id, appearance_id, decision_id,
                                          effective_from_ms, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?,
+            origin_memory: connection.prepare(
+                "INSERT OR IGNORE INTO entity_origin_memory (entity_id, source_item_id, rev)
+                 VALUES (?1, ?2, ?3)",
+            )?,
             revision_picture: connection.prepare("INSERT INTO revision_picture (revision_id, picture_id, position, source_kind, file_name, rev)
                      VALUES (?1, ?2, 0, 'folder_image', 'cover.jpg', ?3)")?,
             search_text: connection.prepare("INSERT INTO search_text (rowid, title, artist, album) VALUES (?1, ?2, ?3, ?4)")?,
@@ -1038,6 +1085,8 @@ impl<'a> Statements<'a> {
 
 /// One track's file, as [`Rows::track`] writes it.
 struct Track<'a> {
+    /// Its release group, or `None` for a loose file.
+    group: Option<i64>,
     /// Its record, or `None` for a file that names none.
     release: Option<i64>,
     recording: i64,
@@ -1260,7 +1309,14 @@ impl Churn {
         let releases = library.read(|connection: &Connection| {
             let mut statement = connection.prepare(
                 "SELECT release_id, id FROM track_appearance
-                 WHERE release_id IS NOT NULL ORDER BY release_id, id",
+                 WHERE release_id IS NOT NULL
+                   AND NOT EXISTS (
+                     SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.release_id
+                   )
+                 ORDER BY release_id, id",
             )?;
             let mut releases: Vec<(i64, Vec<i64>)> = Vec::new();
             let mut rows = statement.query([])?;
@@ -1476,16 +1532,27 @@ impl Churn {
         };
         library.write(request("invent.churn"), move |write| {
             let connection = write.connection();
+            let rev = write.rev();
             connection.execute(
-                "UPDATE release SET redirect_to_id = ?1, canonical_id = ?1, rev = ?2
-                 WHERE id = ?3 AND redirect_to_id IS NULL",
-                (into, write.rev(), release),
+                "UPDATE entity_successor SET successor_id = ?1, rev = ?2 WHERE successor_id = ?3",
+                (into, rev, release),
+            )?;
+            connection.execute(
+                "INSERT OR IGNORE INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (?3, 'release', ?1, ?2)",
+                (into, rev, release),
             )?;
             for appearance in &appearances {
                 connection.execute(
-                    "UPDATE track_appearance SET redirect_to_id = ?1, canonical_id = ?1, rev = ?2
-                     WHERE id = ?3 AND redirect_to_id IS NULL",
-                    (into_appearance, write.rev(), appearance),
+                    "UPDATE entity_successor
+                     SET successor_id = ?1, rev = ?2
+                     WHERE successor_id = ?3",
+                    (into_appearance, rev, appearance),
+                )?;
+                connection.execute(
+                    "INSERT OR IGNORE INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?3, 'track', ?1, ?2)",
+                    (into_appearance, rev, appearance),
                 )?;
                 connection.execute("DELETE FROM search_text WHERE rowid = ?1", [appearance])?;
             }
@@ -1555,5 +1622,59 @@ mod tests {
         assert_ne!(jpeg, art::cover(43, 640).unwrap());
         let decoded = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (640, 640));
+    }
+
+    #[test]
+    fn invented_library_seeds_origin_memory_and_churn_merge_keeps_successors_flat() {
+        let lib = testing::library(15);
+        let missing_origin: i64 = lib
+            .store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM entity e
+                     WHERE e.kind IN ('recording', 'track', 'release', 'release_group')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM entity_origin_memory m WHERE m.entity_id = e.id
+                       )",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(missing_origin, 0);
+
+        let mut churn = Churn::start(&lib.store, &lib.servers, 9, testing::NOW).unwrap();
+        for _ in 0..6 {
+            churn.merge(&lib.store).unwrap();
+        }
+        // Restarting churn must exclude already-redirected releases and
+        // appearances so later merges never self-point or form 2-hop chains.
+        let mut restarted = Churn::start(&lib.store, &lib.servers, 17, testing::NOW + 1).unwrap();
+        for _ in 0..6 {
+            restarted.merge(&lib.store).unwrap();
+        }
+        let two_hop: i64 = lib
+            .store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM entity_successor s1
+                     JOIN entity_successor s2 ON s2.entity_id = s1.successor_id",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(two_hop, 0);
+        let merged_count: i64 = lib
+            .store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM entity_successor WHERE kind = 'release'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(merged_count >= 12);
     }
 }

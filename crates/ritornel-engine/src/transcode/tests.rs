@@ -224,9 +224,9 @@ fn baked_keys_use_the_selected_gain_tags_even_for_identical_audio() {
 fn source_policy_uses_the_best_eligible_master() {
     use ritornel_contract::transcode::TranscodeBlocked::{NoFormat, NoSource};
     use ritornel_domain::selection::Candidate;
-    let copy = |asset, lossless, missing| Candidate {
-        asset,
-        source_item: asset,
+    let copy = |asset: i64, lossless, missing| Candidate {
+        asset: ritornel_domain::AudioAssetKey::from_raw(asset),
+        source_item: ritornel_domain::SourceItemKey::from_raw(asset),
         lossless,
         sample_rate_hz: 44100,
         bit_depth: lossless.then_some(16),
@@ -361,8 +361,8 @@ fn a_master_deeper_than_flac_holds_is_not_cut_short_unless_a_ceiling_says_so() {
     };
     let choose = |codec, bits, p| {
         let candidate = ritornel_domain::selection::Candidate {
-            asset: 1,
-            source_item: 1,
+            asset: ritornel_domain::AudioAssetKey::from_raw(1),
+            source_item: ritornel_domain::SourceItemKey::from_raw(1),
             lossless: true,
             sample_rate_hz: 44_100,
             bit_depth: bits,
@@ -416,9 +416,9 @@ fn a_master_deeper_than_flac_holds_is_not_cut_short_unless_a_ceiling_says_so() {
 #[test]
 fn a_copy_that_can_be_kept_whole_is_taken_over_a_deeper_one_that_cannot() {
     use ritornel_domain::selection::Candidate;
-    let candidate = |item, bits| Candidate {
-        asset: item,
-        source_item: item,
+    let candidate = |item: i64, bits| Candidate {
+        asset: ritornel_domain::AudioAssetKey::from_raw(item),
+        source_item: ritornel_domain::SourceItemKey::from_raw(item),
         lossless: true,
         sample_rate_hz: 44_100,
         bit_depth: Some(bits),
@@ -444,9 +444,9 @@ fn a_copy_that_can_be_kept_whole_is_taken_over_a_deeper_one_that_cannot() {
 #[test]
 fn a_flac_within_the_ceiling_is_sent_though_a_better_one_is_not_within_it() {
     use ritornel_domain::selection::Candidate;
-    let candidate = |item, rate| Candidate {
-        asset: item,
-        source_item: item,
+    let candidate = |item: i64, rate| Candidate {
+        asset: ritornel_domain::AudioAssetKey::from_raw(item),
+        source_item: ritornel_domain::SourceItemKey::from_raw(item),
         lossless: true,
         sample_rate_hz: rate,
         bit_depth: Some(32),
@@ -467,7 +467,7 @@ fn a_flac_within_the_ceiling_is_sent_though_a_better_one_is_not_within_it() {
         ..profile(Target::Flac {})
     };
     let choose = |copies: &[SourceCopy<'_>]| match choose_source(copies, capped_rate, |_| true) {
-        Ok(SourceChoice::PassThrough(c, Codec::Flac)) => Some(c.source_item),
+        Ok(SourceChoice::PassThrough(c, Codec::Flac)) => Some(c.source_item.raw()),
         Ok(SourceChoice::Blocked(_)) => None,
         other => panic!("{other:?}"),
     };
@@ -516,8 +516,8 @@ fn companded_pcm_is_lossy_whatever_its_asset_was_taken_for() {
     for codec in ["pcm_alaw", "pcm_mulaw"] {
         // As an asset scanned under an earlier rule has it.
         let candidate = Candidate {
-            asset: 1,
-            source_item: 1,
+            asset: ritornel_domain::AudioAssetKey::from_raw(1),
+            source_item: ritornel_domain::SourceItemKey::from_raw(1),
             lossless: true,
             sample_rate_hz: 8_000,
             bit_depth: Some(16),

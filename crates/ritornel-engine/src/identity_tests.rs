@@ -613,7 +613,7 @@ fn an_alias_the_owner_taught_under_another_normaliser_is_not_read_as_a_key() {
                  VALUES ('bind', ?1, 'user', 1, 1, '{}', 'person', ?2, ?3)",
                 (item, write.now_ms(), write.rev()),
             )?;
-            let decision = connection.last_insert_rowid();
+            let _decision = connection.last_insert_rowid();
             // The first key was made by normaliser 1, which joined the
             // letters round a dash: it cannot be compared with a key of
             // today's.
@@ -622,10 +622,20 @@ fn an_alias_the_owner_taught_under_another_normaliser_is_not_read_as_a_key() {
                 ("moss arcade", "the moss arcade", ritornel_domain::NORMALIZER_VERSION),
             ] {
                 connection.execute(
-                    "INSERT INTO alias_observation
-                       (scope, name_a, name_b, normalizer_version, decision_id, observed_at_ms, rev)
-                     VALUES ('artist', ?1, ?2, ?3, ?4, ?5, ?6)",
-                    (a, b, version, decision, write.now_ms(), write.rev()),
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'alias', 'actor', 'person',
+                             json_object('scope', 'artist', 'nameA', ?2, 'nameB', ?3,
+                                         'normalizerVersion', ?4),
+                             ?5, ?6)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        a,
+                        b,
+                        version,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
                 )?;
             }
             Ok(String::new())
@@ -666,10 +676,17 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
                 (905, "Salt Road"),
             ] {
                 let key = ritornel_domain::normalize::normalize_by(1, name).unwrap();
+                let pid = write.new_id()?;
                 connection.execute(
-                    "INSERT INTO artist (id, public_id, canonical_id, display_name, display_sort_name, match_name, rev)
-                     VALUES (?1, ?2, ?1, ?3, ?3, ?4, ?5)",
-                    (row, write.new_id()?.as_bytes(), name, &key, write.rev()),
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (?1, 'artist', ?2, ?3)",
+                    (row, pid.as_bytes(), write.rev()),
+                )?;
+                connection.execute(
+                    "INSERT INTO artist
+                       (id, public_id, display_name, display_sort_name, match_name, rev)
+                     VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+                    (row, pid.as_bytes(), name, &key, write.rev()),
                 )?;
                 connection.execute(
                     "INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
@@ -679,10 +696,17 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
             }
             // A row whose name was an edit since withdrawn: its name and
             // its key disagree.
+            let pid_906 = write.new_id()?;
             connection.execute(
-                "INSERT INTO artist (id, public_id, canonical_id, display_name, display_sort_name, match_name, rev)
-                 VALUES (906, ?1, 906, 'Salt Harbour', 'Salt Harbour', 'saltharbor', ?2)",
-                (write.new_id()?.as_bytes(), write.rev()),
+                "INSERT INTO entity (id, kind, public_uuid, rev)
+                 VALUES (906, 'artist', ?1, ?2)",
+                (pid_906.as_bytes(), write.rev()),
+            )?;
+            connection.execute(
+                "INSERT INTO artist
+                   (id, public_id, display_name, display_sort_name, match_name, rev)
+                 VALUES (906, ?1, 'Salt Harbour', 'Salt Harbour', 'saltharbor', ?2)",
+                (pid_906.as_bytes(), write.rev()),
             )?;
             connection.execute(
                 "INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
@@ -690,9 +714,13 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
                 [write.rev()],
             )?;
             connection.execute(
-                "INSERT INTO metadata_edit (entity_kind, entity_id, field, value, actor_kind, edited_at_ms, rev)
-                 VALUES ('artist', 902, 'name', 'Tin/Harbour', 'person', ?1, ?2)",
-                (write.now_ms(), write.rev()),
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                 VALUES (?1, 'metadata_edit', 'actor', 'person',
+                         json_object('entityKind', 'artist', 'entityId', 902,
+                                     'field', 'name', 'value', 'Tin/Harbour', 'ordinal', 0),
+                         ?2, ?3)",
+                (write.new_id()?.as_bytes(), write.now_ms(), write.rev()),
             )?;
             let versions: String = connection.query_row(
                 "SELECT value_json FROM library_setting WHERE key = 'identity.versions'",
@@ -766,10 +794,17 @@ fn an_artist_keyed_by_normaliser_2_is_keyed_again_with_its_symbol() {
             move |write| {
                 let connection = write.connection();
                 let key = ritornel_domain::normalize::normalize_by(2, "Harbour Lights +").unwrap();
+                let pid = write.new_id()?;
                 connection.execute(
-                    "INSERT INTO artist (id, public_id, canonical_id, display_name, display_sort_name, match_name, rev)
-                     VALUES (911, ?1, 911, 'Harbour Lights +', 'Harbour Lights +', ?2, ?3)",
-                    (write.new_id()?.as_bytes(), &key, write.rev()),
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (911, 'artist', ?1, ?2)",
+                    (pid.as_bytes(), write.rev()),
+                )?;
+                connection.execute(
+                    "INSERT INTO artist
+                       (id, public_id, display_name, display_sort_name, match_name, rev)
+                     VALUES (911, ?1, 'Harbour Lights +', 'Harbour Lights +', ?2, ?3)",
+                    (pid.as_bytes(), &key, write.rev()),
                 )?;
                 connection.execute(
                     "INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
@@ -843,7 +878,8 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
     let (row_a, row_b) = (ids[0].0, ids[1].0);
 
     // Merge artist B into artist A.
-    rig.library
+    let merge_id: i64 = rig
+        .library
         .write(
             WriteRequest {
                 method: "test.mergeArtist",
@@ -851,13 +887,35 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
                 client: None,
             },
             move |write| {
-                write.connection().execute(
-                    "UPDATE artist SET redirect_to_id = ?2, canonical_id = ?2 WHERE id = ?1",
-                    (row_b, row_a),
+                let conn = write.connection();
+                conn.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'entity_merge', 'actor', 'person',
+                             json_object(
+                               'entityKind', 'artist', 'fromEntityId', ?2, 'toEntityId', ?3
+                             ),
+                             ?4, ?5)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        row_b,
+                        row_a,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
                 )?;
-                Ok(String::new())
+                let id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'artist', ?2, ?3)",
+                    (row_b, row_a, write.rev()),
+                )?;
+                Ok(id.to_string())
             },
         )
+        .unwrap()
+        .result_json
+        .parse()
         .unwrap();
     assert_eq!(rig.library.stats().unwrap().artists, 1);
 
@@ -916,8 +974,21 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
                 client: None,
             },
             move |write| {
-                write.connection().execute(
-                    "UPDATE artist SET redirect_to_id = NULL, canonical_id = id WHERE id = ?1",
+                let conn = write.connection();
+                conn.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, withdraws_id,
+                        decided_at_ms, rev)
+                     VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        merge_id,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                conn.execute(
+                    "DELETE FROM entity_successor WHERE entity_id = ?1 AND kind = 'artist'",
                     [row_b],
                 )?;
                 Ok(String::new())
@@ -1119,11 +1190,16 @@ fn migrating_a_saved_schema_1_library_backfills_artist_keys() {
             (
                 "mbid".to_owned(),
                 "12121212-3434-4565-8787-909090909090".to_owned(),
-                1,
+                8 + 1,
                 None,
             ),
-            ("name".to_owned(), "glass harbor".to_owned(), 2, Some(1)),
-            ("name".to_owned(), "moss".to_owned(), 3, Some(1)),
+            (
+                "name".to_owned(),
+                "glass harbor".to_owned(),
+                2 * 8 + 1,
+                Some(1)
+            ),
+            ("name".to_owned(), "moss".to_owned(), 3 * 8 + 1, Some(1)),
         ]
     );
 
@@ -1138,13 +1214,19 @@ fn migrating_a_saved_schema_1_library_backfills_artist_keys() {
         .unwrap();
     let artists_after: Vec<(i64, Option<i64>)> = store
         .read(|connection| {
-            let mut stmt =
-                connection.prepare("SELECT id, redirect_to_id FROM artist ORDER BY id")?;
+            let mut stmt = connection.prepare(
+                "SELECT a.id, s.successor_id FROM artist a
+                 LEFT JOIN entity_successor s ON s.entity_id = a.id
+                 ORDER BY a.id",
+            )?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
         .unwrap();
-    assert_eq!(artists_after, [(1, None), (2, None), (3, Some(1))]);
+    assert_eq!(
+        artists_after,
+        [(8 + 1, None), (2 * 8 + 1, None), (3 * 8 + 1, Some(8 + 1))]
+    );
     assert!(
         store
             .resolve(WriteRequest {
@@ -1197,10 +1279,17 @@ fn rebuild_display_preserves_retired_rows_and_migrates_stale_keys_safely() {
                 )?;
                 // An unreached artist with a stale v1 key that should safely
                 // rekey to "lanterns 42" rather than being wiped to NULL.
+                let pid_950 = write.new_id()?;
                 c.execute(
-                    "INSERT INTO artist (id, public_id, canonical_id, display_name, display_sort_name, match_name, rev)
-                     VALUES (950, ?1, 950, 'Lanterns-42', 'Lanterns-42', 'lanterns42', ?2)",
-                    (write.new_id()?.as_bytes(), write.rev()),
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (950, 'artist', ?1, ?2)",
+                    (pid_950.as_bytes(), write.rev()),
+                )?;
+                c.execute(
+                    "INSERT INTO artist
+                       (id, public_id, display_name, display_sort_name, match_name, rev)
+                     VALUES (950, ?1, 'Lanterns-42', 'Lanterns-42', 'lanterns42', ?2)",
+                    (pid_950.as_bytes(), write.rev()),
                 )?;
                 c.execute(
                     "INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
@@ -1284,7 +1373,8 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
             "Title On A",
         )
         .unwrap();
-    rig.library
+    let merge_rec_id: i64 = rig
+        .library
         .write(
             WriteRequest {
                 method: "test.mergeRec",
@@ -1292,13 +1382,35 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
                 client: None,
             },
             move |write| {
-                write.connection().execute(
-                    "UPDATE recording SET redirect_to_id = ?2, canonical_id = ?2 WHERE id = ?1",
-                    (rec_b, rec_a),
+                let conn = write.connection();
+                conn.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'entity_merge', 'actor', 'person',
+                             json_object(
+                               'entityKind', 'recording', 'fromEntityId', ?2, 'toEntityId', ?3
+                             ),
+                             ?4, ?5)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        rec_b,
+                        rec_a,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
                 )?;
-                Ok(String::new())
+                let id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'recording', ?2, ?3)",
+                    (rec_b, rec_a, write.rev()),
+                )?;
+                Ok(id.to_string())
             },
         )
+        .unwrap()
+        .result_json
+        .parse()
         .unwrap();
     rig.library
         .set_metadata_edit(
@@ -1317,7 +1429,11 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
     // The stored edit row named B (never rewritten to A), and while merged
     // the newest active edit (B's) wins on A's display_title.
     assert_eq!(
-        rig.one("SELECT entity_id FROM metadata_edit WHERE value = 'Title On B'"),
+        rig.one(
+            "SELECT CAST(json_extract(record, '$.entityId') AS INTEGER)
+             FROM curation_decision
+             WHERE kind = 'metadata_edit' AND json_extract(record, '$.value') = 'Title On B'"
+        ),
         rec_b.to_string()
     );
     assert_eq!(
@@ -1336,8 +1452,21 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
                 client: None,
             },
             move |write| {
-                write.connection().execute(
-                    "UPDATE recording SET redirect_to_id = NULL, canonical_id = id WHERE id = ?1",
+                let conn = write.connection();
+                conn.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, withdraws_id,
+                        decided_at_ms, rev)
+                     VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        merge_rec_id,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                conn.execute(
+                    "DELETE FROM entity_successor WHERE entity_id = ?1 AND kind = 'recording'",
                     [rec_b],
                 )?;
                 Ok(String::new())
@@ -1373,9 +1502,27 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
                 client: None,
             },
             move |write| {
-                write.connection().execute(
-                    "UPDATE recording SET redirect_to_id = ?2, canonical_id = ?2 WHERE id = ?1",
-                    (rec_b, rec_a),
+                let conn = write.connection();
+                conn.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'entity_merge', 'actor', 'person',
+                             json_object(
+                               'entityKind', 'recording', 'fromEntityId', ?2, 'toEntityId', ?3
+                             ),
+                             ?4, ?5)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        rec_b,
+                        rec_a,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                conn.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'recording', ?2, ?3)",
+                    (rec_b, rec_a, write.rev()),
                 )?;
                 Ok(String::new())
             },
@@ -1481,9 +1628,27 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
                 client: None,
             },
             move |write| {
-                write.connection().execute(
-                    "UPDATE track_appearance SET redirect_to_id = ?2, canonical_id = ?2 WHERE id = ?1",
-                    (ta_b, ta_a),
+                let conn = write.connection();
+                conn.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'entity_merge', 'actor', 'person',
+                             json_object(
+                               'entityKind', 'track', 'fromEntityId', ?2, 'toEntityId', ?3
+                             ),
+                             ?4, ?5)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        ta_b,
+                        ta_a,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                conn.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES (?1, 'track', ?2, ?3)",
+                    (ta_b, ta_a, write.rev()),
                 )?;
                 Ok(String::new())
             },
@@ -2179,8 +2344,6 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
 
 #[test]
 fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_bump() {
-    use ritornel_domain::normalize::NORMALIZER_VERSION;
-
     let mut rig = Rig::new();
     rig.put(FLAC, "a.flac");
     rig.put(COPY, "a.mp3");
@@ -2287,40 +2450,24 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
             client: None,
         })
         .unwrap();
-    let learned: (String, String, Option<String>, Option<String>, i64) = rig
-        .library
-        .read(|c| {
-            Ok(c.query_row(
-                "SELECT name_a, name_b, spelling_a, spelling_b, normalizer_version
-                 FROM alias_observation WHERE scope = 'artist' LIMIT 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )?)
-        })
-        .unwrap();
+    // Resolver-learned aliases from same_audio are ephemeral (not written to
+    // the durable curation_decision log), while the two files share one recording.
     assert_eq!(
-        learned,
-        (
-            "nesta".to_owned(),
-            "neta".to_owned(),
-            Some("Nesta".to_owned()),
-            Some("Ne$ta".to_owned()),
-            NORMALIZER_VERSION,
-        )
+        rig.one(&format!(
+            "SELECT count(DISTINCT current_recording_id) FROM source_item
+             WHERE provider_key IN ('{FLAC}', '{COPY}')"
+        )),
+        "1"
+    );
+    assert_eq!(
+        rig.one("SELECT count(*) FROM curation_decision WHERE kind = 'alias'"),
+        "0"
     );
 
     // Now seed an owner alias written under an older normaliser version (v1)
-    // with raw spellings. On resolve, its normalised keys are recomputed from
-    // `spelling_a`/`spelling_b` for the current normaliser version, upgraded in
-    // `alias_observation`, and used to match two files that differ by that alias.
+    // with raw spellings. Because curation_decision is immutable, its normalized
+    // keys are recomputed dynamically from `spellingA`/`spellingB` on load and
+    // used to match two files that differ by that alias.
     rig.put("AliasCheck/1.ogg", "a.retagged.ogg");
     rig.put("AliasCheck/2.ogg", "a.retagged.ogg");
     rig.scan();
@@ -2409,29 +2556,22 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                     let _ = rev_id;
                 }
                 c.execute(
-                    "INSERT INTO identity_decision
-                       (action, source_item_id, method, resolver_version, normalizer_version,
-                        evidence_json, actor_kind, decided_at_ms, rev)
-                     VALUES ('bind', ?1, 'user', 1, 1, '{}', 'person', 1, ?2)",
-                    (i1, write.rev()),
-                )?;
-                let decision_id = c.last_insert_rowid();
-                c.execute(
-                    "INSERT INTO alias_observation
-                       (scope, name_a, name_b, spelling_a, spelling_b, normalizer_version,
-                        decision_id, observed_at_ms, rev)
-                     VALUES ('artist', 'kestrel-9', 'r. v. oakhaven', 'Kestrel-9', 'R. V. Oakhaven',
-                             1, ?1, 1, ?2)",
-                    (decision_id, write.rev()),
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'alias', 'actor', 'person',
+                             json_object('scope', 'artist',
+                                         'nameA', 'kestrel-9', 'nameB', 'r. v. oakhaven',
+                                         'spellingA', 'Kestrel-9', 'spellingB', 'R. V. Oakhaven',
+                                         'normalizerVersion', 1),
+                             1, ?2)",
+                    (write.new_id()?.as_bytes(), write.rev()),
                 )?;
                 Ok(String::new())
             },
         )
         .unwrap();
 
-    // First verify that without the owner alias, the two unrelated artist
-    // names do NOT match; dry_run with the stale alias reports a pending write
-    // without advancing the library revision.
+    // dry_run with the stale alias reports a pending write without advancing rev.
     let rev_before_dry = rig.revision();
     let dry_before = rig.library.dry_run(&DryRunParams::default()).unwrap();
     assert!(dry_before.would_write);
@@ -2445,39 +2585,8 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
         })
         .unwrap();
 
-    // The owner alias row was recomputed and upgraded to the current normaliser version.
-    let upgraded: (String, String, Option<String>, Option<String>, i64) = rig
-        .library
-        .read(|c| {
-            Ok(c.query_row(
-                "SELECT o.name_a, o.name_b, o.spelling_a, o.spelling_b, o.normalizer_version
-                 FROM alias_observation o
-                 JOIN identity_decision d ON d.id = o.decision_id
-                 WHERE d.actor_kind = 'person'",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )?)
-        })
-        .unwrap();
-    assert_eq!(
-        upgraded,
-        (
-            "kestrel 9".to_owned(),
-            "r v oakhaven".to_owned(),
-            Some("Kestrel-9".to_owned()),
-            Some("R. V. Oakhaven".to_owned()),
-            NORMALIZER_VERSION,
-        )
-    );
-    // And the two tracks matched into the same recording via the recomputed owner alias.
+    // The two tracks matched into the same recording via the dynamically
+    // recomputed owner alias from the immutable curation_decision row.
     assert_eq!(
         rig.one(
             "SELECT count(DISTINCT current_recording_id) FROM source_item
@@ -2486,63 +2595,6 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
         "1"
     );
     // A subsequent dry run sees everything settled.
-    assert!(
-        !rig.library
-            .dry_run(&DryRunParams::default())
-            .unwrap()
-            .would_write
-    );
-
-    // An alias-only upgrade (nothing else dirty) is also detected by dry_run
-    // without advancing rev, and upgraded cleanly on resolve.
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.seedAliasOnlyStale",
-                command: None,
-                client: None,
-            },
-            |write| {
-                let c = write.connection();
-                let i1: i64 = c.query_row(
-                    "SELECT id FROM source_item WHERE provider_key = 'AliasCheck/1.ogg'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                c.execute(
-                    "INSERT INTO identity_decision
-                       (action, source_item_id, method, resolver_version, normalizer_version,
-                        evidence_json, actor_kind, decided_at_ms, rev)
-                     VALUES ('bind', ?1, 'user', 1, 1, '{}', 'person', 1, ?2)",
-                    (i1, write.rev()),
-                )?;
-                let decision_id = c.last_insert_rowid();
-                c.execute(
-                    "INSERT INTO alias_observation
-                       (scope, name_a, name_b, spelling_a, spelling_b, normalizer_version,
-                        decision_id, observed_at_ms, rev)
-                     VALUES ('artist', 'a. one', 'b-two', 'A. One', 'B-Two', 1, ?1, 1, ?2)",
-                    (decision_id, write.rev()),
-                )?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    let rev_before = rig.revision();
-    assert!(
-        rig.library
-            .dry_run(&DryRunParams::default())
-            .unwrap()
-            .would_write
-    );
-    assert_eq!(rig.revision(), rev_before);
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.resolveAliasOnly",
-            command: None,
-            client: None,
-        })
-        .unwrap();
     assert!(
         !rig.library
             .dry_run(&DryRunParams::default())
@@ -2572,14 +2624,60 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
         let decisions: i64 = connection
             .query_row("SELECT count(*) FROM identity_decision", [], |r| r.get(0))
             .unwrap();
+        let aliases: Vec<(String, String, String)> = {
+            let mut stmt = connection
+                .prepare("SELECT scope, name_a, name_b FROM alias_observation ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        // Verify migration 0006 preserves alias_observation rows and enforces
+        // raw-spelling CHECK constraints at schema 6 before migrating to latest.
+        crate::migrate::run(
+            &mut connection,
+            &crate::migrate::LIBRARY[..6],
+            &crate::testing::FixedClock::at(1_794_780_000_000),
+        )
+        .unwrap();
+        type AliasRow = (String, String, String, Option<String>, Option<String>);
         let mut stmt = connection
-            .prepare("SELECT scope, name_a, name_b FROM alias_observation ORDER BY id")
+            .prepare(
+                "SELECT scope, name_a, name_b, spelling_a, spelling_b
+                 FROM alias_observation ORDER BY id",
+            )
             .unwrap();
-        let aliases: Vec<(String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        let aliases_at_6: Vec<AliasRow> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .unwrap()
-            .collect::<Result<_, _>>()
+            .collect::<Result<Vec<_>, _>>()
             .unwrap();
+        assert_eq!(
+            aliases_at_6,
+            aliases
+                .iter()
+                .cloned()
+                .map(|(s, a, b)| (s, a, b, None, None))
+                .collect::<Vec<_>>()
+        );
+        // Partial raw spelling on `alias_observation` fails the CHECK at schema 6.
+        let dec: i64 = connection
+            .query_row("SELECT id FROM identity_decision LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO alias_observation
+                       (scope, name_a, name_b, spelling_a, spelling_b, normalizer_version,
+                        decision_id, observed_at_ms, rev)
+                     VALUES ('artist', 'a', 'b', 'A', NULL, 2, ?1, 1, 3)",
+                    [dec],
+                )
+                .is_err()
+        );
         (decisions, aliases)
     };
     assert!(decisions_before > 0);
@@ -2594,26 +2692,6 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
         .read(|c| Ok(c.query_row("SELECT count(*) FROM identity_decision", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(decisions_after, decisions_before);
-    type AliasRow = (String, String, String, Option<String>, Option<String>);
-    let aliases_after: Vec<AliasRow> = library
-        .read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT scope, name_a, name_b, spelling_a, spelling_b
-                 FROM alias_observation ORDER BY id",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })
-        .unwrap();
-    assert_eq!(
-        aliases_after,
-        aliases_before
-            .into_iter()
-            .map(|(s, a, b)| (s, a, b, None, None))
-            .collect::<Vec<_>>()
-    );
     library
         .write(
             WriteRequest {
@@ -2642,7 +2720,6 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
                      VALUES ('unbind', ?1, 'scrobble_text', 1, 2, NULL, '{}', 0, 'resolver', 1, ?2)",
                     (item, write.rev()),
                 )?;
-                let dec = c.last_insert_rowid();
                 // `unbind` with a non-null score fails the CHECK.
                 assert!(
                     c.execute(
@@ -2654,22 +2731,77 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
                     )
                     .is_err()
                 );
-                // Leading NUL raw spelling still satisfies `octet_length(...) > 0`.
-                c.execute(
-                    "INSERT INTO alias_observation
-                       (scope, name_a, name_b, spelling_a, spelling_b, normalizer_version,
-                        decision_id, observed_at_ms, rev)
-                     VALUES ('title', 'alpha', 'beta', ?1, 'Beta', 2, ?2, 1, ?3)",
-                    ("\0Alpha", dec, write.rev()),
-                )?;
-                // Partial raw spelling on `alias_observation` fails the CHECK.
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_founding_churn() {
+    use ritornel_domain::library::Kind;
+
+    let mut rig = Rig::new();
+    // Schema check: no before_json column and none of the retired tables exist.
+    let retired_objects: i64 = rig
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM sqlite_schema
+                 WHERE name IN (
+                   'answer', 'answer_value', 'answer_join', 'answer_dependency',
+                   'answer_redirect', 'answer_item', 'answer_keep_apart',
+                   'identity_exclusion', 'metadata_edit', 'alias_observation'
+                 ) OR sql LIKE '%before_json%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(retired_objects, 0);
+
+    // Create album with founding file F1 (`b.flac`), add F2 (`b.flac`), then
+    // retire F1 so only non-founding F2 holds `orig_rel`.
+    const F1: &str = "Moss Arcade/Tin Weather/f1.flac";
+    const F2: &str = "Moss Arcade/Tin Weather/f2.flac";
+    rig.put(F1, "b.flac");
+    rig.scan();
+    let (orig_rel, orig_pid): (i64, crate::Id) = rig
+        .library
+        .read(|c| {
+            Ok(c.query_row("SELECT id, public_id FROM release", [], |r| {
+                Ok((r.get(0)?, crate::Id::from_bytes(r.get(1)?)))
+            })?)
+        })
+        .unwrap();
+    // Origin memory is populated on creation and is immutable.
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT count(*) FROM entity_origin_memory WHERE entity_id = {orig_rel}"
+        )),
+        "1"
+    );
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.originImmutable",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let c = write.connection();
                 assert!(
                     c.execute(
-                        "INSERT INTO alias_observation
-                           (scope, name_a, name_b, spelling_a, spelling_b, normalizer_version,
-                            decision_id, observed_at_ms, rev)
-                         VALUES ('artist', 'a', 'b', 'A', NULL, 2, ?1, 1, ?2)",
-                        (dec, write.rev()),
+                        "UPDATE entity_origin_memory SET source_item_id = source_item_id
+                         WHERE entity_id = ?1",
+                        [orig_rel],
+                    )
+                    .is_err()
+                );
+                assert!(
+                    c.execute(
+                        "DELETE FROM entity_origin_memory WHERE entity_id = ?1",
+                        [orig_rel],
                     )
                     .is_err()
                 );
@@ -2677,4 +2809,673 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
             },
         )
         .unwrap();
+
+    // Add F2 (`b.flac`, same album `Tin Weather`) to `orig_rel`, plus two
+    // compilation files (`b.compilation.flac`) in the same folder forming `comp_rel`
+    // (2 native members). Then replace founding file F1 with a different audio
+    // file (`a.retagged.mp3`) so F1's original `source_item` is retired and only
+    // F2 holds `orig_rel`.
+    rig.put(F2, "b.flac");
+    rig.put("Moss Arcade/Tin Weather/c1.flac", "b.compilation.flac");
+    rig.put("Moss Arcade/Tin Weather/c2.flac", "b.compilation.flac");
+    rig.scan();
+    rig.put(F1, "a.retagged.mp3");
+    rig.scan();
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT count(*) FROM assignment a
+             JOIN source_item si ON si.id = a.source_item_id
+             JOIN track_appearance ta ON ta.id = a.appearance_id
+             WHERE a.superseded_at_ms IS NULL AND si.retired_at_ms IS NULL
+               AND ta.release_id = {orig_rel}"
+        )),
+        "1"
+    );
+
+    // Retag F2 to `b.compilation.flac` (identical audio hash -> same `source_item_id`)
+    // so it joins `comp_rel` (2 native members > 1), emptying `orig_rel`.
+    // `entity_emptied_memory` snapshots F2 and `entity_successor` links `orig_rel` -> `comp_rel`.
+    rig.put(F2, "b.compilation.flac");
+    rig.scan();
+    let other_rel: i64 = rig
+        .one(&format!(
+            "SELECT successor_id FROM entity_successor WHERE entity_id = {orig_rel}"
+        ))
+        .parse()
+        .unwrap();
+    assert_ne!(other_rel, orig_rel);
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT count(*) FROM entity_emptied_memory WHERE entity_id = {orig_rel}"
+        )),
+        "1"
+    );
+
+    // Owner edits `orig_rel` while superseded: edit propagates through `entity_successor`
+    // to `comp_rel`.
+    rig.library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "edit.set",
+                command: None,
+                client: None,
+            },
+            Kind::Release,
+            orig_pid,
+            "album",
+            "Owner Custom Album",
+        )
+        .unwrap();
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT display_title FROM release WHERE id = {other_rel}"
+        )),
+        "Owner Custom Album"
+    );
+
+    // Retag F2 back to `b.flac`: `orig_rel` reclaims its identity via
+    // `entity_emptied_memory` (even though founding F1 is retired), clears its
+    // emptied snapshot & successor, keeps the edit, and leaves `comp_rel` unedited.
+    rig.put(F2, "b.flac");
+    rig.scan();
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT count(*) FROM entity_successor WHERE entity_id = {orig_rel}"
+        )),
+        "0"
+    );
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT count(*) FROM entity_emptied_memory WHERE entity_id = {orig_rel}"
+        )),
+        "0"
+    );
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT display_title FROM release WHERE id = {orig_rel}"
+        )),
+        "Owner Custom Album"
+    );
+    assert_ne!(
+        rig.one(&format!(
+            "SELECT display_title FROM release WHERE id = {other_rel}"
+        )),
+        "Owner Custom Album"
+    );
+    let active_rel: i64 = rig
+        .one(&format!(
+            "SELECT ta.release_id FROM source_item si
+             JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+             JOIN track_appearance ta ON ta.id = a.appearance_id
+             WHERE si.provider_key = '{F2}'"
+        ))
+        .parse()
+        .unwrap();
+    assert_eq!(active_rel, orig_rel);
+}
+
+#[test]
+fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
+    let mut rig = Rig::new();
+    rig.put(FLAC, "a.flac");
+    rig.put("Second/other.mp3", "a.retagged.mp3");
+    rig.put("Third/comp.flac", "b.compilation.flac");
+    rig.scan();
+    let recs: Vec<i64> = rig
+        .rows("SELECT id FROM recording ORDER BY id")
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(recs.len() >= 2);
+    let rel_id: i64 = rig.one("SELECT id FROM release LIMIT 1").parse().unwrap();
+    let (r_a, r_b) = (recs[0], recs[1]);
+
+    // Self-loop and cross-kind successor are refused by schema CHECK / composite FK.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.successorConstraints",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let c = write.connection();
+                assert!(
+                    c.execute(
+                        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                         VALUES (?1, 'recording', ?1, ?2)",
+                        (r_a, write.rev()),
+                    )
+                    .is_err()
+                );
+                assert!(
+                    c.execute(
+                        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                         VALUES (?1, 'recording', ?2, ?3)",
+                        (r_a, rel_id, write.rev()),
+                    )
+                    .is_err()
+                );
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Add a 3rd recording via a distinct artist/title, merge C -> B and B -> A,
+    // verify 1-hop flattening (`C -> A`, `B -> A`) after resolve, then withdraw C -> B.
+    let (r_c, merge_cb): (i64, i64) = rig
+        .library
+        .write(
+            WriteRequest {
+                method: "test.mergeChain",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let c = write.connection();
+                let c_uuid = write.new_id()?;
+                c.execute(
+                    "INSERT INTO entity (kind, public_uuid, rev)
+                     VALUES ('recording', ?1, ?2)",
+                    (c_uuid.as_bytes(), write.rev()),
+                )?;
+                let r_c = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO recording (id, public_id, display_title, rev)
+                     VALUES (?1, ?2, 'Third', ?3)",
+                    (r_c, c_uuid.as_bytes(), write.rev()),
+                )?;
+                c.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'entity_merge', 'actor', 'person',
+                             json_object(
+                               'entityKind', 'recording', 'fromEntityId', ?2, 'toEntityId', ?3
+                             ),
+                             ?4, ?5)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        r_b,
+                        r_a,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                c.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'entity_merge', 'actor', 'person',
+                             json_object(
+                               'entityKind', 'recording', 'fromEntityId', ?2, 'toEntityId', ?3
+                             ),
+                             ?4, ?5)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        r_c,
+                        r_b,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                let merge_cb = c.last_insert_rowid();
+                crate::resolve_store::resolve_in(write, |_| {})?;
+                Ok(format!("{r_c}:{merge_cb}"))
+            },
+        )
+        .unwrap()
+        .result_json
+        .split_once(':')
+        .map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))
+        .unwrap();
+
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT successor_id FROM entity_successor WHERE entity_id = {r_b}"
+        )),
+        r_a.to_string()
+    );
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT successor_id FROM entity_successor WHERE entity_id = {r_c}"
+        )),
+        r_a.to_string()
+    );
+    // Zero 2-hop chains anywhere in entity_successor.
+    assert_eq!(
+        rig.one(
+            "SELECT count(*) FROM entity_successor s1
+             JOIN entity_successor s2 ON s2.entity_id = s1.successor_id"
+        ),
+        "0"
+    );
+
+    // Withdraw C -> B and re-resolve: C has no successor while B -> A remains.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.withdrawMerge",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record,
+                        withdraws_id, decided_at_ms, rev)
+                     VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        merge_cb,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                crate::resolve_store::resolve_in(write, |_| {})?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT count(*) FROM entity_successor WHERE entity_id = {r_c}"
+        )),
+        "0"
+    );
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT successor_id FROM entity_successor WHERE entity_id = {r_b}"
+        )),
+        r_a.to_string()
+    );
+}
+
+#[test]
+fn curation_decision_constraints_and_invalidation_hook_wiring() {
+    use ritornel_domain::library::Kind;
+    use ritornel_store::InvalidationSet;
+    use std::sync::{Arc, Mutex};
+
+    let mut rig = Rig::new();
+    let commits: Arc<Mutex<Vec<crate::Committed>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&commits);
+    rig.library.on_commit(Arc::new(move |committed| {
+        seen.lock().unwrap().push(committed)
+    }));
+
+    rig.put(FLAC, "a.flac");
+    rig.scan();
+    let history_rev = |rig: &Rig| -> i64 {
+        rig.one("SELECT history_input_revision FROM library_meta WHERE id = 1")
+            .parse()
+            .unwrap()
+    };
+    let meta_after_scan = rig.library.meta().unwrap();
+    assert_eq!(history_rev(&rig), meta_after_scan.revision);
+
+    let (rec_id, rec_pid): (i64, crate::Id) = rig
+        .library
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT id, public_id FROM recording LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, crate::Id::from_bytes(r.get(1)?)))
+                })?,
+            )
+        })
+        .unwrap();
+
+    // Metadata edit advances `history_input_revision` and emits `InvalidationSet::METADATA`.
+    let edit_written = rig
+        .library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "edit.set",
+                command: None,
+                client: None,
+            },
+            Kind::Recording,
+            rec_pid,
+            "title",
+            "Renamed Song",
+        )
+        .unwrap();
+    assert!(edit_written.touched.contains(InvalidationSet::METADATA));
+    assert_eq!(history_rev(&rig), edit_written.revision);
+
+    // Check schema constraints on `curation_decision`.
+    let decision_id: i64 = rig
+        .one(
+            "SELECT id FROM curation_decision
+             WHERE kind = 'metadata_edit' ORDER BY id DESC LIMIT 1",
+        )
+        .parse()
+        .unwrap();
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.decisionConstraints",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let c = write.connection();
+                // Immutability: UPDATE, DELETE, and INSERT OR REPLACE are refused.
+                assert!(
+                    c.execute(
+                        "UPDATE curation_decision SET record = '{}' WHERE id = ?1",
+                        [decision_id],
+                    )
+                    .is_err()
+                );
+                assert!(
+                    c.execute("DELETE FROM curation_decision WHERE id = ?1", [decision_id])
+                        .is_err()
+                );
+                assert!(
+                    c.execute(
+                        "INSERT OR REPLACE INTO curation_decision
+                           (id, public_uuid, kind, decision_origin, actor_kind,
+                            record, decided_at_ms, rev)
+                         VALUES (?1, ?2, 'metadata_edit', 'actor', 'person', '{}', ?3, ?4)",
+                        (
+                            decision_id,
+                            write.new_id()?.as_bytes(),
+                            write.now_ms(),
+                            write.rev()
+                        ),
+                    )
+                    .is_err()
+                );
+                // Origin vs actor CHECK: 'migration' cannot carry actor_kind; 'actor' requires it.
+                assert!(
+                    c.execute(
+                        "INSERT INTO curation_decision
+                           (public_uuid, kind, decision_origin, actor_kind,
+                            record, decided_at_ms, rev)
+                         VALUES (?1, 'confirm', 'migration', 'person', '{}', ?2, ?3)",
+                        (write.new_id()?.as_bytes(), write.now_ms(), write.rev()),
+                    )
+                    .is_err()
+                );
+                assert!(
+                    c.execute(
+                        "INSERT INTO curation_decision
+                           (public_uuid, kind, decision_origin, actor_kind,
+                            record, decided_at_ms, rev)
+                         VALUES (?1, 'confirm', 'actor', NULL, '{}', ?2, ?3)",
+                        (write.new_id()?.as_bytes(), write.now_ms(), write.rev()),
+                    )
+                    .is_err()
+                );
+                // Withdraw once succeeds; double-withdraw and withdraw-of-withdraw are refused.
+                c.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record,
+                        withdraws_id, decided_at_ms, rev)
+                     VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        decision_id,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                let withdraw_id = c.last_insert_rowid();
+                assert!(
+                    c.execute(
+                        "INSERT INTO curation_decision
+                           (public_uuid, kind, decision_origin, actor_kind, record,
+                            withdraws_id, decided_at_ms, rev)
+                         VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
+                        (
+                            write.new_id()?.as_bytes(),
+                            decision_id,
+                            write.now_ms(),
+                            write.rev()
+                        ),
+                    )
+                    .is_err()
+                );
+                assert!(
+                    c.execute(
+                        "INSERT INTO curation_decision
+                           (public_uuid, kind, decision_origin, actor_kind, record,
+                            withdraws_id, decided_at_ms, rev)
+                         VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
+                        (
+                            write.new_id()?.as_bytes(),
+                            withdraw_id,
+                            write.now_ms(),
+                            write.rev()
+                        ),
+                    )
+                    .is_err()
+                );
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Already withdrawn: `withdraw_metadata_edit` returns `Ok(None)` without taking a revision.
+    let rev_before = rig.revision();
+    assert!(
+        rig.library
+            .withdraw_metadata_edit(
+                WriteRequest {
+                    method: "edit.withdraw",
+                    command: None,
+                    client: None,
+                },
+                Kind::Recording,
+                rec_pid,
+                "title",
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rig.revision(), rev_before);
+
+    // `rebuild_display` clears the withdrawn edit and advances `history_input_revision`.
+    let rebuilt = rig
+        .library
+        .rebuild_display(WriteRequest {
+            method: "rebuild",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT display_title FROM recording WHERE id = {rec_id}"
+        )),
+        "Paper Kites"
+    );
+    assert_eq!(history_rev(&rig), rebuilt.0.revision);
+    let seen = commits.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|c| c.method == "edit.set" && c.touched.contains(InvalidationSet::METADATA))
+    );
+}
+
+#[test]
+fn imported_subject_match_advances_history_input_revision_and_tracks_recording_merges() {
+    let mut rig = Rig::new();
+    rig.put(FLAC, "a.flac");
+    rig.put("Other/track.ogg", "a.retagged.ogg");
+    rig.scan();
+
+    let history_rev = |rig: &Rig| -> i64 {
+        rig.one("SELECT history_input_revision FROM library_meta WHERE id = 1")
+            .parse()
+            .unwrap()
+    };
+    let rec_a: i64 = rig
+        .one("SELECT id FROM recording WHERE display_title = 'Paper Kites'")
+        .parse()
+        .unwrap();
+    let rec_b: i64 = rig
+        .one(&format!(
+            "SELECT id FROM recording WHERE id <> {rec_a} LIMIT 1"
+        ))
+        .parse()
+        .unwrap();
+
+    let account = rig
+        .library
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let batch = ritornel_source::Batch {
+        records: vec![ritornel_source::ImportRecord {
+            source_key: b"kites-1".to_vec(),
+            played_at_ms: 1_000,
+            track: ritornel_source::TrackText {
+                artist: "Moss Arcade".to_owned(),
+                album: Some("Tin Weather".to_owned()),
+                title: "Paper Kites".to_owned(),
+            },
+            ids: ritornel_source::Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        }],
+        span: ritornel_source::Span {
+            from_ms: 0,
+            to_ms: 2_000,
+        },
+        cursor: "{}".to_owned(),
+    };
+    // Ingesting and binding the imported subject advances `history_input_revision`.
+    let before_ingest = history_rev(&rig);
+    rig.library
+        .ingest(crate::Observations::Imports {
+            account,
+            batch: &batch,
+            full: false,
+        })
+        .unwrap();
+    rig.library.match_library_for(account).unwrap();
+    assert!(history_rev(&rig) > before_ingest);
+    let subject_id: i64 = rig
+        .one("SELECT id FROM source_item WHERE item_kind = 'scrobble_subject'")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT current_recording_id FROM source_item WHERE id = {subject_id}"
+        )),
+        rec_a.to_string()
+    );
+
+    // Merging `rec_a -> rec_b` updates the imported subject's cached
+    // `current_recording_id` too, not only file items.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.mergeRec",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'entity_merge', 'actor', 'person',
+                             json_object(
+                               'entityKind', 'recording', 'fromEntityId', ?2, 'toEntityId', ?3
+                             ),
+                             ?4, ?5)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        rec_a,
+                        rec_b,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                crate::resolve_store::resolve_in(write, |_| {})?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT current_recording_id FROM source_item WHERE id = {subject_id}"
+        )),
+        rec_b.to_string()
+    );
+
+    // Excluding the subject from `rec_b` and re-matching unbinds it and advances
+    // `history_input_revision`; withdrawing the exclusion and re-matching re-binds
+    // it and advances `history_input_revision` again.
+    let exclude_id: i64 = rig
+        .library
+        .write(
+            WriteRequest {
+                method: "test.excludeRec",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'exclude', 'actor', 'person',
+                             json_object('sourceItemId', ?2, 'recordingId', ?3, 'reason', NULL),
+                             ?4, ?5)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        subject_id,
+                        rec_b,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                Ok(write.connection().last_insert_rowid().to_string())
+            },
+        )
+        .unwrap()
+        .result_json
+        .parse()
+        .unwrap();
+    let before_unbind = history_rev(&rig);
+    assert_eq!(rig.library.match_library_for(account).unwrap(), 1);
+    assert!(history_rev(&rig) > before_unbind);
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT coalesce(current_recording_id, -1) FROM source_item WHERE id = {subject_id}"
+        )),
+        "-1"
+    );
+
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.withdrawExclude",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record,
+                        withdraws_id, decided_at_ms, rev)
+                     VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        exclude_id,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let before_rebind = history_rev(&rig);
+    assert_eq!(rig.library.match_library_for(account).unwrap(), 1);
+    assert!(history_rev(&rig) > before_rebind);
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT current_recording_id FROM source_item WHERE id = {subject_id}"
+        )),
+        rec_b.to_string()
+    );
 }

@@ -98,9 +98,14 @@ async fn as_client(server: &Server, session: Id, kind: SubjectKind) -> Client {
 
 /// The newest row of `table`, as who it says made it.
 fn newest(data_dir: &Path, table: &str) -> Who {
+    let session_col = if table == "curation_decision" {
+        "actor_session_uuid"
+    } else {
+        "actor_session_pid"
+    };
     library(data_dir)
         .query_row(
-            &format!("SELECT actor_kind, actor_session_pid FROM {table} ORDER BY id DESC LIMIT 1"),
+            &format!("SELECT actor_kind, {session_col} FROM {table} ORDER BY id DESC LIMIT 1"),
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -223,7 +228,7 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
         })
         .await
         .unwrap();
-    assert_eq!(&newest(data_dir, "answer"), by);
+    assert_eq!(&newest(data_dir, "curation_decision"), by);
     assert_eq!(&revised::<CorrectionsKeepApart>(data_dir), by);
     client
         .call::<CorrectionsUndo>(&UndoParams {
@@ -232,7 +237,7 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
         })
         .await
         .unwrap();
-    assert_eq!(&newest(data_dir, "answer"), by);
+    assert_eq!(&newest(data_dir, "curation_decision"), by);
     assert_eq!(&revised::<CorrectionsUndo>(data_dir), by);
 
     let zones = client.call::<HistoryZones>(&NoParams {}).await.unwrap();
