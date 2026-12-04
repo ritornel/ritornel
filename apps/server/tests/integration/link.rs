@@ -8,18 +8,20 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    LibraryStats, LinkInvite, LinkListen, LinkManage, LinkPing, LinkStatusCall, PlaybackGet,
-    PlaybackPause, PlaybackPlay, QueueWindow, RatingsSet, ServerSetSettings, ServerSettingsCall,
+    LibraryCreate, LibraryStats, LinkInvite, LinkListen, LinkManage, LinkPing, LinkStatusCall,
+    ListClose, ListOpen, ListWindowCall, PlaybackGet, PlaybackPause, PlaybackPlay, QueueWindow,
+    RatingsSet, ScanStart, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
     SourcesAdd,
 };
 use ritornel_client::contract::{
     Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, InviteLink,
-    LinkInviteParams, LinkListenParams, LinkManageParams, LinkPingParams, LinkRequest, LinkStatus,
-    ListKind, ListOpenParams, ListenTaken, MIN_CONTRACT_VERSION, NoParams, Permission,
-    PermissionSet, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams,
-    PlaybackStatus, PlayerKind, Query, QueueWindowParams, RatingSetParams, Row, SecretString,
-    SecretUrl, ServerRole, SetBy, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic,
-    Window, capability, hex, link_request_proof, route,
+    LibraryCreateParams, LinkInviteParams, LinkListenParams, LinkManageParams, LinkPingParams,
+    LinkRequest, LinkStatus, ListKind, ListOpenParams, ListWindowParams, ListenTaken,
+    MIN_CONTRACT_VERSION, NoParams, Permission, PermissionSet, PlaySource, PlaybackCommandParams,
+    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, Query, QueueWindowParams,
+    RatingSetParams, Row, ScanStartParams, SecretString, SecretUrl, ServerRole, SetBy,
+    SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, ViewParams, Window, capability,
+    hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -110,12 +112,23 @@ async fn scan(scratch: &Scratch, hub: &mut Client) {
 
 async fn scan_folder(hub: &mut Client, folder: &Path) {
     let source = hub
-        .add_source(key(), "music", folder.to_str().unwrap())
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: key(),
+            name: "music".to_owned(),
+            path: folder.to_str().unwrap().to_owned(),
+        })
         .await
         .unwrap()
         .source;
     hub.subscribe(&[Topic::Jobs]).await.unwrap();
-    let job = hub.start_scan(key(), source.source_id).await.unwrap().job;
+    let job = hub
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
+        .await
+        .unwrap()
+        .job;
     loop {
         if let Event::Jobs(event) = hub.next_event().await.unwrap().unwrap()
             && event.job.job_id == job.job_id
@@ -290,7 +303,9 @@ async fn two(scratch: &Scratch) -> (Server, Client, Server, Client) {
     let hub = start(scratch, "hub").await;
     let hub_client = client(scratch, "hub", &hub).await;
     hub_client
-        .create_library(ritornel_client::idempotency_key().unwrap())
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: ritornel_client::idempotency_key().unwrap(),
+        })
         .await
         .unwrap();
     let desk = start(scratch, "desk").await;
@@ -316,15 +331,27 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
         let held = joined.hub.clone().unwrap();
         assert_eq!(held.server_id, hub.server_id());
         assert_eq!(held.routes, vec![hub.endpoint().to_string()]);
-        let library = hub_client.status().await.unwrap().library.unwrap();
+        let library = hub_client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .library
+            .unwrap();
         assert_eq!(held.library_id, library.library_id);
         assert_eq!(
-            desk_client.status().await.unwrap().role,
+            desk_client
+                .call::<ServerStatus>(&NoParams {})
+                .await
+                .unwrap()
+                .role,
             ServerRole::Satellite
         );
 
         // A forwarded call completes the hub hello before we check its capabilities.
-        desk_client.library_stats().await.unwrap();
+        desk_client
+            .call::<LibraryStats>(&NoParams {})
+            .await
+            .unwrap();
         // Device calls are served at the hub, including when reached through a satellite.
         assert_eq!(
             descriptor.has(capability::DEVICES),
@@ -572,7 +599,7 @@ async fn an_invite_works_once_and_only_for_the_hub_it_names() {
         assert!(page.starts_with("HTTP/1.1 403"), "{page}");
         assert!(page.contains("a page may not link"), "{page}");
         assert_eq!(
-            desk_client.status().await.unwrap().role,
+            desk_client.call::<ServerStatus>(&NoParams {}).await.unwrap().role,
             ServerRole::Unassigned
         );
     })
@@ -663,7 +690,9 @@ async fn only_a_hub_listening_beyond_loopback_invites_and_only_an_empty_server_j
         let other = start(&scratch, "other").await;
         let other_client = client(&scratch, "other", &other).await;
         other_client
-            .create_library(ritornel_client::idempotency_key().unwrap())
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: ritornel_client::idempotency_key().unwrap(),
+            })
             .await
             .unwrap();
         let refused = join(&other_client, &invite(&hub, &hub_client).await)
@@ -710,7 +739,7 @@ async fn a_satellite_opens_a_socket_at_its_hub_with_its_link_session_and_no_tick
         // It reads the library it forwards for, and not the hub's own status,
         // which a satellite answers for itself.
         linked.call::<LibraryStats>(&NoParams {}).await.unwrap();
-        let refused = linked.status().await.unwrap_err();
+        let refused = linked.call::<ServerStatus>(&NoParams {}).await.unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Forbidden), "{refused}");
         // Through its link it may not invite another server.
         let refused = linked
@@ -786,19 +815,34 @@ async fn a_satellite_reads_the_hubs_library_through_its_link() {
             .unwrap();
         assert_eq!(through, at_hub);
 
-        let at_hub = hub_client.list_open(&songs()).await.unwrap();
-        let through = desk_client.list_open(&songs()).await.unwrap();
+        let at_hub = hub_client.call::<ListOpen>(&songs()).await.unwrap();
+        let through = desk_client.call::<ListOpen>(&songs()).await.unwrap();
         assert!(through.total > 0);
         assert_eq!(through.total, at_hub.total);
         assert_eq!(through.rows, at_hub.rows);
         // The view is held at the hub for the satellite's client, and read
         // through it.
-        let window = desk_client.list_window(&through.view, 0, 10).await.unwrap();
+        let window = desk_client
+            .call::<ListWindowCall>(&ListWindowParams {
+                view: through.view.clone(),
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
         assert_eq!(window.rows, at_hub.rows);
 
         // The satellite says whose library it reads, and that it answers.
-        let status = desk_client.status().await.unwrap();
-        let library = hub_client.status().await.unwrap().library.unwrap();
+        let status = desk_client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap();
+        let library = hub_client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .library
+            .unwrap();
         assert_eq!(status.library.unwrap().library_id, library.library_id);
         let hub = status.hub.unwrap();
         assert_eq!(hub.answers, Some(true));
@@ -845,7 +889,7 @@ async fn an_embedded_client_reads_album_art_through_its_satellite_and_keeps_it_o
             .await
             .unwrap();
         let albums = client
-            .list_open(&ListOpenParams {
+            .call::<ListOpen>(&ListOpenParams {
                 kind: ListKind::Albums,
                 ..songs()
             })
@@ -906,7 +950,7 @@ async fn a_satellites_clients_reach_what_its_link_forwards() {
                 .await
                 .unwrap_or_else(|error| panic!("{method}: {error}"));
         }
-        let opened = desk_client.list_open(&songs()).await.unwrap();
+        let opened = desk_client.call::<ListOpen>(&songs()).await.unwrap();
         desk_client
             .call_raw("list.close", json!({ "view": opened.view }))
             .await
@@ -925,7 +969,8 @@ async fn the_hubs_library_events_reach_a_satellites_client() {
         let scratch = Scratch::new();
         let (_hub, hub_client, _desk, mut desk_client) = linked(&scratch).await;
         desk_client.subscribe(&[Topic::Library]).await.unwrap();
-        let Row::Song(song) = hub_client.list_open(&songs()).await.unwrap().rows[0].clone() else {
+        let Row::Song(song) = hub_client.call::<ListOpen>(&songs()).await.unwrap().rows[0].clone()
+        else {
             panic!("not a song");
         };
         // A change made at the hub, by any client.
@@ -998,11 +1043,23 @@ async fn while_the_hub_is_away_a_satellite_says_so_and_comes_back_with_it() {
         assert_eq!(error.kind(), ErrorCode::Unavailable);
         assert_eq!(error.data.details["reason"], "hub_unreachable");
         assert!(error.data.details.contains_key("sinceMs"));
-        let hub_status = desk_client.status().await.unwrap().hub.unwrap();
+        let hub_status = desk_client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .hub
+            .unwrap();
         assert_eq!(hub_status.answers, Some(false));
         assert!(hub_status.problem.is_some());
         // Its library is still the hub's: nothing says it is gone.
-        assert!(desk_client.status().await.unwrap().library.is_some());
+        assert!(
+            desk_client
+                .call::<ServerStatus>(&NoParams {})
+                .await
+                .unwrap()
+                .library
+                .is_some()
+        );
 
         // The hub comes back where it was, and the satellite reads it
         // again, on the same session.
@@ -1014,7 +1071,12 @@ async fn while_the_hub_is_away_a_satellite_says_so_and_comes_back_with_it() {
                 Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
             }
         }
-        let hub_status = desk_client.status().await.unwrap().hub.unwrap();
+        let hub_status = desk_client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .hub
+            .unwrap();
         assert_eq!(hub_status.answers, Some(true));
         drop(hub);
     })
@@ -1075,7 +1137,12 @@ async fn linked_player_of(
 ) -> (Server, Client, Server, Client) {
     let hub = start(scratch, "hub").await;
     let mut hub_client = client(scratch, "hub", &hub).await;
-    hub_client.create_library(key()).await.unwrap();
+    hub_client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     scan_folder(&mut hub_client, folder).await;
     let desk = start_playing_with(scratch, "desk", speed, cache_bytes).await;
     let desk_client = client(scratch, "desk", &desk).await;
@@ -1133,7 +1200,7 @@ async fn a_satellite_keeps_no_more_of_the_hubs_music_than_its_cache_size() {
         // pulled, unless it plays.
         let (_hub, _hub_client, _desk, mut desk_client) =
             linked_player_with(&scratch, 100, Some(1)).await;
-        let songs = desk_client.list_open(&songs()).await.unwrap();
+        let songs = desk_client.call::<ListOpen>(&songs()).await.unwrap();
         let ids: Vec<_> = songs
             .rows
             .iter()
@@ -1190,14 +1257,19 @@ async fn a_satellite_answers_and_stops_while_a_slow_pull_is_under_way() {
         .await
         .unwrap();
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         scan(&scratch, &mut hub_client).await;
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         let desk_client = client(&scratch, "desk", &desk).await;
         join(&desk_client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
 
         // Each call is answered while the master is pulled, long before
         // the pull could end.
@@ -1307,14 +1379,19 @@ async fn a_satellites_stop_ends_its_pull_and_leaves_nothing_behind() {
         .await
         .unwrap();
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         scan(&scratch, &mut hub_client).await;
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         let desk_client = client(&scratch, "desk", &desk).await;
         join(&desk_client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
                 player: None,
@@ -1369,14 +1446,14 @@ async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song
         std::fs::copy(fixtures.join(next), music.join(next)).unwrap();
         let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client.call::<LibraryCreate>(&LibraryCreateParams { idempotency_key: key() }).await.unwrap();
         scan_folder(&mut hub_client, &music).await;
         let desk = start_playing_with(&scratch, "desk", 100, None).await;
         let mut client = client(&scratch, "desk", &desk).await;
         join(&client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let songs = client.list_open(&songs()).await.unwrap();
+        let songs = client.call::<ListOpen>(&songs()).await.unwrap();
         let id = |title| {
             songs
                 .rows
@@ -1421,7 +1498,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, _hub_client, _desk, mut desk_client) = linked_player(&scratch).await;
-        let songs = desk_client.list_open(&songs()).await.unwrap();
+        let songs = desk_client.call::<ListOpen>(&songs()).await.unwrap();
         let ids: Vec<_> = songs
             .rows
             .iter()
@@ -1476,7 +1553,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
         play_to_the_end(&mut desk_client, PlaySource::View { view: songs.view }).await;
         // A view of albums is not a list of songs, there as here.
         let albums = desk_client
-            .list_open(&ListOpenParams {
+            .call::<ListOpen>(&ListOpenParams {
                 kind: ListKind::Albums,
                 ..self::songs()
             })
@@ -1619,7 +1696,7 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, _hub_client, desk, mut desk_client) = linked_player(&scratch).await;
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
         delivered(&scratch).await;
         let taken = at_hub(&scratch, desk.server_id());
@@ -1667,7 +1744,7 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
         super::launch::long_track(&music);
         let (hub, hub_client, desk, mut desk_client) =
             linked_player_of(&scratch, &music, 1, None).await;
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
 
         // The hub goes while the track plays from the copy pulled for it.
         desk_client.subscribe(&[Topic::Playback]).await.unwrap();
@@ -1724,7 +1801,7 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, _hub_client, desk, mut desk_client) = linked_player(&scratch).await;
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![ids[0]] }).await;
         delivered(&scratch).await;
         // The listen as the hub stored it, as a satellite whose
@@ -2145,7 +2222,14 @@ async fn a_satellites_clients_hear_when_the_hub_goes_and_comes_back() {
         // and says so on its own status.
         loop {
             if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
-                && desk_client.status().await.unwrap().hub.unwrap().answers == Some(false)
+                && desk_client
+                    .call::<ServerStatus>(&NoParams {})
+                    .await
+                    .unwrap()
+                    .hub
+                    .unwrap()
+                    .answers
+                    == Some(false)
             {
                 break;
             }
@@ -2153,7 +2237,14 @@ async fn a_satellites_clients_hear_when_the_hub_goes_and_comes_back() {
         let _hub = start_on(&scratch, "hub", Listen::on_port(port)).await;
         loop {
             if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
-                && desk_client.status().await.unwrap().hub.unwrap().answers == Some(true)
+                && desk_client
+                    .call::<ServerStatus>(&NoParams {})
+                    .await
+                    .unwrap()
+                    .hub
+                    .unwrap()
+                    .answers
+                    == Some(true)
             {
                 break;
             }
@@ -2324,7 +2415,12 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
         let scratch = Scratch::new();
         let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         scan(&scratch, &mut hub_client).await;
         let relay = Relay::to(&scratch, "hub", &hub).await;
         let grace = Duration::from_secs(1);
@@ -2361,7 +2457,7 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
             .unwrap()
             .link;
         join(&desk_client, link.expose()).await.unwrap();
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
 
         // The hub stops answering while the first of two plays of a song
         // goes on. The second is ready by then, and the first's listen is
@@ -2424,7 +2520,8 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
 
 /// Rates the first song at the hub, as any client of the hub may.
 async fn rate(hub_client: &Client, rating: u32) {
-    let Row::Song(song) = hub_client.list_open(&songs()).await.unwrap().rows[0].clone() else {
+    let Row::Song(song) = hub_client.call::<ListOpen>(&songs()).await.unwrap().rows[0].clone()
+    else {
         panic!("not a song");
     };
     hub_client
@@ -2442,7 +2539,14 @@ async fn rate(hub_client: &Client, rating: u32) {
 async fn hub_answers(desk_client: &mut Client, answers: bool) {
     loop {
         if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
-            && desk_client.status().await.unwrap().hub.unwrap().answers == Some(answers)
+            && desk_client
+                .call::<ServerStatus>(&NoParams {})
+                .await
+                .unwrap()
+                .hub
+                .unwrap()
+                .answers
+                == Some(answers)
         {
             return;
         }
@@ -2794,7 +2898,12 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
         let scratch = Scratch::new();
         let hub = start_playing_with(&scratch, "hub", 1, None).await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         let mut desk_client = client(&scratch, "desk", &desk).await;
         assert!(
@@ -2948,7 +3057,8 @@ async fn the_hub_reports_what_plays_on_the_satellite_and_its_open_output() {
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, mut hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let Row::Song(song) = desk_client.list_open(&songs()).await.unwrap().rows[0].clone() else {
+        let Row::Song(song) = desk_client.call::<ListOpen>(&songs()).await.unwrap().rows[0].clone()
+        else {
             panic!("the scanned track is missing");
         };
         let title = song.title.unwrap();
@@ -3033,7 +3143,7 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
             .await
             .unwrap();
 
-        let songs = limited.list_open(&songs()).await.unwrap();
+        let songs = limited.call::<ListOpen>(&songs()).await.unwrap();
         let Row::Song(song) = songs.rows[0].clone() else {
             panic!("no scanned track");
         };
@@ -3151,9 +3261,9 @@ async fn a_remote_view_over_twenty_thousand_rows_is_refused_before_loading_the_p
         let scratch = Scratch::new();
         let (_hub, mut controller, desk, local) = linked_player_at(&scratch, 1).await;
         wait_for_player(&mut controller, desk.server_id()).await;
-        let original = controller.list_open(&songs()).await.unwrap();
+        let original = controller.call::<ListOpen>(&songs()).await.unwrap();
         add_view_rows(&scratch, 20_001 - original.total);
-        let opened = controller.list_open(&songs()).await.unwrap();
+        let opened = controller.call::<ListOpen>(&songs()).await.unwrap();
         assert_eq!(opened.total, 20_001);
         let error = controller
             .call_raw(
@@ -3189,7 +3299,7 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
         let target = desk.server_id();
         wait_for_player(&mut controller, target).await;
         add_view_rows(&scratch, 2);
-        let opened = controller.list_open(&songs()).await.unwrap();
+        let opened = controller.call::<ListOpen>(&songs()).await.unwrap();
         let mut tracks = song_ids(&opened.rows);
         let fixtures: Vec<_> = opened
             .rows
@@ -3268,7 +3378,15 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
             controller.call_raw("queue.add", add.clone()).await.unwrap(),
             added
         );
-        assert!(controller.list_close(&opened.view).await.unwrap().closed);
+        assert!(
+            controller
+                .call::<ListClose>(&ViewParams {
+                    view: opened.view.clone()
+                })
+                .await
+                .unwrap()
+                .closed
+        );
         assert_eq!(
             controller
                 .call_raw("playback.play", play.clone())
@@ -3371,7 +3489,7 @@ async fn a_satellite_controller_can_play_its_song_view_on_another_satellite() {
             })
         };
         let albums = controller
-            .list_open(&ListOpenParams {
+            .call::<ListOpen>(&ListOpenParams {
                 kind: ListKind::Albums,
                 ..songs()
             })
@@ -3382,7 +3500,7 @@ async fn a_satellite_controller_can_play_its_song_view_on_another_satellite() {
             .await
             .unwrap_err();
         assert_eq!(code(&error), Some(ErrorCode::Invalid));
-        let view = controller.list_open(&songs()).await.unwrap();
+        let view = controller.call::<ListOpen>(&songs()).await.unwrap();
         let request = play(view.view.clone());
         let played = controller
             .call_raw("playback.play", request.clone())
@@ -3394,7 +3512,15 @@ async fn a_satellite_controller_can_play_its_song_view_on_another_satellite() {
             .unwrap();
         assert!(state.shuffle);
         assert_eq!(state.queue_length, view.total);
-        assert!(controller.list_close(&view.view).await.unwrap().closed);
+        assert!(
+            controller
+                .call::<ListClose>(&ViewParams {
+                    view: view.view.clone()
+                })
+                .await
+                .unwrap()
+                .closed
+        );
         assert_eq!(
             controller.call_raw("playback.play", request).await.unwrap(),
             played
@@ -3411,7 +3537,7 @@ async fn the_player_loads_hub_checked_tracks_without_validation_round_trips() {
         let scratch = Scratch::new();
         let hub = start(&scratch, "hub").await;
         let mut controller = client(&scratch, "hub", &hub).await;
-        controller.create_library(key()).await.unwrap();
+        controller.call::<LibraryCreate>(&LibraryCreateParams { idempotency_key: key() }).await.unwrap();
         scan(&scratch, &mut controller).await;
         let relay = Relay::to(&scratch, "hub", &hub).await;
         let link = controller
@@ -3427,9 +3553,9 @@ async fn the_player_loads_hub_checked_tracks_without_validation_round_trips() {
         join(&local, link.expose()).await.unwrap();
         wait_for_player(&mut controller, desk.server_id()).await;
 
-        let current = song_ids(&controller.list_open(&songs()).await.unwrap().rows)[0];
+        let current = song_ids(&controller.call::<ListOpen>(&songs()).await.unwrap().rows)[0];
         add_view_rows(&scratch, 1);
-        let probe = song_ids(&controller.list_open(&songs()).await.unwrap().rows)
+        let probe = song_ids(&controller.call::<ListOpen>(&songs()).await.unwrap().rows)
             .into_iter().find(|id| *id != current).unwrap();
         let request = |ids| json!({"idempotencyKey":key(),"source":{"type":"tracks","ids":ids},"place":{"type":"end"}});
         // Populate the stopped player's current entry (which reads its title once).
@@ -3513,7 +3639,11 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
         let scratch = Scratch::new();
         let hub = start_playing_with(&scratch, "hub", 1, None).await;
         let h = client(&scratch, "hub", &hub).await;
-        h.create_library(key()).await.unwrap();
+        h.call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         let mut d = client(&scratch, "desk", &desk).await;
         join(
@@ -3611,11 +3741,15 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
 async fn move_hub(scratch: &Scratch) -> (Server, Client, ritornel_contract::Id) {
     let hub = start_playing_with(scratch, "hub", 1, None).await;
     let mut c = client(scratch, "hub", &hub).await;
-    c.create_library(key()).await.unwrap();
+    c.call::<LibraryCreate>(&LibraryCreateParams {
+        idempotency_key: key(),
+    })
+    .await
+    .unwrap();
     super::launch::long_track(&scratch.0.0.join("music"));
     scan(scratch, &mut c).await;
     let tone = c
-        .list_open(&songs())
+        .call::<ListOpen>(&songs())
         .await
         .unwrap()
         .rows
@@ -4071,13 +4205,17 @@ async fn a_move_to_a_satellite_and_repeat_one_each_show_a_new_now_playing() {
         };
         let hub = start_with_run(&scratch, "hub", run).await;
         let mut h = client(&scratch, "hub", &hub).await;
-        h.create_library(key()).await.unwrap();
+        h.call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
         let folder = scratch.data_dir("music");
         std::fs::create_dir_all(&folder).unwrap();
         tone::write_aiff(&folder.join("01.aiff"), "Paper Kites", "1", 440.0, 40);
         tone::write_aiff(&folder.join("02.aiff"), "River Stones", "2", 660.0, 40);
         scan_folder(&mut h, &folder).await;
-        let tracks = h.list_open(&songs()).await.unwrap().rows;
+        let tracks = h.call::<ListOpen>(&songs()).await.unwrap().rows;
         let appearance = |title| {
             tracks
                 .iter()
@@ -4365,7 +4503,10 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .unwrap();
         // Its link carries its ping, but not a list of the hub's servers,
         // which a satellite answers for itself.
-        let refused = monitor_ws.servers().await.unwrap_err();
+        let refused = monitor_ws
+            .call::<ServersList>(&NoParams {})
+            .await
+            .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Forbidden), "{refused}");
         monitor_ws
             .call::<LinkPing>(&LinkPingParams {
@@ -4471,7 +4612,7 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
         std::fs::create_dir_all(&extra).unwrap();
         std::fs::copy(fixtures.join("a.retagged.flac"), extra.join("01.flac")).unwrap();
         let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let listed = hub_client.list_open(&songs()).await.unwrap();
+        let listed = hub_client.call::<ListOpen>(&songs()).await.unwrap();
         let tracks: Vec<_> = listed
             .rows
             .iter()
@@ -4635,7 +4776,12 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         let scratch = Scratch::new();
         let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         // Long enough to be playing still once the controls are answered.
         let music = scratch.data_dir("music");
         super::launch::long_track(&music);
@@ -4735,7 +4881,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             .link;
         join(&desk_play, invite.expose()).await.unwrap();
 
-        let listed = hub_client.list_open(&songs()).await.unwrap();
+        let listed = hub_client.call::<ListOpen>(&songs()).await.unwrap();
         let Row::Song(song) = &listed.rows[0] else {
             panic!("expected scanned song");
         };
@@ -4954,7 +5100,14 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
         let source_id: ritornel_contract::Id =
             serde_json::from_value(sources["sources"][0]["sourceId"].clone()).unwrap();
         hub_client.subscribe(&[Topic::Jobs]).await.unwrap();
-        let job = hub_client.start_scan(key(), source_id).await.unwrap().job;
+        let job = hub_client
+            .call::<ScanStart>(&ScanStartParams {
+                idempotency_key: key(),
+                source_id,
+            })
+            .await
+            .unwrap()
+            .job;
         loop {
             if let Event::Jobs(event) = hub_client.next_event().await.unwrap().unwrap()
                 && event.job.job_id == job.job_id
@@ -5041,7 +5194,7 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
         std::fs::create_dir_all(&extra).unwrap();
         std::fs::copy(fixtures.join("a.retagged.flac"), extra.join("01.flac")).unwrap();
         let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let opened = desk_client.list_open(&songs()).await.unwrap();
+        let opened = desk_client.call::<ListOpen>(&songs()).await.unwrap();
         assert!(opened.rows.len() >= 2, "need at least two rows");
         let Row::Song(first) = &opened.rows[0] else {
             panic!("expected song row 0");
@@ -5491,10 +5644,10 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
 async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_a_folder() {
     use ritornel_client::contract::SyncDeviceActivity;
     use ritornel_client::contract::methods::{
-        DevicesAddFolder, DevicesForget, DevicesGet, DevicesList, DevicesSet, DevicesSync,
+        DevicesAddFolder, DevicesForget, DevicesGet, DevicesList, DevicesSet, DevicesSync, JobsGet,
     };
     use ritornel_client::contract::{
-        AddSyncFolderParams, NoParams, SyncDeviceParams, SyncDeviceSyncParams,
+        AddSyncFolderParams, JobGetParams, NoParams, SyncDeviceParams, SyncDeviceSyncParams,
     };
 
     bounded(async {
@@ -5578,7 +5731,13 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
             .unwrap();
         // Its job and its events are the hub's, and reach the satellite.
         loop {
-            let job = desk_client.job(started.job.job_id).await.unwrap().job;
+            let job = desk_client
+                .call::<JobsGet>(&JobGetParams {
+                    job_id: started.job.job_id,
+                })
+                .await
+                .unwrap()
+                .job;
             if job.state.ended() {
                 break;
             }
@@ -5722,7 +5881,12 @@ async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite
         let scratch = Scratch::new();
         let hub = start(&scratch, "hub").await;
         let hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
 
         // A pre-v14 client calling `server.hello` without `minContractVersion`
         // gets `unsupported` with `contractVersion` rather than a parse error.

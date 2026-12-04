@@ -3,9 +3,9 @@
 
 use std::io::Write;
 
-use ritornel_client::contract::methods::RecordDismiss;
+use ritornel_client::contract::methods::{RecordDismiss, ServerStatus as ServerStatusCall};
 use ritornel_client::contract::{
-    BackupStatus, DismissParams, RecordProblem, RecordStatus, ServerStatus, WatchStatus,
+    BackupStatus, DismissParams, NoParams, RecordProblem, RecordStatus, ServerStatus, WatchStatus,
     WatchedFolder, WatchedKind,
 };
 use ritornel_client::{local, record};
@@ -27,15 +27,9 @@ pub(crate) fn status(
                 })
                 .await?;
         }
-        client.status().await
+        client.call::<ServerStatusCall>(&NoParams {}).await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &status,
-        serde_json::to_string_pretty,
-        render,
-    )
+    server::print(&args.server, out, &status, render)
 }
 
 /// The status as a person reads it: one fact a line.

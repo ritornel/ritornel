@@ -8,7 +8,10 @@
 
 use std::io::Write;
 
-use ritornel_client::contract::{Count, LibraryCreated, LibraryStats};
+use ritornel_client::contract::methods::{LibraryCreate, LibraryStats as LibraryStatsCall};
+use ritornel_client::contract::{
+    Count, LibraryCreateParams, LibraryCreated, LibraryStats, NoParams,
+};
 use ritornel_client::local;
 
 use crate::cli::{Error, ServerArgs};
@@ -22,9 +25,13 @@ pub(crate) fn create(
     // One key for the one thing asked. The command is sent once: this
     // program does not send it again, so a person who runs it twice asks
     // twice, and the second is refused.
-    let key = ritornel_client::idempotency_key()?;
-    let created = server::ask(args, env, async |client| client.create_library(key).await)?;
-    server::print(args, out, &created, serde_json::to_string_pretty, render)
+    let idempotency_key = ritornel_client::idempotency_key()?;
+    let created = server::ask(args, env, async |client| {
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams { idempotency_key })
+            .await
+    })?;
+    server::print(args, out, &created, render)
 }
 
 fn render(created: &LibraryCreated) -> String {
@@ -43,14 +50,10 @@ pub(crate) fn stats(
     env: local::Env<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let stats = server::ask(args, env, async |client| client.library_stats().await)?;
-    server::print(
-        args,
-        out,
-        &stats,
-        serde_json::to_string_pretty,
-        render_stats,
-    )
+    let stats = server::ask(args, env, async |client| {
+        client.call::<LibraryStatsCall>(&NoParams {}).await
+    })?;
+    server::print(args, out, &stats, render_stats)
 }
 
 /// A count, and the share of `whole` that it is.

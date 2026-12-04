@@ -31,11 +31,14 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use ritornel_client::Client;
-use ritornel_contract::methods::{ArtistGet, HistoryArtist};
+use ritornel_contract::methods::{
+    ArtistGet, HistoryArtist, ListClose, ListOpen, ListSectionsCall, ListWindowCall,
+};
 use ritornel_contract::{
     AlbumTile, ArtistGetParams, ArtistPage, ContextKind, Event, FILTER_VERSION, Filter,
-    HistoryArtistParams, HistoryOf, Id, LibraryChange, ListKind, ListOpenParams, PlayContext,
-    Predicate, Query, RecordPlayed, Row, Section, Shelf, SongRow, Sort, SortKey,
+    HistoryArtistParams, HistoryOf, Id, LibraryChange, ListKind, ListOpenParams, ListWindowParams,
+    PlayContext, Predicate, Query, RecordPlayed, Row, Section, Shelf, SongRow, Sort, SortKey,
+    ViewParams,
 };
 
 use crate::banner::{self, Actions, Banner};
@@ -86,7 +89,7 @@ async fn read_whole(
     query: Query,
 ) -> Result<Whole, ritornel_client::Error> {
     let opened = client
-        .list_open(&ListOpenParams {
+        .call::<ListOpen>(&ListOpenParams {
             kind,
             query,
             window: Some(ritornel_contract::Window {
@@ -100,17 +103,29 @@ async fn read_whole(
     let read = async {
         while (rows.len() as u64) < opened.total {
             let window = client
-                .list_window(&opened.view, rows.len() as u64, WINDOW)
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view: opened.view.clone(),
+                    offset: rows.len() as u64,
+                    limit: WINDOW,
+                })
                 .await?;
             if window.rows.is_empty() {
                 break;
             }
             rows.extend(window.rows);
         }
-        client.list_sections(&opened.view).await
+        client
+            .call::<ListSectionsCall>(&ViewParams {
+                view: opened.view.clone(),
+            })
+            .await
     };
     let sections = read.await;
-    let _ = client.list_close(&opened.view).await;
+    let _ = client
+        .call::<ListClose>(&ViewParams {
+            view: opened.view.clone(),
+        })
+        .await;
     Ok(Whole {
         rows,
         sections: sections?.sections,

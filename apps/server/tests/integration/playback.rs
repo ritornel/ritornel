@@ -11,17 +11,18 @@ use std::sync::Arc;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    AlbumGet, HistoryRecent, ListClose, ListOpen, PlaybackGet, PlaybackPause, PlaybackPlay,
-    PlaybackSet, PlaybackSkip, QueueAdd, QueueClear, QueueRemove, QueueWindow, RatingsSet,
-    SourcesTracks,
+    AlbumGet, HistoryRecent, LibraryCreate, ListClose, ListOpen, PlaybackGet, PlaybackPause,
+    PlaybackPlay, PlaybackSet, PlaybackSkip, QueueAdd, QueueClear, QueueRemove, QueueWindow,
+    RatingsSet, ScanStart, SourcesAdd, SourcesTracks,
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumRef, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams,
-    HistoryRecentParams, Id, ListKind, ListOpenParams, PlaySource, PlaybackCommandParams,
-    PlaybackGetParams, PlaybackPlayParams, PlaybackSetParams, PlaybackSkipParams, PlaybackStatus,
-    Query, QueueAddParams, QueueClearParams, QueueOrder, QueuePlace, QueueRemoveParams,
-    QueueWindowParams, RatingSetParams, Repeat, Row, SkipDirection, SongRow, SourcesTracksParams,
-    TokenRole, Topic, ViewParams, Window, capability,
+    HistoryRecentParams, Id, LibraryCreateParams, ListKind, ListOpenParams, PlaySource,
+    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSetParams,
+    PlaybackSkipParams, PlaybackStatus, Query, QueueAddParams, QueueClearParams, QueueOrder,
+    QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams, Repeat, Row,
+    ScanStartParams, SkipDirection, SongRow, SourcesAddParams, SourcesTracksParams, TokenRole,
+    Topic, ViewParams, Window, capability,
 };
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server};
@@ -82,19 +83,31 @@ async fn server_at(scratch: &Scratch, speed: u32) -> (Server, Client) {
 /// Creates the library and scans the folder into it, and waits for the
 /// scan to end.
 async fn scanned(client: &mut Client, folder: &Path) {
-    client.create_library(key()).await.unwrap();
+    client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     scan_music(client, folder).await;
 }
 
 async fn scan_music(client: &mut Client, folder: &Path) {
     let source = client
-        .add_source(key(), "music", folder.to_str().unwrap())
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: key(),
+            name: "music".to_owned(),
+            path: folder.to_str().unwrap().to_owned(),
+        })
         .await
         .unwrap()
         .source;
     client.subscribe(&[Topic::Jobs]).await.unwrap();
     let job = client
-        .start_scan(key(), source.source_id)
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
         .await
         .unwrap()
         .job;
@@ -117,7 +130,12 @@ async fn a_picture_folder_does_not_hide_tracks_in_a_music_folder() {
         let music = album(&scratch);
         let parent = music.parent().unwrap();
         std::fs::write(parent.join("index.json"), r#"{"format":1,"artists":[]}"#).unwrap();
-        client.create_library(key()).await.unwrap();
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let pictures = ritornel_contract::ImportPicturesParams {
             idempotency_key: key(),
             name: "portraits".into(),
@@ -145,7 +163,11 @@ async fn a_picture_folder_does_not_hide_tracks_in_a_music_folder() {
         assert_eq!(tracks.tracks.len(), 3);
         for folder in [parent, &music.join("Tin Weather")] {
             let err = client
-                .add_source(key(), "other", folder.to_str().unwrap())
+                .call::<SourcesAdd>(&SourcesAddParams {
+                    idempotency_key: key(),
+                    name: "other".to_owned(),
+                    path: folder.to_str().unwrap().to_owned(),
+                })
                 .await
                 .unwrap_err();
             assert!(
@@ -155,7 +177,11 @@ async fn a_picture_folder_does_not_hide_tracks_in_a_music_folder() {
         }
         let alias = music.join("Tin Weather").join("..");
         let err = client
-            .add_source(key(), "music", alias.to_str().unwrap())
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "music".to_owned(),
+                path: alias.to_str().unwrap().to_owned(),
+            })
             .await
             .unwrap_err();
         assert!(
@@ -164,7 +190,11 @@ async fn a_picture_folder_does_not_hide_tracks_in_a_music_folder() {
         std::fs::create_dir(parent.join("sibling")).unwrap();
         let sibling = music.join("..").join("sibling");
         client
-            .add_source(key(), "sibling", sibling.to_str().unwrap())
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "sibling".to_owned(),
+                path: sibling.to_str().unwrap().to_owned(),
+            })
             .await
             .unwrap();
     }

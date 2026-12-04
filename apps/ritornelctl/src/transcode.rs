@@ -2,9 +2,9 @@
 use crate::cli::{Error, ServerArgs};
 use crate::server;
 use clap::Subcommand;
-use ritornel_client::contract::methods::{TranscodePrune, TranscodeStart};
+use ritornel_client::contract::methods::{JobsGet, ServerStatus, TranscodePrune, TranscodeStart};
 use ritornel_client::contract::{
-    Id, JobState, TranscodeOutcome, TranscodeParams, TranscodePruneParams,
+    Id, JobGetParams, JobState, NoParams, TranscodeOutcome, TranscodeParams, TranscodePruneParams,
 };
 use ritornel_client::local;
 use std::io::Write;
@@ -37,28 +37,22 @@ pub(crate) fn run(
 ) -> Result<(), Error> {
     let (args, request) = match command {
         TranscodeCommand::Stats(ref args) | TranscodeCommand::Encoders(ref args) => {
-            let status = server::ask(args, env, async |client| client.status().await)?
-                .transcode
-                .ok_or(Error::Nothing("transcode status unavailable"))?;
+            let status = server::ask(args, env, async |client| {
+                client.call::<ServerStatus>(&NoParams {}).await
+            })?
+            .transcode
+            .ok_or(Error::Nothing("transcode status unavailable"))?;
             if matches!(command, TranscodeCommand::Encoders(_)) {
-                return server::print(
-                    args,
-                    out,
-                    &status.encoders,
-                    serde_json::to_string_pretty,
-                    |list| {
-                        if list.is_empty() {
-                            return "No external encoders available.\n".into();
-                        }
-                        list.iter()
-                            .map(|e| {
-                                format!("{} {}  {}\n", e.family, e.version, e.formats.join(", "))
-                            })
-                            .collect()
-                    },
-                );
+                return server::print(args, out, &status.encoders, |list| {
+                    if list.is_empty() {
+                        return "No external encoders available.\n".into();
+                    }
+                    list.iter()
+                        .map(|e| format!("{} {}  {}\n", e.family, e.version, e.formats.join(", ")))
+                        .collect()
+                });
             }
-            return server::print(args, out, &status, serde_json::to_string_pretty, |s| {
+            return server::print(args, out, &status, |s| {
                 format!(
                     "{} of {} used, {} derivatives\n{} workers\nProfiles: {}\n",
                     crate::status::size(s.used_bytes),
@@ -100,9 +94,13 @@ pub(crate) fn run(
             }
         };
         crate::jobs::wait(client, started.job.job_id, |_| {}, |_| {}).await?;
-        client.job(started.job.job_id).await
+        client
+            .call::<JobsGet>(&JobGetParams {
+                job_id: started.job.job_id,
+            })
+            .await
     })?;
-    server::print(&args, out, &detail, serde_json::to_string_pretty, |d| {
+    server::print(&args, out, &detail, |d| {
         let mut text = format!("{} {}\n", d.job.kind, d.job.state.as_str());
         if let Some(e) = &d.job.error {
             text.push_str(e);

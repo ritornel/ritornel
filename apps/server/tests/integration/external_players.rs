@@ -8,11 +8,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ritornel_client::contract::methods::{PlaybackGet, PlayersListCall, QueueWindow};
+use ritornel_client::contract::methods::{
+    LibraryCreate, ListOpen, PlaybackGet, PlayersListCall, QueueWindow, ScanStart, SourcesAdd,
+};
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, Event, HelloParams, Id, ListKind, ListOpenParams, NoParams,
-    OutputMode, OutputProblemReason, PlaybackGetParams, PlaybackState, PlaybackStatus, PlayerInfo,
-    PlayerKind, Query, QueueWindowParams, Row, Topic, Window,
+    CONTRACT_VERSION, ClientKind, Event, HelloParams, Id, LibraryCreateParams, ListKind,
+    ListOpenParams, NoParams, OutputMode, OutputProblemReason, PlaybackGetParams, PlaybackState,
+    PlaybackStatus, PlayerInfo, PlayerKind, Query, QueueWindowParams, Row, ScanStartParams,
+    SourcesAddParams, Topic, Window,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -99,16 +102,28 @@ async fn library(client: &mut Client, scratch: &Scratch) -> [Id; 2] {
     let seconds = u32::try_from(TRACK_MS / 1000).unwrap();
     tone::write_aiff(&folder.join("01.aiff"), FIRST, "1", 440.0, seconds);
     tone::write_aiff(&folder.join("02.aiff"), SECOND, "2", 660.0, seconds);
-    client.create_library(key()).await.unwrap();
+    client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     let folder = folder.canonicalize().unwrap();
     let source = client
-        .add_source(key(), "music", folder.to_str().unwrap())
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: key(),
+            name: "music".to_owned(),
+            path: folder.to_str().unwrap().to_owned(),
+        })
         .await
         .unwrap()
         .source;
     client.subscribe(&[Topic::Jobs]).await.unwrap();
     let job = client
-        .start_scan(key(), source.source_id)
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
         .await
         .unwrap()
         .job;
@@ -122,7 +137,7 @@ async fn library(client: &mut Client, scratch: &Scratch) -> [Id; 2] {
     }
     client.unsubscribe(&[Topic::Jobs]).await.unwrap();
     let songs = client
-        .list_open(&ListOpenParams {
+        .call::<ListOpen>(&ListOpenParams {
             kind: ListKind::Songs,
             query: Query::default(),
             window: Some(Window {

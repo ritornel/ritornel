@@ -38,13 +38,7 @@ pub(crate) fn link(
             let invite = server::ask(&args.server, env, async |client| {
                 client.call::<Invite>(&params).await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &invite,
-                serde_json::to_string_pretty,
-                render_invite,
-            )
+            server::print(&args.server, out, &invite, render_invite)
         }
         LinkCommand::Join(args) => {
             let link = link_of(args, &mut std::io::stdin().lock())?;
@@ -57,13 +51,7 @@ pub(crate) fn link(
                     })
                     .await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &managed.link_status,
-                serde_json::to_string_pretty,
-                render_status,
-            )
+            server::print(&args.server, out, &managed.link_status, render_status)
         }
         LinkCommand::Unlink(args) => {
             let target = args.target.as_deref();
@@ -90,13 +78,7 @@ pub(crate) fn link(
                 Ok(Ok(managed.link_status))
             })?
             .map_err(Error::Nothing)?;
-            server::print(
-                &args.server,
-                out,
-                &status,
-                serde_json::to_string_pretty,
-                render_unlinked,
-            )
+            server::print(&args.server, out, &status, render_unlinked)
         }
         LinkCommand::Rotate(args) => {
             let managed = server::ask_for(args, env, Some(JOIN_WAIT), async |client| {
@@ -106,30 +88,18 @@ pub(crate) fn link(
                     })
                     .await
             })?;
-            server::print(
-                args,
-                out,
-                &managed.link_status,
-                serde_json::to_string_pretty,
-                |status| {
-                    format!(
-                        "The link's token was replaced.\n\n{}",
-                        render_status(status)
-                    )
-                },
-            )
+            server::print(args, out, &managed.link_status, |status| {
+                format!(
+                    "The link's token was replaced.\n\n{}",
+                    render_status(status)
+                )
+            })
         }
         LinkCommand::Status(args) => {
             let status = server::ask(args, env, async |client| {
                 client.call::<LinkStatusCall>(&NoParams {}).await
             })?;
-            server::print(
-                args,
-                out,
-                &status,
-                serde_json::to_string_pretty,
-                render_status,
-            )
+            server::print(args, out, &status, render_status)
         }
     }
 }
@@ -170,16 +140,17 @@ fn first_line(from: &mut dyn BufRead) -> Result<String, Error> {
     Ok(String::new())
 }
 
-/// The satellite that alone has the name `target`.
+/// The satellite whose ASCII case-insensitive name matches `target` (with
+/// exact-case tie-break). UUID targets are parsed and passed directly to
+/// `link.manage` by the caller so `link unlink <hub-id>` also works on a
+/// satellite.
 fn satellite(status: &LinkStatus, target: &str) -> Result<Id, &'static str> {
-    let mut named = status
-        .satellites
-        .iter()
-        .filter(|satellite| satellite.name == target);
-    match (named.next(), named.next()) {
-        (Some(satellite), None) => Ok(satellite.server_id),
-        (None, _) => Err("no satellite has that name; see `ritornelctl link status`"),
-        (Some(_), Some(_)) => Err("more than one satellite has that name: give its ID"),
+    match server::match_name(&status.satellites, target, |satellite| &satellite.name) {
+        server::NameMatch::One(satellite) => Ok(satellite.server_id),
+        server::NameMatch::NotFound => {
+            Err("no satellite has that name; see `ritornelctl link status`")
+        }
+        server::NameMatch::Ambiguous => Err("more than one satellite has that name: give its ID"),
     }
 }
 
@@ -427,6 +398,7 @@ mod tests {
             kept_awake: false,
         };
         assert_eq!(satellite(&status, "Desk"), Ok(Id::from_bytes([1; 16])));
+        assert_eq!(satellite(&status, "desk"), Ok(Id::from_bytes([1; 16])));
         assert!(
             satellite(&status, "Attic")
                 .unwrap_err()
@@ -436,6 +408,42 @@ mod tests {
             satellite(&status, "Cellar")
                 .unwrap_err()
                 .contains("no satellite")
+        );
+
+        let sigma = LinkStatus {
+            satellites: [(4, "ΟΣ"), (5, "Οσ")]
+                .map(|(byte, name)| SatelliteStatus {
+                    server_id: Id::from_bytes([byte; 16]),
+                    name: name.to_owned(),
+                    ..status.satellites[0].clone()
+                })
+                .to_vec(),
+            ..status.clone()
+        };
+        assert!(
+            satellite(&sigma, "οσ")
+                .unwrap_err()
+                .contains("no satellite")
+        );
+        assert_eq!(satellite(&sigma, "ΟΣ"), Ok(Id::from_bytes([4; 16])));
+        assert_eq!(satellite(&sigma, "Οσ"), Ok(Id::from_bytes([5; 16])));
+
+        let circled = LinkStatus {
+            satellites: vec![SatelliteStatus {
+                server_id: Id::from_bytes([8; 16]),
+                name: "Room \u{2460}".to_owned(),
+                ..status.satellites[0].clone()
+            }],
+            ..status.clone()
+        };
+        assert!(
+            satellite(&circled, "Room 1")
+                .unwrap_err()
+                .contains("no satellite")
+        );
+        assert_eq!(
+            satellite(&circled, "room \u{2460}"),
+            Ok(Id::from_bytes([8; 16]))
         );
         assert!(render_unlinked(&status).contains("The satellite is unlinked"));
         let left = LinkStatus {

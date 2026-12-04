@@ -10,7 +10,10 @@ use std::io::Write;
 use std::path::Path;
 
 use ritornel_client::Client;
-use ritornel_client::contract::{Id, Job, JobDetail, JobState};
+use ritornel_client::contract::methods::{JobsGet, ScanStart, SourcesAdd, SourcesList};
+use ritornel_client::contract::{
+    Id, Job, JobDetail, JobGetParams, JobState, NoParams, ScanStartParams, SourcesAddParams,
+};
 use ritornel_client::local;
 
 use crate::cli::{Error, ScanArgs};
@@ -43,7 +46,7 @@ fn same_folder(root: &str, folder: &Path) -> bool {
 /// Finds the source whose root is this folder, or adds the folder as one,
 /// and starts a scan of it.
 async fn start(client: &Client, path: &str, name: &str) -> Result<Job, ritornel_client::Error> {
-    let sources = client.sources().await?;
+    let sources = client.call::<SourcesList>(&NoParams {}).await?;
     let folder = Path::new(path);
     let source_id: Id = match sources.sources.iter().find(|source| {
         source
@@ -53,12 +56,26 @@ async fn start(client: &Client, path: &str, name: &str) -> Result<Job, ritornel_
     }) {
         Some(source) => source.source_id,
         None => {
-            let key = ritornel_client::idempotency_key()?;
-            client.add_source(key, name, path).await?.source.source_id
+            let idempotency_key = ritornel_client::idempotency_key()?;
+            client
+                .call::<SourcesAdd>(&SourcesAddParams {
+                    idempotency_key,
+                    name: name.to_owned(),
+                    path: path.to_owned(),
+                })
+                .await?
+                .source
+                .source_id
         }
     };
-    let key = ritornel_client::idempotency_key()?;
-    Ok(client.start_scan(key, source_id).await?.job)
+    let idempotency_key = ritornel_client::idempotency_key()?;
+    Ok(client
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key,
+            source_id,
+        })
+        .await?
+        .job)
 }
 
 pub(crate) fn scan(args: &ScanArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
@@ -91,16 +108,12 @@ pub(crate) fn scan(args: &ScanArgs, env: local::Env<'_>, out: &mut dyn Write) ->
             }
             let show = jobs::progress(out, args.server.json, progress);
             jobs::wait(client, job.job_id, show, |_| {}).await?;
-            client.job(job.job_id).await
+            client
+                .call::<JobsGet>(&JobGetParams { job_id: job.job_id })
+                .await
         },
     )?;
-    server::print(
-        &args.server,
-        out,
-        &detail,
-        serde_json::to_string_pretty,
-        jobs::render,
-    )?;
+    server::print(&args.server, out, &detail, jobs::render)?;
     match detail.job.state {
         JobState::Failed | JobState::Cancelled => Err(Error::Job(detail.job.state.as_str())),
         _ => Ok(()),

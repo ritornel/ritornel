@@ -6,14 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    InspectRuntime, LinkInvite, LinkManage, LinkStatusCall, PlaybackGet, PlaybackPlay,
-    ServerLogsCall,
+    InspectRuntime, LibraryCreate, LinkInvite, LinkManage, LinkStatusCall, ListOpen, PlaybackGet,
+    PlaybackPlay, ScanStart, ServerLogsCall, ServerStatus, ServersList, SourcesAdd,
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, InspectRuntimeParams,
-    LinkInviteParams, LinkManageParams, ListKind, ListOpenParams, LogLevel, NoParams, Permission,
-    PermissionSet, PlaySource, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, Query, Row,
-    ServerLogsParams, ServerRole, TokenRole, Topic, Window,
+    LibraryCreateParams, LinkInviteParams, LinkManageParams, ListKind, ListOpenParams, LogLevel,
+    NoParams, Permission, PermissionSet, PlaySource, PlaybackGetParams, PlaybackPlayParams,
+    PlaybackStatus, Query, Row, ScanStartParams, ServerLogsParams, ServerRole, SourcesAddParams,
+    TokenRole, Topic, Window,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -88,12 +89,23 @@ async fn scan_track(scratch: &Scratch, hub: &mut Client) -> ritornel_client::con
     long_track(&folder);
     let folder = folder.canonicalize().unwrap();
     let source = hub
-        .add_source(key(), "music", folder.to_str().unwrap())
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: key(),
+            name: "music".to_owned(),
+            path: folder.to_str().unwrap().to_owned(),
+        })
         .await
         .unwrap()
         .source;
     hub.subscribe(&[Topic::Jobs]).await.unwrap();
-    let job = hub.start_scan(key(), source.source_id).await.unwrap().job;
+    let job = hub
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
+        .await
+        .unwrap()
+        .job;
     loop {
         if let Event::Jobs(event) = hub.next_event().await.unwrap().unwrap()
             && event.job.job_id == job.job_id
@@ -104,7 +116,7 @@ async fn scan_track(scratch: &Scratch, hub: &mut Client) -> ritornel_client::con
     }
     hub.unsubscribe(&[Topic::Jobs]).await.unwrap();
     let list = hub
-        .list_open(&ListOpenParams {
+        .call::<ListOpen>(&ListOpenParams {
             kind: ListKind::Songs,
             query: Query::default(),
             window: Some(Window {
@@ -151,7 +163,12 @@ async fn inspect_runtime_reports_process_outbox_and_active_audio_output() {
         .await
         .unwrap();
         let mut client = connect_owner(&server, &dir).await;
-        client.create_library(key()).await.unwrap();
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let track = scan_track(&scratch, &mut client).await;
 
         // Before playing: output is closed, audio counters start at zero, link is None.
@@ -346,7 +363,7 @@ async fn server_status_stays_lean_while_inspect_runtime_reports_data_dir_storage
         let client = connect_owner(&server, &dir).await;
 
         // Unassigned server: no advertisedRoutes, no libraryDbBytes.
-        let unassigned = client.status().await.unwrap();
+        let unassigned = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
         assert!(unassigned.advertised_routes.is_none());
         assert!(unassigned.free_disk.data_bytes.is_some_and(|b| b > 0));
         let rt_before = client
@@ -365,7 +382,12 @@ async fn server_status_stays_lean_while_inspect_runtime_reports_data_dir_storage
         assert!(!storage.truncated);
 
         // Become a hub and seed known bytes in cache/, backups/, logs/.
-        client.create_library(key()).await.unwrap();
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         std::fs::create_dir_all(dir.join("cache").join("audio")).unwrap();
         std::fs::create_dir_all(dir.join("backups")).unwrap();
         std::fs::write(
@@ -380,7 +402,7 @@ async fn server_status_stays_lean_while_inspect_runtime_reports_data_dir_storage
         )
         .unwrap();
 
-        let hub_status = client.status().await.unwrap();
+        let hub_status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
         assert!(
             hub_status
                 .advertised_routes
@@ -427,7 +449,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         .await
         .unwrap();
         let mut hub_client = connect_owner(&hub, &hub_dir).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client.call::<LibraryCreate>(&LibraryCreateParams { idempotency_key: key() }).await.unwrap();
         let track = scan_track(&scratch, &mut hub_client).await;
 
         let sat = Server::start_run(
@@ -503,7 +525,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
             Some(env!("RITORNEL_VERSION_DISPLAY"))
         );
 
-        let servers = hub_client.servers().await.unwrap().servers;
+        let servers = hub_client.call::<ServersList>(&NoParams {}).await.unwrap().servers;
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].server_id, hub.server_id());
         assert!(servers[0].is_this_server);

@@ -109,9 +109,10 @@ mod tests {
     use std::path::Path;
 
     use ritornel_client::Client;
+    use ritornel_client::contract::methods::{LibraryCreate, ServerStatus as ServerStatusCall};
     use ritornel_client::contract::{
-        CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, Id, ServerRole, ServerStatus,
-        TokenRole,
+        CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, Id, LibraryCreateParams, NoParams,
+        ServerRole, ServerStatus, TokenRole,
     };
     use ritornel_engine::{OsEntropy, SystemClock, WriteRequest};
 
@@ -148,7 +149,11 @@ mod tests {
     }
 
     async fn status(server: &Server) -> ServerStatus {
-        client(server).await.status().await.unwrap()
+        client(server)
+            .await
+            .call::<ServerStatusCall>(&NoParams {})
+            .await
+            .unwrap()
     }
 
     fn key(byte: u8) -> Id {
@@ -198,7 +203,9 @@ mod tests {
         );
         let created = client(&server)
             .await
-            .create_library(key(0xc0))
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(0xc0),
+            })
             .await
             .unwrap();
         server.stop().await.unwrap();
@@ -221,8 +228,20 @@ mod tests {
         // The command that made it is still answered as it was, and the
         // server will not make another.
         let client = client(&server).await;
-        assert_eq!(client.create_library(key(0xc0)).await.unwrap(), created);
-        let Err(ritornel_client::Error::Call(refused)) = client.create_library(key(0xc1)).await
+        assert_eq!(
+            client
+                .call::<LibraryCreate>(&LibraryCreateParams {
+                    idempotency_key: key(0xc0),
+                })
+                .await
+                .unwrap(),
+            created
+        );
+        let Err(ritornel_client::Error::Call(refused)) = client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(0xc1),
+            })
+            .await
         else {
             panic!("a second library was created");
         };
@@ -238,7 +257,9 @@ mod tests {
         let this = server.server_id();
         client(&server)
             .await
-            .create_library(key(0xc0))
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(0xc0),
+            })
             .await
             .unwrap();
         let name = server.name();
@@ -286,7 +307,9 @@ mod tests {
         let this = server.server_id();
         client(&server)
             .await
-            .create_library(key(0xc0))
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(0xc0),
+            })
             .await
             .unwrap();
         server.stop().await.unwrap();
@@ -321,7 +344,9 @@ mod tests {
         let this = server.server_id();
         let created = client(&server)
             .await
-            .create_library(key(0xc0))
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(0xc0),
+            })
             .await
             .unwrap();
         server.stop().await.unwrap();
@@ -379,7 +404,9 @@ mod tests {
         let this = server.server_id();
         client(&server)
             .await
-            .create_library(key(0xc0))
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(0xc0),
+            })
             .await
             .unwrap();
         server.stop().await.unwrap();

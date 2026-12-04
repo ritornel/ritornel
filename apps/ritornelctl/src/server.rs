@@ -7,7 +7,9 @@
 use std::io::Write;
 use std::time::Duration;
 
-use ritornel_client::contract::{CONTRACT_VERSION, ClientKind, HelloParams, MIN_CONTRACT_VERSION};
+use ritornel_client::contract::{
+    CONTRACT_VERSION, ClientKind, HelloParams, Id, MIN_CONTRACT_VERSION,
+};
 use ritornel_client::{Client, EventError, local};
 
 use crate::cli::{Error, ServerArgs};
@@ -37,10 +39,9 @@ pub(crate) fn stop(
     let printed = print(
         args,
         out,
-        &stopped,
-        |stopped| serde_json::to_string_pretty(&serde_json::json!({ "stopped": stopped })),
-        |stopped| {
-            if *stopped {
+        &serde_json::json!({ "stopped": stopped }),
+        |_| {
+            if stopped {
                 "The server has stopped.\n".to_owned()
             } else {
                 "The server was asked to stop, and is still stopping.\n".to_owned()
@@ -145,17 +146,111 @@ pub(crate) fn safe_text(text: &str) -> String {
     out
 }
 
+/// Outcome of resolving a user-supplied name against a set of items.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NameMatch<'a, T> {
+    One(&'a T),
+    NotFound,
+    Ambiguous,
+}
+
+/// Outcome of resolving a user-supplied target (`name` or UUID `ID`) against a
+/// list of named candidates.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TargetMatch<'a, T> {
+    One(&'a T),
+    NotFound,
+    NoSuchId,
+    Ambiguous,
+    IdNameConflict,
+}
+
+/// Resolves `target` against `items` by ASCII case-insensitive name, breaking
+/// ties with an exact-case match.
+pub(crate) fn match_name<'a, T>(
+    items: &'a [T],
+    target: &str,
+    name: impl Fn(&T) -> &str,
+) -> NameMatch<'a, T> {
+    let matched: Vec<&T> = items
+        .iter()
+        .filter(|item| name(item).eq_ignore_ascii_case(target))
+        .collect();
+    match matched.as_slice() {
+        [] => NameMatch::NotFound,
+        [one] => NameMatch::One(one),
+        many => {
+            let exact: Vec<&T> = many
+                .iter()
+                .copied()
+                .filter(|item| name(item) == target)
+                .collect();
+            match exact.as_slice() {
+                [one] => NameMatch::One(one),
+                _ => NameMatch::Ambiguous,
+            }
+        }
+    }
+}
+
+/// Resolves `target` against `items` by exact [`Id`] or ASCII case-insensitive
+/// name (with an exact-case tie-break).
+///
+/// If `target` parses as an [`Id`] and matches an item's ID, any other item
+/// whose name also matches `target` (ASCII case-insensitively) produces
+/// [`TargetMatch::IdNameConflict`] rather than silently routing to either item.
+/// If no item has that ID, lookup falls back to [`match_name`] so items whose
+/// name happens to look like a UUID remain reachable; if neither matches,
+/// returns [`TargetMatch::NoSuchId`].
+pub(crate) fn match_target<'a, T>(
+    items: &'a [T],
+    target: &str,
+    id: impl Fn(&T) -> Id,
+    name: impl Fn(&T) -> &str,
+) -> TargetMatch<'a, T> {
+    let wanted = target.parse::<Id>().ok();
+    if let Some(wanted) = wanted
+        && let Some(found) = items.iter().find(|item| id(item) == wanted)
+    {
+        let name_collision = items
+            .iter()
+            .any(|item| id(item) != wanted && name(item).eq_ignore_ascii_case(target));
+        return if name_collision {
+            TargetMatch::IdNameConflict
+        } else {
+            TargetMatch::One(found)
+        };
+    }
+    match match_name(items, target, name) {
+        NameMatch::One(item) => TargetMatch::One(item),
+        NameMatch::Ambiguous => TargetMatch::Ambiguous,
+        NameMatch::NotFound if wanted.is_some() => TargetMatch::NoSuchId,
+        NameMatch::NotFound => TargetMatch::NotFound,
+    }
+}
+
 /// Prints an answer: as JSON, in the shape the server sent it in, or as
-/// `render` writes it for a person. `json` is `serde_json::to_string_pretty`.
-pub(crate) fn print<T>(
+/// `render` writes it for a person.
+pub(crate) fn print<T: serde::Serialize>(
     args: &ServerArgs,
     out: &mut dyn Write,
     answer: &T,
-    json: impl FnOnce(&T) -> serde_json::Result<String>,
     render: impl FnOnce(&T) -> String,
 ) -> Result<(), Error> {
-    let text = if args.json {
-        let mut text = json(answer).map_err(|error| Error::Output(error.into()))?;
+    write_output(args.json, out, answer, render)
+}
+
+/// Writes `answer` as pretty JSON when `json` is set, or as `render` writes it
+/// for a person.
+pub(crate) fn write_output<T: serde::Serialize>(
+    json: bool,
+    out: &mut dyn Write,
+    answer: &T,
+    render: impl FnOnce(&T) -> String,
+) -> Result<(), Error> {
+    let text = if json {
+        let mut text =
+            serde_json::to_string_pretty(answer).map_err(|error| Error::Output(error.into()))?;
         text.push('\n');
         text
     } else {
@@ -172,4 +267,82 @@ pub(crate) fn facts(lines: &[(&str, String)]) -> String {
         .iter()
         .map(|(label, value)| format!("{label:<18}{value}\n"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Item<'a>(Id, &'a str);
+
+    fn id(byte: u8) -> Id {
+        Id::from_bytes([byte; 16])
+    }
+
+    #[test]
+    fn match_target_resolves_uuid_or_ascii_case_insensitive_name_with_exact_tie_break() {
+        let missing_id = id(99).to_string();
+        let colliding_id = id(4).to_string();
+        let self_named_id = id(7).to_string();
+        let items = [
+            Item(id(1), "Living Room"),
+            Item(id(2), "Desk"),
+            Item(id(3), "desk"),
+            Item(id(4), "Shelf"),
+            Item(id(5), "Shelf"),
+            Item(id(6), "Café"),
+            Item(id(7), &self_named_id),
+            Item(id(8), &missing_id),
+        ];
+        let lookup = |target: &str| match_target(&items, target, |item| item.0, |item| item.1);
+
+        assert_eq!(lookup(&colliding_id), TargetMatch::One(&items[3]));
+        assert_eq!(lookup(&id(98).to_string()), TargetMatch::NoSuchId);
+        // A UUID-shaped name stays reachable when no item carries that ID.
+        assert_eq!(lookup(&missing_id), TargetMatch::One(&items[7]));
+        // An item whose own name equals its own ID does not conflict with itself.
+        assert_eq!(lookup(&self_named_id), TargetMatch::One(&items[6]));
+        assert_eq!(lookup("living room"), TargetMatch::One(&items[0]));
+        // ASCII characters fold while non-ASCII characters stay exact.
+        assert_eq!(lookup("café"), TargetMatch::One(&items[5]));
+        assert_eq!(lookup("CAFÉ"), TargetMatch::NotFound);
+        // Exact-case match breaks an ASCII case-insensitive tie.
+        assert_eq!(lookup("Desk"), TargetMatch::One(&items[1]));
+        assert_eq!(lookup("desk"), TargetMatch::One(&items[2]));
+        assert_eq!(lookup("DESK"), TargetMatch::Ambiguous);
+        assert_eq!(lookup("shelf"), TargetMatch::Ambiguous);
+        assert_eq!(lookup("Shelf"), TargetMatch::Ambiguous);
+        assert_eq!(lookup("Attic"), TargetMatch::NotFound);
+
+        // An ID matching one item and a name matching another fails closed.
+        let conflicting = [Item(id(10), &colliding_id), Item(id(4), "Shelf")];
+        assert_eq!(
+            match_target(&conflicting, &colliding_id, |item| item.0, |item| item.1),
+            TargetMatch::IdNameConflict
+        );
+    }
+
+    #[test]
+    fn match_name_keeps_non_ascii_and_compatibility_characters_exact() {
+        let sigma = [Item(id(1), "ΟΣ"), Item(id(2), "Οσ")];
+        let lookup_sigma = |target: &str| match_name(&sigma, target, |item| item.1);
+        assert_eq!(lookup_sigma("οσ"), NameMatch::NotFound);
+        assert_eq!(lookup_sigma("ΟΣ"), NameMatch::One(&sigma[0]));
+        assert_eq!(lookup_sigma("Οσ"), NameMatch::One(&sigma[1]));
+
+        let compat = [Item(id(3), "Room \u{2460}"), Item(id(4), "Room \u{00B2}")];
+        assert_eq!(
+            match_name(&compat, "Room 1", |item| item.1),
+            NameMatch::NotFound
+        );
+        assert_eq!(
+            match_name(&compat, "Room 2", |item| item.1),
+            NameMatch::NotFound
+        );
+        assert_eq!(
+            match_name(&compat, "room \u{2460}", |item| item.1),
+            NameMatch::One(&compat[0])
+        );
+    }
 }

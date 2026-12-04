@@ -161,17 +161,9 @@ impl Archive {
 /// `spotify read <archive>`.
 pub(crate) fn read_command(args: &SpotifyReadArgs, out: &mut dyn Write) -> Result<(), Error> {
     let read = read(&args.archive).map_err(Error::Archive)?;
-    let text = if args.json {
-        let mut text = serde_json::to_string_pretty(&to_json(&read.tally))
-            .map_err(|error| Error::Output(error.into()))?;
-        text.push('\n');
-        text
-    } else {
+    crate::server::write_output(args.json, out, &to_json(&read.tally), |_| {
         render(&read.tally)
-    };
-    out.write_all(text.as_bytes())
-        .and_then(|()| out.flush())
-        .map_err(Error::Output)
+    })
 }
 
 pub(super) fn day(ms: i64) -> String {

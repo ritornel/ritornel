@@ -294,13 +294,7 @@ pub(crate) fn show(args: &ShowArgs, env: local::Env<'_>, out: &mut dyn Write) ->
     let track = server::ask(&args.server, env, async |client| {
         client.call::<TracksGet>(&TrackGetParams { track_id }).await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &track,
-        serde_json::to_string_pretty,
-        render_track,
-    )
+    server::print(&args.server, out, &track, render_track)
 }
 
 pub(crate) fn lastfm(
@@ -314,13 +308,7 @@ pub(crate) fn lastfm(
             let status = server::ask(args, env, async |client| {
                 client.call::<LastfmStatusCall>(&NoParams {}).await
             })?;
-            server::print(
-                args,
-                out,
-                &status,
-                serde_json::to_string_pretty,
-                render_status,
-            )
+            server::print(args, out, &status, render_status)
         }
         LastfmCommand::Signin(args) => {
             let account = server::ask_for(args, env, Some(SIGN_IN_WAIT), async |client| {
@@ -352,7 +340,7 @@ pub(crate) fn lastfm(
                     tokio::time::sleep(ASK_EVERY).await;
                 }
             })??;
-            server::print(args, out, &account, serde_json::to_string_pretty, |done| {
+            server::print(args, out, &account, |done| {
                 format!(
                     "Signed in to Last.fm as {}.\n",
                     done.account.as_deref().unwrap_or("?")
@@ -367,19 +355,13 @@ pub(crate) fn lastfm(
                     })
                     .await
             })?;
-            server::print(
-                args,
-                out,
-                &gone,
-                serde_json::to_string_pretty,
-                |gone: &SignedOut| {
-                    if gone.was_signed_in {
-                        "Signed out of Last.fm. What was imported stays.\n".to_owned()
-                    } else {
-                        "Not signed in to Last.fm.\n".to_owned()
-                    }
-                },
-            )
+            server::print(args, out, &gone, |gone: &SignedOut| {
+                if gone.was_signed_in {
+                    "Signed out of Last.fm. What was imported stays.\n".to_owned()
+                } else {
+                    "Not signed in to Last.fm.\n".to_owned()
+                }
+            })
         }
         LastfmCommand::Sync(args) => {
             let (full, wait, quiet) = (args.full, !args.no_wait, args.server.json);
@@ -412,13 +394,7 @@ pub(crate) fn lastfm(
                     crate::jobs::wait(client, job.job_id, show, |_| {}).await
                 },
             )?;
-            server::print(
-                &args.server,
-                out,
-                &job,
-                serde_json::to_string_pretty,
-                render_job,
-            )?;
+            server::print(&args.server, out, &job, render_job)?;
             match job.state {
                 JobState::Failed | JobState::Cancelled => Err(Error::Job(job.state.as_str())),
                 _ => Ok(()),
@@ -431,13 +407,7 @@ pub(crate) fn lastfm(
                     .call::<LastfmReportCall>(&LastfmReportParams { limit })
                     .await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &report,
-                serde_json::to_string_pretty,
-                render_report,
-            )
+            server::print(&args.server, out, &report, render_report)
         }
         LastfmCommand::Scrobbling(args) => {
             let on = match args.state.as_str() {
@@ -453,19 +423,15 @@ pub(crate) fn lastfm(
                     })
                     .await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &set,
-                serde_json::to_string_pretty,
-                |set: &ScrobblingSet| match set.scrobbling_since {
+            server::print(&args.server, out, &set, |set: &ScrobblingSet| {
+                match set.scrobbling_since {
                     Some(since) => format!(
                         "Scrobbling to Last.fm: plays from {} on that count are sent.\n",
                         utc(since)
                     ),
                     None => "Scrobbling to Last.fm is off.\n".to_owned(),
-                },
-            )
+                }
+            })
         }
     }
 }

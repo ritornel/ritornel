@@ -501,6 +501,10 @@ fn on_routes_playback_and_queue_commands_to_one_named_player() {
         json(&hub, &["queue", "--on", "Desk"]),
         json(&desk, &["queue"])
     );
+    assert_eq!(
+        json(&hub, &["queue", "--on", "desk"]),
+        json(&desk, &["queue"])
+    );
 
     let refuses = |name: &str, why: &str| {
         let (code, _, stderr) = ritornelctl(&hub, &["now", "--on", name]);
@@ -516,4 +520,21 @@ fn on_routes_playback_and_queue_commands_to_one_named_player() {
     link(&another);
     runtime.block_on(wait_for(&mut observer, 2, 1));
     refuses("Desk", "more than one player has that name");
+
+    // Ambiguous names can be disambiguated by passing the player's UUID to --on.
+    let players = json(&hub, &["players"]);
+    let live_desk_id = players["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Desk" && p["reachable"] == true)
+        .unwrap()["playerId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    json(&hub, &["--on", &live_desk_id, "volume", "61"]);
+    assert_eq!(json(&another, &["now"])["volume"], 0.61);
+    assert_eq!(json(&hub, &["now", "--on", &live_desk_id])["volume"], 0.61);
+    assert_eq!(json(&hub, &["now"])["volume"], initial);
+    assert_eq!(json(&hub, &["now", "--on", "hub"])["volume"], initial);
 }

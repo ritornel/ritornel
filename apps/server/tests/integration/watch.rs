@@ -9,10 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ritornel_client::Client;
-use ritornel_client::contract::methods::{LibrarySetWatching, LibraryStats};
+use ritornel_client::contract::methods::{
+    LibraryCreate, LibrarySetWatching, LibraryStats, ScanStart, ServerStatus, SourcesAdd,
+};
 use ritornel_client::contract::{
-    AutoTrigger, CONTRACT_VERSION, ClientKind, Event, HelloParams, JobState, NoParams, TokenRole,
-    Topic, WatchState, WatchingParams,
+    AutoTrigger, CONTRACT_VERSION, ClientKind, Event, HelloParams, JobState, LibraryCreateParams,
+    NoParams, ScanStartParams, SourcesAddParams, TokenRole, Topic, WatchState, WatchingParams,
 };
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_server::{Bounds, HeldDir, Listen, Run, Server, WatchRun};
@@ -63,15 +65,27 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
         let folder = scratch.0.join("music");
         std::fs::create_dir_all(folder.join("Tin Weather")).unwrap();
         std::fs::copy(fixture("a.flac"), folder.join("Tin Weather/01.flac")).unwrap();
-        client.create_library(key()).await.unwrap();
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let source = client
-            .add_source(key(), "music", folder.to_str().unwrap())
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "music".to_owned(),
+                path: folder.to_str().unwrap().to_owned(),
+            })
             .await
             .unwrap()
             .source;
         client.subscribe(&[Topic::Jobs]).await.unwrap();
         let first = client
-            .start_scan(key(), source.source_id)
+            .call::<ScanStart>(&ScanStartParams {
+                idempotency_key: key(),
+                source_id: source.source_id,
+            })
             .await
             .unwrap()
             .job;
@@ -87,7 +101,12 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
         // The root is being watched before anything changes in it.
         waiting.set("the root to be watched");
         loop {
-            let status = client.status().await.unwrap().watch.unwrap();
+            let status = client
+                .call::<ServerStatus>(&NoParams {})
+                .await
+                .unwrap()
+                .watch
+                .unwrap();
             if status.folders.first().map(|folder| folder.state) == Some(WatchState::Watching) {
                 assert!(status.on);
                 break;
@@ -128,7 +147,12 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
         // for or a later one, triggered by a change or a lost-events rescan.
         // A job's id begins with the millisecond it was made in, and a
         // second rescan is made only once the first has ended.
-        let shown = client.status().await.unwrap().watch.unwrap();
+        let shown = client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .watch
+            .unwrap();
         let last = shown.folders[0].last_auto.as_ref().unwrap();
         assert!(
             matches!(last.trigger, AutoTrigger::Change | AutoTrigger::Lost),
@@ -156,7 +180,14 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
         let on = client.call::<LibrarySetWatching>(&set(true)).await.unwrap();
         assert!(on.watch.enabled);
         waiting.set("watching to turn back on");
-        while !client.status().await.unwrap().watch.unwrap().on {
+        while !client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .watch
+            .unwrap()
+            .on
+        {
             tokio::task::yield_now().await;
         }
         waiting.set("the server to stop");

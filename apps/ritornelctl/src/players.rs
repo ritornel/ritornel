@@ -22,7 +22,7 @@ pub(crate) fn players(
     let list = server::ask(args, env, async |client| {
         client.call::<PlayersListCall>(&NoParams {}).await
     })?;
-    server::print(args, out, &list, serde_json::to_string_pretty, render)
+    server::print(args, out, &list, render)
 }
 
 /// The players, one a line: its name, what drives it and what it does.

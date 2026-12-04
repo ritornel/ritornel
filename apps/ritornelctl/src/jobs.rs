@@ -6,8 +6,10 @@
 use std::io::Write;
 
 use ritornel_client::Client;
+use ritornel_client::contract::methods::{JobsCancel, JobsGet, JobsList as JobsListCall};
 use ritornel_client::contract::{
-    Event, Id, Job, JobDetail, JobsList, ServerRole, SyncDevicesEvent, Topic,
+    Event, Id, Job, JobCancelParams, JobDetail, JobGetParams, JobsList, NoParams, ServerRole,
+    SyncDevicesEvent, Topic,
 };
 use ritornel_client::local;
 
@@ -42,7 +44,10 @@ pub(crate) async fn wait(
     mut device_changed: impl FnMut(&SyncDevicesEvent),
 ) -> Result<Job, ritornel_client::Error> {
     client.subscribe(&[Topic::Jobs, Topic::Servers]).await?;
-    let mut job = client.job(id).await?.job;
+    let mut job = client
+        .call::<JobsGet>(&JobGetParams { job_id: id })
+        .await?
+        .job;
     progress(&job);
     while !job.state.ended() {
         job = match server::next_event(client).await? {
@@ -52,14 +57,22 @@ pub(crate) async fn wait(
             Some(Event::Servers(event))
                 if event.server.is_this_server && event.server.role == ServerRole::Satellite =>
             {
-                client.job(id).await?.job
+                client
+                    .call::<JobsGet>(&JobGetParams { job_id: id })
+                    .await?
+                    .job
             }
             Some(Event::Devices(event)) => {
                 device_changed(&event);
                 continue;
             }
             Some(_) => continue,
-            None => client.job(id).await?.job,
+            None => {
+                client
+                    .call::<JobsGet>(&JobGetParams { job_id: id })
+                    .await?
+                    .job
+            }
         };
         progress(&job);
     }
@@ -77,32 +90,25 @@ pub(crate) fn jobs(args: &JobsArgs, env: local::Env<'_>, out: &mut dyn Write) ->
     };
     match job_id {
         None => {
-            let list = server::ask(&args.server, env, async |client| client.jobs().await)?;
-            server::print(
-                &args.server,
-                out,
-                &list,
-                serde_json::to_string_pretty,
-                render_list,
-            )
+            let list = server::ask(&args.server, env, async |client| {
+                client.call::<JobsListCall>(&NoParams {}).await
+            })?;
+            server::print(&args.server, out, &list, render_list)
         }
         Some(job_id) => {
             let cancel = args.cancel;
             let detail = server::ask(&args.server, env, async |client| {
                 if cancel {
                     client
-                        .cancel_job(ritornel_client::idempotency_key()?, job_id)
+                        .call::<JobsCancel>(&JobCancelParams {
+                            idempotency_key: ritornel_client::idempotency_key()?,
+                            job_id,
+                        })
                         .await?;
                 }
-                client.job(job_id).await
+                client.call::<JobsGet>(&JobGetParams { job_id }).await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &detail,
-                serde_json::to_string_pretty,
-                render,
-            )
+            server::print(&args.server, out, &detail, render)
         }
     }
 }

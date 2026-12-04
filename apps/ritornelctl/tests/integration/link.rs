@@ -67,6 +67,19 @@ fn an_invite_is_read_from_a_file_or_the_standard_input_and_a_link_is_replaced_an
     let ended = run_on(join, Stdio::from(std::fs::File::open(&file).unwrap()));
     assert_eq!(ended.code, Some(0), "{}", ended.stderr);
 
+    // Unlinked on the hub by satellite ID, then re-joined.
+    let desk_id = json(&hub, &["link", "status"])["satellites"][0]["serverId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unlinked_by_id = json(&hub, &["link", "unlink", &desk_id]);
+    assert_eq!(unlinked_by_id["satellites"].as_array().unwrap().len(), 0);
+    invite();
+    let mut rejoin = ritornelctl_command(&["link", "join", "--link-file", "-"]);
+    rejoin.arg("--data-dir").arg(&desk);
+    let ended = run_on(rejoin, Stdio::from(std::fs::File::open(&file).unwrap()));
+    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+
     // Unlinked on the satellite, and joined with the link itself.
     let hub_id = json(&desk, &["link", "status"])["hub"]["serverId"].clone();
     let (code, _, stderr) = ritornelctl(&desk, &["link", "unlink", "Hub"]);

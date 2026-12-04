@@ -14,12 +14,13 @@ use std::path::{Path, PathBuf};
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     AlbumGet, ArtistGet, ArtistsImportPictures, ArtistsPictureFolders, HistoryTrack, LibrarySearch,
+    ListOpen, ListSectionsCall,
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumRef, AlbumTile, ArtistGetParams, ArtistPage, ArtistRow, ErrorCode,
     FILTER_VERSION, Filter, Id, ImportPicturesParams, ListKind, ListOpenParams, ListOpened,
     MAX_SEARCH_RESULTS, NoParams, PictureFolder, Predicate, Query, RecordType, Row, SearchParams,
-    SearchResults, Shelf, SongRow, Sort, SortKey, TrackHistoryParams, Window,
+    SearchResults, Shelf, SongRow, Sort, SortKey, TrackHistoryParams, ViewParams, Window,
 };
 use ritornel_server::Bounds;
 
@@ -102,7 +103,7 @@ async fn coloured_artist(client: &Client, artist_id: Id) -> ArtistPage {
 /// The artist of this name.
 async fn artist(client: &Client, name: &str) -> ArtistRow {
     let found = client
-        .list_open(&ListOpenParams {
+        .call::<ListOpen>(&ListOpenParams {
             kind: ListKind::Artists,
             query: Query {
                 text: Some(name.to_owned()),
@@ -172,14 +173,20 @@ impl Discography {
 /// Opens an artist's discography and reads its sections.
 async fn discography(client: &Client, predicate: Predicate) -> Discography {
     let opened = client
-        .list_open(&open(
+        .call::<ListOpen>(&open(
             ListKind::Albums,
             predicate,
             Some(SortKey::Discography),
         ))
         .await
         .unwrap();
-    let sections = client.list_sections(&opened.view).await.unwrap().sections;
+    let sections = client
+        .call::<ListSectionsCall>(&ViewParams {
+            view: opened.view.clone(),
+        })
+        .await
+        .unwrap()
+        .sections;
     let sections = sections
         .iter()
         .map(|section| {
@@ -328,7 +335,7 @@ async fn songs_on_no_record_are_found_by_artist(via: Via) {
     let client = running.greeted(via).await;
     let calla = artist(&client, "Calla Brandt").await;
     let loose = client
-        .list_open(&open(
+        .call::<ListOpen>(&open(
             ListKind::Songs,
             Predicate::All {
                 of: vec![
@@ -349,7 +356,7 @@ async fn songs_on_no_record_are_found_by_artist(via: Via) {
         assert_eq!(song.album_title, None);
     }
     let all = client
-        .list_open(&open(
+        .call::<ListOpen>(&open(
             ListKind::Songs,
             Predicate::ByArtist {
                 artist_id: calla.artist_id,
@@ -373,7 +380,10 @@ async fn a_list_that_cannot_be_asked_for_is_refused(via: Via) {
         Some(SortKey::Discography),
     );
     nobody.query.filter = None;
-    assert_eq!(refused(client.list_open(&nobody).await), ErrorCode::Invalid);
+    assert_eq!(
+        refused(client.call::<ListOpen>(&nobody).await),
+        ErrorCode::Invalid
+    );
     // Two artists at once.
     let two = open(
         ListKind::Albums,
@@ -389,11 +399,14 @@ async fn a_list_that_cannot_be_asked_for_is_refused(via: Via) {
         },
         None,
     );
-    assert_eq!(refused(client.list_open(&two).await), ErrorCode::Invalid);
+    assert_eq!(
+        refused(client.call::<ListOpen>(&two).await),
+        ErrorCode::Invalid
+    );
     // Records on no record, and songs filed as a discography.
     let records = open(ListKind::Albums, Predicate::NoRecord, None);
     assert_eq!(
-        refused(client.list_open(&records).await),
+        refused(client.call::<ListOpen>(&records).await),
         ErrorCode::Invalid
     );
     let songs = open(
@@ -403,7 +416,10 @@ async fn a_list_that_cannot_be_asked_for_is_refused(via: Via) {
         },
         Some(SortKey::Discography),
     );
-    assert_eq!(refused(client.list_open(&songs).await), ErrorCode::Invalid);
+    assert_eq!(
+        refused(client.call::<ListOpen>(&songs).await),
+        ErrorCode::Invalid
+    );
 }
 
 fn numbers(tracks: &[SongRow]) -> Vec<(i64, i64)> {
@@ -520,7 +536,7 @@ async fn an_album_is_its_tracks_in_order_with_its_other_versions(via: Via) {
 
     // A record of several artists names each song's own.
     let harbour = client
-        .list_open(&ListOpenParams {
+        .call::<ListOpen>(&ListOpenParams {
             kind: ListKind::Albums,
             query: Query {
                 text: Some("Songs for the Harbour".to_owned()),

@@ -24,13 +24,7 @@ pub(crate) fn settings(
             let settings = server::ask(&args.server, env, async |client| {
                 client.call::<ServerSettingsCall>(&NoParams {}).await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &settings,
-                serde_json::to_string_pretty,
-                render,
-            )
+            server::print(&args.server, out, &settings, render)
         }
         Some(SettingsCommand::Awake(args)) => {
             let awake = awake(args)?;
@@ -42,13 +36,9 @@ pub(crate) fn settings(
                     })
                     .await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &set,
-                serde_json::to_string_pretty,
-                |set: &ServerSettingsSet| render(&set.settings),
-            )
+            server::print(&args.server, out, &set, |set: &ServerSettingsSet| {
+                render(&set.settings)
+            })
         }
     }
 }

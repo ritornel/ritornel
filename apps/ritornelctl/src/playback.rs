@@ -212,15 +212,23 @@ fn render_queue(window: &QueueWindow) -> String {
         .collect()
 }
 
-/// The player that alone has `name`, whatever drives it, if it can be
-/// reached.
-fn named(players: &[PlayerInfo], name: &str) -> Result<Id, &'static str> {
-    let mut matches = players.iter().filter(|player| player.name == name);
-    match (matches.next(), matches.next()) {
-        (None, _) => Err("no player has that name"),
-        (Some(_), Some(_)) => Err("more than one player has that name"),
-        (Some(player), None) if !player.reachable => Err("the named player is away"),
-        (Some(player), None) => Ok(player.player_id),
+/// The player identified by `target` (UUID or ASCII case-insensitive name with
+/// exact-case tie-break), whatever drives it, if it can be reached.
+fn named(players: &[PlayerInfo], target: &str) -> Result<Id, &'static str> {
+    match server::match_target(
+        players,
+        target,
+        |player| player.player_id,
+        |player| &player.name,
+    ) {
+        server::TargetMatch::NoSuchId => Err("no player has that ID"),
+        server::TargetMatch::NotFound => Err("no player has that name"),
+        server::TargetMatch::Ambiguous => Err("more than one player has that name: use its ID"),
+        server::TargetMatch::IdNameConflict => {
+            Err("that target matches one player's ID and another's name")
+        }
+        server::TargetMatch::One(player) if !player.reachable => Err("the named player is away"),
+        server::TargetMatch::One(player) => Ok(player.player_id),
     }
 }
 
@@ -385,13 +393,7 @@ pub(crate) fn play(
     .ok_or(Error::Nothing(
         "nothing there is a track the library knows: scan the folder first",
     ))?;
-    server::print(
-        &args.server,
-        out,
-        &state,
-        serde_json::to_string_pretty,
-        render,
-    )
+    server::print(&args.server, out, &state, render)
 }
 
 /// The transport commands that name nothing: pause, resume and stop.
@@ -420,7 +422,7 @@ pub(crate) fn transport(
             state(client, player).await
         },
     )?;
-    server::print(args, out, &state, serde_json::to_string_pretty, render)
+    server::print(args, out, &state, render)
 }
 
 /// `next` and `previous`: a skip from the entry the player is on.
@@ -451,7 +453,7 @@ pub(crate) fn skip(
             state(client, player).await
         },
     )?;
-    server::print(args, out, &state, serde_json::to_string_pretty, render)
+    server::print(args, out, &state, render)
 }
 
 /// A position: seconds, or minutes and seconds as `m:ss`.
@@ -497,13 +499,7 @@ pub(crate) fn seek(
             state(client, player).await
         },
     )?;
-    server::print(
-        &args.server,
-        out,
-        &state,
-        serde_json::to_string_pretty,
-        render,
-    )
+    server::print(&args.server, out, &state, render)
 }
 
 /// What `volume` asks for: a level as a fraction, or muted or not.
@@ -551,13 +547,7 @@ pub(crate) fn volume(
             state(client, player).await
         },
     )?;
-    server::print(
-        &args.server,
-        out,
-        &state,
-        serde_json::to_string_pretty,
-        render,
-    )
+    server::print(&args.server, out, &state, render)
 }
 
 pub(crate) fn now(
@@ -573,7 +563,7 @@ pub(crate) fn now(
         Some(server::ANSWER_WAIT),
         async |client, player| state(client, player).await,
     )?;
-    server::print(args, out, &state, serde_json::to_string_pretty, render)
+    server::print(args, out, &state, render)
 }
 
 pub(crate) fn queue(
@@ -601,13 +591,7 @@ pub(crate) fn queue(
             .await
         },
     )?;
-    server::print(
-        args,
-        out,
-        &window,
-        serde_json::to_string_pretty,
-        render_queue,
-    )
+    server::print(args, out, &window, render_queue)
 }
 
 /// The whole queue, read a window at a time from `offset`. A change while
@@ -830,12 +814,54 @@ mod tests {
             player(5, "Shelf", "external", true),
         ];
         assert_eq!(named(&players, "Living Room"), Ok(Id::from_bytes([2; 16])));
+        assert_eq!(named(&players, "living room"), Ok(Id::from_bytes([2; 16])));
+        assert_eq!(
+            named(&players, &Id::from_bytes([4; 16]).to_string()),
+            Ok(Id::from_bytes([4; 16]))
+        );
+        assert_eq!(
+            named(&players, &Id::from_bytes([3; 16]).to_string()),
+            Err("the named player is away")
+        );
+        assert_eq!(
+            named(&players, &Id::from_bytes([99; 16]).to_string()),
+            Err("no player has that ID")
+        );
         assert_eq!(named(&players, "Porch"), Err("the named player is away"));
         assert_eq!(
             named(&players, "Shelf"),
-            Err("more than one player has that name")
+            Err("more than one player has that name: use its ID")
         );
         assert_eq!(named(&players, "Attic"), Err("no player has that name"));
+    }
+
+    #[test]
+    fn named_player_breaks_case_insensitive_tie_with_exact_case() {
+        let player = |byte: u8, name: &str| -> PlayerInfo {
+            let id = Id::from_bytes([byte; 16]);
+            serde_json::from_value(serde_json::json!({
+                "playerId": id, "name": name, "kind": "server", "serverId": id, "isLocal": false,
+                "reachable": true, "sinceMs": 0,
+            }))
+            .unwrap()
+        };
+        let players = [player(1, "Desk"), player(2, "desk")];
+        assert_eq!(named(&players, "Desk"), Ok(Id::from_bytes([1; 16])));
+        assert_eq!(named(&players, "desk"), Ok(Id::from_bytes([2; 16])));
+        assert_eq!(
+            named(&players, "DESK"),
+            Err("more than one player has that name: use its ID")
+        );
+
+        let other_id = Id::from_bytes([99; 16]).to_string();
+        let b_id = Id::from_bytes([2; 16]).to_string();
+        let uuid_named = [player(1, &other_id), player(2, "Living Room")];
+        assert_eq!(named(&uuid_named, &other_id), Ok(Id::from_bytes([1; 16])));
+        let colliding = [player(1, &b_id), player(2, "Living Room")];
+        assert_eq!(
+            named(&colliding, &b_id),
+            Err("that target matches one player's ID and another's name")
+        );
     }
 
     #[test]

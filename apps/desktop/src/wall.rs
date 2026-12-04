@@ -19,9 +19,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, TouchPhase, Window, canvas, div, img, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder, px, size,
 };
-use ritornel_contract::methods::LibraryStats;
+use ritornel_contract::methods::{
+    LibraryStats, ListClose, ListLocate, ListOpen, ListSectionsCall, ListWindowCall,
+};
 use ritornel_contract::{
-    AlbumRef, Id, ListKind, ListOpenParams, NoParams, Query, Row, ServerRole, Sort, SortKey,
+    AlbumRef, Id, ListKind, ListOpenParams, ListWindowParams, NoParams, Query, Row, ServerRole,
+    Sort, SortKey, ViewParams,
 };
 use tokio::sync::watch;
 
@@ -292,12 +295,16 @@ impl HeldView {
         ),
         ritornel_client::Error,
     > {
-        let opened = client.list_open(params).await?;
+        let opened = client.call::<ListOpen>(params).await?;
         let held = Self {
             id: opened.view.clone(),
             client: Arc::clone(client),
         };
-        let sections = client.list_sections(&held.id).await?;
+        let sections = client
+            .call::<ListSectionsCall>(&ViewParams {
+                view: held.id.clone(),
+            })
+            .await?;
         Ok((held, opened, sections))
     }
 }
@@ -307,7 +314,7 @@ impl Drop for HeldView {
         let id = std::mem::take(&mut self.id);
         let client = Arc::clone(&self.client);
         crate::net::rt().spawn(async move {
-            let _ = client.list_close(&id).await;
+            let _ = client.call::<ListClose>(&ViewParams { view: id }).await;
         });
     }
 }
@@ -838,7 +845,7 @@ impl Wall {
         let asked_of = view.clone();
         let located = net.rt().spawn(async move {
             client
-                .list_locate(&ritornel_contract::ListLocateParams {
+                .call::<ListLocate>(&ritornel_contract::ListLocateParams {
                     view,
                     id: Some(artist.to_string()),
                     prefix: None,
@@ -1138,7 +1145,14 @@ impl Wall {
             let Some(index) = located.index else {
                 return Ok(None);
             };
-            let rows = client.list_window(&located_view, index, 1).await?.rows;
+            let rows = client
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view: located_view,
+                    offset: index,
+                    limit: 1,
+                })
+                .await?
+                .rows;
             Ok::<_, ritornel_client::Error>(Some((index as usize, rows)))
         });
         cx.spawn(async move |wall, cx| {
@@ -1327,7 +1341,11 @@ impl Wall {
         let asked_revision = self.revision;
         let read = net.rt().spawn(async move {
             client
-                .list_window(&view, (page * PAGE) as u64, PAGE as u64)
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view,
+                    offset: (page * PAGE) as u64,
+                    limit: PAGE as u64,
+                })
                 .await
         });
         cx.spawn(async move |this, cx| {
@@ -1427,7 +1445,11 @@ impl Wall {
             let near = match opened.anchor_index {
                 Some(at) if at / PAGE as u64 * PAGE as u64 != offset => Some(
                     client
-                        .list_window(&opened.view, at / PAGE as u64 * PAGE as u64, PAGE as u64)
+                        .call::<ListWindowCall>(&ListWindowParams {
+                            view: opened.view.clone(),
+                            offset: at / PAGE as u64 * PAGE as u64,
+                            limit: PAGE as u64,
+                        })
                         .await?,
                 ),
                 _ => None,
@@ -1544,9 +1566,15 @@ impl Wall {
         }
         let asked_of = view.clone();
         let client = Arc::clone(&net.client);
-        let read = net
-            .rt()
-            .spawn(async move { client.list_window(&view, 0, 1).await });
+        let read = net.rt().spawn(async move {
+            client
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view,
+                    offset: 0,
+                    limit: 1,
+                })
+                .await
+        });
         cx.spawn(async move |wall, cx| {
             let answer = read.await;
             wall.update(cx, |wall, cx| {
@@ -1714,7 +1742,11 @@ impl Wall {
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
             client
-                .list_window(&view, (page * PAGE) as u64, PAGE as u64)
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view,
+                    offset: (page * PAGE) as u64,
+                    limit: PAGE as u64,
+                })
                 .await
         });
         cx.spawn(async move |this, cx| {

@@ -24,7 +24,7 @@ pub(crate) fn backup(
             })
             .await
     })?;
-    server::print(args, out, &backed_up, serde_json::to_string_pretty, render)
+    server::print(args, out, &backed_up, render)
 }
 
 fn render(backed_up: &BackedUp) -> String {

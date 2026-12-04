@@ -138,13 +138,7 @@ pub(crate) fn re_resolve(
     let run = server::ask_for(&args.server, env, Some(DRY_RUN_WAIT), async |client| {
         client.call::<IdentityDryRun>(&params).await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &run,
-        serde_json::to_string_pretty,
-        render_run,
-    )
+    server::print(&args.server, out, &run, render_run)
 }
 
 pub(crate) fn review(
@@ -155,13 +149,7 @@ pub(crate) fn review(
     let list = server::ask_for(args, env, Some(DRY_RUN_WAIT), async |client| {
         client.call::<IdentityReview>(&NoParams {}).await
     })?;
-    server::print(
-        args,
-        out,
-        &list,
-        serde_json::to_string_pretty,
-        render_review,
-    )
+    server::print(args, out, &list, render_review)
 }
 
 /// A length as minutes and seconds.

@@ -49,13 +49,7 @@ pub(crate) fn discs(
     let list = server::ask(&args.server, env, async |client| {
         client.call::<CorrectionsDiscs>(&params).await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &list,
-        serde_json::to_string_pretty,
-        render,
-    )
+    server::print(&args.server, out, &list, render)
 }
 
 pub(crate) fn musicbrainz(
@@ -76,21 +70,15 @@ pub(crate) fn musicbrainz(
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &set,
-        serde_json::to_string_pretty,
-        |set: &LibrarySettingsSet| {
-            if set.settings.lookups.value {
-                "MusicBrainz may be asked about this library, one album or folder at a time, \
+    server::print(&args.server, out, &set, |set: &LibrarySettingsSet| {
+        if set.settings.lookups.value {
+            "MusicBrainz may be asked about this library, one album or folder at a time, \
                  with `ritornelctl corrections lookup`. Nothing is asked by itself.\n"
-                    .to_owned()
-            } else {
-                "MusicBrainz is not asked about this library.\n".to_owned()
-            }
-        },
-    )
+                .to_owned()
+        } else {
+            "MusicBrainz is not asked about this library.\n".to_owned()
+        }
+    })
 }
 
 pub(crate) fn lookup(
@@ -121,13 +109,7 @@ pub(crate) fn lookup(
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &done,
-        serde_json::to_string_pretty,
-        render_lookup,
-    )
+    server::print(&args.server, out, &done, render_lookup)
 }
 
 /// How long a lookup may take: a request a second, for each disc.
@@ -172,7 +154,7 @@ pub(crate) fn list(
     let list = server::ask(args, env, async |client| {
         client.call::<CorrectionsList>(&NoParams {}).await
     })?;
-    server::print(args, out, &list, serde_json::to_string_pretty, render_list)
+    server::print(args, out, &list, render_list)
 }
 
 pub(crate) fn show(
@@ -189,13 +171,9 @@ pub(crate) fn show(
             .call::<CorrectionsGet>(&ProposalGetParams { proposal_id })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &got,
-        serde_json::to_string_pretty,
-        |got: &ProposalGot| render_proposal(&got.proposal),
-    )
+    server::print(&args.server, out, &got, |got: &ProposalGot| {
+        render_proposal(&got.proposal)
+    })
 }
 
 pub(crate) fn preview(
@@ -223,13 +201,7 @@ pub(crate) fn preview(
                 })
                 .await
         })?;
-        return server::print(
-            &args.server,
-            out,
-            &shown,
-            serde_json::to_string_pretty,
-            render_preview,
-        );
+        return server::print(&args.server, out, &shown, render_preview);
     }
     let choices = args
         .proposals
@@ -252,13 +224,7 @@ pub(crate) fn preview(
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &shown,
-        serde_json::to_string_pretty,
-        render_preview,
-    )
+    server::print(&args.server, out, &shown, render_preview)
 }
 
 /// A count of things, in words.
@@ -340,13 +306,7 @@ pub(crate) fn confirm(
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &done,
-        serde_json::to_string_pretty,
-        render_answered,
-    )
+    server::print(&args.server, out, &done, render_answered)
 }
 
 fn no_matching_candidate(proposal: Id) -> ritornel_client::Error {
@@ -396,13 +356,7 @@ pub(crate) fn undo(args: &UndoArgs, env: local::Env<'_>, out: &mut dyn Write) ->
         text.push('\n');
         out.write_all(text.as_bytes()).map_err(Error::Output)?;
     }
-    server::print(
-        &args.server,
-        out,
-        &done,
-        serde_json::to_string_pretty,
-        render_answered,
-    )
+    server::print(&args.server, out, &done, render_answered)
 }
 
 /// Says no to a proposal's candidate, as it is shown now.
@@ -443,13 +397,9 @@ pub(crate) fn decline(
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &done,
-        serde_json::to_string_pretty,
-        |done: &Answered| render_no(done, "no to this candidate for these files"),
-    )
+    server::print(&args.server, out, &done, |done: &Answered| {
+        render_no(done, "no to this candidate for these files")
+    })
 }
 
 /// Asks no more about a proposal's files.
@@ -477,13 +427,9 @@ pub(crate) fn stop(
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &done,
-        serde_json::to_string_pretty,
-        |done: &Answered| render_no(done, "ask no more about these files"),
-    )
+    server::print(&args.server, out, &done, |done: &Answered| {
+        render_no(done, "ask no more about these files")
+    })
 }
 
 /// Keeps two albums apart.
@@ -508,13 +454,9 @@ pub(crate) fn apart(
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &done,
-        serde_json::to_string_pretty,
-        |done: &Answered| render_no(done, "keep these two albums apart"),
-    )
+    server::print(&args.server, out, &done, |done: &Answered| {
+        render_no(done, "keep these two albums apart")
+    })
 }
 
 pub(crate) fn answers(
@@ -537,13 +479,7 @@ pub(crate) fn answers(
     let list = server::ask(&args.server, env, async |client| {
         client.call::<CorrectionsAnswers>(&params).await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &list,
-        serde_json::to_string_pretty,
-        render_answers,
-    )
+    server::print(&args.server, out, &list, render_answers)
 }
 
 pub(crate) fn answer(
@@ -560,13 +496,7 @@ pub(crate) fn answer(
             .call::<CorrectionsAnswer>(&AnswerParams { answer_id })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &got,
-        serde_json::to_string_pretty,
-        render_answer,
-    )
+    server::print(&args.server, out, &got, render_answer)
 }
 
 /// A no's result: each answer it wrote, which `undo` takes back.
