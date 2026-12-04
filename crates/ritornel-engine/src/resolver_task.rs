@@ -59,7 +59,8 @@ const INTERACTIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Text = Option<String>;
 /// Cached display columns of a `release_group` row:
-/// `(primary_type, secondary_types_json, first_date, first_year, display_release_id, presentation)`.
+/// `(primary_type, secondary_types_json, first_date, first_year,
+///   display_release_id, presentation)`.
 type GroupShown = (Text, String, Text, Option<i64>, Option<ReleaseKey>, Text);
 /// Cached display columns of a `release` row:
 /// `(release_group_id, title, artist_credit_id, date, year, picture_id)`.
@@ -1463,7 +1464,8 @@ impl Plan {
             let existing_release_groups = scope
                 .entities
                 .iter()
-                .filter_map(|&(k, e)| (k == Kind::Release).then(|| ReleaseKey::from_raw(e.raw())))
+                .filter(|&&(k, _)| k == Kind::Release)
+                .map(|&(_, e)| ReleaseKey::from_raw(e.raw()))
                 .filter_map(|r| library.releases.get(&r).map(|e| (r, e.group)))
                 .collect();
             (
@@ -3426,9 +3428,10 @@ pub(crate) struct EvidenceCache {
     pub(crate) paths: HashMap<i64, (Id, String, String)>,
 }
 
-fn current_replies(
-    connection: &Connection,
-) -> Result<(HashMap<String, Vec<ReplyRelease>>, HashMap<i64, (i64, u32)>), Error> {
+type ReplyMap = HashMap<String, Vec<ReplyRelease>>;
+type ReplyMetaMap = HashMap<i64, (i64, u32)>;
+
+fn current_replies(connection: &Connection) -> Result<(ReplyMap, ReplyMetaMap), Error> {
     let mut replies: HashMap<String, Vec<ReplyRelease>> = HashMap::new();
     let mut meta: HashMap<i64, (i64, u32)> = HashMap::new();
     for (reply_id, key, status, body, received_at_ms) in rows(

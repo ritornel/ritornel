@@ -1274,7 +1274,8 @@ mod tests {
         let library = rusqlite::Connection::open(dir.library_db()).unwrap();
         library
             .execute_batch(
-                "CREATE TEMP TABLE later_migrations AS SELECT * FROM schema_migration WHERE version > 1;
+                "DROP TRIGGER IF EXISTS schema_migration_no_delete;
+                 CREATE TEMP TABLE later_migrations AS SELECT * FROM schema_migration WHERE version > 1;
                  DELETE FROM schema_migration WHERE version > 1;
                  CREATE TRIGGER fail_migration BEFORE INSERT ON schema_migration BEGIN
                    SELECT raise(ABORT, 'migration failed');

@@ -86,13 +86,15 @@ fn setting(connection: &Connection, key: &str) -> Result<Option<String>, Error> 
         .optional()?)
 }
 
+type CurrentReply = (i64, u16, String, [u8; 32]);
+
 /// The current reply to one request: the newest. Its row, status, body, and
 /// the hash of its body.
 fn current(
     connection: &Connection,
     asked: Asked<'_>,
     key: &str,
-) -> Result<Option<(i64, u16, String, [u8; 32])>, Error> {
+) -> Result<Option<CurrentReply>, Error> {
     Ok(connection
         .prepare_cached(
             "SELECT id, status, body, body_hash FROM lookup_response

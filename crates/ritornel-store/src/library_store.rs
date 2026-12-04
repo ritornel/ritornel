@@ -2844,12 +2844,17 @@ mod tests {
         fn catalog_watermarks(store: &LibraryStore) -> (i64, i64) {
             store
                 .read(|conn| {
-                    Ok(conn.query_row(
-                        "SELECT catalog_revision, projected_catalog_revision
-                         FROM library_meta WHERE id = 1",
+                    let cat: i64 = conn.query_row(
+                        "SELECT catalog_revision FROM library_meta WHERE id = 1",
                         [],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?)
+                        sql_row::scalar,
+                    )?;
+                    let proj: i64 = conn.query_row(
+                        "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
+                        [],
+                        sql_row::scalar,
+                    )?;
+                    Ok((cat, proj))
                 })
                 .unwrap()
         }

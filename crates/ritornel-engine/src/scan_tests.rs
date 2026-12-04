@@ -331,7 +331,8 @@ fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
     // Claims are this extractor's, and the embedded picture is the cover.
     assert_eq!(
         rig.one(
-            "SELECT count(DISTINCT extractor_version), min(extractor_version) FROM source_item_facts"
+            "SELECT count(DISTINCT extractor_version), min(extractor_version)
+             FROM source_item_facts",
         ),
         format!("1|{}", ritornel_domain::EXTRACTOR_VERSION)
     );

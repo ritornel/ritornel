@@ -16,7 +16,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::catalog::{
-    ArtistKey, ArtistMention, SubsetContext, UNKNOWN, VARIOUS, resolve_with_context, sorted_words,
+    ArtistKey, ArtistMention, LearnedAlias, SubsetContext, UNKNOWN, VARIOUS, resolve_with_context,
+    sorted_words,
 };
 use crate::discs::{disc_in_title, sibling_key};
 use crate::key::{
@@ -72,7 +73,7 @@ pub struct DirtyScope {
 pub struct ClusterCommitState {
     item_artists: Vec<(SourceItemKey, Vec<ArtistMention>)>,
     artist_stands_for: HashMap<ArtistKey, ArtistKey>,
-    item_learned_aliases: Vec<(SourceItemKey, BTreeSet<(Kind, String, String)>)>,
+    item_learned_aliases: Vec<(SourceItemKey, BTreeSet<LearnedAlias>)>,
 }
 
 /// Output of one [`ClusterIndex::resolve_dirty`] pass.
@@ -877,7 +878,8 @@ impl ClusterIndex {
             .collect();
         let appearances: HashSet<TrackKey> = scope_entities
             .iter()
-            .filter_map(|&(k, e)| (k == Kind::TrackAppearance).then(|| TrackKey::from_raw(e.raw())))
+            .filter(|&&(k, _)| k == Kind::TrackAppearance)
+            .map(|&(_, e)| TrackKey::from_raw(e.raw()))
             .collect();
         Some(ExpandedCluster {
             dirty_items,
@@ -1368,8 +1370,7 @@ mod tests {
     use crate::extract::Facts;
     use crate::key::{CreditKey, DecisionKey, RecordingKey, ReleaseGroupKey, ReleaseKey};
     use crate::library::{
-        Current, ExistingArtistKey, ExistingCredit, ExistingGroup, ExistingRelease, MetadataEdit,
-        Method, Ref,
+        Current, ExistingArtistKey, ExistingCredit, ExistingRelease, MetadataEdit, Method, Ref,
     };
 
     fn item(
@@ -1484,10 +1485,7 @@ mod tests {
                 })
                 .collect();
             for &g in &grp_ids {
-                self.library
-                    .groups
-                    .entry(g)
-                    .or_insert_with(ExistingGroup::default);
+                self.library.groups.entry(g).or_default();
             }
             let rel_ids: Vec<ReleaseKey> = res
                 .releases

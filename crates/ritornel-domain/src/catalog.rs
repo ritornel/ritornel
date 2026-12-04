@@ -120,6 +120,9 @@ pub(crate) struct SubsetContext<'a> {
     pub(crate) external_artists: &'a [ArtistMention],
 }
 
+/// A `(kind, from, to)` alias triple learned during resolution.
+pub(crate) type LearnedAlias = (Kind, String, String);
+
 /// Resolution paired with artist-index summaries used by incremental Graph B
 /// cluster resolution.
 #[derive(Debug)]
@@ -127,7 +130,7 @@ pub(crate) struct ResolveOutput {
     pub(crate) resolution: Resolution,
     pub(crate) item_artists: Vec<(SourceItemKey, Vec<ArtistMention>)>,
     pub(crate) artist_stands_for: HashMap<ArtistKey, ArtistKey>,
-    pub(crate) item_learned_aliases: Vec<(SourceItemKey, BTreeSet<(Kind, String, String)>)>,
+    pub(crate) item_learned_aliases: Vec<(SourceItemKey, BTreeSet<LearnedAlias>)>,
 }
 
 /// A credit as the tags give it, before its artists are rows.
@@ -2429,8 +2432,7 @@ pub(crate) fn resolve_with_context(
     for active in &actives {
         placed.insert(active.item_idx, active);
     }
-    let mut item_learned_aliases: Vec<(SourceItemKey, BTreeSet<(Kind, String, String)>)> =
-        Vec::new();
+    let mut item_learned_aliases: Vec<(SourceItemKey, BTreeSet<LearnedAlias>)> = Vec::new();
     let mut items = Vec::with_capacity(library.items.len());
     for (seq, (item, bound)) in library.items.iter().zip(folded.items).enumerate() {
         let current = item.current;

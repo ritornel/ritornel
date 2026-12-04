@@ -19,7 +19,7 @@
 --   0013_mtp_zune_sync  4be2faa3b9c1f8af4efb93e2e07378c2a0326483b5f98d3b93d4452eec086969
 --   0014_device_skip_choice  f824811452ddb57e76ac61bd134b6c3e7cb5153807917a128daa386ce1c7d539
 --   0015_member_anchored_identity_and_curation_decision  9ac0b66fef7b2b73f6e8126f5cb761f73503355119cd8d94e536f30bc8ceaa18
---   0016_resolver_task_and_catalog_revisions  104c0b8ee24f6e3ab38934727a2476406cb3a40e1aae3e6bf3cf631c9a426ed7
+--   0016_resolver_task_and_catalog_revisions  eb1bd7eb33201a847548f727727f19e673b1ad6b2583acfa9fa392226107cbd3
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
