@@ -742,7 +742,9 @@ impl Shown<'_> {
                 ejected_at_ms: if attached {
                     None
                 } else {
-                    self.server.sync_ejected_at(target.id).map_err(stored)?
+                    self.library
+                        .sync_ejected_at(target.id)
+                        .map_err(in_library)?
                 },
                 mode: probe
                     .and_then(|probe| probe.mode.as_deref())
@@ -2027,8 +2029,8 @@ impl Core {
         }
         at.server
             .choose_sync(
-                command,
-                DevicesResolve::NAME,
+                at.library,
+                (command, DevicesResolve::NAME),
                 target.id,
                 params.plan_revision,
                 params.all,
@@ -2183,7 +2185,7 @@ impl Core {
         let refuse = |fallback: fn() -> RpcError| -> Result<SyncDeviceDone, RpcError> {
             let held = at
                 .server
-                .end_eject(command, Some(Eject::Refused), None)
+                .end_eject(at.library, command, Some(Eject::Refused), None)
                 .map_err(stored)?;
             held.as_ref()
                 .and_then(over)
@@ -2260,7 +2262,7 @@ impl Core {
                 let stamp_at = (*at_ms > 0).then_some(*at_ms);
                 let held = at
                     .server
-                    .end_eject(command, Some(Eject::Done), stamp_at)
+                    .end_eject(at.library, command, Some(Eject::Done), stamp_at)
                     .map_err(stored)?;
                 return held
                     .as_ref()
@@ -2317,9 +2319,12 @@ impl Core {
         }
         let ejected = Self::eject_claimed(&device, &here);
         let ejected_at = ejected.is_ok().then(|| self.now_ms());
-        let ended =
-            at.server
-                .end_eject(command, ejected.is_ok().then_some(Eject::Done), ejected_at);
+        let ended = at.server.end_eject(
+            at.library,
+            command,
+            ejected.is_ok().then_some(Eject::Done),
+            ejected_at,
+        );
         if let Some(ejected_at) = ejected_at {
             for one in &disk.devices {
                 let mut state = one.state();

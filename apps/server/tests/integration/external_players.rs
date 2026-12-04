@@ -376,7 +376,7 @@ async fn a_speaker_found_is_listed_and_nothing_is_kept_of_it_until_it_is_played_
             .unwrap_err();
 
         let (server, library) = (hub.database("server.db"), hub.database("library.db"));
-        let session = "SELECT count(*) FROM playback_session WHERE player_pid = ?1";
+        let session = "SELECT count(*) FROM playback_session WHERE player_uuid = ?1";
         let endpoint = "SELECT count(*) FROM history_endpoint WHERE player_pid = ?1";
         assert_eq!((count(&server, session), count(&library, endpoint)), (0, 0));
         hub.play(PLAYER).await;
@@ -790,8 +790,8 @@ async fn a_hub_that_dies_keeps_the_listen_and_comes_back_paused_and_silent() {
         // Past a checkpoint, so that it comes back to a place in the track.
         let staged = database(&data_dir, "server.db");
         until("a place in the track is saved", || async {
-            let saved = "SELECT count(*) FROM listen_staging
-                 WHERE player_pid = ?1 AND ended_at_utc_ms IS NULL AND checkpoint_position_ms > 0";
+            let saved = "SELECT count(*) FROM observation_outbox
+                 WHERE player_uuid = ?1 AND ended_at_ms IS NULL AND checkpoint_position_ms > 0";
             (count(&staged, saved) == 1).then_some(())
         })
         .await;

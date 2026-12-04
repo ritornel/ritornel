@@ -1969,15 +1969,178 @@ impl LibraryStore {
             let connection = write.connection();
             let row = used_row(connection, target)?;
             end_epoch(write, row, "forgotten")?;
+            connection.execute("DELETE FROM device_skip_choice WHERE target_id = ?1", [row])?;
             connection.execute("DELETE FROM sync_unmanaged WHERE target_id = ?1", [row])?;
             connection.execute("DELETE FROM sync_rule WHERE target_id = ?1", [row])?;
             connection.execute(
-                "UPDATE sync_target SET setup = 'forgotten', forgotten_at_ms = ?2, rev = ?3
+                "UPDATE sync_target
+                 SET setup = 'forgotten', forgotten_at_ms = ?2, ejected_at_ms = NULL, rev = ?3
                  WHERE id = ?1",
                 params![row, write.now_ms(), write.rev()],
             )?;
             Ok(target.to_string())
         })
+    }
+
+    /// Persistent `skip` conflict choices recorded in `library.db` for `target`
+    /// whose tracked `sync_object` is still live.
+    pub fn device_skip_choices(
+        &self,
+        target: Id,
+        recorded: &[super::plan::Baseline],
+    ) -> Result<Vec<super::plan::Choice>, Error> {
+        let open: std::collections::HashSet<i64> = recorded.iter().map(|one| one.object).collect();
+        self.read(move |db| {
+            let mut stmt = db.prepare_cached(
+                "SELECT c.action_pid, c.sync_object_id, c.signature
+                 FROM device_skip_choice c JOIN sync_target t ON t.id = c.target_id
+                 WHERE t.public_id = ?1 AND t.setup <> 'forgotten'
+                 ORDER BY c.updated_at_ms, c.action_pid",
+            )?;
+            let mut found = Vec::new();
+            for row in stmt.query_map([target.as_bytes()], |row| {
+                Ok((
+                    Id::from_bytes(row.get(0)?),
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })? {
+                let (action, object, signature) = row?;
+                if open.contains(&object) {
+                    found.push(super::plan::Choice {
+                        action,
+                        signature,
+                        choice: SyncDeviceChoice::Skip,
+                    });
+                }
+            }
+            Ok(found)
+        })
+    }
+
+    /// Persists `skip` choices in `library.db` and removes any prior `skip`
+    /// choices overridden by non-skip resolutions (`keep_library`/`keep_device`).
+    /// Skips opening a library write transaction when nothing changes.
+    pub(crate) fn apply_device_skip_choices(
+        &self,
+        target: Id,
+        skips: &[(i64, Id, String)],
+        cleared_actions: &[Id],
+    ) -> Result<(), Error> {
+        if skips.is_empty()
+            && !self.read(|db| {
+                let mut check = db.prepare_cached(
+                    "SELECT 1 FROM device_skip_choice c JOIN sync_target t ON t.id = c.target_id
+                     WHERE t.public_id = ?1 AND t.setup <> 'forgotten' AND c.action_pid = ?2",
+                )?;
+                for action in cleared_actions {
+                    if check.exists((target.as_bytes(), action.as_bytes()))? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })?
+        {
+            return Ok(());
+        }
+        let (skips, cleared) = (skips.to_vec(), cleared_actions.to_vec());
+        self.internal_sync_write("devices.resolve", move |write| {
+            let db = write.connection();
+            let row = used_row(db, target)?;
+            let mut del = db.prepare_cached(
+                "DELETE FROM device_skip_choice WHERE target_id = ?1 AND action_pid = ?2",
+            )?;
+            for action in &cleared {
+                del.execute(params![row, action.as_bytes()])?;
+            }
+            drop(del);
+            let mut upsert = db.prepare_cached(
+                "INSERT INTO device_skip_choice
+                   (target_id, action_pid, sync_object_id, signature, updated_at_ms, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (target_id, action_pid) DO UPDATE SET
+                   sync_object_id = excluded.sync_object_id, signature = excluded.signature,
+                   updated_at_ms = excluded.updated_at_ms, rev = excluded.rev",
+            )?;
+            for (object, action, signature) in &skips {
+                upsert.execute(params![
+                    row,
+                    action.as_bytes(),
+                    object,
+                    signature,
+                    write.now_ms(),
+                    write.rev()
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// When `target` was cleanly ejected, if it has not been attached since.
+    pub fn sync_ejected_at(&self, target: Id) -> Result<Option<i64>, Error> {
+        self.read(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT ejected_at_ms FROM sync_target WHERE public_id = ?1 AND setup <> 'forgotten'",
+                    [target.as_bytes()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    /// Records the clean-eject timestamp for every surviving `target` in `targets`.
+    pub fn set_sync_ejected_at(&self, targets: &[Id], ejected_at_ms: i64) -> Result<(), Error> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let targets = targets.to_vec();
+        self.internal_sync_write("devices.eject", move |write| {
+            let mut update = write.connection().prepare_cached(
+                "UPDATE sync_target SET ejected_at_ms = ?2, rev = ?3
+                 WHERE public_id = ?1 AND setup <> 'forgotten'",
+            )?;
+            for target in &targets {
+                update.execute(params![target.as_bytes(), ejected_at_ms, write.rev()])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Clears any persisted clean-eject timestamp for `target`. Skips writing
+    /// when `ejected_at_ms` is already absent.
+    pub fn clear_sync_ejected_at(&self, target: Id) -> Result<(), Error> {
+        if self.sync_ejected_at(target)?.is_none() {
+            return Ok(());
+        }
+        self.internal_sync_write("devices.attach", move |write| {
+            write.connection().execute(
+                "UPDATE sync_target SET ejected_at_ms = NULL, rev = ?2
+                 WHERE public_id = ?1 AND setup <> 'forgotten' AND ejected_at_ms IS NOT NULL",
+                params![target.as_bytes(), write.rev()],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn internal_sync_write(
+        &self,
+        method: &'static str,
+        body: impl FnOnce(&crate::library_store::Write<'_>) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        self.write(
+            WriteRequest {
+                method,
+                command: None,
+                client: None,
+            },
+            move |write| {
+                body(write)?;
+                Ok(String::new())
+            },
+        )?;
+        Ok(())
     }
 }
 

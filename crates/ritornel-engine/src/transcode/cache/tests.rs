@@ -160,11 +160,11 @@ fn failed_production_and_restart_clear_partials_orphans_missing_rows_and_old_pin
     );
     let count = db
         .read(|c| {
-            Ok(
-                c.query_row("SELECT count(*) FROM transcode_entry", [], |r| {
-                    r.get::<_, i64>(0)
-                })?,
-            )
+            Ok(c.query_row(
+                "SELECT count(*) FROM transcode_entry WHERE present = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
         })
         .unwrap();
     assert_eq!(count, 0);

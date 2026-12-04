@@ -41,9 +41,14 @@ fn dump(database: &str, migrations: &[Migration]) -> String {
             .unwrap()
     };
 
+    let source_dir = if database == "server.db" {
+        "crates/ritornel-store/migrations"
+    } else {
+        "crates/ritornel-engine/migrations"
+    };
     let mut text = format!(
         "-- {database}: the schema after every migration, as SQLite keeps it.\n\
-         -- Generated from crates/ritornel-engine/migrations. Do not edit it: change the\n\
+         -- Generated from {source_dir}. Do not edit it: change the\n\
          -- schema with a new migration, then run `mise run schema`.\n\
          --\n\
          -- Migrations, each with the SHA-256 recorded when it is applied. A checksum\n\

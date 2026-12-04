@@ -868,18 +868,18 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
                 // checkpoint where it was when the run died.
                 let ended = old.end_reason.map(|_| (to, last));
                 transaction.execute(
-                    "INSERT INTO listen_staging (
-                       listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
-                       appearance_pid, asset_pid, copy_kind, source_item_pid,
-                       source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
-                       boot_id, start_reason, continues_listen_id, start_position_ms,
+                    "INSERT INTO observation_outbox (
+                       listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_no, started_at_ms, zone_name, started_mono_ms,
+                       boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
                        track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
                        context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
-                       checkpoint_mono_ms, end_position_ms, end_reason, ended_at_utc_ms,
-                       ended_mono_ms)
+                       checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
+                       ended_mono_ms, next_attempt_at_ms, queued_at_ms)
                      VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
                        ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'album', 0, ?16, ?17, NULL,
-                       ?18, ?19, ?20, NULL)",
+                       ?18, ?19, ?20, NULL, ?21, ?21)",
                     rusqlite::params![
                         old.listen.as_bytes(),
                         listener.as_bytes(),
@@ -905,15 +905,9 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
                         ended.map(|(position, _)| position),
                         old.end_reason,
                         ended.map(|(_, at)| at),
+                        ended.map(|_| last),
                     ],
                 )?;
-                if ended.is_some() {
-                    transaction.execute(
-                        "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
-                         VALUES ('history.ingest', ?1, ?2, ?2)",
-                        (old.listen.as_bytes(), last),
-                    )?;
-                }
             }
             Ok(())
         })
@@ -4329,14 +4323,14 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
     servers
         .transact(move |tx, _, _| {
             tx.execute(
-                "INSERT INTO listen_staging (
-                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
-                   appearance_pid, asset_pid, copy_kind, source_item_pid,
-                   source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
-                   boot_id, start_reason, continues_listen_id, start_position_ms,
+                "INSERT INTO observation_outbox (
+                   listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_no, started_at_ms, zone_name, started_mono_ms,
+                   boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
                    track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
-                   checkpoint_mono_ms, end_position_ms, end_reason, ended_at_utc_ms,
+                   checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
                    ended_mono_ms)
                  VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
                    1000, ?8, 'user_pick', NULL, 0, ?9, 180000, '[[0,180000]]', 180000,
@@ -4355,18 +4349,18 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
                 ],
             )?;
             tx.execute(
-                "INSERT INTO listen_staging (
-                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
-                   appearance_pid, asset_pid, copy_kind, source_item_pid,
-                   source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
-                   boot_id, start_reason, continues_listen_id, start_position_ms,
+                "INSERT INTO observation_outbox (
+                   listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_no, started_at_ms, zone_name, started_mono_ms,
+                   boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
                    track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
-                   checkpoint_mono_ms, end_position_ms, end_reason, ended_at_utc_ms,
-                   ended_mono_ms)
+                   checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
+                   ended_mono_ms, next_attempt_at_ms, queued_at_ms)
                  VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
                    20000, ?8, 'user_pick', NULL, 0, ?9, 200000, '[[0,200000]]', 200000,
-                   'album', 0, 200000, ?10, NULL, 200000, 'finished', ?10, NULL)",
+                   'album', 0, 200000, ?10, NULL, 200000, 'finished', ?10, NULL, ?10, ?10)",
                 rusqlite::params![
                     outbox_id.as_bytes(),
                     listener.as_bytes(),
@@ -4379,11 +4373,6 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
                     ALBUM[1].length_ms,
                     start + 220_000,
                 ],
-            )?;
-            tx.execute(
-                "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
-                 VALUES ('history.ingest', ?1, ?2, ?2)",
-                (outbox_id.as_bytes(), start + 220_000),
             )?;
             Ok(())
         })

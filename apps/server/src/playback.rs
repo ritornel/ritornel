@@ -827,14 +827,14 @@ mod tests {
         {
             let srv = rusqlite::Connection::open(&server_path).unwrap();
             srv.execute(
-                "INSERT INTO listen_staging (
-                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
-                   appearance_pid, asset_pid, copy_kind, source_item_pid,
-                   source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
-                   boot_id, start_reason, continues_listen_id, start_position_ms,
+                "INSERT INTO observation_outbox (
+                   listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_no, started_at_ms, zone_name, started_mono_ms,
+                   boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
                    track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
-                   checkpoint_mono_ms, end_position_ms, end_reason, ended_at_utc_ms,
+                   checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
                    ended_mono_ms)
                  VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
                    1000, ?8, 'user_pick', NULL, 0, 240000, 180000, '[[0,180000]]', 180000,

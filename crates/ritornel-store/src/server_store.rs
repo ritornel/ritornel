@@ -17,10 +17,6 @@ use crate::sql_row::SelectSpec;
 use crate::sqlite::{self, Location, Reader, Writer};
 use crate::{Clock, Entropy, Error, Id, SessionToken, new_id};
 
-/// The `server_setting` row that says which session is the local
-/// credential's. Its value is that session's row ID.
-const LOCAL_CREDENTIAL_SESSION: &str = "local_credential_session_id";
-
 /// The `server_setting` row that says whether the hub watches its folders.
 /// Absent means it does.
 const WATCH_SETTING: &str = "library.watch";
@@ -158,11 +154,11 @@ pub struct ServerIdentity {
 
 sql_row! {
     struct ServerIdentityRow {
-        server_id: [u8; 16],
+        server_uuid: [u8; 16],
         public_key: [u8; 32],
         name: String,
         role: Role,
-        library_id: Option<[u8; 16]>,
+        library_uuid: Option<[u8; 16]>,
         created_at_ms: i64,
     }
 }
@@ -171,6 +167,7 @@ sql_row! {
 /// lazy pool of read-only connections for reads.
 #[derive(Debug)]
 pub struct ServerStore {
+    location: Location,
     writer: Writer,
     reader: Reader,
     clock: Arc<dyn Clock>,
@@ -218,8 +215,10 @@ impl ServerStore {
         let migrated = migrate::verify(&ro, migrate::SERVER)?;
         drop(ro);
         let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
+        location.ensure_owner_only(false)?;
         let reader = Reader::open(&location);
         Ok(Self {
+            location,
             writer,
             reader,
             clock,
@@ -240,13 +239,16 @@ impl ServerStore {
         entropy: Arc<dyn Entropy>,
     ) -> Result<Self, Error> {
         sqlite::assert_version()?;
+        location.ensure_owner_only(true)?;
         let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
         let migrated = {
             let clock = Arc::clone(&clock);
             writer.call(move |connection| migrate::run(connection, migrate::SERVER, &*clock))?
         };
+        location.ensure_owner_only(false)?;
         let reader = Reader::open(&location);
         Ok(Self {
+            location,
             writer,
             reader,
             clock,
@@ -254,6 +256,10 @@ impl ServerStore {
             migrated,
             cancels: Arc::default(),
         })
+    }
+
+    pub(crate) fn location(&self) -> &Location {
+        &self.location
     }
 
     /// The schema version the database is at.
@@ -305,7 +311,7 @@ impl ServerStore {
             };
             transaction.execute(
                 "INSERT INTO server_identity
-                   (id, server_id, signing_key, public_key, name, created_at_ms)
+                   (id, server_uuid, secret_signing_key, public_key, name, created_at_ms)
                  VALUES (1, ?1, ?2, ?3, ?4, ?5)",
                 (
                     identity.server_id.as_bytes(),
@@ -326,7 +332,7 @@ impl ServerStore {
         self.reader.call(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT signing_key FROM server_identity WHERE id = 1",
+                    "SELECT secret_signing_key FROM server_identity WHERE id = 1",
                     [],
                     sql_row::scalar::<[u8; 32]>,
                 )
@@ -380,7 +386,7 @@ impl ServerStore {
                 ));
             }
             transaction.execute(
-                "UPDATE server_identity SET role = 'hub', library_id = ?1 WHERE id = 1",
+                "UPDATE server_identity SET role = 'hub', library_uuid = ?1 WHERE id = 1",
                 [library_id.as_bytes()],
             )?;
             let identity = read_identity(&transaction)?;
@@ -542,13 +548,10 @@ impl ServerStore {
         self.reader.call(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT session.public_id
+                    "SELECT public_uuid
                      FROM session
-                     JOIN server_setting
-                       ON server_setting.key = ?1
-                      AND session.id = CAST(server_setting.value_json AS INTEGER)
-                     WHERE session.revoked_at_ms IS NULL",
-                    [LOCAL_CREDENTIAL_SESSION],
+                     WHERE is_local_owner = 1 AND revoked_at_ms IS NULL",
+                    [],
                     sql_row::scalar::<[u8; 16]>,
                 )
                 .optional()?
@@ -565,12 +568,11 @@ impl ServerStore {
                 "SELECT EXISTS (
                    SELECT 1
                    FROM session
-                   JOIN server_setting
-                     ON server_setting.key = ?1
-                    AND session.id = CAST(server_setting.value_json AS INTEGER)
-                   WHERE session.token_hash = ?2 AND session.revoked_at_ms IS NULL
+                   WHERE is_local_owner = 1
+                     AND secret_token_hash = ?1
+                     AND revoked_at_ms IS NULL
                  )",
-                (LOCAL_CREDENTIAL_SESSION, hash),
+                [hash],
                 sql_row::scalar,
             )?)
         })
@@ -600,9 +602,8 @@ impl ServerStore {
             let now_ms = clock.now_ms();
             transaction.execute(
                 "UPDATE session SET revoked_at_ms = ?1
-                 WHERE revoked_at_ms IS NULL
-                   AND id = (SELECT CAST(value_json AS INTEGER) FROM server_setting WHERE key = ?2)",
-                (now_ms, LOCAL_CREDENTIAL_SESSION),
+                 WHERE is_local_owner = 1 AND revoked_at_ms IS NULL",
+                [now_ms],
             )?;
             let token = issue_local_credential(&transaction, now_ms, &*entropy)?;
             publish(&token).map_err(Error::Publish)?;
@@ -654,11 +655,11 @@ pub(crate) fn read_identity(connection: &Connection) -> Result<Option<ServerIden
     Ok(
         ServerIdentityRow::query_optional(connection, "FROM server_identity WHERE id = 1", [])?
             .map(|row| ServerIdentity {
-                server_id: Id::from_bytes(row.server_id),
+                server_id: Id::from_bytes(row.server_uuid),
                 public_key: row.public_key,
                 name: row.name,
                 role: row.role,
-                library_id: row.library_id.map(Id::from_bytes),
+                library_id: row.library_uuid.map(Id::from_bytes),
                 created_at_ms: row.created_at_ms,
             }),
     )
@@ -675,8 +676,8 @@ pub(crate) fn permissions_from_json(raw: &str) -> Result<ritornel_contract::Perm
     Ok(ritornel_contract::PermissionSet::from_slice(&parsed))
 }
 
-/// Adds an `owner` session for the person at this machine and points the
-/// local-credential setting at it. Only the token's hash is stored.
+/// Adds an `owner` session for the person at this machine (`is_local_owner = 1`).
+/// Only the token's hash is stored.
 fn issue_local_credential(
     transaction: &Transaction<'_>,
     now_ms: i64,
@@ -686,22 +687,15 @@ fn issue_local_credential(
     let perms = permissions_to_json(ritornel_contract::PermissionSet::ALL);
     transaction.execute(
         "INSERT INTO session
-           (public_id, subject_kind, label, kind, role, permissions_json, token_hash, created_at_ms)
-         VALUES (?1, 'person', ?2, 'full', 'owner', ?3, ?4, ?5)",
+           (public_uuid, actor_kind, label, is_local_owner, role, permissions_json,
+            secret_token_hash, created_at_ms)
+         VALUES (?1, 'person', ?2, 1, 'owner', ?3, ?4, ?5)",
         (
             new_id(now_ms, entropy)?.as_bytes(),
             LOCAL_CREDENTIAL_LABEL,
             &perms,
             token.hash(),
             now_ms,
-        ),
-    )?;
-    transaction.execute(
-        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
-        (
-            LOCAL_CREDENTIAL_SESSION,
-            transaction.last_insert_rowid().to_string(),
         ),
     )?;
     Ok(token)
@@ -728,12 +722,12 @@ mod tests {
     sql_row! {
         #[derive(Debug, PartialEq, Eq)]
         struct Session {
-            subject_kind: String,
+            actor_kind: String,
             label: String,
-            kind: String,
-            token_hash: Vec<u8>,
-            has_listener: bool = "listener_pid IS NOT NULL",
-            has_media_token: bool = "media_token_hash IS NOT NULL",
+            is_local_owner: bool,
+            secret_token_hash: Vec<u8>,
+            has_listener: bool = "listener_uuid IS NOT NULL",
+            has_media_token: bool = "secret_media_token_hash IS NOT NULL",
             created_at_ms: i64,
             revoked_at_ms: Option<i64>,
         }
@@ -741,26 +735,9 @@ mod tests {
 
     sql_row! {
         struct StoredKeyRow {
-            signing_key: [u8; 32],
+            secret_signing_key: [u8; 32],
             role: String,
-            library_id: Option<Vec<u8>>,
-        }
-    }
-
-    sql_row! {
-        struct BackfilledSessionRow {
-            label: String,
-            role: Option<String>,
-            permissions_json: String,
-        }
-    }
-
-    sql_row! {
-        struct TranscodeEntryRow {
-            id: i64,
-            cache_key: String,
-            size_bytes: i64,
-            last_used_at_ms: i64,
+            library_uuid: Option<Vec<u8>>,
         }
     }
 
@@ -849,10 +826,10 @@ mod tests {
         assert_eq!(
             sessions(&store),
             [Session {
-                subject_kind: "person".to_owned(),
+                actor_kind: "person".to_owned(),
                 label: "local owner".to_owned(),
-                kind: "full".to_owned(),
-                token_hash: token.hash().to_vec(),
+                is_local_owner: true,
+                secret_token_hash: token.hash().to_vec(),
                 has_listener: false,
                 has_media_token: false,
                 created_at_ms: T0,
@@ -876,14 +853,15 @@ mod tests {
                 )?)
             })
             .unwrap();
-        let signature = ed25519_dalek::SigningKey::from_bytes(&stored.signing_key).sign(b"nonce");
+        let signature =
+            ed25519_dalek::SigningKey::from_bytes(&stored.secret_signing_key).sign(b"nonce");
         VerifyingKey::from_bytes(&identity.public_key)
             .unwrap()
             .verify(b"nonce", &signature)
             .unwrap();
         // A new server claims no library.
         assert_eq!(
-            (stored.role.as_str(), stored.library_id),
+            (stored.role.as_str(), stored.library_uuid),
             ("unassigned", None)
         );
     }
@@ -894,15 +872,15 @@ mod tests {
         let (_, token) = store.ensure_identity("desk").unwrap();
         let token = token.unwrap();
         let [session] = sessions(&store).try_into().unwrap();
-        assert_eq!(session.token_hash.len(), 32);
-        assert_ne!(session.token_hash, token.expose().as_bytes());
+        assert_eq!(session.secret_token_hash.len(), 32);
+        assert_ne!(session.secret_token_hash, token.expose().as_bytes());
 
         let holding_it: i64 = store
             .reader
             .call(|connection| {
                 Ok(connection.query_row(
                     "SELECT (SELECT count(*) FROM session
-                             WHERE instr(hex(token_hash), upper(?1)) OR label = ?1)
+                             WHERE instr(hex(secret_token_hash), upper(?1)) OR label = ?1)
                           + (SELECT count(*) FROM server_setting WHERE instr(value_json, ?1))
                           + (SELECT count(*) FROM server_identity WHERE name = ?1)",
                     [token.expose()],
@@ -1067,132 +1045,30 @@ mod tests {
         let all = sessions(&store);
         let revoked: Vec<_> = all.iter().map(|session| session.revoked_at_ms).collect();
         assert_eq!(revoked, [Some(T0 + 5_000), None]);
-        assert_eq!(all.last().unwrap().token_hash, new.hash());
+        assert_eq!(all.last().unwrap().secret_token_hash, new.hash());
         // The identity is not part of it.
         assert_eq!(store.identity().unwrap(), Some(identity));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn adding_the_cache_to_schema_two_preserves_settings_and_roots() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("server.db");
-        let mut db = Connection::open(&path).unwrap();
-        migrate::run(&mut db, &migrate::SERVER[..2], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../../ritornel-engine/saved/server/0002.sql"))
-            .unwrap();
-        drop(db);
-        let store = on_disk(&path).unwrap();
-        assert_eq!(store.migrations_applied(), migrate::SERVER.len() - 2);
-        assert_eq!(
-            store.roots().unwrap(),
-            [("Invented music".into(), "/invented/music".into())]
-        );
-        assert!(!store.watching().unwrap());
-    }
-
-    #[test]
-    fn migrating_schema_three_backfills_session_roles_and_permissions() {
-        use ritornel_contract::{PermissionSet, TokenRole};
+    fn server_db_file_mode_is_0600_on_create_and_reopen() {
+        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("server.db");
-        let mut db = Connection::open(&path).unwrap();
-        migrate::run(&mut db, &migrate::SERVER[..3], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../../ritornel-engine/saved/server/0003.sql"))
-            .unwrap();
-        drop(db);
-
         let store = on_disk(&path).unwrap();
-        assert_eq!(store.migrations_applied(), migrate::SERVER.len() - 3);
-        let rows = store
-            .reader
-            .call(|connection| {
-                Ok(BackfilledSessionRow::query_all(
-                    connection,
-                    "FROM session ORDER BY id",
-                    [],
-                )?)
-            })
-            .unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].label, "local owner");
-        assert_eq!(rows[0].role.as_deref(), Some("owner"));
-        assert_eq!(
-            permissions_from_json(&rows[0].permissions_json).unwrap(),
-            PermissionSet::for_role(TokenRole::Owner)
-        );
-        assert_eq!(rows[1].label, "Invented desk");
-        assert_eq!(rows[1].role.as_deref(), Some("personal"));
-        assert_eq!(
-            permissions_from_json(&rows[1].permissions_json).unwrap(),
-            PermissionSet::for_role(TokenRole::Personal)
-        );
-        assert_eq!(rows[2].label, "Invented guest");
-        assert_eq!(rows[2].role.as_deref(), Some("guest"));
-        assert_eq!(
-            permissions_from_json(&rows[2].permissions_json).unwrap(),
-            PermissionSet::for_role(TokenRole::Guest)
-        );
-    }
+        store.ensure_identity("desk").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        store.close().unwrap();
 
-    #[test]
-    fn migrating_schema_five_keeps_the_encodes_and_ends_the_packaged_jobs() {
-        use crate::JobState;
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("server.db");
-        let mut db = Connection::open(&path).unwrap();
-        migrate::run(&mut db, &migrate::SERVER[..5], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../../ritornel-engine/saved/server/0005.sql"))
-            .unwrap();
-        drop(db);
-
-        let store = on_disk(&path).unwrap();
-        assert_eq!(store.migrations_applied(), migrate::SERVER.len() - 5);
-        let (entries, pins, hints) = store
-            .read(|db| {
-                let entries: Vec<(i64, String, i64, i64)> =
-                    TranscodeEntryRow::query_all(db, "FROM transcode_entry", [])?
-                        .into_iter()
-                        .map(|r| (r.id, r.cache_key, r.size_bytes, r.last_used_at_ms))
-                        .collect();
-                let count = |table: &str| {
-                    db.query_row(
-                        &format!("SELECT count(*) FROM {table}"),
-                        [],
-                        sql_row::scalar::<i64>,
-                    )
-                };
-                Ok((
-                    entries,
-                    count("transcode_pin")?,
-                    count("transcode_size_hint")?,
-                ))
-            })
-            .unwrap();
-        assert_eq!(entries, [(3, "1".repeat(64), 1000, 1_794_776_500_000)]);
-        assert_eq!((pins, hints), (0, 1));
-
-        let job = |n: u8| store.job(Id::from_bytes([n; 16])).unwrap().unwrap();
-        // Queued and running, for a layer that is gone.
-        for n in [0xc1, 0xc2] {
-            let job = job(n);
-            assert_eq!(job.state, JobState::Cancelled);
-            assert!(job.finished_at_ms.is_some());
-        }
-        // An encode to warm the cache with is still to do.
-        assert_eq!(job(0xc3).state, JobState::Queued);
-        // A finished one keeps its row and has no result to read.
-        let finished = job(0xc4);
-        assert_eq!(finished.state, JobState::Succeeded);
-        assert_eq!(
-            (finished.finished_at_ms, finished.checkpoint_json),
-            (Some(1_794_776_420_000), None)
-        );
-        // Another kind of job is not touched.
-        assert_eq!(
-            job(0xc5).checkpoint_json.as_deref(),
-            Some(r#"{"kept":true}"#)
-        );
+        // Loosen mode on disk and verify reopening tightens it back to 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let reopened = on_disk(&path).unwrap();
+        let tightened = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(tightened, 0o600);
+        reopened.close().unwrap();
     }
 
     #[test]
@@ -1209,12 +1085,12 @@ mod tests {
         store
             .transact(|transaction, _, _| {
                 Ok(transaction.execute_batch(
-                    "INSERT INTO playback_session (id, player_pid, updated_at_ms)
+                    "INSERT INTO playback_session (id, player_uuid, updated_at_ms)
                      VALUES (1, randomblob(16), 0), (2, randomblob(16), 0);
                      INSERT INTO queue_entry
-                       (id, player_pid, public_id, appearance_pid, position, context_kind,
+                       (id, player_uuid, public_uuid, appearance_uuid, position, context_kind,
                         added_at_ms)
-                     SELECT id, player_pid, zeroblob(16), zeroblob(16), 1, 'manual', 0
+                     SELECT id, player_uuid, zeroblob(16), zeroblob(16), 1, 'manual', 0
                      FROM playback_session;",
                 )?)
             })
@@ -1232,20 +1108,32 @@ mod tests {
             .reader
             .call(|db| {
                 Ok(db.query_row(
-                    "SELECT sql FROM sqlite_schema WHERE name = 'listen_staging'",
+                    "SELECT sql FROM sqlite_schema WHERE name = 'observation_outbox'",
                     [],
                     sql_row::scalar,
                 )?)
             })
             .unwrap();
-        let list = |words: Vec<&str>| format!("IN ('{}')", words.join("', '"));
-        let kinds = ritornel_contract::DeviceKind::ALL;
-        let vias = ritornel_contract::PlayedVia::ALL;
-        for expected in [
-            list(kinds.iter().map(|kind| kind.as_str()).collect()),
-            list(vias.iter().map(|via| via.as_str()).collect()),
+        for kind in ritornel_contract::DeviceKind::ALL {
+            assert!(sql.contains(&format!("'{}'", kind.as_str())), "{kind:?}");
+        }
+        for via in ritornel_contract::PlayedVia::ALL {
+            assert!(sql.contains(&format!("'{}'", via.as_str())), "{via:?}");
+        }
+        for platform in ritornel_contract::Platform::ALL {
+            assert!(
+                sql.contains(&format!("'{}'", platform.as_str())),
+                "{platform:?}"
+            );
+        }
+        for capture_word in [
+            "'headphones'",
+            "'local'",
+            "'usb'",
+            "'bluetooth'",
+            "'carplay'",
         ] {
-            assert!(sql.contains(&expected), "{expected} in {sql}");
+            assert!(sql.contains(capture_word), "{capture_word}");
         }
     }
 
@@ -1268,7 +1156,9 @@ mod tests {
         assert_eq!(second, first);
         assert!(none.is_none());
         assert!(store.is_local_credential(&token).unwrap());
-        assert_eq!(sessions(&store).len(), 1);
+        let all = sessions(&store);
+        assert_eq!(all.len(), 1);
+        assert!(all[0].is_local_owner);
     }
 
     #[test]
@@ -1276,14 +1166,18 @@ mod tests {
         let store = in_memory(&Arc::new(FixedClock::at(T0)));
         store.ensure_identity("desk").unwrap();
         for refused in [
-            "INSERT INTO server_identity (id, server_id, signing_key, public_key, name, created_at_ms)
+            "INSERT INTO server_identity (id, server_uuid, secret_signing_key, public_key, name, created_at_ms)
              VALUES (2, zeroblob(16), zeroblob(32), zeroblob(32), 'second', 0)",
-            "INSERT INTO session (public_id, subject_kind, label, kind, token_hash, created_at_ms)
-             VALUES (zeroblob(16), 'person', 'x', 'admin', x'01', 0)",
-            "INSERT INTO session (public_id, subject_kind, label, kind, token_hash, created_at_ms)
-             VALUES (zeroblob(16), 'robot', 'x', 'full', x'01', 0)",
-            "INSERT INTO session (public_id, subject_kind, label, kind, token_hash, created_at_ms)
-             VALUES (zeroblob(16), 'person', 'x', 'full', x'01', 'a string')",
+            "INSERT INTO session (public_uuid, actor_kind, label, is_local_owner, secret_token_hash, created_at_ms)
+             VALUES (randomblob(16), 'person', 'second owner', 1, randomblob(32), 0)",
+            "INSERT INTO session (public_uuid, actor_kind, label, secret_token_hash, created_at_ms)
+             VALUES (randomblob(16), 'robot', 'x', randomblob(32), 0)",
+            "INSERT INTO session (public_uuid, actor_kind, label, secret_token_hash, created_at_ms)
+             VALUES (randomblob(16), 'person', 'x', randomblob(32), 'a string')",
+            "UPDATE schema_migration SET name = 'tampered' WHERE version = 1",
+            "DELETE FROM schema_migration WHERE version = 1",
+            "INSERT OR REPLACE INTO schema_migration (version, name, checksum, applied_at_ms)
+             VALUES (1, 'tampered', zeroblob(32), 0)",
         ] {
             let result = store
                 .writer
@@ -1304,7 +1198,8 @@ mod tests {
         on_disk(&path).unwrap().close().unwrap();
         tamper(
             &path,
-            "UPDATE schema_migration SET checksum = x'00' WHERE version = 1",
+            "DROP TRIGGER schema_migration_no_update;
+             UPDATE schema_migration SET checksum = zeroblob(32) WHERE version = 1;",
         );
         let refused = on_disk(&path);
         assert!(
@@ -1320,7 +1215,7 @@ mod tests {
         on_disk(&path).unwrap().close().unwrap();
         tamper(
             &path,
-            "INSERT INTO schema_migration SELECT max(version) + 1, 'from_the_future', x'00', 0 FROM schema_migration",
+            "INSERT INTO schema_migration SELECT max(version) + 1, 'from_the_future', zeroblob(32), 0 FROM schema_migration",
         );
         tamper(&path, "PRAGMA journal_mode = DELETE");
         let before = std::fs::read(&path).unwrap();

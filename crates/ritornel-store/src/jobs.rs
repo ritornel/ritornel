@@ -205,9 +205,9 @@ pub struct Progress {
 sql_row! {
     struct JobRow {
         id: i64,
-        public_id: [u8; 16],
+        public_uuid: [u8; 16],
         kind: String,
-        target_pid: Option<[u8; 16]>,
+        target_uuid: Option<[u8; 16]>,
         params_json: String,
         state: String,
         step: i64,
@@ -219,7 +219,7 @@ sql_row! {
         failed: i64 = "failed_count",
         skipped: i64 = "skipped_count",
         label: Option<String> = "current_label",
-        error: Option<String> = "error_json",
+        error: Option<String>,
         created_at_ms: i64,
         started_at_ms: Option<i64>,
         finished_at_ms: Option<i64>,
@@ -310,10 +310,10 @@ impl TryFrom<JobRow> for Job {
     fn try_from(row: JobRow) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.id,
-            public_id: Id::from_bytes(row.public_id),
+            public_id: Id::from_bytes(row.public_uuid),
             kind: row.kind,
             target_kind: row.target_kind,
-            target: row.target_pid.map(Id::from_bytes),
+            target: row.target_uuid.map(Id::from_bytes),
             params_json: row.params_json,
             state: JobState::parse(&row.state).ok_or(rusqlite::Error::InvalidQuery)?,
             step: row.step,
@@ -342,10 +342,14 @@ fn job_by_row(connection: &Connection, id: i64) -> Result<Job, Error> {
 }
 
 fn job_by_id(connection: &Connection, id: Id) -> Result<Option<Job>, Error> {
-    JobRow::query_optional(connection, "FROM job WHERE public_id = ?1", [id.as_bytes()])?
-        .map(Job::try_from)
-        .transpose()
-        .map_err(Error::from)
+    JobRow::query_optional(
+        connection,
+        "FROM job WHERE public_uuid = ?1",
+        [id.as_bytes()],
+    )?
+    .map(Job::try_from)
+    .transpose()
+    .map_err(Error::from)
 }
 
 /// Ends a job in `transaction`, unless it has ended: one asked to stop
@@ -367,7 +371,7 @@ fn end(
         (state, error)
     };
     transaction.execute(
-        "UPDATE job SET state = ?2, error_json = ?3, finished_at_ms = ?4, current_label = NULL
+        "UPDATE job SET state = ?2, error = ?3, finished_at_ms = ?4, current_label = NULL
           WHERE id = ?1",
         (job, final_state.as_str(), &final_error, now_ms),
     )?;
@@ -390,7 +394,7 @@ enum Like<U> {
 pub fn receipt(connection: &Connection, command: &Command) -> Result<Option<String>, Error> {
     let stored = ReceiptRow::query_optional(
         connection,
-        "FROM command_receipt WHERE command_id = ?1",
+        "FROM command_receipt WHERE command_uuid = ?1",
         [command.id.as_bytes()],
     )?;
     match stored {
@@ -417,11 +421,21 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     // renewed, which no time ends.
     let mut statement = connection
         .prepare_cached("SELECT value_json FROM server_setting WHERE key GLOB 'handoff.load.*'")?;
-    let raw_loads: Vec<String> = statement
-        .query_map([], sql_row::scalar::<String>)?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut latest_loads = Vec::with_capacity(raw_loads.len());
-    for raw in raw_loads {
+    let mut latest_loads = Vec::new();
+    for row in statement.query_map([], sql_row::scalar::<String>)? {
+        let raw = match row {
+            Ok(raw) => raw,
+            Err(
+                rusqlite::Error::FromSqlConversionFailure(_, _, _)
+                | rusqlite::Error::InvalidColumnType(_, _, _)
+                | rusqlite::Error::Utf8Error(_, _),
+            ) => {
+                return Err(Error::Corrupt(
+                    "invalid handoff.load marker in server_setting",
+                ));
+            }
+            Err(err) => return Err(Error::from(err)),
+        };
         let command_id = serde_json::from_str::<String>(&raw)
             .ok()
             .and_then(|text| text.parse::<Id>().ok())
@@ -432,7 +446,7 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     }
     let latest_loads_json = serde_json::to_string(&latest_loads)?;
     connection.execute(
-        "WITH handoff(command_id) AS (
+        "WITH handoff(command_uuid) AS (
              SELECT unhex(value, '-') FROM json_each(?2)
              UNION ALL SELECT unhex(substr(key, length('move.') + 1), '-')
                  FROM server_setting WHERE key GLOB 'move.*'
@@ -441,9 +455,9 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
          )
          DELETE FROM command_receipt WHERE created_at_ms < ?1
            AND method != 'link.renew'
-           AND command_id NOT IN (SELECT command_id FROM handoff WHERE command_id IS NOT NULL)
+           AND command_uuid NOT IN (SELECT command_uuid FROM handoff WHERE command_uuid IS NOT NULL)
            AND NOT EXISTS (
-               SELECT 1 FROM job WHERE public_id = unhex(command_receipt.result_json, '-')
+               SELECT 1 FROM job WHERE public_uuid = unhex(command_receipt.result_json, '-')
                  AND state IN ('queued', 'running', 'cancelling')
            )",
         (now_ms.saturating_sub(RECEIPT_LIFE_MS), latest_loads_json),
@@ -460,7 +474,7 @@ pub fn record_receipt(
     now_ms: i64,
 ) -> Result<(), Error> {
     transaction.execute(
-        "INSERT INTO command_receipt (command_id, request_fingerprint, method, result_json, created_at_ms)
+        "INSERT INTO command_receipt (command_uuid, request_fingerprint, method, result_json, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         (
             command.id.as_bytes(),
@@ -470,9 +484,9 @@ pub fn record_receipt(
             now_ms,
         ),
     )?;
-    // There is no timestamp index. Amortize the scan across new receipts.
-    // A corrupt handoff.load marker aborts before DELETE; skip the amortized
-    // sweep rather than wedging every subsequent server-local command.
+    // Amortize receipt pruning across new receipts. A corrupt handoff.load
+    // marker aborts before DELETE; skip the amortized sweep rather than
+    // wedging every subsequent server-local command.
     if transaction.last_insert_rowid() % RECEIPT_SWEEP_INTERVAL == 0 {
         match prune_receipts(transaction, now_ms) {
             Ok(()) => {}
@@ -516,7 +530,7 @@ impl ServerStore {
         self.transact(|tx, now_ms, _| prune_receipts(tx, now_ms))
     }
 
-    /// Records where a named root is on this machine. Naming the same path
+    /// Records where a named library root is on this machine. Naming the same path
     /// again changes nothing, and a name that is at another path is
     /// refused: a root is re-pointed by a call of its own.
     pub fn add_root(&self, name: &str, abs_path: &str) -> Result<(), Error> {
@@ -524,7 +538,7 @@ impl ServerStore {
         self.transact(move |transaction, now_ms, _| {
             let existing: Option<String> = transaction
                 .query_row(
-                    "SELECT abs_path FROM root WHERE name = ?1",
+                    "SELECT abs_path FROM root WHERE kind = 'library' AND name = ?1",
                     [&name],
                     sql_row::scalar,
                 )
@@ -534,7 +548,8 @@ impl ServerStore {
                 Some(_) => Err(Error::RootTaken { name }),
                 None => {
                     transaction.execute(
-                        "INSERT INTO root (name, abs_path, created_at_ms) VALUES (?1, ?2, ?3)",
+                        "INSERT INTO root (kind, name, abs_path, created_at_ms, updated_at_ms)
+                         VALUES ('library', ?1, ?2, ?3, ?3)",
                         (&name, &abs_path, now_ms),
                     )?;
                     Ok(())
@@ -543,10 +558,14 @@ impl ServerStore {
         })
     }
 
-    /// Every root this server has a path for: its name and its path.
+    /// Every library root this server has a path for: its name and its path.
     pub fn roots(&self) -> Result<Vec<(String, String)>, Error> {
         self.read(|connection| {
-            let rows = RootRow::query_all(connection, "FROM root ORDER BY id", [])?;
+            let rows = RootRow::query_all(
+                connection,
+                "FROM root WHERE kind = 'library' ORDER BY id",
+                [],
+            )?;
             Ok(rows
                 .into_iter()
                 .map(|row| (row.name, row.abs_path))
@@ -655,10 +674,10 @@ impl ServerStore {
                     let public_id = crate::new_id(now_ms, entropy)?;
                     transaction.execute(
                         "INSERT INTO job
-                           (public_id, kind, dedupe_key, target_kind, target_pid, params_json,
+                           (public_uuid, kind, dedupe_key, target_kind, target_uuid, params_json,
                             created_by_session_id, created_at_ms)
                          VALUES (?1, ?2, ?3, ?8, ?4, ?5,
-                                 (SELECT id FROM session WHERE public_id = ?6), ?7)",
+                                 (SELECT id FROM session WHERE public_uuid = ?6), ?7)",
                         (
                             public_id.as_bytes(),
                             new.kind,
@@ -692,13 +711,13 @@ impl ServerStore {
     pub fn requeue_jobs_of_other_runs(&self, boot: Id) -> Result<usize, Error> {
         self.transact(move |transaction, now_ms, _| {
             transaction.execute(
-                "UPDATE job SET state = 'cancelled', finished_at_ms = ?2, claimed_boot_id = NULL
-                 WHERE state = 'cancelling' AND claimed_boot_id IS NOT ?1",
+                "UPDATE job SET state = 'cancelled', finished_at_ms = ?2, claimed_boot_uuid = NULL
+                 WHERE state = 'cancelling' AND claimed_boot_uuid IS NOT ?1",
                 (boot.as_bytes(), now_ms),
             )?;
             Ok(transaction.execute(
-                "UPDATE job SET state = 'queued', claimed_boot_id = NULL
-                 WHERE state = 'running' AND claimed_boot_id IS NOT ?1",
+                "UPDATE job SET state = 'queued', claimed_boot_uuid = NULL
+                 WHERE state = 'running' AND claimed_boot_uuid IS NOT ?1",
                 [boot.as_bytes()],
             )?)
         })
@@ -714,8 +733,8 @@ impl ServerStore {
                 "UPDATE job
                  SET state = CASE WHEN cancel_requested_at_ms IS NULL THEN 'failed'
                                   ELSE 'cancelled' END,
-                     error_json = CASE WHEN cancel_requested_at_ms IS NULL THEN ?2 END,
-                     finished_at_ms = ?3, claimed_boot_id = NULL, current_label = NULL
+                     error = CASE WHEN cancel_requested_at_ms IS NULL THEN ?2 END,
+                     finished_at_ms = ?3, claimed_boot_uuid = NULL, current_label = NULL
                  WHERE kind = ?1 AND state IN ('queued', 'running', 'cancelling')",
                 (kind, error, now_ms),
             )?)
@@ -734,7 +753,7 @@ impl ServerStore {
                 .optional()?;
             let Some(row) = next else { return Ok(None) };
             transaction.execute(
-                "UPDATE job SET state = 'running', claimed_boot_id = ?2, heartbeat_at_ms = ?3,
+                "UPDATE job SET state = 'running', claimed_boot_uuid = ?2, heartbeat_at_ms = ?3,
                                 started_at_ms = coalesce(started_at_ms, ?3)
                  WHERE id = ?1",
                 (row, boot.as_bytes(), now_ms),
@@ -1662,6 +1681,29 @@ mod tests {
                 );
                 assert!(store.stored_result(cmd).unwrap().is_some(), "{bad_value}");
             }
+        }
+
+        #[test]
+        fn non_utf8_handoff_load_classifies_as_corrupt_and_retains_receipt() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let cmd = command(0x43, "link.handoff.load");
+            store
+                .transact(move |tx, now_ms, _| {
+                    record_receipt(tx, &cmd, "link.handoff.load", "null", now_ms)?;
+                    tx.execute(
+                        "INSERT INTO server_setting (key, value_json)
+                         VALUES ('handoff.load.player-1', CAST(X'FF' AS TEXT))",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            clock.set(T0 + RECEIPT_LIFE_MS + 1);
+            let swept = store.prune_receipts();
+            assert!(matches!(swept, Err(Error::Corrupt(_))), "{swept:?}");
+            assert!(store.stored_result(cmd).unwrap().is_some());
         }
 
         #[test]

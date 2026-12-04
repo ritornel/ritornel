@@ -43,7 +43,7 @@ fn session(data_dir: &Path, condition: &str) -> Id {
         server
             .query_row(
                 &format!(
-                    "SELECT public_id FROM session WHERE revoked_at_ms IS NULL AND {condition}"
+                    "SELECT public_uuid FROM session WHERE revoked_at_ms IS NULL AND {condition}"
                 ),
                 [],
                 |row| row.get(0),
@@ -55,7 +55,7 @@ fn session(data_dir: &Path, condition: &str) -> Id {
 fn local_owner(data_dir: &Path) -> Id {
     session(
         data_dir,
-        "peer_server_pid IS NULL AND label = 'local owner'",
+        "peer_server_uuid IS NULL AND label = 'local owner'",
     )
 }
 
@@ -66,8 +66,8 @@ fn issue(data_dir: &Path, byte: u8, kind: &str, role: &str) -> Id {
     Connection::open(data_dir.join("server.db"))
         .unwrap()
         .execute(
-            "INSERT INTO session (public_id, subject_kind, label, kind, role, token_hash, created_at_ms)
-             VALUES (?1, ?2, 'a token', 'full', ?3, ?4, 0)",
+            "INSERT INTO session (public_uuid, actor_kind, label, role, secret_token_hash, created_at_ms)
+             VALUES (?1, ?2, 'a token', ?3, ?4, 0)",
             (id.as_bytes(), kind, role, [byte; 32]),
         )
         .unwrap();
@@ -274,8 +274,8 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
     let jobs: BTreeSet<Vec<u8>> = Connection::open(data_dir.join("server.db"))
         .unwrap()
         .prepare(
-            "SELECT s.public_id FROM job j JOIN session s ON s.id = j.created_by_session_id
-             WHERE j.target_pid = ?1",
+            "SELECT s.public_uuid FROM job j JOIN session s ON s.id = j.created_by_session_id
+             WHERE j.target_uuid = ?1",
         )
         .unwrap()
         .query_map([run.as_bytes()], |row| row.get(0))
@@ -392,7 +392,7 @@ async fn what_a_satellite_sends_is_attributed_to_the_satellite_by_its_link_sessi
 
         // Through the satellite, its own client's calls reach the hub as
         // the satellite's, under the session the hub issued it.
-        let linked = session(&hub_dir, "peer_server_pid IS NOT NULL");
+        let linked = session(&hub_dir, "peer_server_uuid IS NOT NULL");
         assert_ne!(linked, local_owner(&hub_dir));
         writes_are_attributed(&desk_client, &hub_dir, &who("server", linked)).await;
 
@@ -417,8 +417,8 @@ async fn what_a_satellite_sends_is_attributed_to_the_satellite_by_its_link_sessi
         let asked: Value = Connection::open(hub_dir.join("server.db"))
             .unwrap()
             .query_row(
-                "SELECT s.public_id FROM job j JOIN session s ON s.id = j.created_by_session_id
-                 WHERE j.public_id = ?1",
+                "SELECT s.public_uuid FROM job j JOIN session s ON s.id = j.created_by_session_id
+                 WHERE j.public_uuid = ?1",
                 [job.job_id.as_bytes()],
                 |row| row.get(0),
             )
@@ -539,7 +539,7 @@ async fn what_an_agent_queues_names_the_agents_session() {
         let queued: [u8; 16] = Connection::open(data_dir.join("server.db"))
             .unwrap()
             .query_row(
-                "SELECT s.public_id FROM queue_entry q JOIN session s ON s.id = q.added_by_session_id",
+                "SELECT s.public_uuid FROM queue_entry q JOIN session s ON s.id = q.added_by_session_id",
                 [],
                 |row| row.get(0),
             )

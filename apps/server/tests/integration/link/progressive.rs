@@ -370,7 +370,7 @@ async fn a_master_is_sent_whole_or_in_ranges_to_a_link_session() {
         let sent = std::fs::read(scratch.data_dir("music").join("a.wav")).unwrap();
         let token: String = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
             .unwrap()
-            .query_row("SELECT token FROM hub_link", [], |row| row.get(0))
+            .query_row("SELECT secret_token FROM hub_link", [], |row| row.get(0))
             .unwrap();
         let credential = Credential::new(&token);
         let mut connection = ritornel_client::Connection::over(tls(&hub).await, hub.endpoint())

@@ -106,9 +106,9 @@ fn kept(rig: &Rig) -> (i64, i64, i64) {
     rig.server
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT (SELECT count(*) FROM playback_session WHERE player_pid = ?1),
-                        (SELECT count(*) FROM queue_entry WHERE player_pid = ?1),
-                        (SELECT count(*) FROM listen_staging WHERE player_pid = ?1)",
+                "SELECT (SELECT count(*) FROM playback_session WHERE player_uuid = ?1),
+                        (SELECT count(*) FROM queue_entry WHERE player_uuid = ?1),
+                        (SELECT count(*) FROM observation_outbox WHERE player_uuid = ?1)",
                 [KITCHEN.as_bytes()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?)

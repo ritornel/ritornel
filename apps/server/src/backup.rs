@@ -1108,6 +1108,7 @@ mod tests {
     async fn a_failed_upgrade_takes_one_snapshot_until_repaired() {
         let scratch = Scratch::new();
         let dir = data(&scratch);
+        with_library(&dir);
         let start = || async {
             crate::Server::start(
                 crate::HeldDir::take(dir.root().to_owned())?,
@@ -1117,37 +1118,49 @@ mod tests {
             )
             .await
         };
-        // Build a database at the shipped first schema, with its real ledger
-        // row. Restoring it later exercises a separate upgrade to the same target.
-        let old = scratch.path().join("first-schema.db");
-        let fixture = rusqlite::Connection::open(&old).unwrap();
-        fixture
-            .execute_batch(include_str!(
-                "../../../crates/ritornel-engine/migrations/server/0001_server.sql"
-            ))
-            .unwrap();
-        fixture
-            .execute(
-                "ATTACH DATABASE ?1 AS current",
-                [dir.server_db().to_str().unwrap()],
-            )
-            .unwrap();
-        fixture.execute_batch(
-            "INSERT INTO main.schema_migration SELECT * FROM current.schema_migration WHERE version = 1"
-        ).unwrap();
-        drop(fixture);
-        std::fs::copy(&old, dir.server_db()).unwrap();
-        rusqlite::Connection::open(dir.server_db())
+        // Complete initial server startup (e.g. computer-name initialization)
+        // before rolling back library.db so failed upgrade retries leave
+        // server.db unchanged until the test explicitly modifies it.
+        start().await.unwrap().stop().await.unwrap();
+        // Build a library database one migration behind current so startup
+        // exercises pre-migration snapshots, retry reuse, and state invalidation.
+        let old = scratch.path().join("previous-library.db");
+        std::fs::copy(dir.library_db(), &old).unwrap();
+        rusqlite::Connection::open(&old)
             .unwrap()
             .execute_batch(
-                "INSERT INTO server_setting (key, value_json) VALUES ('test.setting', '1');
-                 CREATE TRIGGER fail_upgrade BEFORE INSERT ON schema_migration BEGIN
+                "DROP TABLE device_skip_choice;
+                 ALTER TABLE sync_target DROP COLUMN ejected_at_ms;
+                 DROP TRIGGER sync_object_ends_once;
+                 ALTER TABLE sync_object DROP COLUMN last_observed_at_ms;
+                 CREATE TRIGGER sync_object_ends_once BEFORE UPDATE ON sync_object
+                 BEGIN SELECT 1; END;
+                 CREATE TABLE device_counter_observed (
+                   sync_object_id INTEGER PRIMARY KEY REFERENCES sync_object(id),
+                   observed_at_ms INTEGER NOT NULL,
+                   rev            INTEGER NOT NULL
+                 ) STRICT;
+                 DELETE FROM schema_migration WHERE version = 14;",
+            )
+            .unwrap();
+        std::fs::copy(&old, dir.library_db()).unwrap();
+        rusqlite::Connection::open(dir.server_db())
+            .unwrap()
+            .execute(
+                "INSERT INTO server_setting (key, value_json) VALUES ('test.setting', '1')",
+                [],
+            )
+            .unwrap();
+        rusqlite::Connection::open(dir.library_db())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_upgrade BEFORE INSERT ON schema_migration BEGIN
                  SELECT raise(ABORT, 'migration failed'); END",
             )
             .unwrap();
         assert!(matches!(
             start().await,
-            Err(crate::Error::Store(
+            Err(crate::Error::Library(
                 ritornel_engine::Error::MigrationFailed { .. }
             ))
         ));
@@ -1156,7 +1169,7 @@ mod tests {
         for _ in 0..3 {
             assert!(matches!(
                 start().await,
-                Err(crate::Error::Store(
+                Err(crate::Error::Library(
                     ritornel_engine::Error::MigrationFailed { .. }
                 ))
             ));
@@ -1178,7 +1191,7 @@ mod tests {
         drop(sqlite);
         assert!(matches!(
             start().await,
-            Err(crate::Error::Store(
+            Err(crate::Error::Library(
                 ritornel_engine::Error::MigrationFailed { .. }
             ))
         ));
@@ -1195,7 +1208,7 @@ mod tests {
             .unwrap();
         assert_eq!(value, "2");
 
-        rusqlite::Connection::open(dir.server_db())
+        rusqlite::Connection::open(dir.library_db())
             .unwrap()
             .execute_batch("DROP TRIGGER fail_upgrade")
             .unwrap();
@@ -1203,7 +1216,7 @@ mod tests {
         assert_eq!(finished(&dir.backups()), updated);
         assert!(!dir.root().join(MIGRATION_BACKUP).exists());
 
-        std::fs::copy(&old, dir.server_db()).unwrap();
+        std::fs::copy(&old, dir.library_db()).unwrap();
         start().await.unwrap().stop().await.unwrap();
         assert_eq!(finished(&dir.backups()).len(), 3);
     }
@@ -1242,7 +1255,7 @@ mod tests {
             server
                 .execute(
                     "INSERT INTO command_receipt
-                     (command_id, request_fingerprint, method, result_json, created_at_ms)
+                     (command_uuid, request_fingerprint, method, result_json, created_at_ms)
                      VALUES (?1, zeroblob(32), 'queue.clear', 'null', ?2)",
                     ([key; 16], created_at),
                 )

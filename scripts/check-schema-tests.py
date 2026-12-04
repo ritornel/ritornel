@@ -93,4 +93,75 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
     bad_path.unlink()
     expect(True, "after removing offending queries")
 
+    # Manifest validation against schema/server.sql and secret_* ban in library.sql.
+    good_server_sql = (
+        "CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT;\n"
+        "CREATE TRIGGER schema_migration_no_update BEFORE UPDATE ON schema_migration BEGIN SELECT RAISE(ABORT, 'x'); END;\n"
+        "CREATE TRIGGER schema_migration_no_delete BEFORE DELETE ON schema_migration BEGIN SELECT RAISE(ABORT, 'x'); END;\n"
+        "CREATE TABLE session (id INTEGER PRIMARY KEY, label TEXT NOT NULL, secret_token_hash BLOB NOT NULL) STRICT;\n"
+    )
+    good_manifest = (
+        "[server.schema_migration]\n"
+        'role = "durable_immutable"\n'
+        'layer = "bookkeeping"\n'
+        "backup = true\n"
+        "replica = false\n"
+        "secret_columns = []\n"
+        'ops_public_columns = ["version", "name"]\n'
+        "path_redacted_columns = []\n\n"
+        "[server.session]\n"
+        'role = "durable_mutable"\n'
+        'layer = "bookkeeping"\n'
+        "backup = true\n"
+        "replica = false\n"
+        'secret_columns = ["secret_token_hash"]\n'
+        'ops_public_columns = ["id", "label"]\n'
+        "path_redacted_columns = []\n"
+    )
+    write(root / "schema/server.sql", good_server_sql)
+    expect(False, "schema/server.sql without schema/tables.toml")
+
+    write(root / "schema/tables.toml", good_manifest)
+    expect(True, "valid schema/server.sql + schema/tables.toml manifest")
+
+    # Secret column leaked into ops_public_columns.
+    write(
+        root / "schema/tables.toml",
+        good_manifest.replace(
+            'secret_columns = ["secret_token_hash"]\nops_public_columns = ["id", "label"]',
+            'secret_columns = []\nops_public_columns = ["id", "label", "secret_token_hash"]',
+        ),
+    )
+    expect(False, "secret_* column listed in ops_public_columns")
+
+    # Missing table classification.
+    write(root / "schema/tables.toml", good_manifest.split("[server.session]")[0])
+    expect(False, "unclassified server.db table")
+
+    # durable_immutable table missing _no_delete trigger.
+    write(root / "schema/tables.toml", good_manifest)
+    write(
+        root / "schema/server.sql",
+        good_server_sql.replace(
+            "CREATE TRIGGER schema_migration_no_delete BEFORE DELETE ON schema_migration BEGIN SELECT RAISE(ABORT, 'x'); END;\n",
+            "",
+        ),
+    )
+    expect(False, "durable_immutable table missing _no_delete trigger")
+
+    # AUTOINCREMENT forbidden in server.sql.
+    write(
+        root / "schema/server.sql",
+        good_server_sql.replace("id INTEGER PRIMARY KEY", "id INTEGER PRIMARY KEY AUTOINCREMENT"),
+    )
+    expect(False, "AUTOINCREMENT in server.sql")
+
+    # secret_* column forbidden in library.sql.
+    write(root / "schema/server.sql", good_server_sql)
+    write(
+        root / "schema/library.sql",
+        "CREATE TABLE leak (id INTEGER PRIMARY KEY, secret_key BLOB NOT NULL) STRICT;\n",
+    )
+    expect(False, "secret_* column in library.sql")
+
 sys.exit(1 if failed else 0)

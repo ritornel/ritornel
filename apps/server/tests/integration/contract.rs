@@ -2145,7 +2145,15 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
             .iter()
             .find(|t| t.name == "session")
             .unwrap();
-        assert!(!session_tbl.browsable);
+        assert!(session_tbl.browsable);
+        for table in &db.server.tables {
+            assert!(table.browsable, "{} should be browsable", table.name);
+            assert!(
+                table.columns.iter().all(|c| !c.name.starts_with("secret_")),
+                "inspect.db leaked secret column on {}",
+                table.name
+            );
+        }
         let lib = db.library.as_ref().unwrap();
         assert_eq!(
             lib.schema_version,
@@ -2193,21 +2201,43 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
             .unwrap();
         assert_eq!(filtered.total, 1);
 
-        for secret in ["server_identity", "session", "service_session", "hub_link"] {
+        for (table, secret_col) in [
+            ("server_identity", "secret_signing_key"),
+            ("session", "secret_token_hash"),
+            ("session", "secret_media_token_hash"),
+            ("service_session", "secret_session_key"),
+            ("hub_link", "secret_token"),
+        ] {
+            let page = owner
+                .call::<InspectTable>(&InspectTableParams {
+                    db: InspectDb::Server,
+                    table: table.to_owned(),
+                    offset: 0,
+                    limit: Some(5),
+                    order: None,
+                    column: None,
+                    equals: None,
+                })
+                .await
+                .unwrap();
+            assert!(
+                page.columns.iter().all(|c| c.name != secret_col),
+                "{table}.{secret_col} leaked in inspect.table"
+            );
             let (code, ..) = refused(
                 owner
                     .call::<InspectTable>(&InspectTableParams {
                         db: InspectDb::Server,
-                        table: secret.to_owned(),
+                        table: table.to_owned(),
                         offset: 0,
                         limit: Some(5),
                         order: None,
-                        column: None,
-                        equals: None,
+                        column: Some(secret_col.to_owned()),
+                        equals: Some("probe".to_owned()),
                     })
                     .await,
             );
-            assert_eq!(code, ErrorCode::Forbidden, "{secret}");
+            assert_eq!(code, ErrorCode::Forbidden, "{table}.{secret_col}");
         }
 
         // inspect.entity returns full provenance with abs_path for Owner.

@@ -17,6 +17,7 @@
 --   0011_external_players  6edfa0cbf846ddd34496f299625f01e9ccb53c577905a3cbcfacde5660201b8e
 --   0012_portable_sync  3d914927a3e61868c895fc77280cb30330795a6bacd6486894293a23172b979e
 --   0013_mtp_zune_sync  4be2faa3b9c1f8af4efb93e2e07378c2a0326483b5f98d3b93d4452eec086969
+--   0014_device_skip_choice  088902719479122b2b4319a4eee54a611bc1d2758c16a1670965750a51f6d08f
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1647,7 +1648,7 @@ CREATE TABLE sync_target (
   last_read_at_ms    INTEGER,
   created_at_ms      INTEGER NOT NULL,
   forgotten_at_ms    INTEGER,
-  rev                INTEGER NOT NULL,
+  rev                INTEGER NOT NULL, ejected_at_ms INTEGER,
   CHECK (kind <> 'player' OR (removable = 1 AND folder_purpose IS NULL)),
   CHECK (removable = 0 OR limit_bytes IS NULL),
   CHECK ((removable = 1) = (on_connect IS NOT NULL)),
@@ -1728,7 +1729,7 @@ CREATE TABLE sync_object (
   written_at_ms       INTEGER NOT NULL,                                    -- both times by the hub's clock
   ended_at_ms         INTEGER,
   end_reason          TEXT CHECK (end_reason IN ('replaced', 'removed', 'missing', 'unmanaged', 'epoch_ended', 'forgotten')),
-  rev                 INTEGER NOT NULL,
+  rev                 INTEGER NOT NULL, last_observed_at_ms INTEGER,
   FOREIGN KEY (epoch_id, target_id) REFERENCES sync_target_epoch (id, target_id),
   FOREIGN KEY (source_item_id, source_revision_id) REFERENCES source_item_revision (source_item_id, id),
   UNIQUE (id, target_id),
@@ -1740,26 +1741,6 @@ CREATE UNIQUE INDEX sync_object_live ON sync_object (epoch_id, object_key) WHERE
 CREATE INDEX sync_object_epoch_held ON sync_object (epoch_id, object_key, written_at_ms, id);
 
 CREATE INDEX sync_object_appearance ON sync_object (appearance_id);
-
-CREATE TRIGGER sync_object_ends_once
-BEFORE UPDATE ON sync_object
-WHEN OLD.ended_at_ms IS NOT NULL
-  OR NEW.ended_at_ms IS NULL
-  OR NEW.id IS NOT OLD.id
-  OR NEW.target_id IS NOT OLD.target_id
-  OR NEW.epoch_id IS NOT OLD.epoch_id
-  OR NEW.appearance_id IS NOT OLD.appearance_id
-  OR NEW.source_item_id IS NOT OLD.source_item_id
-  OR NEW.source_revision_id IS NOT OLD.source_revision_id
-  OR NEW.object_key IS NOT OLD.object_key
-  OR NEW.projection_key IS NOT OLD.projection_key
-  OR NEW.size_bytes IS NOT OLD.size_bytes
-  OR NEW.sampled_hash IS NOT OLD.sampled_hash
-  OR NEW.file_hash IS NOT OLD.file_hash
-  OR NEW.written_at_ms IS NOT OLD.written_at_ms
-BEGIN
-  SELECT RAISE(ABORT, 'a sync_object changes only by ending, once');
-END;
 
 CREATE TRIGGER sync_object_no_delete
 BEFORE DELETE ON sync_object
@@ -2052,12 +2033,6 @@ CREATE TABLE "sync_unmanaged" (
   UNIQUE (target_id, object_key)
 ) STRICT;
 
-CREATE TABLE device_counter_observed (
-  sync_object_id  INTEGER PRIMARY KEY REFERENCES sync_object(id),
-  observed_at_ms  INTEGER NOT NULL,
-  rev             INTEGER NOT NULL
-) STRICT;
-
 CREATE TRIGGER sync_action_retag_insert
 BEFORE INSERT ON sync_action
 WHEN (NEW.kind = 'retag' AND NEW.state IN ('issued', 'done') AND (
@@ -2239,4 +2214,42 @@ CREATE TRIGGER observation_device_counter_no_delete
 BEFORE DELETE ON observation_device_counter
 BEGIN
   SELECT RAISE(ABORT, 'observation_device_counter is immutable: nothing is deleted');
+END;
+
+CREATE TABLE device_skip_choice (
+  id             INTEGER PRIMARY KEY,
+  target_id      INTEGER NOT NULL REFERENCES sync_target(id) ON DELETE CASCADE,
+  action_pid     BLOB NOT NULL CHECK (length(action_pid) = 16),
+  sync_object_id INTEGER NOT NULL REFERENCES sync_object(id),
+  signature      TEXT NOT NULL CHECK (length(signature) > 0),
+  updated_at_ms  INTEGER NOT NULL,
+  rev            INTEGER NOT NULL,
+  FOREIGN KEY (sync_object_id, target_id) REFERENCES sync_object (id, target_id),
+  UNIQUE (target_id, action_pid)
+) STRICT;
+
+CREATE INDEX device_skip_choice_target ON device_skip_choice (target_id, updated_at_ms, action_pid);
+
+CREATE TRIGGER sync_object_ends_once
+BEFORE UPDATE ON sync_object
+WHEN OLD.ended_at_ms IS NOT NULL
+  OR NEW.id IS NOT OLD.id
+  OR NEW.target_id IS NOT OLD.target_id
+  OR NEW.epoch_id IS NOT OLD.epoch_id
+  OR NEW.appearance_id IS NOT OLD.appearance_id
+  OR NEW.source_item_id IS NOT OLD.source_item_id
+  OR NEW.source_revision_id IS NOT OLD.source_revision_id
+  OR NEW.object_key IS NOT OLD.object_key
+  OR NEW.projection_key IS NOT OLD.projection_key
+  OR NEW.size_bytes IS NOT OLD.size_bytes
+  OR NEW.sampled_hash IS NOT OLD.sampled_hash
+  OR NEW.file_hash IS NOT OLD.file_hash
+  OR NEW.written_at_ms IS NOT OLD.written_at_ms
+  OR (NEW.ended_at_ms IS NULL AND NEW.last_observed_at_ms IS OLD.last_observed_at_ms)
+  OR (NEW.last_observed_at_ms IS NOT OLD.last_observed_at_ms
+      AND (NEW.last_observed_at_ms IS NULL
+           OR (OLD.last_observed_at_ms IS NOT NULL
+               AND NEW.last_observed_at_ms < OLD.last_observed_at_ms)))
+BEGIN
+  SELECT RAISE(ABORT, 'a sync_object changes only by ending once or advancing last_observed_at_ms');
 END;

@@ -1799,7 +1799,7 @@ impl Pipeline {
             .server
             .read(|connection| {
                 let mut statement =
-                    connection.prepare("SELECT listen_id FROM listen_staging ORDER BY id")?;
+                    connection.prepare("SELECT listen_uuid FROM observation_outbox ORDER BY id")?;
                 let rows = statement.query_map([], |row| row.get::<_, [u8; 16]>(0))?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             })

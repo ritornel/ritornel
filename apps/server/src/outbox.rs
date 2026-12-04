@@ -298,18 +298,20 @@ mod tests {
         // this unit test exercises `ritornel-server outbox` end to end.
         let db = rusqlite::Connection::open(db_path).unwrap();
         db.execute(
-            "INSERT INTO listen_staging (
-                listen_id, listener_pid, played_on_server_pid, player_pid, appearance_pid, asset_pid,
-                copy_kind, source_item_pid, source_revision_no, started_at_utc_ms, zone_name,
-                started_mono_ms, boot_id, start_reason, start_position_ms, track_duration_ms,
+            "INSERT INTO observation_outbox (
+                listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid, asset_uuid,
+                copy_kind, source_item_uuid, source_revision_no, started_at_ms, zone_name,
+                started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
                 ms_played, heard_ranges_json, heard_ranges_approximate, max_position_ms,
                 seek_count, pause_count, context_kind, shuffle,
                 checkpoint_at_ms, checkpoint_position_ms, checkpoint_mono_ms,
-                end_position_ms, end_reason, ended_at_utc_ms, ended_mono_ms
+                end_position_ms, end_reason, ended_at_ms, ended_mono_ms,
+                next_attempt_at_ms, queued_at_ms
              ) VALUES (
                 ?1, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'UTC', 1000, ?8, 'user_pick', 0, 180000,
                 120000, '[[0,120000]]', 0, 120000, 0, 0, 'manual', 0,
-                ?9, 120000, 121000, 120000, 'finished', ?9, 121000
+                ?9, 120000, 121000, 120000, 'finished', ?9, 121000,
+                ?9, ?9
              )",
             rusqlite::params![
                 listen_id.as_bytes().as_slice(),
@@ -322,12 +324,6 @@ mod tests {
                 boot.as_bytes().as_slice(),
                 now_ms + 120_000,
             ],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
-             VALUES ('history.ingest', ?1, ?2, ?2)",
-            rusqlite::params![listen_id.as_bytes().as_slice(), now_ms + 120_000],
         )
         .unwrap();
     }
@@ -541,9 +537,20 @@ mod tests {
         let orphan = Id::from_bytes([0x33; 16]);
         let valid = Id::from_bytes([0x44; 16]);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
         conn.execute(
-            "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
-             VALUES ('history.ingest', ?1, ?2, ?2)",
+            "INSERT INTO observation_outbox (
+                listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid, asset_uuid,
+                copy_kind, source_item_uuid, source_revision_no, started_at_ms,
+                started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
+                context_kind, shuffle, checkpoint_at_ms, checkpoint_position_ms,
+                end_position_ms, end_reason, ended_at_ms, next_attempt_at_ms, queued_at_ms
+             ) VALUES (
+                ?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                'master', zeroblob(16), 1, ?2, 0, zeroblob(16), 'user_pick', 0, 1000,
+                'manual', 0, ?2, 0, 0, 'corrupt_reason', ?2, ?2, ?2
+             )",
             rusqlite::params![orphan.as_bytes().as_slice(), t0],
         )
         .unwrap();

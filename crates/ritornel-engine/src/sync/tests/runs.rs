@@ -597,6 +597,29 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         cache: None,
         rows,
     };
+    // Seed a real live sync_object so device_skip_choice's composite FK holds.
+    at.frozen(1, 1, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.issue(1, vec![done(0)], &[]).unwrap();
+    at.library
+        .close_sync_run(
+            run_id(1),
+            SyncDeviceOutcome::Complete,
+            None,
+            Some(SyncDeviceStepName::Finish),
+            None,
+        )
+        .unwrap();
+    let live_object: i64 = at
+        .library
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id FROM sync_object WHERE ended_at_ms IS NULL LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
     let save = |preview| at.servers.save_sync_plan(at.target, preview).unwrap();
     let mut conflict = row(1, Kind::Conflict, Reason::ChangedOnDevice);
     conflict.detail.conflict = Some(RowConflict {
@@ -605,7 +628,7 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         device_ms: None,
         signature: "1:ab".to_owned(),
         choice: None,
-        object: Some(7),
+        object: Some(live_object),
     });
     assert_eq!(save(preview(1, vec![conflict.clone()])), 1);
     assert_eq!(save(preview(1, vec![conflict.clone()])), 1);
@@ -622,8 +645,8 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
             choice,
         };
         at.servers.choose_sync(
-            command(n),
-            "devices.resolve",
+            &at.library,
+            (command(n), "devices.resolve"),
             at.target,
             revision,
             None,
@@ -662,20 +685,21 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     };
     let choices = |object| {
         at.servers
-            .sync_choices(at.target, &[recorded(object)])
+            .sync_choices(&at.library, at.target, &[recorded(object)])
             .unwrap()
     };
-    assert_eq!(choices(7).len(), 1);
-    assert_eq!(choices(7)[0].choice, SyncDeviceChoice::KeepDevice);
-    assert!(choices(8).is_empty());
+    assert_eq!(choices(live_object).len(), 1);
+    assert_eq!(choices(live_object)[0].choice, SyncDeviceChoice::KeepDevice);
+    assert!(choices(live_object + 1).is_empty());
     at.servers.choices_carried_out(at.target).unwrap();
-    assert!(choices(7).is_empty());
+    assert!(choices(live_object).is_empty());
     assert_eq!(save(preview(3, vec![conflict.clone()])), 4);
     choose(3, 4, SyncDeviceChoice::Skip).unwrap();
     at.servers.choices_carried_out(at.target).unwrap();
-    assert_eq!(choices(7).len(), 1);
+    assert_eq!(choices(live_object).len(), 1);
+    at.library.forget_sync_target(request(), at.target).unwrap();
     at.servers.delete_sync_plan(at.target).unwrap();
-    assert!(choices(7).is_empty());
+    assert!(choices(live_object).is_empty());
     assert_eq!(at.servers.sync_plan(at.target).unwrap(), None);
 }
 
@@ -787,21 +811,24 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
             boot: run_id(9),
             arrival,
             at_ms: T0,
+            devices: vec![at.target],
         })
     };
     assert_eq!(of(1), None);
     begin(1, 3);
     assert_eq!(of(1), begun(3));
     // One that was not ejected may be asked for again.
-    at.servers.end_eject(command(1), None, None).unwrap();
+    at.servers
+        .end_eject(&at.library, command(1), None, None)
+        .unwrap();
     assert_eq!(of(1), None);
     begin(1, 4);
     begin(2, 4);
     at.servers
-        .end_eject(command(2), Some(Eject::Done), Some(T0))
+        .end_eject(&at.library, command(2), Some(Eject::Done), Some(T0))
         .unwrap();
     assert_eq!((of(1), of(2)), (begun(4), Some(Eject::Done)));
-    assert_eq!(at.servers.sync_ejected_at(at.target).unwrap(), Some(T0));
+    assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), Some(T0));
     // Asked again at the arrival it was begun at, it goes on.
     assert_eq!(Some(begin(1, 4)), begun(4));
     // At another, what it was asked of may have gone and come again.
@@ -813,7 +840,10 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
             assert_eq!(begin(n, arrival), came_to);
         }
         for said in [None, Some(Eject::Done), Some(Eject::Refused)] {
-            let held = at.servers.end_eject(command(n), said, None).unwrap();
+            let held = at
+                .servers
+                .end_eject(&at.library, command(n), said, None)
+                .unwrap();
             assert_eq!(held, Some(came_to.clone()));
         }
         assert_eq!(of(n), Some(came_to));

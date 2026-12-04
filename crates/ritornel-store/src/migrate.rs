@@ -33,43 +33,12 @@ impl Migration {
     }
 }
 
-// Legacy numbered migrations remain under `crates/ritornel-engine/migrations/`
-// while the schema is unchanged so frozen migration paths and checksums stay
-// intact.
-
 /// The migrations of `server.db`.
-pub const SERVER: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "0001_server",
-        sql: include_str!("../../ritornel-engine/migrations/server/0001_server.sql"),
-    },
-    Migration {
-        version: 2,
-        name: "0002_hub_link",
-        sql: include_str!("../../ritornel-engine/migrations/server/0002_hub_link.sql"),
-    },
-    Migration {
-        version: 3,
-        name: "0003_transcode_cache",
-        sql: include_str!("../../ritornel-engine/migrations/server/0003_transcode_cache.sql"),
-    },
-    Migration {
-        version: 4,
-        name: "0004_session_permissions",
-        sql: include_str!("../../ritornel-engine/migrations/server/0004_session_permissions.sql"),
-    },
-    Migration {
-        version: 5,
-        name: "0005_multi_player",
-        sql: include_str!("../../ritornel-engine/migrations/server/0005_multi_player.sql"),
-    },
-    Migration {
-        version: 6,
-        name: "0006_portable_sync",
-        sql: include_str!("../../ritornel-engine/migrations/server/0006_portable_sync.sql"),
-    },
-];
+pub const SERVER: &[Migration] = &[Migration {
+    version: 1,
+    name: "0001_initial",
+    sql: include_str!("../migrations/server/0001_initial.sql"),
+}];
 
 /// The migrations of `library.db`.
 pub const LIBRARY: &[Migration] = &[
@@ -143,6 +112,11 @@ pub const LIBRARY: &[Migration] = &[
         version: 13,
         name: "0013_mtp_zune_sync",
         sql: include_str!("../../ritornel-engine/migrations/library/0013_mtp_zune_sync.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "0014_device_skip_choice",
+        sql: include_str!("../../ritornel-engine/migrations/library/0014_device_skip_choice.sql"),
     },
 ];
 

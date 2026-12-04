@@ -4,7 +4,7 @@
 
 use super::{AudioAsset, Codec, EncoderId, GainTags, Profile, Target};
 use crate::{Error, Id, ServerStore};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -101,21 +101,83 @@ impl CacheEntry {
     }
 }
 
+/// Process-local pin leases guarding cached transcode entries from eviction.
+/// Pins exist only while the owning process runs, so they live in RAM rather
+/// than SQLite.
+#[derive(Debug, Default)]
+struct PinTable {
+    by_entry: HashMap<i64, HashSet<Id>>,
+    by_pin: HashMap<Id, HashSet<i64>>,
+}
+
+impl PinTable {
+    fn hold(&mut self, entry: i64, pin: Pin) {
+        self.by_entry.entry(entry).or_default().insert(pin.id);
+        self.by_pin.entry(pin.id).or_default().insert(entry);
+    }
+
+    fn release(&mut self, pin_id: Id) {
+        if let Some(entries) = self.by_pin.remove(&pin_id) {
+            for entry in entries {
+                if let Some(holders) = self.by_entry.get_mut(&entry) {
+                    holders.remove(&pin_id);
+                    if holders.is_empty() {
+                        self.by_entry.remove(&entry);
+                    }
+                }
+            }
+        }
+    }
+
+    fn drop_entry(&mut self, entry: i64) {
+        if let Some(holders) = self.by_entry.remove(&entry) {
+            for pin_id in holders {
+                if let Some(entries) = self.by_pin.get_mut(&pin_id) {
+                    entries.remove(&entry);
+                    if entries.is_empty() {
+                        self.by_pin.remove(&pin_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_pinned(&self, entry: i64) -> bool {
+        self.by_entry.contains_key(&entry)
+    }
+
+    fn count(&self) -> usize {
+        self.by_entry.values().map(HashSet::len).sum()
+    }
+}
+
 #[derive(Debug)]
 pub struct TranscodeCache {
     root: PathBuf,
-    boot_id: Id,
     budget: u64,
-    publication: Mutex<()>,
+    publication: Mutex<PinTable>,
 }
 
 impl TranscodeCache {
     pub const DEFAULT_BUDGET: u64 = 10 * 1024 * 1024 * 1024;
 
+    /// Number of active in-memory pin leases held on cached entries.
+    pub fn active_pins(&self) -> usize {
+        self.publication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count()
+    }
+
     /// Open once while the server owns the data directory, before workers
     /// start. Reconcile either side of a filesystem/SQLite commit interrupted
     /// by a crash, including a restored index with absent files.
-    pub fn open(store: &ServerStore, root: &Path, boot_id: Id, budget: u64) -> Result<Self, Error> {
+    pub fn open(
+        store: &ServerStore,
+        root: &Path,
+        _boot_id: Id,
+        budget: u64,
+    ) -> Result<Self, Error> {
         ensure_directory(root)?;
         for name in ["tmp", ENCODES] {
             ensure_directory(&root.join(name))?;
@@ -139,20 +201,14 @@ impl TranscodeCache {
         }
         let cache = Self {
             root: root.into(),
-            boot_id,
             budget,
-            publication: Mutex::new(()),
+            publication: Mutex::new(PinTable::default()),
         };
-        store.transact(move |tx, _, _| {
-            tx.execute(
-                "DELETE FROM transcode_pin WHERE boot_id != ?1",
-                [boot_id.as_bytes().as_slice()],
-            )?;
-            Ok(())
-        })?;
         let rows = store.read(|db| {
-            let mut stmt =
-                db.prepare("SELECT id,cache_key,codec,size_bytes FROM transcode_entry")?;
+            let mut stmt = db.prepare(
+                "SELECT id, cache_key, codec, size_bytes
+                 FROM transcode_entry WHERE present = 1",
+            )?;
             Ok(stmt
                 .query_map([], IndexedFile::read)?
                 .collect::<Result<Vec<_>, _>>()?)
@@ -200,7 +256,12 @@ impl TranscodeCache {
             }
             Ok(())
         })?;
-        cache.prune_to(store, budget)?;
+        let pins = cache
+            .publication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.prune_to(store, &pins, budget)?;
+        drop(pins);
         Ok(cache)
     }
 
@@ -227,7 +288,6 @@ impl TranscodeCache {
         cancel: &AtomicBool,
         produce: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<CacheEntry, Error> {
-        let boot = self.boot_id;
         let path = object.path(&self.root);
         if let Some(hit) = self.lookup(store, object, pin)? {
             return Ok(hit);
@@ -253,28 +313,37 @@ impl TranscodeCache {
         drop(file);
         let sql_size =
             i64::try_from(size_bytes).map_err(|_| Error::Invalid("file too large for cache"))?;
-        let _publication = self
+        let mut pins = self
             .publication
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         super::check_cancel(cancel).map_err(Error::Io)?;
-        if let Some(hit) = self.hit(store, object, pin)? {
+        if let Some(hit) = self.hit(store, &mut pins, object, pin)? {
             return Ok(hit);
         }
-        self.prune_to(store, self.budget.saturating_sub(size_bytes))?;
+        self.prune_to(store, &pins, self.budget.saturating_sub(size_bytes))?;
         super::check_cancel(cancel).map_err(Error::Io)?;
         let parent = path
             .parent()
             .ok_or(Error::Invalid("missing cache parent"))?;
         ensure_directory(parent)?;
         fs::rename(&part, &path).map_err(Error::Io)?;
-        store.transact(move |tx, now, _| {
+        let entry_id = store.transact(move |tx, now, _| {
             let key = object.key.to_hex().to_string();
-            tx.execute(
+            let id: i64 = tx.query_row(
                 "INSERT INTO transcode_entry
-                 (cache_key, codec, size_bytes, file_hash, sampled_hash,
+                 (cache_key, present, codec, size_bytes, file_hash, sampled_hash,
                   created_at_ms, last_used_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT (cache_key) DO UPDATE SET
+                   present = 1,
+                   codec = excluded.codec,
+                   size_bytes = excluded.size_bytes,
+                   file_hash = excluded.file_hash,
+                   sampled_hash = excluded.sampled_hash,
+                   created_at_ms = excluded.created_at_ms,
+                   last_used_at_ms = excluded.last_used_at_ms
+                 RETURNING id",
                 params![
                     key,
                     object.codec.extension(),
@@ -283,10 +352,11 @@ impl TranscodeCache {
                     sampled_hash.as_bytes(),
                     now,
                 ],
+                |row| row.get(0),
             )?;
-            hold(tx, tx.last_insert_rowid(), boot, pin, now)?;
-            Ok(())
+            Ok(id)
         })?;
+        pins.hold(entry_id, pin);
         Ok(CacheEntry {
             object,
             path,
@@ -302,17 +372,18 @@ impl TranscodeCache {
         object: Object,
         pin: Pin,
     ) -> Result<Option<CacheEntry>, Error> {
-        let _publication = self
+        let mut pins = self
             .publication
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.hit(store, object, pin)
+        self.hit(store, &mut pins, object, pin)
     }
 
     // Caller holds publication across the stat and pin acquisition.
     fn hit(
         &self,
         store: &ServerStore,
+        pins: &mut PinTable,
         object: Object,
         pin: Pin,
     ) -> Result<Option<CacheEntry>, Error> {
@@ -321,7 +392,7 @@ impl TranscodeCache {
             Ok(db
                 .query_row(
                     "SELECT id, size_bytes, file_hash, sampled_hash
-                 FROM transcode_entry WHERE cache_key=?1",
+                     FROM transcode_entry WHERE cache_key=?1 AND present = 1",
                     [object.key.to_hex().as_str()],
                     |row| {
                         Ok((
@@ -338,20 +409,21 @@ impl TranscodeCache {
             return Ok(None);
         };
         if !is_present(&path, size_bytes)? {
+            pins.drop_entry(id);
             store.transact(move |tx, _, _| {
                 tx.execute("DELETE FROM transcode_entry WHERE id=?1", [id])?;
                 Ok(())
             })?;
             return Ok(None);
         }
-        let boot = self.boot_id;
         store.transact(move |tx, now, _| {
             tx.execute(
                 "UPDATE transcode_entry SET last_used_at_ms=?1 WHERE id=?2",
                 params![now, id],
             )?;
-            hold(tx, id, boot, pin, now)
+            Ok(())
         })?;
+        pins.hold(id, pin);
         Ok(Some(CacheEntry {
             object,
             path,
@@ -362,28 +434,21 @@ impl TranscodeCache {
     }
 
     pub fn release(&self, store: &ServerStore, pin_id: Id) -> Result<(), Error> {
-        let _publication = self
+        let mut pins = self
             .publication
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let boot = self.boot_id;
-        store.transact(move |tx, _, _| {
-            tx.execute(
-                "DELETE FROM transcode_pin WHERE pin_id=?1 AND boot_id=?2",
-                params![pin_id.as_bytes().as_slice(), boot.as_bytes().as_slice()],
-            )?;
-            Ok(())
-        })?;
-        self.prune_to(store, self.budget)
+        pins.release(pin_id);
+        self.prune_to(store, &pins, self.budget)
     }
 
     // The publication lock excludes new pins while these rows are removed.
     // Keep a failed unlink indexed so a later eviction can retry it.
-    fn prune_to(&self, store: &ServerStore, budget: u64) -> Result<(), Error> {
+    fn prune_to(&self, store: &ServerStore, pins: &PinTable, budget: u64) -> Result<(), Error> {
         let mut unavailable = 0;
         let mut failure = None;
         loop {
-            let (needed, victims) = store.read(|db| victims(db, budget, unavailable))?;
+            let (needed, victims) = store.read(|db| victims(db, pins, budget, unavailable))?;
             if needed == 0 {
                 return Ok(());
             }
@@ -399,16 +464,25 @@ impl TranscodeCache {
                     }
                     _ => {}
                 }
-                store.transact(move |tx, _, _| {
+                store.transact(move |tx, now, _| {
+                    // Retain the evicted entry's size hint in place and bound
+                    // stored hints to 65,536 most recently evicted entries.
                     tx.execute(
-                        "INSERT OR REPLACE INTO transcode_size_hint (cache_key, size_bytes)
-                     SELECT cache_key, size_bytes FROM transcode_entry WHERE id=?1",
-                        [row.id],
+                        "UPDATE transcode_entry
+                         SET present = 0, codec = NULL, file_hash = NULL,
+                             sampled_hash = NULL, created_at_ms = NULL,
+                             last_used_at_ms = ?2
+                         WHERE id = ?1",
+                        params![row.id, now],
                     )?;
-                    tx.execute("DELETE FROM transcode_entry WHERE id=?1", [row.id])?;
-                    // REPLACE assigns a fresh rowid, bounding both history and pruning cost.
                     tx.execute(
-                        "DELETE FROM transcode_size_hint WHERE id <= last_insert_rowid() - 65536",
+                        "DELETE FROM transcode_entry
+                         WHERE id IN (
+                             SELECT id FROM transcode_entry
+                             WHERE present = 0
+                             ORDER BY last_used_at_ms DESC, id DESC
+                             LIMIT -1 OFFSET 65536
+                         )",
                         [],
                     )?;
                     Ok(())
@@ -430,9 +504,7 @@ impl TranscodeCache {
         store.read(|db| {
             Ok(db
                 .prepare_cached(
-                    "SELECT size_bytes, 1 FROM transcode_entry WHERE cache_key=?1
-                     UNION ALL SELECT size_bytes, 0 FROM transcode_size_hint WHERE cache_key=?1
-                     LIMIT 1",
+                    "SELECT size_bytes, present FROM transcode_entry WHERE cache_key=?1",
                 )?
                 .query_row([key.to_hex().as_str()], |row| {
                     Ok((size_column(row, 0)?, row.get(1)?))
@@ -449,14 +521,8 @@ impl TranscodeCache {
     ) -> Result<HashMap<blake3::Hash, (u64, bool)>, Error> {
         store.read(|db| {
             let mut found = HashMap::new();
-            let mut stmt = db.prepare_cached(
-                "SELECT cache_key, size_bytes, 1 FROM transcode_entry
-                 UNION ALL
-                 SELECT h.cache_key, h.size_bytes, 0 FROM transcode_size_hint h
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM transcode_entry e WHERE e.cache_key = h.cache_key
-                 )",
-            )?;
+            let mut stmt =
+                db.prepare_cached("SELECT cache_key, size_bytes, present FROM transcode_entry")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let hex: String = row.get(0)?;
@@ -472,8 +538,7 @@ impl TranscodeCache {
         store.read(|db| {
             Ok(db
                 .query_row(
-                    "SELECT size_bytes FROM transcode_entry WHERE cache_key=?1
-                     UNION ALL SELECT size_bytes FROM transcode_size_hint WHERE cache_key=?1 LIMIT 1",
+                    "SELECT size_bytes FROM transcode_entry WHERE cache_key=?1",
                     [key.to_hex().as_str()],
                     |row| size_column(row, 0),
                 )
@@ -516,26 +581,6 @@ fn is_present(path: &Path, size: u64) -> Result<bool, Error> {
     }
 }
 
-fn hold(tx: &Transaction<'_>, entry: i64, boot: Id, pin: Pin, now: i64) -> Result<(), Error> {
-    let kind = match pin.owner {
-        PinOwner::SyncBatch => "sync_batch",
-        PinOwner::HttpTransfer => "http_transfer",
-        PinOwner::AbSession => "ab_session",
-    };
-    tx.execute(
-        "INSERT INTO transcode_pin (entry_id, pin_id, boot_id, owner_kind, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(entry_id, pin_id) DO NOTHING",
-        params![
-            entry,
-            pin.id.as_bytes().as_slice(),
-            boot.as_bytes().as_slice(),
-            kind,
-            now
-        ],
-    )?;
-    Ok(())
-}
-
 fn codec_named(name: &str) -> Result<Codec, Error> {
     match name {
         "flac" => Ok(Codec::Flac),
@@ -571,11 +616,12 @@ impl IndexedFile {
 
 fn victims(
     db: &rusqlite::Connection,
+    pins: &PinTable,
     budget: u64,
-    unavailable: i64,
+    unavailable: usize,
 ) -> Result<(u64, Vec<IndexedFile>), Error> {
     let mut total = db.query_row(
-        "SELECT coalesce(sum(size_bytes),0) FROM transcode_entry",
+        "SELECT coalesce(sum(size_bytes),0) FROM transcode_entry WHERE present = 1",
         [],
         |r| size_column(r, 0),
     )?;
@@ -583,12 +629,20 @@ fn victims(
     let mut victims = Vec::new();
     if total > budget {
         let mut oldest = db.prepare(
-            "SELECT id, cache_key, codec, size_bytes FROM transcode_entry e
-             WHERE NOT EXISTS (SELECT 1 FROM transcode_pin p WHERE p.entry_id = e.id)
-             ORDER BY last_used_at_ms, id LIMIT -1 OFFSET ?1",
+            "SELECT id, cache_key, codec, size_bytes FROM transcode_entry
+             WHERE present = 1
+             ORDER BY last_used_at_ms, id",
         )?;
-        for row in oldest.query_map([unavailable], IndexedFile::read)? {
+        let mut skipped = 0usize;
+        for row in oldest.query_map([], IndexedFile::read)? {
             let row = row?;
+            if pins.is_pinned(row.id) {
+                continue;
+            }
+            if skipped < unavailable {
+                skipped += 1;
+                continue;
+            }
             total -= row.size;
             victims.push(row);
             if total <= budget {
@@ -631,7 +685,7 @@ impl TranscodeCache {
     pub fn usage(&self, store: &ServerStore) -> Result<(u64, u64), Error> {
         store.read(|db| {
             Ok(db.query_row(
-                "SELECT coalesce(sum(size_bytes),0), count(*) FROM transcode_entry",
+                "SELECT coalesce(sum(size_bytes),0), count(*) FROM transcode_entry WHERE present = 1",
                 [],
                 |r| Ok((size_column(r, 0)?, size_column(r, 1)?)),
             )?)
@@ -639,11 +693,11 @@ impl TranscodeCache {
     }
 
     pub fn prune_unpinned(&self, store: &ServerStore) -> Result<(), Error> {
-        let _lock = self
+        let pins = self
             .publication
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.prune_to(store, 0)
+        self.prune_to(store, &pins, 0)
     }
 
     /// A private folder for one tagged copy, removed when it is dropped and
@@ -661,14 +715,14 @@ impl TranscodeCache {
         key: blake3::Hash,
         pin: Pin,
     ) -> Result<Option<CacheEntry>, Error> {
-        let _lock = self
+        let mut pins = self
             .publication
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let codec: Option<String> = store.read(|db| {
             Ok(db
                 .query_row(
-                    "SELECT codec FROM transcode_entry WHERE cache_key=?1",
+                    "SELECT codec FROM transcode_entry WHERE cache_key=?1 AND present = 1",
                     [key.to_hex().as_str()],
                     |r| r.get(0),
                 )
@@ -678,7 +732,7 @@ impl TranscodeCache {
             return Ok(None);
         };
         let codec = codec_named(&codec)?;
-        self.hit(store, Object { key, codec }, pin)
+        self.hit(store, &mut pins, Object { key, codec }, pin)
     }
 }
 

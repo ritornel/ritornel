@@ -4622,12 +4622,21 @@ async fn ejected_at_stamps_disk_siblings_skips_reattached_pullout_and_clears_on_
         let stamped = got_one.device.connection.ejected_at_ms.unwrap();
         assert_eq!(got_two.device.connection.ejected_at_ms, Some(stamped));
 
-        // Forgetting `two` deletes its persisted eject timestamp from server.db.
+        // Forgetting `two` clears its persisted eject timestamp in library.db.
         rig.client
             .call::<DevicesForget>(&command(two))
             .await
             .unwrap();
-        assert_eq!(rig.store().sync_ejected_at(two).unwrap(), None);
+        let lib = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+        let ejected: Option<i64> = lib
+            .query_row(
+                "SELECT ejected_at_ms FROM sync_target WHERE public_id = ?1",
+                [two.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ejected, None);
+        drop(lib);
 
         // Crash-retried eject when device reattached in a new boot (`arrivals > 0`)
         // and was then pulled out without ejecting must NOT stamp `ejected_at_ms`.
@@ -4771,16 +4780,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
             detail.device.device_revision > revision
         })
         .await;
-        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("server.db")).unwrap();
-        let plans: i64 = db
-            .query_row(
-                "SELECT count(*) FROM sync_plan WHERE target_pid = ?1",
-                [device.as_bytes()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(plans, 0);
-        drop(db);
+        assert!(rig.get(device).await.plan.is_none());
         let after_failed_read = rig
             .client
             .call::<DevicesMusic>(&SyncDeviceMusicParams {
@@ -4805,6 +4805,13 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         assert_eq!(detail_after.device.to_copy_bytes, None);
         assert_eq!(detail_after.device.counts, None);
         assert_eq!(detail_after.rules[0].cut, SyncDeviceAmount::default());
+        assert_eq!(
+            detail_after
+                .room
+                .expect("room stays cached after failed post-run read")
+                .basis,
+            SyncDeviceBasis::LastSeen
+        );
         let listed_after = rig
             .list()
             .await
@@ -4849,8 +4856,8 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         );
 
         // Restart the hub while the player is still attached and unreadable:
-        // the spent flag persists in server.db, so the pre-run preview and rows
-        // still do not resurface after restart.
+        // previews and cached room live in process memory (not server.db), so
+        // no pre-run preview or stale room resurfaces after restart.
         rig.stop().await;
         let server = start(&rig.scratch, Rig::run(run, &rig.machine, None)).await;
         rig.client = owner(&server).await;
@@ -4865,10 +4872,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         assert_eq!(after_restart.device.to_copy_bytes, None);
         assert_eq!(after_restart.device.counts, None);
         assert_eq!(after_restart.rules[0].cut, SyncDeviceAmount::default());
-        assert_eq!(
-            after_restart.room.expect("room stays present").basis,
-            SyncDeviceBasis::LastSeen
-        );
+        assert!(after_restart.room.is_none());
         let actions_after_restart = rig
             .client
             .call::<DevicesActions>(&SyncDeviceActionsParams {

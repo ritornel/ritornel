@@ -16,6 +16,10 @@ pub struct ServerStore {
     /// The next row ID for `queue_entry`, kept in memory so every player's
     /// entries draw unique row IDs during a run.
     pub(crate) next_entry_row: Mutex<i64>,
+    /// Ephemeral per-target sync previews, display caches, and non-skip
+    /// conflict choices (recomputed on demand; never stored in `server.db`).
+    #[cfg(feature = "portable-sync")]
+    pub(crate) sync_state: Mutex<crate::sync::SyncRuntimeState>,
 }
 
 impl Deref for ServerStore {
@@ -31,6 +35,8 @@ impl ServerStore {
         Self {
             inner,
             next_entry_row: Mutex::new(1),
+            #[cfg(feature = "portable-sync")]
+            sync_state: Mutex::new(crate::sync::SyncRuntimeState::default()),
         }
     }
 

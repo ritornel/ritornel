@@ -1771,11 +1771,9 @@ impl InDoubt {
                 [u8; 32],
                 Option<i64>,
             ) = connection.query_row(
-                "SELECT so.object_key, so.size_bytes, so.sampled_hash, so.file_hash,
-                        dco.observed_at_ms
-                 FROM sync_object so
-                 LEFT JOIN device_counter_observed dco ON dco.sync_object_id = so.id
-                 WHERE so.id = ?1 AND so.target_id = ?2",
+                "SELECT object_key, size_bytes, sampled_hash, file_hash, last_observed_at_ms
+                 FROM sync_object
+                 WHERE id = ?1 AND target_id = ?2",
                 (old_object, self.target),
                 |row| {
                     Ok((
@@ -1792,8 +1790,8 @@ impl InDoubt {
                 "INSERT INTO sync_object
                    (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
                     object_key, projection_key, size_bytes, sampled_hash, file_hash,
-                    written_at_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    written_at_ms, last_observed_at_ms, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
                     self.target,
                     self.epoch,
@@ -1806,17 +1804,10 @@ impl InDoubt {
                     sampled_hash,
                     file_hash,
                     at_ms,
+                    observed_at_ms,
                     write.rev(),
                 ],
             )?;
-            if let Some(observed_at_ms) = observed_at_ms {
-                let new_object_id = connection.last_insert_rowid();
-                connection.execute(
-                    "INSERT INTO device_counter_observed (sync_object_id, observed_at_ms, rev)
-                     VALUES (?1, ?2, ?3)",
-                    (new_object_id, observed_at_ms, write.rev()),
-                )?;
-            }
             recorded_key = Some(object_key);
         } else if self.issued.kind != IssuedKind::Remove {
             let (Some(new), Some(key), Some((item, revision))) =
@@ -1953,7 +1944,7 @@ impl ServerStore {
         self.read(|db| {
             Ok(db
                 .query_row(
-                    "SELECT path FROM sync_root WHERE root_pid = ?1",
+                    "SELECT abs_path FROM root WHERE kind = 'sync' AND root_uuid = ?1",
                     [root.0],
                     |row| row.get::<_, String>(0),
                 )
@@ -1965,7 +1956,8 @@ impl ServerStore {
     /// Every folder target on this machine, with its root.
     pub fn sync_roots(&self) -> Result<Vec<(Token, PathBuf)>, Error> {
         self.read(|db| {
-            let mut statement = db.prepare("SELECT root_pid, path FROM sync_root ORDER BY id")?;
+            let mut statement =
+                db.prepare("SELECT root_uuid, abs_path FROM root WHERE kind = 'sync' ORDER BY id")?;
             let rows = statement.query_map([], |row| {
                 Ok((Token(row.get(0)?), PathBuf::from(row.get::<_, String>(1)?)))
             })?;
@@ -1983,14 +1975,14 @@ impl ServerStore {
             .to_owned();
         self.transact(move |tx, now, _| {
             tx.execute(
-                "DELETE FROM sync_root WHERE path = ?1 AND root_pid <> ?2",
+                "DELETE FROM root WHERE kind = 'sync' AND abs_path = ?1 AND root_uuid <> ?2",
                 (&path, root.0),
             )?;
             tx.execute(
-                "INSERT INTO sync_root (root_pid, path, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?3)
-                 ON CONFLICT (root_pid) DO UPDATE
-                 SET path = excluded.path, updated_at_ms = excluded.updated_at_ms",
+                "INSERT INTO root (kind, root_uuid, abs_path, created_at_ms, updated_at_ms)
+                 VALUES ('sync', ?1, ?2, ?3, ?3)
+                 ON CONFLICT (root_uuid) WHERE kind = 'sync' DO UPDATE
+                 SET abs_path = excluded.abs_path, updated_at_ms = excluded.updated_at_ms",
                 (root.0, &path, now),
             )?;
             Ok(())
@@ -2049,7 +2041,10 @@ impl ServerStore {
     /// Forgets where a folder target was on this machine.
     pub fn unbind_sync_root(&self, root: Token) -> Result<(), Error> {
         self.transact(move |tx, _, _| {
-            tx.execute("DELETE FROM sync_root WHERE root_pid = ?1", [root.0])?;
+            tx.execute(
+                "DELETE FROM root WHERE kind = 'sync' AND root_uuid = ?1",
+                [root.0],
+            )?;
             Ok(())
         })
     }

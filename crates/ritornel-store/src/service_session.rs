@@ -60,9 +60,9 @@ pub struct ServiceSession {
 
 sql_row! {
     struct ServiceSessionRow {
-        account_pid: [u8; 16],
+        service_account_uuid: [u8; 16],
         account_name: String,
-        session_key: String,
+        secret_session_key: String,
         subscriber: bool,
         signed_in_at_ms: i64,
         scrobble_from_ms: Option<i64>,
@@ -215,9 +215,9 @@ impl ServerStore {
                 [service],
             )?
             .map(|row| ServiceSession {
-                account: Id::from_bytes(row.account_pid),
+                account: Id::from_bytes(row.service_account_uuid),
                 account_name: row.account_name,
-                key: ServiceKey(row.session_key),
+                key: ServiceKey(row.secret_session_key),
                 subscriber: row.subscriber,
                 signed_in_at_ms: row.signed_in_at_ms,
                 scrobble_from_ms: row.scrobble_from_ms,
@@ -247,13 +247,15 @@ impl ServerStore {
         self.transact(move |transaction, now_ms, _| {
             transaction.execute(
                 "INSERT INTO service_session
-                   (service, account_pid, account_name, session_key, subscriber, signed_in_at_ms)
+                   (service, service_account_uuid, account_name, secret_session_key, subscriber, signed_in_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (service) DO UPDATE SET
-                   account_pid = excluded.account_pid, account_name = excluded.account_name,
-                   session_key = excluded.session_key, subscriber = excluded.subscriber,
+                   service_account_uuid = excluded.service_account_uuid,
+                   account_name = excluded.account_name,
+                   secret_session_key = excluded.secret_session_key,
+                   subscriber = excluded.subscriber,
                    signed_in_at_ms = excluded.signed_in_at_ms,
-                   scrobble_from_ms = CASE WHEN account_pid = excluded.account_pid
+                   scrobble_from_ms = CASE WHEN service_account_uuid = excluded.service_account_uuid
                                            THEN scrobble_from_ms END,
                    sign_in_again = 0",
                 rusqlite::params![service, account.as_bytes(), name, key, subscriber, now_ms],
@@ -346,7 +348,7 @@ impl ServerStore {
         self.transact(move |transaction, now_ms, _| {
             let refused = transaction.execute(
                 "UPDATE service_session SET sign_in_again = 1
-                 WHERE service = ?1 AND session_key = ?2 AND sign_in_again = 0",
+                 WHERE service = ?1 AND secret_session_key = ?2 AND sign_in_again = 0",
                 [&service, &key],
             )?;
             if refused > 0 {

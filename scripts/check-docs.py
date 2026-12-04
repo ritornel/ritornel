@@ -119,8 +119,6 @@ for doc_path in [ROOT / "ARCHITECTURE.md", *sorted((ROOT / "docs").rglob("*.md")
 FROZEN_MIGRATIONS = {
     "crates/ritornel-engine/migrations/library/0001_library.sql",
     "crates/ritornel-engine/migrations/library/0004_observation_recording_correction.sql",
-    "crates/ritornel-engine/migrations/server/0001_server.sql",
-    "crates/ritornel-engine/migrations/server/0002_hub_link.sql",
 }
 path_re = re.compile(r"docs/internals/([A-Za-z0-9._-]+\.md)")
 legacy_doc_re = re.compile(r"docs/(?:design/[A-Za-z0-9._-]+|plan\.md)")

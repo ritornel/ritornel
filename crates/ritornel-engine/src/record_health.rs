@@ -65,8 +65,8 @@ impl ServerStore {
     pub fn failing_deliveries(&self) -> Result<Option<Failing>, Error> {
         self.read(|connection| {
             let (n, since): (i64, Option<i64>) = connection.query_row(
-                "SELECT count(*), min(created_at_ms) FROM outbox
-                 WHERE kind = 'history.ingest' AND last_error IS NOT NULL",
+                "SELECT count(*), min(queued_at_ms) FROM observation_outbox
+                 WHERE next_attempt_at_ms IS NOT NULL AND last_error IS NOT NULL",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
@@ -75,8 +75,8 @@ impl ServerStore {
             };
             let detail = connection
                 .query_row(
-                    "SELECT last_error FROM outbox
-                     WHERE kind = 'history.ingest' AND last_error IS NOT NULL
+                    "SELECT last_error FROM observation_outbox
+                     WHERE next_attempt_at_ms IS NOT NULL AND last_error IS NOT NULL
                      ORDER BY id DESC LIMIT 1",
                     [],
                     |row| row.get(0),
@@ -102,11 +102,11 @@ impl ServerStore {
                    SELECT coalesce(max(id), 0) AS id FROM job
                    WHERE kind = ?1 AND dedupe_key = ?2 AND state = 'succeeded'),
                  failed AS (
-                   SELECT job.id, finished_at_ms, error_json FROM job, last
+                   SELECT job.id, finished_at_ms, error FROM job, last
                    WHERE kind = ?1 AND dedupe_key = ?2 AND state = 'failed' AND job.id > last.id)
                  SELECT count(*),
                         (SELECT finished_at_ms FROM failed ORDER BY id LIMIT 1),
-                        (SELECT error_json FROM failed ORDER BY id DESC LIMIT 1)
+                        (SELECT error FROM failed ORDER BY id DESC LIMIT 1)
                  FROM failed",
                 [&kind, &key],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -117,9 +117,7 @@ impl ServerStore {
             Ok(Some(Failing {
                 since_ms: since.unwrap_or(0),
                 count: count(n),
-                // The error is stored as JSON text; a plain string is shown
-                // as itself.
-                detail: detail.map(|json| serde_json::from_str::<String>(&json).unwrap_or(json)),
+                detail: detail.map(|text| serde_json::from_str::<String>(&text).unwrap_or(text)),
             }))
         })
     }
@@ -342,7 +340,7 @@ mod tests {
         store
             .transact(move |transaction, _, _| {
                 transaction.execute(
-                    "INSERT INTO job (public_id, kind, dedupe_key, params_json, state, error_json,
+                    "INSERT INTO job (public_uuid, kind, dedupe_key, params_json, state, error,
                                       created_at_ms, finished_at_ms)
                      VALUES (?1, 'lastfm.sync', ?5, '{}', ?2, ?3, ?4, ?4)",
                     rusqlite::params![[n; 16], state, error, at_ms, account],
@@ -395,11 +393,27 @@ mod tests {
         store
             .transact(|transaction, _, _| {
                 transaction.execute_batch(
-                    "INSERT INTO outbox (kind, dedupe_key, attempts, next_attempt_at_ms, last_error,
-                                         created_at_ms)
-                     VALUES ('history.ingest', x'01', 0, 0, NULL, 500),
-                            ('history.ingest', x'02', 2, 0, 'disk I/O error', 700),
-                            ('history.ingest', x'03', 1, 0, 'database is locked', 900);",
+                    "INSERT INTO observation_outbox (
+                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       start_reason, start_position_ms, track_duration_ms, context_kind,
+                       shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                       end_position_ms, end_reason, ended_at_ms,
+                       attempts, next_attempt_at_ms, last_error, queued_at_ms)
+                     VALUES
+                       (x'01010101010101010101010101010101', zeroblob(16), zeroblob(16), zeroblob(16),
+                        zeroblob(16), zeroblob(16), 'master', zeroblob(16), 1, 500, 0, zeroblob(16),
+                        'user_pick', 0, 1000, 'manual', 0, 0, 500, 0, 'finished', 500,
+                        0, 0, NULL, 500),
+                       (x'02020202020202020202020202020202', zeroblob(16), zeroblob(16), zeroblob(16),
+                        zeroblob(16), zeroblob(16), 'master', zeroblob(16), 1, 700, 0, zeroblob(16),
+                        'user_pick', 0, 1000, 'manual', 0, 0, 700, 0, 'finished', 700,
+                        2, 0, 'disk I/O error', 700),
+                       (x'03030303030303030303030303030303', zeroblob(16), zeroblob(16), zeroblob(16),
+                        zeroblob(16), zeroblob(16), 'master', zeroblob(16), 1, 900, 0, zeroblob(16),
+                        'user_pick', 0, 1000, 'manual', 0, 0, 900, 0, 'finished', 900,
+                        1, 0, 'database is locked', 900);",
                 )?;
                 Ok(())
             })
