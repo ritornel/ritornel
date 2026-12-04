@@ -1065,13 +1065,18 @@ fn retagging_an_artists_name_and_mbid_keeps_the_old_artist_row_and_public_id() {
             move |write| {
                 let c = write.connection();
                 let rev_ids: Vec<i64> = c
-                    .prepare("SELECT current_revision_id FROM source_item WHERE current_revision_id IS NOT NULL")?
+                    .prepare(
+                        "SELECT current_revision_id FROM source_item
+                         WHERE current_revision_id IS NOT NULL",
+                    )?
                     .query_map([], |r| r.get(0))?
                     .collect::<Result<_, _>>()?;
                 for rev_id in rev_ids {
                     let mut claims = crate::resolver_task::claims_for_revision(c, rev_id)?;
                     for claim in &mut claims {
-                        if !claim.identifier && matches!(claim.name.as_str(), "artist" | "album_artist") {
+                        let is_artist_name = !claim.identifier
+                            && matches!(claim.name.as_str(), "artist" | "album_artist");
+                        if is_artist_name {
                             claim.value = "New Band".to_owned();
                         } else if claim.identifier
                             && matches!(claim.name.as_str(), "mb_artist" | "mb_album_artist")

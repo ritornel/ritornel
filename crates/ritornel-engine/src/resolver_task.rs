@@ -544,7 +544,7 @@ fn load_entity_members(
 fn load_items(
     connection: &Connection,
     since: Option<i64>,
-    cached_facts: &HashMap<i64, (i64, String)>,
+    cached_facts: Option<&HashMap<i64, (i64, String)>>,
     pending_facts: &mut Vec<FactsUpsert>,
 ) -> Result<Vec<Item>, Error> {
     let mut item_stmt = connection.prepare_cached(
@@ -606,13 +606,24 @@ fn load_items(
     }
     drop(cover_stmt);
 
+    let mut facts_stmt = connection.prepare_cached(
+        "SELECT extractor_version, claims_json FROM source_item_facts WHERE revision_id = ?1",
+    )?;
     let mut payload_stmt =
         connection.prepare_cached("SELECT payload_json FROM source_item_revision WHERE id = ?1")?;
     let mut items = Vec::with_capacity(raw_items.len());
     for (id, source, path, rev_id, audio, lossless, retired, first_seen_ms) in raw_items {
         let facts = match rev_id {
             Some(rev_id) => {
-                if let Some((ver, json)) = cached_facts.get(&rev_id)
+                let cached = match cached_facts {
+                    Some(map) => map.get(&rev_id).cloned(),
+                    None => facts_stmt
+                        .query_row([rev_id], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .optional()?,
+                };
+                if let Some((ver, json)) = &cached
                     && *ver == EXTRACTOR_VERSION
                 {
                     let claims: Vec<Claim> = serde_json::from_str(json)?;
@@ -620,7 +631,7 @@ fn load_items(
                 } else {
                     let json: String = payload_stmt.query_row([rev_id], |r| r.get(0))?;
                     let claims = if json.trim() == "{}" {
-                        match cached_facts.get(&rev_id) {
+                        match &cached {
                             Some((_, saved)) => serde_json::from_str(saved)?,
                             None => Vec::new(),
                         }
@@ -725,7 +736,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         );
     }
 
-    library.items = load_items(connection, None, &cached_facts, &mut pending_facts)?;
+    library.items = load_items(connection, None, Some(&cached_facts), &mut pending_facts)?;
     let mut base_facts = HashMap::with_capacity(library.items.len());
     for item in &mut library.items {
         item.current = current.get(&item.id).copied();
@@ -2433,7 +2444,7 @@ impl ResidentCatalog {
             }
             let mut new_facts = Vec::new();
             let item_updates = if check_items {
-                load_items(conn, Some(since), &HashMap::new(), &mut new_facts)?
+                load_items(conn, Some(since), None, &mut new_facts)?
             } else {
                 Vec::new()
             };
@@ -4547,5 +4558,821 @@ mod tests {
             !std::sync::Arc::ptr_eq(&cache_after, &cache_edit),
             "catalog edit must refresh evidence cache"
         );
+    }
+
+    fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
+        let queries: &[(&str, &str)] = &[
+            (
+                "artist",
+                "SELECT id, coalesce(display_name,''), coalesce(display_sort_name,''),
+                        coalesce(match_name,'')
+                 FROM artist ORDER BY id",
+            ),
+            (
+                "artist_key",
+                "SELECT key_kind, key_value, artist_id, coalesce(normalizer_version, -1)
+                 FROM artist_key ORDER BY key_kind, key_value, artist_id",
+            ),
+            (
+                "recording",
+                "SELECT id, coalesce(display_title,''), coalesce(display_artist_credit_id, -1)
+                 FROM recording ORDER BY id",
+            ),
+            (
+                "release_group",
+                "SELECT id, coalesce(display_primary_type,''), display_secondary_types_json,
+                        coalesce(display_first_date,''), coalesce(display_first_year, -1),
+                        coalesce(display_release_id, -1), coalesce(presentation,'')
+                 FROM release_group ORDER BY id",
+            ),
+            (
+                "release",
+                "SELECT id, release_group_id, coalesce(display_title,''),
+                        coalesce(display_artist_credit_id, -1), coalesce(display_date,''),
+                        coalesce(display_year, -1), coalesce(display_picture_id, -1)
+                 FROM release ORDER BY id",
+            ),
+            (
+                "track_appearance",
+                "SELECT id, recording_id, coalesce(release_id, -1), coalesce(display_title,''),
+                        coalesce(display_artist_credit_id, -1), coalesce(display_disc_number, -1),
+                        coalesce(display_track_number, -1), coalesce(display_duration_ms, -1),
+                        coalesce(display_added_at_ms, -1)
+                 FROM track_appearance ORDER BY id",
+            ),
+            (
+                "assignment",
+                "SELECT a.source_item_id, a.recording_id, coalesce(a.appearance_id, -1),
+                        d.method, d.needs_review
+                 FROM assignment a JOIN identity_decision d ON d.id = a.decision_id
+                 WHERE a.superseded_at_ms IS NULL
+                 ORDER BY a.source_item_id",
+            ),
+            (
+                "entity_successor",
+                "SELECT entity_id, successor_id FROM entity_successor ORDER BY entity_id",
+            ),
+            (
+                "search_text",
+                "SELECT rowid, coalesce(title,''), coalesce(artist,''), coalesce(album,'')
+                 FROM search_text ORDER BY rowid",
+            ),
+        ];
+        store
+            .read(|conn| {
+                let mut out = Vec::with_capacity(queries.len());
+                for &(name, sql) in queries {
+                    let mut stmt = conn.prepare(sql)?;
+                    let cols = stmt.column_count();
+                    let rows = stmt
+                        .query_map([], |r| {
+                            let mut parts = Vec::with_capacity(cols);
+                            for c in 0..cols {
+                                let v = match r.get_ref(c)? {
+                                    rusqlite::types::ValueRef::Null => String::new(),
+                                    rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+                                    rusqlite::types::ValueRef::Real(f) => f.to_string(),
+                                    rusqlite::types::ValueRef::Text(t) => {
+                                        String::from_utf8_lossy(t).into_owned()
+                                    }
+                                    rusqlite::types::ValueRef::Blob(b) => format!("{b:?}"),
+                                };
+                                parts.push(v);
+                            }
+                            Ok(parts.join("|"))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out.push((name.to_owned(), rows));
+                }
+                Ok(out)
+            })
+            .unwrap()
+    }
+
+    fn seed_disc_replies_for_invented(store: &crate::LibraryStore, pairs: usize) {
+        use std::collections::BTreeMap;
+
+        use ritornel_contract::DiscsParams;
+
+        type FolderKey = (i64, String);
+        type SnappedTrack = (i64, u32, u64);
+        type FolderRow = (i64, String, Vec<SnappedTrack>);
+        type FolderAccum = (bool, Vec<(i64, u64)>);
+
+        // Attach synthetic EAC rip logs to lossless 44.1 kHz single-disc folders
+        // (snapping their audio_asset durations to exact 40 ms = 3-sector CD frames)
+        // so `discs()` lays them out cleanly and `keep_replies()` generates real
+        // album/edition proposals.
+        let folder_tracks: Vec<FolderRow> = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT si.source_instance_id, si.provider_key, aa.id,
+                            aa.lossless, aa.sample_rate_hz, aa.channel_layout, aa.duration_ms
+                     FROM source_item si
+                     JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                     JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+                     WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
+                     ORDER BY si.source_instance_id, si.provider_key",
+                )?;
+                let mut by_folder: BTreeMap<FolderKey, FolderAccum> = BTreeMap::new();
+                for row in stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                    ))
+                })? {
+                    let (src, path, asset_id, lossless, rate, ch, dur_ms) = row?;
+                    let folder = super::folder_of(&path).to_owned();
+                    if folder.is_empty() {
+                        continue;
+                    }
+                    let entry = by_folder.entry((src, folder)).or_insert((true, Vec::new()));
+                    let ok = lossless
+                        && rate == Some(44_100)
+                        && ch.as_deref() == Some("stereo")
+                        && dur_ms.is_some_and(|d| d >= 4_000);
+                    if !ok {
+                        entry.0 = false;
+                        continue;
+                    }
+                    let snapped_ms = (dur_ms.unwrap() / 40) * 40;
+                    entry.1.push((asset_id, snapped_ms as u64));
+                }
+                Ok(by_folder
+                    .into_iter()
+                    .filter(|(_, (ok, tracks))| *ok && (3..=16).contains(&tracks.len()))
+                    .take(pairs * 2)
+                    .map(|((src, folder), (_, tracks))| {
+                        let rows = tracks
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (aid, ms))| (aid, (i + 1) as u32, ms))
+                            .collect();
+                        (src, folder, rows)
+                    })
+                    .collect())
+            })
+            .unwrap();
+        assert!(
+            folder_tracks.len() >= 4,
+            "expected lossless 44.1 kHz folders in invented library"
+        );
+        store
+            .write(req("test.seedSidecars"), move |write| {
+                let conn = write.connection();
+                let rev = write.rev();
+                for (src, folder, tracks) in folder_tracks {
+                    let mut text = String::from(
+                        "Exact Audio Copy V1.6\n\n     Track |   Start  |  Length  \
+                         | Start sector | End sector\n",
+                    );
+                    let mut start = 0u64;
+                    for (asset_id, n, ms) in tracks {
+                        conn.execute(
+                            "UPDATE audio_asset SET duration_ms = ?1 WHERE id = ?2",
+                            rusqlite::params![ms as i64, asset_id],
+                        )?;
+                        let len = ritornel_domain::layout::sectors(ms, 44_100, 2, true).unwrap();
+                        text.push_str(&format!(
+                            "        {n}  |  0:00.00 |  0:01.00 |    {start}    |   {}   \n",
+                            start + len - 1
+                        ));
+                        start += len;
+                    }
+                    let bytes = text.as_bytes();
+                    let hash = blake3::hash(bytes);
+                    let rel_path = format!("{folder}/rip.log");
+                    conn.execute(
+                        "INSERT INTO sidecar
+                           (source_instance_id, rel_path, size_bytes, mtime_ms,
+                            first_seen_at_ms, rev)
+                         VALUES (?1, ?2, ?3, 1000, 1000, ?4)",
+                        rusqlite::params![src, rel_path, bytes.len() as i64, rev],
+                    )?;
+                    let sidecar_id = conn.last_insert_rowid();
+                    conn.execute(
+                        "INSERT INTO sidecar_revision
+                           (sidecar_id, content_hash, content, observed_at_ms, rev)
+                         VALUES (?1, ?2, ?3, 1000, ?4)",
+                        rusqlite::params![sidecar_id, hash.as_bytes().as_slice(), bytes, rev],
+                    )?;
+                    let srev_id = conn.last_insert_rowid();
+                    conn.execute(
+                        "UPDATE sidecar SET current_revision_id = ?1 WHERE id = ?2",
+                        rusqlite::params![srev_id, sidecar_id],
+                    )?;
+                }
+                write.advance_catalog_revision();
+                write.changes_nothing_shown();
+                Ok(String::new())
+            })
+            .unwrap();
+        let _ = store.catch_up_catalog().unwrap();
+
+        let discs = store.discs(&DiscsParams::default()).unwrap().discs;
+        let single_discs: Vec<_> = discs
+            .into_iter()
+            .filter(|d| d.matched && !d.provisional && d.tracks >= 2 && !d.folder.is_empty())
+            .collect();
+        let mut replies = Vec::new();
+        for (pair_idx, chunk) in single_discs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(pairs)
+            .enumerate()
+        {
+            let rg_id = format!("00000000-0000-4000-8000-{:012x}", 0x1000 + pair_idx);
+            let rel_id = format!("00000000-0000-4000-8000-{:012x}", 0x2000 + pair_idx);
+            let art_id = format!("00000000-0000-4000-8000-{:012x}", 0x3000 + pair_idx);
+            let media_json = |pos: usize, disc: &ritornel_contract::Disc| {
+                let tracks: Vec<_> = (1..=disc.tracks)
+                    .map(|n| {
+                        serde_json::json!({
+                            "position": n,
+                            "number": n.to_string(),
+                            "title": format!("Paired Track {n}"),
+                            "length": 180_000,
+                            "recording": {
+                                "id": format!(
+                                    "00000000-0000-4000-8000-{:012x}",
+                                    0x4000 + pair_idx * 100 + pos * 40 + n as usize
+                                ),
+                                "title": format!("Paired Track {n}"),
+                                "length": 180_000
+                            }
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "position": pos,
+                    "format": "CD",
+                    "track-count": disc.tracks,
+                    "discs": [{
+                        "id": disc.disc_id,
+                        "sectors": 1000,
+                        "offsets": [150]
+                    }],
+                    "tracks": tracks
+                })
+            };
+            let media = vec![media_json(1, &chunk[0]), media_json(2, &chunk[1])];
+            let title = format!("Paired Deluxe {pair_idx}");
+            let artist = format!("Paired Artist {pair_idx}");
+            for disc in chunk {
+                let body = serde_json::json!({
+                    "id": disc.disc_id,
+                    "sectors": 1000,
+                    "offset-count": disc.tracks,
+                    "offsets": [150],
+                    "releases": [{
+                        "id": rel_id,
+                        "title": title,
+                        "status": "Official",
+                        "date": "2018-05-01",
+                        "country": "XE",
+                        "artist-credit": [{
+                            "name": artist,
+                            "joinphrase": "",
+                            "artist": {
+                                "id": art_id,
+                                "name": artist,
+                                "sort-name": artist
+                            }
+                        }],
+                        "release-group": {
+                            "id": rg_id,
+                            "title": title,
+                            "primary-type": "Album",
+                            "secondary-types": [],
+                            "first-release-date": "2018-05-01",
+                            "artist-credit": [{
+                                "name": artist,
+                                "joinphrase": "",
+                                "artist": {
+                                    "id": art_id,
+                                    "name": artist,
+                                    "sort-name": artist
+                                }
+                            }]
+                        },
+                        "media": media
+                    }]
+                });
+                replies.push(crate::KeptReply {
+                    key: disc.disc_id.clone(),
+                    status: 200,
+                    body: body.to_string(),
+                });
+            }
+        }
+        assert!(!replies.is_empty(), "expected invented discs for proposals");
+        store
+            .keep_replies(
+                req("lookup.keep"),
+                crate::Asked {
+                    catalogue: "musicbrainz",
+                    kind: "disc",
+                    includes: "artist-credits+release-groups+recordings",
+                },
+                replies,
+                vec![],
+                |_, _| String::new(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn invented_library_dirty_cluster_parity_across_varied_edits() {
+        use std::sync::Arc;
+
+        use ritornel_contract::{Choice, Confirmation, DeclineParams};
+        use ritornel_domain::resolve::Policy;
+
+        let scratch = crate::testing::Scratch::new();
+        let clock: Arc<dyn crate::Clock> = Arc::new(crate::SystemClock);
+        let entropy: Arc<dyn crate::Entropy> = Arc::new(crate::OsEntropy);
+        let servers = crate::ServerStore::open(
+            &scratch.path().join("server.db"),
+            Arc::clone(&clock),
+            Arc::clone(&entropy),
+        )
+        .unwrap();
+        let (identity, _) = servers.ensure_identity("parity-hub").unwrap();
+        let (store, _) = crate::LibraryStore::create(
+            &scratch.path().join("library.db"),
+            &identity,
+            req("library.create"),
+            |_| String::new(),
+            Arc::clone(&clock),
+            Arc::clone(&entropy),
+        )
+        .unwrap();
+        let invented = crate::invent::seed(
+            &store,
+            &servers,
+            &crate::invent::Plan {
+                albums: 160,
+                seed: 11,
+                root: scratch.path().join("root"),
+                now_ms: clock.now_ms(),
+                cover_sides: (8, 8),
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(invented.tracks > 1_500);
+        store.resolve(req("parity.hydrate")).unwrap();
+
+        // Collect live entity IDs and locate releases in the largest Graph B component.
+        let load_ids = |sql: &str| -> Vec<(i64, Id)> {
+            store
+                .read(|c| {
+                    let mut s = c.prepare(sql)?;
+                    Ok(
+                        s.query_map([], |r| Ok((r.get(0)?, Id::from_bytes(r.get(1)?))))?
+                            .collect::<Result<_, _>>()?,
+                    )
+                })
+                .unwrap()
+        };
+        let releases: Vec<(i64, Id, i64)> = store
+            .read(|c| {
+                let mut s = c.prepare(
+                    "SELECT rel.id, rel.public_id, min(a.source_item_id) FROM release rel
+                     JOIN track_appearance ta ON ta.release_id = rel.id
+                     JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
+                     LEFT JOIN entity_successor s ON s.entity_id = rel.id
+                     WHERE s.entity_id IS NULL
+                     GROUP BY rel.id, rel.public_id
+                     ORDER BY rel.id",
+                )?;
+                Ok(s.query_map([], |r| {
+                    Ok((r.get(0)?, Id::from_bytes(r.get(1)?), r.get(2)?))
+                })?
+                .collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        let groups = load_ids(
+            "SELECT DISTINCT rg.id, rg.public_id FROM release_group rg
+             JOIN release rel ON rel.release_group_id = rg.id
+             LEFT JOIN entity_successor s ON s.entity_id = rg.id
+             WHERE s.entity_id IS NULL ORDER BY rg.id LIMIT 60",
+        );
+        let recordings = load_ids(
+            "SELECT DISTINCT r.id, r.public_id FROM recording r
+             JOIN assignment a ON a.recording_id = r.id AND a.superseded_at_ms IS NULL
+             LEFT JOIN entity_successor s ON s.entity_id = r.id
+             WHERE s.entity_id IS NULL ORDER BY r.id LIMIT 50",
+        );
+        let appearances = load_ids(
+            "SELECT DISTINCT ta.id, ta.public_id FROM track_appearance ta
+             JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
+             LEFT JOIN entity_successor s ON s.entity_id = ta.id
+             WHERE s.entity_id IS NULL ORDER BY ta.id LIMIT 40",
+        );
+        let artists = load_ids(
+            "SELECT id, public_id FROM artist
+             WHERE id NOT IN (SELECT entity_id FROM entity_successor)
+             ORDER BY id LIMIT 30",
+        );
+
+        let policy = Policy::current();
+        let mut by_size: Vec<(usize, Id)> = store
+            .resolver()
+            .with_resident(|res| {
+                Ok(releases
+                    .iter()
+                    .map(|&(_, pid, item_raw)| {
+                        let slice = res.index.slice_for_simulation(
+                            &res.library,
+                            &policy,
+                            &[ritornel_domain::key::SourceItemKey::from_raw(item_raw)],
+                            &[],
+                            &[],
+                        );
+                        (slice.scope.items.len(), pid)
+                    })
+                    .collect())
+            })
+            .unwrap();
+        by_size.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let largest_comp_size = by_size[0].0;
+        assert!(largest_comp_size > 20, "expected a multi-album component");
+        let large_releases: Vec<Id> = by_size.iter().take(10).map(|(_, id)| *id).collect();
+        let small_releases: Vec<Id> = by_size.iter().rev().take(120).map(|(_, id)| *id).collect();
+
+        seed_disc_replies_for_invented(&store, 24);
+
+        let mut total_edits = 0usize;
+        let mut incremental_edits = 0usize;
+        let mut max_dirty_items = 0usize;
+        let mut record_pass = |store: &crate::LibraryStore| {
+            let (was_full, items, _) = store.last_catalog_pass_stats();
+            total_edits += 1;
+            if was_full == Some(false) {
+                incremental_edits += 1;
+            }
+            max_dirty_items = max_dirty_items.max(items);
+        };
+
+        // 1. Metadata edits across releases (including largest component + album-title moves).
+        let mut active_edits: Vec<(Kind, Id, &'static str)> = Vec::new();
+        for (i, &rel) in large_releases.iter().enumerate() {
+            let out = store
+                .set_metadata_edit(
+                    req("edit.set"),
+                    Kind::Release,
+                    rel,
+                    "album",
+                    &format!("Large Component Album {i}"),
+                )
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+            active_edits.push((Kind::Release, rel, "album"));
+        }
+        for (i, &rel) in small_releases.iter().take(60).enumerate() {
+            let title = if i % 6 == 0 {
+                // Deliberate title collision across releases to test regrouping/album moves.
+                format!("Shared Move Title {}", i / 12)
+            } else {
+                format!("Edited Release {i}")
+            };
+            let out = store
+                .set_metadata_edit(req("edit.set"), Kind::Release, rel, "album", &title)
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+            active_edits.push((Kind::Release, rel, "album"));
+
+            if i % 3 == 0 {
+                let year = format!("{}", 2000 + (i % 24));
+                let out = store
+                    .set_metadata_edit(req("edit.set"), Kind::Release, rel, "date", &year)
+                    .unwrap();
+                assert!(out.projected);
+                record_pass(&store);
+                active_edits.push((Kind::Release, rel, "date"));
+            }
+        }
+
+        // 2. Group, recording, track appearance, and artist metadata edits.
+        let types = ["album", "ep", "single", "broadcast", "other"];
+        for (i, &(_, gid)) in groups.iter().take(25).enumerate() {
+            let out = store
+                .set_metadata_edit(
+                    req("edit.set"),
+                    Kind::ReleaseGroup,
+                    gid,
+                    "primary_type",
+                    types[i % types.len()],
+                )
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+            active_edits.push((Kind::ReleaseGroup, gid, "primary_type"));
+        }
+        for (i, &(_, rid)) in recordings.iter().take(25).enumerate() {
+            let out = store
+                .set_metadata_edit(
+                    req("edit.set"),
+                    Kind::Recording,
+                    rid,
+                    "title",
+                    &format!("Edited Recording {i}"),
+                )
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+            active_edits.push((Kind::Recording, rid, "title"));
+        }
+        for (i, &(_, tid)) in appearances.iter().take(20).enumerate() {
+            let out = store
+                .set_metadata_edit(
+                    req("edit.set"),
+                    Kind::TrackAppearance,
+                    tid,
+                    "title",
+                    &format!("Edited Track {i}"),
+                )
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+            active_edits.push((Kind::TrackAppearance, tid, "title"));
+        }
+        for (i, &(_, aid)) in artists.iter().take(15).enumerate() {
+            let out = store
+                .set_metadata_edit(
+                    req("edit.set"),
+                    Kind::Artist,
+                    aid,
+                    "name",
+                    &format!("Edited Artist {i}"),
+                )
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+            active_edits.push((Kind::Artist, aid, "name"));
+        }
+
+        // 3. Interleaved listen-only write must preserve EvidenceCache.
+        let (rev_before, cache_before) = store.resolver().evidence().unwrap();
+        store
+            .write(req("listen.record"), |w| {
+                w.mark_non_catalog();
+                w.changes_nothing_shown();
+                Ok(String::new())
+            })
+            .unwrap();
+        let (rev_after, cache_after) = store.resolver().evidence().unwrap();
+        assert!(rev_after > rev_before);
+        assert!(Arc::ptr_eq(&cache_before, &cache_after));
+
+        // 4. Preview, confirm, decline, keep-apart, and undo cycles.
+        let mut confirmed_answers: Vec<Id> = Vec::new();
+        for _ in 0..16 {
+            let list = store.proposals().unwrap();
+            let chosen = list
+                .proposals
+                .iter()
+                .find(|p| p.kind == "album")
+                .or_else(|| list.proposals.first());
+            let Some(prop) = chosen else {
+                break;
+            };
+            let Some(cand) = prop.candidates.first() else {
+                break;
+            };
+            if store
+                .preview(&[Choice {
+                    proposal_id: prop.proposal_id,
+                    release_group: Some(cand.release_group.clone()),
+                    release: cand.release.clone(),
+                }])
+                .is_err()
+            {
+                break;
+            }
+            let answers_slot = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let capture = Arc::clone(&answers_slot);
+            let out = store
+                .confirm(
+                    req("corrections.confirm"),
+                    vec![Confirmation {
+                        proposal_id: prop.proposal_id,
+                        release_group: cand.release_group.clone(),
+                        release: cand.release.clone(),
+                        fingerprint: prop.fingerprint.clone(),
+                    }],
+                    move |_, pairs, _| {
+                        *capture.lock().unwrap() = pairs.into_iter().map(|(_, a)| a).collect();
+                        String::new()
+                    },
+                )
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+            confirmed_answers.extend(answers_slot.lock().unwrap().iter().copied());
+        }
+        assert!(
+            confirmed_answers.len() >= 8,
+            "expected >= 8 confirmed proposals, got {}",
+            confirmed_answers.len()
+        );
+
+        // Decline several remaining proposals.
+        let mut declines = 0usize;
+        for d in 0..6u8 {
+            let list = store.proposals().unwrap();
+            let Some(prop) = list.proposals.first() else {
+                break;
+            };
+            let Some(cand) = prop.candidates.first() else {
+                break;
+            };
+            let _ = store
+                .decline(
+                    req("corrections.decline"),
+                    DeclineParams {
+                        idempotency_key: Id::new_v7(clock.now_ms(), [d; 10]),
+                        proposal_id: prop.proposal_id,
+                        fingerprint: prop.fingerprint.clone(),
+                        release_group: Some(cand.release_group.clone()),
+                        release: cand.release.clone(),
+                        stop_asking: false,
+                    },
+                    |_, _, _| String::new(),
+                )
+                .unwrap();
+            let _ = store.catch_up_catalog().unwrap();
+            declines += 1;
+        }
+
+        // Keep-apart pairs of distinct live releases.
+        let mut keep_apart_answers: Vec<Id> = Vec::new();
+        let keep_pairs: Vec<Id> = small_releases.iter().skip(65).take(24).copied().collect();
+        for &[one, other] in keep_pairs.as_chunks::<2>().0 {
+            let ans_slot = Arc::new(std::sync::Mutex::new(None));
+            let capture = Arc::clone(&ans_slot);
+            let out = store
+                .keep_apart(
+                    req("corrections.keepApart"),
+                    vec![one, other],
+                    move |_, aid, _| {
+                        *capture.lock().unwrap() = Some(aid);
+                        String::new()
+                    },
+                )
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+            if let Some(aid) = *ans_slot.lock().unwrap() {
+                keep_apart_answers.push(aid);
+            }
+        }
+
+        // Preview-undo & undo half of the confirmed proposals and keep-aparts.
+        for &aid in confirmed_answers
+            .iter()
+            .step_by(2)
+            .chain(keep_apart_answers.iter().step_by(2))
+        {
+            if store.preview_undo(&[aid]).is_err() {
+                continue;
+            }
+            let out = store
+                .undo(req("corrections.undo"), vec![aid], |_, _, _| String::new())
+                .unwrap();
+            assert!(out.projected);
+            record_pass(&store);
+        }
+
+        // 5. Withdraw ~40 earlier metadata edits.
+        for &(kind, entity, field) in active_edits.iter().step_by(4) {
+            if let Some(out) = store
+                .withdraw_metadata_edit(req("edit.withdraw"), kind, entity, field)
+                .unwrap()
+            {
+                assert!(out.projected);
+                record_pass(&store);
+            }
+        }
+
+        // 6. Simulate 12 file retags / album moves via source_item_facts updates.
+        let retag_revs: Vec<(i64, i64)> = store
+            .read(|c| {
+                let mut s = c.prepare(
+                    "SELECT id, current_revision_id FROM source_item
+                     WHERE item_kind = 'file' AND retired_at_ms IS NULL
+                       AND current_revision_id IS NOT NULL
+                     ORDER BY id LIMIT 12",
+                )?;
+                Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        for (i, &(item_id, rev_id)) in retag_revs.iter().enumerate() {
+            store
+                .write(req("test.retagMove"), move |write| {
+                    let c = write.connection();
+                    let mut claims = super::claims_for_revision(c, rev_id)?;
+                    for claim in &mut claims {
+                        if !claim.identifier && claim.name == "album" {
+                            claim.value = format!("Moved Album {}", i / 3);
+                        }
+                    }
+                    let upsert = super::facts_upsert(rev_id, &claims)?;
+                    c.execute(
+                        "UPDATE source_item_facts
+                         SET claims_json = ?2, has_mbid = ?3,
+                             has_original_date_year = ?4, rev = ?5
+                         WHERE revision_id = ?1",
+                        rusqlite::params![
+                            rev_id,
+                            upsert.claims_json,
+                            i64::from(upsert.has_mbid),
+                            i64::from(upsert.has_original_date_year),
+                            write.rev(),
+                        ],
+                    )?;
+                    c.execute(
+                        "UPDATE source_item SET rev = ?1 WHERE id = ?2",
+                        rusqlite::params![write.rev(), item_id],
+                    )?;
+                    write.mark_items_only();
+                    write.advance_catalog_revision();
+                    write.changes_nothing_shown();
+                    Ok(String::new())
+                })
+                .unwrap();
+            let caught = store.catch_up_catalog().unwrap();
+            assert!(caught.projected);
+            record_pass(&store);
+        }
+
+        assert!(
+            total_edits + declines >= 200,
+            "expected >= 200 varied edits, ran {}",
+            total_edits + declines
+        );
+        assert!(
+            incremental_edits * 10 >= total_edits * 9,
+            "expected >= 90% incremental dirty-cluster passes: {incremental_edits}/{total_edits}"
+        );
+        assert!(
+            max_dirty_items >= largest_comp_size,
+            "expected large component touched: max={max_dirty_items}, largest={largest_comp_size}"
+        );
+
+        // 7. Strict 100% parity check against a fresh full resolve.
+        let (library, shown) = store.load().unwrap();
+        let fresh = ritornel_domain::resolve(&library, &policy);
+        let live_total = library.items.iter().filter(|i| !i.retired).count();
+        let live_matching = library
+            .items
+            .iter()
+            .zip(&fresh.items)
+            .filter(|(item, _)| !item.retired)
+            .filter(|(item, out)| {
+                !out.changed
+                    && item.current.map(|c| c.recording) == out.recording.and_then(|r| r.row())
+                    && item.current.and_then(|c| c.appearance)
+                        == out.appearance.and_then(|r| r.row())
+            })
+            .count();
+        assert_eq!(
+            live_matching, live_total,
+            "dirty-cluster item parity mismatch: {live_matching}/{live_total}"
+        );
+        let diff_plan = super::Plan::new(fresh, &library, &shown, policy.version);
+        assert!(
+            diff_plan.is_empty(),
+            "dirty-cluster projected catalog diverged from fresh full resolve"
+        );
+
+        // 8. Full display rebuild must produce bit-for-bit identical catalog tables + clean DB.
+        let before_rebuild = projected_catalog_dump(&store);
+        store.rebuild_display(req("parity.rebuild")).unwrap();
+        let after_rebuild = projected_catalog_dump(&store);
+        assert_eq!(
+            before_rebuild, after_rebuild,
+            "projected SQL tables differed after full rebuild_display"
+        );
+        let (integrity, fk_errors): (String, usize) = store
+            .read(|c| {
+                let integrity: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+                let mut fk = c.prepare("PRAGMA foreign_key_check")?;
+                let fk_count = fk.query_map([], |_| Ok(()))?.count();
+                Ok((integrity, fk_count))
+            })
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        assert_eq!(fk_errors, 0);
     }
 }
