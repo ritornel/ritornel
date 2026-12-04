@@ -1,5 +1,16 @@
 # cargo-nextest, which `mise run test` runs. CI uses the `ci` profile.
 
+# Start the longest-running cases first so slow tests overlap with the rest of
+# each run or shard rather than forming a serial tail at the end. Keep filters
+# free of `package(...)` predicates because `apps/desktop` shares this config.
+[[profile.default.overrides]]
+filter = 'test(=playback::tests::no_schedule_of_play_commands_and_ticks_parts_the_player_from_the_output_or_a_listen_from_it) | test(=playback::audio::tests::an_album_played_through_the_real_pipeline_is_its_samples_and_each_listen_begins_as_the_last_ended) | test(=artist::tests::a_shelf_fills_each_row_at_every_width) | test(/^backup::tests::/)'
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'kind(test)'
+priority = 50
+
 [profile.ci]
 # Every test runs, whatever fails first, and the summary lists those that
 # took over ten seconds, so a run says where its time went. A test still
