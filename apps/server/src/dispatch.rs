@@ -304,7 +304,7 @@ pub(crate) struct Core {
     rotating: Mutex<()>,
     /// Held by a lookup from its receipt's check to its commit, so that no
     /// two lookups ask the same thing at once.
-    lookup: Mutex<()>,
+    lookup: tokio::sync::Mutex<()>,
     /// Held by a yes, an undo or a keep-apart from its check that no scan
     /// runs to the end of its write, and by the job worker while it claims
     /// a job, so that no scan is claimed between the two.
@@ -491,7 +491,7 @@ impl Core {
             lastfm: std::sync::OnceLock::new(),
             staging,
             catalogue: std::sync::OnceLock::new(),
-            lookup: Mutex::new(()),
+            lookup: tokio::sync::Mutex::new(()),
             answering: Mutex::new(()),
             watch: std::sync::OnceLock::new(),
             backups: std::sync::OnceLock::new(),
@@ -529,6 +529,7 @@ impl Core {
     }
 
     /// The runtime the server runs on.
+    #[cfg(any(feature = "portable-sync", feature = "lastfm"))]
     pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
     }
@@ -1240,27 +1241,28 @@ impl Core {
 
     /// Answers one decoded request asynchronously.
     ///
-    /// Session-mutating Last.fm calls run natively async so they wait on
-    /// Last.fm HTTP and the scrobbler's turn lock without occupying a blocking
-    /// pool thread; every other method runs on Tokio's blocking pool via
-    /// [`Self::dispatch_request`].
+    /// Outbound HTTP and session-turn methods (`corrections.lookup` and the
+    /// session-mutating Last.fm calls) run natively async so they wait on
+    /// network I/O, DNS resolution, and the scrobbler's turn lock without
+    /// occupying a blocking pool thread; every other method runs on Tokio's
+    /// blocking pool via [`Self::dispatch_request`].
     pub(crate) async fn dispatch_request_async(
         core: Arc<Core>,
         session: Arc<Session>,
         request: Request,
     ) -> Frame {
-        #[cfg(feature = "lastfm")]
         if matches!(
             MethodId::from_name(&request.method),
             Some(
-                MethodId::LastfmSignInStart
+                MethodId::CorrectionsLookup
+                    | MethodId::LastfmSignInStart
                     | MethodId::LastfmSignInFinish
                     | MethodId::LastfmSignOut
                     | MethodId::LastfmSetScrobbling
             )
         ) {
             let outcome = core
-                .dispatch_lastfm_async(&session, &request.method, request.params)
+                .dispatch_async_method(&session, &request.method, request.params)
                 .await;
             return Self::finish_request(&session, request.id, outcome);
         }
@@ -1275,6 +1277,21 @@ impl Core {
                     "the server is stopping",
                 )),
             }),
+        }
+    }
+
+    /// Runs a short blocking store/disk closure off async workers, propagating
+    /// any panic so the transport ends the caller's session as required.
+    pub(super) async fn blocking_rpc<T: Send + 'static>(
+        work: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
+    ) -> Result<T, RpcError> {
+        match tokio::task::spawn_blocking(work).await {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(_) => Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the server is stopping",
+            )),
         }
     }
 
@@ -1294,23 +1311,39 @@ impl Core {
         })
     }
 
-    #[cfg(feature = "lastfm")]
-    async fn dispatch_lastfm_async(
+    async fn dispatch_async_method(
         self: &Arc<Core>,
-        session: &Session,
+        session: &Arc<Session>,
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
         let method_id = self.check_call(session, method, params.as_ref())?;
-        if self.uplink().is_some()
-            && let OnSatellite::Refused(what) = method_id.info().on_satellite
-        {
-            return Err(
-                RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
-                    .with_detail("reason", "on_the_hub"),
-            );
+        if let Some(uplink) = self.uplink() {
+            match method_id.info().on_satellite {
+                OnSatellite::Local => {}
+                OnSatellite::Forward => {
+                    let (core, session, method) =
+                        (Arc::clone(self), Arc::clone(session), method.to_owned());
+                    return Self::blocking_rpc(move || {
+                        core.forward_session(&uplink, &session, &method, params)
+                    })
+                    .await;
+                }
+                OnSatellite::Refused(what) => {
+                    return Err(
+                        RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
+                            .with_detail("reason", "on_the_hub"),
+                    );
+                }
+            }
         }
         match method_id {
+            MethodId::CorrectionsLookup => {
+                run_async::<methods::CorrectionsLookup, _>(params, |params| {
+                    self.corrections_lookup_async(session, params)
+                })
+                .await
+            }
             MethodId::LastfmSignInStart => {
                 run_async::<methods::LastfmSignInStart, _>(params, |_| {
                     self.lastfm_sign_in_start_async()
@@ -1337,7 +1370,7 @@ impl Core {
             }
             _ => Err(RpcError::new(
                 ErrorCode::Internal,
-                "unexpected async Last.fm dispatch",
+                "unexpected async method dispatch",
             )),
         }
     }
@@ -1524,9 +1557,14 @@ impl Core {
         match method_id {
             // Calls that do not acquire the stores lock (network/disk walks,
             // session subscriptions, or cross-player coordination).
-            MethodId::CorrectionsLookup => run::<methods::CorrectionsLookup>(params, |params| {
-                self.corrections_lookup(session, &params)
-            }),
+            MethodId::CorrectionsLookup
+            | MethodId::LastfmSignInStart
+            | MethodId::LastfmSignInFinish
+            | MethodId::LastfmSignOut
+            | MethodId::LastfmSetScrobbling => Err(RpcError::new(
+                ErrorCode::Internal,
+                "async RPC method requires dispatch_request_async",
+            )),
             MethodId::LinkHandoff => Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "only the verified hub can hand off a queue",
@@ -2010,39 +2048,11 @@ impl Core {
                     self.lastfm_status(stores)
                 })
             }
-            #[cfg(not(feature = "lastfm"))]
-            MethodId::LastfmSignInStart => {
-                run::<methods::LastfmSignInStart>(params, |_| self.lastfm_sign_in_start())
-            }
-            #[cfg(not(feature = "lastfm"))]
-            MethodId::LastfmSignInFinish => run::<methods::LastfmSignInFinish>(params, |params| {
-                self.lastfm_sign_in_finish(session, &params)
-            }),
-            #[cfg(not(feature = "lastfm"))]
-            MethodId::LastfmSignOut => {
-                self.run_stored::<methods::LastfmSignOut>(external, params, |stores, params| {
-                    self.lastfm_sign_out(stores, &params)
-                })
-            }
-            #[cfg(feature = "lastfm")]
-            MethodId::LastfmSignInStart
-            | MethodId::LastfmSignInFinish
-            | MethodId::LastfmSignOut
-            | MethodId::LastfmSetScrobbling => Err(RpcError::new(
-                ErrorCode::Internal,
-                "Last.fm session call requires async dispatch",
-            )),
             MethodId::LastfmSync => {
                 self.run_stored::<methods::LastfmSync>(external, params, |stores, params| {
                     self.lastfm_sync(stores, session, &params, show_paths)
                 })
             }
-            #[cfg(not(feature = "lastfm"))]
-            MethodId::LastfmSetScrobbling => self.run_stored::<methods::LastfmSetScrobbling>(
-                external,
-                params,
-                |stores, params| self.lastfm_set_scrobbling(stores, &params),
-            ),
             MethodId::ImportsStage => {
                 self.run_stored::<methods::ImportsStage>(external, params, |stores, params| {
                     self.imports_stage(stores, &params)
@@ -2556,7 +2566,6 @@ fn run<M: Method>(
     })
 }
 
-#[cfg(feature = "lastfm")]
 async fn run_async<M: Method, Fut>(
     params: Option<Value>,
     handler: impl FnOnce(M::Params) -> Fut,

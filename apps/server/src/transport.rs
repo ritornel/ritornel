@@ -172,12 +172,13 @@ async fn exchange_with<W, F>(
         server_permits,
         move |core, session, request| {
             let answer = answer.clone();
+            let id = request.id.clone();
             async move {
                 match tokio::task::spawn_blocking(move || answer(&core, &session, request)).await {
                     Ok(reply) => reply,
                     Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
                     Err(_) => Frame::Response(Response {
-                        id: None,
+                        id: Some(id),
                         outcome: Err(RpcError::new(
                             ErrorCode::Unavailable,
                             "the server is stopping",

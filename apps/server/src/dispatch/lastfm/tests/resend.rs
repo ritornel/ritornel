@@ -111,15 +111,8 @@ fn counts(hub: &Hub) -> Vec<(String, i64)> {
 }
 
 async fn scrobble(hub: &Hub) {
-    let lastfm = hub.core.lastfm().unwrap();
     let store = CoreScrobbleStore(Arc::clone(&hub.core));
-    scrobble_once(
-        lastfm,
-        &store,
-        lastfm.client().ok(),
-        &AtomicBool::new(false),
-    )
-    .await;
+    scrobble_once(hub.core.lastfm().unwrap(), &store, &AtomicBool::new(false)).await;
 }
 
 /// A hub with one play that was lost on its way, and when it began.

@@ -531,7 +531,7 @@ mod enabled {
             (!self.changing()).then_some(held)
         }
 
-        fn changing(&self) -> bool {
+        pub(crate) fn changing(&self) -> bool {
             self.changes.load(Ordering::SeqCst) > 0
         }
     }
@@ -945,7 +945,21 @@ mod enabled {
             keep(account).await?;
             info!(account = %name, "signed in to Last.fm");
             *state = SignIn::Done(name.clone());
+            drop(state);
+            self.clear_pending_sign_ins(Some(id));
             Ok(Some(name))
+        }
+
+        /// Removes unfinished (`Waiting` or `Approved`) sign-in entries so an
+        /// abandoned live session key cannot remain in memory or overwrite a
+        /// newer sign-in or sign-out.
+        pub(crate) fn clear_pending_sign_ins(&self, keep: Option<Id>) {
+            lock(&self.sign_ins).retain(|id, entry| {
+                keep == Some(*id)
+                    || entry
+                        .try_lock()
+                        .is_ok_and(|state| matches!(*state, SignIn::Done(_)))
+            });
         }
     }
 
@@ -1094,9 +1108,11 @@ mod enabled {
     /// leaves it claimed for the next run to carry on from the cursor.
     ///
     /// Performs synchronous SQLite I/O through `JobSink` and post-sync
-    /// matching, so callers must drive it from a dedicated blocking thread
-    /// (such as `ritornel-jobs` via `Handle::block_on`) and never spawn it
-    /// directly onto a Tokio async worker.
+    /// matching, so production callers must drive it from a dedicated blocking
+    /// thread (such as `ritornel-jobs` via `Handle::block_on`) and never spawn
+    /// it onto a shared Tokio async worker. Isolated unit tests may drive it
+    /// directly on a `#[tokio::test]` runtime when nothing else contends for
+    /// that worker.
     pub(crate) async fn run_sync(
         core: &Core,
         mut job: Job,
@@ -1406,7 +1422,6 @@ mod enabled {
     pub(crate) async fn scrobble_once(
         lastfm: &Lastfm,
         store: &impl ScrobbleStore,
-        client: Option<&impl ScrobbleClient>,
         stop: &AtomicBool,
     ) {
         // What was sent is recorded first, whatever has become of the
@@ -1415,7 +1430,7 @@ mod enabled {
         if !record_unsettled(&lastfm.state.unsettled, store).await {
             return;
         }
-        let Some(client) = client else {
+        let Ok(client) = lastfm.client() else {
             return;
         };
         let Some(session) = store.session().await else {
@@ -2373,7 +2388,7 @@ mod enabled {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn a_second_accounts_pause_does_not_clear_the_first_accounts_pause() {
+        async fn second_accounts_pause_does_not_clear_first_accounts_pause() {
             let state = ScrobbleState::default();
             let account_a = Id::from_bytes([7; 16]);
             let account_b = Id::from_bytes([8; 16]);
@@ -2502,7 +2517,7 @@ async fn scrobble(core: Arc<Core>, stop: Arc<AtomicBool>) {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        scrobble_once(lastfm, &store, lastfm.client().ok(), &stop).await;
+        scrobble_once(lastfm, &store, &stop).await;
         first = false;
         let notified = lastfm.wake.notified();
         tokio::pin!(notified);

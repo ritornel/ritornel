@@ -84,19 +84,24 @@ impl Core {
         })
     }
 
-    pub(super) fn lastfm_sign_in_start(&self) -> Result<SignInStarted, RpcError> {
+    pub(super) async fn lastfm_sign_in_start_async(
+        self: &std::sync::Arc<Self>,
+    ) -> Result<SignInStarted, RpcError> {
         Err(not_built())
     }
 
-    pub(super) fn lastfm_sign_in_finish(
-        &self,
+    pub(super) async fn lastfm_sign_in_finish_async(
+        self: &std::sync::Arc<Self>,
         _: &Session,
-        _: &SignInFinishParams,
+        _: SignInFinishParams,
     ) -> Result<SignInFinished, RpcError> {
         Err(not_built())
     }
 
-    pub(super) fn lastfm_sign_out(&self, _: &Stores, _: &KeyParams) -> Result<SignedOut, RpcError> {
+    pub(super) async fn lastfm_sign_out_async(
+        self: &std::sync::Arc<Self>,
+        _: KeyParams,
+    ) -> Result<SignedOut, RpcError> {
         Err(not_built())
     }
 
@@ -110,10 +115,9 @@ impl Core {
         Err(not_built())
     }
 
-    pub(super) fn lastfm_set_scrobbling(
-        &self,
-        _: &Stores,
-        _: &ScrobblingParams,
+    pub(super) async fn lastfm_set_scrobbling_async(
+        self: &std::sync::Arc<Self>,
+        _: ScrobblingParams,
     ) -> Result<ScrobblingSet, RpcError> {
         Err(not_built())
     }
@@ -454,7 +458,7 @@ mod enabled {
                 return Err(Self::stopping_error());
             }
             let core = std::sync::Arc::clone(self);
-            tokio::task::spawn_blocking(move || {
+            Self::blocking_rpc(move || {
                 if super::super::lock(&core.sessions).closed {
                     return Err(Self::stopping_error());
                 }
@@ -462,7 +466,6 @@ mod enabled {
                     .ok_or_else(Self::stopping_error)?
             })
             .await
-            .map_err(|_| Self::stopping_error())?
         }
 
         pub(in crate::dispatch) async fn lastfm_sign_in_start_async(
@@ -550,6 +553,7 @@ mod enabled {
                 && let Some(lastfm) = self.lastfm()
             {
                 lastfm.forget_now_playing();
+                lastfm.clear_pending_sign_ins(None);
             }
             drop(change);
             Ok(SignedOut {
@@ -593,7 +597,6 @@ mod enabled {
                 id: params.idempotency_key,
                 fingerprint: fingerprint::<LastfmSetScrobbling>(&params)?,
             };
-            let place = params.on.then(|| self.dir.place()).flatten();
             // Turned off, nothing more is sent once this answers. Sent again
             // after a newer change, a sign-out included, it changes nothing,
             // and answers with scrobbling as it is.
@@ -602,7 +605,11 @@ mod enabled {
                 None => None,
             };
             let (changed_now, was_on, scrobbling_since) = self
-                .blocking_stores(move |_, stores| {
+                .blocking_stores(move |core, stores| {
+                    // Computing `place` queries the host machine ID (which runs
+                    // `ioreg` on macOS) and resolves the data dir path, so it
+                    // stays on the blocking pool.
+                    let place = params.on.then(|| core.dir.place()).flatten();
                     let was_on = stores
                         .server()
                         .service_session(SERVICE)
@@ -1364,12 +1371,12 @@ mod tests {
                 .unwrap()
         });
         lastfm.leave_unsettled(left()).await;
-        crate::lastfm::scrobble_once(lastfm, &store, lastfm.client().ok(), &stop).await;
+        crate::lastfm::scrobble_once(lastfm, &store, &stop).await;
         assert_eq!(lastfm.unsettled_count().await, 0);
         // Signed out, the same.
         core.with_stores(|stores| stores.server().remove_service_session(SERVICE).unwrap());
         lastfm.leave_unsettled(left()).await;
-        crate::lastfm::scrobble_once(lastfm, &store, lastfm.client().ok(), &stop).await;
+        crate::lastfm::scrobble_once(lastfm, &store, &stop).await;
         assert_eq!(lastfm.unsettled_count().await, 0);
     }
 
@@ -1695,10 +1702,15 @@ mod tests {
                 let (core, cli) = (Arc::clone(&h.core), Arc::clone(&h.cli));
                 async move { call_async(&core, &cli, "lastfm.signOut", key(0x73)).await }
             });
-            // Let `signOut` reach `Turn::change().await`.
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
+            // Observe that `signOut` is actually waiting on `Turn::change()`
+            // before releasing the batch so the test proves contention.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !h.core.lastfm().unwrap().state().turn.changing() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("sign-out never reached Turn::change");
             // Now let the accepted batch settle on the single blocking thread.
             let _ = release_tx.send(());
             let (scrobbler_done, sign_out_done) =
@@ -1759,10 +1771,50 @@ mod tests {
             .unwrap();
         assert_eq!(done["account"], "someone");
         assert_eq!(get_session_calls(), 1);
+
+        // An abandoned `Waiting`/`Approved` sign-in is cleared once a newer
+        // sign-in or sign-out commits, so stale entries cannot linger or
+        // overwrite a newer session.
+        let stale_before_new = call_async(&core, &cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
+        let newer = call_async(&core, &cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
+        fake.approve_after(0);
+        let mut finish_newer = key(0x86);
+        finish_newer["signIn"] = newer["signIn"].clone();
+        // Reset fake token consumption so the newer sign-in can complete.
+        fake.consume_token_once();
+        assert_eq!(
+            call_async(&core, &cli, "lastfm.signInFinish", finish_newer)
+                .await
+                .unwrap()["account"],
+            "someone"
+        );
+        let mut replay_abandoned = key(0x87);
+        replay_abandoned["signIn"] = stale_before_new["signIn"].clone();
+        assert_eq!(
+            call_async(&core, &cli, "lastfm.signInFinish", replay_abandoned).await,
+            Err(ErrorCode::NotFound)
+        );
+
+        let abandoned = call_async(&core, &cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
+        call_async(&core, &cli, "lastfm.signOut", key(0x84))
+            .await
+            .unwrap();
+        let mut stale = key(0x85);
+        stale["signIn"] = abandoned["signIn"].clone();
+        assert_eq!(
+            call_async(&core, &cli, "lastfm.signInFinish", stale).await,
+            Err(ErrorCode::NotFound)
+        );
     }
 
     #[tokio::test]
-    async fn a_sync_network_error_during_shutdown_or_cancellation_does_not_mark_failed() {
+    async fn sync_network_error_during_shutdown_or_cancellation_does_not_mark_failed() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicBool, Ordering};

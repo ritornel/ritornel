@@ -1552,7 +1552,7 @@ mod running {
 }
 
 #[test]
-fn a_fast_off_on_watching_toggle_between_passes_rotates_epoch_and_discards_old_import() {
+fn fast_off_on_watching_toggle_between_passes_rotates_epoch_and_discards_old_import() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{WatchPass, run_pass};
@@ -1611,7 +1611,7 @@ fn a_fast_off_on_watching_toggle_between_passes_rotates_epoch_and_discards_old_i
 }
 
 #[test]
-fn a_queued_picture_import_does_not_start_after_watcher_stop() {
+fn queued_picture_import_does_not_start_after_watcher_stop() {
     use std::sync::atomic::AtomicU64;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
