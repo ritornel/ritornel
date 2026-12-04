@@ -1170,7 +1170,6 @@ mod tests {
                  INSERT INTO library_revision SELECT * FROM cur.library_revision;
                  INSERT INTO listener SELECT * FROM cur.listener;
                  INSERT INTO history_endpoint SELECT * FROM cur.history_endpoint;
-                 INSERT INTO metadata_source SELECT * FROM cur.metadata_source;
                  DETACH DATABASE cur;",
             )
             .unwrap();

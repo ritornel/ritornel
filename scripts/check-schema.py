@@ -57,6 +57,9 @@ CREATE_TRIGGER_RE = re.compile(
 )
 TABLE_CONSTRAINT_KEYWORDS = frozenset({"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"})
 VALID_ROLES = frozenset({"durable_immutable", "durable_mutable"})
+VALID_LIBRARY_ROLES = frozenset(
+    {"durable_immutable", "durable_mutable", "derived_catalog", "derived_history"}
+)
 VALID_LAYERS = frozenset({"evidence", "decision", "rebuildable", "bookkeeping"})
 
 
@@ -115,8 +118,10 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
     library_sql = root / "schema" / "library.sql"
     manifest_path = root / "schema" / "tables.toml"
 
+    lib_tables: dict[str, list[str]] = {}
+    lib_triggers: dict[str, set[str]] = {}
     if library_sql.exists():
-        lib_tables, _, _ = parse_sql_schema(library_sql.read_text(encoding="utf-8"))
+        lib_tables, lib_triggers, _ = parse_sql_schema(library_sql.read_text(encoding="utf-8"))
         for tbl, cols in sorted(lib_tables.items()):
             for col in cols:
                 if col.startswith("secret_"):
@@ -140,6 +145,44 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
     except tomllib.TOMLDecodeError as exc:
         errors.append(f"schema/tables.toml: invalid TOML: {exc}")
         return
+
+    if library_sql.exists():
+        lib_declared = manifest.get("library")
+        if not isinstance(lib_declared, dict):
+            errors.append("schema/tables.toml: missing [library.<table>] entries")
+        else:
+            actual_lib = {n for n in lib_tables if not n.startswith("search_text_")}
+            declared_lib = set(lib_declared)
+            for missing in sorted(actual_lib - declared_lib):
+                errors.append(f"schema/tables.toml: library.db table '{missing}' is not classified")
+            for extra in sorted(declared_lib - actual_lib):
+                errors.append(
+                    f"schema/tables.toml: [library.{extra}] does not exist in schema/library.sql"
+                )
+            for name in sorted(actual_lib & declared_lib):
+                entry = lib_declared[name]
+                if not isinstance(entry, dict):
+                    errors.append(f"schema/tables.toml: [library.{name}] must be a table")
+                    continue
+                role = entry.get("role")
+                layer = entry.get("layer")
+                if role not in VALID_LIBRARY_ROLES:
+                    errors.append(f"schema/tables.toml: [library.{name}] invalid role {role!r}")
+                if layer not in VALID_LAYERS:
+                    errors.append(f"schema/tables.toml: [library.{name}] invalid layer {layer!r}")
+                for bool_field in ("backup", "replica"):
+                    if not isinstance(entry.get(bool_field), bool):
+                        errors.append(
+                            f"schema/tables.toml: [library.{name}] missing bool '{bool_field}'"
+                        )
+                if role == "durable_immutable":
+                    trigs = lib_triggers.get(name, set())
+                    for req in (f"{name}_no_update", f"{name}_no_delete"):
+                        if req not in trigs:
+                            errors.append(
+                                f"schema/library.sql: durable_immutable table '{name}' "
+                                f"is missing trigger '{req}'"
+                            )
 
     declared = manifest.get("server")
     if not isinstance(declared, dict):

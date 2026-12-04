@@ -269,6 +269,7 @@ fn confirm(rig: &Rig, path: &str) {
                 "UPDATE assignment SET superseded_by_id = ?2 WHERE id = ?1",
                 (old, connection.last_insert_rowid()),
             )?;
+            write.advance_catalog_revision();
             Ok(String::new())
         })
         .unwrap();
@@ -1003,6 +1004,40 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
     );
 }
 
+fn write_revision_claims(
+    conn: &rusqlite::Connection,
+    rev_id: i64,
+    rev: i64,
+    claims: &[ritornel_domain::extract::Claim],
+) -> Result<(), Error> {
+    let has_mbid = claims
+        .iter()
+        .any(|c| c.identifier && c.name.starts_with("mb_"));
+    let has_original_date_year = claims
+        .iter()
+        .any(|c| !c.identifier && c.name == "original_date" && c.value.len() >= 4);
+    conn.execute(
+        "INSERT INTO source_item_facts
+           (revision_id, extractor_version, claims_json, has_mbid, has_original_date_year, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(revision_id) DO UPDATE SET
+           extractor_version = excluded.extractor_version,
+           claims_json = excluded.claims_json,
+           has_mbid = excluded.has_mbid,
+           has_original_date_year = excluded.has_original_date_year,
+           rev = excluded.rev",
+        (
+            rev_id,
+            ritornel_domain::EXTRACTOR_VERSION,
+            serde_json::to_string(claims)?,
+            i64::from(has_mbid),
+            i64::from(has_original_date_year),
+            rev,
+        ),
+    )?;
+    Ok(())
+}
+
 #[test]
 fn retagging_an_artists_name_and_mbid_keeps_the_old_artist_row_and_public_id() {
     let mut rig = Rig::new();
@@ -1029,16 +1064,24 @@ fn retagging_an_artists_name_and_mbid_keeps_the_old_artist_row_and_public_id() {
             },
             move |write| {
                 let c = write.connection();
-                c.execute(
-                    "UPDATE metadata_claim SET value = 'New Band' WHERE field IN ('artist', 'album_artist')",
-                    [],
-                )?;
-                c.execute(
-                    "UPDATE identifier_claim
-                     SET value = '99999999-8888-7777-6666-555555555555'
-                     WHERE namespace IN ('mb_artist', 'mb_album_artist')",
-                    [],
-                )?;
+                let rev_ids: Vec<i64> = c
+                    .prepare("SELECT current_revision_id FROM source_item WHERE current_revision_id IS NOT NULL")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                for rev_id in rev_ids {
+                    let mut claims = crate::resolver_task::claims_for_revision(c, rev_id)?;
+                    for claim in &mut claims {
+                        if !claim.identifier && matches!(claim.name.as_str(), "artist" | "album_artist") {
+                            claim.value = "New Band".to_owned();
+                        } else if claim.identifier
+                            && matches!(claim.name.as_str(), "mb_artist" | "mb_album_artist")
+                        {
+                            claim.value = "99999999-8888-7777-6666-555555555555".to_owned();
+                        }
+                    }
+                    write_revision_claims(c, rev_id, write.rev(), &claims)?;
+                }
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
@@ -1100,24 +1143,20 @@ fn a_tied_mbid_vote_on_one_credit_never_creates_a_new_artist_on_rescan() {
                     [copy_item],
                     |row| row.get(0),
                 )?;
-                let src_id: i64 = c.query_row(
-                    "SELECT id FROM metadata_source WHERE kind = 'file_tags'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                c.execute(
-                    "DELETE FROM identifier_claim
-                     WHERE source_item_id = ?1 AND namespace IN ('mb_artist', 'mb_album_artist')",
-                    [copy_item],
-                )?;
-                c.execute(
-                    "INSERT INTO identifier_claim
-                       (source_item_id, revision_id, extractor_version, scope, namespace, value,
-                        ordinal, metadata_source_id, rev)
-                     VALUES (?1, ?2, 1, 'artist', 'mb_artist',
-                             '00000000-0000-0000-0000-000000000001', 0, ?3, ?4)",
-                    (copy_item, rev_id, src_id, write.rev()),
-                )?;
+                let mut claims = crate::resolver_task::claims_for_revision(c, rev_id)?;
+                claims.retain(|cl| {
+                    !(cl.identifier && matches!(cl.name.as_str(), "mb_artist" | "mb_album_artist"))
+                });
+                claims.push(ritornel_domain::extract::Claim {
+                    identifier: true,
+                    scope: ritornel_domain::extract::Scope::Artist,
+                    name: "mb_artist".to_owned(),
+                    value: "00000000-0000-0000-0000-000000000001".to_owned(),
+                    ordinal: 0,
+                    source: ritornel_domain::extract::Source::FileTags,
+                });
+                write_revision_claims(c, rev_id, write.rev(), &claims)?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
@@ -1972,34 +2011,36 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                     [second],
                     |row| row.get(0),
                 )?;
-                let src_id: i64 = c.query_row(
-                    "SELECT id FROM metadata_source WHERE kind = 'file_tags'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let rel_mbid: String = c.query_row(
-                    "SELECT value FROM identifier_claim WHERE namespace = 'mb_release' LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )?;
-                c.execute(
-                    "DELETE FROM metadata_claim WHERE source_item_id = ?1 AND field = 'album'",
+                let first_rev: i64 = c.query_row(
+                    "SELECT current_revision_id FROM source_item WHERE id != ?1 LIMIT 1",
                     [second],
+                    |row| row.get(0),
                 )?;
-                c.execute(
-                    "INSERT INTO metadata_claim
-                       (source_item_id, revision_id, extractor_version, scope, field, value,
-                        ordinal, metadata_source_id, rev)
-                     VALUES (?1, ?2, 1, 'release', 'album', 'Tin Weather', 0, ?3, ?4)",
-                    (second, second_rev, src_id, write.rev()),
-                )?;
-                c.execute(
-                    "INSERT INTO identifier_claim
-                       (source_item_id, revision_id, extractor_version, scope, namespace, value,
-                        ordinal, metadata_source_id, rev)
-                     VALUES (?1, ?2, 1, 'release', 'mb_release', ?3, 0, ?4, ?5)",
-                    (second, second_rev, &rel_mbid, src_id, write.rev()),
-                )?;
+                let rel_mbid = crate::resolver_task::claims_for_revision(c, first_rev)?
+                    .into_iter()
+                    .find(|cl| cl.identifier && cl.name == "mb_release")
+                    .map(|cl| cl.value)
+                    .unwrap();
+                let mut claims = crate::resolver_task::claims_for_revision(c, second_rev)?;
+                claims.retain(|cl| !(!cl.identifier && cl.name == "album"));
+                claims.push(ritornel_domain::extract::Claim {
+                    identifier: false,
+                    scope: ritornel_domain::extract::Scope::Release,
+                    name: "album".to_owned(),
+                    value: "Tin Weather".to_owned(),
+                    ordinal: 0,
+                    source: ritornel_domain::extract::Source::FileTags,
+                });
+                claims.push(ritornel_domain::extract::Claim {
+                    identifier: true,
+                    scope: ritornel_domain::extract::Scope::Release,
+                    name: "mb_release".to_owned(),
+                    value: rel_mbid,
+                    ordinal: 0,
+                    source: ritornel_domain::extract::Source::FileTags,
+                });
+                write_revision_claims(c, second_rev, write.rev(), &claims)?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
@@ -2176,22 +2217,22 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
             },
             move |write| {
                 let c = write.connection();
-                let second: i64 = c.query_row(
-                    "SELECT id FROM source_item
+                let second_rev: i64 = c.query_row(
+                    "SELECT current_revision_id FROM source_item
                      WHERE provider_key = 'Moss Arcade/Tin Weather/03 Second Track.ogg'",
                     [],
                     |row| row.get(0),
                 )?;
-                c.execute(
-                    "UPDATE identifier_claim SET value = 'rel-split-l2'
-                     WHERE source_item_id = ?1 AND namespace = 'mb_release'",
-                    [second],
-                )?;
-                c.execute(
-                    "UPDATE metadata_claim SET value = 'Other Album'
-                     WHERE source_item_id = ?1 AND field = 'album'",
-                    [second],
-                )?;
+                let mut claims = crate::resolver_task::claims_for_revision(c, second_rev)?;
+                for cl in &mut claims {
+                    if cl.identifier && cl.name == "mb_release" {
+                        cl.value = "rel-split-l2".to_owned();
+                    } else if !cl.identifier && cl.name == "album" {
+                        cl.value = "Other Album".to_owned();
+                    }
+                }
+                write_revision_claims(c, second_rev, write.rev(), &claims)?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
@@ -2287,23 +2328,27 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                     [second],
                     |row| row.get(0),
                 )?;
-                let src_id: i64 = c.query_row(
-                    "SELECT id FROM metadata_source WHERE kind = 'file_tags'",
-                    [],
+                let first_rev: i64 = c.query_row(
+                    "SELECT current_revision_id FROM source_item WHERE id != ?1 LIMIT 1",
+                    [second],
                     |row| row.get(0),
                 )?;
-                let rg_mbid: String = c.query_row(
-                    "SELECT value FROM identifier_claim WHERE namespace = 'mb_release_group' LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )?;
-                c.execute(
-                    "INSERT INTO identifier_claim
-                       (source_item_id, revision_id, extractor_version, scope, namespace, value,
-                        ordinal, metadata_source_id, rev)
-                     VALUES (?1, ?2, 1, 'release_group', 'mb_release_group', ?3, 0, ?4, ?5)",
-                    (second, second_rev, &rg_mbid, src_id, write.rev()),
-                )?;
+                let rg_mbid = crate::resolver_task::claims_for_revision(c, first_rev)?
+                    .into_iter()
+                    .find(|cl| cl.identifier && cl.name == "mb_release_group")
+                    .map(|cl| cl.value)
+                    .unwrap();
+                let mut claims = crate::resolver_task::claims_for_revision(c, second_rev)?;
+                claims.push(ritornel_domain::extract::Claim {
+                    identifier: true,
+                    scope: ritornel_domain::extract::Scope::ReleaseGroup,
+                    name: "mb_release_group".to_owned(),
+                    value: rg_mbid,
+                    ordinal: 0,
+                    source: ritornel_domain::extract::Source::FileTags,
+                });
+                write_revision_claims(c, second_rev, write.rev(), &claims)?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
@@ -2400,34 +2445,28 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                     "UPDATE source_item SET current_revision_id = ?2, rev = ?3 WHERE id = ?1",
                     (copy, copy_rev2, write.rev()),
                 )?;
-                let src_id: i64 = c.query_row(
-                    "SELECT id FROM metadata_source WHERE kind = 'file_tags'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                c.execute(
-                    "DELETE FROM metadata_claim WHERE source_item_id IN (?1, ?2)",
-                    (flac, copy),
-                )?;
-                c.execute(
-                    "DELETE FROM identifier_claim WHERE source_item_id IN (?1, ?2)",
-                    (flac, copy),
-                )?;
-                for (item, rev_id, artist) in [(flac, flac_rev, "Ne$ta"), (copy, copy_rev2, "Nesta")]
-                {
-                    for (scope, field, value) in [
-                        ("recording", "title", "Glass Pier"),
-                        ("recording", "artist", artist),
-                    ] {
-                        c.execute(
-                            "INSERT INTO metadata_claim
-                               (source_item_id, revision_id, extractor_version, scope, field, value,
-                                ordinal, metadata_source_id, rev)
-                             VALUES (?1, ?2, 1, ?3, ?4, ?5, 0, ?6, ?7)",
-                            (item, rev_id, scope, field, value, src_id, write.rev()),
-                        )?;
-                    }
+                for (rev_id, artist) in [(flac_rev, "Ne$ta"), (copy_rev2, "Nesta")] {
+                    let claims = vec![
+                        ritornel_domain::extract::Claim {
+                            identifier: false,
+                            scope: ritornel_domain::extract::Scope::Recording,
+                            name: "title".to_owned(),
+                            value: "Glass Pier".to_owned(),
+                            ordinal: 0,
+                            source: ritornel_domain::extract::Source::FileTags,
+                        },
+                        ritornel_domain::extract::Claim {
+                            identifier: false,
+                            scope: ritornel_domain::extract::Scope::Recording,
+                            name: "artist".to_owned(),
+                            value: artist.to_owned(),
+                            ordinal: 0,
+                            source: ritornel_domain::extract::Source::FileTags,
+                        },
+                    ];
+                    write_revision_claims(c, rev_id, write.rev(), &claims)?;
                 }
+                write.advance_catalog_revision();
                 // Force a fresh binding decision on COPY so same_audio runs now.
                 c.execute(
                     "UPDATE assignment SET superseded_at_ms = 2, rev = ?2
@@ -2533,26 +2572,34 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                          WHERE source_item_id = ?1 AND superseded_at_ms IS NULL",
                         (item, write.rev()),
                     )?;
-                    let src_id: i64 = c.query_row(
-                        "SELECT id FROM metadata_source WHERE kind = 'file_tags'",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    c.execute("DELETE FROM metadata_claim WHERE source_item_id = ?1", [item])?;
-                    c.execute("DELETE FROM identifier_claim WHERE source_item_id = ?1", [item])?;
-                    for (field, value) in [
-                        ("title", "Harbour Fog"),
-                        ("artist", artist),
-                        ("duration_ms", "180000"),
-                    ] {
-                        c.execute(
-                            "INSERT INTO metadata_claim
-                               (source_item_id, revision_id, extractor_version, scope, field, value,
-                                ordinal, metadata_source_id, rev)
-                             VALUES (?1, ?2, 1, 'recording', ?3, ?4, 0, ?5, ?6)",
-                            (item, new_rev, field, value, src_id, write.rev()),
-                        )?;
-                    }
+                    let claims = vec![
+                        ritornel_domain::extract::Claim {
+                            identifier: false,
+                            scope: ritornel_domain::extract::Scope::Recording,
+                            name: "title".to_owned(),
+                            value: "Harbour Fog".to_owned(),
+                            ordinal: 0,
+                            source: ritornel_domain::extract::Source::FileTags,
+                        },
+                        ritornel_domain::extract::Claim {
+                            identifier: false,
+                            scope: ritornel_domain::extract::Scope::Recording,
+                            name: "artist".to_owned(),
+                            value: artist.to_owned(),
+                            ordinal: 0,
+                            source: ritornel_domain::extract::Source::FileTags,
+                        },
+                        ritornel_domain::extract::Claim {
+                            identifier: false,
+                            scope: ritornel_domain::extract::Scope::Recording,
+                            name: "duration_ms".to_owned(),
+                            value: "180000".to_owned(),
+                            ordinal: 0,
+                            source: ritornel_domain::extract::Source::FileTags,
+                        },
+                    ];
+                    write_revision_claims(c, new_rev, write.rev(), &claims)?;
+                    write.advance_catalog_revision();
                     let _ = rev_id;
                 }
                 c.execute(
@@ -3018,7 +3065,7 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
                     ),
                 )?;
                 let merge_cb = c.last_insert_rowid();
-                crate::resolve_store::resolve_in(write, |_| {})?;
+                write.advance_catalog_revision();
                 Ok(format!("{r_c}:{merge_cb}"))
             },
         )
@@ -3027,6 +3074,7 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
         .split_once(':')
         .map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))
         .unwrap();
+    rig.library.catch_up_catalog().unwrap();
 
     assert_eq!(
         rig.one(&format!(
@@ -3070,11 +3118,12 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
                         write.rev(),
                     ),
                 )?;
-                crate::resolve_store::resolve_in(write, |_| {})?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
         .unwrap();
+    rig.library.catch_up_catalog().unwrap();
     assert_eq!(
         rig.one(&format!(
             "SELECT count(*) FROM entity_successor WHERE entity_id = {r_c}"
@@ -3138,8 +3187,10 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
             "Renamed Song",
         )
         .unwrap();
-    assert!(edit_written.touched.contains(InvalidationSet::METADATA));
-    assert_eq!(history_rev(&rig), edit_written.revision);
+    assert!(edit_written.projected);
+    let last_commit = *commits.lock().unwrap().last().unwrap();
+    assert!(last_commit.touched.contains(InvalidationSet::METADATA));
+    assert_eq!(history_rev(&rig), last_commit.revision);
 
     // Check schema constraints on `curation_decision`.
     let decision_id: i64 = rig
@@ -3291,9 +3342,10 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
     );
     assert_eq!(history_rev(&rig), rebuilt.0.revision);
     let seen = commits.lock().unwrap();
+    assert!(seen.iter().any(|c| c.method == "edit.set"));
     assert!(
         seen.iter()
-            .any(|c| c.method == "edit.set" && c.touched.contains(InvalidationSet::METADATA))
+            .any(|c| c.method == "catalog.project" && c.touched.contains(InvalidationSet::METADATA))
     );
 }
 
@@ -3390,11 +3442,12 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
                         write.rev(),
                     ),
                 )?;
-                crate::resolve_store::resolve_in(write, |_| {})?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
         .unwrap();
+    rig.library.catch_up_catalog().unwrap();
     assert_eq!(
         rig.one(&format!(
             "SELECT current_recording_id FROM source_item WHERE id = {subject_id}"

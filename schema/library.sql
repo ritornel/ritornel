@@ -19,6 +19,7 @@
 --   0013_mtp_zune_sync  4be2faa3b9c1f8af4efb93e2e07378c2a0326483b5f98d3b93d4452eec086969
 --   0014_device_skip_choice  f824811452ddb57e76ac61bd134b6c3e7cb5153807917a128daa386ce1c7d539
 --   0015_member_anchored_identity_and_curation_decision  9ac0b66fef7b2b73f6e8126f5cb761f73503355119cd8d94e536f30bc8ceaa18
+--   0016_resolver_task_and_catalog_revisions  104c0b8ee24f6e3ab38934727a2476406cb3a40e1aae3e6bf3cf631c9a426ed7
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -42,7 +43,7 @@ CREATE TABLE library_meta (
   hub_epoch         INTEGER NOT NULL,                -- raised by every release and adopt
   rev               INTEGER NOT NULL,                -- the revision counter itself: this row changes in every write transaction
   created_at_ms     INTEGER NOT NULL
-, history_input_revision INTEGER NOT NULL DEFAULT 0) STRICT;
+, history_input_revision INTEGER NOT NULL DEFAULT 0, catalog_revision INTEGER NOT NULL DEFAULT 0, projected_catalog_revision INTEGER NOT NULL DEFAULT 0) STRICT;
 
 CREATE TABLE library_revision (
   rev                INTEGER PRIMARY KEY,
@@ -112,13 +113,6 @@ CREATE TABLE artist_picture (
 ) STRICT;
 
 CREATE INDEX artist_picture_picture ON artist_picture (picture_id);
-
-CREATE TABLE metadata_source (
-  id                INTEGER PRIMARY KEY,
-  kind              TEXT NOT NULL UNIQUE,   -- 'user', 'musicbrainz', 'beets', 'file_tags', 'device', 'inferred'
-  precedence        INTEGER NOT NULL,
-  rev               INTEGER NOT NULL
-) STRICT;
 
 CREATE TABLE library_root (
   id                INTEGER PRIMARY KEY,
@@ -192,36 +186,6 @@ BEFORE DELETE ON source_item_revision
 BEGIN
   SELECT RAISE(ABORT, 'source_item_revision is immutable');
 END;
-
-CREATE TABLE identifier_claim (
-  id                  INTEGER PRIMARY KEY,
-  source_item_id      INTEGER NOT NULL REFERENCES source_item(id),            -- the item that made the claim
-  revision_id         INTEGER NOT NULL,                                       -- the payload it was extracted from, one of that item's own
-  extractor_version   INTEGER NOT NULL,
-  scope               TEXT NOT NULL CHECK (scope IN ('recording', 'track_appearance', 'release', 'release_group', 'artist')),   -- the kind of entity described, never a pointer to one
-  namespace           TEXT NOT NULL,                                          -- 'mb_recording', 'mb_release', 'mb_release_group', 'mb_artist', 'isrc', 'acoustid', ...
-  value               TEXT NOT NULL,
-  ordinal             INTEGER NOT NULL DEFAULT 0,                             -- position among the values of a multi-valued tag
-  metadata_source_id  INTEGER NOT NULL REFERENCES metadata_source(id),
-  rev                 INTEGER NOT NULL,
-  FOREIGN KEY (source_item_id, revision_id) REFERENCES source_item_revision (source_item_id, id)
-) STRICT;
-
-CREATE INDEX identifier_claim_item ON identifier_claim (source_item_id, namespace);
-
-CREATE TABLE metadata_claim (
-  id                  INTEGER PRIMARY KEY,
-  source_item_id      INTEGER NOT NULL REFERENCES source_item(id),
-  revision_id         INTEGER NOT NULL,
-  extractor_version   INTEGER NOT NULL,
-  scope               TEXT NOT NULL CHECK (scope IN ('recording', 'track_appearance', 'release', 'release_group', 'artist')),
-  field               TEXT NOT NULL,                                          -- 'title', 'artist', 'album', 'disc_number', 'track_number', 'duration_ms', 'date', ...; on a release group 'primary_type', 'secondary_type' and 'original_date'
-  value               TEXT NOT NULL,                                          -- as claimed, unparsed
-  ordinal             INTEGER NOT NULL DEFAULT 0,
-  metadata_source_id  INTEGER NOT NULL REFERENCES metadata_source(id),        -- 'file_tags', or 'inferred' for file and folder names
-  rev                 INTEGER NOT NULL,
-  FOREIGN KEY (source_item_id, revision_id) REFERENCES source_item_revision (source_item_id, id)
-) STRICT;
 
 CREATE TABLE assignment (
   id                INTEGER PRIMARY KEY,
@@ -634,8 +598,6 @@ SELECT
 FROM play_event
 WHERE counts = 1 AND excluded = 0 AND event_at_utc_ms IS NOT NULL;
 
-CREATE INDEX metadata_claim_item ON metadata_claim (source_item_id, field);
-
 CREATE TABLE "observation_correction" (
   observation_id      INTEGER PRIMARY KEY REFERENCES history_observation(id),
   verb                TEXT NOT NULL CHECK (verb IN ('exclude', 'set_listener', 'split', 'join', 'set_clock_offset', 'set_recording', 'revoke')),
@@ -943,32 +905,6 @@ BEGIN
   SELECT RAISE(ABORT, 'sidecar_revision is immutable');
 END;
 
-CREATE TABLE evidence_disc (
-  id                    INTEGER PRIMARY KEY,
-  source_instance_id    INTEGER NOT NULL REFERENCES source_instance(id),
-  folder                TEXT NOT NULL,                  -- relative to the root; '' is the root
-  disc_id               TEXT NOT NULL CHECK (length(disc_id) = 28),
-  track_offsets_json    TEXT NOT NULL,                  -- the sector each track starts at, from the first track's, without the lead-in
-  lead_out              INTEGER NOT NULL,               -- the sector after the last track's audio
-  found_json            TEXT NOT NULL,                  -- each way it was found, in order: [{"method":"log","sidecarRevisionId":12}]
-  provisional           INTEGER NOT NULL CHECK (provisional IN (0, 1)),   -- a CUE sheet that disagrees with the CDDB ID it prints
-  whole_file            INTEGER NOT NULL CHECK (whole_file IN (0, 1)),    -- one file holds the whole disc
-  layout_version        INTEGER NOT NULL,
-  rev                   INTEGER NOT NULL,
-  UNIQUE (source_instance_id, folder, disc_id)
-) STRICT;
-
-CREATE TABLE evidence_disc_item (
-  id                    INTEGER PRIMARY KEY,
-  evidence_disc_id      INTEGER NOT NULL REFERENCES evidence_disc(id),
-  position              INTEGER NOT NULL CHECK (position >= 0),
-  source_item_id        INTEGER NOT NULL REFERENCES source_item(id),
-  rev                   INTEGER NOT NULL,
-  UNIQUE (evidence_disc_id, position)
-) STRICT;
-
-CREATE INDEX evidence_disc_item_item ON evidence_disc_item (source_item_id);
-
 CREATE TABLE lookup_response (
   id                INTEGER PRIMARY KEY,
   catalogue         TEXT NOT NULL,                  -- 'musicbrainz'
@@ -1003,77 +939,6 @@ WHEN EXISTS (SELECT 1 FROM lookup_response WHERE id = NEW.id)
 BEGIN
   SELECT RAISE(ABORT, 'lookup_response is immutable');
 END;
-
-CREATE TABLE evidence_claim (
-  id                    INTEGER PRIMARY KEY,
-  lookup_response_id    INTEGER NOT NULL REFERENCES lookup_response(id),
-  release_mbid          TEXT NOT NULL,                -- the release the fact is about
-  field                 TEXT NOT NULL,                -- such as 'mb_release_group', 'album_artist', 'disc_number'
-  value                 TEXT NOT NULL,
-  ordinal               INTEGER NOT NULL,             -- the position among a field's values, from 0
-  reader_version        INTEGER NOT NULL,
-  rev                   INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX evidence_claim_response ON evidence_claim (lookup_response_id);
-
-CREATE INDEX evidence_claim_release ON evidence_claim (release_mbid, field);
-
-CREATE TABLE proposal (
-  id                    INTEGER PRIMARY KEY,
-  public_id             BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  kind                  TEXT NOT NULL CHECK (kind IN ('album', 'edition')),
-  anchor_item_id        INTEGER NOT NULL REFERENCES source_item(id),
-  group_public_id       BLOB NOT NULL CHECK (length(group_public_id) = 16),   -- the proposal whose anchor is its group's
-  source_instance_id    INTEGER NOT NULL REFERENCES source_instance(id),
-  folder                TEXT NOT NULL,                                       -- relative to the root: the anchor's
-  fingerprint           TEXT NOT NULL,                                       -- a digest of all of it, which a yes names
-  proposer_version      INTEGER NOT NULL,
-  rev                   INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX proposal_group ON proposal (group_public_id);
-
-CREATE TABLE proposal_item (
-  id                INTEGER PRIMARY KEY,
-  proposal_id       INTEGER NOT NULL REFERENCES proposal(id),
-  source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
-  rev               INTEGER NOT NULL,
-  UNIQUE (proposal_id, source_item_id)
-) STRICT;
-
-CREATE INDEX proposal_item_item ON proposal_item (source_item_id);
-
-CREATE TABLE proposal_candidate (
-  id                    INTEGER PRIMARY KEY,
-  proposal_id           INTEGER NOT NULL REFERENCES proposal(id),
-  ordinal               INTEGER NOT NULL,              -- the likeliest first
-  release_group_mbid    TEXT NOT NULL,                 -- the album
-  release_mbid          TEXT,                          -- for an edition: the release
-  title                 TEXT,                          -- the album's, or for an edition the release's
-  artist                TEXT NOT NULL,
-  primary_type          TEXT,
-  first_date            TEXT,                          -- the album's first, or for an edition the release's
-  country               TEXT,                          -- for an edition: where the release came out
-  media                 INTEGER,                       -- for an edition: how many media the release has
-  releases              INTEGER NOT NULL,              -- how many of the replies' releases are of it
-  change                TEXT NOT NULL CHECK (change IN ('knows', 'gains', 'moves')),
-  values_json           TEXT NOT NULL,                 -- [{"item":12,"field":"disc_number","ordinal":0,"value":"2"}]
-  onto_json             TEXT NOT NULL,                 -- the files of the first disc a yes joins these onto: [14,15]
-  rev                   INTEGER NOT NULL,
-  CHECK (release_mbid IS NOT NULL OR (country IS NULL AND media IS NULL)),
-  UNIQUE (proposal_id, ordinal)
-) STRICT;
-
-CREATE TABLE proposal_evidence (
-  id                    INTEGER PRIMARY KEY,
-  proposal_id           INTEGER NOT NULL REFERENCES proposal(id),
-  role                  TEXT NOT NULL CHECK (role IN ('rests_on')),
-  disc_id               TEXT NOT NULL,
-  lookup_response_id    INTEGER NOT NULL REFERENCES lookup_response(id),   -- the reply, as it was current
-  rev                   INTEGER NOT NULL,
-  UNIQUE (proposal_id, role, disc_id, lookup_response_id)
-) STRICT;
 
 CREATE TABLE identity_decision (
   id                   INTEGER PRIMARY KEY,
@@ -2028,4 +1893,25 @@ CREATE TRIGGER identity_decision_no_update
 BEFORE UPDATE ON identity_decision
 BEGIN
   SELECT RAISE(ABORT, 'identity_decision is immutable');
+END;
+
+CREATE TABLE source_item_facts (
+  revision_id             INTEGER PRIMARY KEY REFERENCES source_item_revision(id),
+  extractor_version       INTEGER NOT NULL,
+  claims_json             TEXT NOT NULL CHECK (json_valid(claims_json)),
+  has_mbid                INTEGER NOT NULL CHECK (has_mbid IN (0, 1)),
+  has_original_date_year  INTEGER NOT NULL CHECK (has_original_date_year IN (0, 1)),
+  rev                     INTEGER NOT NULL
+) STRICT;
+
+CREATE TRIGGER schema_migration_no_update
+BEFORE UPDATE ON schema_migration
+BEGIN
+  SELECT RAISE(ABORT, 'schema_migration is immutable');
+END;
+
+CREATE TRIGGER schema_migration_no_delete
+BEFORE DELETE ON schema_migration
+BEGIN
+  SELECT RAISE(ABORT, 'schema_migration is immutable');
 END;

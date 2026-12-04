@@ -3602,6 +3602,8 @@ fn scrobble_keyed(
 }
 
 fn seed_metadata_claims(at: &Library) {
+    use ritornel_domain::extract::{Claim, EXTRACTOR_VERSION, Scope, Source};
+
     let tracks: Vec<(Id, &'static str)> = at
         .tracks
         .iter()
@@ -3617,30 +3619,54 @@ fn seed_metadata_claims(at: &Library) {
             },
             move |write| {
                 let c = write.connection();
-                let src_id: i64 = c.query_row(
-                    "SELECT id FROM metadata_source WHERE kind = 'file_tags'",
-                    [],
-                    |row| row.get(0),
-                )?;
                 for (source_item, title) in &tracks {
-                    let (item, rev_id): (i64, i64) = c.query_row(
-                        "SELECT id, current_revision_id FROM source_item WHERE public_id = ?1",
+                    let rev_id: i64 = c.query_row(
+                        "SELECT current_revision_id FROM source_item WHERE public_id = ?1",
                         [source_item.as_bytes().as_slice()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| row.get(0),
                     )?;
-                    for (scope, field, value) in [
-                        ("recording", "artist", "Moss Arcade"),
-                        ("recording", "title", *title),
-                        ("release", "album", "Tin Weather"),
-                    ] {
-                        c.execute(
-                            "INSERT INTO metadata_claim
-                               (source_item_id, revision_id, extractor_version, scope, field,
-                                value, ordinal, metadata_source_id, rev)
-                             VALUES (?1, ?2, 1, ?3, ?4, ?5, 0, ?6, ?7)",
-                            (item, rev_id, scope, field, value, src_id, write.rev()),
-                        )?;
-                    }
+                    let claims = vec![
+                        Claim {
+                            identifier: false,
+                            scope: Scope::Recording,
+                            name: "artist".to_owned(),
+                            value: "Moss Arcade".to_owned(),
+                            ordinal: 0,
+                            source: Source::FileTags,
+                        },
+                        Claim {
+                            identifier: false,
+                            scope: Scope::Recording,
+                            name: "title".to_owned(),
+                            value: (*title).to_owned(),
+                            ordinal: 0,
+                            source: Source::FileTags,
+                        },
+                        Claim {
+                            identifier: false,
+                            scope: Scope::Release,
+                            name: "album".to_owned(),
+                            value: "Tin Weather".to_owned(),
+                            ordinal: 0,
+                            source: Source::FileTags,
+                        },
+                    ];
+                    c.execute(
+                        "INSERT INTO source_item_facts
+                           (revision_id, extractor_version, claims_json, has_mbid,
+                            has_original_date_year, rev)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4)
+                         ON CONFLICT(revision_id) DO UPDATE SET
+                           extractor_version = excluded.extractor_version,
+                           claims_json = excluded.claims_json,
+                           rev = excluded.rev",
+                        (
+                            rev_id,
+                            EXTRACTOR_VERSION,
+                            serde_json::to_string(&claims)?,
+                            write.rev(),
+                        ),
+                    )?;
                 }
                 Ok(String::new())
             },

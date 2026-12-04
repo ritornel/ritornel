@@ -448,6 +448,17 @@ pub(crate) fn album_markers_of(album: &str) -> Vec<String> {
     found
 }
 
+/// Full and core title keys folded under `policy`, shared between recording
+/// resolution and Graph B dirty-cluster indexing.
+pub(crate) fn title_keys(title: &str, policy: &Policy) -> (String, String) {
+    let (full, core) = (normalize(title), policy.title_core(title));
+    if policy.fold_accents {
+        (fold_accents(&full), fold_accents(&core))
+    } else {
+        (full, core)
+    }
+}
+
 impl Ev {
     fn of(
         item: SourceItemKey,
@@ -466,7 +477,13 @@ impl Ev {
         let raw_artist = facts.artist_text();
         let norm_title = raw_title.as_deref().map(normalize);
         let norm_artist = raw_artist.as_deref().map(normalize);
-        let full = norm_title.clone().map(key);
+        let (full, core) = match raw_title.as_deref() {
+            Some(text) => {
+                let (f, c) = title_keys(text, policy);
+                (Some(f), Some(c))
+            }
+            None => (None, None),
+        };
         let artist = norm_artist.clone().map(key);
         let album_full = facts.album.as_deref().map(normalize).map(key);
         Self {
@@ -476,11 +493,7 @@ impl Ev {
             raw_artist,
             norm_title,
             norm_artist,
-            core: facts
-                .title
-                .as_deref()
-                .map(|text| policy.title_core(text))
-                .map(key),
+            core,
             artist,
             album_core: facts
                 .album

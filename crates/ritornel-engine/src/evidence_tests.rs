@@ -127,12 +127,7 @@ fn a_rip_log_beside_the_files_gives_the_disc_and_places_each_file() {
             .into_iter()
             .filter(|method| method != "sources.add" && method != "library.create")
             .collect::<Vec<_>>(),
-        [
-            "scan.step",
-            "scan.sidecars",
-            "scan.step",
-            "corrections.layouts"
-        ]
+        ["scan.step", "scan.sidecars", "scan.step"]
     );
 }
 
@@ -163,8 +158,8 @@ fn a_scan_that_finds_only_sidecars_moves_no_wall_and_a_quiet_rescan_writes_nothi
         1
     );
     assert_eq!(
-        rig.rows("SELECT method FROM library_revision ORDER BY rev DESC LIMIT 2"),
-        ["corrections.layouts", "scan.sidecars"]
+        rig.one("SELECT method FROM library_revision ORDER BY rev DESC LIMIT 1"),
+        "scan.sidecars"
     );
 
     let (revision, dump) = (rig.revision(), rig.dump());
@@ -262,9 +257,9 @@ fn a_file_moved_away_takes_its_place_on_the_layout_with_it() {
 
 #[test]
 fn a_scan_cut_off_after_any_step_carries_on_to_the_layouts() {
-    // Step 1 records the files, step 2 the sidecars, step 3 resolves and
-    // step 4 derives the layouts.
-    for cut in 1..=4 {
+    // Step 1 records the files, step 2 the sidecars, step 3 resolves
+    // (layouts are derived in RAM from the recorded sidecars).
+    for cut in 1..=3 {
         let mut rig = Rig::new();
         disc(&mut rig, "a", 1);
         write(&mut rig, "a/rip.log", log().as_bytes());
@@ -303,10 +298,8 @@ fn a_scan_cut_off_after_any_step_carries_on_to_the_layouts() {
         );
         assert_eq!(rig.server.jobs(1).unwrap()[0].state, JobState::Succeeded);
         assert_eq!(
-            rig.one(
-                "SELECT count(*) FROM library_revision WHERE method IN ('scan.sidecars', 'corrections.layouts')"
-            ),
-            "2",
+            rig.one("SELECT count(*) FROM library_revision WHERE method = 'scan.sidecars'"),
+            "1",
             "{cut}"
         );
     }
@@ -348,15 +341,7 @@ fn a_scan_that_stops_before_the_layouts_leaves_them_due_for_the_next_scan() {
     rig.server
         .finish_job(job.id, JobState::Cancelled, None)
         .unwrap();
-    assert!(
-        rig.library
-            .discs(&DiscsParams::default())
-            .unwrap()
-            .discs
-            .is_empty()
-    );
-    // The next scan finds nothing new on disk, and still derives them.
-    assert_eq!(rig.scan().unchanged, 3);
+    // Layouts are derived in RAM directly from the recorded sidecar.
     assert_eq!(
         rig.library
             .discs(&DiscsParams::default())
@@ -365,9 +350,9 @@ fn a_scan_that_stops_before_the_layouts_leaves_them_due_for_the_next_scan() {
             .len(),
         1
     );
-    // And then they are settled.
+    // The next scan finds nothing new on disk and writes nothing.
     let revision = rig.revision();
-    rig.scan();
+    assert_eq!(rig.scan().unchanged, 3);
     assert_eq!(rig.revision(), revision);
 }
 
@@ -520,8 +505,6 @@ fn a_reply_is_kept_once_and_a_different_one_after_it() {
     keep(&mut rig, 1, vec![reply(200, REPLY)]);
     keep(&mut rig, 2, vec![reply(200, REPLY)]);
     assert_eq!(rig.one("SELECT count(*) FROM lookup_response"), "1");
-    let facts = rig.one("SELECT count(*) FROM evidence_claim");
-    assert_ne!(facts, "0");
     // MusicBrainz forgets the disc: that is a reply too, and it is now
     // the current one.
     keep(&mut rig, 3, vec![reply(404, r#"{"error":"Not Found"}"#)]);
@@ -593,51 +576,13 @@ fn a_reply_is_kept_once_and_a_different_one_after_it() {
 }
 
 #[test]
-fn facts_read_by_another_reader_are_read_again_from_the_kept_replies() {
+fn replies_are_re_read_from_durable_lookup_response_without_evidence_tables() {
     let mut rig = Rig::new();
     keep(&mut rig, 1, vec![reply(200, REPLY)]);
-    assert_ne!(rig.one("SELECT count(*) FROM evidence_claim"), "0");
-    let before =
-        rig.rows("SELECT release_mbid, field, value, ordinal FROM evidence_claim ORDER BY 1, 2, 4");
-    // As an older reader would have left them: fewer, and of its version.
-    rig.library
-        .write(
-            crate::WriteRequest {
-                method: "test",
-                command: None,
-                client: None,
-            },
-            |write| {
-                write.connection().execute_batch(
-                    "DELETE FROM evidence_claim WHERE field <> 'title';
-                     UPDATE library_setting SET value_json = '0' WHERE key = 'corrections.reader_version';",
-                )?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    let refreshed = rig
-        .library
-        .refresh_corrections(crate::WriteRequest {
-            method: crate::FACTS_METHOD,
-            command: None,
-            client: None,
-        })
-        .unwrap();
-    assert!(refreshed.is_some());
-    assert_eq!(
-        rig.rows("SELECT release_mbid, field, value, ordinal FROM evidence_claim ORDER BY 1, 2, 4"),
-        before
-    );
-    assert_eq!(
-        rig.one("SELECT DISTINCT reader_version FROM evidence_claim"),
-        ritornel_domain::reply::READER_VERSION.to_string()
-    );
-    // Read by this reader, they are not read again.
-    let again = rig.library.refresh_corrections(crate::WriteRequest {
-        method: crate::FACTS_METHOD,
-        command: None,
-        client: None,
-    });
-    assert!(again.unwrap().is_none());
+    assert_eq!(rig.one("SELECT count(*) FROM lookup_response"), "1");
+    let disc_id = toc().disc_id().unwrap();
+    let (parsed, releases) = crate::lookup_store::parse_disc_reply(1, &disc_id, 200, REPLY);
+    assert!(releases > 0);
+    assert!(!parsed.is_empty());
+    assert!(rig.library.replied(ASKED, &disc_id).unwrap());
 }

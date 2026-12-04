@@ -15,13 +15,15 @@
 //! read from one block, the best that has it: the container's own tags
 //! before ID3v2 or APE, and ID3v1 last.
 
+use serde::{Deserialize, Serialize};
+
 use crate::payload::{Payload, Tag};
 
 /// The version of this extractor. Claims are rebuilt when it changes.
 pub const EXTRACTOR_VERSION: i64 = 3;
 
 /// The kind of entity a claim describes. It is never a pointer to one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Scope {
     /// A recording.
     Recording,
@@ -62,7 +64,7 @@ impl Scope {
 }
 
 /// Where a claim came from, which is its rank.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Source {
     /// The file's name. The lowest rank.
     Inferred,
@@ -90,7 +92,7 @@ impl Source {
 }
 
 /// One thing a source item stated: an identifier or a tag value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {
     /// Whether it goes in `identifier_claim`. Otherwise `metadata_claim`.
     pub identifier: bool,

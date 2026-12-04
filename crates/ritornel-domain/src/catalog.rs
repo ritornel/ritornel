@@ -38,13 +38,21 @@ use crate::resolve::{Policy, RecKey, fold};
 
 /// The name of the album artist of an album whose tracks have different
 /// artists and no album artist tag.
-const VARIOUS: &str = "Various Artists";
+pub(crate) const VARIOUS: &str = "Various Artists";
 
 /// The name an album none of whose files names an artist is shown under, as
 /// other players show it. It is only shown: the album is formed and grouped
 /// as one of Various Artists, as it was before it had a name of its own. A
 /// file tagged with this name is the same artist.
-const UNKNOWN: &str = "Unknown Artist";
+pub(crate) const UNKNOWN: &str = "Unknown Artist";
+
+/// Sorted space-delimited words of a normalized name, shared between artist
+/// sort-name matching and Graph B artist closure.
+pub(crate) fn sorted_words(key: &str) -> Vec<String> {
+    let mut words: Vec<String> = key.split(' ').map(str::to_owned).collect();
+    words.sort();
+    words
+}
 
 /// Whether a file names no artist at all, neither its track's nor its
 /// album's, by name or by ID.
@@ -79,9 +87,47 @@ fn pick<T: Clone + Eq + Hash>(values: impl IntoIterator<Item = T>) -> Option<T> 
 
 /// Who an artist is: a MusicBrainz ID, or else a normalised name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum ArtistKey {
+pub(crate) enum ArtistKey {
     Mbid(String),
     Name(String),
+}
+
+impl From<&crate::library::ExistingArtistKey> for ArtistKey {
+    fn from(entry: &crate::library::ExistingArtistKey) -> Self {
+        match entry.kind {
+            ArtistKeyKind::Mbid => Self::Mbid(entry.value.clone()),
+            ArtistKeyKind::Name => Self::Name(entry.value.clone()),
+        }
+    }
+}
+
+/// One artist mention contributed by a source item, tagged with its global
+/// first-seen position `seq` so subset resolution reproduces full-library
+/// artist spelling, sort-name, `credited_under`, and `by_sort` decisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArtistMention {
+    pub(crate) seq: usize,
+    pub(crate) key: ArtistKey,
+    pub(crate) name: String,
+    pub(crate) sort: Option<String>,
+    pub(crate) on_track: bool,
+}
+
+/// Context supplied when resolving a Graph B dirty-cluster subset of a library.
+#[derive(Debug)]
+pub(crate) struct SubsetContext<'a> {
+    pub(crate) global_seqs: &'a [usize],
+    pub(crate) external_artists: &'a [ArtistMention],
+}
+
+/// Resolution paired with artist-index summaries used by incremental Graph B
+/// cluster resolution.
+#[derive(Debug)]
+pub(crate) struct ResolveOutput {
+    pub(crate) resolution: Resolution,
+    pub(crate) item_artists: Vec<(SourceItemKey, Vec<ArtistMention>)>,
+    pub(crate) artist_stands_for: HashMap<ArtistKey, ArtistKey>,
+    pub(crate) item_learned_aliases: Vec<(SourceItemKey, BTreeSet<(Kind, String, String)>)>,
 }
 
 /// A credit as the tags give it, before its artists are rows.
@@ -558,6 +604,9 @@ fn push_successors<K: Into<EntityKey>>(
 
 /// One item the resolver may place: bound, and not held where it is.
 struct Active<'a> {
+    /// Local index into `library.items`.
+    item_idx: usize,
+    /// Global first-seen sequence across the full library.
     seq: usize,
     item: &'a Item,
     /// The index of its recording in the resolution.
@@ -895,6 +944,14 @@ fn dated(value: Option<String>) -> (Option<String>, Option<i64>) {
 /// resolved, it reports no change: that is what `re-resolve --dry-run`
 /// checks.
 pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
+    resolve_with_context(library, policy, None).resolution
+}
+
+pub(crate) fn resolve_with_context(
+    library: &Library,
+    policy: &Policy,
+    subset: Option<&SubsetContext<'_>>,
+) -> ResolveOutput {
     let implied = crate::discs::apply(library, policy);
     let library = implied.as_ref().unwrap_or(library);
     let folded = fold(library, policy);
@@ -982,9 +1039,13 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         let Some(recording) = recordings.get(rec) else {
             continue;
         };
+        let global_seq = subset
+            .and_then(|ctx| ctx.global_seqs.get(seq).copied())
+            .unwrap_or(seq);
         let facts = &item.facts;
         actives.push(Active {
-            seq,
+            item_idx: seq,
+            seq: global_seq,
             item,
             rec,
             assign: bound.keep_row.map_or(recording.r, Ref::Row),
@@ -1393,6 +1454,45 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     }
     let artist_edits = resolve_edits(Kind::Artist, &library.edits, &artist_successors);
 
+    let mut item_artists: Vec<(SourceItemKey, Vec<ArtistMention>)> =
+        Vec::with_capacity(actives.len());
+    for active in &actives {
+        let mut mentions = Vec::new();
+        let shown = Some(&active.shown_credit).filter(|shown| **shown != active.release_credit);
+        for (spec, on_track) in [
+            (active.track_credit.as_ref(), true),
+            (active.release_credit.as_ref(), false),
+            (shown.and_then(Option::as_ref), false),
+        ] {
+            let Some(spec) = spec else {
+                continue;
+            };
+            for (key, name, _) in &spec.names {
+                mentions.push(ArtistMention {
+                    seq: active.seq,
+                    key: key.clone(),
+                    name: name.clone(),
+                    sort: spec.sort.clone(),
+                    on_track,
+                });
+            }
+        }
+        item_artists.push((active.item.id, mentions));
+    }
+
+    let mut all_mentions: Vec<&ArtistMention> = item_artists
+        .iter()
+        .flat_map(|(_, list)| list.iter())
+        .chain(
+            subset
+                .into_iter()
+                .flat_map(|ctx| ctx.external_artists.iter()),
+        )
+        .collect();
+    if subset.is_some() {
+        all_mentions.sort_by_key(|mention| mention.seq);
+    }
+
     struct Seen {
         names: Vec<String>,
         sorts: Vec<String>,
@@ -1400,32 +1500,18 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     }
     let mut seen: HashMap<ArtistKey, Seen> = HashMap::new();
     let mut on_tracks: HashSet<ArtistKey> = HashSet::new();
-    for active in &actives {
-        on_tracks.extend(
-            active
-                .track_credit
-                .iter()
-                .flat_map(|spec| spec.names.iter().map(|(key, _, _)| key.clone())),
-        );
-        let shown = Some(&active.shown_credit).filter(|shown| **shown != active.release_credit);
-        for spec in [
-            Some(&active.track_credit),
-            Some(&active.release_credit),
-            shown,
-        ]
-        .into_iter()
-        .flatten()
-        .flatten()
-        {
-            for (key, name, _) in &spec.names {
-                let entry = seen.entry(key.clone()).or_insert_with(|| Seen {
-                    names: Vec::new(),
-                    sorts: Vec::new(),
-                    first: active.seq,
-                });
-                entry.names.push(name.clone());
-                entry.sorts.extend(spec.sort.clone());
-            }
+    for mention in all_mentions {
+        if mention.on_track {
+            on_tracks.insert(mention.key.clone());
+        }
+        let entry = seen.entry(mention.key.clone()).or_insert_with(|| Seen {
+            names: Vec::new(),
+            sorts: Vec::new(),
+            first: mention.seq,
+        });
+        entry.names.push(mention.name.clone());
+        if let Some(sort) = &mention.sort {
+            entry.sorts.push(sort.clone());
         }
     }
     let mut mbid_owner: HashMap<&str, ArtistIdKey> = HashMap::new();
@@ -1514,18 +1600,15 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
         None
     };
-    let words = |key: &str| -> Vec<String> {
-        let mut words: Vec<String> = key.split(' ').map(str::to_owned).collect();
-        words.sort();
-        words
-    };
     let mut sorted_as: HashMap<String, BTreeSet<ArtistKey>> = HashMap::new();
     for (key, entry) in &seen {
         let names: HashSet<String> = entry.names.iter().map(|name| normalize(name)).collect();
         let claimant = credited_under(key).unwrap_or_else(|| key.clone());
         for sort in &entry.sorts {
             let sort = normalize(sort);
-            let reordered = names.iter().any(|name| words(name) == words(&sort));
+            let reordered = names
+                .iter()
+                .any(|name| sorted_words(name) == sorted_words(&sort));
             if !names.contains(&sort) && reordered {
                 sorted_as.entry(sort).or_default().insert(claimant.clone());
             }
@@ -1551,6 +1634,10 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             .or_else(|| by_sort(key))
             .unwrap_or_else(|| key.clone())
     };
+    let artist_stands_for: HashMap<ArtistKey, ArtistKey> = seen
+        .keys()
+        .map(|key| (key.clone(), stands_for(key)))
+        .collect();
     let mut merged_artists: HashMap<ArtistKey, Seen> = HashMap::new();
     let mut ordered: Vec<(&ArtistKey, &Seen)> = seen.iter().collect();
     ordered.sort_by(|a, b| a.1.first.cmp(&b.1.first).then(a.0.cmp(b.0)));
@@ -2340,8 +2427,10 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
 
     let mut placed: HashMap<usize, &Active<'_>> = HashMap::new();
     for active in &actives {
-        placed.insert(active.seq, active);
+        placed.insert(active.item_idx, active);
     }
+    let mut item_learned_aliases: Vec<(SourceItemKey, BTreeSet<(Kind, String, String)>)> =
+        Vec::new();
     let mut items = Vec::with_capacity(library.items.len());
     for (seq, (item, bound)) in library.items.iter().zip(folded.items).enumerate() {
         let current = item.current;
@@ -2370,6 +2459,16 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 || review_changed
                 || appearance != current.and_then(|current| current.appearance).map(Ref::Row));
         let mut decision = bound.decision;
+        if let Some(decision) = decision.as_ref()
+            && !decision.aliases.is_empty()
+        {
+            let set: BTreeSet<(Kind, String, String)> = decision
+                .aliases
+                .iter()
+                .map(|alias| (alias.kind, alias.name_a.clone(), alias.name_b.clone()))
+                .collect();
+            item_learned_aliases.push((item.id, set));
+        }
         if let (Some(decision), Some(rec)) = (decision.as_mut(), bound.withheld)
             && let Some(withheld) = decision.evidence.withheld.as_mut()
         {
@@ -2385,14 +2484,19 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             blocked: bound.blocked,
         });
     }
-    Resolution {
-        items,
-        artists,
-        credits,
-        recordings,
-        groups,
-        releases,
-        appearances,
-        successors,
+    ResolveOutput {
+        resolution: Resolution {
+            items,
+            artists,
+            credits,
+            recordings,
+            groups,
+            releases,
+            appearances,
+            successors,
+        },
+        item_artists,
+        artist_stands_for,
+        item_learned_aliases,
     }
 }

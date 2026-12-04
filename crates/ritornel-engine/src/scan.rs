@@ -41,10 +41,9 @@ use ritornel_domain::payload::{FolderImage, Payload, Tag};
 use ritornel_domain::{Facts, Policy, Replacement, extract, judge_replacements};
 use serde::{Deserialize, Serialize};
 
-use crate::evidence_store::{KnownSidecar, LAYOUTS_METHOD, SIDECARS_METHOD, SidecarOp};
 use crate::jobs::{Job, Progress, step_command};
 use crate::media::{UNAVAILABLE, read_file, read_folder_image};
-use crate::scan_store::{Known, RecordOp, Source};
+use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
 use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Command, Error, Fingerprint, LibraryStore, Resolved, ServerStore, WriteRequest};
 
@@ -141,7 +140,6 @@ enum Phase {
     /// made: after a resolve that wrote anything, and after a scan taken up
     /// again whose resolve had committed.
     Match,
-    Layouts,
     Done,
 }
 
@@ -770,11 +768,6 @@ impl ScanRun {
             Phase::Resolve => {
                 if self.dirty || library.needs_resolving()? {
                     self.label = Some("resolving".to_owned());
-                    if library.claims_are_stale()? {
-                        let request = self.next_step();
-                        library.rebuild_claims(request, self.cancel.clone())?;
-                        self.committed()?;
-                    }
                     let request = self.next_step();
                     match library.resolve_with(request, self.cancel.clone())? {
                         Some((_, resolved)) => {
@@ -790,12 +783,17 @@ impl ScanRun {
                         // Nothing was written, so the step was not taken.
                         None => {
                             self.step -= 1;
-                            self.phase = Phase::Layouts;
+                            self.phase = Phase::Done;
+                            self.label = None;
+                            self.dirty = false;
+                            return Ok(Some(self.summary));
                         }
                     }
                     self.dirty = false;
                 } else {
-                    self.phase = Phase::Layouts;
+                    self.phase = Phase::Done;
+                    self.label = None;
+                    return Ok(Some(self.summary));
                 }
                 self.label = None;
             }
@@ -803,18 +801,6 @@ impl ScanRun {
                 // A write of its own, which writes nothing when no binding
                 // moves, and so is safe to repeat.
                 library.match_library_with(self.cancel.clone())?;
-                self.phase = Phase::Layouts;
-            }
-            Phase::Layouts => {
-                // Due whenever a write since the last derivation said so,
-                // in this job or one that stopped before it got here.
-                if library.layouts_are_stale()? {
-                    self.label = Some("reading disc layouts".to_owned());
-                    let request = self.next_step_as(LAYOUTS_METHOD);
-                    let receipt = stored(self.summary, self.dirty, &self.verdicts, true)?;
-                    library.derive_layouts(request, receipt, self.cancel.clone())?;
-                    self.fail_point()?;
-                }
                 self.phase = Phase::Done;
                 self.label = None;
                 return Ok(Some(self.summary));

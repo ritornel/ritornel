@@ -1,7 +1,8 @@
 # Exhaustive table classification manifest for Ritornel SQLite schemas.
 #
-# Checked against `schema/server.sql` by `scripts/check-schema.py` and compiled
-# into `ritornel-store`'s `SQLITE_DENY` ops authorizer and fixed-template
+# Checked against `schema/server.sql` and `schema/library.sql` by
+# `scripts/check-schema.py` and compiled into `ritornel-store`'s `SQLITE_DENY`
+# ops authorizer, Condition 3 catalog projection authorizer, and fixed-template
 # `ops.table` queries. Every `secret_*` column must live in `server.db`, appear
 # in `secret_columns`, and never appear in `ops_public_columns`.
 
@@ -130,3 +131,455 @@ replica = false
 secret_columns = []
 ops_public_columns = ["id", "cache_key", "present", "codec", "size_bytes", "file_hash", "sampled_hash", "created_at_ms", "last_used_at_ms"]
 path_redacted_columns = []
+
+# --- library.db base tables (excluding FTS5 shadow tables `search_text_*`) ---
+
+[library.schema_migration]
+role = "durable_immutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.server]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.library_meta]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = true
+
+[library.library_revision]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.library_command]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.library_setting]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.library_root]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.source_instance]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.source_item]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.source_item_revision]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.audio_asset]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.picture]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = true
+
+[library.revision_picture]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.picture_folder]
+role = "durable_mutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.artist_picture]
+role = "durable_mutable"
+layer = "rebuildable"
+backup = true
+replica = true
+
+[library.sidecar]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.sidecar_revision]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.lookup_response]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.entity]
+role = "durable_immutable"
+layer = "decision"
+backup = true
+replica = true
+
+[library.entity_origin_memory]
+role = "durable_immutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.entity_emptied_memory]
+role = "durable_mutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.artist_key]
+role = "durable_mutable"
+layer = "rebuildable"
+backup = true
+replica = false
+
+[library.curation_decision]
+role = "durable_immutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.identity_decision]
+role = "durable_immutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.assignment]
+role = "durable_mutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.revision_replay_gain]
+role = "durable_mutable"
+layer = "rebuildable"
+backup = false
+replica = false
+
+[library.source_item_facts]
+role = "derived_catalog"
+layer = "rebuildable"
+backup = false
+replica = false
+
+[library.artist]
+role = "derived_catalog"
+layer = "decision"
+backup = false
+replica = true
+
+[library.artist_credit]
+role = "derived_catalog"
+layer = "decision"
+backup = false
+replica = true
+
+[library.artist_credit_name]
+role = "derived_catalog"
+layer = "decision"
+backup = false
+replica = true
+
+[library.recording]
+role = "derived_catalog"
+layer = "decision"
+backup = false
+replica = true
+
+[library.release_group]
+role = "derived_catalog"
+layer = "decision"
+backup = false
+replica = true
+
+[library.release]
+role = "derived_catalog"
+layer = "decision"
+backup = false
+replica = true
+
+[library.track_appearance]
+role = "derived_catalog"
+layer = "decision"
+backup = false
+replica = true
+
+[library.entity_successor]
+role = "derived_catalog"
+layer = "rebuildable"
+backup = false
+replica = true
+
+[library.listener]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = true
+
+[library.listener_zone_period]
+role = "durable_mutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.history_endpoint]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.service_account]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.history_observation]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.observation_listen]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.observation_import]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.observation_import_stream]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.observation_correction]
+role = "durable_immutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.correction_target]
+role = "durable_immutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.correction_recording]
+role = "durable_immutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.import_run]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.import_run_event]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.import_run_stream]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.stream_device]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.history_ingest_conflict]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.history_cursor]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.history_delivery]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.listener_rating]
+role = "durable_immutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.play_event]
+role = "derived_history"
+layer = "rebuildable"
+backup = false
+replica = false
+
+[library.play_event_observation]
+role = "derived_history"
+layer = "rebuildable"
+backup = false
+replica = false
+
+[library.play_event_artist]
+role = "derived_history"
+layer = "rebuildable"
+backup = false
+replica = false
+
+[library.play_event_album]
+role = "derived_history"
+layer = "rebuildable"
+backup = false
+replica = false
+
+[library.heard_artist]
+role = "derived_history"
+layer = "rebuildable"
+backup = false
+replica = false
+
+[library.heard_album]
+role = "derived_history"
+layer = "rebuildable"
+backup = false
+replica = false
+
+[library.sync_target]
+role = "durable_mutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.sync_target_identity]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.sync_target_epoch]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+
+[library.sync_rule]
+role = "durable_mutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.sync_object]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.sync_run]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.sync_action]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.sync_unmanaged]
+role = "durable_mutable"
+layer = "rebuildable"
+backup = true
+replica = false
+
+[library.device_skip_choice]
+role = "durable_mutable"
+layer = "decision"
+backup = true
+replica = false
+
+[library.device_log_read]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.device_log_segment]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.observation_device_log]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.device_counter_read]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.device_counter_snapshot]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.observation_device_counter]
+role = "durable_immutable"
+layer = "evidence"
+backup = true
+replica = false

@@ -211,7 +211,7 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        stored(CorrectionsConfirm::NAME, &written.result_json)
+        stored(CorrectionsConfirm::NAME, &written.written.result_json)
     }
 
     /// `corrections.undo`: undoes answers, in one write.
@@ -250,7 +250,7 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        stored(CorrectionsUndo::NAME, &written.result_json)
+        stored(CorrectionsUndo::NAME, &written.written.result_json)
     }
 
     /// `corrections.decline`: not this candidate, or ask no more, in one
@@ -326,7 +326,7 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        stored(CorrectionsKeepApart::NAME, &written.result_json)
+        stored(CorrectionsKeepApart::NAME, &written.written.result_json)
     }
 
     /// `corrections.answers`: the ledger.

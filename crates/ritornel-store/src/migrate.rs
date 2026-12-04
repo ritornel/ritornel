@@ -125,6 +125,13 @@ pub const LIBRARY: &[Migration] = &[
             "../../ritornel-engine/migrations/library/0015_member_anchored_identity_and_curation_decision.sql"
         ),
     },
+    Migration {
+        version: 16,
+        name: "0016_resolver_task_and_catalog_revisions",
+        sql: include_str!(
+            "../../ritornel-engine/migrations/library/0016_resolver_task_and_catalog_revisions.sql"
+        ),
+    },
 ];
 
 /// What a run did.
@@ -950,7 +957,7 @@ mod tests {
             )
             .unwrap();
 
-        let migrated = run(&mut connection, LIBRARY, &FixedClock::at(3_000)).unwrap();
+        let migrated = run(&mut connection, &LIBRARY[..15], &FixedClock::at(3_000)).unwrap();
         assert_eq!((migrated.applied, migrated.version), (1, 15));
 
         let sound: String = connection
@@ -1370,5 +1377,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version, 14);
+    }
+
+    #[test]
+    fn migration_16_adds_catalog_revisions_facts_and_drops_legacy_tables() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        at_schema_nine(&mut connection);
+        run(&mut connection, &LIBRARY[..15], &FixedClock::at(2_000)).unwrap();
+        let migrated = run(&mut connection, LIBRARY, &FixedClock::at(3_000)).unwrap();
+        assert_eq!((migrated.applied, migrated.version), (1, 16));
+
+        let sound: String = connection
+            .query_row("PRAGMA integrity_check", [], sql_row::scalar)
+            .unwrap();
+        assert_eq!(sound, "ok");
+        let dangling: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(dangling, 0);
+
+        let rev: i64 = connection
+            .query_row(
+                "SELECT rev FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let cat_rev: i64 = connection
+            .query_row(
+                "SELECT catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let proj_rev: i64 = connection
+            .query_row(
+                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(cat_rev, rev);
+        assert_eq!(proj_rev, 0);
+
+        let present = tables(&connection);
+        for legacy in [
+            "proposal_evidence",
+            "proposal_candidate",
+            "proposal_item",
+            "proposal",
+            "evidence_claim",
+            "evidence_disc_item",
+            "evidence_disc",
+            "metadata_claim",
+            "identifier_claim",
+            "metadata_source",
+        ] {
+            assert!(!present.iter().any(|t| t == legacy), "still has {legacy}");
+        }
+        assert!(present.iter().any(|t| t == "source_item_facts"));
+
+        assert!(
+            connection
+                .execute("DELETE FROM schema_migration WHERE version = 16", [])
+                .is_err()
+        );
+        assert!(
+            connection
+                .execute(
+                    "UPDATE schema_migration SET name = 'tampered' WHERE version = 16",
+                    [],
+                )
+                .is_err()
+        );
     }
 }

@@ -862,6 +862,10 @@ impl Rows {
                         artist: by
                             .and_then(|index| artists.get(index))
                             .map_or(owner.name.as_str(), |artist| artist.name.as_str()),
+                        album_artist: album
+                            .artist
+                            .and_then(|index| artists.get(index))
+                            .map(|artist| artist.name.as_str()),
                         album: &version.title,
                     },
                 )?;
@@ -947,6 +951,47 @@ impl Rows {
             rev,
         ))?;
         statements.current_revision.execute((revision, item))?;
+        use ritornel_domain::extract::{Claim, Scope, Source};
+        let claim = |scope, name: &str, value: String| Claim {
+            identifier: false,
+            scope,
+            name: name.to_owned(),
+            value,
+            ordinal: 0,
+            source: Source::FileTags,
+        };
+        let mut claims = vec![
+            claim(Scope::TrackAppearance, "title", track.title.to_owned()),
+            claim(Scope::TrackAppearance, "artist", track.artist.to_owned()),
+            claim(
+                Scope::TrackAppearance,
+                "disc_number",
+                track.disc.to_string(),
+            ),
+            claim(
+                Scope::TrackAppearance,
+                "track_number",
+                track.track.to_string(),
+            ),
+            claim(
+                Scope::TrackAppearance,
+                "duration_ms",
+                track.duration.to_string(),
+            ),
+        ];
+        if !track.album.is_empty() {
+            claims.push(claim(Scope::Release, "album", track.album.to_owned()));
+        }
+        if let Some(aa) = track.album_artist {
+            claims.push(claim(Scope::Release, "album_artist", aa.to_owned()));
+        }
+        let facts_json = serde_json::to_string(&claims)?;
+        statements.source_item_facts.execute((
+            revision,
+            ritornel_domain::EXTRACTOR_VERSION,
+            facts_json,
+            rev,
+        ))?;
         let decision = self.key("identity_decision");
         statements
             .identity_decision
@@ -1002,6 +1047,7 @@ struct Statements<'a> {
     audio_asset: rusqlite::Statement<'a>,
     source_item: rusqlite::Statement<'a>,
     source_item_revision: rusqlite::Statement<'a>,
+    source_item_facts: rusqlite::Statement<'a>,
     identity_decision: rusqlite::Statement<'a>,
     assignment: rusqlite::Statement<'a>,
     origin_memory: rusqlite::Statement<'a>,
@@ -1065,6 +1111,12 @@ impl<'a> Statements<'a> {
             source_item_revision: connection.prepare("INSERT INTO source_item_revision (id, source_item_id, revision_no, payload_hash,
                                                    payload_json, audio_asset_id, observed_at_ms, rev)
                  VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)")?,
+            source_item_facts: connection.prepare(
+                "INSERT INTO source_item_facts
+                   (revision_id, extractor_version, claims_json, has_mbid,
+                    has_original_date_year, rev)
+                 VALUES (?1, ?2, ?3, 0, 0, ?4)",
+            )?,
             identity_decision: connection.prepare("INSERT INTO identity_decision (id, action, source_item_id, method, resolver_version,
                                                 normalizer_version, score, evidence_json, actor_kind,
                                                 decided_at_ms, rev)
@@ -1100,6 +1152,7 @@ struct Track<'a> {
     format: Format,
     picture: Option<i64>,
     artist: &'a str,
+    album_artist: Option<&'a str>,
     album: &'a str,
 }
 

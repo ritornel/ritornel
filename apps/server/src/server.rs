@@ -271,11 +271,11 @@ impl Server {
                      rule: the library is unchanged, and the server does not start on it"
                 );
             })?;
-            corrections_rule(library).inspect_err(|failed| {
+            catalog_catch_up(library).inspect_err(|failed| {
                 error!(
                     error = %failed,
-                    "the corrections evidence and proposals could not be worked out again by \
-                     this build: the library is unchanged, and the server does not start on it"
+                    "the derived catalog projections could not catch up at startup: \
+                     the server does not start on it"
                 );
             })?;
             // Nothing served today stands on it, and what is not read yet
@@ -711,21 +711,15 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
         .map(|done| info!(%done, "history is derived again under the play rule in force"))
 }
 
-/// Works out again, from stored rows and with no network, whatever this
-/// build works out otherwise: the kept MusicBrainz replies' facts, the disc
-/// layouts and the proposals (docs/internals/corrections.md).
-fn corrections_rule(library: &ritornel_engine::LibraryStore) -> Result<(), Error> {
-    let request = ritornel_engine::WriteRequest {
-        method: ritornel_engine::FACTS_METHOD,
-        command: None,
-        client: None,
-    };
-    if library
-        .refresh_corrections(request)
-        .map_err(Error::Library)?
-        .is_some()
-    {
-        info!("the corrections evidence and proposals are worked out again by this build");
+/// Catches up any unprojected catalog writes (`projected_catalog_revision <
+/// catalog_revision`) before the server starts serving reads.
+fn catalog_catch_up(library: &ritornel_engine::LibraryStore) -> Result<(), Error> {
+    let wait = library.catch_up_catalog().map_err(Error::Library)?;
+    if wait.resolved != ritornel_engine::Resolved::default() {
+        info!(
+            projected_catalog_revision = wait.projected_catalog_revision,
+            "the derived catalog caught up at startup"
+        );
     }
     Ok(())
 }
