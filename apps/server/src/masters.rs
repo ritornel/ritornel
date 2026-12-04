@@ -513,42 +513,65 @@ async fn fetch_range(
     range: Range<u64>,
     writer: &mut File,
 ) -> (u64, Result<(), Failed>) {
-    let failed = |error: ritornel_client::Error, in_order| match error {
-        ritornel_client::Error::Transport(why) => Failed::Lost { why, in_order },
-        other => Failed::Refused(other.to_string()),
-    };
-    let asked = master.through.get_media_range(path, range.clone()).await;
+    let asked = master.through.get_media_range(path, range).await;
     let mut media = match asked {
         Ok(media) => media,
-        Err(error) => return (0, Err(failed(error, false))),
+        Err(error) => return (0, Err(range_failed(error, false))),
     };
+    let (bytes, completed) = write_range(master, &mut media.body, writer).await;
+    match completed {
+        Ok(true) => {
+            master.through.done_with(media);
+            (bytes, Ok(()))
+        }
+        Ok(false) => (bytes, Ok(())),
+        Err(error) => (bytes, Err(error)),
+    }
+}
+
+fn range_failed(error: ritornel_client::Error, in_order: bool) -> Failed {
+    match error {
+        ritornel_client::Error::Transport(why) => Failed::Lost { why, in_order },
+        other => Failed::Refused(other.to_string()),
+    }
+}
+
+/// Writes `body` into `writer`, publishing arrived ranges as chunks land and
+/// holding back the final chunk's arrival until EOF is confirmed. Returns
+/// `(arrived_bytes, Ok(true))` when the response body reached clean EOF
+/// (reusable connection), or `Ok(false)` when abandoned early for a reader
+/// waiting elsewhere.
+async fn write_range(
+    master: &Master,
+    body: &mut ritornel_client::Ranged,
+    writer: &mut File,
+) -> (u64, Result<bool, Failed>) {
     let size = master.copy.size_bytes;
-    if media.body.total() != size {
+    if body.total() != size {
         let why = format!(
             "the hub sent a master of {} bytes as one of {size}",
-            media.body.total()
+            body.total()
         );
         return (0, Err(Failed::Refused(why)));
     }
     // A hub of an older build sends the whole, whatever it is asked for, and
     // so in order.
-    let in_order = media.body.is_whole();
-    let (mut at, end) = match in_order {
-        true => (0, size),
-        false => (range.start, range.end),
-    };
-    let start = at;
+    let in_order = body.is_whole();
+    let actual = body.range();
+    let (mut at, end) = (actual.start, actual.end);
     let written = writer.seek(SeekFrom::Start(at));
     if let Err(error) = written {
         return (0, Err(Failed::Refused(error.to_string())));
     }
+    let mut arrived_bytes = 0u64;
+    let mut pending_final = None;
     while at < end {
         let chunk = tokio::select! {
-            chunk = media.body.chunk() => chunk,
+            chunk = body.chunk() => chunk,
             // A reader has begun to wait, perhaps for something else.
             () = master.arriving.wanted() => {
                 if !in_order && master.arriving.is_wanted_elsewhere(at, end) {
-                    return (at - start, Ok(()));
+                    return (arrived_bytes, Ok(false));
                 }
                 continue;
             }
@@ -557,26 +580,57 @@ async fn fetch_range(
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
                 let why = "the hub sent less of a master than it said".to_owned();
-                return (at - start, Err(Failed::Lost { why, in_order }));
+                return (arrived_bytes, Err(Failed::Lost { why, in_order }));
             }
-            Err(error) => return (at - start, Err(failed(error, in_order))),
+            Err(error) => return (arrived_bytes, Err(range_failed(error, in_order))),
         };
         let to = at + chunk.len() as u64;
         if to > end {
             let why = "the hub sent more of a master than it was asked for".to_owned();
-            return (at - start, Err(Failed::Refused(why)));
+            return (arrived_bytes, Err(Failed::Refused(why)));
         }
         if let Err(error) = writer.write_all(&chunk) {
-            return (at - start, Err(Failed::Refused(error.to_string())));
+            return (arrived_bytes, Err(Failed::Refused(error.to_string())));
         }
-        master.arriving.arrived(at..to);
+        if to < end {
+            master.arriving.arrived(at..to);
+            arrived_bytes += to - at;
+        } else {
+            pending_final = Some(at..to);
+        }
         at = to;
         if !in_order && at < end && master.arriving.is_wanted_elsewhere(at, end) {
-            return (at - start, Ok(()));
+            return (arrived_bytes, Ok(false));
         }
     }
-    master.through.done_with(media);
-    (at - start, Ok(()))
+    // Confirm the response body ended cleanly before marking the final bytes
+    // arrived or returning the connection to the keep-alive pool.
+    let eof_start = pending_final.as_ref().map_or(at, |range| range.start);
+    loop {
+        let eof = tokio::select! {
+            chunk = body.chunk() => chunk,
+            () = master.arriving.wanted() => {
+                if !in_order && master.arriving.is_wanted_elsewhere(eof_start, end) {
+                    return (arrived_bytes, Ok(false));
+                }
+                continue;
+            }
+        };
+        match eof {
+            Ok(None) => {
+                if let Some(final_range) = pending_final {
+                    arrived_bytes += final_range.end - final_range.start;
+                    master.arriving.arrived(final_range);
+                }
+                return (arrived_bytes, Ok(true));
+            }
+            Ok(Some(_)) => {
+                let why = "the hub sent more of a master than it was asked for".to_owned();
+                return (arrived_bytes, Err(Failed::Refused(why)));
+            }
+            Err(error) => return (arrived_bytes, Err(range_failed(error, in_order))),
+        }
+    }
 }
 
 /// Keeps a master that has come whole, with what its bytes hash to, unless the
@@ -742,5 +796,81 @@ mod tests {
         assert!(!master.is_rejected());
         masters.let_go_left(&[Id::from_bytes([8; 16])]);
         assert!(master.is_rejected());
+    }
+
+    #[tokio::test]
+    async fn range_eof_failure_holds_back_final_arrival_until_clean_end() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4747);
+        for (raw_response, expect_complete) in [
+            // All 4 bytes arrive, then the connection drops before the terminating chunk.
+            (
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/4\r\ntransfer-encoding: chunked\r\n\r\n4\r\nabcd\r\n",
+                false,
+            ),
+            // Clean chunked termination marks the range arrived and complete.
+            (
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/4\r\ntransfer-encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n",
+                true,
+            ),
+        ] {
+            let scratch = Scratch::new();
+            let through = Arc::new(uplink());
+            let copy = HubCopy {
+                source_item_id: Id::from_bytes([1; 16]),
+                revision: 1,
+                asset_id: Id::from_bytes([2; 16]),
+                duration_ms: 1_000,
+                size_bytes: 4,
+                extension: "flac".to_owned(),
+            };
+            let kept = scratch.path().join("master.flac");
+            let (part, file) = partial(&kept).unwrap();
+            let mut writer = file.try_clone().unwrap();
+            let arriving = Arc::new(Arriving::new(file, 4, 1).unwrap());
+            let master = Master {
+                copy,
+                kept,
+                part,
+                arriving: Arc::clone(&arriving),
+                through,
+                appearance: TRACK,
+                appearances: Mutex::new(vec![TRACK]),
+                stage: Mutex::new(Stage::Coming),
+                cancel: tokio::sync::watch::Sender::new(false),
+            };
+
+            let (ours, mut theirs) = tokio::io::duplex(4096);
+            let server = async {
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(theirs.read_u8().await.unwrap());
+                }
+                theirs.write_all(raw_response.as_bytes()).await.unwrap();
+                let _ = theirs.shutdown().await;
+            };
+            let client = async {
+                let mut conn = ritornel_client::Connection::over(ours, endpoint)
+                    .await
+                    .unwrap();
+                let mut ranged = conn
+                    .get_range("/v1/audio", &ritornel_client::Credential::new("test"), 0..4)
+                    .await
+                    .unwrap();
+                write_range(&master, &mut ranged, &mut writer).await
+            };
+            let ((bytes, result), ()) = tokio::join!(client, server);
+            if expect_complete {
+                assert_eq!(bytes, 4);
+                assert!(matches!(result, Ok(true)));
+                assert_eq!(arriving.next(), None);
+            } else {
+                assert_eq!(bytes, 0);
+                assert!(matches!(result, Err(Failed::Lost { .. })));
+                assert_eq!(arriving.next(), Some(0..4));
+            }
+        }
     }
 }

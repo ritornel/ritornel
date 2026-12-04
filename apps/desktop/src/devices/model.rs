@@ -42,6 +42,10 @@ use crate::notices::Notices;
 use crate::problem::Problem;
 use crate::theme::Status;
 
+/// Ejecting, forgetting, or probing formats on a USB/MTP device can stall while
+/// the OS flushes I/O. Leaves headroom over the satellite's 90s hub wait.
+const DEVICE_IO_TIMEOUT: Duration = Duration::from_secs(95);
+
 /// How many rows are read at first, and more each time they are asked for.
 pub(crate) const PAGE: u64 = 100;
 /// The most rows one call is asked for.
@@ -1945,6 +1949,19 @@ impl Devices {
         M::Params: Send + Sync + 'static,
         M::Result: Send + 'static,
     {
+        self.send_within::<M>(Client::DEFAULT_CALL_TIMEOUT, cx, params, done);
+    }
+
+    fn send_within<M: Method + 'static>(
+        &mut self,
+        timeout: Duration,
+        cx: &mut Context<Self>,
+        params: impl FnOnce(Id) -> M::Params,
+        done: impl FnOnce(&mut Self, Result<M::Result, Error>, &mut Context<Self>) + 'static,
+    ) where
+        M::Params: Send + Sync + 'static,
+        M::Result: Send + 'static,
+    {
         let Some(net) = self.net.clone() else {
             return;
         };
@@ -1956,7 +1973,7 @@ impl Devices {
         let client = Arc::clone(&net.client);
         let sent = net
             .rt()
-            .spawn(async move { client.call::<M>(&params).await });
+            .spawn(async move { client.call_with_timeout::<M>(&params, Some(timeout)).await });
         #[cfg(test)]
         {
             self.sent += 1;
@@ -2147,7 +2164,8 @@ impl Devices {
             return;
         };
         self.doing.insert(id, Doing::Ejecting);
-        self.send::<DevicesEject>(
+        self.send_within::<DevicesEject>(
+            DEVICE_IO_TIMEOUT,
             cx,
             |idempotency_key| SyncDeviceCommandParams {
                 idempotency_key,
@@ -2183,7 +2201,8 @@ impl Devices {
             return;
         };
         self.doing.insert(id, Doing::Forgetting);
-        self.send::<DevicesForget>(
+        self.send_within::<DevicesForget>(
+            DEVICE_IO_TIMEOUT,
             cx,
             |idempotency_key| SyncDeviceCommandParams {
                 idempotency_key,
@@ -2560,7 +2579,10 @@ impl Devices {
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
             client
-                .call::<DevicesFormats>(&SyncDeviceParams { device_id: id })
+                .call_with_timeout::<DevicesFormats>(
+                    &SyncDeviceParams { device_id: id },
+                    Some(DEVICE_IO_TIMEOUT),
+                )
                 .await
         });
         open.formats_reading.under_way = Some(cx.spawn(async move |this, cx| {

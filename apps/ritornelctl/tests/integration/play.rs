@@ -486,7 +486,7 @@ fn on_routes_playback_and_queue_commands_to_one_named_player() {
                 if desks.len() == known && desks.iter().filter(|p| p.reachable).count() == online {
                     break;
                 }
-                observer.next_event().await.unwrap();
+                observer.next_event().await.unwrap().unwrap();
             }
         })
         .await

@@ -117,7 +117,7 @@ async fn scan_folder(hub: &mut Client, folder: &Path) {
     hub.subscribe(&[Topic::Jobs]).await.unwrap();
     let job = hub.start_scan(key(), source.source_id).await.unwrap().job;
     loop {
-        if let Event::Jobs(event) = hub.next_event().await.unwrap()
+        if let Event::Jobs(event) = hub.next_event().await.unwrap().unwrap()
             && event.job.job_id == job.job_id
             && event.job.state.ended()
         {
@@ -938,7 +938,7 @@ async fn the_hubs_library_events_reach_a_satellites_client() {
             .await
             .unwrap();
         loop {
-            if let Event::Library(_) = desk_client.next_event().await.unwrap() {
+            if let Event::Library(_) = desk_client.next_event().await.unwrap().unwrap() {
                 break;
             }
         }
@@ -1103,7 +1103,7 @@ async fn play_to_the_end(client: &mut Client, source: PlaySource) -> bool {
         .unwrap();
     let (mut played, mut buffered) = (false, false);
     loop {
-        if let Event::Playback(event) = client.next_event().await.unwrap() {
+        if let Event::Playback(event) = client.next_event().await.unwrap().unwrap() {
             buffered |= event.state.status == PlaybackStatus::Buffering;
             played |= event.state.status == PlaybackStatus::Playing;
             if played && event.state.status == PlaybackStatus::Stopped {
@@ -1684,7 +1684,7 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
             .unwrap();
         // It answers at once, and plays once its master is here.
         let entry_id = loop {
-            if let Event::Playback(event) = desk_client.next_event().await.unwrap()
+            if let Event::Playback(event) = desk_client.next_event().await.unwrap().unwrap()
                 && event.state.status == PlaybackStatus::Playing
             {
                 break event.state.entry_id;
@@ -1702,7 +1702,7 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
             .await
             .unwrap();
         loop {
-            if let Event::Playback(event) = desk_client.next_event().await.unwrap()
+            if let Event::Playback(event) = desk_client.next_event().await.unwrap().unwrap()
                 && event.state.status == PlaybackStatus::Stopped
             {
                 break;
@@ -2144,7 +2144,7 @@ async fn a_satellites_clients_hear_when_the_hub_goes_and_comes_back() {
         // Nothing is asked of the hub: the satellite finds out by itself,
         // and says so on its own status.
         loop {
-            if let Event::Servers(_) = desk_client.next_event().await.unwrap()
+            if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
                 && desk_client.status().await.unwrap().hub.unwrap().answers == Some(false)
             {
                 break;
@@ -2152,7 +2152,7 @@ async fn a_satellites_clients_hear_when_the_hub_goes_and_comes_back() {
         }
         let _hub = start_on(&scratch, "hub", Listen::on_port(port)).await;
         loop {
-            if let Event::Servers(_) = desk_client.next_event().await.unwrap()
+            if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
                 && desk_client.status().await.unwrap().hub.unwrap().answers == Some(true)
             {
                 break;
@@ -2382,7 +2382,7 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
             .unwrap();
         let mut held = false;
         loop {
-            if let Event::Playback(event) = desk_client.next_event().await.unwrap() {
+            if let Event::Playback(event) = desk_client.next_event().await.unwrap().unwrap() {
                 if event.state.status == PlaybackStatus::Playing && !held {
                     relay.hold(true);
                     held = true;
@@ -2441,7 +2441,7 @@ async fn rate(hub_client: &Client, rating: u32) {
 /// answers, or does not.
 async fn hub_answers(desk_client: &mut Client, answers: bool) {
     loop {
-        if let Event::Servers(_) = desk_client.next_event().await.unwrap()
+        if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
             && desk_client.status().await.unwrap().hub.unwrap().answers == Some(answers)
         {
             return;
@@ -2463,7 +2463,7 @@ async fn a_satellites_client_hears_the_hubs_events_again_after_the_hub_restarts(
             .unwrap();
         rate(&hub_client, 60).await;
         loop {
-            if let Event::Library(_) = desk_client.next_event().await.unwrap() {
+            if let Event::Library(_) = desk_client.next_event().await.unwrap().unwrap() {
                 break;
             }
         }
@@ -2478,7 +2478,7 @@ async fn a_satellites_client_hears_the_hubs_events_again_after_the_hub_restarts(
 
         rate(&hub_client, 80).await;
         loop {
-            if let Event::Library(_) = desk_client.next_event().await.unwrap() {
+            if let Event::Library(_) = desk_client.next_event().await.unwrap().unwrap() {
                 break;
             }
         }
@@ -2506,7 +2506,7 @@ async fn a_satellites_client_that_subscribes_while_the_hub_is_away_hears_it_when
 
         rate(&hub_client, 80).await;
         loop {
-            if let Event::Library(_) = desk_client.next_event().await.unwrap() {
+            if let Event::Library(_) = desk_client.next_event().await.unwrap().unwrap() {
                 break;
             }
         }
@@ -2536,7 +2536,7 @@ async fn a_satellites_client_that_unsubscribes_is_unsubscribed_at_the_hub() {
         desk_client.subscribe(&[Topic::Library]).await.unwrap();
         rate(&hub_client, 60).await;
         loop {
-            if let Event::Library(_) = desk_client.next_event().await.unwrap() {
+            if let Event::Library(_) = desk_client.next_event().await.unwrap().unwrap() {
                 break;
             }
         }
@@ -2772,7 +2772,7 @@ async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() 
         c.subscribe(&[Topic::Jobs]).await.unwrap();
         let job = c.call::<TranscodePrune>(&TranscodePruneParams {idempotency_key:key()}).await.unwrap().job;
         loop {
-            if let Event::Jobs(event) = c.next_event().await.unwrap()
+            if let Event::Jobs(event) = c.next_event().await.unwrap().unwrap()
                 && event.job.job_id == job.job_id && event.job.state.ended() {
                 assert_eq!(event.job.state, ritornel_client::contract::JobState::Succeeded);
                 break;
@@ -2814,7 +2814,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
             .await
             .unwrap();
         assert!(matches!(
-            hub_client.next_event().await.unwrap(),
+            hub_client.next_event().await.unwrap().unwrap(),
             Event::Players
         ));
         let list = hub_client
@@ -2858,7 +2858,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
         hub.rename("Hall speakers").unwrap();
         loop {
             assert!(matches!(
-                desk_client.next_event().await.unwrap(),
+                desk_client.next_event().await.unwrap().unwrap(),
                 Event::Players
             ));
             let rows = desk_client
@@ -2876,7 +2876,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
         desk.rename("Desk speakers").unwrap();
         loop {
             assert!(matches!(
-                hub_client.next_event().await.unwrap(),
+                hub_client.next_event().await.unwrap().unwrap(),
                 Event::Players
             ));
             let rows = hub_client
@@ -2934,7 +2934,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
                 break;
             }
             assert!(matches!(
-                hub_client.next_event().await.unwrap(),
+                hub_client.next_event().await.unwrap().unwrap(),
                 Event::Players
             ));
         }
@@ -2976,7 +2976,7 @@ async fn the_hub_reports_what_plays_on_the_satellite_and_its_open_output() {
             .unwrap();
         loop {
             assert!(matches!(
-                hub_client.next_event().await.unwrap(),
+                hub_client.next_event().await.unwrap().unwrap(),
                 Event::Players
             ));
             let list = hub_client
@@ -3017,7 +3017,7 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
             {
                 break;
             }
-            observer.next_event().await.unwrap();
+            observer.next_event().await.unwrap().unwrap();
         }
         let (tx, rx) = hub.connect_in_memory(TokenRole::Guest);
         let limited = Client::over_memory(tx, rx);
@@ -3106,7 +3106,7 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
             {
                 break p;
             }
-            observer.next_event().await.unwrap();
+            observer.next_event().await.unwrap().unwrap();
         };
         let Err(ritornel_client::Error::Call(error)) = other_client
             .call_raw("playback.get", json!({"player":id}))
@@ -3482,7 +3482,7 @@ async fn wait_for_player(observer: &mut Client, id: ritornel_contract::Id) {
         {
             break;
         }
-        observer.next_event().await.unwrap();
+        observer.next_event().await.unwrap().unwrap();
     }
 }
 
@@ -3501,7 +3501,7 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
     };
     let volume = async |c: &mut Client, player: Option<Id>, volume: f64| {
         loop {
-            if let Event::Playback(e) = c.next_event().await.unwrap() {
+            if let Event::Playback(e) = c.next_event().await.unwrap().unwrap() {
                 assert_eq!(e.player, player);
                 if (e.state.volume - volume).abs() < 0.0001 {
                     break;
@@ -3584,7 +3584,7 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
         let mut seen_state = false;
         let mut seen_queue = false;
         while !(seen_state && seen_queue) {
-            match o.next_event().await.unwrap() {
+            match o.next_event().await.unwrap().unwrap() {
                 Event::Playback(e) if e.player == Some(id) => {
                     assert_eq!(e.state.status, PlaybackStatus::Stopped);
                     seen_state = true;
@@ -3855,11 +3855,12 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
         let entry = move_track(&h, tone).await["entryId"].clone();
         let outbound =
             json!({"idempotencyKey":key(),"entryId":entry,"from":hub.server_id(),"to":id});
-        let respond = |c: &Client, r: Request, outcome| {
+        let respond = async |c: &Client, r: Request, outcome| {
             c.respond(Response {
                 id: Some(r.id),
                 outcome,
             })
+            .await
             .unwrap()
         };
         let (result, snapshot) = tokio::join!(h.call_raw("playback.move", outbound), async {
@@ -3870,7 +3871,8 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
                 &peer,
                 r,
                 Err(RpcError::new(ErrorCode::Invalid, "cannot accept queue")),
-            );
+            )
+            .await;
             snapshot
         });
         assert_eq!(code(&result.unwrap_err()), Some(ErrorCode::Invalid));
@@ -3893,10 +3895,10 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
             loop {
                 let r = requests.recv().await.unwrap();
                 if r.params.as_ref().unwrap()["step"] == "take" {
-                    respond(&peer, r, Ok(json!({"step":"taken","snapshot":snapshot})));
+                    respond(&peer, r, Ok(json!({"step":"taken","snapshot":snapshot}))).await;
                     break;
                 }
-                respond(&peer, r, Ok(json!({"step":"notLoaded"})));
+                respond(&peer, r, Ok(json!({"step":"notLoaded"}))).await;
             }
         });
         let receipt = receipt.unwrap();
@@ -3905,7 +3907,7 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
             if r.params.as_ref().unwrap()["step"] == "release" {
                 break;
             }
-            respond(&peer, r, Ok(json!({"step":"notLoaded"})));
+            respond(&peer, r, Ok(json!({"step":"notLoaded"}))).await;
         }
         drop(peer);
         drop(db);
@@ -3918,10 +3920,10 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
             let r = requests.recv().await.unwrap();
             if r.params.as_ref().unwrap()["step"] == "release" {
                 assert_eq!(r.params.as_ref().unwrap()["movement"], inbound);
-                respond(&again, r, Ok(json!({"step":"released"})));
+                respond(&again, r, Ok(json!({"step":"released"}))).await;
                 break;
             }
-            respond(&again, r, Ok(json!({"step":"notLoaded"})));
+            respond(&again, r, Ok(json!({"step":"notLoaded"}))).await;
         }
         assert_eq!(h.call_raw("playback.move", inbound).await.unwrap(), receipt);
     })
@@ -3994,12 +3996,12 @@ async fn recover_lost_load(destination_kept_queue: bool) {
                 controller.call_raw("playback.move", movement.clone()),
                 async {
                     tokio::task::yield_now().await;
-                    again.respond(answer).unwrap();
+                    again.respond(answer).await.unwrap();
                 }
             );
             assert_eq!(retry.unwrap()["status"], "done");
         } else {
-            again.respond(answer).unwrap();
+            again.respond(answer).await.unwrap();
             let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
             while db
                 .query_row(
@@ -4954,7 +4956,7 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
         hub_client.subscribe(&[Topic::Jobs]).await.unwrap();
         let job = hub_client.start_scan(key(), source_id).await.unwrap().job;
         loop {
-            if let Event::Jobs(event) = hub_client.next_event().await.unwrap()
+            if let Event::Jobs(event) = hub_client.next_event().await.unwrap().unwrap()
                 && event.job.job_id == job.job_id
                 && event.job.state.ended()
             {
@@ -5152,6 +5154,7 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
                 id: Some(probe.id),
                 outcome: Ok(json!({"step": "loaded"})),
             })
+            .await
             .unwrap();
         });
         assert_eq!(moved.unwrap()["status"], "done");
@@ -5177,6 +5180,7 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
                 id: Some(probe.id),
                 outcome: Ok(json!({"step": "notLoaded"})),
             })
+            .await
             .unwrap();
         });
         assert_eq!(code(&failed.unwrap_err()), Some(ErrorCode::Unavailable));
@@ -5327,11 +5331,12 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
 
         let (peer, mut requests) = scripted_peer(&scratch, &hub).await;
         wait_for_player(&mut controller, desk_id).await;
-        let respond = |c: &Client, r: Request, outcome| {
+        let respond = async |c: &Client, r: Request, outcome| {
             c.respond(Response {
                 id: Some(r.id),
                 outcome,
             })
+            .await
             .unwrap()
         };
 
@@ -5351,7 +5356,8 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
                     &peer,
                     r,
                     Err(RpcError::new(ErrorCode::Invalid, "capture snapshot")),
-                );
+                )
+                .await;
                 snapshot
             });
         assert_eq!(code(&refused.unwrap_err()), Some(ErrorCode::Invalid));
@@ -5369,10 +5375,10 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             loop {
                 let r = requests.recv().await.unwrap();
                 if r.params.as_ref().unwrap()["step"] == "take" {
-                    respond(&peer, r, Ok(json!({"step": "taken", "snapshot": snapshot})));
+                    respond(&peer, r, Ok(json!({"step": "taken", "snapshot": snapshot}))).await;
                     break;
                 }
-                respond(&peer, r, Ok(json!({"step": "notLoaded"})));
+                respond(&peer, r, Ok(json!({"step": "notLoaded"}))).await;
             }
         });
         assert_eq!(moved.unwrap()["status"], "done");
@@ -5381,7 +5387,7 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             if r.params.as_ref().unwrap()["step"] == "release" {
                 break;
             }
-            respond(&peer, r, Ok(json!({"step": "notLoaded"})));
+            respond(&peer, r, Ok(json!({"step": "notLoaded"}))).await;
         }
         drop(peer);
         drop(controller);
@@ -5453,10 +5459,10 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
                     release.params.as_ref().unwrap()["movement"]["idempotencyKey"],
                     json!(move_key)
                 );
-                respond(&peer, release, Ok(json!({"step": "released"})));
+                respond(&peer, release, Ok(json!({"step": "released"}))).await;
                 break;
             }
-            respond(&peer, release, Ok(json!({"step": "notLoaded"})));
+            respond(&peer, release, Ok(json!({"step": "notLoaded"}))).await;
         }
         loop {
             let left: i64 = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db"))
@@ -5580,7 +5586,7 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         loop {
-            if let Event::Devices(event) = desk_client.next_event().await.unwrap() {
+            if let Event::Devices(event) = desk_client.next_event().await.unwrap().unwrap() {
                 assert_eq!(event.device_id, device_id);
                 break;
             }

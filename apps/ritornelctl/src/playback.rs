@@ -376,9 +376,9 @@ pub(crate) fn play(
             now = match server::next_event(client).await? {
                 // This connection follows one player. Older snapshots may
                 // already be queued when playback.get returns.
-                Event::Playback(event) if event.state.revision > now.revision => event.state,
-                Event::Players => state(client, player).await?,
-                _ => continue,
+                Some(Event::Playback(event)) if event.state.revision > now.revision => event.state,
+                Some(Event::Players) | None => state(client, player).await?,
+                Some(_) => continue,
             };
         }
     })?

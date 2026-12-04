@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, HubStatus, Id,
-    MIN_CONTRACT_VERSION, Permission, PresenceHello, RpcError, ServerRole, Topic,
+    CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, HubStatus, Id, MIN_CONTRACT_VERSION,
+    Permission, PresenceHello, RpcError, ServerRole, Topic,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{Clock, HubLink, SessionToken};
@@ -85,14 +85,18 @@ const RETRY_AFTER_MS: i64 = 2_000;
 
 /// How long a call waits for the hub's answer: a lookup of an album's
 /// discs as long as it can take
-/// ([`HUB_LOOKUP_WAIT`](crate::bounds::HUB_LOOKUP_WAIT)), a device ejected or
-/// forgotten as long as its system can
-/// ([`HUB_DEVICE_WAIT`](crate::bounds::HUB_DEVICE_WAIT)), any other
+/// ([`HUB_LOOKUP_WAIT`](crate::bounds::HUB_LOOKUP_WAIT)), device I/O calls as
+/// long as the system can ([`HUB_DEVICE_WAIT`](crate::bounds::HUB_DEVICE_WAIT)),
+/// listening-history zone rebuilds
+/// ([`HUB_REBUILD_WAIT`](crate::bounds::HUB_REBUILD_WAIT)), and any other
 /// `call_wait`.
 fn wait_for(method: &str, call_wait: std::time::Duration) -> std::time::Duration {
     match method {
         "corrections.lookup" => call_wait.max(crate::bounds::HUB_LOOKUP_WAIT),
-        "devices.eject" | "devices.forget" => call_wait.max(crate::bounds::HUB_DEVICE_WAIT),
+        "devices.eject" | "devices.forget" | "devices.formats" => {
+            call_wait.max(crate::bounds::HUB_DEVICE_WAIT)
+        }
+        "history.setZones" => call_wait.max(crate::bounds::HUB_REBUILD_WAIT),
         _ => call_wait,
     }
 }
@@ -524,6 +528,7 @@ impl Uplink {
         } else {
             Client::connect_over(stream, address, &credential).await
         }
+        .map(|client| client.with_call_timeout(None))
         .map_err(|error| match error {
             ritornel_client::Error::Refused { status: 401 } => {
                 "the hub no longer takes this server's link: join it again with a new invite from \
@@ -1034,14 +1039,28 @@ fn followed(session: &Session) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {
 /// closes is let go, and a session that follows the hub's events is
 /// marked to be subscribed again on a new one.
 async fn relay(
-    mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    mut events: ritornel_client::EventReceiver,
     hub: Id,
     session: Weak<Session>,
     client: Weak<Client>,
     sessions: Arc<Mutex<HashMap<u64, Arc<Client>>>>,
     cut: Arc<Cut>,
 ) {
-    while let Some(mut event) = events.recv().await {
+    while let Some(item) = events.recv().await {
+        let mut event = match item {
+            Ok(event) => event,
+            Err(ritornel_client::EventError::MalformedFrame { reason }) => {
+                warn!(hub = %hub, reason, "ignoring malformed hub event");
+                continue;
+            }
+            Err(ritornel_client::EventError::Lagged { dropped }) => {
+                warn!(hub = %hub, dropped, "hub event relay lagged; closing downstream session");
+                if let Some(session) = session.upgrade() {
+                    session.close();
+                }
+                break;
+            }
+        };
         let Some(session) = session.upgrade() else {
             return;
         };
@@ -1183,7 +1202,7 @@ async fn answer_player_calls(
                         "too many concurrent diagnostic requests on this satellite",
                     )),
                 };
-                if client.respond(busy).is_err() {
+                if client.respond(busy).await.is_err() {
                     break;
                 }
                 continue;
@@ -1196,7 +1215,7 @@ async fn answer_player_calls(
                     tokio::task::spawn_blocking(move || core.answer_hub_call(&session, request))
                         .await
                 {
-                    let _ = client.respond(response);
+                    let _ = client.respond(response).await;
                 }
             });
             continue;
@@ -1207,7 +1226,7 @@ async fn answer_player_calls(
         else {
             break;
         };
-        if client.respond(response).is_err() {
+        if client.respond(response).await.is_err() {
             break;
         }
     }
@@ -1454,6 +1473,14 @@ pub(crate) mod wait_tests {
             super::wait_for("corrections.lookup", usual),
             crate::bounds::HUB_LOOKUP_WAIT
         );
+        assert_eq!(
+            super::wait_for("devices.formats", usual),
+            crate::bounds::HUB_DEVICE_WAIT
+        );
+        assert_eq!(
+            super::wait_for("history.setZones", usual),
+            crate::bounds::HUB_REBUILD_WAIT
+        );
     }
 
     /// A link to a hub that is not there.
@@ -1499,5 +1526,131 @@ pub(crate) mod wait_tests {
         // Only an accepted session resets back to the minimum wait.
         assert_eq!(backoff.delay(true), Duration::from_millis(250));
         assert_eq!(backoff.delay(false), Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use ritornel_client::Client;
+    use ritornel_contract::{EVENT_METHOD, Frame, Id, Notification};
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    use super::{Cut, relay};
+    use crate::session::SessionGrant;
+
+    fn server_event_frame(revision: u64) -> String {
+        Frame::Notification(Notification {
+            method: EVENT_METHOD.to_owned(),
+            params: Some(json!({
+                "topic": "servers",
+                "server": {
+                    "serverId": "00000000-0000-7000-8000-000000000001",
+                    "name": "Hub",
+                    "role": "hub",
+                    "isThisServer": true,
+                    "reachable": true,
+                    "sinceMs": null,
+                    "contractVersion": 14,
+                    "minContractVersion": 14,
+                    "capabilities": [],
+                    "revision": revision,
+                }
+            })),
+        })
+        .encode()
+    }
+
+    async fn lagged_upstream() -> (
+        Arc<Client>,
+        ritornel_client::EventReceiver,
+        mpsc::Sender<String>,
+    ) {
+        let (to_hub, _from_client) = mpsc::channel::<String>(16);
+        let (to_client, from_hub) = mpsc::channel::<String>(2048);
+        let mut client = Client::over_memory(to_hub, from_hub);
+        let events = client.take_events();
+        // Overrun the client's 1024-event ring buffer before relay starts reading.
+        for revision in 1..=1100 {
+            to_client.send(server_event_frame(revision)).await.unwrap();
+        }
+        // Wait until the client's background reader has drained the channel into the ring.
+        while to_client.capacity() < to_client.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        (Arc::new(client), events, to_client)
+    }
+
+    #[tokio::test]
+    async fn lag_closes_downstream_session_and_ends_event_wait() {
+        let (core, _scratch) = crate::testing::core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        let (upstream, events, _keep_hub_open) = lagged_upstream().await;
+        let sessions = Arc::new(Mutex::new(HashMap::from([(
+            session.id(),
+            Arc::clone(&upstream),
+        )])));
+        let cut = Arc::new(Cut::default());
+
+        let waiter = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.next().await }
+        });
+        relay(
+            events,
+            Id::from_bytes([1; 16]),
+            Arc::downgrade(&session),
+            Arc::downgrade(&upstream),
+            Arc::clone(&sessions),
+            cut,
+        )
+        .await;
+
+        assert!(session.is_closed());
+        let next = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("downstream waiter unblocked")
+            .unwrap();
+        assert!(next.is_none());
+        assert!(!sessions.lock().unwrap().contains_key(&session.id()));
+    }
+
+    #[tokio::test]
+    async fn lag_closes_downstream_session_after_upstream_replacement() {
+        let (core, _scratch) = crate::testing::core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        let (old_upstream, events, _keep_old_open) = lagged_upstream().await;
+        let (to_hub, _from_client) = mpsc::channel::<String>(16);
+        let (_to_client, from_hub) = mpsc::channel::<String>(16);
+        let replacement = Arc::new(Client::over_memory(to_hub, from_hub));
+        // Simulate a concurrent forwarded RPC replacing the active upstream before lag is handled.
+        let sessions = Arc::new(Mutex::new(HashMap::from([(
+            session.id(),
+            Arc::clone(&replacement),
+        )])));
+        let cut = Arc::new(Cut::default());
+
+        relay(
+            events,
+            Id::from_bytes([1; 16]),
+            Arc::downgrade(&session),
+            Arc::downgrade(&old_upstream),
+            Arc::clone(&sessions),
+            cut,
+        )
+        .await;
+
+        assert!(session.is_closed());
+        let held = sessions
+            .lock()
+            .unwrap()
+            .get(&session.id())
+            .cloned()
+            .unwrap();
+        assert!(Arc::ptr_eq(&held, &replacement));
     }
 }

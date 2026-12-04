@@ -8,7 +8,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use ritornel_client::contract::{CONTRACT_VERSION, ClientKind, HelloParams, MIN_CONTRACT_VERSION};
-use ritornel_client::{Client, local};
+use ritornel_client::{Client, EventError, local};
 
 use crate::cli::{Error, ServerArgs};
 
@@ -79,7 +79,11 @@ pub(crate) fn ask_for<T>(
         let asked = async {
             // Finding the server and saying hello never take long.
             let mut client = tokio::time::timeout(FIND_WAIT, async {
-                let client = local::find(&data_dir).await?.connect().await?;
+                let client = local::find(&data_dir)
+                    .await?
+                    .connect()
+                    .await?
+                    .with_call_timeout(wait);
                 client
                     .hello(&HelloParams {
                         presence: None,
@@ -105,13 +109,19 @@ pub(crate) fn ask_for<T>(
     answer.map_err(|failed| failed.map_or(Error::TimedOut, Error::Client))
 }
 
+/// Reads the next server event, returning `Ok(None)` if the event stream lagged
+/// or skipped a malformed event so callers can re-read current state and keep
+/// waiting.
 pub(crate) async fn next_event(
     client: &mut Client,
-) -> Result<ritornel_client::contract::Event, ritornel_client::Error> {
-    client
-        .next_event()
-        .await
-        .ok_or_else(|| ritornel_client::Error::Transport("the connection closed".into()))
+) -> Result<Option<ritornel_client::contract::Event>, ritornel_client::Error> {
+    match client.next_event().await {
+        Some(Ok(event)) => Ok(Some(event)),
+        Some(Err(EventError::Lagged { .. } | EventError::MalformedFrame { .. })) => Ok(None),
+        None => Err(ritornel_client::Error::Transport(
+            "the connection closed".into(),
+        )),
+    }
 }
 
 /// Escapes control characters and Unicode bidirectional/line-separator

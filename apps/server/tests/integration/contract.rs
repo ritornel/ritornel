@@ -326,7 +326,7 @@ async fn creating_a_library_makes_the_server_its_hub(via: Via) {
         role: ServerRole::Hub,
         ..info(&running, "Ritornel server", 2)
     };
-    let Some(Event::Servers(event)) = client.next_event().await else {
+    let Some(Ok(Event::Servers(event))) = client.next_event().await else {
         panic!("the server's new status was not sent");
     };
     assert_eq!(event.server, hub);
@@ -455,7 +455,7 @@ async fn a_folder_is_added_as_a_source_once_and_only_where_there_is_one(via: Via
 async fn ended(client: &mut Client, job_id: Id) -> (ritornel_client::contract::Job, Vec<u64>) {
     let mut revisions = Vec::new();
     loop {
-        match client.next_event().await.unwrap() {
+        match client.next_event().await.unwrap().unwrap() {
             Event::Jobs(event) if event.job.job_id == job_id && event.job.state.ended() => {
                 return (event.job, revisions);
             }
@@ -470,7 +470,7 @@ async fn ended(client: &mut Client, job_id: Id) -> (ritornel_client::contract::J
 /// can come before the library's last change when the session sends late.
 async fn said(client: &mut Client, mut revisions: Vec<u64>, revision: u64) -> Vec<u64> {
     while revisions.last() < Some(&revision) {
-        if let Event::Library(event) = client.next_event().await.unwrap() {
+        if let Event::Library(event) = client.next_event().await.unwrap().unwrap() {
             revisions.push(event.library_revision);
         }
     }
@@ -711,7 +711,7 @@ async fn a_subscriber_is_sent_a_servers_event_and_after_unsubscribing_none(via: 
 
     // Trigger a server status change to verify the `servers` topic event.
     running.server.rename("attic").unwrap();
-    let Some(Event::Servers(event)) = subscriber.next_event().await else {
+    let Some(Ok(Event::Servers(event))) = subscriber.next_event().await else {
         panic!("the connection closed");
     };
     // The event is the server's full status, not what changed in it.
@@ -754,7 +754,7 @@ async fn changes_a_client_has_not_read_yet_reach_it_as_one_event(via: Via) {
     running.server.rename("attic").unwrap();
     running.server.rename("cellar").unwrap();
 
-    let Some(Event::Servers(event)) = subscriber.next_event().await else {
+    let Some(Ok(Event::Servers(event))) = subscriber.next_event().await else {
         panic!("the connection closed");
     };
     assert_eq!(event.server, info(&running, "cellar", 3));
@@ -2119,7 +2119,7 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
         owner.subscribe(&[Topic::Jobs]).await.unwrap();
         let scan = owner.start_scan(key(), source.source_id).await.unwrap().job;
         loop {
-            if let Some(Event::Jobs(e)) = owner.next_event().await
+            if let Some(Ok(Event::Jobs(e))) = owner.next_event().await
                 && e.job.job_id == scan.job_id
                 && e.job.state.ended()
             {

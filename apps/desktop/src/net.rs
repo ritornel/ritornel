@@ -15,16 +15,15 @@ use hyper::body::Bytes;
 use hyper::client::conn::http1::SendRequest;
 use hyper::header::HOST;
 use hyper_util::rt::TokioIo;
-use ritornel_client::Client;
 use ritornel_client::local::LocalServer;
+use ritornel_client::{Client, EventReceiver};
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Event, HelloParams, Id, MEDIA_TOKEN_PARAM,
+    CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, HelloParams, Id, MEDIA_TOKEN_PARAM,
     MIN_CONTRACT_VERSION, Permission, ServerRole, ServerStatus, Topic, Versions, capability, route,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Covers asked of the server, for the script's `count` step.
 static ART_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -107,7 +106,7 @@ impl Net {
     /// of their own; their end is the session's.
     pub(crate) async fn open(
         server: &LocalServer,
-    ) -> Result<(Self, UnboundedReceiver<Event>), ritornel_client::Error> {
+    ) -> Result<(Self, EventReceiver), ritornel_client::Error> {
         let mut client = server.connect().await?;
         let descriptor = client
             .hello(&HelloParams {
@@ -404,6 +403,7 @@ impl ArtHttp {
             .await
             .map_err(|_| NoArt::Failed)?;
         stream.set_nodelay(true).map_err(|_| NoArt::Failed)?;
+        ritornel_client::set_tcp_keepalive(&stream);
         let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| NoArt::Failed)?;

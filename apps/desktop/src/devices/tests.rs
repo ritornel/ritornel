@@ -591,8 +591,6 @@ struct Open<'a> {
     /// What the window has said, in order: what it says now goes after a
     /// moment of the test's clock, which waiting for an answer may pass.
     said: Rc<RefCell<Vec<String>>>,
-    /// The session's events, kept so that it lasts.
-    events: mpsc::UnboundedSender<Event>,
     cx: &'a mut VisualTestContext,
 }
 
@@ -600,12 +598,15 @@ fn hub(fake: &Fake) -> Net {
     Net::test_session(fake.client(), ServerRole::Hub).with_devices()
 }
 
-fn open<'a>(fake: Fake, net: Net, cx: &'a mut TestAppContext) -> Open<'a> {
+fn open<'a>(fake: Fake, mut net: Net, cx: &'a mut TestAppContext) -> Open<'a> {
     // The answers come on the app's own network runtime, as they do when it
     // runs: from another thread. The clock stays the test's.
     cx.executor().allow_parking();
+    let Some(client) = Arc::get_mut(&mut net.client) else {
+        unreachable!("test net owns the only client handle");
+    };
+    let events = client.take_events();
     let net = Arc::new(net);
-    let (send, events) = mpsc::unbounded_channel();
     let link = cx.update(crate::link::unlinked);
     let notices = cx.new(|_| Notices::default());
     let said = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -631,7 +632,6 @@ fn open<'a>(fake: Fake, net: Net, cx: &'a mut TestAppContext) -> Open<'a> {
         devices,
         page,
         said,
-        events: send,
         cx,
     };
     open.settle();
@@ -755,14 +755,17 @@ impl Open<'_> {
 
     /// The session ends, and another begins with the same server.
     fn reconnect(&mut self) {
-        let (send, events) = mpsc::unbounded_channel();
-        let net = Arc::new(hub(&self.fake));
+        let mut net = hub(&self.fake);
+        let Some(client) = Arc::get_mut(&mut net.client) else {
+            unreachable!("test net owns the only client handle");
+        };
+        let events = client.take_events();
+        let net = Arc::new(net);
         self.link.update(self.cx, |_, cx| {
             cx.emit(crate::link::LinkEvent::Away);
         });
         self.link
             .update(self.cx, |link, cx| link.connect(net, events, cx));
-        self.events = send;
     }
 
     fn run(&self) -> Option<SyncDeviceRun> {

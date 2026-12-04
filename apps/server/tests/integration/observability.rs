@@ -95,7 +95,7 @@ async fn scan_track(scratch: &Scratch, hub: &mut Client) -> ritornel_client::con
     hub.subscribe(&[Topic::Jobs]).await.unwrap();
     let job = hub.start_scan(key(), source.source_id).await.unwrap().job;
     loop {
-        if let Event::Jobs(event) = hub.next_event().await.unwrap()
+        if let Event::Jobs(event) = hub.next_event().await.unwrap().unwrap()
             && event.job.job_id == job.job_id
             && event.job.state.ended()
         {

@@ -12,6 +12,7 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use ritornel_contract::route::{self, Health};
 use ritornel_contract::{PublicDescriptor, SocketTicket};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -35,6 +36,11 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 /// A local connection, upgrade, or HTTP exchange should answer promptly.
 const IO_WAIT: Duration = Duration::from_secs(10);
 
+/// TCP keepalive timings applied to client sockets so half-open connections
+/// surface promptly without adding platform-specific probe-count options.
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
 pub(crate) async fn within_deadline<T>(
     operation: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
@@ -43,8 +49,22 @@ pub(crate) async fn within_deadline<T>(
         .map_err(|_| transport("timed out waiting for the server"))?
 }
 
+/// Applies TCP keepalive timings to a connected client socket so half-open
+/// connections surface promptly without platform-specific probe-count options.
+pub fn set_tcp_keepalive(stream: &TcpStream) {
+    let keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
+
 pub(crate) async fn connect(endpoint: SocketAddr) -> Result<TcpStream, Error> {
-    within_deadline(async { TcpStream::connect(endpoint).await.map_err(transport) }).await
+    within_deadline(async {
+        let stream = TcpStream::connect(endpoint).await.map_err(transport)?;
+        set_tcp_keepalive(&stream);
+        Ok(stream)
+    })
+    .await
 }
 
 /// A connection already made to a server, kept open from one request to the
@@ -90,33 +110,71 @@ impl Connection {
 
     /// Asks for the bytes `range` of `GET <path>`, which are then read from
     /// what it returns. A server that does not take ranges answers with the
-    /// whole from its first byte, which [`Ranged::is_whole`] says.
+    /// whole from its first byte, which [`Ranged::is_whole`] says. An
+    /// RFC 9110 EOF-clamped `206 Partial Content` (`range.start..total` when
+    /// `total < range.end`) is accepted.
     pub async fn get_range(
         &mut self,
         path: &str,
         credential: &Credential,
         range: std::ops::Range<u64>,
     ) -> Result<Ranged, Error> {
+        let unexpected = |what: &str| Error::Protocol(format!("GET {path} {what}"));
+        if range.is_empty() {
+            return Err(unexpected(&format!(
+                "asked for an empty range {}..{}",
+                range.start, range.end
+            )));
+        }
         within_deadline(async {
-            let last = range.end.saturating_sub(1);
+            let last = range.end - 1;
             let request = self
                 .request(Method::GET, path, Some(credential))?
                 .header(RANGE, format!("bytes={}-{last}", range.start))
                 .body(Full::new(Bytes::new()))
                 .map_err(transport)?;
             let response = self.send(request).await?;
-            let unexpected = |what: &str| Error::Protocol(format!("GET {path} {what}"));
-            let header = |name| response.headers().get(name)?.to_str().ok();
-            let length = header(CONTENT_LENGTH).and_then(|length| length.parse::<u64>().ok());
-            let (whole, total) = match response.status() {
-                StatusCode::PARTIAL_CONTENT => header(CONTENT_RANGE)
-                    .and_then(content_range)
-                    .filter(|(sent, _)| *sent == range)
-                    .map(|(_, total)| (false, total))
-                    .ok_or_else(|| unexpected("answered with another range"))?,
+            let (whole, sent, total) = match response.status() {
+                StatusCode::PARTIAL_CONTENT => {
+                    let mut content_ranges = response.headers().get_all(CONTENT_RANGE).iter();
+                    let raw = content_ranges
+                        .next()
+                        .filter(|_| content_ranges.next().is_none())
+                        .and_then(|value| value.to_str().ok());
+                    let (sent, total) = raw
+                        .and_then(content_range)
+                        .filter(|(sent, total)| {
+                            sent.start == range.start && sent.end == range.end.min(*total)
+                        })
+                        .ok_or_else(|| unexpected("answered with another range"))?;
+                    let expected_len = sent.end - sent.start;
+                    if let Some(length) = content_length(response.headers(), &unexpected)?
+                        && length != expected_len
+                    {
+                        return Err(unexpected(
+                            "sent a Content-Length that disagrees with Content-Range",
+                        ));
+                    }
+                    (false, sent, total)
+                }
                 StatusCode::OK => {
-                    let total = length.ok_or_else(|| unexpected("did not say its length"))?;
-                    (true, total)
+                    let total = content_length(response.headers(), &unexpected)?
+                        .ok_or_else(|| unexpected("did not say its length"))?;
+                    (true, 0..total, total)
+                }
+                StatusCode::RANGE_NOT_SATISFIABLE => {
+                    let total = response
+                        .headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(unsatisfied_content_range);
+                    let detail = match total {
+                        Some(total) => {
+                            format!("range not satisfiable (HTTP 416, total {total} bytes)")
+                        }
+                        None => "was answered with HTTP 416".to_owned(),
+                    };
+                    return Err(unexpected(&detail));
                 }
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                     return Err(Error::Refused {
@@ -130,7 +188,9 @@ impl Connection {
             };
             Ok(Ranged {
                 whole,
+                range: sent,
                 total,
+                received: 0,
                 body: response.into_body(),
             })
         })
@@ -201,7 +261,9 @@ impl Connection {
 #[derive(Debug)]
 pub struct Ranged {
     whole: bool,
+    range: std::ops::Range<u64>,
     total: u64,
+    received: u64,
     body: hyper::body::Incoming,
 }
 
@@ -217,30 +279,86 @@ impl Ranged {
         self.total
     }
 
+    /// The byte range this response carries (`0..total` when [`is_whole`](Self::is_whole),
+    /// or the server's `Content-Range`, which may be clamped to `total` at EOF).
+    pub fn range(&self) -> std::ops::Range<u64> {
+        self.range.clone()
+    }
+
     /// Its next bytes, or none once all have been read. It gives up when none
     /// has come for 30 seconds.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
+        let expected = self.range.end - self.range.start;
         loop {
             let frame = tokio::time::timeout(DOWNLOAD_IDLE, self.body.frame())
                 .await
                 .map_err(|_| transport("the download stalled"))?;
-            let Some(frame) = frame else { return Ok(None) };
+            let Some(frame) = frame else {
+                if self.received != expected {
+                    return Err(transport(format!(
+                        "range body ended after {} of {expected} bytes",
+                        self.received
+                    )));
+                }
+                return Ok(None);
+            };
             if let Ok(data) = frame.map_err(transport)?.into_data() {
+                if data.is_empty() {
+                    continue;
+                }
+                self.received = self.received.saturating_add(data.len() as u64);
+                if self.received > expected {
+                    return Err(Error::Protocol(format!(
+                        "range body exceeded expected {expected} bytes"
+                    )));
+                }
                 return Ok(Some(data));
             }
         }
     }
 }
 
+fn content_length(
+    headers: &hyper::HeaderMap,
+    unexpected: &impl Fn(&str) -> Error,
+) -> Result<Option<u64>, Error> {
+    let Some(value) = headers.get(CONTENT_LENGTH) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(parse_u64_digits)
+        .map(Some)
+        .ok_or_else(|| unexpected("sent an invalid Content-Length"))
+}
+
+fn parse_u64_digits(value: &str) -> Option<u64> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+fn strip_bytes_unit(value: &str) -> Option<&str> {
+    let (unit, rest) = value.split_once(' ')?;
+    unit.eq_ignore_ascii_case("bytes").then_some(rest)
+}
+
 /// What a `Content-Range` says: the bytes sent, and how long the whole is.
 fn content_range(value: &str) -> Option<(std::ops::Range<u64>, u64)> {
-    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let rest = strip_bytes_unit(value)?;
+    let (range, total) = rest.split_once('/')?;
     let (first, last) = range.split_once('-')?;
-    let last: u64 = last.parse().ok()?;
-    Some((
-        first.parse().ok()?..last.checked_add(1)?,
-        total.parse().ok()?,
-    ))
+    let first = parse_u64_digits(first)?;
+    let last = parse_u64_digits(last)?;
+    let total = parse_u64_digits(total)?;
+    let end = last.checked_add(1)?;
+    (first <= last && end <= total).then_some((first..end, total))
+}
+
+/// Complete length reported by a `416` `Content-Range: bytes */<total>` header.
+fn unsatisfied_content_range(value: &str) -> Option<u64> {
+    parse_u64_digits(strip_bytes_unit(value)?.strip_prefix("*/")?)
 }
 
 /// What a request was answered with.
@@ -492,6 +610,211 @@ mod tests {
         assert_eq!(content_range("bytes 10-19/*"), None);
         assert_eq!(content_range("bytes */100"), None);
         assert_eq!(content_range("items 0-9/100"), None);
+    }
+
+    mod content_range_parsing {
+        use super::*;
+
+        #[test]
+        fn rejects_inverted_or_out_of_bounds_ranges() {
+            assert_eq!(content_range("bytes 20-10/100"), None);
+            assert_eq!(content_range("bytes 0-100/100"), None);
+            assert_eq!(content_range("bytes 0-0/0"), None);
+            assert_eq!(content_range("bytes +0-9/10"), None);
+            assert_eq!(content_range("bytes  0-9/10"), None);
+            assert_eq!(content_range("bytes 0-9/10 "), None);
+            assert_eq!(
+                content_range(&format!("bytes 0-{}/{}", u64::MAX, u64::MAX)),
+                None
+            );
+        }
+
+        #[test]
+        fn accepts_case_insensitive_bytes_unit() {
+            assert_eq!(content_range("BYTES 0-0/1"), Some((0..1, 1)));
+        }
+
+        #[test]
+        fn parses_unsatisfied_content_range() {
+            assert_eq!(unsatisfied_content_range("bytes */42"), Some(42));
+            assert_eq!(unsatisfied_content_range("bytes */*"), None);
+        }
+    }
+
+    mod get_range_behavior {
+        use std::net::Ipv4Addr;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use super::*;
+
+        const ENDPOINT: SocketAddr =
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 4747);
+
+        async fn serve_once(
+            range: std::ops::Range<u64>,
+            raw_response: &'static str,
+        ) -> Result<(Ranged, Vec<u8>), Error> {
+            let (ours, mut theirs) = tokio::io::duplex(4096);
+            let credential = Credential::new("test");
+            let server = async {
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    if let Ok(byte) = theirs.read_u8().await {
+                        req.push(byte);
+                    } else {
+                        return;
+                    }
+                }
+                theirs.write_all(raw_response.as_bytes()).await.unwrap();
+                let _ = theirs.shutdown().await;
+            };
+            let client = async {
+                let mut conn = Connection::over(ours, ENDPOINT).await?;
+                let mut ranged = conn.get_range("/v1/audio", &credential, range).await?;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = ranged.chunk().await? {
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok((ranged, bytes))
+            };
+            let (result, ()) = tokio::join!(client, server);
+            result
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn accepts_eof_clamped_partial_content() {
+            let (ranged, body) = serve_once(
+                80..128,
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 80-83/84\r\ncontent-length: 4\r\n\r\nlast",
+            )
+            .await
+            .unwrap();
+            assert!(!ranged.is_whole());
+            assert_eq!(ranged.total(), 84);
+            assert_eq!(body, b"last");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rejects_truncated_mid_file_partial_content() {
+            let err = serve_once(
+                16..32,
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 16-23/100\r\ncontent-length: 8\r\n\r\n12345678",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rejects_mismatched_content_length_on_partial_content() {
+            let err = serve_once(
+                0..4,
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/10\r\ncontent-length: 2\r\n\r\nab",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rejects_duplicate_content_range_headers() {
+            let err = serve_once(
+                0..4,
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/10\r\ncontent-range: bytes 0-3/10\r\ncontent-length: 4\r\n\r\nabcd",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn reports_transport_error_when_chunked_partial_content_ends_early() {
+            let err = serve_once(
+                0..4,
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/10\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Transport(_)), "{err:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rejects_chunked_partial_content_with_trailing_bytes() {
+            let err = serve_once(
+                0..4,
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/10\r\ntransfer-encoding: chunked\r\n\r\n4\r\nabcd\r\n1\r\nx\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rejects_empty_requested_range_before_sending() {
+            let (ours, mut theirs) = tokio::io::duplex(1024);
+            let credential = Credential::new("test");
+            let mut conn = Connection::over(ours, ENDPOINT).await.unwrap();
+            for empty in [0..0, 10..10, std::ops::Range { start: 10, end: 5 }] {
+                let err = conn
+                    .get_range("/v1/audio", &credential, empty)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+            }
+            drop(conn);
+            let mut sent = Vec::new();
+            theirs.read_to_end(&mut sent).await.unwrap();
+            assert!(sent.is_empty(), "empty range must not send an HTTP request");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn reports_total_length_on_416() {
+            let err = serve_once(
+                100..128,
+                "HTTP/1.1 416 Range Not Satisfiable\r\ncontent-range: bytes */84\r\ncontent-length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("416") && msg.contains("84"), "{msg}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn accepts_whole_200_with_zero_length() {
+            let (ranged, body) = serve_once(0..16, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(ranged.is_whole());
+            assert_eq!(ranged.total(), 0);
+            assert!(body.is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rejects_200_without_content_length() {
+            let err = serve_once(
+                0..16,
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        }
+    }
+
+    mod tcp_connect {
+        use super::*;
+
+        #[tokio::test]
+        async fn enables_keepalive() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let accept = tokio::spawn(async move { listener.accept().await });
+            let stream = connect(endpoint).await.unwrap();
+            assert!(SockRef::from(&stream).keepalive().unwrap());
+            let _ = accept.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -28,7 +28,9 @@ async fn a_snapshot_answered_after_a_newer_event_does_not_undo_it() {
 
     // What was sent before the reply is there to be read once it has come,
     // and which of the two a program takes first makes no difference.
-    let events: Vec<Event> = std::iter::from_fn(|| client.try_next_event()).collect();
+    let events: Vec<Event> = std::iter::from_fn(|| client.try_next_event())
+        .map(|item| item.unwrap())
+        .collect();
     assert_eq!(
         events,
         [
@@ -117,7 +119,7 @@ async fn each_resource_keeps_its_own_newest_however_they_are_mixed() {
         }
     );
     while let Some(event) = client.try_next_event() {
-        held.take(event);
+        held.take(event.unwrap());
     }
     held.take_playback(players.unwrap());
     for server in servers.unwrap().servers {
@@ -139,7 +141,7 @@ async fn events_read_on_a_task_of_their_own_are_whole_and_in_order() {
         let mut held = Held::default();
         let mut revisions = Vec::new();
         while let Some(event) = events.recv().await {
-            held.take(event);
+            held.take(event.unwrap());
             revisions.extend(held.shown().map(|(revision, _)| revision));
         }
         (held, revisions)

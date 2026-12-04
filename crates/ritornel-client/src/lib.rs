@@ -44,13 +44,13 @@ pub mod record;
 mod testing;
 mod transport;
 
-pub use client::Client;
+pub use client::{Client, EventError, EventReceiver};
 pub use command::idempotency_key;
 pub use credential::Credential;
 pub use error::{Error, NotRunning};
 pub use http::{
     Answer, Connection, Ranged, Stream, descriptor, get, get_media, get_media_over, get_over,
-    health, post, post_over, ticket,
+    health, post, post_over, set_tcp_keepalive, ticket,
 };
 /// The wire types, so that a program needs only this crate to use them.
 pub use ritornel_contract as contract;

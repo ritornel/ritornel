@@ -1,6 +1,7 @@
 //! A connection to one server: typed calls, and the events it sends.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
@@ -24,23 +25,123 @@ use ritornel_contract::{
     TopicsParams, ViewParams,
 };
 use serde_json::Value;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::coop;
 
 use crate::error::transport;
-use crate::transport::{Lost, Transport};
+use crate::transport::{Incoming, Lost, Transport};
 use crate::{Credential, Error};
+
+/// Bounded capacity of the outbound call queue before callers feel backpressure.
+const CALL_QUEUE_CAPACITY: usize = 64;
+
+/// Bounded capacity of prioritized `player_busy` refusals sent when the
+/// incoming peer-request queue is full, independent of `CALL_QUEUE_CAPACITY`.
+/// If this queue is also full, excess refusals are dropped so the reader never
+/// stalls and the caller waits out its own timeout.
+const BUSY_REPLY_CAPACITY: usize = 16;
+
+/// Bounded capacity of the inbound event ring buffer before older unread events
+/// are evicted and [`EventError::Lagged`] is surfaced.
+const EVENT_QUEUE_CAPACITY: usize = 1024;
+
+/// Default per-call RPC timeout applied when callers do not override it.
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a WebSocket may stay quiet before the client sends a Ping.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long the client waits for a matching Pong or other inbound traffic after
+/// sending a Ping before closing the connection.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long a connection that ends is given to say so, or to hand over what
 /// had already come.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
+/// Non-fatal error surfaced on a [`Client`]'s event stream.
+///
+/// After [`Lagged`](Self::Lagged), subsequent reads continue with the newest
+/// buffered events and callers should re-read snapshots to catch up. After
+/// [`MalformedFrame`](Self::MalformedFrame), subsequent reads continue with
+/// later frames (or yield `None` if the frame broke the connection's framing).
+/// When the connection closes, the stream yields `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventError {
+    /// The consumer fell behind the bounded event buffer and `dropped` older
+    /// events were evicted.
+    Lagged {
+        /// Number of events evicted since the previous read.
+        dropped: u64,
+    },
+    /// The server sent a malformed frame or event payload.
+    MalformedFrame {
+        /// Why the frame could not be decoded.
+        reason: String,
+    },
+}
+
+impl fmt::Display for EventError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lagged { dropped } => {
+                write!(f, "event buffer lagged ({dropped} events dropped)")
+            }
+            Self::MalformedFrame { reason } => {
+                write!(f, "the server sent a malformed event frame: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EventError {}
+
+type EventItem = Result<Event, String>;
+
+/// Bounded receiver for server-pushed [`Event`]s taken from a [`Client`] via
+/// [`Client::take_events`].
+#[derive(Debug)]
+pub struct EventReceiver(broadcast::Receiver<EventItem>);
+
+impl EventReceiver {
+    fn closed() -> Self {
+        Self(broadcast::channel(1).1)
+    }
+
+    /// Waits for the next event or event-stream error. Returns `None` once the
+    /// connection has closed and every buffered event has been read.
+    pub async fn recv(&mut self) -> Option<Result<Event, EventError>> {
+        match self.0.recv().await {
+            Ok(Ok(event)) => Some(Ok(event)),
+            Ok(Err(reason)) => Some(Err(EventError::MalformedFrame { reason })),
+            Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                Some(Err(EventError::Lagged { dropped }))
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+
+    /// Reads the next buffered event or error without waiting, or `None` if
+    /// nothing is ready right now.
+    pub fn try_recv(&mut self) -> Option<Result<Event, EventError>> {
+        match self.0.try_recv() {
+            Ok(Ok(event)) => Some(Ok(event)),
+            Ok(Err(reason)) => Some(Err(EventError::MalformedFrame { reason })),
+            Err(broadcast::error::TryRecvError::Lagged(dropped)) => {
+                Some(Err(EventError::Lagged { dropped }))
+            }
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                None
+            }
+        }
+    }
+}
+
 /// A full handler queue refuses just that call. The reader must still be able
 /// to deliver responses and events while the handler waits on another RPC.
 struct PeerRequests {
     queue: mpsc::Sender<Request>,
-    replies: UnboundedSender<String>,
+    replies: mpsc::Sender<String>,
 }
 
 impl PeerRequests {
@@ -60,9 +161,12 @@ impl PeerRequests {
                     id: Some(request.id),
                     outcome: Err(error),
                 };
-                self.replies
-                    .send(Frame::Response(reply).encode())
-                    .map_err(|_| Lost::Transport("the connection closed".into()))
+                match self.replies.try_send(Frame::Response(reply).encode()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Err(Lost::Transport("the connection closed".into()))
+                    }
+                }
             }
         }
     }
@@ -84,6 +188,7 @@ struct PendingAnswer {
 #[derive(Debug, Default)]
 struct Waiting {
     next: i64,
+    closed: bool,
     answers: HashMap<i64, PendingAnswer>,
 }
 
@@ -107,6 +212,12 @@ impl Drop for Pending<'_> {
     }
 }
 
+#[derive(Debug)]
+struct Outbound {
+    id: Option<i64>,
+    text: String,
+}
+
 /// A connection to one server.
 ///
 /// Calls may be made from several tasks at once: each gets the response
@@ -119,16 +230,19 @@ impl Drop for Pending<'_> {
 pub struct Client {
     error_observer: OnceLock<fn(&str, &Error)>,
     descriptor: Arc<RwLock<Option<Descriptor>>>,
-    calls: UnboundedSender<String>,
+    calls: mpsc::Sender<Outbound>,
+    call_timeout: Option<Duration>,
     // The connection task owns pending senders. Its runtime may stop while callers live elsewhere.
     waiting: Weak<Mutex<Waiting>>,
     // A stalled writer cannot observe the call queue closing.
     _close_on_drop: oneshot::Sender<()>,
-    events: UnboundedReceiver<Event>,
+    events: EventReceiver,
     requests: Option<mpsc::Receiver<Request>>,
 }
 
 impl Client {
+    /// Default per-call RPC timeout applied when callers do not override it.
+    pub const DEFAULT_CALL_TIMEOUT: Duration = DEFAULT_CALL_TIMEOUT;
     /// Opens the socket of the server at `endpoint` and presents the
     /// credential. The first call must then be [`hello`](Self::hello).
     ///
@@ -191,32 +305,41 @@ impl Client {
         Ok(client)
     }
 
+    /// Overrides the default per-call RPC timeout for calls on this client
+    /// (`None` disables the default timeout).
+    pub fn with_call_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
     /// Takes the hub's requests from a presence connection.
     pub fn take_requests(&mut self) -> Option<mpsc::Receiver<Request>> {
         self.requests.take()
     }
 
-    /// Sends a response on the same connection as its request.
-    pub fn respond(&self, response: Response) -> Result<(), Error> {
+    /// Sends a response on the same connection as its request, waiting for
+    /// outbound queue space and failing only if the connection has closed.
+    pub async fn respond(&self, response: Response) -> Result<(), Error> {
         self.calls
-            .send(Frame::Response(response).encode())
+            .send(Outbound {
+                id: None,
+                text: Frame::Response(response).encode(),
+            })
+            .await
             .map_err(|_| transport("the connection closed"))
     }
 
     fn start(transport: Transport, requests: Option<mpsc::Sender<Request>>) -> Self {
-        let (calls, queued) = mpsc::unbounded_channel();
-        let (events, received) = mpsc::unbounded_channel();
+        let (calls, queued) = mpsc::channel(CALL_QUEUE_CAPACITY);
+        let (events_tx, events_rx) = broadcast::channel(EVENT_QUEUE_CAPACITY);
         let waiting = Arc::new(Mutex::new(Waiting::default()));
         let descriptor = Arc::new(RwLock::new(None));
         let (lifetime, dropped) = oneshot::channel();
         tokio::spawn(run(
             transport,
             queued,
-            events,
-            requests.map(|queue| PeerRequests {
-                queue,
-                replies: calls.clone(),
-            }),
+            events_tx,
+            requests,
             waiting.clone(),
             Arc::clone(&descriptor),
             dropped,
@@ -225,9 +348,10 @@ impl Client {
             error_observer: OnceLock::new(),
             descriptor,
             calls,
+            call_timeout: Some(DEFAULT_CALL_TIMEOUT),
             waiting: Arc::downgrade(&waiting),
             _close_on_drop: lifetime,
-            events: received,
+            events: EventReceiver(events_rx),
             requests: None,
         }
     }
@@ -250,71 +374,109 @@ impl Client {
     /// result as JSON. The typed methods are built on it. It is also how a
     /// program calls a method this crate has no type for.
     pub async fn call_raw(&self, method: &str, params: Value) -> Result<Value, Error> {
-        self.observed(method, self.request(method, params).await)
+        self.observed(
+            method,
+            self.request(method, params, self.call_timeout).await,
+        )
     }
 
-    async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
-        let hook = match method {
-            ServerHello::NAME => {
-                let version = params
-                    .get("contractVersion")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(ContractRange::CURRENT.version);
-                let min = params
-                    .get("minContractVersion")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(ContractRange::CURRENT.min);
-                ResponseHook::Hello(ContractRange::new(version, min))
-            }
-            EventsSubscribe::NAME => ResponseHook::Subscribe,
-            _ => ResponseHook::None,
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, Error> {
+        let send_and_wait = async {
+            let permit = self
+                .calls
+                .reserve()
+                .await
+                .map_err(|_| transport("the connection closed"))?;
+            let hook = match method {
+                ServerHello::NAME => {
+                    let version = params
+                        .get("contractVersion")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(ContractRange::CURRENT.version);
+                    let min = params
+                        .get("minContractVersion")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(ContractRange::CURRENT.min);
+                    ResponseHook::Hello(ContractRange::new(version, min))
+                }
+                EventsSubscribe::NAME => ResponseHook::Subscribe,
+                _ => ResponseHook::None,
+            };
+            let (answer, answered) = oneshot::channel();
+            let id = {
+                let shared = self
+                    .waiting
+                    .upgrade()
+                    .ok_or_else(|| transport("the connection closed"))?;
+                let mut waiting = lock(&shared);
+                if waiting.closed {
+                    return Err(transport("the connection closed"));
+                }
+                waiting.next += 1;
+                let id = waiting.next;
+                waiting.answers.insert(
+                    id,
+                    PendingAnswer {
+                        sender: answer,
+                        hook,
+                    },
+                );
+                id
+            };
+            let mut pending = Pending {
+                waiting: &self.waiting,
+                id: Some(id),
+            };
+            let frame = Frame::Request(Request {
+                id: RequestId::Number(id),
+                method: method.to_owned(),
+                params: Some(params),
+            });
+            permit.send(Outbound {
+                id: Some(id),
+                text: frame.encode(),
+            });
+            let reply = answered
+                .await
+                .map_err(|_| transport("the connection closed"))?;
+            pending.id = None;
+            reply
         };
-        let (answer, answered) = oneshot::channel();
-        let id = {
-            let shared = self
-                .waiting
-                .upgrade()
-                .ok_or_else(|| transport("the connection closed"))?;
-            let mut waiting = lock(&shared);
-            waiting.next += 1;
-            let id = waiting.next;
-            waiting.answers.insert(
-                id,
-                PendingAnswer {
-                    sender: answer,
-                    hook,
-                },
-            );
-            id
-        };
-        let mut pending = Pending {
-            waiting: &self.waiting,
-            id: Some(id),
-        };
-        let frame = Frame::Request(Request {
-            id: RequestId::Number(id),
-            method: method.to_owned(),
-            params: Some(params),
-        });
-        self.calls
-            .send(frame.encode())
-            .map_err(|_| transport("the connection closed"))?;
-        let reply = answered
-            .await
-            .map_err(|_| transport("the connection closed"))?;
-        pending.id = None;
-        reply
+        match timeout {
+            Some(limit) => tokio::time::timeout(limit, send_and_wait)
+                .await
+                .map_err(|_| Error::Timeout {
+                    method: method.to_owned(),
+                    timeout: limit,
+                })?,
+            None => send_and_wait.await,
+        }
     }
 
     /// Calls a method of the contract, with the params and the result the
     /// method table gives it.
     pub async fn call<M: Method>(&self, params: &M::Params) -> Result<M::Result, Error> {
+        self.call_with_timeout::<M>(params, self.call_timeout).await
+    }
+
+    /// As [`call`](Self::call), overriding this client's default RPC timeout
+    /// for this call (`None` disables the timeout).
+    pub async fn call_with_timeout<M: Method>(
+        &self,
+        params: &M::Params,
+        timeout: Option<Duration>,
+    ) -> Result<M::Result, Error> {
         let result = async {
             let params = serde_json::to_value(params)
                 .map_err(|error| Error::Protocol(format!("the params of {}: {error}", M::NAME)))?;
-            let result = self.request(M::NAME, params).await?;
+            let result = self.request(M::NAME, params, timeout).await?;
             serde_json::from_value(result)
                 .map_err(|error| Error::Protocol(format!("the result of {}: {error}", M::NAME)))
         }
@@ -505,161 +667,308 @@ impl Client {
         self.call::<MediaTokenCall>(&NoParams {}).await
     }
 
-    /// The next event, waiting until there is one. `None` once the
-    /// connection has closed and every event it carried has been read.
+    /// The next event or event-stream error, waiting until there is one. `None`
+    /// once the connection has closed and every buffered event has been read.
     ///
     /// There is no replay: after a lost connection a client connects,
     /// subscribes and reads everything again.
-    pub async fn next_event(&mut self) -> Option<Event> {
+    pub async fn next_event(&mut self) -> Option<Result<Event, EventError>> {
         self.events.recv().await
     }
 
-    /// The next event if one has arrived, without waiting.
-    pub fn try_next_event(&mut self) -> Option<Event> {
-        self.events.try_recv().ok()
+    /// The next buffered event or error without waiting, or `None` if nothing
+    /// is ready right now.
+    pub fn try_next_event(&mut self) -> Option<Result<Event, EventError>> {
+        self.events.try_recv()
     }
 
-    /// Takes the events, for a program that reads them on a task of their
-    /// own while the client is shared for calls (calls take `&self`, and
-    /// reading an event takes `&mut self`). They arrive in the order the
-    /// server sent them, and the stream ends when the connection closes,
-    /// which is how such a program learns that it has. After this,
-    /// [`next_event`](Self::next_event) has nothing more to give.
-    pub fn take_events(&mut self) -> UnboundedReceiver<Event> {
-        let (_, closed) = mpsc::unbounded_channel();
-        std::mem::replace(&mut self.events, closed)
+    /// Takes the bounded event receiver, for a program that reads events on a
+    /// task of their own while the client is shared for calls (calls take
+    /// `&self`, and reading an event takes `&mut self`). Events arrive in the
+    /// order the server sent them, and the stream ends when the connection
+    /// closes. After this, [`next_event`](Self::next_event) returns `None`.
+    pub fn take_events(&mut self) -> EventReceiver {
+        std::mem::replace(&mut self.events, EventReceiver::closed())
     }
 }
 
-/// Owns the transport: sends each call, and hands each frame that arrives
-/// to whoever it is for. It ends when the client is dropped or the
-/// connection is lost.
+enum ReadEnd {
+    Clean,
+    Lost(Lost),
+}
+
+enum EventDecode {
+    Event(Event),
+    UnknownTopic,
+    Malformed(String),
+}
+
+/// Decodes an `event` notification payload, passing over unknown future topics
+/// while surfacing malformed payloads on missing or known topics.
+fn decode_event(params: Option<Value>) -> EventDecode {
+    let Some(params) = params else {
+        return EventDecode::Malformed("event notification is missing params".to_owned());
+    };
+    let Some(topic) = params.get("topic").and_then(Value::as_str) else {
+        return EventDecode::Malformed(
+            "event notification params must be an object with a string topic".to_owned(),
+        );
+    };
+    let Some(known) = Topic::ALL.iter().find(|known| known.as_str() == topic) else {
+        return EventDecode::UnknownTopic;
+    };
+    match serde_json::from_value::<Event>(params) {
+        Ok(event) => EventDecode::Event(event),
+        Err(error) => {
+            EventDecode::Malformed(format!("malformed {:?} event: {error}", known.as_str()))
+        }
+    }
+}
+
+/// Owns the transport: sends each call, drives WebSocket ping/pong liveness,
+/// and hands each frame that arrives to whoever it is for. It ends when the
+/// client is dropped or the connection is lost.
 async fn run(
     connection: Transport,
-    mut calls: UnboundedReceiver<String>,
-    events: UnboundedSender<Event>,
-    requests: Option<PeerRequests>,
+    mut calls: mpsc::Receiver<Outbound>,
+    events: broadcast::Sender<EventItem>,
+    requests: Option<mpsc::Sender<Request>>,
     waiting: Arc<Mutex<Waiting>>,
     descriptor: Arc<RwLock<Option<Descriptor>>>,
     dropped: oneshot::Receiver<()>,
 ) {
+    let supports_ping = connection.supports_ping();
     let (mut writer, mut reader) = connection.split();
-    let write = async {
-        while let Some(text) = calls.recv().await {
-            writer.send(text).await?;
+    let (requests, mut busy_rx) = match requests {
+        Some(queue) => {
+            let (replies, busy_rx) = mpsc::channel::<String>(BUSY_REPLY_CAPACITY);
+            (Some(PeerRequests { queue, replies }), Some(busy_rx))
         }
-        Ok::<(), Lost>(())
+        None => (None, None),
     };
-    let read = async {
-        while let Some(text) = reader.receive().await {
-            let frame = Frame::decode(&text?).map_err(|_| {
-                Lost::Protocol("the server sent something that is not a frame".to_owned())
-            })?;
-            match frame {
-                Frame::Response(Response {
-                    id: Some(RequestId::Number(id)),
-                    outcome,
-                }) => {
-                    let pending = lock(&waiting).answers.remove(&id);
-                    if let Some(pending) = pending {
-                        let delivered = match (pending.hook, outcome) {
-                            (ResponseHook::Hello(client_range), Ok(value)) => {
-                                match serde_json::from_value::<Descriptor>(value.clone()) {
-                                    Ok(desc) => {
-                                        let server_range = ContractRange::new(
-                                            desc.server.contract_version,
-                                            desc.server.min_contract_version,
-                                        );
-                                        if !client_range.overlaps(server_range) {
-                                            Err(Error::ContractVersion {
-                                                server: desc.server.contract_version,
-                                                server_min: desc.server.min_contract_version,
-                                            })
-                                        } else {
-                                            let mut held = descriptor
-                                                .write()
-                                                .unwrap_or_else(PoisonError::into_inner);
-                                            let stale = held.as_ref().is_some_and(|current| {
-                                                current.server.server_id == desc.server.server_id
-                                                    && current.server.revision
-                                                        > desc.server.revision
-                                            });
-                                            if !stale {
-                                                *held = Some(desc);
-                                            }
-                                            Ok(value)
-                                        }
-                                    }
-                                    Err(_) => Ok(value),
-                                }
+    let ping = Notify::new();
+    let (last_seen_tx, mut last_seen_rx) = watch::channel(tokio::time::Instant::now());
+
+    let (lost, graceful_close) = {
+        let write = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = ping.notified() => writer.ping().await?,
+                    Some(reply) = async {
+                        match busy_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => writer.send(reply).await?,
+                    outbound = calls.recv() => match outbound {
+                        Some(outbound) => {
+                            if let Some(id) = outbound.id
+                                && !lock(&waiting).answers.contains_key(&id)
+                            {
+                                continue;
                             }
-                            (ResponseHook::Subscribe, Ok(value)) => {
-                                if let Ok(subscribed) =
-                                    serde_json::from_value::<Subscriptions>(value.clone())
-                                    && let Some(snapshot) = subscribed.server
+                            writer.send(outbound.text).await?;
+                        }
+                        None => return Ok::<(), Lost>(()),
+                    },
+                }
+            }
+        };
+
+        let read = async {
+            while let Some(incoming) = reader.receive().await {
+                let text = match incoming {
+                    Ok(Incoming::Text(text)) => {
+                        last_seen_tx.send_replace(tokio::time::Instant::now());
+                        text
+                    }
+                    Ok(Incoming::Alive) => {
+                        last_seen_tx.send_replace(tokio::time::Instant::now());
+                        continue;
+                    }
+                    Err(lost) => return ReadEnd::Lost(lost),
+                };
+                let frame = match Frame::decode(&text) {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        return ReadEnd::Lost(Lost::Protocol(
+                            "the server sent something that is not a frame".to_owned(),
+                        ));
+                    }
+                };
+                match frame {
+                    Frame::Response(Response {
+                        id: Some(RequestId::Number(id)),
+                        outcome,
+                    }) => {
+                        let pending = lock(&waiting).answers.remove(&id);
+                        if let Some(pending) = pending {
+                            let delivered = match (pending.hook, outcome) {
+                                (ResponseHook::Hello(client_range), Ok(value)) => {
+                                    match serde_json::from_value::<Descriptor>(value.clone()) {
+                                        Ok(desc) => {
+                                            let server_range = ContractRange::new(
+                                                desc.server.contract_version,
+                                                desc.server.min_contract_version,
+                                            );
+                                            if !client_range.overlaps(server_range) {
+                                                Err(Error::ContractVersion {
+                                                    server: desc.server.contract_version,
+                                                    server_min: desc.server.min_contract_version,
+                                                })
+                                            } else {
+                                                let mut held = descriptor
+                                                    .write()
+                                                    .unwrap_or_else(PoisonError::into_inner);
+                                                let stale = held.as_ref().is_some_and(|current| {
+                                                    current.server.server_id
+                                                        == desc.server.server_id
+                                                        && current.server.revision
+                                                            > desc.server.revision
+                                                });
+                                                if !stale {
+                                                    *held = Some(desc);
+                                                }
+                                                Ok(value)
+                                            }
+                                        }
+                                        Err(_) => Ok(value),
+                                    }
+                                }
+                                (ResponseHook::Subscribe, Ok(value)) => {
+                                    if let Ok(subscribed) =
+                                        serde_json::from_value::<Subscriptions>(value.clone())
+                                        && let Some(snapshot) = subscribed.server
+                                        && let Some(desc) = descriptor
+                                            .write()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .as_mut()
+                                    {
+                                        desc.apply_servers_event(&snapshot);
+                                    }
+                                    Ok(value)
+                                }
+                                (_, outcome) => outcome.map_err(Error::Call),
+                            };
+                            let _ = pending.sender.send(delivered);
+                        }
+                    }
+                    Frame::Response(Response { id: None, .. }) => {
+                        return ReadEnd::Lost(Lost::Protocol(
+                            "the server answered without a request ID".to_owned(),
+                        ));
+                    }
+                    Frame::Request(request) => {
+                        if let Some(requests) = &requests
+                            && let Err(lost) = requests.deliver(request)
+                        {
+                            return ReadEnd::Lost(lost);
+                        }
+                    }
+                    Frame::Notification(note) if note.method == EVENT_METHOD => {
+                        match decode_event(note.params) {
+                            EventDecode::Event(event) => {
+                                if let Event::Servers(ref servers) = event
                                     && let Some(desc) = descriptor
                                         .write()
                                         .unwrap_or_else(PoisonError::into_inner)
                                         .as_mut()
                                 {
-                                    desc.apply_servers_event(&snapshot);
+                                    desc.apply_servers_event(servers);
                                 }
-                                Ok(value)
+                                let _ = events.send(Ok(event));
                             }
-                            (_, outcome) => outcome.map_err(Error::Call),
-                        };
-                        let _ = pending.sender.send(delivered);
-                    }
-                }
-                Frame::Response(Response { id: None, .. }) => {
-                    return Err(Lost::Protocol(
-                        "the server answered without a request ID".to_owned(),
-                    ));
-                }
-                Frame::Request(request) => {
-                    if let Some(requests) = &requests {
-                        requests.deliver(request)?;
-                    }
-                }
-                Frame::Notification(note) if note.method == EVENT_METHOD => {
-                    if let Some(event) = note.params.and_then(known) {
-                        if let Event::Servers(ref servers) = event
-                            && let Some(desc) = descriptor
-                                .write()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .as_mut()
-                        {
-                            desc.apply_servers_event(servers);
+                            EventDecode::UnknownTopic => {}
+                            EventDecode::Malformed(reason) => {
+                                let _ = events.send(Err(reason));
+                            }
                         }
-                        let _ = events.send(event);
+                    }
+                    _ => {}
+                }
+            }
+            ReadEnd::Clean
+        };
+
+        let heartbeat = async {
+            if !supports_ping {
+                return std::future::pending::<Lost>().await;
+            }
+            let idle = tokio::time::sleep(HEARTBEAT_INTERVAL);
+            tokio::pin!(idle);
+            loop {
+                let seen = *last_seen_rx.borrow_and_update();
+                let deadline = seen + HEARTBEAT_INTERVAL;
+                if tokio::time::Instant::now() < deadline {
+                    idle.as_mut().reset(deadline);
+                    (&mut idle).await;
+                    continue;
+                }
+                ping.notify_one();
+                idle.as_mut()
+                    .reset(tokio::time::Instant::now() + HEARTBEAT_TIMEOUT);
+                loop {
+                    if *last_seen_rx.borrow_and_update() != seen {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        changed = last_seen_rx.changed() => {
+                            if changed.is_err() {
+                                return std::future::pending().await;
+                            }
+                        }
+                        () = &mut idle => {
+                            return Lost::Transport("the server did not answer ping".to_owned());
+                        }
                     }
                 }
-                _ => {}
+            }
+        };
+
+        let mut read = pin!(read);
+        tokio::select! {
+            result = write => match result {
+                // A call that cannot be sent takes nothing from what the server
+                // sent before the connection was lost: whatever has come is read.
+                Err(lost) => {
+                    let effective = match tokio::time::timeout(CLOSE_WAIT, read_out(read.as_mut()))
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some(ReadEnd::Lost(read_lost)) => read_lost,
+                        Some(ReadEnd::Clean) | None => lost,
+                    };
+                    (Some(effective), false)
+                }
+                Ok(()) => (None, true),
+            },
+            end = &mut read => match end {
+                ReadEnd::Clean => (Some(Lost::Transport("the connection closed".into())), true),
+                ReadEnd::Lost(lost) => (Some(lost), false),
+            },
+            lost = heartbeat => (Some(lost), false),
+            _ = dropped => (None, true),
+        }
+    };
+
+    if let Some(Lost::Protocol(ref why)) = lost {
+        let _ = events.send(Err(why.clone()));
+    }
+    calls.close();
+    drop(events);
+    {
+        let mut waiting = lock(&waiting);
+        waiting.closed = true;
+        for (_, pending) in waiting.answers.drain() {
+            if let Some(ref lost) = lost {
+                let _ = pending.sender.send(Err(lost.clone().into()));
             }
         }
-        Err::<(), Lost>(Lost::Transport("the connection closed".into()))
-    };
-    let mut read = pin!(read);
-    let lost = tokio::select! {
-        result = write => match result {
-            // A call that cannot be sent takes nothing from what the server
-            // sent before the connection was lost: whatever has come is read.
-            Err(lost) => tokio::time::timeout(CLOSE_WAIT, read_out(read.as_mut()))
-                .await
-                .ok()
-                .flatten()
-                .or(Some(lost)),
-            Ok(()) => None,
-        },
-        result = &mut read => result.err(),
-        _ = dropped => None,
-    };
-    calls.close();
-    if let Some(lost) = lost {
-        for (_, pending) in lock(&waiting).answers.drain() {
-            let _ = pending.sender.send(Err(lost.clone().into()));
-        }
-    } else {
+    }
+    if graceful_close {
         let _ = tokio::time::timeout(CLOSE_WAIT, writer.close()).await;
     }
 }
@@ -667,11 +976,11 @@ async fn run(
 /// Goes on with `read` until nothing more has come, and says how it ended if
 /// it did. A task is made to give way after so much in one turn: one that was,
 /// with more there to read, goes on in its next.
-async fn read_out(mut read: Pin<&mut impl Future<Output = Result<(), Lost>>>) -> Option<Lost> {
+async fn read_out(mut read: Pin<&mut impl Future<Output = ReadEnd>>) -> Option<ReadEnd> {
     loop {
         let turn = poll_fn(|cx| {
             Poll::Ready(match read.as_mut().poll(cx) {
-                Poll::Ready(result) => ControlFlow::Break(result.err()),
+                Poll::Ready(end) => ControlFlow::Break(Some(end)),
                 Poll::Pending if coop::has_budget_remaining() => ControlFlow::Break(None),
                 Poll::Pending => ControlFlow::Continue(()),
             })
@@ -681,11 +990,6 @@ async fn read_out(mut read: Pin<&mut impl Future<Output = Result<(), Lost>>>) ->
         }
         tokio::task::yield_now().await;
     }
-}
-
-/// The event these params are, if it is one this program knows.
-fn known(params: Value) -> Option<Event> {
-    serde_json::from_value(params).ok()
 }
 
 #[cfg(test)]
@@ -700,7 +1004,7 @@ mod tests {
     #[test]
     fn a_full_peer_queue_refuses_just_the_new_call() {
         let (queue, mut requests) = mpsc::channel(1);
-        let (replies, mut sent) = mpsc::unbounded_channel();
+        let (replies, mut sent) = mpsc::channel(4);
         let peer = PeerRequests { queue, replies };
         let request = |id| Request {
             id: RequestId::Number(id),
@@ -961,7 +1265,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(client.next_event().await, Some(Event::Servers(_))));
+        assert!(matches!(
+            client.next_event().await,
+            Some(Ok(Event::Servers(_)))
+        ));
         assert!(client.can::<LibraryStats>());
         assert!(client.can_feature(Capability::CorrectionsLookup));
 
@@ -988,7 +1295,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(client.next_event().await, Some(Event::Servers(_))));
+        assert!(matches!(
+            client.next_event().await,
+            Some(Ok(Event::Servers(_)))
+        ));
         assert!(!client.can::<LibraryStats>());
         assert!(!client.can_feature(Capability::CorrectionsLookup));
         assert!(client.can_feature(Capability::Playback));
@@ -1020,7 +1330,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(client.next_event().await, Some(Event::Servers(_))));
+        assert!(matches!(
+            client.next_event().await,
+            Some(Ok(Event::Servers(_)))
+        ));
         assert_eq!(client.descriptor().unwrap().server.name, "sat-renamed");
         assert!(client.can::<LibraryStats>());
         assert!(client.can_feature(Capability::CorrectionsLookup));
@@ -1095,7 +1408,10 @@ mod tests {
             .await
             .unwrap();
         let mut client = hello_call.await.unwrap();
-        assert!(matches!(client.next_event().await, Some(Event::Servers(_))));
+        assert!(matches!(
+            client.next_event().await,
+            Some(Ok(Event::Servers(_)))
+        ));
         assert!(
             !client.can::<LibraryStats>(),
             "hello returning must not overwrite a hub-loss event sent behind it"
@@ -1242,7 +1558,7 @@ mod tests {
 
         let revisions: Vec<_> = std::iter::from_fn(|| client.try_next_event())
             .filter_map(|event| match event {
-                Event::Servers(event) => Some(event.server.revision),
+                Ok(Event::Servers(event)) => Some(event.server.revision),
                 _ => None,
             })
             .collect();
@@ -1261,7 +1577,7 @@ mod tests {
         let (id, _, _) = sent(&mut from_client).await;
         to_client.send(server_event(4)).await.unwrap();
         to_client.send(result(id, json!({}))).await.unwrap();
-        assert!(matches!(events.recv().await, Some(Event::Servers(_))));
+        assert!(matches!(events.recv().await, Some(Ok(Event::Servers(_)))));
         assert!(call.await.unwrap().is_ok());
         drop(to_client);
         assert!(
@@ -1415,5 +1731,522 @@ mod tests {
         let (client, mut from_client, _to_client) = pair();
         drop(client);
         assert_eq!(from_client.recv().await, None);
+    }
+
+    mod bounded_channels {
+        use super::*;
+
+        #[tokio::test(start_paused = true)]
+        async fn call_queue_applies_backpressure_until_drained() {
+            let (outgoing, mut from_client) = mpsc::channel(1);
+            let (to_client, incoming) = mpsc::channel(CALL_QUEUE_CAPACITY + 8);
+            let client = Arc::new(Client::over_memory(outgoing, incoming));
+
+            // Fill: 1 in `outgoing`, 1 held in `writer.send`, and `CALL_QUEUE_CAPACITY` in `calls`.
+            let inflight = CALL_QUEUE_CAPACITY + 2;
+            let mut handles = Vec::with_capacity(inflight);
+            for i in 0..inflight {
+                let client = Arc::clone(&client);
+                handles.push(tokio::spawn(async move {
+                    client.call_raw(&format!("m{i}"), json!({})).await
+                }));
+            }
+            while client.calls.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+
+            // One more call waits for a permit and times out without allocating a reply slot.
+            let timed_out = client
+                .call_with_timeout::<ServerStatus>(&NoParams {}, Some(Duration::from_millis(200)))
+                .await;
+            assert!(
+                matches!(
+                    timed_out,
+                    Err(Error::Timeout { ref method, timeout })
+                        if method == ServerStatus::NAME && timeout == Duration::from_millis(200)
+                ),
+                "{timed_out:?}"
+            );
+
+            // Draining every queued call succeeds and never sends the timed-out call.
+            let mut seen = Vec::with_capacity(inflight);
+            for _ in 0..inflight {
+                let (id, method, _) = sent(&mut from_client).await;
+                seen.push(method);
+                to_client.send(result(id, json!("ok"))).await.unwrap();
+            }
+            assert!(seen.iter().all(|method| method != ServerStatus::NAME));
+            for handle in handles {
+                assert_eq!(handle.await.unwrap().unwrap(), json!("ok"));
+            }
+            assert!(from_client.try_recv().is_err());
+        }
+
+        #[test]
+        fn peer_requests_stays_connected_when_busy_queue_full() {
+            let (queue, _requests) = mpsc::channel(1);
+            let (replies, mut sent) = mpsc::channel(1);
+            let peer = PeerRequests { queue, replies };
+            let request = |id| Request {
+                id: RequestId::Number(id),
+                method: "playback.get".into(),
+                params: None,
+            };
+            assert!(peer.deliver(request(1)).is_ok());
+            assert!(peer.deliver(request(2)).is_ok());
+            // Full busy-reply queue drops the extra refusal instead of killing the socket.
+            assert!(peer.deliver(request(3)).is_ok());
+            let Frame::Response(reply) = Frame::decode(&sent.try_recv().unwrap()).unwrap() else {
+                panic!("expected busy refusal");
+            };
+            assert_eq!(reply.id, Some(RequestId::Number(2)));
+            assert!(sent.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn event_queue_surfaces_lag_before_newest_events() {
+            let (outgoing, mut from_client) = mpsc::channel(8);
+            let (to_client, incoming) = mpsc::channel(EVENT_QUEUE_CAPACITY + 16);
+            let mut client = Client::over_memory(outgoing, incoming);
+
+            let total = EVENT_QUEUE_CAPACITY as u64 + 3;
+            for rev in 1..=total {
+                to_client.send(server_event(rev)).await.unwrap();
+            }
+            // Fence with a call so all events are processed before reading.
+            let (reply, ()) = tokio::join!(client.call_raw("ping", json!({})), async {
+                let (id, _, _) = sent(&mut from_client).await;
+                to_client.send(result(id, json!({}))).await.unwrap();
+            });
+            reply.unwrap();
+
+            assert_eq!(
+                client.next_event().await,
+                Some(Err(EventError::Lagged { dropped: 3 }))
+            );
+            let mut revisions = Vec::with_capacity(EVENT_QUEUE_CAPACITY);
+            while let Some(Ok(Event::Servers(ev))) = client.try_next_event() {
+                revisions.push(ev.server.revision);
+            }
+            assert_eq!(revisions.len(), EVENT_QUEUE_CAPACITY);
+            assert_eq!(revisions.first().copied(), Some(4));
+            assert_eq!(revisions.last().copied(), Some(total));
+        }
+
+        #[tokio::test]
+        async fn dropped_event_receiver_keeps_calls_unblocked() {
+            let (outgoing, mut from_client) = mpsc::channel(8);
+            let (to_client, incoming) = mpsc::channel(32);
+            let mut client = Client::over_memory(outgoing, incoming);
+            drop(client.take_events());
+
+            for rev in 1..=20 {
+                to_client.send(server_event(rev)).await.unwrap();
+            }
+            let (reply, ()) = tokio::join!(client.call_raw("ping", json!({})), async {
+                let (id, _, _) = sent(&mut from_client).await;
+                to_client.send(result(id, json!(true))).await.unwrap();
+            });
+            assert_eq!(reply.unwrap(), json!(true));
+        }
+    }
+
+    mod rpc_timeouts {
+        use super::*;
+
+        #[tokio::test(start_paused = true)]
+        async fn default_timeout_clears_waiting_slot() {
+            let (outgoing, mut from_client) = mpsc::channel(8);
+            let (_to_client, incoming) = mpsc::channel(8);
+            let client = Client::over_memory(outgoing, incoming);
+            let begun = tokio::time::Instant::now();
+            let (answer, ()) = tokio::join!(client.call_raw("slow.call", json!({})), async {
+                let _ = sent(&mut from_client).await;
+            });
+            assert!(
+                matches!(
+                    answer,
+                    Err(Error::Timeout { ref method, timeout })
+                        if method == "slow.call" && timeout == DEFAULT_CALL_TIMEOUT
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(begun.elapsed(), DEFAULT_CALL_TIMEOUT);
+            assert!(lock(&client.waiting.upgrade().unwrap()).answers.is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn per_call_timeout_overrides_client_default() {
+            let (outgoing, mut from_client) = mpsc::channel(8);
+            let (to_client, incoming) = mpsc::channel(8);
+            let client = Client::over_memory(outgoing, incoming)
+                .with_call_timeout(Some(Duration::from_secs(1)));
+
+            // Shorter override fires before the client default.
+            let begun = tokio::time::Instant::now();
+            let (short, late_id) = tokio::join!(
+                client.call_with_timeout::<ServersList>(
+                    &NoParams {},
+                    Some(Duration::from_millis(150))
+                ),
+                async { sent(&mut from_client).await.0 }
+            );
+            assert!(
+                matches!(
+                    short,
+                    Err(Error::Timeout { ref method, timeout })
+                        if method == ServersList::NAME && timeout == Duration::from_millis(150)
+                ),
+                "{short:?}"
+            );
+            assert_eq!(begun.elapsed(), Duration::from_millis(150));
+
+            // Late answer for the timed-out call is ignored; longer override succeeds.
+            let (long, ()) = tokio::join!(
+                client.call_with_timeout::<JobsList>(&NoParams {}, Some(Duration::from_secs(10))),
+                async {
+                    let (id, _, _) = sent(&mut from_client).await;
+                    to_client
+                        .send(result(late_id, json!({ "servers": [] })))
+                        .await
+                        .unwrap();
+                    // sleep: simulated slow handler on paused time.
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    to_client
+                        .send(result(id, json!({ "jobs": [] })))
+                        .await
+                        .unwrap();
+                }
+            );
+            assert!(long.unwrap().jobs.is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn timed_out_queued_command_is_skipped_before_writing() {
+            let (to_server, mut from_client) = mpsc::channel::<String>(1);
+            let (_to_client, from_server) = mpsc::channel::<String>(1);
+            let client = Arc::new(Client::over_memory(to_server, from_server));
+
+            // First call occupies the 1-slot transport; second blocks the writer;
+            // third stays queued in `calls` and times out before the writer drains.
+            let c1 = Arc::clone(&client);
+            let c2 = Arc::clone(&client);
+            let f1 = tokio::spawn(async move {
+                c1.call_with_timeout::<JobsList>(&NoParams {}, Some(Duration::from_secs(60)))
+                    .await
+            });
+            let f2 = tokio::spawn(async move {
+                c2.call_with_timeout::<ServerStatus>(&NoParams {}, Some(Duration::from_secs(60)))
+                    .await
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let err = client
+                .call_with_timeout::<ServersList>(&NoParams {}, Some(Duration::from_millis(50)))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Timeout { .. }), "{err:?}");
+
+            let (_, m1, _) = sent(&mut from_client).await;
+            let (_, m2, _) = sent(&mut from_client).await;
+            assert_eq!(m1, JobsList::NAME);
+            assert_eq!(m2, ServerStatus::NAME);
+            // Give the writer turns to inspect the queued third call and drop it.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                from_client.try_recv().is_err(),
+                "timed-out queued command must not be written to the wire"
+            );
+            f1.abort();
+            f2.abort();
+        }
+    }
+
+    mod malformed_frames {
+        use super::*;
+
+        #[tokio::test]
+        async fn known_topic_bad_payload_surfaces_error() {
+            let (mut client, mut from_client, to_client) = pair();
+            to_client
+                .send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "event",
+                        "params": { "topic": "playback", "state": "not an object" }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+            to_client.send(server_event(9)).await.unwrap();
+
+            let first = client.next_event().await;
+            assert!(
+                matches!(first, Some(Err(EventError::MalformedFrame { ref reason })) if reason.contains("playback")),
+                "{first:?}"
+            );
+            assert!(matches!(
+                client.next_event().await,
+                Some(Ok(Event::Servers(ev))) if ev.server.revision == 9
+            ));
+
+            // Connection remains usable after surfacing the malformed event.
+            let (reply, ()) = tokio::join!(client.call_raw("ping", json!({})), async {
+                let (id, _, _) = sent(&mut from_client).await;
+                to_client.send(result(id, json!("alive"))).await.unwrap();
+            });
+            assert_eq!(reply.unwrap(), json!("alive"));
+        }
+
+        #[tokio::test]
+        async fn missing_or_null_event_params_surfaces_error() {
+            let (mut client, _from_client, to_client) = pair();
+            for frame in [
+                json!({ "jsonrpc": "2.0", "method": "event" }),
+                json!({ "jsonrpc": "2.0", "method": "event", "params": null }),
+                json!({ "jsonrpc": "2.0", "method": "event", "params": {} }),
+                json!({ "jsonrpc": "2.0", "method": "event", "params": { "topic": 42 } }),
+            ] {
+                to_client.send(frame.to_string()).await.unwrap();
+            }
+            for _ in 0..4 {
+                let next = client.next_event().await;
+                assert!(
+                    matches!(next, Some(Err(EventError::MalformedFrame { .. }))),
+                    "{next:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn invalid_wire_frame_surfaces_error_before_ending_events() {
+            let (mut client, _from_client, to_client) = pair();
+            to_client.send(server_event(1)).await.unwrap();
+            to_client.send("not json".to_owned()).await.unwrap();
+
+            assert!(matches!(
+                client.next_event().await,
+                Some(Ok(Event::Servers(ev))) if ev.server.revision == 1
+            ));
+            let err = client.next_event().await;
+            assert!(
+                matches!(err, Some(Err(EventError::MalformedFrame { .. }))),
+                "{err:?}"
+            );
+            assert_eq!(client.next_event().await, None);
+        }
+    }
+
+    mod liveness {
+        use std::net::Ipv4Addr;
+
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        use super::*;
+
+        const ENDPOINT: SocketAddr =
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 4747);
+
+        async fn ws_pair() -> (
+            Client,
+            tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+        ) {
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let credential = Credential::new("invented");
+            let (client, server) = tokio::join!(
+                Client::connect_over(ours, ENDPOINT, &credential),
+                tokio_tungstenite::accept_async(theirs),
+            );
+            (client.unwrap(), server.unwrap())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn ping_timeout_closes_silent_socket() {
+            let (client, _silent_server) = ws_pair().await;
+            let mut client = client.with_call_timeout(None);
+            let begun = tokio::time::Instant::now();
+            let call = client.call_raw("slow", json!({})).await;
+            assert!(
+                matches!(call, Err(Error::Transport(ref why)) if why.contains("ping")),
+                "{call:?}"
+            );
+            assert_eq!(begun.elapsed(), HEARTBEAT_INTERVAL + HEARTBEAT_TIMEOUT);
+            assert_eq!(client.next_event().await, None);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn pong_keeps_idle_socket_alive() {
+            let (client, mut server) = ws_pair().await;
+            let responder = tokio::spawn(async move {
+                let mut pings = 0usize;
+                while let Some(Ok(msg)) = server.next().await {
+                    match msg {
+                        Message::Ping(payload) => {
+                            pings += 1;
+                            server.send(Message::Pong(payload)).await.unwrap();
+                        }
+                        Message::Text(text) => {
+                            let Frame::Request(req) = Frame::decode(&text).unwrap() else {
+                                panic!("expected request");
+                            };
+                            let reply = Frame::Response(Response {
+                                id: Some(req.id),
+                                outcome: Ok(json!(pings)),
+                            });
+                            server
+                                .send(Message::Text(reply.encode().into()))
+                                .await
+                                .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            // sleep: span multiple heartbeat intervals on paused time.
+            tokio::time::sleep(HEARTBEAT_INTERVAL * 3 + Duration::from_secs(5)).await;
+            let seen_pings = client.call_raw("check", json!({})).await.unwrap();
+            assert!(seen_pings.as_u64().unwrap() >= 3, "{seen_pings}");
+            responder.await.unwrap();
+        }
+
+        fn raw_text_frame(payload: &[u8]) -> Vec<u8> {
+            let mut frame = Vec::with_capacity(payload.len() + 4);
+            frame.push(0x81);
+            if payload.len() < 126 {
+                frame.push(payload.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(payload);
+            frame
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn inbound_frame_satisfies_pending_ping() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let (mut client, server) = ws_pair().await;
+            // Switch to raw duplex after the HTTP upgrade so no automatic Pong is sent.
+            let mut raw = server.into_inner();
+            let responder = tokio::spawn(async move {
+                // Wait for the client's masked Ping frame (opcode 0x9) without replying Pong.
+                let mut head = [0u8; 2];
+                raw.read_exact(&mut head).await.unwrap();
+                assert_eq!(head[0] & 0x0f, 0x9, "expected Ping opcode");
+                let len = usize::from(head[1] & 0x7f);
+                let mut rest = vec![0u8; 4 + len];
+                raw.read_exact(&mut rest).await.unwrap();
+
+                // Send only a text event frame (zero Pong) while the ping is pending.
+                let text = server_event(7);
+                raw.write_all(&raw_text_frame(text.as_bytes()))
+                    .await
+                    .unwrap();
+                raw.flush().await.unwrap();
+
+                // Read the later masked text request frame and reply to it.
+                raw.read_exact(&mut head).await.unwrap();
+                assert_eq!(head[0] & 0x0f, 0x1, "expected Text opcode");
+                let len = match head[1] & 0x7f {
+                    126 => {
+                        let mut ext = [0u8; 2];
+                        raw.read_exact(&mut ext).await.unwrap();
+                        usize::from(u16::from_be_bytes(ext))
+                    }
+                    n => usize::from(n),
+                };
+                let mut mask = [0u8; 4];
+                raw.read_exact(&mut mask).await.unwrap();
+                let mut body = vec![0u8; len];
+                raw.read_exact(&mut body).await.unwrap();
+                for (i, byte) in body.iter_mut().enumerate() {
+                    *byte ^= mask[i % 4];
+                }
+                let text = String::from_utf8(body).unwrap();
+                let Frame::Request(req) = Frame::decode(&text).unwrap() else {
+                    panic!("expected request");
+                };
+                let reply = Frame::Response(Response {
+                    id: Some(req.id),
+                    outcome: Ok(json!("alive")),
+                })
+                .encode();
+                raw.write_all(&raw_text_frame(reply.as_bytes()))
+                    .await
+                    .unwrap();
+                raw.flush().await.unwrap();
+            });
+            assert!(matches!(
+                client.next_event().await,
+                Some(Ok(Event::Servers(ev))) if ev.server.revision == 7
+            ));
+            // Wait past the original ping deadline to confirm the timer reset on text alone.
+            // sleep: verify heartbeat reset on paused time.
+            tokio::time::sleep(HEARTBEAT_TIMEOUT + Duration::from_secs(5)).await;
+            assert_eq!(
+                client.call_raw("check", json!({})).await.unwrap(),
+                json!("alive")
+            );
+            responder.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn stalled_write_closes_socket_despite_inbound_pings() {
+            let (ours, theirs) = tokio::io::duplex(64);
+            let credential = Credential::new("invented");
+            let (client, server) = tokio::join!(
+                Client::connect_over(ours, ENDPOINT, &credential),
+                tokio_tungstenite::accept_async(theirs),
+            );
+            let client = client.unwrap().with_call_timeout(None);
+            let (mut server_tx, _server_rx_unread) = server.unwrap().split();
+            // Keep sending server Pings every 10s while never reading from the socket.
+            let pinger = tokio::spawn(async move {
+                loop {
+                    // sleep: periodic inbound Ping on paused time while writes are stalled.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if server_tx
+                        .send(Message::Ping(Default::default()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let begun = tokio::time::Instant::now();
+            let large = json!({ "payload": "x".repeat(4096) });
+            let err = client.call_raw("slow", large).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Transport(ref why) if why.contains("timed out writing")),
+                "{err:?}"
+            );
+            assert_eq!(begun.elapsed(), Duration::from_secs(30));
+            pinger.abort();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn server_ping_flushes_pong_while_idle() {
+            let (_client, mut server) = ws_pair().await;
+            server
+                .send(Message::Ping(b"hi".as_slice().into()))
+                .await
+                .unwrap();
+            let pong = tokio::time::timeout(Duration::from_secs(5), server.next())
+                .await
+                .expect("client flushed Pong promptly")
+                .unwrap()
+                .unwrap();
+            assert_eq!(pong, Message::Pong(b"hi".as_slice().into()));
+        }
     }
 }

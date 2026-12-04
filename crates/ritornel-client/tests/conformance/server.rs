@@ -263,6 +263,26 @@ impl Server {
         stream.flush().await.unwrap();
     }
 
+    /// Waits for `duration` while answering client WebSocket Pings, like a live
+    /// server handling a slow RPC.
+    pub(crate) async fn wait_while_answering_pings(&mut self, duration: Duration) {
+        // sleep: simulated slow server call on paused time while answering pings.
+        let sleep = tokio::time::sleep(duration);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                () = &mut sleep => return,
+                msg = self.socket.next() => match msg {
+                    Some(Ok(Message::Ping(payload))) => {
+                        self.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    other => panic!("unexpected frame while waiting: {other:?}"),
+                },
+            }
+        }
+    }
+
     /// Closes the connection as a server that stops does.
     pub(crate) async fn close(mut self) {
         let _ = self.socket.close(None).await;
@@ -279,6 +299,7 @@ pub(crate) async fn next_event(client: &mut Client) -> Event {
     within("sent an event", client.next_event())
         .await
         .expect("the connection has closed")
+        .expect("unexpected event stream error")
 }
 
 /// An invented ID.

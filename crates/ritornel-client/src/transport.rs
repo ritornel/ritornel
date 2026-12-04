@@ -4,6 +4,7 @@
 //! dispatcher" in docs/internals/contract.md).
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use futures_util::{
     SinkExt, StreamExt,
@@ -70,6 +71,10 @@ impl Transport {
         .await
     }
 
+    pub(crate) fn supports_ping(&self) -> bool {
+        matches!(self, Self::Socket(_))
+    }
+
     pub(crate) fn split(self) -> (Writer, Reader) {
         match self {
             Self::Socket(socket) => {
@@ -109,18 +114,46 @@ pub(crate) enum Reader {
     Memory(Receiver<String>),
 }
 
+/// One message read from the underlying transport.
+pub(crate) enum Incoming {
+    /// A JSON-RPC text frame.
+    Text(String),
+    /// A WebSocket Ping or Pong proving the peer is alive.
+    Alive,
+}
+
+/// Maximum time a single WebSocket write or ping may remain blocked before
+/// treating the socket as stalled.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Writer {
     /// Sends one frame.
     pub(crate) async fn send(&mut self, text: String) -> Result<(), Lost> {
         match self {
-            Self::Socket(socket) => socket
-                .send(Message::Text(text.into()))
-                .await
-                .map_err(|error| Lost::Transport(error.to_string())),
+            Self::Socket(socket) => {
+                tokio::time::timeout(WRITE_TIMEOUT, socket.send(Message::Text(text.into())))
+                    .await
+                    .map_err(|_| Lost::Transport("timed out writing to the server".into()))?
+                    .map_err(|error| Lost::Transport(error.to_string()))
+            }
             Self::Memory(outgoing) => outgoing
                 .send(text)
                 .await
                 .map_err(|_| Lost::Transport("the connection closed".into())),
+        }
+    }
+
+    /// Sends a WebSocket Ping.
+    pub(crate) async fn ping(&mut self) -> Result<(), Lost> {
+        match self {
+            Self::Socket(socket) => tokio::time::timeout(
+                WRITE_TIMEOUT,
+                socket.send(Message::Ping(Default::default())),
+            )
+            .await
+            .map_err(|_| Lost::Transport("timed out writing to the server".into()))?
+            .map_err(|error| Lost::Transport(error.to_string())),
+            Self::Memory(_) => Ok(()),
         }
     }
 
@@ -132,14 +165,14 @@ impl Writer {
 }
 
 impl Reader {
-    /// The next frame. `None` when the other side has closed.
-    pub(crate) async fn receive(&mut self) -> Option<Result<String, Lost>> {
+    /// The next message. `None` when the other side has closed cleanly.
+    pub(crate) async fn receive(&mut self) -> Option<Result<Incoming, Lost>> {
         match self {
             Self::Socket(socket) => loop {
                 return match socket.next().await? {
-                    Ok(Message::Text(text)) => Some(Ok(text.as_str().to_owned())),
-                    // The socket answers a ping by itself.
-                    Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => continue,
+                    Ok(Message::Text(text)) => Some(Ok(Incoming::Text(text.as_str().to_owned()))),
+                    Ok(Message::Ping(_) | Message::Pong(_)) => Some(Ok(Incoming::Alive)),
+                    Ok(Message::Frame(_)) => continue,
                     Ok(Message::Close(_)) => None,
                     Ok(Message::Binary(_)) => Some(Err(Lost::Protocol(
                         "a frame is text, and the server sent bytes".to_owned(),
@@ -147,7 +180,7 @@ impl Reader {
                     Err(error) => Some(Err(Lost::Transport(error.to_string()))),
                 };
             },
-            Self::Memory(incoming) => incoming.recv().await.map(Ok),
+            Self::Memory(incoming) => incoming.recv().await.map(|text| Ok(Incoming::Text(text))),
         }
     }
 }

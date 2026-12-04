@@ -113,7 +113,7 @@ async fn library(client: &mut Client, scratch: &Scratch) -> [Id; 2] {
         .unwrap()
         .job;
     loop {
-        if let Event::Jobs(event) = client.next_event().await.unwrap()
+        if let Event::Jobs(event) = client.next_event().await.unwrap().unwrap()
             && event.job.job_id == job.job_id
             && event.job.state.ended()
         {
@@ -398,7 +398,7 @@ async fn the_speaker_fetches_each_track_and_runs_on_into_the_next() {
             .unwrap();
         hub.play(PLAYER).await;
         loop {
-            let event = hub.client.next_event().await.unwrap();
+            let event = hub.client.next_event().await.unwrap().unwrap();
             if matches!(event, Event::List(_)) {
                 continue;
             }
@@ -704,7 +704,7 @@ async fn a_satellite_lists_plays_and_moves_to_the_speakers_of_its_hub() {
         let to = json!({ "from": own, "to": PLAYER, "entryId": entry });
         call(&d, "playback.move", to).await;
         loop {
-            if let Event::Playback(event) = d.next_event().await.unwrap()
+            if let Event::Playback(event) = d.next_event().await.unwrap().unwrap()
                 && event.player == Some(PLAYER)
                 && event.state.status == PlaybackStatus::Playing
             {

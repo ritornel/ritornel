@@ -1308,7 +1308,7 @@ mod running {
 
     async fn ended(client: &mut Client, job: Id) {
         loop {
-            if let Event::Jobs(event) = client.next_event().await.unwrap()
+            if let Event::Jobs(event) = client.next_event().await.unwrap().unwrap()
                 && event.job.job_id == job
                 && event.job.state.ended()
             {
@@ -1395,7 +1395,7 @@ mod running {
             let watching = server.core().watching().unwrap();
             watching.send(Signal::Changed(vec![playing.clone()]));
             let rescan = loop {
-                if let Event::Jobs(event) = client.next_event().await.unwrap()
+                if let Event::Jobs(event) = client.next_event().await.unwrap().unwrap()
                     && event.job.job_id != job.job_id
                     && event.job.state.ended()
                 {

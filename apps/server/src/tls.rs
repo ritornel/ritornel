@@ -253,6 +253,7 @@ pub(crate) async fn dial(
         let tcp = TcpStream::connect(address)
             .await
             .map_err(DialError::Unreachable)?;
+        ritornel_client::set_tcp_keepalive(&tcp);
         handshake(tcp, key).await
     })
     .await
@@ -499,5 +500,18 @@ mod tests {
             vec![SignatureScheme::ED25519]
         );
         assert!(pinned.requires_raw_public_keys());
+    }
+
+    #[tokio::test]
+    async fn dial_enables_tcp_keepalive() {
+        let hub = signer(7);
+        let key = hub.public_key();
+        let address = serve_tls(acceptor(hub).unwrap()).await;
+        let stream = dial(address, key, WAIT).await.unwrap();
+        assert!(
+            socket2::SockRef::from(stream.get_ref().0)
+                .keepalive()
+                .unwrap()
+        );
     }
 }
