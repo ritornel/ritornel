@@ -1983,18 +1983,37 @@ impl Render for Shell {
                     _ => carry.from.size.width,
                 };
                 let scale = side / f32::from(album_side).max(1.);
-                let shadows = crate::banner::cover_shadow()
-                    .into_iter()
-                    .filter(|_| cast > 0.)
-                    .map(|mut shadow| {
-                        shadow.offset *= scale;
-                        shadow.blur_radius *= scale;
-                        // Faster than the cover where it fades in place:
-                        // GPUI draws the shadow under the cover too.
-                        shadow.color.a *= cast * opacity;
-                        shadow
-                    })
-                    .collect();
+                // Clipped to the page, between the title bar and the player
+                // bar, as the album's cover and its shadow are.
+                let shade = (cast > 0.).then(|| {
+                    let shadows = crate::banner::cover_shadow()
+                        .into_iter()
+                        .map(|mut shadow| {
+                            shadow.offset *= scale;
+                            shadow.blur_radius *= scale;
+                            // Faster than the cover where it fades in place:
+                            // GPUI draws the shadow under the cover too.
+                            shadow.color.a *= cast * opacity;
+                            shadow
+                        })
+                        .collect();
+                    div()
+                        .absolute()
+                        .top(px(TITLE_BAR))
+                        .w(px(width))
+                        .h(px((height - TITLE_BAR - PLAYER_BAR).max(0.)))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(bounds.origin.x)
+                                .top(bounds.origin.y - px(TITLE_BAR))
+                                .size(px(side))
+                                .rounded(px(radius))
+                                .opacity(opacity)
+                                .shadow(shadows),
+                        )
+                });
                 let mut cover = div()
                     .absolute()
                     .left(bounds.origin.x)
@@ -2002,7 +2021,6 @@ impl Render for Shell {
                     .size(px(side))
                     .rounded(px(radius))
                     .opacity(opacity)
-                    .shadow(shadows)
                     .bg(linear_gradient(
                         180.,
                         linear_color_stop(carry.ground.0, 0.),
@@ -2018,7 +2036,14 @@ impl Render for Shell {
                             .rounded(px(radius)),
                     );
                 }
-                flying = Some(cover.into_any_element());
+                flying = Some(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .children(shade)
+                        .child(cover)
+                        .into_any_element(),
+                );
             }
         }
         if done {
