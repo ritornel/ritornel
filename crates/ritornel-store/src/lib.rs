@@ -21,6 +21,7 @@
 mod clock;
 mod entropy;
 mod error;
+pub mod history_record;
 pub mod id;
 pub mod invalidation;
 pub mod jobs;
@@ -50,14 +51,15 @@ pub const SERVER_SCHEMA_VERSION: i64 = migrate::SERVER.len() as i64;
 pub use clock::{Clock, SystemClock};
 pub use entropy::{Entropy, OsEntropy};
 pub use error::Error;
+pub use history_record::HistorySnapshotToken;
 pub use id::{new_id, new_ids};
 pub use invalidation::InvalidationSet;
 pub use jobs::{Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command};
 pub use library_store::{
     AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection,
     CatalogProjectionCommit, Client, Command, CommitHook, Committed, Fingerprint, HistoryInputHook,
-    LibraryMeta, LibraryStore, OWN_PLAYER, REACHED_RELEASE_R, REACHED_TA, SubjectKind, Write,
-    WriteRequest, Written, add_player_endpoint,
+    HistoryRebuildGuard, LibraryMeta, LibraryStore, OWN_PLAYER, REACHED_RELEASE_R, REACHED_TA,
+    SubjectKind, Write, WriteRequest, Written, add_player_endpoint,
 };
 pub use link_store::{HubLink, LinkSession};
 pub use ops::{

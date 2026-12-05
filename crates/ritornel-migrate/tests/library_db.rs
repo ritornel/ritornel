@@ -1,6 +1,6 @@
 //! Importing invented `v0.1` libraries, saved at earlier schemas, and
 //! holding the result to what the in-place migrations made of the same
-//! library.
+//! library, and its listening history to the records `v0.2` keeps.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,8 +17,11 @@ use std::sync::Arc;
 use ritornel_migrate::Error;
 use ritornel_migrate::library_db::{IN_PLACE, import, import_hub, in_place};
 use ritornel_migrate::server_db::{V01_MIGRATIONS, V01Server};
+use ritornel_store::history_record::unpack_raw;
 use ritornel_store::{Id, LibraryStore, OsEntropy, ServerStore, SystemClock, migrate};
+use rusqlite::types::Value;
 use rusqlite::{Connection, params};
+use serde_json::{Map, json};
 use tempfile::TempDir;
 
 /// The target of the invented library's portable player.
@@ -34,8 +37,30 @@ fn folder() -> TempDir {
         .unwrap()
 }
 
+/// The tables `v0.2` keeps listening history in otherwise than `v0.1` did,
+/// those it no longer has, and `library_meta`, which gained a column.
+const COLLAPSED: [&str; 16] = [
+    "correction_recording",
+    "correction_target",
+    "history_adjustment",
+    "history_adjustment_target",
+    "history_observation",
+    "history_observation_raw",
+    "import_run_stream",
+    "library_meta",
+    "observation_correction",
+    "observation_device_counter",
+    "observation_device_log",
+    "observation_import",
+    "observation_import_stream",
+    "observation_listen",
+    "play_effective",
+    "stream_device",
+];
+
 /// The saved invented library at `schema`, at least 12, at `path`: rows
-/// loaded at schemas 2, 9, 10, 11 and 12, then brought forward in place.
+/// loaded at schemas 2, 9, 10, 11 and 12, and 13 when it is that far, then
+/// brought forward in place.
 fn v01_library(path: &Path, schema: usize) {
     let mut db = Connection::open(path).unwrap();
     for (at, rows) in [
@@ -44,7 +69,11 @@ fn v01_library(path: &Path, schema: usize) {
         (10, include_str!("fixtures/library/0010.sql")),
         (11, include_str!("fixtures/library/0011.sql")),
         (12, include_str!("fixtures/library/0012.sql")),
+        (13, include_str!("fixtures/library/0013.sql")),
     ] {
+        if at > schema {
+            break;
+        }
         in_place(&mut db, at).unwrap();
         db.execute_batch(rows).unwrap();
     }
@@ -121,7 +150,8 @@ fn refusal(dir: &Path, source: &Path) -> String {
 }
 
 /// Each object's every column, foreign key and index, as SQLite describes
-/// them, in the order the objects were made.
+/// them, in the order the objects were made, but for those of the
+/// [`COLLAPSED`] tables.
 fn schema(db: &Connection) -> Vec<String> {
     let described = |sql: &str, name: &str| -> Vec<String> {
         let mut statement = db.prepare(sql).unwrap();
@@ -136,19 +166,24 @@ fn schema(db: &Connection) -> Vec<String> {
             .map(|row| format!("{name}: {:?}", row.unwrap()))
             .collect()
     };
-    let objects: Vec<(String, String, Option<String>)> = db
+    let objects: Vec<(String, String, Option<String>, String)> = db
         .prepare(
-            "SELECT type, name, sql FROM sqlite_schema
+            "SELECT type, name, sql, tbl_name FROM sqlite_schema
              WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement')
              ORDER BY rowid",
         )
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
     let mut said = Vec::new();
-    for (kind, name, sql) in objects {
+    for (kind, name, sql, table) in objects {
+        if COLLAPSED.contains(&table.as_str()) {
+            continue;
+        }
         said.push(format!("{kind} {name}: {sql:?}"));
         if kind == "table" {
             said.extend(described("SELECT * FROM pragma_table_xinfo(?1)", &name));
@@ -164,6 +199,8 @@ fn schema(db: &Connection) -> Vec<String> {
     said
 }
 
+/// `0001_initial` is where the frozen migrations end, but for listening
+/// history, which it keeps in records, and current placements.
 #[test]
 fn unconverted_schema_matches_frozen_migrations() {
     let mut fresh = Connection::open_in_memory().unwrap();
@@ -174,6 +211,271 @@ fn unconverted_schema_matches_frozen_migrations() {
         .execute_batch("ALTER TABLE artist_key DROP COLUMN decision_id")
         .unwrap();
     assert_eq!(schema(&fresh), schema(&migrated));
+}
+
+/// Each row `sql` reads from `db`.
+fn listed(db: &Connection, sql: &str) -> Vec<Vec<Value>> {
+    let mut statement = db.prepare(sql).unwrap();
+    let width = statement.column_count();
+    statement
+        .query_map([], |row| (0..width).map(|at| row.get(at)).collect())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// `text` as a JSON object.
+fn object(text: &Value) -> Map<String, serde_json::Value> {
+    let Value::Text(text) = text else {
+        panic!("not text: {text:?}");
+    };
+    serde_json::from_str(text).unwrap()
+}
+
+/// Every observation of `v01`, a library at the end of the in-place
+/// migrations, is in `v02`, its import, with its row, under the kind its
+/// detail row made it, and with all that row said in its record or beside
+/// it; every correction is, with its targets; and what a stream's archive
+/// says of whoever streamed is not anywhere.
+fn history_is_lossless(v01: &Connection, v02: &Connection) {
+    let kept = "id, endpoint_id, source_key, source_item_id, listener_id, captured_at_utc_ms,
+        received_at_utc_ms, sent_at_utc_ms, sent_mono_ms, sent_boot_id, clock_skew_ms, zone_name,
+        zone_basis, utc_offset_minutes, local_date, local_hour, rev";
+    let observations = format!("SELECT {kept} FROM history_observation ORDER BY id");
+    assert_eq!(listed(v02, &observations), listed(v01, &observations));
+    let meta = "SELECT id, library_id, hub_server_id, hub_epoch, rev, created_at_ms
+                FROM library_meta";
+    assert_eq!(listed(v02, meta), listed(v01, meta));
+    assert_eq!(
+        listed(v02, "SELECT id, kind FROM history_observation ORDER BY id"),
+        listed(
+            v01,
+            "SELECT o.id, CASE
+                 WHEN s.observation_id IS NOT NULL THEN 'stream_import'
+                 WHEN c.observation_id IS NOT NULL THEN 'device_counter'
+                 ELSE o.kind END
+             FROM history_observation o
+             LEFT JOIN observation_import_stream s ON s.observation_id = o.id
+             LEFT JOIN observation_device_counter c ON c.observation_id = o.id
+             ORDER BY o.id"
+        )
+    );
+
+    // A listen's and a correction's record is their payload.
+    assert_eq!(
+        listed(
+            v02,
+            "SELECT id, record, played_at_ms, continues_source_key FROM history_observation
+             WHERE kind IN ('listen', 'correction') ORDER BY id"
+        ),
+        listed(
+            v01,
+            "SELECT o.id, o.payload_json, l.started_at_utc_ms, l.continues_source_key
+             FROM history_observation o
+             LEFT JOIN observation_listen l ON l.observation_id = o.id
+             WHERE o.kind IN ('listen', 'correction') ORDER BY o.id"
+        )
+    );
+
+    // A scrobble's is its detail row, and its reply is kept apart.
+    let scrobbles: Vec<Vec<Value>> = listed(
+        v02,
+        "SELECT o.id, o.played_at_ms, o.record, r.raw_zstd FROM history_observation o
+         LEFT JOIN history_observation_raw r ON r.observation_id = o.id
+         WHERE o.kind = 'import' ORDER BY o.id",
+    )
+    .iter()
+    .map(|row| {
+        let record = object(&row[2]);
+        let said = |key: &str| match record.get(key) {
+            Some(serde_json::Value::String(text)) => Value::Text(text.clone()),
+            Some(value) => panic!("{key} is {value}"),
+            None => Value::Null,
+        };
+        let Value::Blob(raw) = &row[3] else {
+            panic!("a scrobble without its reply");
+        };
+        let Value::Integer(played_at_ms) = row[1] else {
+            panic!("a scrobble without its time");
+        };
+        assert_eq!(record["playedAtMs"], json!(played_at_ms));
+        vec![
+            row[0].clone(),
+            row[1].clone(),
+            said("artist"),
+            said("album"),
+            said("title"),
+            said("artistMbid"),
+            said("albumMbid"),
+            said("trackMbid"),
+            Value::Text(String::from_utf8(unpack_raw(raw).unwrap()).unwrap()),
+        ]
+    })
+    .collect();
+    assert_eq!(
+        scrobbles,
+        listed(
+            v01,
+            "SELECT o.id, i.played_at_utc_ms, i.artist, i.album, i.title, i.artist_mbid,
+                    i.album_mbid, i.track_mbid, o.payload_json
+             FROM history_observation o
+             JOIN observation_import i ON i.observation_id = o.id
+             LEFT JOIN observation_import_stream s ON s.observation_id = o.id
+             WHERE s.observation_id IS NULL ORDER BY o.id"
+        )
+    );
+
+    // A stream's is its payload, less whatever was private, and what it
+    // played on stays with the run that said it.
+    let private = ["ip_addr", "connCountry"];
+    let streams = |db: &Connection, sql: &str| -> Vec<(Value, Value, Map<String, _>)> {
+        listed(db, sql)
+            .into_iter()
+            .map(|row| {
+                let mut record = object(&row[2]);
+                record.retain(|key, _| !private.contains(&key.as_str()));
+                (row[0].clone(), row[1].clone(), record)
+            })
+            .collect()
+    };
+    assert_eq!(
+        streams(
+            v02,
+            "SELECT id, played_at_ms, record FROM history_observation
+             WHERE kind = 'stream_import' ORDER BY id"
+        ),
+        streams(
+            v01,
+            "SELECT o.id, i.played_at_utc_ms, o.payload_json FROM history_observation o
+             JOIN observation_import i ON i.observation_id = o.id
+             JOIN observation_import_stream s ON s.observation_id = o.id ORDER BY o.id"
+        )
+    );
+    assert_eq!(
+        listed(
+            v02,
+            "SELECT run_id, observation_id, platform, device_kind, via, rev
+             FROM import_run_stream ORDER BY 1, 2"
+        ),
+        listed(
+            v01,
+            "SELECT s.run_id, s.observation_id, d.platform, d.device_kind, d.via, s.rev
+             FROM import_run_stream s
+             LEFT JOIN stream_device d
+               ON d.observation_id = s.observation_id AND d.run_id = s.run_id
+             ORDER BY 1, 2"
+        )
+    );
+    for row in rows(v02).values().flatten() {
+        assert!(!row.contains("MARKED"), "{row}");
+    }
+
+    // A log line's and a counter play's detail rows are in their records.
+    let lines: Vec<Vec<Value>> = listed(
+        v02,
+        "SELECT id, device_read_id, sync_object_id, played_at_ms, record
+         FROM history_observation WHERE kind = 'device_log' ORDER BY id",
+    )
+    .into_iter()
+    .map(|mut row| {
+        let record = object(&row[4]);
+        row.truncate(4);
+        for key in [
+            "log",
+            "generation",
+            "offset",
+            "order",
+            "endedAt",
+            "positionMs",
+            "trackLengthMs",
+            "path",
+            "possibleRepeat",
+        ] {
+            row.push(match record.get(key) {
+                Some(serde_json::Value::String(text)) => Value::Text(text.clone()),
+                Some(serde_json::Value::Bool(yes)) => Value::Integer((*yes).into()),
+                Some(number) => Value::Integer(number.as_i64().unwrap()),
+                None => Value::Null,
+            });
+        }
+        row
+    })
+    .collect();
+    assert_eq!(
+        lines,
+        listed(
+            v01,
+            "SELECT observation_id, read_id, sync_object_id, device_ended_at * 1000, log_name,
+                    generation, byte_offset, line_order, device_ended_at, position_ms,
+                    track_length_ms, device_path, possible_repeat
+             FROM observation_device_log ORDER BY observation_id"
+        )
+    );
+    let counters: Vec<Vec<Value>> = listed(
+        v02,
+        "SELECT id, sync_object_id, record FROM history_observation
+         WHERE kind = 'device_counter' ORDER BY id",
+    )
+    .into_iter()
+    .map(|mut row| {
+        let record = object(&row[2]);
+        row.truncate(2);
+        for key in [
+            "readId",
+            "snapshotId",
+            "objectKey",
+            "playOrdinal",
+            "notBeforeMs",
+            "notAfterMs",
+        ] {
+            row.push(match &record[key] {
+                serde_json::Value::String(text) => Value::Text(text.clone()),
+                number => Value::Integer(number.as_i64().unwrap()),
+            });
+        }
+        row
+    })
+    .collect();
+    assert_eq!(
+        counters,
+        listed(
+            v01,
+            "SELECT observation_id, sync_object_id, read_id, snapshot_id, object_key,
+                    play_ordinal, not_before_ms, not_after_ms
+             FROM observation_device_counter ORDER BY observation_id"
+        )
+    );
+
+    // Corrections, with what they set a recording to and their targets.
+    assert_eq!(
+        listed(
+            v02,
+            "SELECT observation_id, verb, set_listener_id, target_endpoint_id,
+                    target_from_utc_ms, target_to_utc_ms, clock_offset_ms, recording_id,
+                    appearance_id, source_item_id, note, actor_session_pid, rev
+             FROM history_adjustment ORDER BY 1"
+        ),
+        listed(
+            v01,
+            "SELECT c.observation_id, c.verb, c.set_listener_id, c.target_endpoint_id,
+                    c.target_from_utc_ms, c.target_to_utc_ms, c.clock_offset_ms, r.recording_id,
+                    r.appearance_id, r.source_item_id, c.note, c.actor_session_pid, c.rev
+             FROM observation_correction c
+             LEFT JOIN correction_recording r ON r.correction_id = c.observation_id
+             ORDER BY 1"
+        )
+    );
+    assert_eq!(
+        listed(
+            v02,
+            "SELECT id, adjustment_id, target_observation_id, rev
+             FROM history_adjustment_target ORDER BY 1"
+        ),
+        listed(
+            v01,
+            "SELECT id, correction_id, target_observation_id, rev FROM correction_target ORDER BY 1"
+        )
+    );
 }
 
 /// A library at each schema imported, against the same library brought to
@@ -211,14 +513,19 @@ fn matches_in_place(schema: usize) {
            (3, 10, 13, 'scrobble_text', 0, 0, 0, 3);",
         )
         .unwrap();
-    let expected = rows(&answer);
-    assert_eq!(rows(&imported), expected);
+    let held = rows(&imported);
+    let outside = |mut rows: BTreeMap<String, Vec<String>>| {
+        rows.retain(|table, _| !COLLAPSED.contains(&table.as_str()));
+        rows
+    };
+    assert_eq!(outside(held.clone()), outside(rows(&answer)));
+    history_is_lossless(&answer, &imported);
     let counted: BTreeMap<String, usize> = copied
         .tables
         .into_iter()
         .map(|(table, rows)| (table, usize::try_from(rows).unwrap()))
         .collect();
-    let held: BTreeMap<String, usize> = expected
+    let held: BTreeMap<String, usize> = held
         .into_iter()
         .map(|(table, rows)| (table, rows.len()))
         .collect();
@@ -1167,4 +1474,202 @@ fn cli_imports_hub() {
     assert!(stdout.contains("device_skip_choice"), "{stdout}");
     assert!(stdout.contains("sync_choice"), "{stdout}");
     assert_eq!(files(&destination), ["library.db", "server.db"]);
+}
+
+/// `source`, the invented library at schema 16, with `sql` run on it past
+/// the triggers that keep its history as it was written, which are then made
+/// again as they were.
+fn v01_rewritten(source: &Path, sql: &str) {
+    v01_library(source, 16);
+    let db = Connection::open(source).unwrap();
+    let triggers: Vec<(String, String)> = db
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for (name, _) in &triggers {
+        db.execute_batch(&format!("DROP TRIGGER \"{name}\""))
+            .unwrap();
+    }
+    db.execute_batch(sql).unwrap();
+    assert!(db.changes() > 0);
+    for (_, made) in &triggers {
+        db.execute_batch(made).unwrap();
+    }
+}
+
+/// Imports `source`, which `v01_rewritten` changed, into `dir`.
+fn imported(dir: &Path, source: &Path) -> Connection {
+    let destination = dir.join("library.db");
+    import(source, &destination).unwrap();
+    Connection::open(&destination).unwrap()
+}
+
+#[test]
+fn refuses_listen_without_detail_row() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "DELETE FROM observation_listen WHERE observation_id = 4",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("listen 4 says other than its record"), "{why}");
+}
+
+#[test]
+fn refuses_listen_whose_detail_row_disagrees() {
+    for column in [
+        "track_duration_ms = 1",
+        "pause_count = 3",
+        "end_position_ms = 7",
+        "boot_id = X'00000000000000000000000000000000'",
+        "audio_asset_id = NULL",
+        "queued_appearance_id = NULL",
+    ] {
+        let dir = folder();
+        let source = dir.path().join("v01.db");
+        v01_rewritten(
+            &source,
+            &format!("UPDATE observation_listen SET {column} WHERE observation_id = 4"),
+        );
+        let why = refusal(dir.path(), &source);
+        assert!(
+            why.contains("listen 4 says other than its record"),
+            "{column}: {why}"
+        );
+    }
+}
+
+#[test]
+fn refuses_listen_record_without_boot() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE history_observation SET payload_json = json_remove(payload_json, '$.boot')
+         WHERE id = 4",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("listen that cannot be read"), "{why}");
+}
+
+#[test]
+fn stream_keeps_only_fields_its_type_names() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE history_observation
+         SET payload_json = json_set(payload_json, '$.user_agent', 'MARKED_AGENT',
+                                     '$.userName', 'MARKED_NAME')
+         WHERE id = 910",
+    );
+    let db = imported(dir.path(), &source);
+    let record: String = one(&db, "SELECT record FROM history_observation WHERE id = 910");
+    let mut keys: Vec<String> = object(&Value::Text(record.clone()))
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "album",
+            "artist",
+            "endedAt",
+            "msPlayed",
+            "reasonEnd",
+            "title",
+            "trackUri"
+        ]
+    );
+    assert!(!record.contains("MARKED"), "{record}");
+    serde_json::from_str::<ritornel_contract::SpotifyStream>(&record).unwrap();
+}
+
+#[test]
+fn refuses_stream_whose_payload_disagrees() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE history_observation SET payload_json = json_set(payload_json, '$.title', 'Other')
+         WHERE id = 910",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(
+        why.contains("stream 910 says other than its record"),
+        "{why}"
+    );
+}
+
+#[test]
+fn refuses_stream_whose_payload_holds_what_its_rows_leave_out() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE history_observation
+         SET payload_json = json_set(payload_json, '$.shuffle', json('true')) WHERE id = 910",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(
+        why.contains("stream 910 says other than its record"),
+        "{why}"
+    );
+}
+
+#[test]
+fn refuses_correction_record_its_reader_cannot_read() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        r#"UPDATE history_observation SET payload_json = '{"reason":7}' WHERE id = 3"#,
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("observation 3 makes a record unread"), "{why}");
+}
+
+#[test]
+fn log_line_keeps_its_line_and_host_zone() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        r#"UPDATE history_observation
+           SET payload_json = '{"line":"01.flac 1794780005","hostZone":"Europe/Paris"}'
+           WHERE id = 900"#,
+    );
+    let db = imported(dir.path(), &source);
+    let (zone, record): (String, String) = db
+        .query_row(
+            "SELECT host_zone, record FROM history_observation WHERE id = 900",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(zone, "Europe/Paris");
+    assert_eq!(
+        object(&Value::Text(record))["line"],
+        json!("01.flac 1794780005")
+    );
+}
+
+#[test]
+fn refuses_log_line_whose_line_is_null() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        r#"UPDATE history_observation SET payload_json = '{"line":null}' WHERE id = 900"#,
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(
+        why.contains("log line 900 holds a line that is not text"),
+        "{why}"
+    );
 }

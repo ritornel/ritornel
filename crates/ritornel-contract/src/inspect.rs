@@ -682,7 +682,7 @@ pub struct InspectedDelivery {
     pub updated_at_ms: i64,
 }
 
-/// One `observation_correction` targeting an observation of a play.
+/// One correction targeting an observation of a play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]

@@ -177,6 +177,8 @@ impl Library {
             context_kind: "album".to_owned(),
             context_ref: None,
             shuffle: false,
+            output_name: None,
+            platform: None,
         }
     }
 
@@ -405,7 +407,10 @@ fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_cou
         [(180_000, true, "listened"), (96_000, false, "skipped")]
     );
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 2);
-    assert_eq!(at.count("SELECT count(*) FROM observation_listen"), 2);
+    assert_eq!(
+        at.count("SELECT count(*) FROM history_observation WHERE kind = 'listen'"),
+        2
+    );
 }
 
 #[test]
@@ -501,18 +506,20 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                 connection.execute(
                     "INSERT INTO history_observation
                        (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
-                        received_at_utc_ms, zone_basis, payload_json, rev)
-                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), x'0c', 'correction',
-                             1, 0, 0, 'none', '{}', ?1)",
+                        received_at_utc_ms, zone_basis, record_version, record, rev)
+                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), x'0c',
+                             'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
                     [write.rev()],
                 )?;
                 let correction = connection.last_insert_rowid();
                 connection.execute(
-                    "INSERT INTO observation_correction (observation_id, verb, rev) VALUES (?1, 'exclude', ?2)",
+                    "INSERT INTO history_adjustment (observation_id, verb, rev)
+                     VALUES (?1, 'exclude', ?2)",
                     (correction, write.rev()),
                 )?;
                 connection.execute(
-                    "INSERT INTO correction_target (correction_id, target_observation_id, rev)
+                    "INSERT INTO history_adjustment_target
+                       (adjustment_id, target_observation_id, rev)
                      SELECT ?1, o.id, ?3 FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      JOIN server s ON s.id = e.server_id
@@ -533,7 +540,10 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
         .try_into()
         .unwrap();
     assert!(play.excluded && play.counts);
-    assert_eq!(at.count("SELECT count(*) FROM play_effective"), 0);
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1 AND excluded = 0"),
+        0
+    );
     assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
 }
 
@@ -587,6 +597,73 @@ fn a_listen_that_names_what_the_library_does_not_hold_is_refused_and_nothing_is_
     );
     assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 0);
+}
+
+#[test]
+fn listen_with_negative_position_length_or_count_is_refused() {
+    let at = library();
+    let negative: [fn(&mut ListenRecord); 5] = [
+        |listen| listen.start_position_ms = -1,
+        |listen| listen.track_duration_ms = -1,
+        |listen| listen.ms_played = -1,
+        |listen| listen.pause_count = -1,
+        |listen| listen.heard_ranges = vec![[-5, 10]],
+    ];
+    for make in negative {
+        let mut wrong = at.listen(1, 0, T0, 200_000);
+        make(&mut wrong);
+        let refused = at.library.history().ingest_listen(
+            &wrong,
+            SendStamps {
+                sent_at_ms: T0,
+                sent_mono_ms: 1,
+                sent_boot: BOOT,
+            },
+            None,
+        );
+        assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
+    }
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 0);
+}
+
+#[test]
+fn listen_sent_again_is_duplicate_whatever_order_its_record_keeps() {
+    let at = library();
+    let listen = at.listen(1, 0, T0, 200_000);
+    assert!(matches!(
+        at.send(&listen, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+    // Stored with its fields in another order, as an imported library may
+    // hold it.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.reorder",
+                command: None,
+                client: None,
+            },
+            |write| {
+                let connection = write.connection();
+                let record: String =
+                    connection.query_row("SELECT record FROM history_observation", [], |row| {
+                        row.get(0)
+                    })?;
+                let sorted = serde_json::from_str::<serde_json::Value>(&record)?.to_string();
+                assert_ne!(sorted, record);
+                connection.execute_batch("DROP TRIGGER history_observation_no_update")?;
+                connection.execute("UPDATE history_observation SET record = ?1", [sorted])?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // Answered from a read, taking no revision, and no staged resume of it
+    // is another record to forget.
+    let revision = at.library.meta().unwrap().revision;
+    assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+    assert!(!at.library.history().holds_another_record(&listen).unwrap());
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
 }
 
 #[test]
@@ -698,6 +775,8 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
         context_kind: "album".to_owned(),
         context_ref: None,
         shuffle: false,
+        output_name: None,
+        platform: None,
     };
     let stamps = SendStamps {
         sent_at_ms: T0 + 1_000,
@@ -1005,11 +1084,10 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT (SELECT count(*) FROM observation_listen
-                         WHERE ended_mono_ms IS NULL AND heard_ranges_approximate = 0),
+                "SELECT (SELECT count(*) FROM history_observation WHERE kind = 'listen'),
                         (SELECT count(*) FROM history_observation
-                         WHERE payload_json LIKE '%endedMonoMs%'
-                            OR payload_json LIKE '%heardRangesApproximate%'),
+                         WHERE record LIKE '%endedMonoMs%'
+                            OR record LIKE '%heardRangesApproximate%'),
                         (SELECT count(*) FROM play_event)",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -1333,19 +1411,20 @@ fn exclude_listen(at: &Library, key: Id) {
                 connection.execute(
                     "INSERT INTO history_observation
                        (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
-                        received_at_utc_ms, zone_basis, payload_json, rev)
+                        received_at_utc_ms, zone_basis, record_version, record, rev)
                      VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), ?2,
-                             'correction', 1, 0, 0, 'none', '{}', ?1)",
+                             'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
                     (write.rev(), key.as_bytes()),
                 )?;
                 let correction = connection.last_insert_rowid();
                 connection.execute(
-                    "INSERT INTO observation_correction (observation_id, verb, rev)
+                    "INSERT INTO history_adjustment (observation_id, verb, rev)
                      VALUES (?1, 'exclude', ?2)",
                     (correction, write.rev()),
                 )?;
                 connection.execute(
-                    "INSERT INTO correction_target (correction_id, target_observation_id, rev)
+                    "INSERT INTO history_adjustment_target
+                       (adjustment_id, target_observation_id, rev)
                      SELECT ?1, o.id, ?3 FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      JOIN server s ON s.id = e.server_id
@@ -2254,9 +2333,8 @@ fn import_keys_oldest_first(at: &Library, endpoint: Id) -> Vec<Vec<u8>> {
             let mut stmt = connection.prepare(
                 "SELECT o.source_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 JOIN observation_import i ON i.observation_id = o.id
-                 WHERE e.public_id = ?1
-                 ORDER BY i.played_at_utc_ms, o.id",
+                 WHERE e.public_id = ?1 AND o.kind = 'import'
+                 ORDER BY o.played_at_ms, o.id",
             )?;
             let rows = stmt.query_map([endpoint.as_bytes()], |row| row.get::<_, Vec<u8>>(0))?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -2355,7 +2433,7 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
     assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
 
     // Merging rec_b into rec_c moves the corrected play through the redirect
-    // while keeping rec_b stored on correction_recording, so undoing the merge
+    // while keeping rec_b stored on its history_adjustment, so undoing the merge
     // returns it to rec_b.
     at.library
         .write(
@@ -2986,16 +3064,12 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
         .library
         .read(|connection| {
             let a: i64 = connection.query_row(
-                "SELECT o.id FROM history_observation o
-                 JOIN observation_listen l ON l.observation_id = o.id
-                 WHERE l.started_at_utc_ms = ?1",
+                "SELECT id FROM history_observation WHERE kind = 'listen' AND played_at_ms = ?1",
                 [start_ms],
                 |row| row.get(0),
             )?;
             let b: i64 = connection.query_row(
-                "SELECT o.id FROM history_observation o
-                 JOIN observation_listen l ON l.observation_id = o.id
-                 WHERE l.started_at_utc_ms = ?1",
+                "SELECT id FROM history_observation WHERE kind = 'listen' AND played_at_ms = ?1",
                 [start_ms + 200],
                 |row| row.get(0),
             )?;
@@ -3123,7 +3197,7 @@ fn migrating_a_saved_schema_1_library_preserves_rows_and_enables_recording_corre
                     row.get(0)
                 })?,
                 connection.query_row(
-                    "SELECT count(*) FROM observation_correction WHERE verb = 'exclude'",
+                    "SELECT count(*) FROM history_adjustment WHERE verb = 'exclude'",
                     [],
                     |row| row.get(0),
                 )?,
@@ -5457,7 +5531,7 @@ fn no_statement_replaces_a_row_of_a_table_that_keeps_its_rows() {
         .unwrap();
     for table in [
         "history_observation",
-        "observation_listen",
+        "history_observation_raw",
         "source_item_revision",
     ] {
         assert!(kept.contains(table), "{table} keeps its rows: {kept:?}");
@@ -6114,6 +6188,69 @@ fn hold(at: &Library, taken_at_ms: i64) {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn restored_deliveries_wait_for_plays_to_rebuild() {
+    let at = library();
+    let history = at.library.history();
+    let account = history
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    assert_eq!(history.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    hold(&at, start);
+    let pending = |on: bool| {
+        at.library
+            .write(
+                WriteRequest {
+                    method: "test.pending",
+                    command: None,
+                    client: None,
+                },
+                move |write| {
+                    write
+                        .connection()
+                        .execute("UPDATE library_meta SET history_rebuild_pending = ?1", [on])?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+    };
+    let ingest = |record: &ListenRecord| {
+        let sent_at = record.ended_at_ms + MINUTE;
+        at.clock.set(sent_at);
+        let stamps = SendStamps {
+            sent_at_ms: sent_at,
+            sent_mono_ms: record.started_mono_ms + (sent_at - record.started_at_ms),
+            sent_boot: BOOT,
+        };
+        history.ingest_listen_by(record, stamps, PlayRule::CURRENT)
+    };
+    pending(true);
+    let now = crate::Clock::now_ms(&*at.clock);
+    let rechecked = history.recheck_unknown_deliveries(account, fortnight(now), Some(0), None);
+    assert!(
+        matches!(rechecked, Err(Error::HistoryRebuilding)),
+        "{rechecked:?}"
+    );
+    let released = history.release_hold(account);
+    assert!(
+        matches!(released, Err(Error::HistoryRebuilding)),
+        "{released:?}"
+    );
+    assert!(history.held_for_import(account).unwrap().is_some());
+    // With no window after a restore to reconcile in, a listen is taken.
+    ingest(&at.listen(2, 1, start + 5 * MINUTE, 250_000)).unwrap();
+    pending(false);
+    assert!(history.release_hold(account).unwrap());
+    // Within that window, a late listen waits until plays are whole.
+    pending(true);
+    let late = ingest(&at.listen(3, 0, start + 10 * MINUTE, 200_000));
+    assert!(matches!(late, Err(Error::HistoryRebuilding)), "{late:?}");
+    pending(false);
+    ingest(&at.listen(3, 0, start + 10 * MINUTE, 200_000)).unwrap();
 }
 
 #[test]

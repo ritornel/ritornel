@@ -17,6 +17,13 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::{Error, Id, Today};
 use ritornel_store::REACHED_RELEASE_R;
 
+/// The names an import's record gives its play.
+#[derive(serde::Deserialize)]
+struct Spelled {
+    artist: String,
+    album: Option<String>,
+}
+
 /// What a play's links are worked out from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ToLink {
@@ -480,14 +487,22 @@ impl<'c> Linker<'c> {
         // its song credits no one, and its album's, under its artist's
         // name, when it was heard from no record.
         if artists.is_empty() || album.is_none() {
-            let names: Option<(String, Option<String>)> = self
+            // Each import is read as it spelled them, in its own record.
+            let names: Option<Spelled> = self
                 .connection
                 .prepare_cached(
-                    "SELECT artist, album FROM observation_import WHERE observation_id = ?1",
+                    "SELECT record FROM history_observation
+                     WHERE id = ?1 AND kind IN ('import', 'stream_import')",
                 )?
-                .query_row([play.primary], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_row([play.primary], |row| {
+                    crate::history_store::record_of(row, 0)
+                })
                 .optional()?;
-            if let Some((artist_name, album_name)) = names {
+            if let Some(Spelled {
+                artist: artist_name,
+                album: album_name,
+            }) = names
+            {
                 let key = artist_key(&artist_name);
                 let artist_name = artist_spelling(&artist_name);
                 let album_name = album_name
@@ -738,6 +753,53 @@ pub(crate) fn catalog_changed(connection: &Connection, rev: i64) -> Result<bool,
     linker.library_moved = true;
     linker.finish()?;
     Ok(connection.total_changes() > before)
+}
+
+/// Makes every row the History lists from what its links say, as a rebuild
+/// leaves them: a row nothing links to goes, and a name is spelled as its
+/// plays spell it most, as [`Linker::finish`] does for the rows it touched.
+pub(crate) fn mend(connection: &Connection, rev: i64) -> Result<(), Error> {
+    // Albums first, whose going may leave their artist's name unlinked.
+    let mut library_gone = false;
+    for gone in [
+        "DELETE FROM heard_album
+         WHERE NOT EXISTS (SELECT 1 FROM play_event_album WHERE heard_album_id = heard_album.id)
+         RETURNING release_group_id IS NOT NULL",
+        "DELETE FROM heard_artist
+         WHERE NOT EXISTS (SELECT 1 FROM play_event_artist WHERE heard_artist_id = heard_artist.id)
+           AND NOT EXISTS (SELECT 1 FROM heard_album WHERE heard_artist_id = heard_artist.id)
+         RETURNING artist_id IS NOT NULL",
+    ] {
+        for library in connection
+            .prepare(gone)?
+            .query_map([], |row| row.get::<_, bool>(0))?
+        {
+            library_gone |= library?;
+        }
+    }
+    for (table, links, link) in [
+        ("heard_artist", "play_event_artist", "heard_artist_id"),
+        ("heard_album", "play_event_album", "heard_album_id"),
+    ] {
+        connection
+            .prepare_cached(&format!(
+                "UPDATE {table} SET name = spelled.spelling, rev = ?1
+                 FROM (SELECT {link} AS id, spelling,
+                              row_number() OVER (
+                                PARTITION BY {link}
+                                ORDER BY sum(counted) DESC, count(*) DESC, spelling) AS place
+                       FROM {links} WHERE spelling IS NOT NULL
+                       GROUP BY {link}, spelling) spelled
+                 WHERE spelled.id = {table}.id AND spelled.place = 1
+                   AND {table}.name_key IS NOT NULL AND {table}.name IS NOT spelled.spelling",
+            ))?
+            .execute([rev])?;
+    }
+    // A row of the library's that went can change what any name is.
+    if library_gone {
+        find_names(connection, rev, &mut Catalog::new(connection), None)?;
+    }
+    Ok(())
 }
 
 /// Finds every name again by what the catalog holds now: after a file is
