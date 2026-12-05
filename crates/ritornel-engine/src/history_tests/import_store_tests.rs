@@ -2455,6 +2455,40 @@ fn plays_by_id(rig: &Rig) -> Vec<String> {
         .unwrap()
 }
 
+/// What every play was heard as, by its ID, and every name heard: all a
+/// rebuild could change of them but their rows and revisions.
+fn heard_by_id(rig: &Rig) -> Vec<String> {
+    rig.library
+        .read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT 'artist ' || hex(pe.public_id) || ' ' || concat_ws(',', h.artist_id,
+                        h.name_key, l.spelling, l.listener_id, l.counted, l.local_date,
+                        l.event_at_utc_ms)
+                 FROM play_event_artist l JOIN play_event pe ON pe.id = l.play_event_id
+                 JOIN heard_artist h ON h.id = l.heard_artist_id
+                 UNION ALL
+                 SELECT 'album ' || hex(pe.public_id) || ' ' || concat_ws(',', h.release_group_id,
+                        a.name_key, h.name_key, l.spelling, l.listener_id, l.counted,
+                        l.local_date, l.event_at_utc_ms)
+                 FROM play_event_album l JOIN play_event pe ON pe.id = l.play_event_id
+                 JOIN heard_album h ON h.id = l.heard_album_id
+                 LEFT JOIN heard_artist a ON a.id = h.heard_artist_id
+                 UNION ALL
+                 SELECT 'heard artist ' || concat_ws(',', artist_id, name_key, name,
+                        library_artist_id)
+                 FROM heard_artist
+                 UNION ALL
+                 SELECT 'heard album ' || concat_ws(',', h.release_group_id, a.name_key,
+                        h.name_key, h.name, h.library_group_id)
+                 FROM heard_album h LEFT JOIN heard_artist a ON a.id = h.heard_artist_id
+                 ORDER BY 1",
+            )?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
 /// Derives every play again by `rule`, and says how many changed.
 fn rebuild_by(rig: &Rig, rule: ritornel_domain::history::PlayRule) -> Result<i64, Error> {
     rig.library
@@ -2493,10 +2527,13 @@ fn rebuilding_in_batches_ends_where_incremental_derivation_left_every_play() {
     apply(&rig, 1, vec![lantern.clone(), lantern]);
     let incremental = plays_by_id(&rig);
     assert_eq!(incremental.len(), 1_201);
+    let heard = heard_by_id(&rig);
+    assert!(heard.len() > 2 * 1_201, "{}", heard.len());
 
     // Derived again, nothing changes.
     assert_eq!(rebuild_by(&rig, PlayRule::CURRENT).unwrap(), 0);
     assert_eq!(plays_by_id(&rig), incremental);
+    assert_eq!(heard_by_id(&rig), heard);
     // Under another rule, every play is judged by it, and under this rule
     // again, every play is as incremental derivation left it.
     let other = PlayRule {
@@ -2507,6 +2544,7 @@ fn rebuilding_in_batches_ends_where_incremental_derivation_left_every_play() {
     assert_ne!(plays_by_id(&rig), incremental);
     assert_eq!(rebuild_by(&rig, PlayRule::CURRENT).unwrap(), 1_201);
     assert_eq!(plays_by_id(&rig), incremental);
+    assert_eq!(heard_by_id(&rig), heard);
     assert_eq!(
         rig.one("SELECT history_rebuild_pending FROM library_meta"),
         "0"
@@ -2554,6 +2592,150 @@ fn full_reads_refuse_until_plays_are_whole_as_exports_do() {
 }
 
 #[test]
+fn scrobbles_are_neither_planned_nor_taken_while_plays_rebuild() {
+    let rig = rig();
+    rig.ingest(&first_batch());
+    let pending = |on: bool| {
+        rig.library
+            .write(
+                WriteRequest {
+                    method: "test.pending",
+                    command: None,
+                    client: None,
+                },
+                move |write| {
+                    write
+                        .connection()
+                        .execute("UPDATE library_meta SET history_rebuild_pending = ?1", [on])?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+    };
+    pending(true);
+    let history = rig.library.history();
+    let planned = history.plan_deliveries(rig.account, 0);
+    assert!(
+        matches!(planned, Err(Error::HistoryRebuilding)),
+        "{planned:?}"
+    );
+    let taken = history.take_due_deliveries(rig.account, 0, 10);
+    assert!(matches!(taken, Err(Error::HistoryRebuilding)), "{taken:?}");
+    pending(false);
+    history.plan_deliveries(rig.account, 0).unwrap();
+    history.take_due_deliveries(rig.account, 0, 10).unwrap();
+}
+
+#[test]
+fn streams_of_one_track_keep_each_its_own_spelling() {
+    let rig = rig();
+    let mut early = stream(T0 - 5 * HOUR, 200_000, "Night Ferry");
+    early.artist = "Calla Brandt".to_owned();
+    early.album = Some("Low Tide".to_owned());
+    // The same track, under the same URI, as Spotify spelled it later.
+    let mut late = early.clone();
+    late.ended_at = T0 - 2 * HOUR;
+    late.title = "NIGHT FERRY".to_owned();
+    late.artist = "CALLA BRANDT".to_owned();
+    late.album = Some("LOW TIDE".to_owned());
+    apply(&rig, 1, vec![early, late]);
+    assert_eq!(
+        rig.one("SELECT count(DISTINCT source_key) FROM history_observation"),
+        "2"
+    );
+
+    let listener = rig
+        .library
+        .read(|connection| {
+            Ok(
+                connection.query_row("SELECT public_id FROM listener", [], |row| {
+                    Ok(Id::from_bytes(row.get(0)?))
+                })?,
+            )
+        })
+        .unwrap();
+    let shown: Vec<_> = rig
+        .library
+        .history()
+        .recent_plays(listener, 10, None)
+        .unwrap()
+        .into_iter()
+        .map(|play| (play.title, play.artist, play.album))
+        .collect();
+    let spelled = |title: &str, artist: &str, album: &str| {
+        (
+            Some(title.to_owned()),
+            Some(artist.to_owned()),
+            Some(album.to_owned()),
+        )
+    };
+    assert_eq!(
+        shown,
+        [
+            spelled("NIGHT FERRY", "CALLA BRANDT", "LOW TIDE"),
+            spelled("Night Ferry", "Calla Brandt", "Low Tide"),
+        ]
+    );
+    // Heard under one name each, as each play spelled it.
+    let spellings = "SELECT group_concat(spelling, '|' ORDER BY spelling)";
+    assert_eq!(
+        rig.one(&format!("{spellings} FROM play_event_artist")),
+        "CALLA BRANDT|Calla Brandt"
+    );
+    assert_eq!(
+        rig.one(&format!("{spellings} FROM play_event_album")),
+        "LOW TIDE|Low Tide"
+    );
+    assert_eq!(rig.one("SELECT count(*) FROM heard_artist"), "1");
+    assert_eq!(rig.one("SELECT count(*) FROM heard_album"), "1");
+
+    let scratch = crate::testing::Scratch::new();
+    rig.library
+        .history()
+        .export_record(scratch.path(), T0)
+        .unwrap();
+    let observations = std::fs::read_to_string(scratch.path().join("observations.jsonl")).unwrap();
+    let mut exported: Vec<String> = observations
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|line| {
+            let import = &line["import"];
+            format!(
+                "{} / {} / {}",
+                import["title"], import["artist"], import["album"]
+            )
+        })
+        .collect();
+    exported.sort();
+    assert_eq!(
+        exported,
+        [
+            r#""NIGHT FERRY" / "CALLA BRANDT" / "LOW TIDE""#,
+            r#""Night Ferry" / "Calla Brandt" / "Low Tide""#,
+        ]
+    );
+
+    // A record keeps what Spotify said of the listen, and nothing of who
+    // streamed or what it was played on.
+    let records = rig.one("SELECT group_concat(record, char(10)) FROM history_observation");
+    for private in [
+        "ip_addr",
+        "ipAddr",
+        "user_agent",
+        "userAgent",
+        "username",
+        "userName",
+        "conn_country",
+        "connCountry",
+        "platform",
+        "deviceKind",
+        "\"via\"",
+    ] {
+        assert!(!records.contains(private), "{private} in {records}");
+    }
+}
+
+#[test]
 fn archive_read_again_after_a_rename_keeps_its_spelling_folding_its_repeats() {
     let rig = rig();
     let kites = stream(T0 - 3 * HOUR, 200_000, "Paper Kites");
@@ -2580,7 +2762,8 @@ fn archive_read_again_after_a_rename_keeps_its_spelling_folding_its_repeats() {
     assert_eq!(
         rig.one(
             "SELECT count(*) FROM history_observation o WHERE o.kind = 'stream_import'
-               AND (SELECT count(*) FROM play_event_observation p WHERE p.observation_id = o.id) <> 1"
+               AND (SELECT count(*) FROM play_event_observation p
+                    WHERE p.observation_id = o.id) <> 1"
         ),
         "0"
     );

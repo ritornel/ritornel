@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  21e6c497326c8862d3d1171a53123da1769da8c8f6684a3a38c5bbdac1fb5827
+--   0001_initial  c6417b7a780d1c239db506566c13a7792b9b8c03d0e89768e149ce5ea7730738
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -339,6 +339,8 @@ CREATE TABLE history_observation (
   CHECK (kind = 'device_log' OR host_zone IS NULL),
   CHECK (kind <> 'device_counter' OR sync_object_id IS NOT NULL),
   CHECK (kind IN ('device_log', 'device_counter') OR sync_object_id IS NULL),
+  CHECK (kind NOT IN ('listen', 'import', 'stream_import') OR played_at_ms IS NOT NULL),
+  CHECK (kind NOT IN ('device_counter', 'correction') OR played_at_ms IS NULL),
   CHECK ((zone_basis = 'captured') = (zone_name IS NOT NULL)),
   CHECK (zone_basis <> 'offset_only' OR utc_offset_minutes IS NOT NULL)
 ) STRICT;
@@ -639,6 +641,13 @@ CREATE TABLE import_run_stream (
 ) STRICT;
 
 CREATE INDEX import_run_stream_observation ON import_run_stream (observation_id, run_id);
+
+CREATE TRIGGER import_run_stream_kind
+BEFORE INSERT ON import_run_stream
+WHEN (SELECT kind FROM history_observation WHERE id = NEW.observation_id) IS NOT 'stream_import'
+BEGIN
+  SELECT RAISE(ABORT, 'import_run_stream holds streams and nothing else');
+END;
 
 CREATE TRIGGER import_run_stream_no_update
 BEFORE UPDATE ON import_run_stream

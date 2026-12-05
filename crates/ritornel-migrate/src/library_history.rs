@@ -3,15 +3,21 @@
 //! See "Observation records" in docs/internals/history.md.
 //!
 //! Every observation keeps its row ID, its key and its clocks. A listen's
-//! and a correction's record is the payload they were stored with. A
-//! scrobble's is what its detail row said, and the reply it came in is kept
-//! apart, packed. A stream's is its payload, which already left out what
-//! it played on, less anything private an archive holds. A log line's and a
-//! counter play's are their payloads with what their detail rows said.
+//! and a correction's record is the payload they were stored with, and a
+//! listen's must agree with its detail row in every field. A scrobble's is
+//! what its detail row said, and the reply it came in is kept apart, packed.
+//! A stream's is what its detail rows said, with its track from its payload,
+//! written from its type, so that nothing an archive holds but the fields
+//! that type names, such as who streamed, rides along. A log line's and a
+//! counter play's are their payloads with what their detail rows said. Each
+//! record is read back as its kind's type before it is written.
 
-use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord, pack_raw};
+use ritornel_contract::{Id, SpotifyStream};
+use ritornel_store::history_record::{
+    CounterRecord, LineRecord, ListenRecord, RECORD_VERSION, ScrobbleRecord, pack_raw,
+};
 use rusqlite::types::Value;
-use rusqlite::{Row, Transaction};
+use rusqlite::{OptionalExtension, Row, Transaction};
 use serde_json::{Map, json};
 
 use crate::{Error, refused};
@@ -23,22 +29,6 @@ pub(crate) const TABLES: [&str; 5] = [
     "history_observation",
     "history_observation_raw",
     "import_run_stream",
-];
-
-/// What a streaming service's archive says of whoever streamed, which is
-/// never kept, in either spelling. A stream stored by `v0.1` was written
-/// from its typed form and holds none of them.
-const PRIVATE: [&str; 10] = [
-    "ip_addr",
-    "ip_addr_decrypted",
-    "user_agent_decrypted",
-    "username",
-    "conn_country",
-    "ipAddr",
-    "ipAddrDecrypted",
-    "userAgentDecrypted",
-    "connCountry",
-    "userName",
 ];
 
 /// The columns every observation keeps as they were.
@@ -69,13 +59,10 @@ pub(crate) fn take(transaction: &Transaction<'_>) -> Result<(), Error> {
 
          INSERT INTO main.import_run_stream
            (run_id, observation_id, platform, device_kind, via, rev)
-         SELECT s.run_id, s.observation_id,
-                iif(d.run_id = s.run_id, d.platform, NULL),
-                iif(d.run_id = s.run_id, d.device_kind, NULL),
-                iif(d.run_id = s.run_id, d.via, NULL),
-                s.rev
+         SELECT s.run_id, s.observation_id, d.platform, d.device_kind, d.via, s.rev
          FROM v01.import_run_stream s
-         LEFT JOIN v01.stream_device d ON d.observation_id = s.observation_id;",
+         LEFT JOIN v01.stream_device d
+           ON d.observation_id = s.observation_id AND d.run_id = s.run_id;",
     )?;
     Ok(())
 }
@@ -108,7 +95,8 @@ fn observations(transaction: &Transaction<'_>) -> Result<(), Error> {
                 d.sync_object_id, d.possible_repeat,
                 c.read_id, c.snapshot_id, c.sync_object_id, c.object_key, c.play_ordinal,
                 c.not_before_ms, c.not_after_ms,
-                l.ended_at_utc_ms, l.ms_played, l.end_reason
+                s.ended_at_utc_ms, s.ms_played, s.reason_start, s.reason_end, s.shuffle,
+                s.skipped, s.offline, s.offline_timestamp, s.incognito
          FROM v01.history_observation o
          LEFT JOIN v01.observation_listen l ON l.observation_id = o.id
          LEFT JOIN v01.observation_import i ON i.observation_id = o.id
@@ -136,7 +124,7 @@ fn observations(transaction: &Transaction<'_>) -> Result<(), Error> {
         let mut values = (0..KEPT_COUNT)
             .map(|at| row.get::<_, Value>(at))
             .collect::<Result<Vec<_>, _>>()?;
-        let detail = detail(row)?;
+        let detail = detail(transaction, row)?;
         let (id, rev) = (row.get::<_, i64>(0)?, row.get::<_, i64>(KEPT_COUNT - 1)?);
         values.extend([
             Value::from(detail.kind.to_owned()),
@@ -157,8 +145,9 @@ fn observations(transaction: &Transaction<'_>) -> Result<(), Error> {
 }
 
 /// The detail of the observation `row` reads, by what its detail row was.
-fn detail(row: &Row<'_>) -> Result<Detail, Error> {
+fn detail(transaction: &Transaction<'_>, row: &Row<'_>) -> Result<Detail, Error> {
     let at = KEPT_COUNT;
+    let id: i64 = row.get(0)?;
     let kind: String = row.get(at)?;
     let payload: String = row.get(at + 1)?;
     let mut detail = Detail {
@@ -171,43 +160,57 @@ fn detail(row: &Row<'_>) -> Result<Detail, Error> {
         record: payload.clone(),
         raw: None,
     };
-    let unreadable = |what: &str| {
+    let unreadable =
+        |what: &str| refused(format!("observation {id} has a {what} that cannot be read"));
+    let damaged = |what: &str| {
         refused(format!(
-            "observation {} has a {what} that is not a JSON object",
-            row.get::<_, i64>(0).unwrap_or_default()
+            "{what} {id} says other than its record: the library is damaged"
         ))
     };
     match kind.as_str() {
         "listen" => {
-            // The row was written from the record, so they agree, and the
-            // record keeps all of it.
-            let said: Map<String, serde_json::Value> =
+            let record: ListenRecord =
                 serde_json::from_str(&payload).map_err(|_| unreadable("listen"))?;
-            let number = |key: &str| said.get(key).and_then(serde_json::Value::as_i64);
-            let agrees = number("startedAtMs") == row.get(at + 2)?
-                && number("endedAtMs") == row.get(at + 30)?
-                && number("msPlayed") == row.get(at + 31)?
-                && said.get("endReason").and_then(serde_json::Value::as_str)
-                    == row.get::<_, Option<String>>(at + 32)?.as_deref();
-            if !agrees {
-                return Err(refused(format!(
-                    "listen {} says other than its record: the library is damaged",
-                    row.get::<_, i64>(0)?
-                )));
+            if !listen_agrees(transaction, id, &record)? {
+                return Err(damaged("listen"));
             }
             detail.kind = "listen";
             detail.played_at_ms = row.get(at + 2)?;
             detail.continues = row.get(at + 3)?;
         }
         "import" if row.get(at + 11)? => {
-            let mut stream: Map<String, serde_json::Value> =
+            let said: Map<String, serde_json::Value> =
                 serde_json::from_str(&payload).map_err(|_| unreadable("stream"))?;
-            for key in PRIVATE {
-                stream.remove(key);
+            let track = said.get("trackUri").and_then(serde_json::Value::as_str);
+            let stream = SpotifyStream {
+                ended_at: row.get(at + 30)?,
+                ms_played: row.get(at + 31)?,
+                track_uri: track.ok_or_else(|| damaged("stream"))?.to_owned(),
+                title: row.get(at + 7)?,
+                artist: row.get(at + 5)?,
+                album: row.get(at + 6)?,
+                reason_start: row.get(at + 32)?,
+                reason_end: row.get(at + 33)?,
+                shuffle: row.get(at + 34)?,
+                skipped: row.get(at + 35)?,
+                offline: row.get(at + 36)?,
+                offline_timestamp: row.get(at + 37)?,
+                incognito: row.get(at + 38)?,
+                platform: None,
+                device_kind: None,
+                via: None,
+            };
+            // The payload was written from the same stream as the rows.
+            let kept = serde_json::to_value(&stream).map_err(std::io::Error::from)?;
+            let agrees = kept
+                .as_object()
+                .is_some_and(|kept| kept.iter().all(|(key, value)| said.get(key) == Some(value)));
+            if !agrees {
+                return Err(damaged("stream"));
             }
             detail.kind = "stream_import";
             detail.played_at_ms = row.get(at + 4)?;
-            detail.record = serde_json::Value::Object(stream).to_string();
+            detail.record = serde_json::to_string(&stream).map_err(std::io::Error::from)?;
         }
         "import" => {
             let scrobble = ScrobbleRecord {
@@ -227,6 +230,15 @@ fn detail(row: &Row<'_>) -> Result<Detail, Error> {
         "device_log" if row.get::<_, Option<i64>>(at + 12)?.is_some() => {
             let said: Map<String, serde_json::Value> =
                 serde_json::from_str(&payload).map_err(|_| unreadable("log line"))?;
+            let line = match said.get("line") {
+                None => json!(""),
+                Some(line @ serde_json::Value::String(_)) => line.clone(),
+                Some(_) => {
+                    return Err(refused(format!(
+                        "log line {id} holds a line that is not text"
+                    )));
+                }
+            };
             let ended_at: Option<i64> = row.get(at + 17)?;
             detail.kind = "device_log";
             detail.played_at_ms = ended_at.and_then(|wall_s| wall_s.checked_mul(1000));
@@ -241,10 +253,7 @@ fn detail(row: &Row<'_>) -> Result<Detail, Error> {
                 ("log", json!(row.get::<_, String>(at + 13)?)),
                 ("generation", json!(row.get::<_, i64>(at + 14)?)),
                 ("offset", json!(row.get::<_, i64>(at + 15)?)),
-                (
-                    "line",
-                    said.get("line").cloned().unwrap_or_else(|| json!("")),
-                ),
+                ("line", line),
                 ("order", json!(row.get::<_, i64>(at + 16)?)),
                 ("path", json!(row.get::<_, String>(at + 20)?)),
                 ("possibleRepeat", json!(row.get::<_, bool>(at + 22)?)),
@@ -283,7 +292,76 @@ fn detail(row: &Row<'_>) -> Result<Detail, Error> {
             detail.sync_object = Some(row.get(at + 25)?);
             detail.record = serde_json::Value::Object(record).to_string();
         }
-        _ => {}
+        "correction" => {}
+        other => {
+            return Err(refused(format!(
+                "observation {id} is of a kind no library had: {other}"
+            )));
+        }
     }
+    // Every record is read back as what derives from it reads it.
+    let read = match detail.kind {
+        "listen" => serde_json::from_str::<ListenRecord>(&detail.record).map(drop),
+        "import" => serde_json::from_str::<ScrobbleRecord>(&detail.record).map(drop),
+        "stream_import" => serde_json::from_str::<SpotifyStream>(&detail.record).map(drop),
+        "device_log" => serde_json::from_str::<LineRecord>(&detail.record).map(drop),
+        "device_counter" => serde_json::from_str::<CounterRecord>(&detail.record).map(drop),
+        _ => Ok(()),
+    };
+    read.map_err(|error| refused(format!("observation {id} makes a record unread: {error}")))?;
     Ok(detail)
+}
+
+/// Whether listen `id` has a detail row, and it says what `record` does in
+/// every field it holds.
+fn listen_agrees(
+    transaction: &Transaction<'_>,
+    id: i64,
+    record: &ListenRecord,
+) -> Result<bool, Error> {
+    let id_of = |id: Option<Id>| Value::from(id.map(|id| id.as_bytes().to_vec()));
+    let ranges = serde_json::to_string(&record.heard_ranges).map_err(std::io::Error::from)?;
+    let said = vec![
+        id_of(Some(record.played_on_server)),
+        id_of(record.actor_session),
+        Value::from(record.source_revision),
+        Value::from(record.copy_kind.clone()),
+        Value::from(record.started_at_ms),
+        Value::from(record.ended_at_ms),
+        Value::from(record.started_mono_ms),
+        Value::from(record.ended_mono_ms),
+        id_of(Some(record.boot)),
+        Value::from(record.start_reason.clone()),
+        id_of(record.continues),
+        Value::from(record.start_position_ms),
+        Value::from(record.end_position_ms),
+        Value::from(record.max_position_ms),
+        Value::from(record.track_duration_ms),
+        Value::from(record.ms_played),
+        Value::from(ranges),
+        Value::from(record.heard_ranges_approximate),
+        Value::from(record.seek_count),
+        Value::from(record.pause_count),
+        Value::from(record.end_reason.clone()),
+        Value::from(record.context_kind.clone()),
+        id_of(record.context_ref),
+        Value::from(record.shuffle),
+        Value::from(record.device_kind.map(|kind| kind.as_str().to_owned())),
+        Value::from(record.via.map(|via| via.as_str().to_owned())),
+    ];
+    let typed: Option<Vec<Value>> = transaction
+        .prepare_cached(
+            "SELECT s.public_id, l.actor_session_pid, l.source_revision_no, l.copy_kind,
+                    l.started_at_utc_ms, l.ended_at_utc_ms, l.started_mono_ms, l.ended_mono_ms,
+                    l.boot_id, l.start_reason, l.continues_source_key, l.start_position_ms,
+                    l.end_position_ms, l.max_position_ms, l.track_duration_ms, l.ms_played,
+                    json(l.heard_ranges_json), l.heard_ranges_approximate, l.seek_count,
+                    l.pause_count, l.end_reason, l.context_kind, l.context_ref, l.shuffle,
+                    l.device_kind, l.via
+             FROM v01.observation_listen l JOIN v01.server s ON s.id = l.played_on_server_id
+             WHERE l.observation_id = ?1",
+        )?
+        .query_row([id], |row| (0..said.len()).map(|at| row.get(at)).collect())
+        .optional()?;
+    Ok(typed == Some(said))
 }

@@ -30,9 +30,10 @@ max_lint_exemptions = 57
 # Unique third-party normal dependency packages across all targets: every
 # package but the members of the root and apps/desktop workspaces (a path
 # crate outside both counts). Set to the exact counts at a2333053, plus the
-# three packages `zstd` adds for history raw blobs (zstd, zstd-safe, zstd-sys).
+# three packages `zstd` adds for history raw blobs (zstd, zstd-safe, zstd-sys),
+# which the headless hub's count already had room for.
 max_workspace_deps = 364
-max_headless_hub_deps = 279
+max_headless_hub_deps = 276
 max_desktop_deps = 556
 
 [schema]

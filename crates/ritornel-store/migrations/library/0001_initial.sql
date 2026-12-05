@@ -324,6 +324,8 @@ CREATE TABLE history_observation (
   CHECK (kind = 'device_log' OR host_zone IS NULL),
   CHECK (kind <> 'device_counter' OR sync_object_id IS NOT NULL),
   CHECK (kind IN ('device_log', 'device_counter') OR sync_object_id IS NULL),
+  CHECK (kind NOT IN ('listen', 'import', 'stream_import') OR played_at_ms IS NOT NULL),
+  CHECK (kind NOT IN ('device_counter', 'correction') OR played_at_ms IS NULL),
   CHECK ((zone_basis = 'captured') = (zone_name IS NOT NULL)),
   CHECK (zone_basis <> 'offset_only' OR utc_offset_minutes IS NOT NULL)
 ) STRICT;
@@ -624,6 +626,13 @@ CREATE TABLE import_run_stream (
 ) STRICT;
 
 CREATE INDEX import_run_stream_observation ON import_run_stream (observation_id, run_id);
+
+CREATE TRIGGER import_run_stream_kind
+BEFORE INSERT ON import_run_stream
+WHEN (SELECT kind FROM history_observation WHERE id = NEW.observation_id) IS NOT 'stream_import'
+BEGIN
+  SELECT RAISE(ABORT, 'import_run_stream holds streams and nothing else');
+END;
 
 CREATE TRIGGER import_run_stream_no_update
 BEFORE UPDATE ON import_run_stream

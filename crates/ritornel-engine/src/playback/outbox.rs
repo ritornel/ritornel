@@ -97,6 +97,8 @@ pub(crate) fn record(
         context_kind: started.context_kind.as_str().to_owned(),
         context_ref: started.context_ref,
         shuffle: started.shuffle,
+        output_name: None,
+        platform: None,
     })
 }
 

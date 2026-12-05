@@ -1285,6 +1285,11 @@ impl crate::History<'_> {
                 cleared: 0,
             });
         }
+        let unchanged = LovesStored {
+            loved: wanted.len() as u64,
+            new: 0,
+            cleared: 0,
+        };
         let written = self.write_guarded(
             WriteRequest {
                 method: LOVES_METHOD,
@@ -1297,6 +1302,11 @@ impl crate::History<'_> {
                 let connection = write.connection();
                 let rows = rows_of(connection, account)?;
                 let (new, cleared) = love_changes(&loved_now(connection, account)?, &wanted);
+                // A replacement that raced this one made its changes: none
+                // is written, and no revision taken.
+                if new.is_empty() && cleared.is_empty() {
+                    return Err(Error::Unchanged);
+                }
                 let stored = LovesStored {
                     loved: wanted.len() as u64,
                     new: new.len() as u64,
@@ -1333,7 +1343,11 @@ impl crate::History<'_> {
                     stored.cleared,
                 ))?)
             },
-        )?;
+        );
+        let written = match written {
+            Err(Error::Unchanged) => return Ok(unchanged),
+            written => written?,
+        };
         let (loved, new, cleared) = serde_json::from_str(&written.result_json)?;
         Ok(LovesStored {
             loved,
@@ -1448,17 +1462,15 @@ pub const LOVED_NOW: &str = "SELECT si.id, si.provider_key, lr.cleared FROM list
                     WHERE x.source_item_id = lr.source_item_id AND x.endpoint_id = ?1
                       AND x.kind = 'love')";
 
-/// The account's love items that are loved now, by artist and title: for
-/// each item, its newest love row is the account's answer.
-/// Loves by artist and title: when each was loved, or the item it is.
-type Loves<T> = Vec<((String, String), T)>;
+/// Loves to record, by artist and title, with when each was loved.
+type NewLoves = Vec<((String, String), i64)>;
 
 /// The loves `wanted` adds to those `loved` now, and the loved items it
 /// clears.
 fn love_changes(
     loved: &HashMap<(String, String), i64>,
     wanted: &BTreeMap<(String, String), i64>,
-) -> (Loves<i64>, Vec<i64>) {
+) -> (NewLoves, Vec<i64>) {
     let new = wanted
         .iter()
         .filter(|(key, _)| !loved.contains_key(*key))
@@ -1472,6 +1484,8 @@ fn love_changes(
     (new, cleared)
 }
 
+/// The account's love items that are loved now, by artist and title: for
+/// each item, its newest love row is the account's answer.
 fn loved_now(
     connection: &Connection,
     account: Id,

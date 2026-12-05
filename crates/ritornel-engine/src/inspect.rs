@@ -659,18 +659,25 @@ impl LibraryStore {
                                     SELECT 1
                                     FROM play_event_observation peo
                                     JOIN play_event target_pe ON target_pe.id = peo.play_event_id
-                                    JOIN history_observation target_ho ON target_ho.id = peo.observation_id
+                                    JOIN history_observation target_ho
+                                      ON target_ho.id = peo.observation_id
                                     WHERE peo.play_event_id = ?1
                                       AND target_ho.endpoint_id = oc.target_endpoint_id
-                                      AND target_ho.kind IN ('listen', 'import', 'stream_import', 'device_log')
-                                      AND (oc.source_item_id IS NULL OR target_ho.source_item_id = oc.source_item_id)
+                                      AND target_ho.kind
+                                          IN ('listen', 'import', 'stream_import', 'device_log')
+                                      AND (oc.source_item_id IS NULL
+                                           OR target_ho.source_item_id = oc.source_item_id)
                                       AND (
                                           oc.target_from_utc_ms IS NULL
-                                          OR iif(target_ho.kind = 'device_log', target_pe.event_at_utc_ms, target_ho.played_at_ms) >= oc.target_from_utc_ms
+                                          OR iif(target_ho.kind = 'device_log',
+                                                 target_pe.event_at_utc_ms,
+                                                 target_ho.played_at_ms) >= oc.target_from_utc_ms
                                       )
                                       AND (
                                           oc.target_to_utc_ms IS NULL
-                                          OR iif(target_ho.kind = 'device_log', target_pe.event_at_utc_ms, target_ho.played_at_ms) < oc.target_to_utc_ms
+                                          OR iif(target_ho.kind = 'device_log',
+                                                 target_pe.event_at_utc_ms,
+                                                 target_ho.played_at_ms) < oc.target_to_utc_ms
                                       )
                                 )
                             )

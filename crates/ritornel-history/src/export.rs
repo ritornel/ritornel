@@ -31,8 +31,9 @@
 //! `positionMs` of `trackDurationMs`, unless it may repeat a line held before.
 //!
 //! A play derived from a counter-based player's usage delta is a
-//! `device_counter` with a `deviceCounter` object (`objectKey`, `readAt`, `playOrdinal`, `playCount`,
-//! `rating`, `notBefore`, `notAfter`, and `file`). Counter plays are undated
+//! `device_counter` with a `deviceCounter` object (`objectKey`, `readAt`,
+//! `playOrdinal`, `playCount`, `rating`, `notBefore`, `notAfter`, and
+//! `file`). Counter plays are undated
 //! (`played_at_utc` is empty in `plays.csv`, with the `[notBefore, notAfter]`
 //! window preserved in `observations.jsonl`) and count by `source_verdict`.
 //!
@@ -82,6 +83,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use serde_json::{Value, json};
 
 use crate::history_store::{CounterRecord, LineRecord, ListenRecord};
+use crate::history_streams::runs_in_force;
 use crate::{Error, Id};
 use ritornel_contract::SpotifyStream;
 use ritornel_store::HistorySnapshotToken;
@@ -311,10 +313,10 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
         "SELECT o.id, e.public_id, o.source_key, o.kind, l.public_id,
                 o.captured_at_utc_ms, o.received_at_utc_ms, o.sent_at_utc_ms, o.clock_skew_ms,
                 o.zone_name, o.zone_basis, o.utc_offset_minutes, o.local_date, o.local_hour,
-                coalesce(raw.raw_zstd, o.record), raw.raw_zstd IS NOT NULL,
+                raw.raw_zstd, o.record,
                 si.public_id, si.item_kind, si.provider_key, src.public_id,
                 rec.public_id, rec.display_title, credit.display_text,
-                o.sent_mono_ms, o.sent_boot_id, o.record
+                o.sent_mono_ms, o.sent_boot_id
          FROM history_observation o
          LEFT JOIN history_observation_raw raw ON raw.observation_id = o.id
          JOIN history_endpoint e ON e.id = o.endpoint_id
@@ -353,10 +355,9 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
             "localHour": row.get::<_, Option<i64>>(13)?,
             // What an outside source sent, as it sent it, where it is kept;
             // otherwise the record.
-            "record": if row.get::<_, bool>(15)? {
-                record(&String::from_utf8_lossy(&unpack_raw(&row.get::<_, Vec<u8>>(14)?)?))
-            } else {
-                record(&row.get::<_, String>(14)?)
+            "record": match row.get::<_, Option<Vec<u8>>>(14)? {
+                Some(raw) => record(&String::from_utf8_lossy(&unpack_raw(&raw)?)),
+                None => record(&row.get::<_, String>(15)?),
             },
         });
         let item: Option<Vec<u8>> = row.get(16)?;
@@ -376,7 +377,7 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
                 }),
             );
         }
-        let text: String = row.get(25)?;
+        let text: String = row.get(15)?;
         match kind.as_str() {
             "listen" => put(&mut value, "listen", listen(connection, &text)?),
             "import" => put(&mut value, "import", scrobble(&text)?),
@@ -468,15 +469,19 @@ fn scrobble(text: &str) -> Result<Value, Error> {
     }))
 }
 
-/// What a stream's record says, with what the newest run that held it
-/// said it was played on.
+/// What a stream's record says, with what the newest run in force that
+/// held it said it was played on, or the newest undone one with none in
+/// force.
 fn stream(connection: &Connection, observation: i64, text: &str) -> Result<Value, Error> {
     let record: SpotifyStream = serde_json::from_str(text)?;
     let played_on: Option<(Option<String>, Option<String>, Option<String>)> = connection
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT platform, device_kind, via FROM import_run_stream
-             WHERE observation_id = ?1 ORDER BY run_id DESC LIMIT 1",
-        )?
+             WHERE observation_id = ?1
+             ORDER BY run_id IN (",
+            runs_in_force!(),
+            ") DESC, run_id DESC LIMIT 1"
+        ))?
         .query_row([observation], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })

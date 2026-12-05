@@ -361,7 +361,8 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
             v01,
             "SELECT s.run_id, s.observation_id, d.platform, d.device_kind, d.via, s.rev
              FROM import_run_stream s
-             LEFT JOIN stream_device d ON d.observation_id = s.observation_id AND d.run_id = s.run_id
+             LEFT JOIN stream_device d
+               ON d.observation_id = s.observation_id AND d.run_id = s.run_id
              ORDER BY 1, 2"
         )
     );
@@ -1473,4 +1474,172 @@ fn cli_imports_hub() {
     assert!(stdout.contains("device_skip_choice"), "{stdout}");
     assert!(stdout.contains("sync_choice"), "{stdout}");
     assert_eq!(files(&destination), ["library.db", "server.db"]);
+}
+
+/// `source`, the invented library at schema 16, with `sql` run on it past
+/// the triggers that keep its history as it was written, which are then made
+/// again as they were.
+fn v01_rewritten(source: &Path, sql: &str) {
+    v01_library(source, 16);
+    let db = Connection::open(source).unwrap();
+    let triggers: Vec<(String, String)> = db
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for (name, _) in &triggers {
+        db.execute_batch(&format!("DROP TRIGGER \"{name}\""))
+            .unwrap();
+    }
+    db.execute_batch(sql).unwrap();
+    assert!(db.changes() > 0);
+    for (_, made) in &triggers {
+        db.execute_batch(made).unwrap();
+    }
+}
+
+/// Imports `source`, which `v01_rewritten` changed, into `dir`.
+fn imported(dir: &Path, source: &Path) -> Connection {
+    let destination = dir.join("library.db");
+    import(source, &destination).unwrap();
+    Connection::open(&destination).unwrap()
+}
+
+#[test]
+fn refuses_listen_without_detail_row() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "DELETE FROM observation_listen WHERE observation_id = 4",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("listen 4 says other than its record"), "{why}");
+}
+
+#[test]
+fn refuses_listen_whose_detail_row_disagrees() {
+    for column in [
+        "track_duration_ms = 1",
+        "pause_count = 3",
+        "end_position_ms = 7",
+        "boot_id = X'00000000000000000000000000000000'",
+    ] {
+        let dir = folder();
+        let source = dir.path().join("v01.db");
+        v01_rewritten(
+            &source,
+            &format!("UPDATE observation_listen SET {column} WHERE observation_id = 4"),
+        );
+        let why = refusal(dir.path(), &source);
+        assert!(
+            why.contains("listen 4 says other than its record"),
+            "{column}: {why}"
+        );
+    }
+}
+
+#[test]
+fn refuses_listen_record_without_boot() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE history_observation SET payload_json = json_remove(payload_json, '$.boot')
+         WHERE id = 4",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("listen that cannot be read"), "{why}");
+}
+
+#[test]
+fn stream_keeps_only_fields_its_type_names() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE history_observation
+         SET payload_json = json_set(payload_json, '$.user_agent', 'MARKED_AGENT',
+                                     '$.userName', 'MARKED_NAME')
+         WHERE id = 910",
+    );
+    let db = imported(dir.path(), &source);
+    let record: String = one(&db, "SELECT record FROM history_observation WHERE id = 910");
+    let mut keys: Vec<String> = object(&Value::Text(record.clone()))
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "album",
+            "artist",
+            "endedAt",
+            "msPlayed",
+            "reasonEnd",
+            "title",
+            "trackUri"
+        ]
+    );
+    assert!(!record.contains("MARKED"), "{record}");
+    serde_json::from_str::<ritornel_contract::SpotifyStream>(&record).unwrap();
+}
+
+#[test]
+fn refuses_stream_whose_payload_disagrees() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE history_observation SET payload_json = json_set(payload_json, '$.title', 'Other')
+         WHERE id = 910",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(
+        why.contains("stream 910 says other than its record"),
+        "{why}"
+    );
+}
+
+#[test]
+fn log_line_keeps_its_line_and_host_zone() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        r#"UPDATE history_observation
+           SET payload_json = '{"line":"01.flac 1794780005","hostZone":"Europe/Paris"}'
+           WHERE id = 900"#,
+    );
+    let db = imported(dir.path(), &source);
+    let (zone, record): (String, String) = db
+        .query_row(
+            "SELECT host_zone, record FROM history_observation WHERE id = 900",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(zone, "Europe/Paris");
+    assert_eq!(
+        object(&Value::Text(record))["line"],
+        json!("01.flac 1794780005")
+    );
+}
+
+#[test]
+fn refuses_log_line_whose_line_is_null() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        r#"UPDATE history_observation SET payload_json = '{"line":null}' WHERE id = 900"#,
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(
+        why.contains("log line 900 holds a line that is not text"),
+        "{why}"
+    );
 }

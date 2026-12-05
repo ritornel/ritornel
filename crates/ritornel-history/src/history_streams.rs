@@ -27,6 +27,7 @@ macro_rules! runs_in_force {
                 ORDER BY e.id DESC LIMIT 1) = 'applied'"
     };
 }
+pub(crate) use runs_in_force;
 
 /// The streams in force, as a query: those a run in force held.
 pub(crate) const IN_FORCE: &str = concat!(
@@ -163,17 +164,20 @@ fn could_join(stream: &SpotifyStream, at_ms: i64, names: &(String, String)) -> b
 }
 
 /// The plays of any endpoint that began between two instants, but one.
+/// `CROSS JOIN` keeps the endpoints outside, so that each searches its
+/// window by `observation_time` with or without statistics.
 pub(crate) const STREAMS_NEAR: &str = "SELECT o.id FROM history_endpoint e
-    JOIN history_observation o
+    CROSS JOIN history_observation o
       ON o.kind IN ('import', 'stream_import') AND o.endpoint_id = e.id
      AND o.played_at_ms BETWEEN ?1 AND ?2
     WHERE o.id <> ?3";
 
 /// The streams of any endpoint that began between two instants, as
-/// [`stored_stream`] reads them from the third column.
+/// [`stored_stream`] reads them from the third column, endpoint by
+/// endpoint, as [`STREAMS_NEAR`] reads them.
 pub(crate) const STREAM_CANDIDATES: &str =
     "SELECT o.id, o.played_at_ms, o.source_key, o.record FROM history_endpoint e
-     JOIN history_observation o
+     CROSS JOIN history_observation o
        ON o.kind = 'stream_import' AND o.endpoint_id = e.id
       AND o.played_at_ms BETWEEN ?1 AND ?2";
 
