@@ -791,13 +791,7 @@ impl DevicesPage {
         let room = match (open.running(), &detail.room) {
             (Some(run), _) => Some(room::progress(run)),
             (None, Some(room)) => {
-                let figures = detail.plan.as_ref().map(|plan| {
-                    if open.skips_retags() {
-                        &plan.figures_skipping_retags
-                    } else {
-                        &plan.figures
-                    }
-                });
+                let figures = detail.plan.as_ref().map(|plan| open.figures(plan));
                 let stale = !device.connection.attached;
                 Some(room::bar(detail, room, figures).when(stale, |bar| bar.opacity(STALE)))
             }

@@ -134,11 +134,7 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
         };
         return tile(DASH.to_owned(), sub.to_owned());
     };
-    let figures = if open.skips_retags() {
-        plan.figures_skipping_retags
-    } else {
-        plan.figures
-    };
+    let figures = *open.figures(plan);
     let counts = &plan.counts;
     // What the last run left undone is the first thing to know of the next.
     let failed = detail

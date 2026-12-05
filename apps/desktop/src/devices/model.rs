@@ -24,15 +24,15 @@ use ritornel_contract::methods::{
 use ritornel_contract::{
     AddSyncFolderParams, ErrorCode, Event, Id, JobCancelParams, ListOpenParams, NoParams, Patch,
     Predicate, ResolveSyncDeviceParams, Row, SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind,
-    SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAttentionLevel,
-    SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDetail,
-    SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceIcon, SyncDeviceKind,
-    SyncDeviceMusicParams, SyncDeviceMusicRow, SyncDeviceMusicTrackRow, SyncDeviceOutcome,
-    SyncDevicePageParams, SyncDeviceParams, SyncDevicePlay, SyncDevicePurpose,
-    SyncDeviceResolution, SyncDeviceRow, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceRun,
-    SyncDeviceRunState, SyncDeviceSettings, SyncDeviceSetup, SyncDeviceStepName,
-    SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnmanagedFile,
-    SyncDevicesEvent, Topic, ViewParams, Window as ListRows,
+    SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAmount,
+    SyncDeviceAttentionLevel, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams,
+    SyncDeviceDetail, SyncDeviceFigures, SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceIcon,
+    SyncDeviceKind, SyncDeviceMusicParams, SyncDeviceMusicRow, SyncDeviceMusicTrackRow,
+    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePlan, SyncDevicePlay,
+    SyncDevicePurpose, SyncDeviceResolution, SyncDeviceRow, SyncDeviceRule, SyncDeviceRuleSpec,
+    SyncDeviceRun, SyncDeviceRunState, SyncDeviceSettings, SyncDeviceSetup, SyncDeviceSpace,
+    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceTrackRow,
+    SyncDeviceUnmanagedFile, SyncDevicesEvent, Topic, ViewParams, Window as ListRows,
 };
 
 use super::words;
@@ -117,21 +117,72 @@ pub(crate) struct Group<T> {
     pub(crate) total: u64,
 }
 
-/// The actions listed, as last read.
+/// The rows and open groups of a grouped list, as last read.
 #[derive(Debug, Clone)]
-pub(crate) struct Rows {
-    pub(crate) whose: Whose,
+pub(crate) struct GroupData<R, T, M = ()> {
+    pub(crate) meta: M,
     pub(crate) total: u64,
-    pub(crate) rows: Vec<SyncDeviceRow>,
-    pub(crate) groups: BTreeMap<String, Group<SyncDeviceTrackRow>>,
+    pub(crate) rows: Vec<R>,
+    pub(crate) groups: BTreeMap<String, Group<T>>,
 }
 
+/// The actions listed, as last read.
+pub(crate) type Rows = GroupData<SyncDeviceRow, SyncDeviceTrackRow, Whose>;
+
 /// The music on a device, as last read.
-#[derive(Debug, Clone)]
-pub(crate) struct Music {
-    pub(crate) total: u64,
-    pub(crate) rows: Vec<SyncDeviceMusicRow>,
-    pub(crate) groups: BTreeMap<String, Group<SyncDeviceMusicTrackRow>>,
+pub(crate) type Music = GroupData<SyncDeviceMusicRow, SyncDeviceMusicTrackRow>;
+
+/// A grouped list read a page at a time, with expandable groups.
+pub(crate) struct Grouped<R, T, M = ()> {
+    pub(crate) read: Option<GroupData<R, T, M>>,
+    pub(crate) problem: Option<Problem>,
+    reading: Reading,
+    pub(crate) by: SyncDeviceGroupBy,
+    want: u64,
+    pub(crate) expanded: BTreeSet<String>,
+}
+
+impl<R, T, M> Default for Grouped<R, T, M> {
+    fn default() -> Self {
+        Self {
+            read: None,
+            problem: None,
+            reading: Reading::default(),
+            by: SyncDeviceGroupBy::Album,
+            want: PAGE,
+            expanded: BTreeSet::new(),
+        }
+    }
+}
+
+impl<R, T, M> Grouped<R, T, M> {
+    fn reset(&mut self) {
+        self.read = None;
+        self.problem = None;
+        self.reading = Reading::default();
+        self.want = PAGE;
+        self.expanded.clear();
+    }
+
+    fn toggle(&mut self, group: &str) -> bool {
+        if self.expanded.remove(group) {
+            false
+        } else {
+            self.expanded.insert(group.to_owned());
+            true
+        }
+    }
+
+    fn finish(&mut self, data: GroupData<R, T, M>, group_id: impl Fn(&R) -> Option<&str>) {
+        // A group that is no longer there is not asked for again.
+        self.expanded.retain(|group| {
+            data.rows
+                .iter()
+                .any(|row| group_id(row) == Some(group.as_str()))
+        });
+        self.read = Some(data);
+        self.problem = None;
+    }
 }
 
 /// The inputs that decide what each format comes to: the plan and its
@@ -146,12 +197,8 @@ struct FormatKey {
     reserve_bytes: Option<u64>,
     limit_bytes: Option<u64>,
     folder_purpose: Option<SyncDevicePurpose>,
-    capacity_bytes: Option<u64>,
-    managed_bytes: Option<u64>,
-    unmanaged_bytes: Option<u64>,
-    free_bytes: Option<u64>,
-    wanted_tracks: Option<u64>,
-    wanted_bytes: Option<u64>,
+    room: Option<(u64, SyncDeviceSpace)>,
+    wanted: Option<SyncDeviceAmount>,
 }
 
 /// What each format would come to, as last read, and the inputs it was read
@@ -243,14 +290,7 @@ pub(crate) struct Open {
     /// Whether a run was under way when that was settled.
     ran: bool,
     pub(crate) shown: Shown,
-    pub(crate) group_by: SyncDeviceGroupBy,
-    pub(crate) rows: Option<Rows>,
-    pub(crate) rows_problem: Option<Problem>,
-    rows_reading: Reading,
-    /// How many rows are wanted.
-    want: u64,
-    /// The groups that are open.
-    pub(crate) expanded: BTreeSet<String>,
+    pub(crate) rows: Grouped<SyncDeviceRow, SyncDeviceTrackRow, Whose>,
     /// A plan whose rows the server said it no longer has: they are not
     /// asked for again until it names another.
     gone: Option<u64>,
@@ -261,13 +301,7 @@ pub(crate) struct Open {
     /// Whether the plan changed under the person as they acted on it.
     pub(crate) plan_changed: bool,
     /// The music on it, once it is looked at.
-    pub(crate) music: Option<Music>,
-    pub(crate) music_problem: Option<Problem>,
-    music_reading: Reading,
-    /// What it is grouped by, how many rows are wanted, and the groups open.
-    pub(crate) music_by: SyncDeviceGroupBy,
-    music_want: u64,
-    pub(crate) music_expanded: BTreeSet<String>,
+    pub(crate) music: Grouped<SyncDeviceMusicRow, SyncDeviceMusicTrackRow>,
     /// Whether the files that are not Ritornel's are listed in its place.
     pub(crate) other_files: bool,
     pub(crate) plays: Pages<SyncDevicePlay>,
@@ -337,22 +371,12 @@ impl Open {
             auto: None,
             ran: false,
             shown: Shown::All,
-            group_by: SyncDeviceGroupBy::Album,
-            rows: None,
-            rows_problem: None,
-            rows_reading: Reading::default(),
-            want: PAGE,
-            expanded: BTreeSet::new(),
+            rows: Grouped::default(),
             gone: None,
             left: None,
             skip_retags: None,
             plan_changed: false,
-            music: None,
-            music_problem: None,
-            music_reading: Reading::default(),
-            music_by: SyncDeviceGroupBy::Album,
-            music_want: PAGE,
-            music_expanded: BTreeSet::new(),
+            music: Grouped::default(),
             other_files: false,
             plays: Pages::default(),
             unmanaged: None,
@@ -458,6 +482,15 @@ impl Open {
             .is_some_and(|key| self.skip_retags == Some(key))
     }
 
+    /// The plan's figures as shown, respecting whether retags are skipped.
+    pub(crate) fn figures<'a>(&self, plan: &'a SyncDevicePlan) -> &'a SyncDeviceFigures {
+        if self.skips_retags() {
+            &plan.figures_skipping_retags
+        } else {
+            &plan.figures
+        }
+    }
+
     /// The inputs that decide what each format comes to.
     fn format_key(&self) -> FormatKey {
         let detail = self.detail.as_ref();
@@ -472,12 +505,8 @@ impl Open {
             reserve_bytes: settings.and_then(|settings| settings.reserve_bytes),
             limit_bytes: settings.and_then(|settings| settings.limit_bytes),
             folder_purpose: settings.and_then(|settings| settings.folder_purpose),
-            capacity_bytes: room.map(|room| room.capacity_bytes),
-            managed_bytes: room.map(|room| room.now.managed_bytes),
-            unmanaged_bytes: room.map(|room| room.now.unmanaged_bytes),
-            free_bytes: room.map(|room| room.now.free_bytes),
-            wanted_tracks: plan.map(|plan| plan.wanted.tracks),
-            wanted_bytes: plan.map(|plan| plan.wanted.bytes),
+            room: room.map(|room| (room.capacity_bytes, room.now)),
+            wanted: plan.map(|plan| plan.wanted),
         }
     }
 
@@ -494,7 +523,7 @@ impl Open {
             Shown::Kind(SyncDeviceActionKind::Conflict) | Shown::State(_) => {
                 SyncDeviceGroupBy::Track
             }
-            _ => self.group_by,
+            _ => self.rows.by,
         }
     }
 
@@ -672,7 +701,7 @@ impl MainButton {
             does,
             enabled: doing.is_none()
                 && may_sync(detail)
-                && !asks_about_cut(detail)
+                && !detail.start.requires_accept_cut
                 && !nothing_left,
             busy: doing == Some(Doing::Starting),
         }
@@ -684,23 +713,12 @@ pub(crate) fn may_sync(detail: &SyncDeviceDetail) -> bool {
     detail.start.can_sync && detail.device.connection.problem.is_none()
 }
 
-/// Whether what is wanted does not fit, and the person is asked before only
-/// what fits is synced.
-pub(crate) fn asks_about_cut(detail: &SyncDeviceDetail) -> bool {
-    detail.start.requires_accept_cut
-}
-
 /// Whether a device can be ejected now. `None` where it never is.
 pub(crate) fn may_eject(detail: &SyncDeviceDetail, doing: Option<Doing>) -> Option<bool> {
-    detail.capabilities.eject.then(|| {
-        doing.is_none()
-            && detail.device.connection.attached
-            && detail.device.activity == SyncDeviceActivity::Idle
-            && detail
-                .run
-                .as_ref()
-                .is_none_or(|run| run.state == SyncDeviceRunState::Ended)
-    })
+    detail
+        .capabilities
+        .eject
+        .then(|| detail.device.connection.attached && may_let_go(detail, doing))
 }
 
 /// Whether a device can be ignored or forgotten now.
@@ -914,8 +932,8 @@ impl Devices {
             || reading(&self.list_reading)
             || self.open.as_ref().is_some_and(|open| {
                 reading(&open.reading)
-                    || reading(&open.rows_reading)
-                    || reading(&open.music_reading)
+                    || reading(&open.rows.reading)
+                    || reading(&open.music.reading)
                     || reading(&open.formats_reading)
                     || reading(&open.plays.reading)
                     || open
@@ -1023,8 +1041,8 @@ impl Devices {
         self.list_reading = Reading::default();
         if let Some(open) = &mut self.open {
             open.reading = Reading::default();
-            open.rows_reading = Reading::default();
-            open.music_reading = Reading::default();
+            open.rows.reading = Reading::default();
+            open.music.reading = Reading::default();
             open.plays.reading = Reading::default();
             if let Some(unmanaged) = &mut open.unmanaged {
                 unmanaged.reading = Reading::default();
@@ -1409,9 +1427,9 @@ impl Devices {
             let gone = left.is_none_or(|left| left.counted && left.of(state) == 0);
             if gone {
                 open.shown = Shown::All;
-                open.rows = None;
-                open.expanded.clear();
-                open.want = PAGE;
+                open.rows.read = None;
+                open.rows.expanded.clear();
+                open.rows.want = PAGE;
             }
         }
         if open.detail.as_ref().is_some_and(|prev| {
@@ -1427,13 +1445,13 @@ impl Devices {
         open.detail = Some(detail);
         open.settle();
         let whose = open.whose();
-        let stale = open.rows_problem.is_some()
-            || match &open.rows {
-                Some(rows) => whose.is_some_and(|whose| whose != rows.whose),
+        let stale = open.rows.problem.is_some()
+            || match &open.rows.read {
+                Some(rows) => whose.is_some_and(|whose| whose != rows.meta),
                 None => true,
             };
         if whose.is_none() {
-            open.rows = None;
+            open.rows.read = None;
         }
         if stale {
             self.read_rows(cx);
@@ -1461,9 +1479,9 @@ impl Devices {
         };
         match open.view() {
             View::OnDevice => {
-                let music = open.music.is_none()
-                    && open.music_problem.is_none()
-                    && open.music_reading.under_way.is_none();
+                let music = open.music.read.is_none()
+                    && open.music.problem.is_none()
+                    && open.music.reading.under_way.is_none();
                 // How many files are not Ritornel's is said beside the
                 // music, so they are read with it.
                 let files = open.unmanaged.is_none();
@@ -1500,7 +1518,7 @@ impl Devices {
     }
 
     pub(crate) fn group(&mut self, by: SyncDeviceGroupBy, cx: &mut Context<Self>) {
-        self.relist(cx, |open| open.group_by = by);
+        self.relist(cx, |open| open.rows.by = by);
     }
 
     /// Lists the actions otherwise: from the first again.
@@ -1509,12 +1527,7 @@ impl Devices {
             return;
         };
         how(open);
-        open.rows = None;
-        open.rows_problem = None;
-        // What is under way answers for the old list.
-        open.rows_reading = Reading::default();
-        open.want = PAGE;
-        open.expanded.clear();
+        open.rows.reset();
         self.read_rows(cx);
         cx.notify();
     }
@@ -1529,18 +1542,18 @@ impl Devices {
 
     pub(crate) fn more_rows(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
-            open.want += PAGE;
+            open.rows.want += PAGE;
         }
         self.read_rows(cx);
     }
 
     /// Opens a group, or closes it.
     pub(crate) fn toggle_group(&mut self, group: &str, cx: &mut Context<Self>) {
-        let Some(open) = &mut self.open else {
-            return;
-        };
-        if !open.expanded.remove(group) {
-            open.expanded.insert(group.to_owned());
+        if self
+            .open
+            .as_mut()
+            .is_some_and(|open| open.rows.toggle(group))
+        {
             self.read_rows(cx);
         }
         cx.notify();
@@ -1557,27 +1570,73 @@ impl Devices {
             return;
         };
         if matches!(whose, Whose::Plan(revision) if open.gone == Some(revision))
-            || !open.rows_reading.begins()
+            || !open.rows.reading.begins()
         {
             return;
         }
-        retrying(&mut open.rows_problem);
+        retrying(&mut open.rows.problem);
         let id = open.id;
-        let ask = Ask {
-            device: id,
-            whose,
-            shown: open.shown,
-            exclude_done: open.leaves_out_done(),
-            by: open.grouped(),
-            want: open.want,
-            expanded: open.expanded.iter().cloned().collect(),
+        let (plan_revision, run_id) = match whose {
+            Whose::Plan(revision) => (Some(revision), None),
+            Whose::Run(run) => (None, Some(run)),
         };
+        let (kind, state) = match open.shown {
+            Shown::All => (None, None),
+            Shown::Kind(kind) => (Some(kind), None),
+            Shown::State(state) => (None, Some(state)),
+        };
+        let base = SyncDeviceActionsParams {
+            device_id: id,
+            plan_revision,
+            run_id,
+            kind,
+            state,
+            exclude_done: open.leaves_out_done(),
+            rule_id: None,
+            group_by: Some(open.grouped()),
+            parent_id: None,
+            offset: 0,
+            limit: 0,
+        };
+        let want = open.rows.want;
+        let expanded: Vec<String> = open.rows.expanded.iter().cloned().collect();
         let client = Arc::clone(&net.client);
-        let read = net.rt().spawn(async move { ask.read(&client).await });
+        let read = net.rt().spawn(async move {
+            let rows = fetch_grouped(
+                whose,
+                want,
+                expanded,
+                move |parent_id, offset, limit| {
+                    let client = Arc::clone(&client);
+                    let params = SyncDeviceActionsParams {
+                        parent_id,
+                        offset,
+                        limit,
+                        ..base.clone()
+                    };
+                    async move {
+                        let page = client.call::<DevicesActions>(&params).await?;
+                        Ok((page.total, None, page.rows))
+                    }
+                },
+                |row| match row {
+                    SyncDeviceRow::Track(track) => Some(*track),
+                    SyncDeviceRow::Group(_) => None,
+                },
+            )
+            .await?
+            .unwrap_or_else(|| GroupData {
+                meta: whose,
+                total: 0,
+                rows: Vec::new(),
+                groups: BTreeMap::new(),
+            });
+            Ok::<_, Error>(rows)
+        });
         self.follow(
             cx,
             read,
-            move |devices| devices.opened(id).map(|open| &mut open.rows_reading),
+            move |devices| devices.opened(id).map(|open| &mut open.rows.reading),
             move |devices, answer, cx| devices.have_rows(id, whose, answer, cx),
             Self::read_rows,
         );
@@ -1595,23 +1654,19 @@ impl Devices {
         };
         match answer {
             Ok(Ok(rows)) => {
-                // A group that is no longer there is not asked for again.
-                open.expanded.retain(|group| {
-                    rows.rows.iter().any(
-                        |row| matches!(row, SyncDeviceRow::Group(row) if row.group_id == *group),
-                    )
+                open.rows.finish(rows, |row| match row {
+                    SyncDeviceRow::Group(group) => Some(group.group_id.as_str()),
+                    SyncDeviceRow::Track(_) => None,
                 });
-                open.rows = Some(rows);
-                open.rows_problem = None;
                 // The plan moved, or the run settled, while they were read.
                 if open.whose().is_some_and(|now| now != whose) {
-                    open.rows_reading.again = true;
+                    open.rows.reading.again = true;
                 }
             }
             // The plan has moved: the device says to which. What was shown
             // stays until then.
             Ok(Err(error)) if code(&error) == Some(ErrorCode::PlanStale) => {
-                open.rows_problem = None;
+                open.rows.problem = None;
                 if let Whose::Plan(revision) = whose {
                     open.gone = Some(revision);
                 }
@@ -1620,17 +1675,17 @@ impl Devices {
             // A later run's rows took the place of this one's, or it has
             // none yet.
             Ok(Err(error)) if words::refused_for(&error) == Some("actions_expired") => {
-                open.rows_problem = None;
+                open.rows.problem = None;
                 if matches!(open.shown, Shown::State(_)) {
                     open.shown = Shown::All;
                     open.left = None;
-                    open.rows = None;
-                    open.rows_reading.again = true;
+                    open.rows.read = None;
+                    open.rows.reading.again = true;
                 }
             }
             answer => {
                 if let Err(detail) = flat(answer) {
-                    fail(&mut open.rows_problem, detail);
+                    fail(&mut open.rows.problem, detail);
                 }
             }
         }
@@ -1643,7 +1698,7 @@ impl Devices {
         if self
             .open
             .as_ref()
-            .is_some_and(|open| open.music.is_some() || open.view() == View::OnDevice)
+            .is_some_and(|open| open.music.read.is_some() || open.view() == View::OnDevice)
         {
             self.read_music(cx);
         }
@@ -1656,52 +1711,63 @@ impl Devices {
         let Some(open) = &mut self.open else {
             return;
         };
-        if !open.music_reading.begins() {
+        if !open.music.reading.begins() {
             return;
         }
-        retrying(&mut open.music_problem);
+        retrying(&mut open.music.problem);
         let id = open.id;
-        let ask = MusicAsk {
-            device: id,
-            by: open.music_by,
-            want: open.music_want,
-            expanded: open.music_expanded.iter().cloned().collect(),
-        };
+        let by = open.music.by;
+        let want = open.music.want;
+        let expanded: Vec<String> = open.music.expanded.iter().cloned().collect();
         let client = Arc::clone(&net.client);
-        let read = net
-            .rt()
-            .spawn(async move { read_paged(&ask, &client).await });
+        let read = net.rt().spawn(async move {
+            fetch_grouped(
+                (),
+                want,
+                expanded,
+                move |parent_id, offset, limit| {
+                    let client = Arc::clone(&client);
+                    let params = SyncDeviceMusicParams {
+                        device_id: id,
+                        group_by: Some(by),
+                        parent_id,
+                        offset,
+                        limit,
+                    };
+                    async move {
+                        let page = client.call::<DevicesMusic>(&params).await?;
+                        Ok((page.total, Some(page.device_revision), page.rows))
+                    }
+                },
+                |row| match row {
+                    SyncDeviceMusicRow::Track(track) => Some(*track),
+                    SyncDeviceMusicRow::Group(_) => None,
+                },
+            )
+            .await
+        });
         self.follow(
             cx,
             read,
-            move |devices| devices.opened(id).map(|open| &mut open.music_reading),
+            move |devices| devices.opened(id).map(|open| &mut open.music.reading),
             move |devices, answer, _| {
                 let Some(open) = devices.opened(id) else {
                     return;
                 };
                 match flat(answer) {
-                    Ok(Some((total, rows, groups))) => {
-                        // A group that is no longer there is not asked
-                        // for again.
-                        open.music_expanded.retain(|group| {
-                            rows.iter().any(|row| {
-                                matches!(row, SyncDeviceMusicRow::Group(row) if row.group_id == *group)
-                            })
+                    Ok(Some(music)) => {
+                        open.music.finish(music, |row| match row {
+                            SyncDeviceMusicRow::Group(group) => Some(group.group_id.as_str()),
+                            SyncDeviceMusicRow::Track(_) => None,
                         });
-                        open.music = Some(Music {
-                            total,
-                            rows,
-                            groups,
-                        });
-                        open.music_problem = None;
                     }
                     // The device moved between pages or open groups: keep
                     // the last coherent list and read again.
                     Ok(None) => {
-                        open.music_problem = None;
-                        open.music_reading.again = true;
+                        open.music.problem = None;
+                        open.music.reading.again = true;
                     }
-                    Err(detail) => fail(&mut open.music_problem, detail),
+                    Err(detail) => fail(&mut open.music.problem, detail),
                 }
             },
             Self::read_music,
@@ -1713,31 +1779,26 @@ impl Devices {
         let Some(open) = &mut self.open else {
             return;
         };
-        open.music_by = by;
-        open.music = None;
-        open.music_problem = None;
-        // What is under way answers for the old list.
-        open.music_reading = Reading::default();
-        open.music_want = PAGE;
-        open.music_expanded.clear();
+        open.music.by = by;
+        open.music.reset();
         self.read_music(cx);
         cx.notify();
     }
 
     pub(crate) fn more_music(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
-            open.music_want += PAGE;
+            open.music.want += PAGE;
         }
         self.read_music(cx);
     }
 
     /// Opens a group of the music on it, or closes it.
     pub(crate) fn toggle_music_group(&mut self, group: &str, cx: &mut Context<Self>) {
-        let Some(open) = &mut self.open else {
-            return;
-        };
-        if !open.music_expanded.remove(group) {
-            open.music_expanded.insert(group.to_owned());
+        if self
+            .open
+            .as_mut()
+            .is_some_and(|open| open.music.toggle(group))
+        {
             self.read_music(cx);
         }
         cx.notify();
@@ -1768,11 +1829,9 @@ impl Devices {
         self.read_pages(
             cx,
             |open| Some(&mut open.plays),
-            |client, params| {
-                Box::pin(async move {
-                    let page = client.call::<DevicesPlays>(&params).await?;
-                    Ok((page.total, page.plays))
-                })
+            |client, params| async move {
+                let page = client.call::<DevicesPlays>(&params).await?;
+                Ok((page.total, page.plays))
             },
             Self::read_plays,
         );
@@ -1789,11 +1848,9 @@ impl Devices {
         self.read_pages(
             cx,
             |open| open.unmanaged.as_mut(),
-            |client, params| {
-                Box::pin(async move {
-                    let page = client.call::<DevicesUnmanaged>(&params).await?;
-                    Ok((page.total, page.files))
-                })
+            |client, params| async move {
+                let page = client.call::<DevicesUnmanaged>(&params).await?;
+                Ok((page.total, page.files))
             },
             Self::read_unmanaged,
         );
@@ -1807,13 +1864,16 @@ impl Devices {
     }
 
     /// Reads a list's rows, as many as are wanted, in calls of its most.
-    fn read_pages<T: Send + 'static>(
+    fn read_pages<T, Fut>(
         &mut self,
         cx: &mut Context<Self>,
         pages: fn(&mut Open) -> Option<&mut Pages<T>>,
-        call: fn(Arc<Client>, SyncDevicePageParams) -> PageCall<T>,
+        call: fn(Arc<Client>, SyncDevicePageParams) -> Fut,
         again: fn(&mut Self, &mut Context<Self>),
-    ) {
+    ) where
+        T: Send + 'static,
+        Fut: Future<Output = Result<(u64, Vec<T>), Error>> + Send + 'static,
+    {
         let Some(net) = self.net.clone().filter(|net| net.devices) else {
             return;
         };
@@ -1831,21 +1891,21 @@ impl Devices {
         let want = list.want;
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
-            let mut rows = Vec::new();
-            loop {
-                let offset = rows.len() as u64;
+            let (total, _, rows) = fetch_pages(want, move |offset, limit| {
+                let client = Arc::clone(&client);
                 let params = SyncDevicePageParams {
                     device_id: id,
                     offset,
-                    limit: (want - offset).min(MOST),
+                    limit,
                 };
-                let (total, page) = call(Arc::clone(&client), params).await?;
-                let empty = page.is_empty();
-                rows.extend(page);
-                if empty || rows.len() as u64 >= want.min(total) {
-                    return Ok::<_, Error>((total, rows));
+                async move {
+                    let (total, batch) = call(client, params).await?;
+                    Ok((total, None, batch))
                 }
-            }
+            })
+            .await?
+            .unwrap_or_default();
+            Ok::<_, Error>((total, rows))
         });
         self.follow(
             cx,
@@ -1912,19 +1972,7 @@ impl Devices {
     /// Sends a command, and hands what came of it to `done`.
     fn send<M: Method + 'static>(
         &mut self,
-        cx: &mut Context<Self>,
-        params: impl FnOnce(Id) -> M::Params,
-        done: impl FnOnce(&mut Self, Result<M::Result, Error>, &mut Context<Self>) + 'static,
-    ) where
-        M::Params: Send + Sync + 'static,
-        M::Result: Send + 'static,
-    {
-        self.send_within::<M>(Client::DEFAULT_CALL_TIMEOUT, cx, params, done);
-    }
-
-    fn send_within<M: Method + 'static>(
-        &mut self,
-        timeout: Duration,
+        timeout: Option<Duration>,
         cx: &mut Context<Self>,
         params: impl FnOnce(Id) -> M::Params,
         done: impl FnOnce(&mut Self, Result<M::Result, Error>, &mut Context<Self>) + 'static,
@@ -1940,6 +1988,7 @@ impl Devices {
             Err(error) => return done(self, Err(error), cx),
         };
         let params = params(key);
+        let timeout = timeout.unwrap_or(Client::DEFAULT_CALL_TIMEOUT);
         let client = Arc::clone(&net.client);
         let sent = net
             .rt()
@@ -1972,6 +2021,28 @@ impl Devices {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Sends an exclusive device command, marking `id` busy with `doing` until
+    /// it finishes and refreshing afterward.
+    fn send_doing<M: Method + 'static>(
+        &mut self,
+        id: Id,
+        doing: Doing,
+        timeout: Option<Duration>,
+        cx: &mut Context<Self>,
+        params: impl FnOnce(Id) -> M::Params,
+        done: impl FnOnce(&mut Self, Result<M::Result, Error>, &mut Context<Self>) + 'static,
+    ) where
+        M::Params: Send + Sync + 'static,
+        M::Result: Send + 'static,
+    {
+        self.doing.insert(id, doing);
+        self.send::<M>(timeout, cx, params, move |devices, answer, cx| {
+            devices.doing.remove(&id);
+            done(devices, answer, cx);
+            devices.read_after(id, cx);
+        });
     }
 
     fn say(&self, text: String, cx: &mut Context<Self>) {
@@ -2025,8 +2096,10 @@ impl Devices {
         let (begin_again, skip_retags) = (detail.start.requires_begin_again, open.skips_retags());
         open.plan_changed = false;
         open.formats_then = None;
-        self.doing.insert(id, Doing::Starting);
-        self.send::<DevicesSync>(
+        self.send_doing::<DevicesSync>(
+            id,
+            Doing::Starting,
+            None,
             cx,
             |idempotency_key| SyncDeviceSyncParams {
                 idempotency_key,
@@ -2036,38 +2109,34 @@ impl Devices {
                 accept_cut,
                 skip_retags,
             },
-            move |devices, answer, cx| {
-                devices.doing.remove(&id);
-                match answer {
-                    Ok(_) => {
-                        // What goes on is under Changes, all of it, until
-                        // the run ends and the device opens where it then
-                        // stands.
-                        if devices
-                            .opened(id)
-                            .is_some_and(|open| open.shown != Shown::All)
-                        {
-                            devices.filter(Shown::All, cx);
-                        }
-                        if let Some(open) = devices.opened(id) {
-                            open.skip_retags = None;
-                            open.view = None;
-                            open.auto = Some(View::Changes);
-                            open.formats_then = None;
-                        }
+            move |devices, answer, cx| match answer {
+                Ok(_) => {
+                    // What goes on is under Changes, all of it, until
+                    // the run ends and the device opens where it then
+                    // stands.
+                    if devices
+                        .opened(id)
+                        .is_some_and(|open| open.shown != Shown::All)
+                    {
+                        devices.filter(Shown::All, cx);
                     }
-                    // What was shown is no longer the plan. The new one is
-                    // read, and is the person's to look over.
-                    Err(error) if code(&error) == Some(ErrorCode::PlanStale) => {
-                        if let Some(open) = devices.opened(id) {
-                            open.plan_changed = true;
-                            open.view = Some(View::Changes);
-                            open.formats_then = None;
-                        }
+                    if let Some(open) = devices.opened(id) {
+                        open.skip_retags = None;
+                        open.view = None;
+                        open.auto = Some(View::Changes);
+                        open.formats_then = None;
                     }
-                    Err(error) => devices.say_failed(&error, cx),
                 }
-                devices.read_after(id, cx);
+                // What was shown is no longer the plan. The new one is
+                // read, and is the person's to look over.
+                Err(error) if code(&error) == Some(ErrorCode::PlanStale) => {
+                    if let Some(open) = devices.opened(id) {
+                        open.plan_changed = true;
+                        open.view = Some(View::Changes);
+                        open.formats_then = None;
+                    }
+                }
+                Err(error) => devices.say_failed(&error, cx),
             },
         );
     }
@@ -2091,19 +2160,19 @@ impl Devices {
             return;
         };
         let id = open.id;
-        self.doing.insert(id, Doing::Stopping);
-        self.send::<JobsCancel>(
+        self.send_doing::<JobsCancel>(
+            id,
+            Doing::Stopping,
+            None,
             cx,
             |idempotency_key| JobCancelParams {
                 idempotency_key,
                 job_id: job,
             },
             move |devices, answer, cx| {
-                devices.doing.remove(&id);
                 if let Err(error) = answer {
                     devices.say_failed(&error, cx);
                 }
-                devices.read_after(id, cx);
             },
         );
     }
@@ -2133,28 +2202,25 @@ impl Devices {
         }) else {
             return;
         };
-        self.doing.insert(id, Doing::Ejecting);
-        self.send_within::<DevicesEject>(
-            DEVICE_IO_TIMEOUT,
+        self.send_doing::<DevicesEject>(
+            id,
+            Doing::Ejecting,
+            Some(DEVICE_IO_TIMEOUT),
             cx,
             |idempotency_key| SyncDeviceCommandParams {
                 idempotency_key,
                 device_id: id,
             },
-            move |devices, answer, cx| {
-                devices.doing.remove(&id);
-                match answer {
-                    Ok(_) => {
-                        let safe = format!("{name} is safe to unplug");
-                        let said = match then {
-                            Some(then) => format!("{safe}. {then}"),
-                            None => safe,
-                        };
-                        devices.say(said, cx);
-                    }
-                    Err(error) => devices.say_wrong(words::eject_refusal(&name, &error), cx),
+            move |devices, answer, cx| match answer {
+                Ok(_) => {
+                    let safe = format!("{name} is safe to unplug");
+                    let said = match then {
+                        Some(then) => format!("{safe}. {then}"),
+                        None => safe,
+                    };
+                    devices.say(said, cx);
                 }
-                devices.read_after(id, cx);
+                Err(error) => devices.say_wrong(words::eject_refusal(&name, &error), cx),
             },
         );
     }
@@ -2170,33 +2236,29 @@ impl Devices {
         }) else {
             return;
         };
-        self.doing.insert(id, Doing::Forgetting);
-        self.send_within::<DevicesForget>(
-            DEVICE_IO_TIMEOUT,
+        self.send_doing::<DevicesForget>(
+            id,
+            Doing::Forgetting,
+            Some(DEVICE_IO_TIMEOUT),
             cx,
             |idempotency_key| SyncDeviceCommandParams {
                 idempotency_key,
                 device_id: id,
             },
-            move |devices, answer, cx| {
-                devices.doing.remove(&id);
-                match answer {
-                    Ok(_) => {
-                        devices.say(format!("{name} is forgotten"), cx);
-                        if let Some(list) = devices.list.take() {
-                            let rest = list
-                                .into_iter()
-                                .filter(|device| device.device_id != id)
-                                .collect();
-                            devices.listed(rest, cx);
-                        }
-                        devices.read_list(cx);
-                    }
-                    Err(error) => {
-                        devices.say_failed(&error, cx);
-                        devices.read_after(id, cx);
+            move |devices, answer, cx| match answer {
+                Ok(_) => {
+                    devices.say(format!("{name} is forgotten"), cx);
+                    if let Some(list) = devices.list.take() {
+                        let rest = list
+                            .into_iter()
+                            .filter(|device| device.device_id != id)
+                            .collect();
+                        devices.listed(rest, cx);
+                    } else if devices.opened(id).is_some() {
+                        devices.open = None;
                     }
                 }
+                Err(error) => devices.say_failed(&error, cx),
             },
         );
     }
@@ -2216,7 +2278,7 @@ impl Devices {
         };
         // The plan the rows on screen are of, so that a choice reaches what
         // the person saw and nothing else.
-        let Some(Whose::Plan(plan_revision)) = open.rows.as_ref().map(|rows| rows.whose) else {
+        let Some(Whose::Plan(plan_revision)) = open.rows.read.as_ref().map(|rows| rows.meta) else {
             return;
         };
         let id = open.id;
@@ -2231,8 +2293,10 @@ impl Devices {
             ),
             None => (Vec::new(), Some(choice)),
         };
-        self.doing.insert(id, Doing::Resolving);
-        self.send::<DevicesResolve>(
+        self.send_doing::<DevicesResolve>(
+            id,
+            Doing::Resolving,
+            None,
             cx,
             move |idempotency_key| ResolveSyncDeviceParams {
                 idempotency_key,
@@ -2241,22 +2305,18 @@ impl Devices {
                 choices,
                 all,
             },
-            move |devices, answer, cx| {
-                devices.doing.remove(&id);
-                match answer {
-                    Ok(_) => {
-                        if let Some(open) = devices.opened(id) {
-                            open.plan_changed = false;
-                        }
+            move |devices, answer, cx| match answer {
+                Ok(_) => {
+                    if let Some(open) = devices.opened(id) {
+                        open.plan_changed = false;
                     }
-                    Err(error) if code(&error) == Some(ErrorCode::PlanStale) => {
-                        if let Some(open) = devices.opened(id) {
-                            open.plan_changed = true;
-                        }
-                    }
-                    Err(error) => devices.say_failed(&error, cx),
                 }
-                devices.read_after(id, cx);
+                Err(error) if code(&error) == Some(ErrorCode::PlanStale) => {
+                    if let Some(open) = devices.opened(id) {
+                        open.plan_changed = true;
+                    }
+                }
+                Err(error) => devices.say_failed(&error, cx),
             },
         );
     }
@@ -2407,6 +2467,7 @@ impl Devices {
         };
         sets.sending = true;
         self.send::<DevicesSet>(
+            None,
             cx,
             |key| {
                 params.idempotency_key = key;
@@ -2446,6 +2507,7 @@ impl Devices {
         self.adding = true;
         let name = crate::settings::words::folder_name(&path, "Folder");
         self.send::<DevicesAddFolder>(
+            None,
             cx,
             |idempotency_key| AddSyncFolderParams {
                 idempotency_key,
@@ -2702,9 +2764,6 @@ impl Devices {
     }
 }
 
-type PageCall<T> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(u64, Vec<T>), Error>> + Send>>;
-
 /// A change of a device's settings that changes nothing yet.
 fn changes(device_id: Id) -> SetSyncDeviceParams {
     SetSyncDeviceParams {
@@ -2731,223 +2790,72 @@ fn changes(device_id: Id) -> SetSyncDeviceParams {
     }
 }
 
-/// One page of a paged list: how many rows there are, an optional revision that
-/// must hold across every page of one read, and those of the page.
-struct Page<R> {
-    total: u64,
-    revision: Option<u64>,
-    rows: Vec<R>,
-}
-
-/// A list the server pages from its start, of groups that open to their
-/// tracks.
-trait Paged: Sync {
-    type Row: Send;
-    type Track: Send;
-
-    /// How many rows are wanted, and the groups that are open.
-    fn want(&self) -> u64;
-    fn expanded(&self) -> &[String];
-
-    /// One page of the outermost rows, or of a group's.
-    fn page(
-        &self,
-        client: &Client,
-        parent: Option<&str>,
-        offset: u64,
-        limit: u64,
-    ) -> impl Future<Output = Result<Page<Self::Row>, Error>> + Send;
-
-    /// A group's row, which is a track.
-    fn track(row: Self::Row) -> Option<Self::Track>;
-}
-
-/// A list as it was read: how many rows there are, those wanted, and the
-/// tracks of the groups that are open.
-type Listed<P> = (
-    u64,
-    Vec<<P as Paged>::Row>,
-    BTreeMap<String, Group<<P as Paged>::Track>>,
-);
-
-/// Reads as many rows as are wanted, in calls of the most each takes, and
-/// then the tracks of each open group. Returns `Ok(None)` when a revisioned
-/// list moved between calls so the caller can keep the last coherent list and
-/// read again.
-async fn read_paged<P: Paged>(ask: &P, client: &Client) -> Result<Option<Listed<P>>, Error> {
-    let want = ask.want();
+/// Fetches pages of rows from offset 0 until `want` or `total` is reached,
+/// returning `Ok(None)` when a revisioned list moves between calls.
+async fn fetch_pages<R, Fut>(
+    want: u64,
+    mut page: impl FnMut(u64, u64) -> Fut,
+) -> Result<Option<(u64, Option<u64>, Vec<R>)>, Error>
+where
+    Fut: Future<Output = Result<(u64, Option<u64>, Vec<R>), Error>>,
+{
     let mut rows = Vec::new();
     let mut pinned: Option<u64> = None;
-    let total = loop {
+    loop {
         let offset = rows.len() as u64;
-        let page = ask
-            .page(client, None, offset, (want - offset).min(MOST))
-            .await?;
-        if let Some(revision) = page.revision {
+        let (total, revision, batch) = page(offset, (want - offset).min(MOST)).await?;
+        if let Some(revision) = revision {
             if pinned.is_some_and(|first| first != revision) {
                 return Ok(None);
             }
             pinned = Some(revision);
         }
-        let empty = page.rows.is_empty();
-        rows.extend(page.rows);
-        if empty || rows.len() as u64 >= want.min(page.total) {
-            break page.total;
+        let empty = batch.is_empty();
+        rows.extend(batch);
+        if empty || rows.len() as u64 >= want.min(total) {
+            return Ok(Some((total, pinned, rows)));
         }
+    }
+}
+
+/// Fetches a grouped list's top-level pages and the tracks of each open group.
+async fn fetch_grouped<R, T, M, Fut>(
+    meta: M,
+    want: u64,
+    expanded: Vec<String>,
+    mut page: impl FnMut(Option<String>, u64, u64) -> Fut,
+    track: fn(R) -> Option<T>,
+) -> Result<Option<GroupData<R, T, M>>, Error>
+where
+    Fut: Future<Output = Result<(u64, Option<u64>, Vec<R>), Error>>,
+{
+    let Some((total, pinned, rows)) =
+        fetch_pages(want, |offset, limit| page(None, offset, limit)).await?
+    else {
+        return Ok(None);
     };
     let mut groups = BTreeMap::new();
-    for group in ask.expanded() {
-        let page = ask.page(client, Some(group), 0, MOST).await?;
-        if let Some(revision) = page.revision
+    for group in expanded {
+        let (group_total, revision, batch) = page(Some(group.clone()), 0, MOST).await?;
+        if let Some(revision) = revision
             && pinned.is_some_and(|first| first != revision)
         {
             return Ok(None);
         }
-        let rows = page.rows.into_iter().filter_map(P::track).collect();
         groups.insert(
-            group.clone(),
+            group,
             Group {
-                rows,
-                total: page.total,
+                rows: batch.into_iter().filter_map(track).collect(),
+                total: group_total,
             },
         );
     }
-    Ok(Some((total, rows, groups)))
-}
-
-/// What the actions listed are read by.
-struct Ask {
-    device: Id,
-    whose: Whose,
-    shown: Shown,
-    /// Whether what a run has done is left out.
-    exclude_done: bool,
-    by: SyncDeviceGroupBy,
-    want: u64,
-    expanded: Vec<String>,
-}
-
-impl Ask {
-    fn params(&self, parent_id: Option<&str>, offset: u64, limit: u64) -> SyncDeviceActionsParams {
-        let (plan_revision, run_id) = match self.whose {
-            Whose::Plan(revision) => (Some(revision), None),
-            Whose::Run(run) => (None, Some(run)),
-        };
-        let (kind, state) = match self.shown {
-            Shown::All => (None, None),
-            Shown::Kind(kind) => (Some(kind), None),
-            Shown::State(state) => (None, Some(state)),
-        };
-        SyncDeviceActionsParams {
-            device_id: self.device,
-            plan_revision,
-            run_id,
-            kind,
-            state,
-            exclude_done: self.exclude_done,
-            rule_id: None,
-            group_by: Some(self.by),
-            parent_id: parent_id.map(str::to_owned),
-            offset,
-            limit,
-        }
-    }
-
-    async fn read(&self, client: &Client) -> Result<Rows, Error> {
-        let (total, rows, groups) = read_paged(self, client).await?.unwrap_or_default();
-        Ok(Rows {
-            whose: self.whose,
-            total,
-            rows,
-            groups,
-        })
-    }
-}
-
-impl Paged for Ask {
-    type Row = SyncDeviceRow;
-    type Track = SyncDeviceTrackRow;
-
-    fn want(&self) -> u64 {
-        self.want
-    }
-
-    fn expanded(&self) -> &[String] {
-        &self.expanded
-    }
-
-    async fn page(
-        &self,
-        client: &Client,
-        parent: Option<&str>,
-        offset: u64,
-        limit: u64,
-    ) -> Result<Page<SyncDeviceRow>, Error> {
-        let params = self.params(parent, offset, limit);
-        let page = client.call::<DevicesActions>(&params).await?;
-        Ok(Page {
-            total: page.total,
-            revision: None,
-            rows: page.rows,
-        })
-    }
-
-    fn track(row: SyncDeviceRow) -> Option<SyncDeviceTrackRow> {
-        match row {
-            SyncDeviceRow::Track(track) => Some(*track),
-            SyncDeviceRow::Group(_) => None,
-        }
-    }
-}
-
-/// What the music on a device is read by.
-struct MusicAsk {
-    device: Id,
-    by: SyncDeviceGroupBy,
-    want: u64,
-    expanded: Vec<String>,
-}
-
-impl Paged for MusicAsk {
-    type Row = SyncDeviceMusicRow;
-    type Track = SyncDeviceMusicTrackRow;
-
-    fn want(&self) -> u64 {
-        self.want
-    }
-
-    fn expanded(&self) -> &[String] {
-        &self.expanded
-    }
-
-    async fn page(
-        &self,
-        client: &Client,
-        parent: Option<&str>,
-        offset: u64,
-        limit: u64,
-    ) -> Result<Page<SyncDeviceMusicRow>, Error> {
-        let params = SyncDeviceMusicParams {
-            device_id: self.device,
-            group_by: Some(self.by),
-            parent_id: parent.map(str::to_owned),
-            offset,
-            limit,
-        };
-        let page = client.call::<DevicesMusic>(&params).await?;
-        Ok(Page {
-            total: page.total,
-            revision: Some(page.device_revision),
-            rows: page.rows,
-        })
-    }
-
-    fn track(row: SyncDeviceMusicRow) -> Option<SyncDeviceMusicTrackRow> {
-        match row {
-            SyncDeviceMusicRow::Track(track) => Some(*track),
-            SyncDeviceMusicRow::Group(_) => None,
-        }
-    }
+    Ok(Some(GroupData {
+        meta,
+        total,
+        rows,
+        groups,
+    }))
 }
 
 /// How many actions the last run left failed or in doubt, where it did not
@@ -2968,16 +2876,20 @@ async fn left_by(client: &Client, detail: &SyncDeviceDetail, before: Option<Left
         return before;
     }
     let count = async |state| {
-        let ask = Ask {
-            device: detail.device.device_id,
-            whose: Whose::Run(run.run_id),
-            shown: Shown::State(state),
+        let params = SyncDeviceActionsParams {
+            device_id: detail.device.device_id,
+            plan_revision: None,
+            run_id: Some(run.run_id),
+            kind: None,
+            state: Some(state),
             exclude_done: false,
-            by: SyncDeviceGroupBy::Track,
-            want: 1,
-            expanded: Vec::new(),
+            rule_id: None,
+            group_by: Some(SyncDeviceGroupBy::Track),
+            parent_id: None,
+            offset: 0,
+            limit: 1,
         };
-        match client.call::<DevicesActions>(&ask.params(None, 0, 1)).await {
+        match client.call::<DevicesActions>(&params).await {
             Ok(page) => Some(page.total),
             // Its rows are gone: there is nothing to look through.
             Err(error) if code(&error) == Some(ErrorCode::NotFound) => Some(0),

@@ -215,7 +215,7 @@ impl DevicesPage {
         let grouped = matches!(open.shown, Shown::All | Shown::Kind(_))
             && open.shown != Shown::Kind(SyncDeviceActionKind::Conflict)
             && open.whose().is_some();
-        let by = open.group_by;
+        let by = open.rows.by;
         let groups = grouped.then(|| {
             group_pop_up(
                 "device-group",
@@ -254,7 +254,7 @@ impl DevicesPage {
                 })
                 .child(div().text_color(theme::dim()).child(words::size(bytes)))
         });
-        let rows = open.rows.as_ref();
+        let rows = open.rows.read.as_ref();
         let none = rows.is_none_or(|rows| rows.rows.is_empty());
         if !none || chips.is_some() || skip.is_some() {
             // One kind of change is counted, with nothing to choose between.
@@ -273,7 +273,7 @@ impl DevicesPage {
                     .children(groups.filter(|_| !none)),
             );
         }
-        if let Some(problem) = &open.rows_problem {
+        if let Some(problem) = &open.rows.problem {
             view = view.child(div().mb(px(8.)).child(problem.notice(
                 match open.whose() {
                     Some(Whose::Run(_)) => "What is left of the sync could not be listed.",
@@ -308,7 +308,7 @@ impl DevicesPage {
     /// One choice for every conflict.
     fn for_all(&self, model: &Devices, rows: &Rows, cx: &Context<Self>) -> Div {
         let may = model.may_change() && model.doing().is_none();
-        let plan = matches!(rows.whose, Whose::Plan(_));
+        let plan = matches!(rows.meta, Whose::Plan(_));
         let one = |id: &'static str, text: &'static str, made: SyncDeviceChoice| {
             Button::new(id, text, Role::Secondary)
                 .compact()
@@ -347,14 +347,14 @@ impl DevicesPage {
         clock: &Clock,
         cx: &Context<Self>,
     ) -> Div {
-        let run = matches!(rows.whose, Whose::Run(_));
+        let run = matches!(rows.meta, Whose::Run(_));
         let may_choose =
             model.may_change() && model.doing().is_none() && !run && open.running().is_none();
         let mut list = div().flex().flex_col();
         for row in &rows.rows {
             match row {
                 SyncDeviceRow::Group(group) => {
-                    let expanded = open.expanded.contains(&group.group_id);
+                    let expanded = open.rows.expanded.contains(&group.group_id);
                     list = list.child(self.group_row(open, detail, group, expanded, run, cx));
                     if !expanded {
                         continue;
@@ -526,40 +526,14 @@ impl DevicesPage {
     }
 }
 
-/// The wire name of an action error code, to detect details that merely repeat
-/// the code without allocating per draw.
-fn error_code_id(code: SyncDeviceActionErrorCode) -> &'static str {
-    use SyncDeviceActionErrorCode as Code;
-    match code {
-        Code::Undecided => "undecided",
-        Code::Blocked => "blocked",
-        Code::SkipRetags => "skip_retags",
-        Code::NoSpace => "no_space",
-        Code::PathTaken => "path_taken",
-        Code::ChangedOnDevice => "changed_on_device",
-        Code::MasterGone => "master_gone",
-        Code::MasterUnavailable => "master_unavailable",
-        Code::NoEncoder => "no_encoder",
-        Code::CoverUnavailable => "cover_unavailable",
-        Code::PrepareFailed => "prepare_failed",
-        Code::ReadFailed => "read_failed",
-        Code::WriteFailed => "write_failed",
-        Code::DigestMismatch => "digest_mismatch",
-        Code::Stopped => "stopped",
-        Code::CutOff => "cut_off",
-        Code::NotAuthorised => "not_authorised",
-        Code::NoTrack => "no_track",
-        Code::EpochEnded => "epoch_ended",
-    }
-}
-
 /// What the server said of why an action was not done, where that says more
 /// than its code does. Of a file that changed on the device it is the file's
 /// signature, which says nothing to a person.
 pub(super) fn error_detail(error: &SyncDeviceActionError) -> Option<&str> {
     let detail = error.detail.trim();
+    let code = serde_json::to_string(&error.code).unwrap_or_default();
     let said = !detail.is_empty()
-        && detail != error_code_id(error.code)
+        && detail != code.trim_matches('"')
         && error.code != SyncDeviceActionErrorCode::ChangedOnDevice;
     said.then_some(detail)
 }

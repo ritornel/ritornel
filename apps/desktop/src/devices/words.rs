@@ -357,29 +357,10 @@ pub(crate) fn problem(
 }
 
 /// Stable identifier suffix for an attention code in debug selectors and button IDs.
-pub(crate) fn attention_id(reason: SyncDeviceAttentionCode) -> &'static str {
-    use SyncDeviceAttentionCode as Code;
-    match reason {
-        Code::DoesNotFit => "does_not_fit",
-        Code::Conflict => "conflict",
-        Code::ManyChanges => "many_changes",
-        Code::PathsBlocked => "paths_blocked",
-        Code::RecordBehind => "record_behind",
-        Code::StorageChanged => "storage_changed",
-        Code::AnotherDevices => "another_devices",
-        Code::AskToSync => "ask_to_sync",
-        Code::Connect => "connect",
-        Code::RootUnbound => "root_unbound",
-        Code::UnsupportedDriver => "unsupported_driver",
-        Code::ReplayGainUnread => "replay_gain_unread",
-        Code::LogTooLong => "log_too_long",
-        Code::SyncFailed => "sync_failed",
-        Code::SyncFailedInPart => "sync_failed_in_part",
-        Code::SyncCutOff => "sync_cut_off",
-        Code::ReadFailed => "read_failed",
-        Code::BadRule => "bad_rule",
-        Code::LoggingOff => "logging_off",
-    }
+pub(crate) fn attention_id(reason: SyncDeviceAttentionCode) -> String {
+    serde_json::to_string(&reason)
+        .map(|code| code.trim_matches('"').to_owned())
+        .unwrap_or_default()
 }
 
 /// An attention reason, on a device's tab or pill.

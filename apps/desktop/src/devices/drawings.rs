@@ -434,14 +434,7 @@ pub(crate) fn groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)>
         .collect()
 }
 
-/// A way the keys go among the picker's drawings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Step {
-    Left,
-    Right,
-    Up,
-    Down,
-}
+pub(crate) use crate::layout::Step;
 
 /// The drawing beside `from` in the picker, where each group stands in
 /// rows of `across` under its heading: left and right go through them all

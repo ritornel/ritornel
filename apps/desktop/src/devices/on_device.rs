@@ -42,8 +42,13 @@ impl DevicesPage {
                     .update(cx, |devices, cx| devices.list_other_files(other, cx));
             })
         };
-        let by = open.music_by;
-        let grouped = !other && open.music.as_ref().is_some_and(|music| music.total > 0);
+        let by = open.music.by;
+        let grouped = !other
+            && open
+                .music
+                .read
+                .as_ref()
+                .is_some_and(|music| music.total > 0);
         let groups = grouped.then(|| {
             group_pop_up(
                 "music-group",
@@ -89,7 +94,7 @@ impl DevicesPage {
         detail: &SyncDeviceDetail,
         cx: &Context<Self>,
     ) -> Div {
-        if let Some(problem) = &open.music_problem {
+        if let Some(problem) = &open.music.problem {
             view = view.child(div().mb(px(8.)).child(problem.notice(
                 "The music on it could not be listed.",
                 cx.listener(|page, _, _, cx| {
@@ -98,18 +103,18 @@ impl DevicesPage {
                 }),
             )));
         }
-        let Some(music) = &open.music else {
+        let Some(music) = &open.music.read else {
             return view;
         };
         if music.rows.is_empty() {
             return view.child(rows::line("No music yet.").debug_selector(|| "no-music".into()));
         }
-        let by = open.music_by;
+        let by = open.music.by;
         let mut list = div().flex().flex_col();
         for row in &music.rows {
             match row {
                 SyncDeviceMusicRow::Group(group) => {
-                    let expanded = open.music_expanded.contains(&group.group_id);
+                    let expanded = open.music.expanded.contains(&group.group_id);
                     list = list.child(self.music_group(open, detail, group, expanded, cx));
                     if expanded {
                         list = list.children(tracks(music, group));
@@ -152,7 +157,7 @@ impl DevicesPage {
         expanded: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let by = open.music_by;
+        let by = open.music.by;
         let title = match by {
             SyncDeviceGroupBy::Rule => rule_of(open, detail, &group.group_id),
             _ => group.title.clone(),
