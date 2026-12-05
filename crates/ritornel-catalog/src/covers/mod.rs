@@ -179,7 +179,7 @@ impl Covers {
     }
 
     /// Where the colour of `art` is kept, whether or not it is there.
-    pub fn color_path(&self, art: Id) -> PathBuf {
+    fn color_path(&self, art: Id) -> PathBuf {
         self.covers.join(format!("{art}.color"))
     }
 

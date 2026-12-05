@@ -21,7 +21,7 @@ pub mod replay_gain;
 pub mod resolver_task;
 pub mod scan;
 pub mod scan_store;
-pub mod stats;
+mod stats;
 pub mod walk;
 
 use std::ops::Deref;
@@ -36,6 +36,8 @@ use ritornel_store::{
 /// Catalog operations over one open library and its resident resolver.
 #[derive(Debug)]
 pub struct Catalog {
+    // Declared before `inner` so `Drop` shuts down the resolver worker before
+    // the underlying SQLite handle closes.
     resolver: resolver_task::ResolverHandle,
     inner: Arc<ritornel_store::LibraryStore>,
     match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,

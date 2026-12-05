@@ -6,7 +6,7 @@
 
 use rusqlite::OptionalExtension;
 
-pub use ritornel_store::ratings::{Said, rated_at_least, said};
+pub use ritornel_store::ratings::Said;
 
 use crate::{Error, Id, WriteRequest, Written};
 

@@ -482,7 +482,8 @@ fn a_quick_colour_comes_from_the_cache_or_a_cover_made_and_never_from_the_source
         covers.cached_color(art).is_some(),
         "kept when the cover was made"
     );
-    std::fs::remove_file(covers.color_path(art)).unwrap();
+    let cache = library.scratch.path().join("cache/covers");
+    std::fs::remove_file(cache.join(format!("{art}.color"))).unwrap();
     let quick = covers.quick_color(art).expect("from the cover made");
     assert!(quick.is_some(), "a painted cover has a colour");
     assert_eq!(covers.cached_color(art), Some(quick));

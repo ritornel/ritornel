@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, mpsc};
+use std::time::Duration;
 
 use ritornel_domain::Policy;
 
@@ -58,7 +58,6 @@ struct TestHooks {
     before_projection: Option<fn()>,
     pause_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     post_sync_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-    stale_retries: usize,
     rehydrate_count: usize,
 }
 
@@ -83,10 +82,9 @@ struct WorkerAliveGuard(Arc<ResolverShared>);
 
 impl Drop for WorkerAliveGuard {
     fn drop(&mut self) {
-        let mut ctrl = self.0.ctrl();
-        ctrl.worker_alive = false;
-        while let Some(job) = ctrl.explicit.pop_front() {
-            let _ = job.reply.send(Err(Error::WriterStopped));
+        if let Ok(mut ctrl) = self.0.ctrl() {
+            ctrl.worker_alive = false;
+            ctrl.explicit.clear();
         }
         self.0.wake_waiters.notify_all();
     }
@@ -101,23 +99,13 @@ struct ResolverShared {
     evidence_cache: RwLock<Option<Arc<EvidenceCache>>>,
 }
 
-// Shutdown still needs the control lock to wake waiters and join the worker.
-fn recover_guard<T>(poisoned: PoisonError<T>) -> T {
-    tracing::error!("catalog resolver lock poisoned");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "poison is reported before recovering the guard"
-    )]
-    poisoned.into_inner()
-}
-
 impl ResolverShared {
-    fn ctrl(&self) -> MutexGuard<'_, Control> {
-        self.control.lock().unwrap_or_else(recover_guard)
+    fn ctrl(&self) -> Result<MutexGuard<'_, Control>, Error> {
+        self.control.lock().map_err(|_| Error::WriterPanicked)
     }
 
-    fn resident(&self) -> MutexGuard<'_, Option<ResidentCatalog>> {
-        self.resident.lock().unwrap_or_else(recover_guard)
+    fn resident(&self) -> Result<MutexGuard<'_, Option<ResidentCatalog>>, Error> {
+        self.resident.lock().map_err(|_| Error::WriterPanicked)
     }
 }
 
@@ -155,12 +143,17 @@ impl ResolverHandle {
         let worker_shared = Arc::clone(&shared);
         let handle = match std::thread::Builder::new()
             .name("catalog-resolver".to_owned())
-            .spawn(move || resolver_worker_loop(worker_shared))
-        {
+            .spawn(move || {
+                if let Err(err) = resolver_worker_loop(worker_shared) {
+                    tracing::error!(%err, "catalog resolver worker stopped");
+                }
+            }) {
             Ok(handle) => Some(handle),
             Err(err) => {
                 tracing::error!(%err, "failed to start catalog-resolver worker thread");
-                shared.ctrl().worker_alive = false;
+                if let Ok(mut ctrl) = shared.ctrl() {
+                    ctrl.worker_alive = false;
+                }
                 None
             }
         };
@@ -171,13 +164,14 @@ impl ResolverHandle {
     }
 
     pub(crate) fn shutdown(&self) {
-        {
-            let mut ctrl = self.shared.ctrl();
+        if let Ok(mut ctrl) = self.shared.ctrl() {
             ctrl.shutdown = true;
-            self.shared.wake_worker.notify_all();
-            self.shared.wake_waiters.notify_all();
         }
-        if let Some(handle) = self.worker.lock().unwrap_or_else(recover_guard).take() {
+        self.shared.wake_worker.notify_all();
+        self.shared.wake_waiters.notify_all();
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
             let _ = handle.join();
         }
     }
@@ -191,7 +185,7 @@ impl ResolverHandle {
         &self,
         work: impl FnOnce(&ResidentCatalog) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut guard = self.shared.resident();
+        let mut guard = self.shared.resident()?;
         work(sync_resident(&self.shared, &mut guard)?)
     }
 
@@ -214,7 +208,7 @@ impl ResolverHandle {
                     snap,
                 } => (rev, cat_rev, proj_rev, snap),
             };
-            let mut guard = self.shared.resident();
+            let mut guard = self.shared.resident()?;
             let state = sync_resident(&self.shared, &mut guard)?;
             if state.shown.catalog_revision == cat_rev
                 && state.shown.projected_catalog_revision == proj_rev
@@ -231,65 +225,43 @@ impl ResolverHandle {
         target_catalog_rev: i64,
         force_pass: bool,
         timeout: Option<Duration>,
-    ) -> ProjectionWait {
-        let failed = |c: &Control| ProjectionWait {
-            projected: false,
-            projected_catalog_revision: c.projected_catalog_rev,
-            resolved: Resolved::default(),
-        };
-        let done_wait = |c: &Control| ProjectionWait {
-            projected: true,
-            projected_catalog_revision: c.projected_catalog_rev,
-            resolved: c.last_resolved,
-        };
-        let mut ctrl = self.shared.ctrl();
+    ) -> Result<ProjectionWait, Error> {
+        let mut ctrl = self.shared.ctrl()?;
         ctrl.requested_catalog_rev = ctrl.requested_catalog_rev.max(target_catalog_rev);
-        if force_pass {
-            ctrl.force_pass = true;
-        }
-        if !force_pass && ctrl.projected_catalog_rev >= target_catalog_rev {
-            return done_wait(&ctrl);
-        }
-        if ctrl.shutdown || !ctrl.worker_alive {
-            return failed(&ctrl);
-        }
-        ctrl.paused_for_failure = false;
+        ctrl.force_pass |= force_pass;
         let start_cycle = ctrl.cycle;
-        self.shared.wake_worker.notify_one();
-        let deadline = timeout.map(|d| Instant::now() + d);
-        let is_done = |c: &Control| {
+        let projected = |c: &Control| {
             c.projected_catalog_rev >= target_catalog_rev
                 && (!force_pass || c.last_succeeded_cycle > start_cycle)
         };
-        loop {
-            if is_done(&ctrl) {
-                return done_wait(&ctrl);
-            }
-            if ctrl.shutdown || !ctrl.worker_alive || ctrl.last_failed_cycle > start_cycle {
-                return failed(&ctrl);
-            }
-            ctrl = match deadline {
-                Some(deadline) => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        return failed(&ctrl);
-                    };
-                    let (guard, waited) = self
-                        .shared
-                        .wake_waiters
-                        .wait_timeout(ctrl, remaining)
-                        .unwrap_or_else(recover_guard);
-                    if waited.timed_out() && !is_done(&guard) {
-                        return failed(&guard);
-                    }
-                    guard
+        let waiting = |c: &mut Control| {
+            !projected(c) && !c.shutdown && c.worker_alive && c.last_failed_cycle <= start_cycle
+        };
+        if waiting(&mut ctrl) {
+            ctrl.paused_for_failure = false;
+            self.shared.wake_worker.notify_one();
+            let wake = &self.shared.wake_waiters;
+            ctrl = match timeout {
+                Some(limit) => {
+                    wake.wait_timeout_while(ctrl, limit, waiting)
+                        .map_err(|_| Error::WriterPanicked)?
+                        .0
                 }
-                None => self
-                    .shared
-                    .wake_waiters
-                    .wait(ctrl)
-                    .unwrap_or_else(recover_guard),
+                None => wake
+                    .wait_while(ctrl, waiting)
+                    .map_err(|_| Error::WriterPanicked)?,
             };
         }
+        let projected = projected(&ctrl);
+        Ok(ProjectionWait {
+            projected,
+            projected_catalog_revision: ctrl.projected_catalog_rev,
+            resolved: if projected {
+                ctrl.last_resolved
+            } else {
+                Resolved::default()
+            },
+        })
     }
 
     pub(super) fn run_explicit(
@@ -299,20 +271,32 @@ impl ResolverHandle {
         mode: ExplicitMode,
     ) -> Result<Option<(Written, Resolved)>, Error> {
         let (reply, rx) = mpsc::sync_channel(1);
-        {
-            let mut ctrl = self.shared.ctrl();
-            if ctrl.shutdown || !ctrl.worker_alive {
-                return Err(Error::WriterStopped);
-            }
-            ctrl.explicit.push_back(ExplicitJob {
-                request,
-                cancel,
-                mode,
-                reply,
-            });
-            self.shared.wake_worker.notify_one();
+        let mut ctrl = self.shared.ctrl()?;
+        if ctrl.shutdown || !ctrl.worker_alive {
+            return Err(Error::WriterStopped);
         }
-        rx.recv().map_err(|_| Error::WriterStopped)?
+        ctrl.explicit.push_back(ExplicitJob {
+            request,
+            cancel,
+            mode,
+            reply,
+        });
+        self.shared.wake_worker.notify_one();
+        // If control is poisoned, queued jobs still own their reply senders.
+        // The worker wakes these waiters on exit even if it cannot drain the queue.
+        loop {
+            match rx.try_recv() {
+                Ok(result) => return result,
+                Err(mpsc::TryRecvError::Disconnected) => return Err(Error::WriterStopped),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctrl = self
+                        .shared
+                        .wake_waiters
+                        .wait(ctrl)
+                        .map_err(|_| Error::WriterPanicked)?;
+                }
+            }
+        }
     }
 
     pub(crate) fn evidence(&self) -> Result<(u64, Arc<EvidenceCache>), Error> {
@@ -373,29 +357,40 @@ impl crate::Catalog {
     }
 
     pub fn fail_next_catalog_projections(&self, count: usize) {
-        self.resolver.shared.ctrl().test_hooks.fail_next_projections = count;
+        if let Ok(mut ctrl) = self.resolver.shared.ctrl() {
+            ctrl.test_hooks.fail_next_projections = count;
+        }
     }
 
     pub fn on_next_catalog_projection(&self, hook: fn()) {
-        self.resolver.shared.ctrl().test_hooks.before_projection = Some(hook);
+        if let Ok(mut ctrl) = self.resolver.shared.ctrl() {
+            ctrl.test_hooks.before_projection = Some(hook);
+        }
     }
 
     pub fn install_catalog_pause_gate(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
-        self.resolver.shared.ctrl().test_hooks.pause_gate = Some((entered_tx, release_rx));
+        if let Ok(mut ctrl) = self.resolver.shared.ctrl() {
+            ctrl.test_hooks.pause_gate = Some((entered_tx, release_rx));
+        }
         (entered_rx, release_tx)
     }
 
     pub fn install_post_sync_gate(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
-        self.resolver.shared.ctrl().test_hooks.post_sync_gate = Some((entered_tx, release_rx));
+        if let Ok(mut ctrl) = self.resolver.shared.ctrl() {
+            ctrl.test_hooks.post_sync_gate = Some((entered_tx, release_rx));
+        }
         (entered_rx, release_tx)
     }
 
     pub fn resident_rehydrate_count(&self) -> usize {
-        self.resolver.shared.ctrl().test_hooks.rehydrate_count
+        self.resolver
+            .shared
+            .ctrl()
+            .map_or(0, |c| c.test_hooks.rehydrate_count)
     }
 }
 
@@ -415,7 +410,7 @@ fn sync_resident<'a>(
             let (_, _, rehydrated) = state.sync_durable(&shared.store)?;
             #[cfg(feature = "test-helpers")]
             if rehydrated {
-                shared.ctrl().test_hooks.rehydrate_count += 1;
+                shared.ctrl()?.test_hooks.rehydrate_count += 1;
             }
             #[cfg(not(feature = "test-helpers"))]
             let _ = rehydrated;
@@ -431,15 +426,15 @@ struct CycleJob {
     explicit: bool,
 }
 
-fn resolver_worker_loop(shared: Arc<ResolverShared>) {
+fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
     let _alive = WorkerAliveGuard(Arc::clone(&shared));
     let policy = Policy::current();
     loop {
         let (explicit, cycle_requested) = {
-            let mut ctrl = shared.ctrl();
+            let mut ctrl = shared.ctrl()?;
             loop {
                 if ctrl.shutdown {
-                    return;
+                    return Ok(());
                 }
                 if let Some(job) = ctrl.explicit.pop_front() {
                     ctrl.force_pass = false;
@@ -453,25 +448,28 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) {
                     ctrl.force_pass = false;
                     break (None, ctrl.requested_catalog_rev);
                 }
-                ctrl = shared.wake_worker.wait(ctrl).unwrap_or_else(recover_guard);
+                ctrl = shared
+                    .wake_worker
+                    .wait(ctrl)
+                    .map_err(|_| Error::WriterPanicked)?;
             }
         };
 
         #[cfg(feature = "test-helpers")]
         {
-            let gate = shared.ctrl().test_hooks.pause_gate.take();
+            let gate = shared.ctrl()?.test_hooks.pause_gate.take();
             if let Some((entered, release)) = gate {
                 let _ = entered.send(());
                 let _ = release.recv();
-                if shared.ctrl().shutdown {
+                if shared.ctrl()?.shutdown {
                     if let Some(job) = explicit {
                         let _ = job.reply.send(Err(Error::WriterStopped));
                     }
-                    return;
+                    return Ok(());
                 }
             }
             let fail = {
-                let mut ctrl = shared.ctrl();
+                let mut ctrl = shared.ctrl()?;
                 if ctrl.test_hooks.fail_next_projections > 0 {
                     ctrl.test_hooks.fail_next_projections -= 1;
                     true
@@ -483,7 +481,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) {
                 if let Some(job) = explicit {
                     let _ = job.reply.send(Err(Error::FailPoint));
                 }
-                let mut ctrl = shared.ctrl();
+                let mut ctrl = shared.ctrl()?;
                 ctrl.cycle += 1;
                 ctrl.last_failed_cycle = ctrl.cycle;
                 ctrl.paused_for_failure = true;
@@ -517,10 +515,18 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) {
             ),
         };
         let (result, new_proj_rev) = {
-            let mut resident = shared.resident();
+            let mut resident = match shared.resident() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(err));
+                    }
+                    return Err(Error::WriterPanicked);
+                }
+            };
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(feature = "test-helpers")]
-                let hook = shared.ctrl().test_hooks.before_projection.take();
+                let hook = shared.ctrl()?.test_hooks.before_projection.take();
                 #[cfg(feature = "test-helpers")]
                 if let Some(hook) = hook {
                     hook();
@@ -542,7 +548,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) {
             }
         };
         {
-            let mut ctrl = shared.ctrl();
+            let mut ctrl = shared.ctrl()?;
             ctrl.cycle += 1;
             match &result {
                 Ok(outcome) => {
@@ -567,10 +573,10 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) {
                     ctrl.paused_for_failure = true;
                 }
             }
+            if let Some(tx) = reply {
+                let _ = tx.send(result);
+            }
             shared.wake_waiters.notify_all();
-        }
-        if let Some(tx) = reply {
-            let _ = tx.send(result);
         }
     }
 }
@@ -594,7 +600,7 @@ fn run_projection_cycle(
         let synced_rev = state.hydrated_rev;
         #[cfg(feature = "test-helpers")]
         {
-            let gate = shared.ctrl().test_hooks.post_sync_gate.take();
+            let gate = shared.ctrl()?.test_hooks.post_sync_gate.take();
             if let Some((entered, release)) = gate {
                 let _ = entered.send(());
                 let _ = release.recv();
@@ -658,13 +664,7 @@ fn run_projection_cycle(
                 let done: Resolved = serde_json::from_str(&commit.written.result_json)?;
                 return Ok(Some((commit.written, done)));
             }
-            Err(Error::PlanStale) if tries < 5 => {
-                tries += 1;
-                #[cfg(feature = "test-helpers")]
-                {
-                    shared.ctrl().test_hooks.stale_retries += 1;
-                }
-            }
+            Err(Error::PlanStale) if tries < 5 => tries += 1,
             Err(err) => return Err(err),
         }
     }
@@ -674,8 +674,7 @@ fn run_projection_cycle(
 mod tests {
     use super::*;
 
-    #[test]
-    fn consistency_exhaustion_returns_plan_stale_instead_of_mismatched_read() {
+    fn resolver() -> ResolverHandle {
         let clock = Arc::new(ritornel_store::SystemClock);
         let entropy = Arc::new(ritornel_store::OsEntropy);
         let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
@@ -693,7 +692,71 @@ mod tests {
             entropy,
         )
         .unwrap();
-        let resolver = ResolverHandle::start(Arc::new(store));
+        ResolverHandle::start(Arc::new(store))
+    }
+
+    #[test]
+    fn poisoned_resident_rejects_reads_and_projection() {
+        let resolver = resolver();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            resolver.with_resident::<()>(|_| panic!("poison the resident"))
+        }));
+        assert!(panic.is_err());
+        assert!(matches!(
+            resolver.with_resident(|_| Ok(())),
+            Err(Error::WriterPanicked)
+        ));
+        let request = WriteRequest {
+            method: "test.resolve",
+            command: None,
+            client: None,
+        };
+        assert!(matches!(
+            resolver.run_explicit(request, None, ExplicitMode::Resolve),
+            Err(Error::WriterPanicked)
+        ));
+        assert!(!resolver.request_and_wait(1, true, None).unwrap().projected);
+    }
+
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn poisoned_control_releases_queued_callers() {
+        let resolver = resolver();
+        let shared = &resolver.shared;
+        let (entered, paused) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(1);
+        shared.ctrl().unwrap().test_hooks.pause_gate = Some((entered, resume));
+        let resolve = || {
+            let request = WriteRequest {
+                method: "test.resolve",
+                command: None,
+                client: None,
+            };
+            resolver.run_explicit(request, None, ExplicitMode::Resolve)
+        };
+        std::thread::scope(|scope| {
+            let active = scope.spawn(resolve);
+            paused.recv().unwrap();
+            let queued = scope.spawn(resolve);
+            let ctrl = shared
+                .wake_worker
+                .wait_while(shared.ctrl().unwrap(), |c| c.explicit.is_empty())
+                .unwrap();
+            let panic = catch_unwind(AssertUnwindSafe(move || {
+                let _ctrl = ctrl;
+                panic!("poison control with a job still queued");
+            }));
+            assert!(panic.is_err());
+            release.send(()).unwrap();
+            for caller in [active, queued] {
+                assert!(matches!(caller.join().unwrap(), Err(Error::WriterPanicked)));
+            }
+        });
+    }
+
+    #[test]
+    fn consistency_exhaustion_returns_plan_stale_instead_of_mismatched_read() {
+        let resolver = resolver();
         let mut snap_calls = 0usize;
         let mut compute_calls = 0usize;
         let res: Result<(), Error> = resolver.with_consistent_resident(

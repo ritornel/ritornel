@@ -127,7 +127,12 @@ pub(crate) fn revision(connection: &Connection) -> Result<u64, Error> {
 }
 
 /// Sets a library setting at revision `rev`.
-pub fn set_setting(connection: &Connection, key: &str, value: &str, rev: i64) -> Result<(), Error> {
+pub(crate) fn set_setting(
+    connection: &Connection,
+    key: &str,
+    value: &str,
+    rev: i64,
+) -> Result<(), Error> {
     connection.execute(
         "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
          ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
@@ -216,9 +221,8 @@ impl Catalog {
                 resolved: Resolved::default(),
             });
         }
-        Ok(self
-            .resolver
-            .request_and_wait(wm.catalog_rev, stale, timeout))
+        self.resolver
+            .request_and_wait(wm.catalog_rev, stale, timeout)
     }
 
     pub fn catch_up_catalog(&self) -> Result<ProjectionWait, Error> {
@@ -234,6 +238,7 @@ impl Catalog {
     pub(crate) fn wait_for_projection(&self, target_catalog_rev: i64) -> ProjectionWait {
         self.resolver
             .request_and_wait(target_catalog_rev, false, Some(INTERACTIVE_WAIT_TIMEOUT))
+            .unwrap_or_default()
     }
 }
 

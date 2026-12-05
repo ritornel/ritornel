@@ -3,8 +3,7 @@
 //! asked about at all. See "MusicBrainz lookups" in
 //! docs/internals/corrections.md.
 //!
-//! Lookups arrive over the network outside the catalog: the server asks the catalogue, and hands
-//! the replies here to keep.
+//! The server asks the catalogue over the network and hands the replies here to keep.
 
 use std::collections::{BTreeMap, HashMap};
 

@@ -1,5 +1,5 @@
 # Fails if a dependency points the wrong way: contract <- domain <- {audio, store} <-
-# history <- engine <- server, and contract <- client <- each client program. See
+# {catalog, history} <- engine <- server, and contract <- client <- each client program. See
 # "Workspace and tooling" in docs/internals/server.md.
 #
 # A rule covers what a package is built with: its normal dependencies, direct
@@ -75,7 +75,8 @@ only("ritornel-audio", "ritornel-domain", direct=True)
 forbid("ritornel-audio", "rusqlite", "tokio", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows")
 only("ritornel-store", "ritornel-domain", "ritornel-contract")
 forbid("ritornel-store", "tokio", "ritornel-audio", "symphonia", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
-only("ritornel-catalog", "ritornel-store", "ritornel-domain", "ritornel-contract", "ritornel-audio", "ritornel-source", "ritornel-windows")
+only("ritornel-catalog", "ritornel-store", "ritornel-domain", "ritornel-contract", "ritornel-audio", "ritornel-windows")
+forbid("ritornel-catalog", "tokio", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-history", "ritornel-store", "ritornel-domain", "ritornel-contract", "ritornel-source", "ritornel-device", "ritornel-windows")
 forbid("ritornel-history", "ritornel-engine", "ritornel-audio", "tokio", "symphonia", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-build")

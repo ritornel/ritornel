@@ -37,7 +37,7 @@ struct StoredCodec {
 }
 
 /// Keeps a revision's ReplayGain, unless it is kept already.
-pub fn keep(write: &Write<'_>, revision: i64, tags: GainTags) -> Result<(), Error> {
+pub(crate) fn keep(write: &Write<'_>, revision: i64, tags: GainTags) -> Result<(), Error> {
     let kept = |number: Option<f32>| number.map(f64::from);
     write
         .connection()

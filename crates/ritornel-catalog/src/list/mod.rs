@@ -227,13 +227,11 @@ impl Catalog {
 
 /// A row of a list as the tracks it stands for: each an appearance and its
 /// release.
-#[cfg(feature = "portable-sync")]
 pub type RowTracks = Vec<(i64, Option<i64>)>;
 
 /// The first `limit` rows of a query on a list of albums or songs, each as its
 /// tracks: a song, or the tracks of the release an album's tile shows, in
 /// disc and track order. `connection` is already in a read transaction.
-#[cfg(feature = "portable-sync")]
 pub fn row_tracks(
     connection: &Connection,
     kind: ListKind,

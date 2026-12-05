@@ -1,5 +1,5 @@
 //! Filesystem side of a scan. Tags and packets come from the same open file.
-pub use ritornel_audio::{MAX_PICTURE_BYTES, UNAVAILABLE, audio_end, image_size, mime_of};
+pub use ritornel_audio::{MAX_PICTURE_BYTES, UNAVAILABLE, audio_end, mime_of};
 use ritornel_audio::{failed, io_failed, picture, probe};
 use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, ReadError};
 use std::fs::File;

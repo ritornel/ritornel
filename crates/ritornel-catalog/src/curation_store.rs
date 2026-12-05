@@ -194,7 +194,7 @@ fn active_rows_of_kind(connection: &Connection, kind: &str) -> Result<Vec<(i64, 
 
 /// Applies pre-fetched active `(id, kind, record)` rows from `curation_decision`
 /// onto `library`, skipping any IDs in `undone`.
-pub fn apply_active_decision_rows(
+pub(crate) fn apply_active_decision_rows(
     library: &mut Library,
     decisions: Vec<(i64, String, String)>,
     undone: &HashSet<i64>,

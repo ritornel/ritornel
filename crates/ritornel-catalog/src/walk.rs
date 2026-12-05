@@ -378,7 +378,7 @@ pub fn confined(root: &Path, rel: &str) -> bool {
 /// Reads the file at `rel` under `root` whole, as [`open_under`] opens it,
 /// and of it at most `cap` bytes and one more, so that a file larger than
 /// it may be is seen to be.
-pub fn read_under(root: &Path, rel: &str, cap: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_under(root: &Path, rel: &str, cap: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     open_under(root, rel)?
         .take(cap.saturating_add(1))

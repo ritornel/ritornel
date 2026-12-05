@@ -902,11 +902,15 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
     // Force stale `identity.versions` while keeping watermarks equal.
     rig.library
         .write(req("test.staleVersions"), |write| {
-            crate::resolver_task::set_setting(
-                write.connection(),
-                crate::scan_store::VERSIONS_SETTING,
-                "{\"extractor\":1,\"resolver\":1,\"normalizer\":1,\"catalog\":1}",
-                write.rev(),
+            write.connection().execute(
+                "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (key) DO UPDATE
+                 SET value_json = excluded.value_json, rev = excluded.rev",
+                (
+                    crate::scan_store::VERSIONS_SETTING,
+                    r#"{"extractor":1,"resolver":1,"normalizer":1,"catalog":1}"#,
+                    write.rev(),
+                ),
             )?;
             write.changes_nothing_shown();
             Ok(String::new())
@@ -1821,12 +1825,11 @@ fn retire_updating_heard_names_emits_stats_invalidation() {
     }));
 
     rig.library
-        .record_with(
+        .record(
             req("scan.step"),
             rig.main.row,
             vec![crate::scan_store::RecordOp::Displace(item_id)],
             String::new(),
-            None,
         )
         .unwrap();
 

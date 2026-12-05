@@ -525,7 +525,7 @@ fn read_track(
         .query_row(params![listener, recording, today.now_ms], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-    let five_stars = crate::ratings::said(connection, &[recording])?
+    let five_stars = ritornel_store::ratings::said(connection, &[recording])?
         .get(&recording)
         .and_then(|said| said.rating)
         == Some(100);

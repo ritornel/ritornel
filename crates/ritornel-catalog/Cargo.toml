@@ -29,7 +29,6 @@ ritornel-windows.workspace = true
 [features]
 extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
 test-helpers = []
-portable-sync = []
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -506,7 +506,7 @@ impl Catalog {
         self.record_with(request, source, ops, receipt, None)
     }
 
-    pub fn record_with(
+    pub(crate) fn record_with(
         &self,
         request: WriteRequest,
         source: i64,

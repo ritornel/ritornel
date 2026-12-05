@@ -22,10 +22,10 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::media::{image_size, mime_of};
 use crate::platform::refused;
 use crate::resolver_task::{artist_mbids, rows};
 use crate::{Catalog, Error, Id, WriteRequest, Written};
+use ritornel_audio::{image_size, mime_of};
 
 /// What an import of a picture folder found and did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

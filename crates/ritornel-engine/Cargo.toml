@@ -99,7 +99,7 @@ sysctl = "0.7.1"
 [features]
 default = ["audio-output", "extra-image-formats", "portable-sync"]
 extra-image-formats = ["ritornel-catalog/extra-image-formats"]
-portable-sync = ["ritornel-catalog/portable-sync", "dep:ritornel-device", "ritornel-history/portable-sync"]
+portable-sync = ["dep:ritornel-device", "ritornel-history/portable-sync"]
 # Plays through the system's default output where the platform has one
 # (macOS, iOS, Linux and Windows). Without it, a server can still play into the null
 # output, which discards what it is given.

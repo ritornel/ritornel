@@ -350,10 +350,11 @@ fn read_batch(
     read: &mut dyn FnMut(&Payload),
 ) -> Option<Vec<Payload>> {
     let next = AtomicUsize::new(0);
-    let (send, done) = mpsc::sync_channel(threads.clamp(1, files.len().max(1)));
+    let threads = threads.clamp(1, files.len().max(1));
+    let (send, done) = mpsc::sync_channel(threads);
     let mut payloads: Vec<(usize, Payload)> = Vec::with_capacity(files.len());
     std::thread::scope(|scope| {
-        for _ in 0..threads.clamp(1, files.len().max(1)) {
+        for _ in 0..threads {
             let (send, next) = (send.clone(), &next);
             scope.spawn(move || {
                 loop {
