@@ -36,7 +36,11 @@ use crate::{Clock, Entropy, Error, Id, ServerIdentity, new_id};
 /// the library has, keeps its rows for whatever named them (a listen, a
 /// rating, a playlist entry), and is on no wall, in no search and in no
 /// queue until a file reaches it again. A file that is missing still
-/// reaches what it reached.
+/// reaches what it reached. Each is one lookup by
+/// `assignment_current_appearance`, so a window of rows costs a lookup a
+/// row. Nothing redirects an appearance or a release yet; merging them,
+/// which keeps each file's assignment where it was, must follow redirects
+/// here.
 #[macro_export]
 macro_rules! reached {
     ($ta:literal) => {

@@ -446,7 +446,7 @@ fn an_artist_with_no_files_is_heard_by_their_name_spelled_as_played_most() {
             rig.listener,
             "odile castellan".to_owned(),
             rig.today(),
-            |_, _| Ok(Vec::new()),
+            |_, _| unreachable!("a name page lists no records"),
         )
         .unwrap()
         .unwrap();
@@ -464,9 +464,9 @@ fn an_artist_with_no_files_is_heard_by_their_name_spelled_as_played_most() {
     assert_eq!(album.plays, 3);
     assert!(
         rig.history()
-            .heard_artist_history(rig.listener, "nobody".to_owned(), rig.today(), |_, _| Ok(
-                Vec::new()
-            ))
+            .heard_artist_history(rig.listener, "nobody".to_owned(), rig.today(), |_, _| {
+                unreachable!("an absent artist lists no records")
+            })
             .unwrap()
             .is_none()
     );
@@ -626,7 +626,7 @@ fn of_two_namesakes_neither_takes_a_play_by_name() {
             rig.listener,
             "moss arcade".to_owned(),
             rig.today(),
-            |_, _| Ok(Vec::new()),
+            |_, _| unreachable!("a name page lists no records"),
         )
         .unwrap()
         .unwrap();

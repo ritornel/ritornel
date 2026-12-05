@@ -13,7 +13,10 @@ use ritornel_contract::{
     DismissParams, Dismissed, Id, Receipt, ReceiptStatus, RecordProblem, RecordProblemKind,
     RecordStatus, RpcError,
 };
-use ritornel_engine::{Dismissal, Failing};
+use ritornel_engine::{
+    Dismissal, Failing, dismiss_record, failing_deliveries, failing_jobs, record_dismissal,
+    session_refused,
+};
 use tracing::{info, warn};
 
 use super::{Core, Stores, lock};
@@ -121,7 +124,7 @@ impl Core {
             &mut problems,
             &mut unread,
             RecordProblemKind::ListensUndelivered,
-            server.history().failing_deliveries().map_err(text),
+            failing_deliveries(server).map_err(text),
             false,
         );
         // The account signed in now: its imports and its refusals are the
@@ -137,10 +140,7 @@ impl Core {
             });
         let imports = signed_in.clone().and_then(|account| {
             account.map_or(Ok(None), |(account, _)| {
-                server
-                    .history()
-                    .failing_jobs(crate::lastfm::SYNC_JOB, &account.to_lowercase())
-                    .map_err(text)
+                failing_jobs(server, crate::lastfm::SYNC_JOB, &account.to_lowercase()).map_err(text)
             })
         });
         add(
@@ -154,9 +154,7 @@ impl Core {
             &mut problems,
             &mut unread,
             RecordProblemKind::SignInNeeded,
-            server
-                .history()
-                .session_refused(SERVICE)
+            session_refused(server, SERVICE)
                 .map(|since| {
                     since.map(|since_ms| Failing {
                         since_ms,
@@ -172,9 +170,7 @@ impl Core {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(library) = library.as_ref() {
-            let lost = server
-                .history()
-                .record_dismissal()
+            let lost = record_dismissal(server)
                 .map_err(text)
                 .map(|dismissal| dismissal.map_or(i64::MIN, |held| held.through_revision))
                 .and_then(|after| {
@@ -261,15 +257,15 @@ impl Core {
             .map_err(crate::Error::Library)
             .map_err(super::failed)?;
         if let Some(revision) = revision {
-            stores
-                .server()
-                .history()
-                .dismiss_record(Dismissal {
+            dismiss_record(
+                stores.server(),
+                Dismissal {
                     through_revision: revision,
                     command: params.idempotency_key,
-                })
-                .map_err(crate::Error::Store)
-                .map_err(super::failed)?;
+                },
+            )
+            .map_err(crate::Error::Store)
+            .map_err(super::failed)?;
             info!(
                 revision,
                 "the scrobbles that ended unknown, withdrawn or refused so far are dismissed"

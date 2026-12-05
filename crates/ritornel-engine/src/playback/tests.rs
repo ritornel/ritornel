@@ -1344,7 +1344,11 @@ fn a_send_the_stop_cuts_short_is_left_as_it_was_and_taken_once_by_the_next_run()
         .unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].attempts, 0);
-    assert!(rig.server.history().failing_deliveries().unwrap().is_none());
+    assert!(
+        ritornel_history::failing_deliveries(&rig.server)
+            .unwrap()
+            .is_none()
+    );
 
     let next = rig.deliver();
     assert_eq!((next.delivered.len(), next.duplicates), (1, 1));

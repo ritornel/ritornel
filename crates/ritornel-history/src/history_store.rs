@@ -2311,12 +2311,23 @@ impl crate::History<'_> {
         dry_run: bool,
         receipt: impl FnOnce(Rebuilt) -> String + Send + 'static,
     ) -> Result<String, Error> {
-        self.rebuild_history_by(request, dry_run, PlayRule::CURRENT, receipt)
+        self.rebuild_history_with_rule(request, dry_run, PlayRule::CURRENT, receipt)
     }
 
     /// As [`rebuild_history`](Self::rebuild_history), under `rule`.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn rebuild_history_by(
+        &self,
+        request: WriteRequest,
+        dry_run: bool,
+        rule: PlayRule,
+        receipt: impl FnOnce(Rebuilt) -> String + Send + 'static,
+    ) -> Result<String, Error> {
+        self.rebuild_history_with_rule(request, dry_run, rule, receipt)
+    }
+
+    fn rebuild_history_with_rule(
         &self,
         request: WriteRequest,
         dry_run: bool,

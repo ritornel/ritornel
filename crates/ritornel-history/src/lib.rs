@@ -54,26 +54,6 @@ impl Deref for History<'_> {
     }
 }
 
-/// Borrowed handle attaching server-side record-health operations to a
-/// [`ritornel_store::ServerStore`].
-#[derive(Debug, Clone, Copy)]
-pub struct ServerHistory<'a>(&'a ritornel_store::ServerStore);
-
-impl<'a> ServerHistory<'a> {
-    /// Wraps `store` to access server-side record-health reads and writes.
-    pub fn new(store: &'a ritornel_store::ServerStore) -> Self {
-        Self(store)
-    }
-}
-
-impl Deref for ServerHistory<'_> {
-    type Target = ritornel_store::ServerStore;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, RECHECK_AFTER_MS, SEND_WITHIN_MS,
     Settled,
@@ -97,7 +77,10 @@ pub use import_store::{
     TrackDetail,
 };
 pub use ratings::Said;
-pub use record_health::{Dismissal, Failing, LostScrobbles};
+pub use record_health::{
+    Dismissal, Failing, LostScrobbles, dismiss_record, failing_deliveries, failing_jobs,
+    record_dismissal, session_refused,
+};
 pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
 
 pub(crate) use ritornel_store::{

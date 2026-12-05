@@ -4,6 +4,7 @@
 //! the player could not save at all is known only to the running server.
 //! See "Record health" in docs/internals/server.md.
 
+use ritornel_store::ServerStore;
 use rusqlite::OptionalExtension;
 
 use crate::Error;
@@ -58,146 +59,144 @@ fn count(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
 }
 
-impl crate::ServerHistory<'_> {
-    /// The listens waiting in the outbox that have failed to reach history
-    /// at least once: they are tried again, and are not lost, but are not
-    /// in history yet.
-    pub fn failing_deliveries(&self) -> Result<Option<Failing>, Error> {
-        self.read(|connection| {
-            let (n, since): (i64, Option<i64>) = connection.query_row(
-                "SELECT count(*), min(queued_at_ms) FROM observation_outbox
-                 WHERE next_attempt_at_ms IS NOT NULL AND last_error IS NOT NULL",
+/// The listens waiting in the outbox that have failed to reach history
+/// at least once: they are tried again, and are not lost, but are not
+/// in history yet.
+pub fn failing_deliveries(store: &ServerStore) -> Result<Option<Failing>, Error> {
+    store.read(|connection| {
+        let (n, since): (i64, Option<i64>) = connection.query_row(
+            "SELECT count(*), min(queued_at_ms) FROM observation_outbox
+             WHERE next_attempt_at_ms IS NOT NULL AND last_error IS NOT NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let Some(since_ms) = since else {
+            return Ok(None);
+        };
+        let detail = connection
+            .query_row(
+                "SELECT last_error FROM observation_outbox
+                 WHERE next_attempt_at_ms IS NOT NULL AND last_error IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let Some(since_ms) = since else {
-                return Ok(None);
-            };
-            let detail = connection
-                .query_row(
-                    "SELECT last_error FROM observation_outbox
-                     WHERE next_attempt_at_ms IS NOT NULL AND last_error IS NOT NULL
-                     ORDER BY id DESC LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            Ok(Some(Failing {
-                since_ms,
-                count: count(n),
-                detail,
-            }))
-        })
-    }
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(Some(Failing {
+            since_ms,
+            count: count(n),
+            detail,
+        }))
+    })
+}
 
-    /// The jobs of `kind` for `key`, such as one account's imports, that
-    /// failed since the last that succeeded: none once one succeeds again.
-    pub fn failing_jobs(&self, kind: &str, key: &str) -> Result<Option<Failing>, Error> {
-        let (kind, key) = (kind.to_owned(), key.to_owned());
-        self.read(move |connection| {
-            // In the order the jobs were made, which no clock can change:
-            // one job of a kind and key runs at a time.
-            let (n, since, detail): (i64, Option<i64>, Option<String>) = connection.query_row(
-                "WITH last AS (
-                   SELECT coalesce(max(id), 0) AS id FROM job
-                   WHERE kind = ?1 AND dedupe_key = ?2 AND state = 'succeeded'),
-                 failed AS (
-                   SELECT job.id, finished_at_ms, error FROM job, last
-                   WHERE kind = ?1 AND dedupe_key = ?2 AND state = 'failed' AND job.id > last.id)
-                 SELECT count(*),
-                        (SELECT finished_at_ms FROM failed ORDER BY id LIMIT 1),
-                        (SELECT error FROM failed ORDER BY id DESC LIMIT 1)
-                 FROM failed",
-                [&kind, &key],
+/// The jobs of `kind` for `key`, such as one account's imports, that
+/// failed since the last that succeeded: none once one succeeds again.
+pub fn failing_jobs(store: &ServerStore, kind: &str, key: &str) -> Result<Option<Failing>, Error> {
+    let (kind, key) = (kind.to_owned(), key.to_owned());
+    store.read(move |connection| {
+        // In the order the jobs were made, which no clock can change:
+        // one job of a kind and key runs at a time.
+        let (n, since, detail): (i64, Option<i64>, Option<String>) = connection.query_row(
+            "WITH last AS (
+               SELECT coalesce(max(id), 0) AS id FROM job
+               WHERE kind = ?1 AND dedupe_key = ?2 AND state = 'succeeded'),
+             failed AS (
+               SELECT job.id, finished_at_ms, error FROM job, last
+               WHERE kind = ?1 AND dedupe_key = ?2 AND state = 'failed' AND job.id > last.id)
+             SELECT count(*),
+                    (SELECT finished_at_ms FROM failed ORDER BY id LIMIT 1),
+                    (SELECT error FROM failed ORDER BY id DESC LIMIT 1)
+             FROM failed",
+            [&kind, &key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Failing {
+            since_ms: since.unwrap_or(0),
+            count: count(n),
+            detail: detail.map(|text| serde_json::from_str::<String>(&text).unwrap_or(text)),
+        }))
+    })
+}
+
+/// Since when the service has refused this server's session, while it
+/// does: nothing is scrobbled until a new sign-in.
+pub fn session_refused(store: &ServerStore, service: &str) -> Result<Option<i64>, Error> {
+    let service = service.to_owned();
+    store.read(move |connection| {
+        let refused: Option<(bool, Option<String>, i64)> = connection
+            .query_row(
+                "SELECT s.sign_in_again, t.value_json, s.signed_in_at_ms
+                 FROM service_session s
+                 LEFT JOIN server_setting t ON t.key = s.service || '.refused_at_ms'
+                 WHERE s.service = ?1",
+                [&service],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            if n == 0 {
-                return Ok(None);
-            }
-            Ok(Some(Failing {
-                since_ms: since.unwrap_or(0),
-                count: count(n),
-                detail: detail.map(|text| serde_json::from_str::<String>(&text).unwrap_or(text)),
-            }))
+            )
+            .optional()?;
+        // A refusal recorded before its time was kept, or one older than
+        // the session (a time kept for an earlier one), is said from the
+        // sign-in: the earliest it can have been.
+        Ok(match refused {
+            Some((true, at, signed_in)) => Some(
+                at.and_then(|at| at.parse::<i64>().ok())
+                    .filter(|at| *at >= signed_in)
+                    .unwrap_or(signed_in),
+            ),
+            _ => None,
         })
-    }
+    })
+}
 
-    /// Since when the service has refused this server's session, while it
-    /// does: nothing is scrobbled until a new sign-in.
-    pub fn session_refused(&self, service: &str) -> Result<Option<i64>, Error> {
-        let service = service.to_owned();
-        self.read(move |connection| {
-            let refused: Option<(bool, Option<String>, i64)> = connection
-                .query_row(
-                    "SELECT s.sign_in_again, t.value_json, s.signed_in_at_ms
-                     FROM service_session s
-                     LEFT JOIN server_setting t ON t.key = s.service || '.refused_at_ms'
-                     WHERE s.service = ?1",
-                    [&service],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            // A refusal recorded before its time was kept, or one older than
-            // the session (a time kept for an earlier one), is said from the
-            // sign-in: the earliest it can have been.
-            Ok(match refused {
-                Some((true, at, signed_in)) => Some(
-                    at.and_then(|at| at.parse::<i64>().ok())
-                        .filter(|at| *at >= signed_in)
-                        .unwrap_or(signed_in),
-                ),
-                _ => None,
-            })
-        })
-    }
+/// The last dismissal of the scrobbles that ended unknown,
+/// withdrawn or refused: none that ended by its revision count against the record.
+pub fn record_dismissal(store: &ServerStore) -> Result<Option<Dismissal>, Error> {
+    store.read(|connection| Ok(held_dismissal(connection)?.map(|held| held.dismissal())))
+}
 
-    /// The last dismissal of the scrobbles that ended unknown,
-    /// withdrawn or refused: none that ended by its revision count against the record.
-    pub fn record_dismissal(&self) -> Result<Option<Dismissal>, Error> {
-        self.read(|connection| Ok(held_dismissal(connection)?.map(|held| held.dismissal())))
-    }
-
-    /// Sets aside every scrobble that ended unknown, withdrawn or refused by the
-    /// library revision of `dismissal`, and answers the dismissal in force.
-    /// A command already seen changes nothing, so a client that sends one
-    /// again for want of an answer, however late, hides nothing that ended
-    /// since. A dismissal never moves back.
-    pub fn dismiss_record(&self, dismissal: Dismissal) -> Result<Dismissal, Error> {
-        self.transact(move |transaction, _, _| {
-            let held = held_dismissal(transaction)?;
-            if let Some(held) = &held
-                && (held.command == dismissal.command || held.commands.contains(&dismissal.command))
-            {
-                return Ok(held.dismissal());
-            }
-            // A command not seen before is kept even when it moves nothing,
-            // so that it moves nothing when it is sent again later either.
-            let kept_revision = held.as_ref().map_or(i64::MIN, |held| held.through_revision);
-            let (through_revision, command) = if kept_revision >= dismissal.through_revision {
-                held.as_ref()
-                    .map_or((dismissal.through_revision, dismissal.command), |held| {
-                        (held.through_revision, held.command)
-                    })
-            } else {
-                (dismissal.through_revision, dismissal.command)
-            };
-            let mut commands = held.map(|held| held.commands).unwrap_or_default();
-            commands.push(dismissal.command);
-            let excess = commands.len().saturating_sub(COMMANDS_KEPT);
-            commands.drain(..excess);
-            let kept = Held {
-                through_revision,
-                command,
-                commands,
-            };
-            transaction.execute(
-                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
-                 ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
-                (DISMISSED, serde_json::to_string(&kept)?),
-            )?;
-            Ok(kept.dismissal())
-        })
-    }
+/// Sets aside every scrobble that ended unknown, withdrawn or refused by the
+/// library revision of `dismissal`, and answers the dismissal in force.
+/// A command already seen changes nothing, so a client that sends one
+/// again for want of an answer, however late, hides nothing that ended
+/// since. A dismissal never moves back.
+pub fn dismiss_record(store: &ServerStore, dismissal: Dismissal) -> Result<Dismissal, Error> {
+    store.transact(move |transaction, _, _| {
+        let held = held_dismissal(transaction)?;
+        if let Some(held) = &held
+            && (held.command == dismissal.command || held.commands.contains(&dismissal.command))
+        {
+            return Ok(held.dismissal());
+        }
+        // A command not seen before is kept even when it moves nothing,
+        // so that it moves nothing when it is sent again later either.
+        let kept_revision = held.as_ref().map_or(i64::MIN, |held| held.through_revision);
+        let (through_revision, command) = if kept_revision >= dismissal.through_revision {
+            held.as_ref()
+                .map_or((dismissal.through_revision, dismissal.command), |held| {
+                    (held.through_revision, held.command)
+                })
+        } else {
+            (dismissal.through_revision, dismissal.command)
+        };
+        let mut commands = held.map(|held| held.commands).unwrap_or_default();
+        commands.push(dismissal.command);
+        let excess = commands.len().saturating_sub(COMMANDS_KEPT);
+        commands.drain(..excess);
+        let kept = Held {
+            through_revision,
+            command,
+            commands,
+        };
+        transaction.execute(
+            "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+            (DISMISSED, serde_json::to_string(&kept)?),
+        )?;
+        Ok(kept.dismissal())
+    })
 }
 
 fn held_dismissal(connection: &rusqlite::Connection) -> Result<Option<Held>, Error> {
@@ -355,11 +354,16 @@ mod tests {
     #[test]
     fn imports_fail_from_the_first_failure_after_the_last_success_until_the_next() {
         let store = store();
-        let h = crate::ServerHistory::new(&store);
-        assert_eq!(h.failing_jobs("lastfm.sync", "someone").unwrap(), None);
+        assert_eq!(
+            failing_jobs(&store, "lastfm.sync", "someone").unwrap(),
+            None
+        );
         job(&store, 1, "failed", 1_000, Some("\"long ago\""));
         job(&store, 2, "succeeded", 2_000, None);
-        assert_eq!(h.failing_jobs("lastfm.sync", "someone").unwrap(), None);
+        assert_eq!(
+            failing_jobs(&store, "lastfm.sync", "someone").unwrap(),
+            None
+        );
         job(
             &store,
             3,
@@ -376,7 +380,7 @@ mod tests {
             Some("the service refused the key"),
         );
         assert_eq!(
-            h.failing_jobs("lastfm.sync", "someone").unwrap(),
+            failing_jobs(&store, "lastfm.sync", "someone").unwrap(),
             Some(Failing {
                 since_ms: 3_000,
                 count: 2,
@@ -384,16 +388,18 @@ mod tests {
             })
         );
         // Another kind of job is not an import.
-        assert_eq!(h.failing_jobs("scan", "someone").unwrap(), None);
+        assert_eq!(failing_jobs(&store, "scan", "someone").unwrap(), None);
         job(&store, 6, "succeeded", 5_000, None);
-        assert_eq!(h.failing_jobs("lastfm.sync", "someone").unwrap(), None);
+        assert_eq!(
+            failing_jobs(&store, "lastfm.sync", "someone").unwrap(),
+            None
+        );
     }
 
     #[test]
     fn listens_fail_to_reach_history_while_the_outbox_holds_an_error() {
         let store = store();
-        let h = crate::ServerHistory::new(&store);
-        assert_eq!(h.failing_deliveries().unwrap(), None);
+        assert_eq!(failing_deliveries(&store).unwrap(), None);
         store
             .transact(|transaction, _, _| {
                 transaction.execute_batch(
@@ -423,7 +429,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            h.failing_deliveries().unwrap(),
+            failing_deliveries(&store).unwrap(),
             Some(Failing {
                 since_ms: 700,
                 count: 2,
@@ -435,15 +441,17 @@ mod tests {
     #[test]
     fn imports_are_taken_in_the_order_they_were_made_whatever_the_clock_said() {
         let store = store();
-        let h = crate::ServerHistory::new(&store);
         // The clock went back between a failure and the success after it.
         job(&store, 1, "failed", 5_000, Some("refused"));
         job(&store, 2, "succeeded", 4_000, None);
-        assert_eq!(h.failing_jobs("lastfm.sync", "someone").unwrap(), None);
+        assert_eq!(
+            failing_jobs(&store, "lastfm.sync", "someone").unwrap(),
+            None
+        );
         // A failure in the same millisecond as the success before it.
         job(&store, 3, "failed", 4_000, Some("refused again"));
         assert_eq!(
-            h.failing_jobs("lastfm.sync", "someone")
+            failing_jobs(&store, "lastfm.sync", "someone")
                 .unwrap()
                 .map(|failing| (failing.since_ms, failing.count)),
             Some((4_000, 1))
@@ -453,8 +461,7 @@ mod tests {
     #[test]
     fn a_refused_session_is_said_from_when_it_was_first_refused_until_a_new_sign_in() {
         let store = store();
-        let h = crate::ServerHistory::new(&store);
-        assert_eq!(h.session_refused("lastfm").unwrap(), None);
+        assert_eq!(session_refused(&store, "lastfm").unwrap(), None);
         let save = || {
             store
                 .save_service_session(
@@ -467,89 +474,87 @@ mod tests {
                 .unwrap();
         };
         save();
-        assert_eq!(h.session_refused("lastfm").unwrap(), None);
+        assert_eq!(session_refused(&store, "lastfm").unwrap(), None);
         // A refusal that came late, for a session signed out of since, is
         // not this one's.
         store
             .refuse_service_session("lastfm", "an older key")
             .unwrap();
-        assert_eq!(h.session_refused("lastfm").unwrap(), None);
+        assert_eq!(session_refused(&store, "lastfm").unwrap(), None);
         store.refuse_service_session("lastfm", "invented").unwrap();
         assert_eq!(
-            h.session_refused("lastfm").unwrap(),
+            session_refused(&store, "lastfm").unwrap(),
             Some(1_794_776_400_000)
         );
         // Refused again, it is still since the first time.
         store.refuse_service_session("lastfm", "invented").unwrap();
         assert_eq!(
-            h.session_refused("lastfm").unwrap(),
+            session_refused(&store, "lastfm").unwrap(),
             Some(1_794_776_400_000)
         );
         save();
-        assert_eq!(h.session_refused("lastfm").unwrap(), None);
+        assert_eq!(session_refused(&store, "lastfm").unwrap(), None);
     }
 
     #[test]
     fn one_accounts_imports_are_not_put_right_by_anothers() {
         let store = store();
-        let h = crate::ServerHistory::new(&store);
         account_job(&store, 1, "alice", "failed", 1_000, Some("refused"));
         account_job(&store, 2, "bob", "succeeded", 2_000, None);
         assert_eq!(
-            h.failing_jobs("lastfm.sync", "alice")
+            failing_jobs(&store, "lastfm.sync", "alice")
                 .unwrap()
                 .map(|failing| failing.since_ms),
             Some(1_000)
         );
-        assert_eq!(h.failing_jobs("lastfm.sync", "bob").unwrap(), None);
+        assert_eq!(failing_jobs(&store, "lastfm.sync", "bob").unwrap(), None);
     }
 
     #[test]
     fn a_dismissal_is_kept_never_moves_back_and_is_not_moved_by_its_own_command_again() {
         let store = store();
-        let h = crate::ServerHistory::new(&store);
-        assert_eq!(h.record_dismissal().unwrap(), None);
+        assert_eq!(record_dismissal(&store).unwrap(), None);
         let first = Dismissal {
             through_revision: 10,
             command: crate::Id::from_bytes([1; 16]),
         };
-        assert_eq!(h.dismiss_record(first).unwrap(), first);
+        assert_eq!(dismiss_record(&store, first).unwrap(), first);
         // The same command, sent again when the library has moved on.
         let again = Dismissal {
             through_revision: 20,
             ..first
         };
-        assert_eq!(h.dismiss_record(again).unwrap(), first);
+        assert_eq!(dismiss_record(&store, again).unwrap(), first);
         // Another, through an earlier revision, moves nothing back.
         let earlier = Dismissal {
             through_revision: 5,
             command: crate::Id::from_bytes([2; 16]),
         };
-        assert_eq!(h.dismiss_record(earlier).unwrap(), first);
+        assert_eq!(dismiss_record(&store, earlier).unwrap(), first);
         // Another, through the same revision: it moves nothing, and sent
         // again later it moves nothing either.
         let idle = Dismissal {
             through_revision: 10,
             command: crate::Id::from_bytes([4; 16]),
         };
-        assert_eq!(h.dismiss_record(idle).unwrap(), first);
+        assert_eq!(dismiss_record(&store, idle).unwrap(), first);
         let idle_again = Dismissal {
             through_revision: 25,
             ..idle
         };
-        assert_eq!(h.dismiss_record(idle_again).unwrap(), first);
+        assert_eq!(dismiss_record(&store, idle_again).unwrap(), first);
         let later = Dismissal {
             through_revision: 30,
             command: crate::Id::from_bytes([3; 16]),
         };
-        assert_eq!(h.dismiss_record(later).unwrap(), later);
-        assert_eq!(h.record_dismissal().unwrap(), Some(later));
+        assert_eq!(dismiss_record(&store, later).unwrap(), later);
+        assert_eq!(record_dismissal(&store).unwrap(), Some(later));
         // The first again, long after, as a client that never had its
         // answer might send it: it hides nothing lost since the last.
         let late_retry = Dismissal {
             through_revision: 40,
             ..first
         };
-        assert_eq!(h.dismiss_record(late_retry).unwrap(), later);
+        assert_eq!(dismiss_record(&store, late_retry).unwrap(), later);
     }
 }

@@ -82,11 +82,6 @@ impl ServerStore {
     pub fn close(self) -> Result<(), Error> {
         self.inner.close()
     }
-
-    /// Accesses server-side record-health reads and writes over this store.
-    pub fn history(&self) -> ritornel_history::ServerHistory<'_> {
-        ritornel_history::ServerHistory::new(&self.inner)
-    }
 }
 
 /// An open `library.db`, backed by [`ritornel_store::LibraryStore`] and its
@@ -120,8 +115,8 @@ impl LibraryStore {
         ritornel_history::History::new(&self.inner)
     }
 
-    /// What an artist's page says of `listener`'s history with them, read
-    /// `today`. `None` if the library has no such artist.
+    /// Convenience wrapper over [`ritornel_history::History::artist_history`]
+    /// injecting this crate's `list::album_tiles` lookup.
     pub fn artist_history(
         &self,
         listener: Id,
@@ -132,7 +127,8 @@ impl LibraryStore {
             .artist_history(listener, artist, today, crate::list::album_tiles)
     }
 
-    /// What a page says of `listener`'s history with an artist heard by name.
+    /// Convenience wrapper over [`ritornel_history::History::heard_artist_history`]
+    /// injecting this crate's `list::album_tiles` lookup.
     pub fn heard_artist_history(
         &self,
         listener: Id,

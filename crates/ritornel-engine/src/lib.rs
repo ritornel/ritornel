@@ -111,8 +111,8 @@ pub use ritornel_history::{
     INGEST_METHOD, ImportReport, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LOVES_METHOD,
     ListenRecord, ListenRow, ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations,
     PlayCursor, PlayRow, Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said,
-    SendStamps, ServerHistory, ServiceAccount, Settled, StoredRun, Today, TrackDetail, UNDO_METHOD,
-    ZonePeriodRow,
+    SendStamps, ServiceAccount, Settled, StoredRun, Today, TrackDetail, UNDO_METHOD, ZonePeriodRow,
+    dismiss_record, failing_deliveries, failing_jobs, record_dismissal, session_refused,
 };
 #[cfg(feature = "portable-sync")]
 pub use ritornel_history::{

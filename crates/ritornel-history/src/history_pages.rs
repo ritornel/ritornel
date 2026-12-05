@@ -506,6 +506,10 @@ WHERE pa.heard_album_id = ?2 AND pa.counted = 1 AND pa.listener_id = ?1";
 impl crate::History<'_> {
     /// What an artist's page says of `listener`'s history with them, read
     /// `today`. `None` if the library has no such artist.
+    ///
+    /// `album_tiles` must return one [`Row`] per input release-group key, in
+    /// the exact same order, using [`Row::Gone`] for albums no longer in the
+    /// Albums list; results are paired positionally with the requested keys.
     pub fn artist_history(
         &self,
         listener: Id,
@@ -581,6 +585,10 @@ impl crate::History<'_> {
     /// one a name can be has it (`library_artists`), as a name of theirs
     /// heard is found to be, and otherwise the name's plays. `None` if no
     /// play was heard under it.
+    ///
+    /// `album_tiles` follows the same positional contract as
+    /// [`artist_history`](Self::artist_history): one [`Row`] per input
+    /// release-group key in order, with [`Row::Gone`] for missing albums.
     pub fn heard_artist_history(
         &self,
         listener: Id,
