@@ -248,7 +248,7 @@ fn manifest(
             |row| Ok(json!({ "id": key(row.get(0)?), "name": row.get::<_, String>(1)? })),
         )?,
         "sources": list(
-            "SELECT public_id, kind, name FROM source_instance ORDER BY id",
+            "SELECT public_id, kind, name FROM source WHERE role = 'items' ORDER BY id",
             |row| Ok(json!({ "id": key(row.get(0)?), "kind": row.get::<_, String>(1)?, "name": row.get::<_, String>(2)? })),
         )?,
         // Where each listener was, as they said: what a play with no zone
@@ -311,7 +311,7 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
          JOIN history_endpoint e ON e.id = o.endpoint_id
          JOIN listener l ON l.id = o.listener_id
          LEFT JOIN source_item si ON si.id = o.source_item_id
-         LEFT JOIN source_instance src ON src.id = si.source_instance_id
+         LEFT JOIN source src ON src.id = si.source_instance_id
          LEFT JOIN entity_successor s_bound ON s_bound.entity_id = si.current_recording_id
          LEFT JOIN recording rec ON rec.id = coalesce(s_bound.successor_id, si.current_recording_id)
          LEFT JOIN artist_credit credit ON credit.id = rec.display_artist_credit_id
@@ -694,7 +694,7 @@ fn ratings(connection: &Connection, path: &Path) -> Result<u64, Error> {
          LEFT JOIN recording rec ON rec.id = r.recording_id
          LEFT JOIN artist_credit credit ON credit.id = rec.display_artist_credit_id
          LEFT JOIN source_item si ON si.id = r.source_item_id
-         LEFT JOIN source_instance src ON src.id = si.source_instance_id
+         LEFT JOIN source src ON src.id = si.source_instance_id
          LEFT JOIN history_endpoint e ON e.id = r.endpoint_id
          -- What it is of now: the recording it named, or its item's, as
          -- merges have left it.

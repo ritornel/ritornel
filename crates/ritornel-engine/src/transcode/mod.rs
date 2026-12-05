@@ -343,7 +343,7 @@ impl crate::LibraryStore {
                     },
                 )?;
                 let (row, container): (i64, Option<String>) = db.query_row(
-                    "SELECT si.id, json_extract(sr.payload_json, '$.container')
+                    "SELECT si.id, sr.container
                      FROM source_item si
                      JOIN source_item_revision sr ON sr.source_item_id = si.id
                      WHERE si.public_id = ?1 AND sr.revision_no = ?2",

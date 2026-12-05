@@ -54,8 +54,8 @@ fn v01_library(path: &Path, schema: usize) {
 /// Every row of every table but the ledger, with its row ID where it has
 /// one, as SQL literals: FTS5's own tables included, SQLite's planner
 /// statistics not.
-fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
-    let tables: Vec<(String, bool)> = db
+fn rows(db: &Connection, schema: &Connection, folded: bool) -> BTreeMap<String, Vec<String>> {
+    let tables: Vec<(String, bool)> = schema
         .prepare(
             "SELECT name, wr FROM pragma_table_list
              WHERE schema = 'main' AND type IN ('table', 'shadow')
@@ -69,7 +69,7 @@ fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
     tables
         .into_iter()
         .map(|(table, without_rowid)| {
-            let mut columns: Vec<String> = db
+            let mut columns: Vec<String> = schema
                 .prepare("SELECT 'quote(\"' || name || '\")' FROM pragma_table_info(?1)")
                 .unwrap()
                 .query_map([&table], |row| row.get(0))
@@ -79,9 +79,13 @@ fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
             if !without_rowid {
                 columns.insert(0, "rowid".to_owned());
             }
+            let from = if folded { legacy_rows(&table) } else { None };
+            let from = from
+                .map(|sql| format!("({sql})"))
+                .unwrap_or_else(|| format!("\"{table}\""));
             let rows = db
                 .prepare(&format!(
-                    "SELECT concat_ws(',', {}) FROM \"{table}\" ORDER BY 1",
+                    "SELECT concat_ws(',', {}) FROM {from} ORDER BY 1",
                     columns.join(", ")
                 ))
                 .unwrap()
@@ -92,6 +96,49 @@ fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
             (table, rows)
         })
         .collect()
+}
+
+/// Project the folded rows back into each v0.1 table's original column names.
+fn legacy_rows(table: &str) -> Option<&'static str> {
+    Some(match table {
+        "library_root" => {
+            "SELECT root_key AS rowid, root_key AS id, * FROM source
+             WHERE role = 'root'"
+        }
+        "picture_folder" => {
+            "SELECT picture_key AS rowid, picture_key AS id, * FROM source
+               WHERE role = 'pictures'"
+        }
+        "source_instance" => "SELECT id AS rowid, * FROM source WHERE role = 'items'",
+        "source_item_revision" => {
+            "SELECT id AS rowid, *,
+                CAST(zstd_decompress(payload_zstd) AS TEXT) AS payload_json
+                FROM source_item_revision"
+        }
+        "sidecar" => {
+            "SELECT sidecar_id AS rowid, sidecar_id AS id,
+                CASE WHEN content_zstd IS NOT NULL THEN id END AS current_revision_id, *
+                FROM sidecar WHERE current"
+        }
+        "sidecar_revision" => {
+            "SELECT id AS rowid, content_rev AS rev,
+                zstd_decompress(content_zstd) AS content, * FROM sidecar
+                WHERE content_zstd IS NOT NULL"
+        }
+        "lookup_response" => {
+            "SELECT id AS rowid, *,
+                CAST(zstd_decompress(body_zstd) AS TEXT) AS body FROM lookup_response"
+        }
+        "revision_replay_gain" => {
+            "SELECT revision_id AS rowid, * FROM source_item_facts
+             WHERE gain_read"
+        }
+        "source_item_facts" => {
+            "SELECT revision_id AS rowid, * FROM source_item_facts
+             WHERE extractor_version <> 0"
+        }
+        _ => return None,
+    })
 }
 
 fn one<T: rusqlite::types::FromSql>(db: &Connection, sql: &str) -> T {
@@ -139,7 +186,11 @@ fn schema(db: &Connection) -> Vec<String> {
     let objects: Vec<(String, String, Option<String>)> = db
         .prepare(
             "SELECT type, name, sql FROM sqlite_schema
-             WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement')
+             WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement', 'source',
+               'library_root', 'picture_folder', 'source_instance', 'sidecar', 'sidecar_revision',
+               'lookup_response', 'source_item_revision', 'source_item_facts',
+               'revision_replay_gain', 'asset_location', 'source_item', 'service_account',
+               'artist_picture')
              ORDER BY rowid",
         )
         .unwrap()
@@ -189,6 +240,26 @@ fn matches_in_place(schema: usize) {
     let dir = folder();
     let (source, answer) = (dir.path().join("v01.db"), dir.path().join("answer.db"));
     v01_library(&source, schema);
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "INSERT INTO picture_folder VALUES (1, randomblob(16), 1, 'main', 101, 2);
+         INSERT INTO revision_replay_gain VALUES (1, -2.75, 0.5, NULL, NULL, 2);
+         INSERT INTO picture VALUES (19, randomblob(16), x'1829', 'image/png', 2, 3, 32, 2);
+         INSERT INTO revision_picture VALUES (72, 1, 19, 4, 'folder_image', 'cover.png', NULL, 2);
+         INSERT INTO sidecar VALUES (7, 1, 'disc/rip.log', NULL, 3, 6, NULL, 101, 7);
+         INSERT INTO sidecar_revision VALUES (71, 7, zeroblob(32), x'fffe00', 103, 5);
+         INSERT INTO sidecar_revision VALUES (84, 7, randomblob(32), x'ff0020', 110, 7);
+         UPDATE sidecar SET current_revision_id = 84 WHERE id = 7;
+         INSERT INTO sidecar VALUES (9, 1, 'disc/empty.log', NULL, 0, 8, 9, 102, 7);
+         INSERT INTO lookup_response VALUES
+           (76, 'musicbrainz', 'disc', 'disc-1', '', 200, '  {  }  ', zeroblob(32), 4, 1);
+         INSERT INTO source_item_revision
+            (id, source_item_id, revision_no, payload_hash, payload_json, observed_at_ms, rev)
+         VALUES (99, 1, 2, x'99', '{ \"container\":\"ogg\", \"audio\":{\"opus_output_gain_q8\":-64},
+                   \"error\":{\"kind\":\"io\", \"message\":\"read error\"}}', 5, 2);",
+    )
+    .unwrap();
+    drop(db);
     std::fs::copy(&source, &answer).unwrap();
     let mut answer = Connection::open(&answer).unwrap();
     in_place(&mut answer, IN_PLACE.len()).unwrap();
@@ -211,8 +282,15 @@ fn matches_in_place(schema: usize) {
            (3, 10, 13, 'scrobble_text', 0, 0, 0, 3);",
         )
         .unwrap();
-    let expected = rows(&answer);
-    assert_eq!(rows(&imported), expected);
+    ritornel_store::cold::register(&imported).unwrap();
+    assert_eq!(
+        rows(&imported, &answer, true),
+        rows(&answer, &answer, false)
+    );
+    assert_eq!(one::<String>(&imported,
+        "SELECT concat_ws('|', container, scan_error_kind, scan_error_message, opus_output_gain_q8)
+         FROM source_item_revision WHERE id = 99"), "ogg|io|read error|-64");
+    let expected = rows(&imported, &imported, false);
     let counted: BTreeMap<String, usize> = copied
         .tables
         .into_iter()

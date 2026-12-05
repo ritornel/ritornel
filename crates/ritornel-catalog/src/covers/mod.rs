@@ -525,7 +525,7 @@ impl Catalog {
                 "SELECT f.name, ap.path, p.content_hash
                  FROM picture p
                  JOIN artist_picture ap ON ap.picture_id = p.id
-                 JOIN picture_folder f ON f.id = ap.folder_id
+                 JOIN source f ON f.picture_key = ap.folder_id
                  WHERE p.public_id = ?1
                  ORDER BY ap.id
                  LIMIT 8",
@@ -545,8 +545,8 @@ impl Catalog {
                  JOIN revision_picture rp ON rp.picture_id = p.id
                  JOIN source_item_revision sr ON sr.id = rp.revision_id
                  JOIN source_item si ON si.current_revision_id = sr.id AND si.id = sr.source_item_id
-                 JOIN source_instance src ON src.id = si.source_instance_id
-                 JOIN library_root lr ON lr.id = src.root_id
+                 JOIN source src ON src.id = si.source_instance_id
+                 JOIN source lr ON lr.root_key = src.root_id
                  WHERE p.public_id = ?1
                    AND si.retired_at_ms IS NULL
                    AND si.missing_since_ms IS NULL

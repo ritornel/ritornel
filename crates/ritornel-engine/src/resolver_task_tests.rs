@@ -387,22 +387,20 @@ fn seed_disc_replies_for_invented(store: &crate::LibraryStore, pairs: usize) {
                 let rel_path = format!("{folder}/rip.log");
                 conn.execute(
                     "INSERT INTO sidecar
-                       (source_instance_id, rel_path, size_bytes, mtime_ms,
-                        first_seen_at_ms, rev)
-                     VALUES (?1, ?2, ?3, 1000, 1000, ?4)",
-                    rusqlite::params![src, rel_path, bytes.len() as i64, rev],
-                )?;
-                let sidecar_id = conn.last_insert_rowid();
-                conn.execute(
-                    "INSERT INTO sidecar_revision
-                       (sidecar_id, content_hash, content, observed_at_ms, rev)
-                     VALUES (?1, ?2, ?3, 1000, ?4)",
-                    rusqlite::params![sidecar_id, hash.as_bytes().as_slice(), bytes, rev],
-                )?;
-                let srev_id = conn.last_insert_rowid();
-                conn.execute(
-                    "UPDATE sidecar SET current_revision_id = ?1 WHERE id = ?2",
-                    rusqlite::params![srev_id, sidecar_id],
+                       (source_instance_id, rel_path, size_bytes, mtime_ms, first_seen_at_ms, rev,
+                        sidecar_id, current, content_hash, content_zstd, observed_at_ms,
+                        content_rev)
+                     VALUES (?1, ?2, ?3, 1000, 1000, ?4,
+                             (SELECT coalesce(max(sidecar_id), 0) + 1 FROM sidecar),
+                             1, ?5, zstd_compress(?6), 1000, ?4)",
+                    (
+                        src,
+                        rel_path,
+                        bytes.len() as i64,
+                        rev,
+                        hash.as_bytes(),
+                        bytes,
+                    ),
                 )?;
             }
             write.advance_catalog_revision();
@@ -657,7 +655,7 @@ fn concurrent_decline_during_projection_is_not_skipped() {
         .read(|conn| {
             let mut rows = conn.prepare(
                 "SELECT si.id FROM source_item si
-             JOIN source_instance src ON src.id = si.source_instance_id
+             JOIN source src ON src.id = si.source_instance_id
              WHERE src.name = ?1 AND si.provider_key = ?2 AND si.retired_at_ms IS NULL",
             )?;
             Ok(detail

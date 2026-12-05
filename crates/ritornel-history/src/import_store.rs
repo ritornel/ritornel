@@ -1021,7 +1021,7 @@ impl crate::History<'_> {
                 )?;
                 let endpoint = connection.last_insert_rowid();
                 connection.execute(
-                    "INSERT INTO source_instance (public_id, kind, name, created_at_ms, rev)
+                    "INSERT INTO source (public_id, kind, name, created_at_ms, rev)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     (
                         write.new_id()?.as_bytes(),

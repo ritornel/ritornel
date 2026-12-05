@@ -83,7 +83,7 @@ define_keys!(
     EndpointTag => EndpointKey,
     /// Opaque key for a `listener`.
     ListenerTag => ListenerKey,
-    /// Opaque key for a `sidecar_revision`.
+    /// Opaque key for one version of a `sidecar`.
     SidecarRevisionTag => SidecarRevisionKey,
     /// Opaque key for a `lookup_response`.
     LookupReplyTag => LookupReplyKey,

@@ -366,9 +366,9 @@ impl Catalog {
         self.read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT f.name, s.public_id,
-                        (SELECT count(*) FROM artist_picture p WHERE p.folder_id = f.id)
-                 FROM picture_folder f JOIN server s ON s.id = f.server_id
-                 ORDER BY f.id",
+                        (SELECT count(*) FROM artist_picture p WHERE p.folder_id = f.picture_key)
+                 FROM source f JOIN server s ON s.id = f.server_id
+                 WHERE f.role = 'pictures' ORDER BY f.picture_key",
             )?;
             let folders = statement
                 .query_map([], |row| {
@@ -422,8 +422,8 @@ impl Catalog {
         let hub = self.hub();
         self.read(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT f.name FROM picture_folder f JOIN server s ON s.id = f.server_id
-                 WHERE s.public_id = ?1 ORDER BY f.id",
+                "SELECT f.name FROM source f JOIN server s ON s.id = f.server_id
+                 WHERE f.role = 'pictures' AND s.public_id = ?1 ORDER BY f.picture_key",
             )?;
             let rows = statement.query_map([hub.as_bytes()], |row| row.get(0))?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -565,8 +565,9 @@ impl Catalog {
             let mut changed = false;
             let folder_id: i64 = match connection
                 .query_row(
-                    "SELECT f.id FROM picture_folder f JOIN server s ON s.id = f.server_id
-                     WHERE s.public_id = ?1 AND f.name = ?2",
+                    "SELECT f.picture_key FROM source f
+                     JOIN server s ON s.id = f.server_id
+                     WHERE f.role = 'pictures' AND s.public_id = ?1 AND f.name = ?2",
                     (hub.as_bytes(), &name),
                     |row| row.get(0),
                 )
@@ -574,13 +575,16 @@ impl Catalog {
             {
                 Some(id) => id,
                 None => {
-                    connection.execute(
-                        "INSERT INTO picture_folder (public_id, server_id, name, created_at_ms, rev)
-                         VALUES (?1, (SELECT id FROM server WHERE public_id = ?2), ?3, ?4, ?5)",
-                        (write.new_id()?.as_bytes(), hub.as_bytes(), &name, write.now_ms(), rev),
-                    )?;
                     changed = true;
-                    connection.last_insert_rowid()
+                    connection.query_row(
+                        "INSERT INTO source
+                           (picture_key, public_id, server_id, name, kind, created_at_ms, rev)
+                         SELECT coalesce(max(picture_key), 0) + 1, ?1,
+                                (SELECT id FROM server WHERE public_id = ?2), ?3, 'pictures', ?4, ?5
+                         FROM source RETURNING picture_key",
+                        (write.new_id()?.as_bytes(), hub.as_bytes(), &name, write.now_ms(), rev),
+                        |row| row.get(0),
+                    )?
                 }
             };
             let mut kept = held;
