@@ -4,6 +4,7 @@
 use ritornel_contract::{
     AlbumRef, FILTER_VERSION, Filter, ListKind, Predicate, Query, Row, Sort, SortKey,
 };
+use ritornel_domain::normalize::fold;
 
 use crate::invent::testing::{Library, library};
 use crate::list::fold;
@@ -1012,7 +1013,7 @@ fn indexed_search_files_a_song_by_its_display_title() {
         let ids = statement.query_map([], |row| row.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
         for (key, title) in ids.into_iter().zip(["Å Harbor Frost", "The Harbor Dusk"]) {
             db.execute("UPDATE track_appearance SET display_title = ?1 WHERE id = ?2", (title, key))?;
-            db.execute("UPDATE search_text SET title = ?1 WHERE rowid = ?2", (fold::fold(title), key))?;
+            db.execute("UPDATE search_text SET title = ?1 WHERE rowid = ?2", (fold(title), key))?;
         }
         Ok(String::new())
     }).unwrap();

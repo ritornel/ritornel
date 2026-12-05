@@ -49,8 +49,10 @@ pub struct PicturesImported {
     pub ambiguous: u64,
 }
 
-/// The most a manifest may be. The real ones are a few kilobytes.
-pub const MANIFEST_CAP: u64 = 1 << 20;
+test_helper! {
+    /// The most a manifest may be. The real ones are a few kilobytes.
+    const MANIFEST_CAP: u64 = 1 << 20;
+}
 /// The most the index may be. The real one is a few hundred kilobytes.
 const INDEX_CAP: u64 = 16 << 20;
 /// The most a portrait may be, imported or served.

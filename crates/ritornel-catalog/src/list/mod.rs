@@ -21,7 +21,10 @@
 pub(crate) use ritornel_store::{REACHED_RELEASE_R, reached, reached_release};
 
 mod discography;
+#[cfg(feature = "test-helpers")]
 pub mod fold;
+#[cfg(not(feature = "test-helpers"))]
+pub(crate) mod fold;
 mod narrow;
 mod open;
 #[cfg(feature = "test-helpers")]

@@ -334,9 +334,11 @@ impl<'a> Recorder<'a> {
     }
 }
 
-/// The versions the library's bindings were made by, kept as a setting that
-/// follows the library.
-pub const VERSIONS_SETTING: &str = "identity.versions";
+test_helper! {
+    /// The versions the library's bindings were made by, kept as a setting that
+    /// follows the library.
+    const VERSIONS_SETTING: &str = "identity.versions";
+}
 
 impl Catalog {
     /// Adds a source: a named master root on this server and the folder
