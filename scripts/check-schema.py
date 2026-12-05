@@ -18,11 +18,25 @@ import guardrails_lib as gl
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Legacy v0.1 SQL JSON queries retired during the v0.2 storage rewrite.
-# `crates/ritornel-history/` is temporarily allowlisted while existing
-# scrobble-delivery json_extract queries move cleanly out of ritornel-engine
-# (removed in #473).
-LEGACY_SQL_JSON_DIRS = ("crates/ritornel-engine/", "crates/ritornel-history/")
+# Legacy v0.1 SQL JSON queries retired during the v0.2 storage rewrite, and the
+# two frozen in-place migrations, which `ritornel-migrate` runs only on a copy of
+# a v0.1 library, that read JSON in SQL. `crates/ritornel-history/` is temporarily
+# allowlisted while existing scrobble-delivery json_extract queries move cleanly
+# out of ritornel-engine (removed in #473).
+LEGACY_SQL_JSON_PATHS = (
+    "crates/ritornel-engine/",
+    "crates/ritornel-history/",
+    "crates/ritornel-migrate/migrations/library/0005_artist_keys.sql",
+    "crates/ritornel-migrate/migrations/library/0015_member_anchored_identity_and_curation_decision.sql",
+)
+
+
+def legacy(rel: str) -> bool:
+    """An entry ending in `/` exempts the folder; any other, that file alone."""
+    return any(
+        rel.startswith(path) if path.endswith("/") else rel == path for path in LEGACY_SQL_JSON_PATHS
+    )
+
 
 # Require uppercase SQL keywords (or paired SELECT...FROM / UPDATE...SET) so
 # ordinary UI/log copy like "Select a folder -> Library" never false-positives.
@@ -294,7 +308,7 @@ def main() -> None:
         if "target" in p.parts:
             continue
         rel = p.relative_to(root).as_posix()
-        if any(rel.startswith(prefix) for prefix in LEGACY_SQL_JSON_DIRS):
+        if legacy(rel):
             continue
         check_sql_fragment(p.read_text(encoding="utf-8"), rel, errors, check_single_arrow=True)
 
@@ -303,7 +317,7 @@ def main() -> None:
             continue
         rel = p.relative_to(root)
         posix = rel.as_posix()
-        if any(posix.startswith(prefix) for prefix in LEGACY_SQL_JSON_DIRS):
+        if legacy(posix):
             continue
         if gl.is_excluded_test_file(rel):
             continue

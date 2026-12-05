@@ -992,7 +992,7 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
     use std::sync::Arc;
 
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("legacy-invent.db");
+    let v01 = dir.path().join("v01-library.db");
     let server_id = Id::new_v7(1_000, [0x41; 10]);
     let library_id = Id::new_v7(1_000, [0x42; 10]);
 
@@ -1000,15 +1000,10 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
     // payload shape (tags as JSON object + cover item `{"invented":true}`) and
     // zero legacy claim rows.
     {
-        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut conn = rusqlite::Connection::open(&v01).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        ritornel_store::migrate::run(
-            &mut conn,
-            &ritornel_store::migrate::LIBRARY[..15],
-            &crate::SystemClock,
-        )
-        .unwrap();
+        crate::testing::in_place(&mut conn, 15);
         conn.execute(
             "INSERT INTO library_revision (rev, method, committed_at_ms)
              VALUES (1, 'library.create', 1000)",
@@ -1179,8 +1174,9 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
         }
     }
 
-    // Open upgrades 15 -> 16; startup unbounded catch-up must hydrate legacy
-    // payloads without failing and keep the catalog intact.
+    // The import brings it through 16; startup unbounded catch-up must
+    // hydrate legacy payloads without failing and keep the catalog intact.
+    let db_path = crate::testing::import(&v01);
     let store = crate::LibraryStore::open(
         &db_path,
         server_id,

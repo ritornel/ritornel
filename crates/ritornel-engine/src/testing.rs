@@ -134,15 +134,17 @@ pub(crate) fn hi_res_wav(rate: u32, frames: u32) -> Vec<u8> {
 /// Makes `connection`, an empty database, the saved library at schema 9,
 /// with rows in every table that records who said them.
 pub(crate) fn library_at_schema_nine(connection: &mut rusqlite::Connection) {
-    use crate::migrate::{LIBRARY, run};
-    let clock = FixedClock::at(1_794_780_000_000);
-    run(connection, &LIBRARY[..2], &clock).unwrap();
+    in_place(connection, 2);
     connection
-        .execute_batch(include_str!("../saved/library/0002.sql"))
+        .execute_batch(include_str!(
+            "../../ritornel-migrate/tests/fixtures/library/0002.sql"
+        ))
         .unwrap();
-    run(connection, &LIBRARY[..9], &clock).unwrap();
+    in_place(connection, 9);
     connection
-        .execute_batch(include_str!("../saved/library/0009.sql"))
+        .execute_batch(include_str!(
+            "../../ritornel-migrate/tests/fixtures/library/0009.sql"
+        ))
         .unwrap();
 }
 
@@ -150,14 +152,11 @@ pub(crate) fn library_at_schema_nine(connection: &mut rusqlite::Connection) {
 /// with a listen heard at each of two servers' players.
 pub(crate) fn library_at_schema_ten(connection: &mut rusqlite::Connection) {
     library_at_schema_nine(connection);
-    crate::migrate::run(
-        connection,
-        &crate::migrate::LIBRARY[..10],
-        &FixedClock::at(1_794_780_000_000),
-    )
-    .unwrap();
+    in_place(connection, 10);
     connection
-        .execute_batch(include_str!("../saved/library/0010.sql"))
+        .execute_batch(include_str!(
+            "../../ritornel-migrate/tests/fixtures/library/0010.sql"
+        ))
         .unwrap();
 }
 
@@ -165,14 +164,11 @@ pub(crate) fn library_at_schema_ten(connection: &mut rusqlite::Connection) {
 /// with files scanned before their ReplayGain was kept.
 pub(crate) fn library_at_schema_eleven(connection: &mut rusqlite::Connection) {
     library_at_schema_ten(connection);
-    crate::migrate::run(
-        connection,
-        &crate::migrate::LIBRARY[..11],
-        &FixedClock::at(1_794_780_000_000),
-    )
-    .unwrap();
+    in_place(connection, 11);
     connection
-        .execute_batch(include_str!("../saved/library/0011.sql"))
+        .execute_batch(include_str!(
+            "../../ritornel-migrate/tests/fixtures/library/0011.sql"
+        ))
         .unwrap();
 }
 
@@ -180,13 +176,35 @@ pub(crate) fn library_at_schema_eleven(connection: &mut rusqlite::Connection) {
 /// with a portable sync player, unmanaged row, run, action, and device log.
 pub(crate) fn library_at_schema_twelve(connection: &mut rusqlite::Connection) {
     library_at_schema_eleven(connection);
-    crate::migrate::run(
-        connection,
-        &crate::migrate::LIBRARY[..12],
-        &FixedClock::at(1_794_780_000_000),
-    )
-    .unwrap();
+    in_place(connection, 12);
     connection
-        .execute_batch(include_str!("../saved/library/0012.sql"))
+        .execute_batch(include_str!(
+            "../../ritornel-migrate/tests/fixtures/library/0012.sql"
+        ))
         .unwrap();
+}
+
+/// Brings `connection` through the first `upto` of the migrations a library
+/// had before `v0.2`.
+pub(crate) fn in_place(connection: &mut rusqlite::Connection, upto: usize) {
+    ritornel_migrate::library_db::in_place(connection, upto).unwrap();
+}
+
+/// The `library.db` in `dir` that the cutover imports from the `v0.1`
+/// library `build` makes in an empty database beside it.
+pub(crate) fn imported(
+    dir: &std::path::Path,
+    build: impl FnOnce(&mut rusqlite::Connection),
+) -> std::path::PathBuf {
+    let v01 = dir.join("v01-library.db");
+    build(&mut rusqlite::Connection::open(&v01).unwrap());
+    import(&v01)
+}
+
+/// The `library.db` beside the `v0.1` library at `v01` that the cutover
+/// imports from it.
+pub(crate) fn import(v01: &std::path::Path) -> std::path::PathBuf {
+    let library = v01.with_file_name("library.db");
+    ritornel_migrate::library_db::import(v01, &library).unwrap();
+    library
 }

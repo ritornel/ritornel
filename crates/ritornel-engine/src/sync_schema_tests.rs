@@ -2,20 +2,14 @@
 
 use rusqlite::{Connection, Error};
 
-use crate::testing::FixedClock;
+use crate::testing::{FixedClock, Scratch};
 
-/// A library with a ready player in its first epoch, an open run of it and
-/// one file on it.
-fn library() -> Connection {
-    let mut db = Connection::open_in_memory().unwrap();
-    crate::testing::library_at_schema_eleven(&mut db);
-    let applied = crate::migrate::run(
-        &mut db,
-        crate::migrate::LIBRARY,
-        &FixedClock::at(1_794_790_000_000),
-    )
-    .unwrap();
-    assert_eq!(applied.applied, crate::migrate::LIBRARY.len() - 11);
+/// A library imported from schema 11, with a ready player in its first
+/// epoch, an open run of it and one file on it.
+fn library() -> (Scratch, Connection) {
+    let scratch = Scratch::new();
+    let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_eleven);
+    let db = Connection::open(path).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db.execute_batch(
         "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
@@ -39,7 +33,7 @@ fn library() -> Connection {
                  zeroblob(32), 9, zeroblob(32), zeroblob(32), 3, 8);",
     )
     .unwrap();
-    db
+    (scratch, db)
 }
 
 fn refused(db: &Connection, sql: &str) {
@@ -57,7 +51,7 @@ fn refused(db: &Connection, sql: &str) {
 
 #[test]
 fn a_target_has_one_open_epoch_and_one_open_run() {
-    let db = library();
+    let (_scratch, db) = library();
     refused(
         &db,
         "INSERT INTO sync_target_epoch (target_id, number, root_pid, started_at_ms, rev)
@@ -84,7 +78,7 @@ fn a_target_has_one_open_epoch_and_one_open_run() {
 
 #[test]
 fn nothing_is_asked_of_a_device_before_what_it_may_destroy_and_must_leave_is_written() {
-    let db = library();
+    let (_scratch, db) = library();
     // The file it makes: the track, its master and what it is told by.
     const MADE: &str = "(SELECT id FROM track_appearance LIMIT 1), 1, 1, zeroblob(32)";
     let action = |kind: &str, state: &str, old: bool, new: bool, made: &str| {
@@ -168,7 +162,7 @@ fn nothing_is_asked_of_a_device_before_what_it_may_destroy_and_must_leave_is_wri
 
 #[test]
 fn a_file_on_a_device_is_kept_and_changes_only_by_ending_once() {
-    let db = library();
+    let (_scratch, db) = library();
     for sql in [
         "DELETE FROM sync_object",
         "UPDATE sync_object SET size_bytes = 10",
@@ -201,7 +195,7 @@ fn a_file_on_a_device_is_kept_and_changes_only_by_ending_once() {
 
 #[test]
 fn a_policy_fits_the_kind_of_target_it_is_of() {
-    let db = library();
+    let (_scratch, db) = library();
     for sql in [
         // A player is removable, and has no purpose and no cap.
         "UPDATE sync_target SET removable = 0, on_connect = NULL, on_library_change = 'sync'",
@@ -296,7 +290,7 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
         &["mp3", "opus", "flac"],
     );
 
-    let db = library();
+    let (_scratch, db) = library();
     open_vocabulary(
         &db,
         "INSERT INTO sync_action
@@ -339,7 +333,7 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
 
 #[test]
 fn a_word_yet_to_come_leaves_what_is_held_of_the_others_in_force() {
-    let db = library();
+    let (_scratch, db) = library();
     let later = "UPDATE sync_target SET kind = 'later', removable = 0, on_connect = NULL,
                         on_library_change = 'sync', folder_purpose = 'phone', limit_bytes = 1000";
     db.execute_batch(later).unwrap();
@@ -385,7 +379,7 @@ fn a_word_yet_to_come_leaves_what_is_held_of_the_others_in_force() {
 
 #[test]
 fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
-    let db = library();
+    let (_scratch, db) = library();
     let change = "UPDATE history_endpoint SET kind = 'service' WHERE id = 90";
     // A target names it.
     refused(&db, change);
@@ -411,7 +405,7 @@ fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
 
 #[test]
 fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind() {
-    let db = library();
+    let (_scratch, db) = library();
     let read = |endpoint: i64, clock: &str| {
         format!(
             "INSERT INTO device_log_read
@@ -491,7 +485,7 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
 
 #[test]
 fn library_device_skip_choice_and_last_observed_enforce_schema_invariants() {
-    let db = library();
+    let (_scratch, db) = library();
 
     // Composite FK rejects a skip choice referencing another target's sync_object.
     db.execute_batch(
@@ -560,15 +554,9 @@ fn library_device_skip_choice_and_last_observed_enforce_schema_invariants() {
 
 #[test]
 fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_counter_rules() {
-    let mut db = Connection::open_in_memory().unwrap();
-    crate::testing::library_at_schema_twelve(&mut db);
-    let applied = crate::migrate::run(
-        &mut db,
-        crate::migrate::LIBRARY,
-        &FixedClock::at(1_794_790_000_000),
-    )
-    .unwrap();
-    assert_eq!(applied.applied, crate::migrate::LIBRARY.len() - 12);
+    let scratch = Scratch::new();
+    let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_twelve);
+    let db = Connection::open(path).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
 
     // Existing v12 sync_unmanaged row was preserved with object_key = display_path = path.

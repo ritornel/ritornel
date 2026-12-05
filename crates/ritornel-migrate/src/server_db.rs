@@ -13,11 +13,10 @@
 use std::path::Path;
 
 use ritornel_store::{Id, SystemClock, migrate};
-use rusqlite::ErrorCode;
 use rusqlite::types::{FromSql, Value};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Transaction, params_from_iter};
 
-use crate::{Error, Ledger, write_new};
+use crate::{Error, Ledger, Source, first_read, intact, linked, read_only, refused, write_new};
 
 /// The migrations of `v0.1`'s `server.db`, as shipped: name and SHA-256.
 /// Only a database that has every one, and no other, is imported.
@@ -315,7 +314,7 @@ const COUNTED: &[(&str, Option<&str>, &str)] = &[
     ),
     (
         "sync_eject",
-        Some("library.db device.ejected_at_ms"),
+        Some("library.db sync_target.ejected_at_ms"),
         "SELECT count(*) FROM sync_eject",
     ),
     (
@@ -361,7 +360,7 @@ pub struct Ejection {
 /// one that can be imported whole.
 #[derive(Debug)]
 pub struct V01Server {
-    connection: Connection,
+    pub(crate) connection: Source,
 }
 
 impl V01Server {
@@ -373,65 +372,21 @@ impl V01Server {
     /// pair up.
     ///
     /// A server that stopped cleanly left no `-wal` or `-journal` file
-    /// beside its database. Then the file is read as it is, and nothing is
-    /// made beside it, so it may be on read-only media. Otherwise SQLite
-    /// reads the commits in the `-wal` file as well, which takes a folder it
-    /// can write to, and refuses a journal of a write that never finished.
+    /// beside its database. Then the file is read as it is, so it may be on
+    /// read-only media. Otherwise it is read, with the commits in its `-wal`
+    /// file, from a private copy, and a journal of a write that never
+    /// finished is refused. Nothing is ever made beside it.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let cannot = |error: String| refused(format!("{}: {error}", path.display()));
-        // SQLite looks for these beside the file a link leads to, or, on
-        // some systems, beside the link.
-        let real = std::fs::canonicalize(path).map_err(|error| cannot(error.to_string()))?;
-        let settled = [path, real.as_path()].into_iter().all(|file| {
-            ["-wal", "-journal"].into_iter().all(|suffix| {
-                let mut sidecar = file.as_os_str().to_owned();
-                sidecar.push(suffix);
-                // Only a sidecar known to be absent lets the file be read as it is.
-                matches!(Path::new(&sidecar).symlink_metadata(),
-                         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-            })
-        });
-        // SQLite reads a name that starts `file:` as a URI.
-        let path = if path.is_relative() {
-            Path::new(".").join(path)
-        } else {
-            path.to_owned()
-        };
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let opened = match path.to_str() {
-            Some(name) if settled => {
-                Connection::open_with_flags(immutable(name), flags | OpenFlags::SQLITE_OPEN_URI)
-            }
-            _ => Connection::open_with_flags(&path, flags),
-        };
-        let connection = opened.map_err(|error| cannot(error.to_string()))?;
+        let connection = read_only(path)?;
         // Every read sees the one snapshot the first read takes.
         connection.execute_batch("BEGIN")?;
         let source = Self { connection };
-        // SQLite says these at the first read, in its own words.
-        source.check().map_err(|error| match error {
-            Error::Sqlite(sqlite) => match sqlite.sqlite_error_code() {
-                Some(ErrorCode::NotADatabase) => cannot("this is not a SQLite database".into()),
-                Some(ErrorCode::DatabaseCorrupt) => {
-                    refused(format!("the database is damaged: {sqlite}"))
-                }
-                Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen) => cannot(
-                    "a write that never finished, or a WAL file SQLite cannot read here, lies \
-                     beside it. Start the v0.1 server and stop it, then import again"
-                        .into(),
-                ),
-                _ => Error::Sqlite(sqlite),
-            },
-            other => other,
-        })?;
+        source.check().map_err(|error| first_read(path, error))?;
         Ok(source)
     }
 
     fn check(&self) -> Result<(), Error> {
-        let integrity: String = self.scalar("PRAGMA integrity_check")?;
-        if integrity != "ok" {
-            return Err(refused(format!("the database is damaged: {integrity}")));
-        }
+        intact(&self.connection)?;
         let mut statement = self
             .connection
             .prepare(
@@ -457,17 +412,7 @@ impl V01Server {
                 V01_MIGRATIONS.len()
             )));
         }
-        if let Some(table) = self
-            .connection
-            .query_row("PRAGMA foreign_key_check", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?
-        {
-            return Err(refused(format!(
-                "the database is damaged: a row of {table} refers to a row that is gone"
-            )));
-        }
+        linked(&self.connection, "the database is damaged: ")?;
         // SQLite's planner statistics, which ANALYZE makes, are not data.
         let mut statement = self.connection.prepare(
             "SELECT name FROM sqlite_schema
@@ -584,34 +529,37 @@ impl V01Server {
     /// [`skip_choices`](Self::skip_choices) and [`ejections`](Self::ejections).
     /// It fails, writing nothing, if any row of `v0.1` is not accounted for.
     pub fn import(&self, destination: &Path) -> Result<Ledger, Error> {
-        write_new(destination, |connection| {
-            migrate::run(connection, migrate::SERVER, &SystemClock)?;
-            connection.pragma_update(None, "foreign_keys", true)?;
-            let transaction = connection.transaction()?;
-            let mut ledger = Ledger::default();
-            for copy in COPIES {
-                ledger.push(copy.from, self.copy(&transaction, copy)?, Some(copy.into));
+        write_new(destination, |connection| self.fill(connection))
+    }
+
+    /// [`import`](Self::import)s into `connection`, a new database.
+    pub(crate) fn fill(&self, connection: &mut Connection) -> Result<Ledger, Error> {
+        migrate::run(connection, migrate::SERVER, &SystemClock)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let transaction = connection.transaction()?;
+        let mut ledger = Ledger::default();
+        for copy in COPIES {
+            ledger.push(copy.from, self.copy(&transaction, copy)?, Some(copy.into));
+        }
+        for &(from, into, count) in COUNTED {
+            ledger.push(from, self.scalar(count)?, into);
+        }
+        for table in V01_TABLES {
+            let rows: i64 = self.scalar(&format!("SELECT count(*) FROM {table}"))?;
+            let accounted: i64 = ledger
+                .lines
+                .iter()
+                .filter(|line| line.from == table)
+                .map(|line| line.rows)
+                .sum();
+            if rows != accounted {
+                return Err(refused(format!(
+                    "{table} has {rows} rows, and {accounted} were accounted for"
+                )));
             }
-            for &(from, into, count) in COUNTED {
-                ledger.push(from, self.scalar(count)?, into);
-            }
-            for table in V01_TABLES {
-                let rows: i64 = self.scalar(&format!("SELECT count(*) FROM {table}"))?;
-                let accounted: i64 = ledger
-                    .lines
-                    .iter()
-                    .filter(|line| line.from == table)
-                    .map(|line| line.rows)
-                    .sum();
-                if rows != accounted {
-                    return Err(refused(format!(
-                        "{table} has {rows} rows, and {accounted} were accounted for"
-                    )));
-                }
-            }
-            transaction.commit()?;
-            Ok(ledger)
-        })
+        }
+        transaction.commit()?;
+        Ok(ledger)
     }
 
     fn copy(&self, transaction: &Transaction<'_>, copy: &Copy) -> Result<i64, Error> {
@@ -674,35 +622,9 @@ pub fn import_satellite(source: &V01Server, destination: &Path) -> Result<Ledger
     source.import(destination)
 }
 
-/// The SQLite URI that opens the file at `path` as immutable: read as it is,
-/// with no lock taken and no file made beside it.
-fn immutable(path: &str) -> String {
-    // An absolute path takes an empty authority, so one that starts `//`
-    // is not read as a host.
-    let mut uri = String::from(if path.starts_with('/') {
-        "file://"
-    } else {
-        "file:"
-    });
-    for c in path.chars() {
-        match c {
-            '%' => uri.push_str("%25"),
-            '?' => uri.push_str("%3f"),
-            '#' => uri.push_str("%23"),
-            c => uri.push(c),
-        }
-    }
-    uri.push_str("?immutable=1");
-    uri
-}
-
 fn unnamed(key: &str) -> Error {
     refused(format!(
         "the setting {key} names no command, and v0.2 does not start with it: the database is \
          damaged"
     ))
-}
-
-fn refused(why: impl Into<String>) -> Error {
-    Error::Refused(why.into())
 }

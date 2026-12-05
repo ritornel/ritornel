@@ -2241,31 +2241,6 @@ mod tests {
     }
 
     #[test]
-    fn opening_schema_one_reindexes_existing_songs_before_the_first_search() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = library_db(&dir);
-        let mut db = Connection::open(&path).unwrap();
-        migrate::run(&mut db, &migrate::LIBRARY[..1], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../../ritornel-engine/saved/library/0001.sql"))
-            .unwrap();
-        drop(db);
-
-        let store = open_on_disk(&path, id(0x11)).unwrap();
-        for query in ["title:quael", "artist:solen", "album:blae"] {
-            let key: i64 = store
-                .read(|db| {
-                    Ok(db.query_row(
-                        "SELECT rowid FROM search_text WHERE search_text MATCH ?1",
-                        [query],
-                        sql_row::scalar,
-                    )?)
-                })
-                .unwrap();
-            assert_eq!(key, 7 * 8 + 5);
-        }
-    }
-
-    #[test]
     fn a_library_is_the_same_library_after_a_restart() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = library_db(&dir);

@@ -260,11 +260,8 @@ mod tests {
     #[test]
     fn a_library_at_schema_eleven_is_read_once_and_a_file_without_gain_is_not_one_unread() {
         let scratch = Scratch::new();
-        let path = scratch.path().join("library.db");
-        {
-            let mut connection = Connection::open(&path).unwrap();
-            crate::testing::library_at_schema_eleven(&mut connection);
-        }
+        let path =
+            crate::testing::imported(scratch.path(), crate::testing::library_at_schema_eleven);
         let store = LibraryStore::open(
             &path,
             Id::from_bytes([0x01; 16]),
@@ -272,10 +269,6 @@ mod tests {
             Arc::new(CountingEntropy::default()),
         )
         .unwrap();
-        assert_eq!(
-            store.migrations_applied(),
-            crate::migrate::LIBRARY.len() - 11
-        );
         let (tagged, plain) = (Id::from_bytes([0x9b; 16]), Id::from_bytes([0x9c; 16]));
         // The two files of the first dump, and this one's two that are live.
         assert_eq!(store.replay_gain_unread().unwrap(), 4);

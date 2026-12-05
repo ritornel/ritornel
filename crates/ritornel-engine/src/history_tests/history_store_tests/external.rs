@@ -302,7 +302,7 @@ fn a_listen_carried_on_between_players_is_one_play_whatever_order_they_arrive_in
 #[test]
 fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
     let scratch = crate::testing::Scratch::new();
-    let path = scratch.path().join("library.db");
+    let v01 = scratch.path().join("v01-library.db");
     let listens = |connection: &rusqlite::Connection| -> Vec<(i64, String, String)> {
         connection
             .prepare(
@@ -321,7 +321,7 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
             .unwrap()
     };
     let before = {
-        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        let mut connection = rusqlite::Connection::open(&v01).unwrap();
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
             .unwrap();
@@ -329,6 +329,7 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         listens(&connection)
     };
     assert_eq!(before.len(), 2);
+    let path = crate::testing::import(&v01);
 
     let (hub, satellite) = (Id::from_bytes([0x01; 16]), Id::from_bytes([0x05; 16]));
     let clock = Arc::new(FixedClock::at(T0 + 60 * MINUTE));
@@ -339,10 +340,6 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         Arc::new(CountingEntropy::default()),
     )
     .unwrap();
-    assert_eq!(
-        store.migrations_applied(),
-        crate::migrate::LIBRARY.len() - 10
-    );
     {
         let connection = rusqlite::Connection::open(&path).unwrap();
         assert_eq!(listens(&connection), before);

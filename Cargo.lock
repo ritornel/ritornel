@@ -2486,6 +2486,7 @@ dependencies = [
  "ritornel-device-rockbox",
  "ritornel-domain",
  "ritornel-history",
+ "ritornel-migrate",
  "ritornel-source",
  "ritornel-store",
  "ritornel-windows",
@@ -2539,6 +2540,7 @@ dependencies = [
 name = "ritornel-migrate"
 version = "0.1.0"
 dependencies = [
+ "ritornel-domain",
  "ritornel-store",
  "rusqlite",
  "serde_json",
@@ -2620,7 +2622,6 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "ritornel-contract",
- "ritornel-domain",
  "rusqlite",
  "serde",
  "serde_json",

@@ -237,7 +237,7 @@ fn library_create_makes_the_running_server_a_hub_and_a_second_one_is_refused() {
     let shown = facts(&printed);
     let json: Value = serde_json::from_str(&status(&data_dir, &["--json"]).stdout).unwrap();
     let library_schema = json["versions"]["librarySchema"].as_i64().unwrap();
-    assert!(library_schema >= 2);
+    assert_eq!(library_schema, 1);
     let library_schema_text = library_schema.to_string();
     assert_eq!(shown[2], ("Role", "hub"));
     assert_eq!(

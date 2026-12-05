@@ -2407,29 +2407,21 @@ fn list_key_follows_entity_successor_for_albums_and_songs() {
 #[test]
 fn undo_after_migration_15_reclaims_release_group_uuid() {
     let scratch = crate::testing::Scratch::new();
-    let path = scratch.path().join("library.db");
+    let v01 = scratch.path().join("v01-library.db");
     let answer_pid = Id::from_bytes([0xa1; 16]);
     let orig_group_2_pid = [0x52; 16];
     {
-        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        let mut connection = rusqlite::Connection::open(&v01).unwrap();
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
             .unwrap();
-        crate::migrate::run(
-            &mut connection,
-            &crate::migrate::LIBRARY[..2],
-            &crate::testing::FixedClock::at(1_794_780_000_000),
-        )
-        .unwrap();
+        crate::testing::in_place(&mut connection, 2);
         connection
-            .execute_batch(include_str!("../saved/library/0002.sql"))
+            .execute_batch(include_str!(
+                "../../ritornel-migrate/tests/fixtures/library/0002.sql"
+            ))
             .unwrap();
-        crate::migrate::run(
-            &mut connection,
-            &crate::migrate::LIBRARY[..14],
-            &crate::testing::FixedClock::at(1_794_780_000_000),
-        )
-        .unwrap();
+        crate::testing::in_place(&mut connection, 14);
         // Simulate a v0.1 standing answer that moved release 2 (item 2) out of
         // release_group 2 into release_group 1, recording group 2 in before_json.
         connection
@@ -2462,6 +2454,7 @@ fn undo_after_migration_15_reclaims_release_group_uuid() {
             )
             .unwrap();
     }
+    let path = crate::testing::import(&v01);
 
     let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
     let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
@@ -2508,29 +2501,21 @@ fn undo_after_migration_15_reclaims_release_group_uuid() {
 #[test]
 fn undo_overlapping_answers_after_migration_15_reclaims_release_group_uuid() {
     let scratch = crate::testing::Scratch::new();
-    let path = scratch.path().join("library.db");
+    let v01 = scratch.path().join("v01-library.db");
     let answer_b_pid = Id::from_bytes([0xa2; 16]);
     let orig_group_2_pid = [0x52; 16];
     {
-        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        let mut connection = rusqlite::Connection::open(&v01).unwrap();
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
             .unwrap();
-        crate::migrate::run(
-            &mut connection,
-            &crate::migrate::LIBRARY[..2],
-            &crate::testing::FixedClock::at(1_794_780_000_000),
-        )
-        .unwrap();
+        crate::testing::in_place(&mut connection, 2);
         connection
-            .execute_batch(include_str!("../saved/library/0002.sql"))
+            .execute_batch(include_str!(
+                "../../ritornel-migrate/tests/fixtures/library/0002.sql"
+            ))
             .unwrap();
-        crate::migrate::run(
-            &mut connection,
-            &crate::migrate::LIBRARY[..14],
-            &crate::testing::FixedClock::at(1_794_780_000_000),
-        )
-        .unwrap();
+        crate::testing::in_place(&mut connection, 14);
         // Confirm A moved release 2 from group 2 -> group 1; confirm B kept it
         // in group 1 (so B's before_json only saw group 1); then undo A ran
         // before upgrade while B remained standing.
@@ -2587,6 +2572,7 @@ fn undo_overlapping_answers_after_migration_15_reclaims_release_group_uuid() {
             )
             .unwrap();
     }
+    let path = crate::testing::import(&v01);
 
     let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
     let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
