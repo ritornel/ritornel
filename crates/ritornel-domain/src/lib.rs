@@ -36,6 +36,7 @@
 pub mod catalog;
 mod discs;
 pub mod extract;
+pub mod graph;
 pub mod history;
 #[cfg(test)]
 mod history_tests;
