@@ -290,7 +290,7 @@ pub(crate) struct Shell {
     /// the trace.
     move_frames: Vec<Instant>,
     /// Lean back, while it is open, its events, and its modal focus guards.
-    lean: Option<(Entity<crate::lean::LeanBack>, [Subscription; 3])>,
+    lean: Option<(Entity<crate::lean::LeanBack>, [Subscription; 4])>,
     /// The window's width as last drawn.
     width: f32,
     /// A devices page just left, whose field may have the keys still: it is
@@ -373,12 +373,6 @@ impl Render for MainWindow {
             .capture_any_mouse_down(
                 window.listener_for(&self.shell, |s, _, w, cx| s.clear_button_focus(w, cx)),
             )
-            .capture_key_down(window.listener_for(&self.shell, |s, _, w, cx| {
-                if s.confine_lean(w, cx) {
-                    w.prevent_default();
-                    cx.stop_propagation();
-                }
-            }))
             .on_key_down(window.listener_for(&self.shell, Shell::window_key))
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
@@ -645,6 +639,15 @@ impl Shell {
         let active_guard = cx.observe_window_activation(window, |shell, window, cx| {
             shell.confine_lean(window, cx);
         });
+        let win = window.window_handle();
+        let modal_target = lean_focus.clone();
+        let key_guard = cx.intercept_keystrokes(move |_, window, cx| {
+            if window.window_handle() == win && !modal_target.contains_focused(window, cx) {
+                window.focus(&modal_target, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
         let heard =
             cx.subscribe_in(
                 &lean,
@@ -660,22 +663,18 @@ impl Shell {
                     crate::lean::LeanEvent::Gone => shell.clear_lean(window, cx),
                 },
             );
-        self.lean = Some((lean, [heard, focus_guard, active_guard]));
+        self.lean = Some((lean, [heard, focus_guard, active_guard, key_guard]));
         cx.notify();
     }
 
-    /// Snaps stray focus back into Lean back while it is open. Returns `true`
-    /// when focus had escaped and was pulled back.
-    fn confine_lean(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((lean, _)) = &self.lean else {
-            return false;
-        };
-        let target = lean.read(cx).focus.clone();
-        if target.contains_focused(window, cx) {
-            return false;
+    /// Snaps stray focus back into Lean back while it is open.
+    fn confine_lean(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((lean, _)) = &self.lean {
+            let target = lean.read(cx).focus.clone();
+            if !target.contains_focused(window, cx) {
+                window.focus(&target, cx);
+            }
         }
-        window.focus(&target, cx);
-        true
     }
 
     /// Removes Lean back immediately, clearing its modal scope and bar cover lock.
@@ -3734,8 +3733,11 @@ mod scrub_isolation_tests {
             }),
             "reactivating window must pull stray background focus back into Lean back"
         );
-        // Even if a key arrives before reactivation while focus escaped, capture
-        // snaps focus back into Lean back instead of activating the background control.
+        // Even if a key arrives before reactivation while focus escaped to a
+        // background button OR a background text field with bound keybindings
+        // (such as Search's Enter/Backspace), the keystroke interceptor blocks
+        // both keybindings and handlers and snaps focus back into Lean back.
+        cx.update(|_, cx| crate::input::bind_keys(cx));
         assert!(
             cx.update(|_, cx| { other.update(cx, |_, window, _| window.activate_window()) })
                 .is_ok()
@@ -3747,7 +3749,42 @@ mod scrub_isolation_tests {
         press(cx, "enter");
         assert!(
             cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
-            "key press on stray background focus must snap back into Lean back"
+            "key press on stray background button must snap back into Lean back"
+        );
+        // Repeat against Search's Input field (which binds Enter/Escape as
+        // GPUI actions dispatched before capture_key_down). Without the
+        // keystroke interceptor, bound Escape would run SearchBox::close and
+        // focus `root` outside Lean back instead of snapping into Lean back.
+        let search_events = Rc::new(std::cell::Cell::new(0usize));
+        let search_seen = Rc::clone(&search_events);
+        cx.update(|window, cx| {
+            cx.subscribe(&search, move |_, _: &crate::search::SearchEvent, _| {
+                search_seen.set(search_seen.get() + 1);
+            })
+            .detach();
+            search.update(cx, |s, cx| s.find(window, cx));
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| search.read(cx).focused(window, cx)),
+            "Search takes stray focus while window is inactive"
+        );
+        press(cx, "escape");
+        assert!(
+            cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
+            "bound Escape on stray background Search field must snap back into Lean back"
+        );
+        cx.update(|window, cx| search.update(cx, |s, cx| s.find(window, cx)));
+        assert!(cx.refresh().is_ok());
+        press(cx, "enter");
+        assert!(
+            cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
+            "bound Enter on stray background Search field must snap back into Lean back"
+        );
+        assert_eq!(
+            search_events.get(),
+            0,
+            "stray Enter on Search behind Lean back must not activate Search"
         );
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
