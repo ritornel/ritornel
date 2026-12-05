@@ -340,7 +340,7 @@ pub struct CatalogDurableDelta {
 pub struct HistoryInputs {
     /// The display was rebuilt or entities were merged: everything moves.
     pub everything: bool,
-    /// `source_item.id`s whose placement moved: what the store fills in from
+    /// `source_item.id`s whose placement moved: what the store adds from
     /// [`CatalogDurableDelta::bindings`].
     pub source_items: Vec<i64>,
     /// Recordings and appearances whose credit changed, and releases whose
@@ -1053,7 +1053,9 @@ impl LibraryStore {
             apply_catalog_durable_delta(tx.conn, rev, &delta)?;
             let history = &mut delta.history;
             history.everything |= delta.align_source_items;
-            history.source_items = delta.bindings.iter().map(|b| b.source_item_id).collect();
+            history
+                .source_items
+                .extend(delta.bindings.iter().map(|b| b.source_item_id));
             tx.conn.execute(
                 "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
                 [current_catalog_rev],

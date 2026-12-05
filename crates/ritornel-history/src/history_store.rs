@@ -1637,55 +1637,90 @@ fn correction_affected_observations(
     Ok(affected)
 }
 
-/// The plays with an observation of one of the source items `:items` names,
-/// as a condition on `pe` that [`stale_bindings`] narrows to.
-pub(crate) const PLAYS_OF_ITEMS: &str = "pe.id IN (
-    SELECT x.play_event_id FROM history_observation y
-    JOIN play_event_observation x ON x.observation_id = y.id
-    WHERE y.source_item_id IN (SELECT value FROM json_each(:items))) AND";
+/// The plays with an observation of one of the source items the JSON array
+/// `param` names, as a condition on `pe`. A device line's source item is
+/// the one its sync object holds: every writer stores both from one row.
+pub(crate) fn plays_of_items(param: &str) -> String {
+    format!(
+        "pe.id IN (SELECT x.play_event_id FROM history_observation y
+                   JOIN play_event_observation x ON x.observation_id = y.id
+                   WHERE y.source_item_id IN (SELECT value FROM json_each({param}))) AND"
+    )
+}
 
-/// The device lines of a source item the write `?1` moved that corroborate
-/// another's play: one can move while the primary file stays put. Each
-/// `CROSS JOIN` keeps SQLite reading from the source items, not every
-/// device line.
-pub(crate) const MOVED_REPEATS: &str = "SELECT o.id FROM source_item si
-    CROSS JOIN history_observation o ON o.source_item_id = si.id
-    CROSS JOIN play_event_observation m ON m.observation_id = o.id
-    CROSS JOIN play_event pe ON pe.id = m.play_event_id
-    WHERE si.rev = ?1 AND m.joined_by = 'repeat' AND o.kind = 'device_log'
-      AND si.id <> pe.source_item_id";
+/// The device lines of moved source items that corroborate a play, which
+/// can move while the play's primary stays put or a correction holds it:
+/// of the JSON array `?1` when `scoped`, else of the items the write `?1`
+/// changed. Each `CROSS JOIN` keeps SQLite reading from the items.
+pub(crate) fn moved_repeats(scoped: bool) -> String {
+    let moved = if scoped {
+        "SELECT value AS id FROM json_each(?1)"
+    } else {
+        "SELECT id FROM source_item WHERE rev = ?1"
+    };
+    format!(
+        "SELECT o.id FROM ({moved}) si
+         CROSS JOIN history_observation o ON o.source_item_id = si.id
+         CROSS JOIN play_event_observation m ON m.observation_id = o.id
+         WHERE m.joined_by = 'repeat' AND o.kind = 'device_log'"
+    )
+}
+
+/// A correction's observation, and the recording and appearance it binds to.
+type Override = (i64, Option<i64>, Option<i64>);
+
+/// Each `set_recording` correction that stands: none, unless one was made.
+pub(crate) fn recording_overrides(connection: &Connection) -> Result<Vec<Override>, Error> {
+    let made: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM history_adjustment WHERE verb = 'set_recording')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !made {
+        return Ok(Vec::new());
+    }
+    let all = corrections(connection)?;
+    Ok(derive::active_recording_overrides(&all)
+        .into_iter()
+        .filter_map(|entry| {
+            let chosen = entry.recording?;
+            Some((
+                entry.observation.raw(),
+                chosen.binding.map(|binding| binding.recording.raw()),
+                chosen
+                    .binding
+                    .and_then(|binding| binding.appearance.map(TrackKey::raw)),
+            ))
+        })
+        .collect())
+}
 
 /// The plays whose binding is not what derivation would give them now: a
 /// scan, a merge or an observation correction has moved what they point to
 /// since they were derived. Of the plays of these source items alone, when
 /// `items` (a JSON array) is given.
 fn stale_bindings(connection: &Connection, items: Option<&str>) -> Result<BTreeSet<i64>, Error> {
-    let only = if items.is_some() { PLAYS_OF_ITEMS } else { "" };
-    let has_overrides: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM history_adjustment WHERE verb = 'set_recording')",
-        [],
-        |row| row.get(0),
-    )?;
-    let active: Vec<(i64, Option<i64>, Option<i64>)> = if has_overrides {
-        let all = corrections(connection)?;
-        derive::active_recording_overrides(&all)
-            .into_iter()
-            .filter_map(|entry| {
-                let chosen = entry.recording?;
-                Some((
-                    entry.observation.raw(),
-                    chosen.binding.map(|binding| binding.recording.raw()),
-                    chosen
-                        .binding
-                        .and_then(|binding| binding.appearance.map(TrackKey::raw)),
-                ))
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let active = recording_overrides(connection)?;
+    let active = (!active.is_empty())
+        .then(|| serde_json::to_string(&active))
+        .transpose()?;
+    let sql = stale_bindings_sql(items.is_some(), active.is_some());
+    let params = rusqlite::params_from_iter(active.as_deref().into_iter().chain(items));
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(params, |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// What [`stale_bindings`] asks: with the active corrections as `?1` when
+/// `overridden`, and then the source items when `scoped`.
+pub(crate) fn stale_bindings_sql(scoped: bool, overridden: bool) -> String {
+    let only = |param| match scoped {
+        true => plays_of_items(param),
+        false => String::new(),
     };
-    if active.is_empty() {
-        let mut statement = connection.prepare(&format!(
+    if !overridden {
+        let only = only("?1");
+        return format!(
             "SELECT peo.observation_id FROM play_event pe
              JOIN play_event_observation peo ON peo.play_event_id = pe.id
              LEFT JOIN placement a ON a.source_item_id = pe.source_item_id
@@ -1699,16 +1734,14 @@ fn stale_bindings(connection: &Connection, items: Option<&str>) -> Result<BTreeS
                    (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                               = coalesce(sr.successor_id, a.recording_id)
                          THEN coalesce(sta.successor_id, a.track_id) END))"
-        ))?;
-        let rows = statement.query_map(rusqlite::params_from_iter(items), |row| row.get(0))?;
-        return Ok(rows.collect::<Result<_, _>>()?);
+        );
     }
 
     // With active `set_recording` corrections, compute the winning override
     // per play set-wise in SQL and compare each play against its winner (or
     // against its source item's assignment when no override matches it).
-    let encoded = serde_json::to_string(&active)?;
-    let mut statement = connection.prepare(&format!(
+    let only = only("?2");
+    format!(
         "WITH active(corr_id, want_rec, want_app) AS (
              SELECT CAST(json_extract(value, '$[0]') AS INTEGER),
                     CAST(json_extract(value, '$[1]') AS INTEGER),
@@ -1776,10 +1809,7 @@ fn stale_bindings(connection: &Connection, items: Option<&str>) -> Result<BTreeS
                         (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                                    = coalesce(sr.successor_id, a.recording_id)
                               THEN coalesce(sta.successor_id, a.track_id) END))))"
-    ))?;
-    let params = std::iter::once(encoded.as_str()).chain(items);
-    let rows = statement.query_map(rusqlite::params_from_iter(params), |row| row.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    )
 }
 
 /// What a change to the catalog moves, in its write: plays follow their
@@ -1810,8 +1840,10 @@ fn rebind_items(write: &Write<'_>, items: Option<&[i64]>) -> Result<(), Error> {
     }
     let items = items.map(serde_json::to_string).transpose()?;
     let mut stale = stale_bindings(connection, items.as_deref())?;
-    let mut repeats = connection.prepare_cached(MOVED_REPEATS)?;
-    for row in repeats.query_map([write.rev()], |row| row.get(0))? {
+    let rev = write.rev();
+    let moved: &dyn rusqlite::ToSql = items.as_ref().map_or(&rev, |items| items);
+    let mut repeats = connection.prepare_cached(&moved_repeats(items.is_some()))?;
+    for row in repeats.query_map([moved], |row| row.get(0))? {
         stale.insert(row?);
     }
     if stale.is_empty() {

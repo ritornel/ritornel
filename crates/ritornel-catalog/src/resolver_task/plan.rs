@@ -112,12 +112,22 @@ impl Plan {
         let credit = |at: Option<usize>| at.and_then(|i| resolution.credits.get(i)).map(|c| c.r);
         let release = |at: Option<usize>| at.and_then(|i| resolution.releases.get(i)).map(|r| r.r);
 
+        // What history reads of rows that stay, alongside what is shown:
+        // credits, release groups, the titles of releases and the names of
+        // artists.
+        let mut history = HistoryInputs::default();
         let artists = resolution
             .artists
             .iter()
             .map(|o| {
+                let held = o.r.row().and_then(|r| shown.artists.get(&r));
+                let old = held.and_then(|(name, ..)| name.as_deref());
+                if old != Some(o.name.as_str()) {
+                    let names = old.into_iter().chain([o.name.as_str()]);
+                    history.names.extend(names.map(str::to_owned));
+                }
                 wipe_display
-                    || o.r.row().and_then(|r| shown.artists.get(&r))
+                    || held
                         != Some(&(
                             Some(o.name.clone()),
                             Some(o.sort_name.clone()),
@@ -128,12 +138,20 @@ impl Plan {
         let recordings = resolution
             .recordings
             .iter()
-            .map(|o| match o.r.row().and_then(|r| shown.recordings.get(&r)) {
-                Some((t, c)) => {
-                    o.projected
-                        && (wipe_display || *t != o.title || !same_ref(credit(o.credit), *c))
+            .map(|o| {
+                let held = o.r.row().and_then(|r| shown.recordings.get(&r));
+                if let Some(r) = o.r.row()
+                    && held.is_none_or(|(_, c)| o.projected && !same_ref(credit(o.credit), *c))
+                {
+                    history.entities.push(r.raw());
                 }
-                None => true,
+                match held {
+                    Some((t, c)) => {
+                        o.projected
+                            && (wipe_display || *t != o.title || !same_ref(credit(o.credit), *c))
+                    }
+                    None => true,
+                }
             })
             .collect();
         let (mut groups, mut group_shows) = (Vec::new(), Vec::new());
@@ -164,11 +182,24 @@ impl Plan {
             .releases
             .iter()
             .map(|o| {
+                let grp = resolution.groups.get(o.group).map(|g| g.r);
+                let held = o.r.row().and_then(|r| shown.releases.get(&r));
+                if let Some(r) = o.r.row() {
+                    let was = held.and_then(|(_, _, c, ..)| *c);
+                    let recredited = held.is_some() && !same_ref(credit(o.credit), was);
+                    if recredited {
+                        history.credits.extend(was.map(|c| c.raw()));
+                    }
+                    if held.is_none_or(|(hg, t, ..)| {
+                        recredited || *t != o.title || !same_ref(grp, Some(*hg))
+                    }) {
+                        history.entities.push(r.raw());
+                    }
+                }
                 if wipe_display {
                     return true;
                 }
-                let grp = resolution.groups.get(o.group).map(|g| g.r);
-                match o.r.row().and_then(|r| shown.releases.get(&r)) {
+                match held {
                     Some((hg, t, c, d, y, p)) => {
                         !same_ref(grp, Some(*hg))
                             || *t != o.title
@@ -185,6 +216,11 @@ impl Plan {
         let fold = crate::list::fold::fold;
         for o in &resolution.appearances {
             let held = o.r.row().and_then(|r| shown.appearances.get(&r));
+            if let Some(r) = o.r.row()
+                && held.is_none_or(|(_, c, ..)| !same_ref(credit(o.credit), *c))
+            {
+                history.entities.push(r.raw());
+            }
             appearances.push(
                 wipe_display
                     || match held {
@@ -241,58 +277,7 @@ impl Plan {
                 Ref::New(_) => true,
             });
 
-        // What history reads of rows that stay: credits, release groups, the
-        // titles of releases and the names of artists.
-        let mut history = HistoryInputs {
-            everything: wipe_display || successors_changed,
-            ..HistoryInputs::default()
-        };
-        for o in &resolution.recordings {
-            if let Ref::Row(r) = o.r
-                && shown
-                    .recordings
-                    .get(&r)
-                    .is_none_or(|(_, c)| o.projected && !same_ref(credit(o.credit), *c))
-            {
-                history.entities.push(r.raw());
-            }
-        }
-        for o in &resolution.appearances {
-            if let Ref::Row(r) = o.r
-                && shown
-                    .appearances
-                    .get(&r)
-                    .is_none_or(|(_, c, ..)| !same_ref(credit(o.credit), *c))
-            {
-                history.entities.push(r.raw());
-            }
-        }
-        for o in &resolution.releases {
-            let Ref::Row(r) = o.r else { continue };
-            let moved = match shown.releases.get(&r) {
-                Some((group, title, c, ..)) => {
-                    let recredited = !same_ref(credit(o.credit), *c);
-                    if recredited {
-                        history.credits.extend(c.map(|c| c.raw()));
-                    }
-                    recredited
-                        || *title != o.title
-                        || !same_ref(resolution.groups.get(o.group).map(|g| g.r), Some(*group))
-                }
-                None => true,
-            };
-            if moved {
-                history.entities.push(r.raw());
-            }
-        }
-        for o in &resolution.artists {
-            if let Ref::Row(r) = o.r
-                && let Some((old, ..)) = shown.artists.get(&r)
-                && old.as_deref() != Some(o.name.as_str())
-            {
-                history.names.extend(old.iter().chain([&o.name]).cloned());
-            }
-        }
+        history.everything = wipe_display || successors_changed;
 
         let mut artist_key_writes = Vec::new();
         let mut stale_artist_key_deletes = Vec::new();

@@ -1331,6 +1331,77 @@ fn placement_split_regroups_corroborating_device_line() {
 }
 
 #[test]
+fn a_moved_files_corroborating_line_leaves_a_play_a_correction_holds() {
+    let at = rig();
+    let other = Id::from_bytes([0xd2; 16]);
+    at.player(2, other, "other");
+    at.write_file(2, 1, KITES, T0 - DAY);
+    at.read_by(at.target, &line(T0 - HOUR, 240_000, KITES), None);
+    at.read_by(other, &line(T0 - HOUR, 240_000, KITES), None);
+    assert_eq!(at.plays().len(), 1);
+    // The play's own line is bound to its song by a correction.
+    let (endpoint, key, song, catalog_rev): (Id, Vec<u8>, Id, i64) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT e.public_id, o.source_key, r.public_id, m.catalog_revision
+                 FROM play_event_observation x
+                 JOIN history_observation o ON o.id = x.observation_id
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 JOIN play_event pe ON pe.id = x.play_event_id
+                 JOIN recording r ON r.id = pe.recording_id, library_meta m
+                 WHERE x.role = 'primary'",
+                [],
+                |r| {
+                    let id = |at| r.get(at).map(Id::from_bytes);
+                    Ok((id(0)?, r.get(1)?, id(2)?, r.get(3)?))
+                },
+            )?)
+        })
+        .unwrap();
+    at.library
+        .history()
+        .set_observation_recording(
+            request(),
+            crate::CorrectionTargets::Observations(vec![(endpoint, key)]),
+            Some(song),
+            None,
+            None,
+        )
+        .unwrap();
+    // Both lines' file is placed on the other song: the other player's is
+    // a play of its own.
+    let (moved, track): (i64, i64) = at
+        .library
+        .read(|c| {
+            let other = "SELECT recording_id, track_id FROM placement WHERE source_item_id = 2";
+            Ok(c.query_row(other, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        })
+        .unwrap();
+    at.library
+        .commit_catalog_projection(request(), catalog_rev, Vec::new(), None, move |_, _| {
+            Ok((
+                (),
+                ritornel_store::CatalogDurableDelta {
+                    bindings: vec![ritornel_store::BindingRecord {
+                        source_item_id: 1,
+                        recording_id: moved,
+                        effective_recording_id: moved,
+                        appearance_id: Some(track),
+                        method: "new",
+                        needs_review: false,
+                        across_albums: false,
+                    }],
+                    ..Default::default()
+                },
+            ))
+        })
+        .unwrap();
+    assert_eq!(at.plays().len(), 2);
+    at.stands();
+}
+
+#[test]
 fn one_play_in_two_players_logs_is_one_play_whatever_zones_they_are_read_in() {
     let other = Id::from_bytes([0xd2; 16]);
     let two = || {

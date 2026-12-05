@@ -275,10 +275,37 @@ pub(crate) struct Linker<'c> {
     album_rows: HashMap<(i64, String), i64>,
     artists_touched: BTreeSet<i64>,
     albums_touched: BTreeSet<i64>,
-    /// Whether a row of the library's artist or record was made or went,
-    /// which can change what any name is.
+    /// What may have moved of what names are, and the names it moved.
+    moved: Moved,
+    names: Vec<String>,
+    /// Whether anything may have moved, so that every name is found again.
     library_moved: bool,
 }
+
+/// What may move what a name is, besides the links of its own plays: the
+/// library's artists and records whose row was made or went, and what a
+/// change to the catalog says moved, the credits and the releases.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+struct Moved {
+    artists: BTreeSet<i64>,
+    groups: BTreeSet<i64>,
+    credits: Vec<i64>,
+    releases: Vec<i64>,
+}
+
+/// The names of the library's artists, as canonical, that `?1`, a [`Moved`],
+/// names: its artists, and those credited by its credits, on its releases
+/// or on a release of its groups.
+pub(crate) const NAMES_OF: &str = "SELECT DISTINCT a.display_name FROM artist a
+    WHERE a.display_name IS NOT NULL AND a.id IN (
+      SELECT coalesce(s.successor_id, m.id) FROM (
+        SELECT value AS id FROM json_each(?1, '$.artists')
+        UNION SELECT artist_id FROM artist_credit_name WHERE artist_credit_id IN (
+          SELECT value FROM json_each(?1, '$.credits')
+          UNION SELECT display_artist_credit_id FROM release
+          WHERE id IN (SELECT value FROM json_each(?1, '$.releases'))
+             OR release_group_id IN (SELECT value FROM json_each(?1, '$.groups')))) m
+      LEFT JOIN entity_successor s ON s.entity_id = m.id)";
 
 impl<'c> Linker<'c> {
     pub(crate) fn new(connection: &'c Connection, rev: i64) -> Self {
@@ -295,6 +322,8 @@ impl<'c> Linker<'c> {
             album_rows: HashMap::new(),
             artists_touched: BTreeSet::new(),
             albums_touched: BTreeSet::new(),
+            moved: Moved::default(),
+            names: Vec::new(),
             library_moved: false,
         }
     }
@@ -403,7 +432,7 @@ impl<'c> Linker<'c> {
                     "INSERT INTO heard_artist (artist_id, rev) VALUES (?1, ?2)",
                     (artist, self.rev),
                 )?;
-                self.library_moved |= made;
+                self.moved.artists.extend(made.then_some(artist));
                 self.artist_rows.insert(artist, id);
                 id
             }
@@ -440,7 +469,7 @@ impl<'c> Linker<'c> {
                     "INSERT INTO heard_album (release_group_id, rev) VALUES (?1, ?2)",
                     (group, self.rev),
                 )?;
-                self.library_moved |= made;
+                self.moved.groups.extend(made.then_some(group));
                 self.record_rows.insert(group, id);
                 id
             }
@@ -592,24 +621,24 @@ impl<'c> Linker<'c> {
     /// Tidies the rows it touched: a row nothing links to any more goes; a
     /// name is spelled as its counted plays spell it most, or its others
     /// when none counts; and a name made is found to be the library's or
-    /// not, as is every name when a row of the library's came or went.
+    /// not, as is every name with the key of an artist a row of the
+    /// library's that came or went may make a name.
     pub(crate) fn finish(mut self) -> Result<(), Error> {
         let mut parents = Vec::new();
         for album in &self.albums_touched {
             // An album's name that goes leaves its artist's name to be
             // tidied too, which may have held only it.
-            let gone: Option<Option<i64>> = self
+            let gone: Option<(Option<i64>, Option<i64>)> = self
                 .connection
                 .prepare_cached(
                     "DELETE FROM heard_album WHERE id = ?1
                        AND NOT EXISTS (SELECT 1 FROM play_event_album WHERE heard_album_id = ?1)
-                     RETURNING heard_artist_id",
+                     RETURNING heard_artist_id, release_group_id",
                 )?
-                .query_row([album], |row| row.get(0))
+                .query_row([album], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()?;
-            if let Some(parent) = gone {
-                // A record's row has no artist's name above it.
-                self.library_moved |= parent.is_none();
+            if let Some((parent, group)) = gone {
+                self.moved.groups.extend(group);
                 parents.extend(parent);
             } else if self.is_name("heard_album", *album)? {
                 self.connection
@@ -627,18 +656,18 @@ impl<'c> Linker<'c> {
         }
         self.artists_touched.extend(parents);
         for artist in &self.artists_touched {
-            let gone: Option<bool> = self
+            let gone: Option<Option<i64>> = self
                 .connection
                 .prepare_cached(
                     "DELETE FROM heard_artist WHERE id = ?1
                        AND NOT EXISTS (SELECT 1 FROM play_event_artist WHERE heard_artist_id = ?1)
                        AND NOT EXISTS (SELECT 1 FROM heard_album WHERE heard_artist_id = ?1)
-                     RETURNING artist_id IS NOT NULL",
+                     RETURNING artist_id",
                 )?
                 .query_row([artist], |row| row.get(0))
                 .optional()?;
             if let Some(library) = gone {
-                self.library_moved |= library;
+                self.moved.artists.extend(library);
             } else if self.is_name("heard_artist", *artist)? {
                 self.connection
                     .prepare_cached(
@@ -653,9 +682,28 @@ impl<'c> Linker<'c> {
                     .execute((artist, self.rev))?;
             }
         }
-        let these = (&self.artists_touched, &self.albums_touched);
-        let only_these = (!self.library_moved).then_some(these);
-        find_names(self.connection, self.rev, &mut self.catalog, only_these)
+        if self.library_moved {
+            return find_names(self.connection, self.rev, &mut self.catalog, None);
+        }
+        // A name with the key of an artist that may now be the library's,
+        // or no longer, is found again, with the albums under it.
+        if self.moved != Moved::default() {
+            let moved = serde_json::to_string(&self.moved)?;
+            let mut statement = self.connection.prepare_cached(NAMES_OF)?;
+            for name in statement.query_map([moved], |row| row.get(0))? {
+                self.names.push(name?);
+            }
+        }
+        let mut named = self
+            .connection
+            .prepare_cached("SELECT id FROM heard_artist WHERE name_key = ?1")?;
+        let mut artists = self.artists_touched;
+        for name in &self.names {
+            let row = named.query_row([artist_key(name)], |row| row.get::<_, i64>(0));
+            artists.extend(row.optional()?);
+        }
+        let these = Some((&artists, &self.albums_touched));
+        find_names(self.connection, self.rev, &mut self.catalog, these)
     }
 
     /// Whether a row of `table` is a name's, which is spelled, rather than
@@ -715,12 +763,9 @@ pub(crate) fn catalog_changed(
         None => bound_plays(connection, None)?,
         Some(inputs) if inputs.entities.is_empty() => Vec::new(),
         Some(inputs) => {
-            // A play a correction binds is found by no file's placement.
-            let corrected: bool = connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM history_adjustment WHERE verb = 'set_recording')",
-                [],
-                |row| row.get(0),
-            )?;
+            // A play a correction that stands binds is found by no file's
+            // placement.
+            let corrected = !crate::history_store::recording_overrides(connection)?.is_empty();
             let entities = serde_json::to_string(&inputs.entities)?;
             bound_plays(connection, (!corrected).then_some(entities.as_str()))?
         }
@@ -753,39 +798,15 @@ pub(crate) fn catalog_changed(
     for play in &moved {
         linker.link(play)?;
     }
+    // The names with the key of an artist renamed, or credited on a release
+    // whose title, credit, record or reach changed, now or before, are found
+    // again, and the albums under them; without inputs, every name.
     match inputs {
-        // The names with the key of an artist renamed, or credited on a
-        // release whose title, credit, record or reach changed, now or
-        // before, are found again, and the albums under them.
         Some(inputs) => {
-            let credited: Vec<String> = connection
-                .prepare_cached(
-                    "SELECT a.display_name FROM artist_credit_name acn
-                     LEFT JOIN entity_successor s ON s.entity_id = acn.artist_id
-                     JOIN artist a ON a.id = coalesce(s.successor_id, acn.artist_id)
-                     WHERE a.display_name IS NOT NULL AND acn.artist_credit_id IN (
-                       SELECT value FROM json_each(?1)
-                       UNION SELECT display_artist_credit_id FROM release
-                       WHERE id IN (SELECT value FROM json_each(?2)))",
-                )?
-                .query_map(
-                    (
-                        serde_json::to_string(&inputs.credits)?,
-                        serde_json::to_string(&inputs.entities)?,
-                    ),
-                    |row| row.get(0),
-                )?
-                .collect::<Result<_, _>>()?;
-            let mut named =
-                connection.prepare_cached("SELECT id FROM heard_artist WHERE name_key = ?1")?;
-            for name in inputs.names.iter().chain(&credited) {
-                let row: Option<i64> = named
-                    .query_row([artist_key(name)], |row| row.get(0))
-                    .optional()?;
-                linker.artists_touched.extend(row);
-            }
+            linker.moved.credits.clone_from(&inputs.credits);
+            linker.moved.releases.clone_from(&inputs.entities);
+            linker.names.clone_from(&inputs.names);
         }
-        // Anything may have changed, so every name is found again.
         None => linker.library_moved = true,
     }
     linker.finish()?;
@@ -797,20 +818,7 @@ type BoundPlay = (ToLink, Option<String>, Option<i64>);
 
 /// Each bound play, or those `only` keeps of [`PLAYS_OF`].
 fn bound_plays(connection: &Connection, only: Option<&str>) -> Result<Vec<BoundPlay>, Error> {
-    let mut statement = connection.prepare_cached(&format!(
-        "SELECT pe.id, pe.listener_id, pe.recording_id, pe.appearance_id, peo.observation_id,
-                pe.counts = 1 AND pe.excluded = 0, pe.local_date, pe.event_at_utc_ms,
-                (SELECT group_concat(h.artist_id) FROM play_event_artist pa
-                 JOIN heard_artist h ON h.id = pa.heard_artist_id
-                 WHERE pa.play_event_id = pe.id AND h.artist_id IS NOT NULL),
-                (SELECT h.release_group_id FROM play_event_album pa
-                 JOIN heard_album h ON h.id = pa.heard_album_id
-                 WHERE pa.play_event_id = pe.id)
-         FROM play_event pe
-         JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
-         WHERE pe.recording_id IS NOT NULL {}",
-        if only.is_some() { PLAYS_OF } else { "" }
-    ))?;
+    let mut statement = connection.prepare_cached(&bound_plays_sql(only.is_some()))?;
     let bound = statement
         .query_map(rusqlite::params_from_iter(only), |row| {
             Ok((
@@ -830,6 +838,25 @@ fn bound_plays(connection: &Connection, only: Option<&str>) -> Result<Vec<BoundP
         })?
         .collect::<Result<_, _>>()?;
     Ok(bound)
+}
+
+/// What [`bound_plays`] asks, of the plays of the entities `?1` alone when
+/// `scoped`.
+pub(crate) fn bound_plays_sql(scoped: bool) -> String {
+    format!(
+        "SELECT pe.id, pe.listener_id, pe.recording_id, pe.appearance_id, peo.observation_id,
+                pe.counts = 1 AND pe.excluded = 0, pe.local_date, pe.event_at_utc_ms,
+                (SELECT group_concat(h.artist_id) FROM play_event_artist pa
+                 JOIN heard_artist h ON h.id = pa.heard_artist_id
+                 WHERE pa.play_event_id = pe.id AND h.artist_id IS NOT NULL),
+                (SELECT h.release_group_id FROM play_event_album pa
+                 JOIN heard_album h ON h.id = pa.heard_album_id
+                 WHERE pa.play_event_id = pe.id)
+         FROM play_event pe
+         JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
+         WHERE pe.recording_id IS NOT NULL {}",
+        if scoped { PLAYS_OF } else { "" }
+    )
 }
 
 /// Makes every row the History lists from what its links say, as a rebuild
@@ -868,8 +895,11 @@ pub(crate) fn mend(connection: &Connection, rev: i64) -> Result<(), Error> {
 
 /// Finds every name again by what the catalog holds now: after a file is
 /// retired, which can leave an artist or a record of the library without
-/// one.
+/// one, in the write that retires it, which moves what history reads.
 pub fn find_names_again(connection: &Connection, rev: i64) -> Result<bool, Error> {
+    connection
+        .prepare_cached("UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1")?
+        .execute([rev])?;
     let before = connection.total_changes();
     find_names(connection, rev, &mut Catalog::new(connection), None)?;
     Ok(connection.total_changes() > before)
