@@ -29,7 +29,7 @@ use ritornel_contract::{
 
 use crate::icons::icon;
 use crate::input::{Field, FieldEvent};
-use crate::link::Link;
+use crate::link::{Link, LinkEvent};
 use crate::theme;
 use crate::wall::TileRow;
 
@@ -151,6 +151,7 @@ pub(crate) struct SearchBox {
     /// keys, so that its shortcuts work again.
     home: FocusHandle,
     _field: Subscription,
+    _link: Subscription,
 }
 
 impl EventEmitter<SearchEvent> for SearchBox {}
@@ -173,6 +174,15 @@ impl SearchBox {
                 FieldEvent::Escaped => search.close(window, cx),
             },
         );
+        let session = cx.subscribe(&link, |search: &mut Self, _, event: &LinkEvent, cx| {
+            if let LinkEvent::Connected(_) = event {
+                search.pictures.reset_session();
+                if search.view.open && search.view.settled {
+                    search.pictures_wanted(cx);
+                }
+                cx.notify();
+            }
+        });
         cx.on_release(|search, cx| {
             search.pictures.drain(None, cx);
         })
@@ -193,6 +203,7 @@ impl SearchBox {
             hovered_song: None,
             home,
             _field: followed,
+            _link: session,
         }
     }
 

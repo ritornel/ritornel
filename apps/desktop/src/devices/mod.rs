@@ -1209,16 +1209,13 @@ impl DevicesPage {
                 && detail.device.kind == SyncDeviceKind::Folder
                 && may_add)
                 .then(|| self.choose_again("find-folder", cx));
-            asked.push(
-                Asked {
-                    name: "connection-problem".to_owned(),
-                    status: Status::Need,
-                    what: what.to_owned(),
-                    then: then.to_owned(),
-                    actions: find.into_iter().collect(),
-                }
-                .draw(),
-            );
+            asked.push(Asked {
+                name: "connection-problem".to_owned(),
+                status: Status::Need,
+                what: what.to_owned(),
+                then: then.to_owned(),
+                actions: find.into_iter().collect(),
+            });
         }
         for one in &detail.device.attention.reasons {
             // Said above, as a problem of the connection.
@@ -1245,42 +1242,33 @@ impl DevicesPage {
                     self.way_out(one.reason, open, cx).into_iter().collect(),
                 ),
             };
-            asked.push(
-                Asked {
-                    name,
-                    status,
-                    what,
-                    then,
-                    actions,
-                }
-                .draw(),
-            );
+            asked.push(Asked {
+                name,
+                status,
+                what,
+                then,
+                actions,
+            });
         }
         for (name, status, what, then) in history::warnings(detail, devices.settings(), clock) {
-            asked.push(
-                Asked {
-                    name: format!("attention-{name}"),
-                    status,
-                    what,
-                    then,
-                    actions: Vec::new(),
-                }
-                .draw(),
-            );
+            asked.push(Asked {
+                name: format!("attention-{name}"),
+                status,
+                what,
+                then,
+                actions: Vec::new(),
+            });
         }
         for (at, note) in changes::notes(detail).into_iter().enumerate() {
-            asked.push(
-                Asked {
-                    name: format!("note-{at}"),
-                    status: Status::Quiet,
-                    what: String::new(),
-                    then: note,
-                    actions: Vec::new(),
-                }
-                .draw(),
-            );
+            asked.push(Asked {
+                name: format!("note-{at}"),
+                status: Status::Quiet,
+                what: String::new(),
+                then: note,
+                actions: Vec::new(),
+            });
         }
-        asked
+        asked.into_iter().map(Asked::draw).collect()
     }
 
     /// A notice when a list or device could not be read, with its Retry button.

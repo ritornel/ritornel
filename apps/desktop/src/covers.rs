@@ -919,7 +919,7 @@ pub(crate) struct ImageCache {
     entries: HashMap<(Id, u32), CachedImage>,
     bytes: usize,
     in_flight: HashMap<(Id, u32), u64>,
-    missing: HashSet<Id>,
+    missing: HashSet<(Id, u32)>,
     retries: Retries,
     fetches: FetchBag,
     next_token: u64,
@@ -1059,7 +1059,7 @@ impl ImageCache {
     /// unique per-request token for completion checks.
     pub(crate) fn want(&mut self, art: Id, px: u32, now: Instant) -> Option<u64> {
         if self.entries.contains_key(&(art, px))
-            || self.missing.contains(&art)
+            || self.missing.contains(&(art, px))
             || self.retries.waits(art, now)
             || self.in_flight.contains_key(&(art, px))
         {
@@ -1098,7 +1098,7 @@ impl ImageCache {
             }
             Err(NoArt::Missing) if !self.immediate_retry => {
                 self.retries.read(art);
-                self.missing.insert(art);
+                self.missing.insert((art, px));
             }
             Err(NoArt::Failed) if !self.immediate_retry => {
                 if !self.retries.waits(art, now) {
@@ -1153,41 +1153,47 @@ impl ImageCache {
     }
 
     fn evict_excess(&mut self, evicted: &mut Vec<Arc<RenderImage>>) {
-        if let Bound::PruneUnprotected(max) = self.bound {
-            if self.entries.len() > max {
-                let keys: Vec<(Id, u32)> = self
-                    .entries
-                    .keys()
-                    .copied()
-                    .filter(|(id, _)| !self.protected.contains(id))
-                    .collect();
-                for key in keys {
-                    self.remove_entry(key, evicted);
+        let (over, guard) = match self.bound {
+            Bound::None => (false, 0),
+            Bound::PruneUnprotected(max) => {
+                if self.entries.len() > max {
+                    let keys: Vec<(Id, u32)> = self
+                        .entries
+                        .keys()
+                        .copied()
+                        .filter(|(id, _)| !self.protected.contains(id))
+                        .collect();
+                    for key in keys {
+                        self.remove_entry(key, evicted);
+                    }
                 }
+                return;
             }
+            Bound::LruCount(max) => (self.entries.len() > max, 0),
+            Bound::Bytes { max, guard } => (self.bytes > max, guard),
+        };
+        if !over {
             return;
         }
-        let guard = match self.bound {
-            Bound::Bytes { guard, .. } => guard,
-            _ => 0,
-        };
-        while match self.bound {
-            Bound::LruCount(max) => self.entries.len() > max,
-            Bound::Bytes { max, .. } => self.bytes > max,
-            Bound::None | Bound::PruneUnprotected(_) => false,
-        } {
-            let Some(key) = self
-                .entries
-                .iter()
-                .filter(|((id, _), entry)| {
-                    !self.protected.contains(id)
-                        && (guard == 0 || entry.used.saturating_add(guard) < self.clock)
-                })
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| *key)
-            else {
-                break;
+        let mut victims: Vec<(u64, (Id, u32))> = self
+            .entries
+            .iter()
+            .filter(|((id, _), entry)| {
+                !self.protected.contains(id)
+                    && (guard == 0 || entry.used.saturating_add(guard) < self.clock)
+            })
+            .map(|(&key, entry)| (entry.used, key))
+            .collect();
+        victims.sort_unstable_by_key(|&(used, _)| used);
+        for (_, key) in victims {
+            let done = match self.bound {
+                Bound::LruCount(max) => self.entries.len() <= max,
+                Bound::Bytes { max, .. } => self.bytes <= max,
+                Bound::None | Bound::PruneUnprotected(_) => true,
             };
+            if done {
+                break;
+            }
             self.remove_entry(key, evicted);
         }
     }
@@ -1414,6 +1420,21 @@ mod image_cache_tests {
         assert_eq!(evicted.len(), 2);
         assert_eq!(cache.len(), 1);
         assert!(cache.contains(a, 60));
+    }
+
+    #[test]
+    fn missing_is_tracked_per_size_so_valid_sibling_size_still_fetches() {
+        let mut cache = ImageCache::by_bytes(1024, 1);
+        let art = Id::from_bytes([9; 16]);
+        let now = Instant::now();
+        cache.set_sizes(&[60, 280]);
+        let t_small = cache.want(art, 60, now).unwrap_or_else(|| unreachable!());
+        cache.land(art, 60, t_small, Err(NoArt::Missing), now);
+        // Missing at 60 px suppresses 60 px, but must not suppress 280 px.
+        assert!(cache.want(art, 60, now).is_none());
+        let t_large = cache.want(art, 280, now).unwrap_or_else(|| unreachable!());
+        assert!(cache.land(art, 280, t_large, Ok((tiny(), 64)), now).notify);
+        assert!(cache.contains(art, 280));
     }
 
     #[test]
