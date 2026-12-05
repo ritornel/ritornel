@@ -3442,9 +3442,12 @@ mod scrub_isolation_tests {
         );
 
         // Space on a focused nav tab activates that tab and does NOT toggle Play/Pause.
+        // On platforms without a system menu bar, the title bar renders the Menu
+        // disclosure button before Today -> Library -> Playlists -> History.
         cx.update(|window, cx| window.focus(&root, cx));
-        for _ in 0..4 {
-            press(cx, "tab"); // Today -> Library -> Playlists -> History
+        let to_history = 4 + usize::from(!crate::platform::CHROME.menu_bar);
+        for _ in 0..to_history {
+            press(cx, "tab");
         }
         assert!(
             player.read_with(cx, |p, _| p.advancing()),
@@ -3582,7 +3585,11 @@ mod scrub_isolation_tests {
         assert!(cx.refresh().is_ok());
         assert!(player.read_with(cx, |p, _| p.open));
         let mut closed_via_key = false;
-        for _ in 0..16 {
+        if !crate::platform::CHROME.menu_bar {
+            // Skip the non-macOS title-bar Menu button so Enter doesn't open app menus.
+            press(cx, "tab");
+        }
+        for _ in 0..20 {
             press(cx, "tab");
             if cx.update(|window, cx| window.focused(cx)) != Some(root.clone()) {
                 let was_open = player.read_with(cx, |p, _| p.open);

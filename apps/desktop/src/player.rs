@@ -2492,11 +2492,13 @@ mod tests {
             cx.run_until_parked();
         };
 
-        let recv_rpc = |calls: &mut mpsc::Receiver<String>| {
-            crate::net::rt()
-                .block_on(tokio::time::timeout(Duration::from_secs(2), calls.recv()))
-                .unwrap_or_else(|_| unreachable!("timed out waiting for RatingsSet RPC"))
-                .unwrap_or_else(|| unreachable!("RPC channel closed"))
+        let recv_rpc = |cx: &mut gpui::VisualTestContext, calls: &mut mpsc::Receiver<String>| {
+            let mut got = None;
+            crate::places::tests::until(cx, "RPC received", |_| {
+                got = calls.try_recv().ok();
+                got.is_some()
+            });
+            got.unwrap_or_else(|| unreachable!("RPC received"))
         };
 
         // Focus the Rating slider on a loved, unrated track (shown == 5).
@@ -2516,18 +2518,24 @@ mod tests {
             player.read_with(cx, |p, _| p.own(rec, None, None)),
             Some(80)
         );
-        let set_rpc = recv_rpc(&mut calls);
+        let set_rpc = recv_rpc(cx, &mut calls);
         assert!(set_rpc.contains("\"rating\":80"), "got {set_rpc}");
         reply(&set_rpc, rec, Some(80), 1);
-        cx.run_until_parked();
+        crate::places::tests::until(cx, "80 confirmed", |cx| {
+            player.read_with(cx, |p, _| {
+                p.rated.confirmed.get(&rec) == Some(&(1, Some(80)))
+            })
+        });
 
         // Now that an explicit rating exists (80), Home clears it explicitly (null).
         press(cx, "home");
         assert_eq!(player.read_with(cx, |p, _| p.own(rec, None, None)), None);
-        let clear_rpc = recv_rpc(&mut calls);
+        let clear_rpc = recv_rpc(cx, &mut calls);
         assert!(clear_rpc.contains("\"rating\":null"), "got {clear_rpc}");
         reply(&clear_rpc, rec, None, 2);
-        cx.run_until_parked();
+        crate::places::tests::until(cx, "clear confirmed", |cx| {
+            player.read_with(cx, |p, _| p.rated.confirmed.get(&rec) == Some(&(2, None)))
+        });
 
         // Two rapid Increment steps on Some(70) (4 stars) before repaint must
         // set 100 ONCE and never toggle/erase back to null.
@@ -2541,10 +2549,14 @@ mod tests {
             player.read_with(cx, |p, _| p.own(rec_b, Some(70), None)),
             Some(100)
         );
-        let five_rpc = recv_rpc(&mut calls);
+        let five_rpc = recv_rpc(cx, &mut calls);
         assert!(five_rpc.contains("\"rating\":100"), "got {five_rpc}");
         reply(&five_rpc, rec_b, Some(100), 3);
-        cx.run_until_parked();
+        crate::places::tests::until(cx, "five confirmed", |cx| {
+            player.read_with(cx, |p, _| {
+                p.rated.confirmed.get(&rec_b) == Some(&(3, Some(100)))
+            })
+        });
         assert!(
             calls.try_recv().is_err(),
             "second Increment at 5 stars must not erase rating"
@@ -2564,19 +2576,14 @@ mod tests {
             player.read_with(cx, |p, _| p.own(rec_c, Some(40), None)),
             Some(100)
         );
-        let first_c = recv_rpc(&mut calls);
+        let first_c = recv_rpc(cx, &mut calls);
         assert!(first_c.contains("\"rating\":60"), "got {first_c}");
         assert!(
             calls.try_recv().is_err(),
             "follow-up writes must wait for in-flight RPC so they cannot race out of order"
         );
         reply(&first_c, rec_c, Some(60), 4);
-        let mut second_c = None;
-        crate::places::tests::until(cx, "coalesced 100 sent", |_| {
-            second_c = calls.try_recv().ok();
-            second_c.is_some()
-        });
-        let second_c = second_c.unwrap_or_else(|| unreachable!("coalesced RPC received"));
+        let second_c = recv_rpc(cx, &mut calls);
         assert!(second_c.contains("\"rating\":100"), "got {second_c}");
         reply(&second_c, rec_c, Some(100), 5);
         crate::places::tests::until(cx, "coalesced 100 confirmed", |cx| {
@@ -2621,7 +2628,7 @@ mod tests {
             player.read_with(cx, |p, _| p.own(rec_d, Some(5), None)),
             None
         );
-        let cleared_low = recv_rpc(&mut calls);
+        let cleared_low = recv_rpc(cx, &mut calls);
         assert!(
             cleared_low.contains("\"rating\":null"),
             "Home must clear explicit 0..=9 rating, got {cleared_low}"
@@ -2647,13 +2654,13 @@ mod tests {
             let home = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Set(0.));
             p.star(rec_e, Some(20), None, true, home, cx);
         });
-        assert!(recv_rpc(&mut calls).contains("\"rating\":null"));
+        assert!(recv_rpc(cx, &mut calls).contains("\"rating\":null"));
 
         // Stale reply from an old connection after reconnect must NOT drop a
         // queued edit or in-flight state on the new connection.
         let rec_reconn = Id::from_bytes([23; 16]);
         player.update(cx, |p, cx| p.rate(rec_reconn, Some(40), cx));
-        let old_rpc = recv_rpc(&mut calls);
+        let old_rpc = recv_rpc(cx, &mut calls);
         let (send2, mut calls2) = mpsc::channel::<String>(8);
         let (answers2, receive2) = mpsc::channel::<String>(8);
         let net2 = Arc::new(Net::satellite(
@@ -2661,15 +2668,14 @@ mod tests {
             true,
         ));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(net2)));
-        cx.run_until_parked();
         // Drain the initial playback.get triggered by LinkEvent::Connected.
-        let init_rpc = recv_rpc(&mut calls2);
+        let init_rpc = recv_rpc(cx, &mut calls2);
         assert!(init_rpc.contains("playback.get"), "got {init_rpc}");
         player.update(cx, |p, cx| {
             p.rate(rec_reconn, Some(60), cx);
             p.rate(rec_reconn, Some(80), cx);
         });
-        let new_first = recv_rpc(&mut calls2);
+        let new_first = recv_rpc(cx, &mut calls2);
         assert!(new_first.contains("\"rating\":60"), "got {new_first}");
         // Deliver the stale reply from the old connection while new_first is in flight.
         reply(&old_rpc, rec_reconn, Some(40), 1);
@@ -2684,16 +2690,7 @@ mod tests {
             "stale old-session reply must not release new session's in-flight lock"
         );
         reply_on(&answers2, &new_first, rec_reconn, Some(60), 1);
-        let mut new_second = None;
-        crate::places::tests::until(cx, "new session queued 80 sent", |_| {
-            new_second = calls2.try_recv().ok();
-            new_second.is_some()
-        });
-        assert!(
-            new_second
-                .as_deref()
-                .is_some_and(|s| s.contains("\"rating\":80")),
-            "got {new_second:?}"
-        );
+        let new_second = recv_rpc(cx, &mut calls2);
+        assert!(new_second.contains("\"rating\":80"), "got {new_second}");
     }
 }
