@@ -122,7 +122,7 @@ A server whose data directory is not the folder's owner, or cannot tell whose it
 - **Before a migration**, the copy goes to `<data-dir>/backups/` instead. The server logs a warning and records a failure that `ritornelctl status` shows, naming the folder, the data directory that owns it, and how to give this data directory a folder of its own. If `<data-dir>/backups/` is a link, even one that leads nowhere, or resolves outside the data directory, nothing is written through it and the migration does not run, so the server does not start.
 - **On demand**, `server.backup` (`ritornelctl backup`) is refused with `reason: backup_place_foreign` (another data directory's folder) or `backup_place_unclear` (no owner can be told, so the folder is no one's to write to), naming the folder and how to settle it.
 
-A backup restored into the data directory it was taken from, with the same backup folder setting, goes on writing to the same folder. One restored to a new path that replaces the old one takes the folder over when the new path is put on the first line of `ritornel-data-dir.txt`; `README.txt` in every backup says so.
+A backup restored into the data directory it was taken from, with the same backup folder setting, goes on writing to the same folder. One restored to a new path that replaces the old one takes the folder over when the new path is put on the first line of `ritornel-data-dir.txt`; `README.txt` in every backup says so. See [`docs/internals/cutover.md`](cutover.md) for the ordered `v0.1` to `v0.2` backup, migration, and rollback procedure.
 
 ## External player discovery and streaming
 

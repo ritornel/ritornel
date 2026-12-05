@@ -2,7 +2,7 @@
 
 Ritornel stores all persistent state in two SQLite databases opened and migrated by `crates/ritornel-store` (and extended by `crates/ritornel-engine`): `library.db` and `server.db`. The authoritative table, index, trigger, and view definitions live in the generated snapshots [`schema/library.sql`](../../schema/library.sql) and [`schema/server.sql`](../../schema/server.sql), produced directly from `crates/ritornel-engine/migrations/library/` and `crates/ritornel-store/migrations/server/` and checked in CI by `schema_snapshot.rs`. Every `server.db` table is also classified in [`schema/tables.toml`](../../schema/tables.toml) and verified against `schema/server.sql` by `scripts/check-schema.py`.
 
-This guide documents the cross-cutting rules behind those schemas: why state is split across two files, which tables are durable versus rebuildable, how immutability and ratings work, and how revisions and migrations are enforced. See [`docs/internals/server.md`](server.md) for SQLite connection pragmas, backups, and write serialization.
+This guide documents the cross-cutting rules behind those schemas: why state is split across two files, which tables are durable versus rebuildable, how immutability and ratings work, and how revisions and migrations are enforced. See [`docs/internals/server.md`](server.md) for SQLite connection pragmas, backups, and write serialization, and [`docs/internals/cutover.md`](cutover.md) for the `v0.1` to `v0.2` migration and rollback runbook.
 
 ## Two-database split
 
