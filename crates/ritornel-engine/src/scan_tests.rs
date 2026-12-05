@@ -2003,6 +2003,7 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
     // A scrobble of that song, imported, binds to it.
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -2024,6 +2025,7 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
         cursor: "{}".to_owned(),
     };
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,
@@ -2595,6 +2597,7 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
     let mut rig = Rig::new();
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -2616,16 +2619,18 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
         cursor: "{}".to_owned(),
     };
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,
             full: false,
         })
         .unwrap();
-    let mut stream = crate::import_store::tests::stream(T0 - 30_000, 20_000, title);
+    let mut stream = crate::history_tests::import_store_tests::stream(T0 - 30_000, 20_000, title);
     stream.artist = artist.to_owned();
     stream.album = None;
     rig.library
+        .history()
         .apply_streams(
             WriteRequest {
                 method: crate::APPLY_METHOD,
@@ -2645,7 +2650,7 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
         )
     };
     assert_eq!(bound(&rig), "-");
-    let plays = rig.library.derived_history().unwrap();
+    let plays = rig.library.history().derived_history().unwrap();
 
     // The scan that adds it binds both, with no sync of Last.fm: the
     // scrobble's play and the stream's both name the song.
@@ -2656,7 +2661,10 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
         rig.one("SELECT count(*) FROM play_event WHERE recording_id IS NOT NULL"),
         "2"
     );
-    assert_eq!(rig.library.derived_history().unwrap().len(), plays.len());
+    assert_eq!(
+        rig.library.history().derived_history().unwrap().len(),
+        plays.len()
+    );
 }
 
 #[test]
@@ -2673,6 +2681,7 @@ fn a_scan_cut_off_after_its_resolve_judges_the_imported_tracks_when_it_is_taken_
     let mut rig = Rig::new();
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -2694,6 +2703,7 @@ fn a_scan_cut_off_after_its_resolve_judges_the_imported_tracks_when_it_is_taken_
         cursor: "{}".to_owned(),
     };
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,

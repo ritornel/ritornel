@@ -121,7 +121,7 @@ impl Core {
             &mut problems,
             &mut unread,
             RecordProblemKind::ListensUndelivered,
-            server.failing_deliveries().map_err(text),
+            server.history().failing_deliveries().map_err(text),
             false,
         );
         // The account signed in now: its imports and its refusals are the
@@ -138,6 +138,7 @@ impl Core {
         let imports = signed_in.clone().and_then(|account| {
             account.map_or(Ok(None), |(account, _)| {
                 server
+                    .history()
                     .failing_jobs(crate::lastfm::SYNC_JOB, &account.to_lowercase())
                     .map_err(text)
             })
@@ -154,6 +155,7 @@ impl Core {
             &mut unread,
             RecordProblemKind::SignInNeeded,
             server
+                .history()
                 .session_refused(SERVICE)
                 .map(|since| {
                     since.map(|since_ms| Failing {
@@ -171,12 +173,14 @@ impl Core {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(library) = library.as_ref() {
             let lost = server
+                .history()
                 .record_dismissal()
                 .map_err(text)
                 .map(|dismissal| dismissal.map_or(i64::MIN, |held| held.through_revision))
                 .and_then(|after| {
                     let (account, scrobbling) = signed_in.clone()?.unzip();
                     library
+                        .history()
                         .lost_scrobbles(after, account.as_deref(), scrobbling.unwrap_or(false))
                         .map_err(text)
                 });
@@ -259,6 +263,7 @@ impl Core {
         if let Some(revision) = revision {
             stores
                 .server()
+                .history()
                 .dismiss_record(Dismissal {
                     through_revision: revision,
                     command: params.idempotency_key,

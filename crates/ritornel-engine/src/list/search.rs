@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use ritornel_contract::{Id, ListKind, Row, SearchResults, SongFound};
 use rusqlite::Connection;
 
-use super::{CHUNK, fold, for_each_in, open, placeholders, rows};
+use super::{CHUNK, fold, for_each_in, open, placeholders, reached, reached_release, rows};
 use crate::{Error, LibraryStore};
 
 /// What was typed, read for matching.

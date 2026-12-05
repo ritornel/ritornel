@@ -465,13 +465,15 @@ fn read_session(
                 if !wanted {
                     return Ok((0, false));
                 }
-                let done = library.ingest_device_counters(&DeviceCounterRead {
-                    target: target.id,
-                    host: core.server_id(),
-                    entries: &entries,
-                    heart_rating,
-                    run,
-                })?;
+                let done = library
+                    .history()
+                    .ingest_device_counters(&DeviceCounterRead {
+                        target: target.id,
+                        host: core.server_id(),
+                        entries: &entries,
+                        heart_rating,
+                        run,
+                    })?;
                 if done.plays > 0 || done.loves > 0 {
                     info!(
                         device = %target.id,
@@ -764,7 +766,7 @@ pub(super) fn baseline(
     let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());
     for (name, bytes) in logs {
         let read = log_read(core, target, probe, zone.as_deref(), name, bytes);
-        library.baseline_device_log(&read)?;
+        library.history().baseline_device_log(&read)?;
     }
     Ok(())
 }
@@ -776,7 +778,9 @@ fn ingest(
     here: &Here,
     evidence: &DeviceLogInventory,
 ) -> Result<u64, Error> {
-    let ingested = library.ingest_device_logs(reads, here.driver.as_ref(), evidence)?;
+    let ingested = library
+        .history()
+        .ingest_device_logs(reads, here.driver.as_ref(), evidence)?;
     let mut lines = 0;
     for (read, done) in reads.iter().zip(ingested) {
         if done.lines > 0 {

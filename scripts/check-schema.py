@@ -18,8 +18,11 @@ import guardrails_lib as gl
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Legacy v0.1 monolith retired during the v0.2 storage rewrite.
-LEGACY_SQL_JSON_DIRS = ("crates/ritornel-engine/",)
+# Legacy v0.1 SQL JSON queries retired during the v0.2 storage rewrite.
+# `crates/ritornel-history/` is temporarily allowlisted while existing
+# scrobble-delivery json_extract queries move cleanly out of ritornel-engine
+# (removed in #473).
+LEGACY_SQL_JSON_DIRS = ("crates/ritornel-engine/", "crates/ritornel-history/")
 
 # Require uppercase SQL keywords (or paired SELECT...FROM / UPDATE...SET) so
 # ordinary UI/log copy like "Select a folder -> Library" never false-positives.

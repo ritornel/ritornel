@@ -111,6 +111,10 @@ shipped = true
 baseline_loc = 52670
 shipped = true
 
+[crates."crates/ritornel-history"]
+baseline_loc = 0
+shipped = true
+
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
 shipped = true

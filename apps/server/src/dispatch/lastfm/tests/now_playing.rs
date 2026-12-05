@@ -247,14 +247,20 @@ async fn a_satellite_start_requires_an_enabled_session_and_a_restored_library_mu
                 .unwrap()
                 .unwrap()
                 .account;
-            assert!(library.opened_restored(Some(account)).unwrap().is_some());
+            assert!(
+                library
+                    .history()
+                    .opened_restored(Some(account))
+                    .unwrap()
+                    .is_some()
+            );
             account
         })
         .unwrap();
     h.began(&desk, 0);
     h.settle().await;
     h.core
-        .with_library(|_, library| assert!(library.release_hold(account).unwrap()))
+        .with_library(|_, library| assert!(library.history().release_hold(account).unwrap()))
         .unwrap();
     h.settle().await;
     assert!(h.titles().is_empty());

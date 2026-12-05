@@ -1,0 +1,19 @@
+# Strict Clippy bans for ritornel-history (mirrors clippy.template.toml plus
+# async-layer blocking bans).
+
+disallowed-methods = [
+    { path = "tokio::runtime::Runtime::new", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },
+    { path = "tokio::runtime::Builder::new_multi_thread", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },
+    { path = "tokio::runtime::Builder::new_current_thread", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "use bounded channels so slow consumers apply backpressure" },
+    { path = "std::sync::mpsc::channel", reason = "use bounded sync_channel or bounded async channels" },
+    { path = "tokio::task::spawn_blocking", reason = "route blocking work through the dedicated store or worker pool" },
+    { path = "tokio::spawn", reason = "route background tasks through a tracked TaskTracker or worker pool" },
+    { path = "std::thread::spawn", reason = "route background threads through tracked worker pools" },
+    { path = "std::sync::PoisonError::into_inner", reason = "do not silently recover poisoned mutex state" },
+    { path = "std::sync::Arc::try_unwrap", reason = "do not rely on exclusive Arc teardown; use explicit ownership" },
+    { path = "tokio::runtime::Handle::block_on", reason = "never block on async runtimes from history code" },
+    { path = "tokio::runtime::Runtime::block_on", reason = "never block on async runtimes from history code" },
+    { path = "futures::executor::block_on", reason = "never block on async executors from history code" },
+    { path = "std::thread::sleep", reason = "never sleep threads in history code" },
+]

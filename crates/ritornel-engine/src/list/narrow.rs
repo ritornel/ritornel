@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use ritornel_contract::{AlbumRef, Id, MAX_FILTER_IDS, Predicate, RecordType};
 use rusqlite::{Connection, ToSql};
 
-use super::ListError;
+use super::{ListError, reached};
 use crate::Error;
 
 const DAY_MS: i64 = 86_400_000;
@@ -102,7 +102,7 @@ fn found(connection: &Connection, sql: &str, with: &[&dyn ToSql]) -> Result<Vec<
 fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<Vec<Found>, Error> {
     match predicate {
         Predicate::RatedAtLeast { rating } => {
-            let rated = crate::ratings::rated_at_least(connection, i64::from(*rating))?;
+            let rated = ritornel_history::ratings::rated_at_least(connection, i64::from(*rating))?;
             let keys = serde_json::to_string(&rated)?;
             found(
                 connection,

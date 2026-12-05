@@ -1,6 +1,6 @@
 # Identity
 
-Ritornel resolves local audio files and imported scrobbles into canonical recordings, releases, release groups, track appearances, and artists without ever modifying, renaming, or deleting music files. Pure extraction, normalization, recording resolution, catalog projection, and scrobble matching live in `crates/ritornel-domain/src/{payload,extract,normalize,resolve,catalog,discs,scrobble,library}.rs`; stream probing, packet hashing and raw tag reading live in `ritornel-audio`; filesystem walking, scanning, persistence, resident catalog projection, diagnostics, curation, and artist portraits live in `crates/ritornel-engine/src/resolver_task/` and `crates/ritornel-engine/src/{walk,media,scan,scan_store,curation_store,import_store,artist_pictures}.rs`; folder watching lives in `apps/server/src/watch.rs`.
+Ritornel resolves local audio files and imported scrobbles into canonical recordings, releases, release groups, track appearances, and artists without ever modifying, renaming, or deleting music files. Pure extraction, normalization, recording resolution, catalog projection, and scrobble matching live in `crates/ritornel-domain/src/{payload,extract,normalize,resolve,catalog,discs,scrobble,library}.rs`; stream probing, packet hashing and raw tag reading live in `ritornel-audio`; filesystem walking, scanning, persistence, resident catalog projection, diagnostics, curation, and artist portraits live in `crates/ritornel-engine/src/resolver_task/` and `crates/ritornel-engine/src/{walk,media,scan,scan_store,curation_store,artist_pictures}.rs` (with scrobble matching persistence in `crates/ritornel-history/src/import_store.rs`); folder watching lives in `apps/server/src/watch.rs`.
 
 See [`docs/internals/schema.md`](schema.md) for durable vs. rebuildable tables and insert-only `assignment` rules, [`docs/internals/server.md`](server.md) for scan jobs and data layout, and [`docs/internals/history.md`](history.md) for how bindings feed listening history.
 
@@ -81,7 +81,7 @@ Resolution runs on the resident `ResolverTask` worker thread (`resolve.rs`, `res
 
 ## Scrobble matching
 
-Matching text-only imported scrobbles (`scrobble_subject` source items) to the library is a pure function in `crates/ritornel-domain/src/scrobble.rs` (`MATCHER_VERSION = 2`) run by `crates/ritornel-engine/src/import_store.rs`:
+Matching text-only imported scrobbles (`scrobble_subject` source items) to the library is a pure function in `crates/ritornel-domain/src/scrobble.rs` (`MATCHER_VERSION = 2`) run by `crates/ritornel-history/src/import_store.rs`:
 
 - **Never creates catalog entities:** A scrobble either binds to an existing canonical recording or stays unbound.
 - **Two-pass matching:** First compares normalized `(artist, title)` (`Rule::Exact`), then compares loosely (`Rule::Loose`, folding spacing, punctuation, leading `"The"`, accents, and featured artists). Album titles disambiguate multiple matching recordings and hold back single-recording matches when the scrobble's album fits none of the recording's appearances. Service-supplied MBIDs support matching and never bind alone.

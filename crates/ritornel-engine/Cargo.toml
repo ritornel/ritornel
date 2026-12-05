@@ -17,6 +17,7 @@ ritornel-contract.workspace = true
 ritornel-domain.workspace = true
 ritornel-audio.workspace = true
 ritornel-store.workspace = true
+ritornel-history = { workspace = true, default-features = false }
 # What a history source hands over: import records, a cursor and loves.
 ritornel-source.workspace = true
 # What a device family hands over, and what a file on a device must be.
@@ -103,7 +104,7 @@ sysctl = "0.7.1"
 [features]
 default = ["audio-output", "extra-image-formats", "portable-sync"]
 extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
-portable-sync = ["dep:ritornel-device"]
+portable-sync = ["dep:ritornel-device", "ritornel-history/portable-sync"]
 # Plays through the system's default output where the platform has one
 # (macOS, iOS, Linux and Windows). Without it, a server can still play into the null
 # output, which discards what it is given.
@@ -111,6 +112,7 @@ audio-output = ["dep:cpal"]
 
 [dev-dependencies]
 ritornel-store = { workspace = true, features = ["test-helpers"] }
+ritornel-history = { workspace = true, features = ["test-helpers"] }
 tokio = { version = "1.54.1", features = ["rt"] }
 # Reads a player's log as the server does, so that what is tested is a log.
 ritornel-device-rockbox.workspace = true

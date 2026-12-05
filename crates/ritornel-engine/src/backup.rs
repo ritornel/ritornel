@@ -365,7 +365,7 @@ pub fn copy_database(from: &Path, to: &Path) -> Result<(), Error> {
 /// leaves it. Returns whether any hold was written.
 pub fn hold_sending(copy: &Path, taken_at_ms: i64) -> Result<bool, Error> {
     let connection = Location::File(copy.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    let held = crate::delivery_store::hold_sending(&connection, taken_at_ms)?;
+    let held = ritornel_history::delivery_store::hold_sending(&connection, taken_at_ms)?;
     drop(connection);
     std::fs::OpenOptions::new()
         .write(true)
@@ -693,18 +693,20 @@ mod tests {
         // unplanned, staged, or satellite outbox plays may exist), the copy
         // holds each account independently.
         let first = library
+            .history()
             .ensure_service_account("lastfm", "someone", None)
             .unwrap();
         let second = library
+            .history()
             .ensure_service_account("lastfm", "another", None)
             .unwrap();
         let copy = scratch.0.join("copy.db");
         copy_database(&path, &copy).unwrap();
         assert!(hold_sending(&copy, 1_762_000_000_000).unwrap());
         // The library copied is not held.
-        assert_eq!(library.held_for_import(first).unwrap(), None);
-        assert_eq!(library.held_for_import(second).unwrap(), None);
-        assert_eq!(library.any_held_for_import().unwrap(), None);
+        assert_eq!(library.history().held_for_import(first).unwrap(), None);
+        assert_eq!(library.history().held_for_import(second).unwrap(), None);
+        assert_eq!(library.history().any_held_for_import().unwrap(), None);
         drop(library);
 
         // Put back and opened, each account is held from then on, and opened
@@ -723,7 +725,7 @@ mod tests {
                 .read(|connection| {
                     Ok(connection.query_row(
                         "SELECT EXISTS (SELECT 1 FROM library_setting WHERE key = ?1)",
-                        [crate::delivery_store::HELD_SETTING],
+                        [ritornel_history::delivery_store::HELD_SETTING],
                         |row| row.get::<_, bool>(0),
                     )?)
                 })
@@ -734,27 +736,42 @@ mod tests {
             taken_at_ms: 1_762_000_000_000,
             since_ms: Some(1_763_000_000_000),
         });
-        assert_eq!(restored.opened_restored(Some(first)).unwrap(), held);
+        assert_eq!(
+            restored.history().opened_restored(Some(first)).unwrap(),
+            held
+        );
         assert!(!has_legacy());
         clock.set(1_763_000_500_000);
-        assert_eq!(restored.opened_restored(Some(first)).unwrap(), held);
-        assert_eq!(restored.held_for_import(first).unwrap(), held);
-        assert_eq!(restored.held_for_import(second).unwrap(), held);
+        assert_eq!(
+            restored.history().opened_restored(Some(first)).unwrap(),
+            held
+        );
+        assert_eq!(restored.history().held_for_import(first).unwrap(), held);
+        assert_eq!(restored.history().held_for_import(second).unwrap(), held);
         // An import for the first account lifts only its hold, leaving the
         // second account held until it syncs too. Once the active account is
         // released (or when signed out after first open), a dormant orphan
         // hold stays persisted without re-reporting a restore on later starts.
-        assert!(restored.release_hold(first).unwrap());
-        assert!(!restored.release_hold(first).unwrap());
-        assert_eq!(restored.held_for_import(first).unwrap(), None);
-        assert_eq!(restored.held_for_import(second).unwrap(), held);
-        assert_eq!(restored.opened_restored(Some(first)).unwrap(), None);
-        assert_eq!(restored.opened_restored(None).unwrap(), None);
-        assert_eq!(restored.opened_restored(Some(second)).unwrap(), held);
-        assert!(restored.release_hold(second).unwrap());
-        assert!(!restored.release_hold(second).unwrap());
-        assert_eq!(restored.held_for_import(second).unwrap(), None);
-        assert_eq!(restored.opened_restored(Some(second)).unwrap(), None);
+        assert!(restored.history().release_hold(first).unwrap());
+        assert!(!restored.history().release_hold(first).unwrap());
+        assert_eq!(restored.history().held_for_import(first).unwrap(), None);
+        assert_eq!(restored.history().held_for_import(second).unwrap(), held);
+        assert_eq!(
+            restored.history().opened_restored(Some(first)).unwrap(),
+            None
+        );
+        assert_eq!(restored.history().opened_restored(None).unwrap(), None);
+        assert_eq!(
+            restored.history().opened_restored(Some(second)).unwrap(),
+            held
+        );
+        assert!(restored.history().release_hold(second).unwrap());
+        assert!(!restored.history().release_hold(second).unwrap());
+        assert_eq!(restored.history().held_for_import(second).unwrap(), None);
+        assert_eq!(
+            restored.history().opened_restored(Some(second)).unwrap(),
+            None
+        );
     }
 
     #[test]

@@ -1235,6 +1235,7 @@ fn scan_restart_after_startup_catch_up_still_matches_imported_plays() {
     let mut rig = Rig::new();
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "listener", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -1256,13 +1257,14 @@ fn scan_restart_after_startup_catch_up_still_matches_imported_plays() {
         cursor: "{}".to_owned(),
     };
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,
             full: false,
         })
         .unwrap();
-    assert_eq!(rig.library.match_library().unwrap(), 0);
+    assert_eq!(rig.library.history().match_library().unwrap(), 0);
     let subject_rec_before: Option<i64> = rig
         .library
         .read(|c| {
@@ -1492,6 +1494,7 @@ fn projection_rebinding_plays_emits_stats_invalidation() {
 
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "listener", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -1513,13 +1516,14 @@ fn projection_rebinding_plays_emits_stats_invalidation() {
         cursor: "{}".to_owned(),
     };
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,
             full: false,
         })
         .unwrap();
-    rig.library.match_library_for(account).unwrap();
+    rig.library.history().match_library_for(account).unwrap();
     let play_rec_before: Option<i64> = rig
         .library
         .read(|c| {
@@ -1780,6 +1784,7 @@ fn retire_updating_heard_names_emits_stats_invalidation() {
 
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "listener", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -1801,6 +1806,7 @@ fn retire_updating_heard_names_emits_stats_invalidation() {
         cursor: "{}".to_owned(),
     };
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,

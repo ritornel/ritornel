@@ -1557,9 +1557,16 @@ mod tests {
         let place = elsewhere(&scratch);
         let taken = backup(&dir, &place, About::default()).unwrap();
         // With no service accounts there is nothing to hold back.
-        assert_eq!(open(&dir.library_db()).any_held_for_import().unwrap(), None);
+        assert_eq!(
+            open(&dir.library_db())
+                .history()
+                .any_held_for_import()
+                .unwrap(),
+            None
+        );
         assert_eq!(
             open(&taken.path.join("library.db"))
+                .history()
                 .any_held_for_import()
                 .unwrap(),
             None
@@ -1600,19 +1607,27 @@ mod tests {
         )
         .unwrap();
         let first = library
+            .history()
             .ensure_service_account("lastfm", "first", None)
             .unwrap();
         let second = library
+            .history()
             .ensure_service_account("lastfm", "second", None)
             .unwrap();
         drop(library);
         let place = elsewhere(&scratch);
         let taken = backup(&dir, &place, About::default()).unwrap();
         // The live library is untouched; the backup holds every account.
-        assert_eq!(open(&dir.library_db()).any_held_for_import().unwrap(), None);
+        assert_eq!(
+            open(&dir.library_db())
+                .history()
+                .any_held_for_import()
+                .unwrap(),
+            None
+        );
         let copy = open(&taken.path.join("library.db"));
-        assert!(copy.held_for_import(first).unwrap().is_some());
-        assert!(copy.held_for_import(second).unwrap().is_some());
+        assert!(copy.history().held_for_import(first).unwrap().is_some());
+        assert!(copy.history().held_for_import(second).unwrap().is_some());
         let readme = std::fs::read_to_string(taken.path.join("README.txt")).unwrap();
         assert!(readme.contains("scrobbles nothing"), "{readme}");
     }

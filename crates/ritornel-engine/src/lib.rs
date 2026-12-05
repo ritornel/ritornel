@@ -14,7 +14,7 @@
 //!   with the pure resolver in `ritornel-domain`.
 //! - The [`playback`] module: the player, its queue and session, the
 //!   listen recorder and the audio pipeline, and the outbox that delivers
-//!   each listen to the history ingest call in `history_store`.
+//!   each listen to the history ingest call in `ritornel-history`.
 //!
 //! Nothing reads the system clock or the system's random numbers directly.
 //! A store is given a [`Clock`] and an [`Entropy`], and every time, ID, key
@@ -38,25 +38,14 @@ mod artist_pictures;
 pub mod backup;
 pub mod covers;
 mod curation_store;
-mod delivery_store;
-#[cfg(feature = "portable-sync")]
-mod device_counter;
-#[cfg(feature = "portable-sync")]
-mod device_log;
 #[cfg(test)]
 mod evidence_tests;
-mod export;
-mod history_facts;
-mod history_heard;
-mod history_pages;
 #[cfg(test)]
 mod history_size;
-mod history_store;
-mod history_stream;
-mod history_streams;
+#[cfg(test)]
+mod history_tests;
 #[cfg(test)]
 mod identity_tests;
-mod import_store;
 mod inspect;
 pub mod invent;
 mod list;
@@ -68,8 +57,6 @@ mod platform;
 pub mod playback;
 #[cfg(test)]
 mod proposal_tests;
-mod ratings;
-mod record_health;
 mod replay_gain;
 mod resolver_task;
 mod scan;
@@ -82,7 +69,6 @@ mod stats;
 mod store_bridge;
 #[cfg(test)]
 mod store_tests;
-mod stream_import;
 #[cfg(feature = "portable-sync")]
 pub mod sync;
 #[cfg(test)]
@@ -107,35 +93,11 @@ pub use artist_pictures::{
     KnownPictureFolder, LastPictureImport, PictureFolder, PicturesImported, check_picture_folder,
 };
 pub use curation_store::is_policy;
-pub use delivery_store::{
-    DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, RECHECK_AFTER_MS, SEND_WITHIN_MS,
-    Settled,
-};
-#[cfg(feature = "portable-sync")]
-pub use device_counter::{
-    COUNTER_INGEST_METHOD, CounterEntry, DeviceCounterIngested, DeviceCounterRead, LatestCounter,
-    MAX_PLAUSIBLE_DELTA,
-};
-#[cfg(feature = "portable-sync")]
-pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
-pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
-pub use history_pages::Today;
-pub use history_store::{
-    CorrectionTargets, INGEST_METHOD, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
-    ListenRow, ListenerZones, Observations, PlayCursor, PlayRow, Rebuilt, SendStamps,
-    ZonePeriodRow,
-};
-pub use import_store::{
-    Doubtful, ImportReport, LOVES_METHOD, LoveRow, MATCH_METHOD, SERVICES, ServiceAccount,
-    TrackDetail,
-};
 pub use inspect::{
     InspectTableError, LibraryConflicts, LibraryQueueDepths, ServerOutboxPage, ServerQueueDepths,
 };
 pub use list::{ListError, View};
 pub use lookup_store::{Asked, KeptReply, reads_as_disc_reply};
-pub use ratings::Said;
-pub use record_health::{Dismissal, Failing, LostScrobbles};
 pub use resolver_task::{CATALOG_PROJECT_METHOD, ProjectedWrite, ProjectionWait, Resolved};
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.
@@ -143,6 +105,21 @@ pub use ritornel_contract::Id;
 pub use ritornel_domain::history::GROUPER_VERSION;
 /// The wall clock in a zone at an instant: what a local date is read with.
 pub use ritornel_domain::history::{LocalTime, known_zone, local_time, start_of_day_ms};
+pub use ritornel_history::{
+    APPLY_METHOD, CorrectionTargets, DELIVERY_METHOD, Dismissal, Doubtful, Due,
+    ELIGIBILITY_VERSION, EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History,
+    INGEST_METHOD, ImportReport, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LOVES_METHOD,
+    ListenRecord, ListenRow, ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations,
+    PlayCursor, PlayRow, Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said,
+    SendStamps, ServerHistory, ServiceAccount, Settled, StoredRun, Today, TrackDetail, UNDO_METHOD,
+    ZonePeriodRow,
+};
+#[cfg(feature = "portable-sync")]
+pub use ritornel_history::{
+    COUNTER_INGEST_METHOD, CounterEntry, DeviceCounterIngested, DeviceCounterRead,
+    DeviceLogIngested, DeviceLogInventory, DeviceLogRead, LatestCounter, MAX_PLAUSIBLE_DELTA,
+    SendingTo,
+};
 pub use ritornel_store::{
     BackupFailed, BackupTaken, Changed, Client, Clock, Command, CommitHook, Committed, Entropy,
     Error, Fingerprint, HubLink, InvalidationSet, Job, JobCancel, JobState, JobStop, LibraryMeta,
@@ -153,7 +130,6 @@ pub use ritornel_store::{
 pub use scan::{ScanRun, ScanSettings, run_scan, scan_summary};
 pub use scan_store::{SIDECARS_METHOD, Source};
 pub use store_bridge::{LibraryStore, ServerStore};
-pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
 
 /// The version of the play rule in force, which a dry run's report records.
 pub const PLAY_RULE_VERSION: i64 = ritornel_domain::history::PlayRule::CURRENT.version;

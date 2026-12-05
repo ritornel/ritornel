@@ -82,6 +82,11 @@ impl ServerStore {
     pub fn close(self) -> Result<(), Error> {
         self.inner.close()
     }
+
+    /// Accesses server-side record-health reads and writes over this store.
+    pub fn history(&self) -> ritornel_history::ServerHistory<'_> {
+        ritornel_history::ServerHistory::new(&self.inner)
+    }
 }
 
 /// An open `library.db`, backed by [`ritornel_store::LibraryStore`] and its
@@ -104,10 +109,38 @@ impl Deref for LibraryStore {
 
 impl LibraryStore {
     fn wrap(inner: ritornel_store::LibraryStore) -> Self {
-        inner.on_history_input_change(Arc::new(crate::history_store::catalog_changed));
+        inner.on_history_input_change(Arc::new(ritornel_history::history_store::catalog_changed));
         let inner = Arc::new(inner);
         let resolver = crate::resolver_task::ResolverHandle::start(Arc::clone(&inner));
         Self { resolver, inner }
+    }
+
+    /// Accesses listening-history reads and writes over this library store.
+    pub fn history(&self) -> ritornel_history::History<'_> {
+        ritornel_history::History::new(&self.inner)
+    }
+
+    /// What an artist's page says of `listener`'s history with them, read
+    /// `today`. `None` if the library has no such artist.
+    pub fn artist_history(
+        &self,
+        listener: Id,
+        artist: Id,
+        today: crate::Today,
+    ) -> Result<Option<ritornel_contract::HistoryOf>, Error> {
+        self.history()
+            .artist_history(listener, artist, today, crate::list::album_tiles)
+    }
+
+    /// What a page says of `listener`'s history with an artist heard by name.
+    pub fn heard_artist_history(
+        &self,
+        listener: Id,
+        key: String,
+        today: crate::Today,
+    ) -> Result<Option<ritornel_contract::HistoryOf>, Error> {
+        self.history()
+            .heard_artist_history(listener, key, today, crate::list::album_tiles)
     }
 
     pub(crate) fn resolver(&self) -> &crate::resolver_task::ResolverHandle {

@@ -167,7 +167,7 @@ fn an_external_player_is_written_with_its_first_change_and_not_when_it_is_found(
         .add(request, None, what, &rig.server, Some(&rig.library))
         .unwrap();
     assert_eq!(kept(&rig), (1, 4, 0));
-    let listener = rig.library.default_listener().unwrap();
+    let listener = rig.library.history().default_listener().unwrap();
     assert!(listener.is_some());
     assert_eq!(rig.server.playback_listener(KITCHEN).unwrap(), listener);
     // The server's own has what it had.
@@ -300,6 +300,7 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
 
     // Each is taken in at its own endpoint.
     rig.library
+        .history()
         .ensure_external_player(own, KITCHEN, "Kitchen")
         .unwrap();
     rig.player.shutdown(&rig.server).unwrap();

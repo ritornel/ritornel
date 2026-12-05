@@ -1355,6 +1355,7 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner);
         let library = library.as_ref().ok_or_else(not_a_hub)?;
         let ingested = library
+            .history()
             .ingest_listen(
                 &record,
                 SendStamps {

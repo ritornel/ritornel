@@ -178,7 +178,7 @@ impl Core {
         self.with_stores(|stores| {
             for id in stores.server.other_players(self.server_id)? {
                 let named = match stores.library_read().as_ref() {
-                    Some(library) => library.player_name(id)?,
+                    Some(library) => library.history().player_name(id)?,
                     None => None,
                 };
                 let seen = Seen {
@@ -318,6 +318,7 @@ impl Core {
         })?);
         Self::library(stores, |library| {
             library
+                .history()
                 .ensure_external_player(self.server_id, id, &seen.name)
                 .map_err(refused)
         })?;
@@ -443,7 +444,9 @@ impl Core {
             // earlier run.
             if before.get(id).map(name_of).as_ref() != Some(&seen.name)
                 && let Some(Err(error)) = self.with_library(|_, library| {
-                    library.ensure_external_player(self.server_id, *id, &seen.name)
+                    library
+                        .history()
+                        .ensure_external_player(self.server_id, *id, &seen.name)
                 })
             {
                 warn!(%error, player = %id, "an external player's new name could not be kept");
@@ -659,7 +662,9 @@ mod tests {
 
         fn endpoint(&self) -> Option<String> {
             let id = self.device.player_id;
-            let named = self.core.with_library(|_, library| library.player_name(id));
+            let named = self
+                .core
+                .with_library(|_, library| library.history().player_name(id));
             named.unwrap().unwrap()
         }
     }

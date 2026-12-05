@@ -120,6 +120,7 @@ impl Core {
     /// one the player plays for.
     fn listener(library: &LibraryStore) -> Result<Id, RpcError> {
         library
+            .history()
             .default_listener()
             .map_err(refused)?
             .ok_or_else(|| RpcError::new(ErrorCode::Internal, "the library has no listener"))
@@ -141,6 +142,7 @@ impl Core {
         let undelivered = unsigned(stores.server().undelivered_listens().map_err(refused)?);
         let plays = Self::library(stores, |library| {
             library
+                .history()
                 .recent_plays(Self::listener(library)?, limit, after)
                 .map_err(refused)
         })?;
@@ -181,6 +183,7 @@ impl Core {
         };
         let plays = Self::library(stores, |library| {
             library
+                .history()
                 .plays_on_this_day(Self::listener(library)?, wanted)
                 .map_err(refused)
         })?;
@@ -211,6 +214,7 @@ impl Core {
         let started = std::time::Instant::now();
         let stream = Self::library(stores, |library| {
             library
+                .history()
                 .history_stream(Self::listener(library)?, today)
                 .map_err(refused)
         })?;
@@ -255,10 +259,15 @@ impl Core {
         Self::library(stores, |library| {
             let listener = Self::listener(library)?;
             let found = match (params.album, &params.artist_key, &params.key) {
-                (Some(album), None, None) => library.album_history(listener, album, today),
-                (None, Some(artist), Some(key)) => {
-                    library.heard_album_history(listener, artist.clone(), key.clone(), today)
+                (Some(album), None, None) => {
+                    library.history().album_history(listener, album, today)
                 }
+                (None, Some(artist), Some(key)) => library.history().heard_album_history(
+                    listener,
+                    artist.clone(),
+                    key.clone(),
+                    today,
+                ),
                 _ => {
                     return Err(RpcError::new(
                         ErrorCode::Invalid,
@@ -280,6 +289,7 @@ impl Core {
         let today = self.today();
         Self::library(stores, |library| {
             library
+                .history()
                 .heard_artists(Self::listener(library)?, *params, today)
                 .map_err(refused)
         })
@@ -293,6 +303,7 @@ impl Core {
         let today = self.today();
         Self::library(stores, |library| {
             library
+                .history()
                 .heard_albums(Self::listener(library)?, *params, today)
                 .map_err(refused)
         })
@@ -306,6 +317,7 @@ impl Core {
         let today = self.today();
         Self::library(stores, |library| {
             library
+                .history()
                 .track_history(Self::listener(library)?, params.appearance_id, today)
                 .map_err(refused)?
                 .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such track"))
@@ -315,6 +327,7 @@ impl Core {
     pub(super) fn history_zones(&self, stores: &Stores) -> Result<ZonePeriods, RpcError> {
         let zones = Self::library(stores, |library| {
             library
+                .history()
                 .zone_periods_of(Self::listener(library)?)
                 .map_err(refused)
         })?;
@@ -376,6 +389,7 @@ impl Core {
         let answer = Self::library(stores, |library| {
             let listener = Self::listener(library)?;
             library
+                .history()
                 .set_zone_periods(request, listener, expected, periods, |changed| {
                     changed.to_string()
                 })
@@ -397,7 +411,10 @@ impl Core {
         params: &TrackGetParams,
     ) -> Result<TrackDetail, RpcError> {
         let found = Self::library(stores, |library| {
-            library.track_detail(params.track_id).map_err(refused)
+            library
+                .history()
+                .track_detail(params.track_id)
+                .map_err(refused)
         })?
         .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such track"))?;
         Ok(TrackDetail {
@@ -437,6 +454,7 @@ impl Core {
         };
         let answer = Self::library(stores, |library| {
             library
+                .history()
                 .rebuild_history(request, dry_run, move |rebuilt| {
                     let answer = HistoryRebuilt {
                         receipt: Receipt {

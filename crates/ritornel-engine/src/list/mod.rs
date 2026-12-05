@@ -18,49 +18,7 @@
 //! a leading article set aside, accents and case ignored, names that start
 //! with no letter after Z.
 
-/// Whether a file reaches the appearance with this alias: a current
-/// assignment of a file that is not retired names it. A song or a record
-/// no file reaches any more, because its files were retagged onto another
-/// the library has, keeps its rows for whatever named them (a listen, a
-/// rating, a playlist entry), and is on no wall, in no search and in no
-/// queue until a file reaches it again. A file that is missing still
-/// reaches what it reached. Each is one lookup by
-/// `assignment_current_appearance`, so a window of rows costs a lookup a
-/// row. Nothing redirects an appearance or a release yet; merging them,
-/// which keeps each file's assignment where it was, must follow redirects
-/// here.
-macro_rules! reached {
-    ($ta:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM assignment asg
-               JOIN source_item si ON si.id = asg.source_item_id
-              WHERE asg.appearance_id = ",
-            $ta,
-            ".id AND asg.superseded_at_ms IS NULL AND si.item_kind = 'file'
-                AND si.retired_at_ms IS NULL)"
-        )
-    };
-}
-
-/// Whether a file reaches the release with this alias: one of its songs
-/// is [`reached`], found by `track_appearance_release`.
-macro_rules! reached_release {
-    ($r:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM track_appearance y WHERE y.release_id = ",
-            $r,
-            ".id AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = y.id) AND ",
-            reached!("y"),
-            ")"
-        )
-    };
-}
-
-/// [`reached`] of the appearance `ta`, for reads outside the lists.
-pub(crate) const REACHED_TA: &str = reached!("ta");
-
-/// [`reached_release`] of the release `r`, for reads outside the lists.
-pub(crate) const REACHED_RELEASE_R: &str = reached_release!("r");
+pub(crate) use ritornel_store::{REACHED_RELEASE_R, REACHED_TA, reached, reached_release};
 
 mod discography;
 pub(crate) mod fold;

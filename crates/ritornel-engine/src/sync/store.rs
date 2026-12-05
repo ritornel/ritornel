@@ -1866,7 +1866,7 @@ impl InDoubt {
             )?;
             let new_object_id = connection.last_insert_rowid();
             if outcome.play_source.is_counters() {
-                crate::device_counter::seed_written_snapshot(
+                ritornel_history::device_counter::seed_written_snapshot(
                     write,
                     self.target,
                     new_object_id,

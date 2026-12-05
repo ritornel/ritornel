@@ -494,7 +494,9 @@ fn dry_run_job(
     // A run applied keeps the report it was applied with: one applied
     // before this job began is not read at all, and one applied while it
     // ran keeps nothing of it.
-    if let Some(Ok(Some(_))) = core.with_library(|_, library| library.stored_run(params.run_id)) {
+    if let Some(Ok(Some(_))) =
+        core.with_library(|_, library| library.history().stored_run(params.run_id))
+    {
         return failed("the run is applied".to_owned());
     }
     let (streams, begun_at) = match core.staging().streams(params.run_id, core.now_ms()) {
@@ -508,9 +510,10 @@ fn dry_run_job(
         return;
     }
     let report = core.with_library(|_, library| {
-        let report = library.stream_dry_run(streams)?;
+        let report = library.history().stream_dry_run(streams)?;
         Ok::<_, ritornel_engine::Error>(
             library
+                .history()
                 .stored_run(params.run_id)?
                 .is_none()
                 .then_some(report),
@@ -628,7 +631,7 @@ fn apply_job(
     // A run this job applied before the server stopped, its job not yet
     // ended, is applied: its staged run is gone with the restart, and is
     // not needed.
-    match core.with_library(|_, library| library.stored_run(run)) {
+    match core.with_library(|_, library| library.history().stored_run(run)) {
         Some(Ok(Some(_))) => return finish(core, &job, JobState::Succeeded, None),
         Some(Err(failed)) => return fail_before_commit(core, &job, &cancel, failed.to_string()),
         Some(Ok(None)) | None => {}
@@ -657,7 +660,7 @@ fn apply_job(
     } = whole;
     before_commit();
     let applied = core.with_library(|_, library| {
-        library.apply_streams_guarded(
+        library.history().apply_streams_guarded(
             step(&job, ritornel_engine::APPLY_METHOD, &params),
             run,
             streams,
@@ -732,7 +735,7 @@ fn undo_job(
     };
     before_commit();
     let undone = core.with_library(|_, library| {
-        library.undo_streams_guarded(
+        library.history().undo_streams_guarded(
             step(&job, ritornel_engine::UNDO_METHOD, &params),
             params.run_id,
             cancel.clone(),

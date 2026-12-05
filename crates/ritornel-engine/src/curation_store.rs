@@ -372,30 +372,6 @@ pub(crate) fn apply_active_decision_rows(
     Ok(())
 }
 
-/// Active `(source_item_id, recording_id)` exclusions from `curation_decision`,
-/// with `recording_id` followed through `entity_successor`.
-pub(crate) fn active_exclusions(connection: &Connection) -> Result<Vec<(i64, i64)>, Error> {
-    let succ: HashMap<i64, i64> = rows(
-        connection,
-        "SELECT entity_id, successor_id FROM entity_successor WHERE kind = 'recording'",
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?
-    .into_iter()
-    .collect();
-    active_rows_of_kind(connection, "exclude")?
-        .into_iter()
-        .map(|(_, record)| {
-            let rec: ExcludeRecord = serde_json::from_str(&record)?;
-            Ok((
-                rec.source_item_id,
-                succ.get(&rec.recording_id)
-                    .copied()
-                    .unwrap_or(rec.recording_id),
-            ))
-        })
-        .collect()
-}
-
 /// Active `release_id -> release_group_id` owner choices.
 fn release_group_choices(connection: &Connection) -> Result<HashMap<i64, i64>, Error> {
     let mut choices = HashMap::new();

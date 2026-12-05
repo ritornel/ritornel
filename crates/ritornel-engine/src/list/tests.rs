@@ -967,7 +967,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     // The matcher reads only what a file reaches.
     let recordings = rig
         .library
-        .read(crate::import_store::catalog_recordings)
+        .read(ritornel_history::import_store::catalog_recordings)
         .unwrap();
     assert!(!recordings.is_empty());
     for recording in &recordings {
@@ -1091,6 +1091,7 @@ fn played_and_rated() -> Library {
         let stars = u32::try_from(at % 10).unwrap() * 10 + 10;
         library
             .store
+            .history()
             .set_rating(request, song.recording_id, Some(stars), |_, _| {
                 String::new()
             })

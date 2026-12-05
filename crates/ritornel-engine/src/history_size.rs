@@ -153,6 +153,7 @@ fn import(library: &LibraryStore, account: Id, plays: usize) -> std::time::Durat
             let to = batch.last().unwrap().played_at_ms + 1000;
             let records = std::mem::take(&mut batch);
             let stored = library
+                .history()
                 .ingest(Observations::Imports {
                     account,
                     batch: &Batch {
@@ -174,6 +175,7 @@ fn import(library: &LibraryStore, account: Id, plays: usize) -> std::time::Durat
 
 fn zone(library: &LibraryStore, listener: Id) {
     library
+        .history()
         .set_zone_periods(
             WriteRequest {
                 method: "history.setZones",
@@ -227,12 +229,13 @@ fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
     let invented = library(30);
     let store = &invented.store;
     let account = store
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
-    let listener = store.default_listener().unwrap().unwrap();
+    let listener = store.history().default_listener().unwrap().unwrap();
     zone(store, listener);
     import(store, account, 3_000);
-    let counts = store.play_counts(listener).unwrap();
+    let counts = store.history().play_counts(listener).unwrap();
     let total: i64 = counts.iter().map(|(_, plays, _)| plays).sum();
     let by_hand: i64 = store
         .read(|connection| {
@@ -249,7 +252,10 @@ fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
         "four fifths of the plays are of the library: {total}"
     );
     let artist = favourite(store);
-    let years = store.artist_plays_by_year(listener, artist).unwrap();
+    let years = store
+        .history()
+        .artist_plays_by_year(listener, artist)
+        .unwrap();
     assert!(years.windows(2).all(|pair| pair[0].0 < pair[1].0));
     assert!(years.first().unwrap().0 >= 2007 && years.last().unwrap().0 <= 2026);
     let of_artist: i64 = store
@@ -282,21 +288,26 @@ fn imported_size() {
         began.elapsed()
     );
     let account = store
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
-    let listener = store.default_listener().unwrap().unwrap();
+    let listener = store.history().default_listener().unwrap().unwrap();
     zone(store, listener);
     let took = import(store, account, PLAYS);
     eprintln!("imported {PLAYS} plays through the ingest call in {took:?}");
 
-    let counts = store.play_counts(listener).unwrap();
+    let counts = store.history().play_counts(listener).unwrap();
     let songs = slowest(5, || {
-        assert_eq!(store.play_counts(listener).unwrap().len(), counts.len());
+        assert_eq!(
+            store.history().play_counts(listener).unwrap().len(),
+            counts.len()
+        );
     });
     let artist = favourite(store);
     let years = slowest(5, || {
         assert!(
             !store
+                .history()
                 .artist_plays_by_year(listener, artist)
                 .unwrap()
                 .is_empty()
@@ -323,6 +334,7 @@ fn imported_size() {
     let album = page.records.first().unwrap().tile.album;
     let album_page = slowest(5, || {
         store
+            .history()
             .album_history(listener, album, today)
             .unwrap()
             .unwrap();
@@ -331,22 +343,47 @@ fn imported_size() {
     // with every play's hour of the listener's to hold the record's against.
     let song = store.album_page(album).unwrap().unwrap().tracks[0].appearance_id;
     let lean_back = slowest(5, || {
-        store.track_history(listener, song, today).unwrap().unwrap();
+        store
+            .history()
+            .track_history(listener, song, today)
+            .unwrap()
+            .unwrap();
     });
     // What the History tab reads: every counted play, by day and artist.
     let stream = slowest(3, || {
-        assert!(store.history_stream(listener, today).unwrap().months > 200);
+        assert!(
+            store
+                .history()
+                .history_stream(listener, today)
+                .unwrap()
+                .months
+                > 200
+        );
     });
     let report = slowest(1, || {
-        store.import_report(account, 50).unwrap();
+        store.history().import_report(account, 50).unwrap();
     });
     // What History's lists read: every artist and every album heard.
     let heard = ritornel_contract::HeardListParams::default();
     let artists = slowest(5, || {
-        assert!(store.heard_artists(listener, heard, today).unwrap().total > 0);
+        assert!(
+            store
+                .history()
+                .heard_artists(listener, heard, today)
+                .unwrap()
+                .total
+                > 0
+        );
     });
     let albums = slowest(5, || {
-        assert!(store.heard_albums(listener, heard, today).unwrap().total > 0);
+        assert!(
+            store
+                .history()
+                .heard_albums(listener, heard, today)
+                .unwrap()
+                .total
+                > 0
+        );
     });
     // What a change to the catalog adds to its write, where nothing of it
     // moves a play.
@@ -359,7 +396,7 @@ fn imported_size() {
                     client: None,
                 },
                 |write| {
-                    crate::history_store::catalog_changed(write)?;
+                    ritornel_history::history_store::catalog_changed(write)?;
                     Ok(String::new())
                 },
             )
@@ -367,6 +404,7 @@ fn imported_size() {
     });
     let began = Instant::now();
     store
+        .history()
         .rebuild_history(
             WriteRequest {
                 method: "history.rebuild",
@@ -378,7 +416,7 @@ fn imported_size() {
         )
         .unwrap();
     let rebuild = began.elapsed();
-    let matched = store.import_report(account, 0).unwrap();
+    let matched = store.history().import_report(account, 0).unwrap();
     eprintln!(
         "counts of every song ({} songs): {songs:?}\n\
          one artist's plays by year ({} years): {years:?}\n\
@@ -393,7 +431,11 @@ fn imported_size() {
          a full rebuild: {rebuild:?}\n\
          plays {}, matched {}",
         counts.len(),
-        store.artist_plays_by_year(listener, artist).unwrap().len(),
+        store
+            .history()
+            .artist_plays_by_year(listener, artist)
+            .unwrap()
+            .len(),
         page.plays,
         matched.plays,
         matched.matched_plays,
