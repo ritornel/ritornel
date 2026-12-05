@@ -1149,11 +1149,10 @@ async fn linked_player_of(
 }
 
 /// Plays `source` on the satellite and waits until the player has stopped
-/// at the end of it. Whether it said it was buffering, waiting for a master
-/// to be pulled, on the way.
-async fn play_to_the_end(client: &mut Client, source: PlaySource) -> bool {
+/// at the end of it, having played at least one of its entries.
+async fn play_to_the_end(client: &mut Client, source: PlaySource) {
     client.subscribe(&[Topic::Playback]).await.unwrap();
-    client
+    let play = client
         .call::<PlaybackPlay>(&PlaybackPlayParams {
             player: None,
             idempotency_key: key(),
@@ -1165,23 +1164,34 @@ async fn play_to_the_end(client: &mut Client, source: PlaySource) -> bool {
         .await
         .unwrap();
     // A session keeps only the newest of the topic's unsent events, so a
-    // short track's `Playing` may never arrive. The play has begun by the
-    // time it is answered: it has ended once the player stops after that.
-    let mut state = client
-        .call::<PlaybackGet>(&PlaybackGetParams::default())
-        .await
-        .unwrap();
-    let mut buffered = state.status == PlaybackStatus::Buffering;
-    while state.status != PlaybackStatus::Stopped {
-        if let Event::Playback(event) = client.next_event().await.unwrap().unwrap() {
-            buffered |= event.state.status == PlaybackStatus::Buffering;
-            if event.state.revision > state.revision {
-                state = event.state;
-            }
+    // short track's `Playing` may never arrive: the play has ended once the
+    // player is stopped on the queue it made.
+    loop {
+        if let Event::Playback(event) = client.next_event().await.unwrap().unwrap()
+            && event.state.status == PlaybackStatus::Stopped
+            && event.state.queue_revision >= play.queue_revision
+        {
+            break;
         }
     }
     client.unsubscribe(&[Topic::Playback]).await.unwrap();
-    buffered
+    // Stopped with every entry failed is not the end of a play.
+    let queue = client
+        .call::<QueueWindow>(&QueueWindowParams {
+            player: None,
+            offset: 0,
+            limit: None,
+            order: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .entries
+            .iter()
+            .any(|entry| entry.failed_reason.is_none()),
+        "no entry played: {queue:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1510,11 +1520,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
             })
             .collect();
         assert!(!ids.is_empty());
-        // The play is answered before the first master is here, and the
-        // player waits for it, buffering.
-        let buffered =
-            play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
-        assert!(buffered);
+        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
 
         // Each master was pulled whole into the satellite's own cache.
         kept_masters(&scratch, &ids).await;

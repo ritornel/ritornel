@@ -722,11 +722,19 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         let desk = start_playing_with(&scratch, "desk", 100, None).await;
         let mut desk_client = client(&scratch, "desk", &desk).await;
         let theirs = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: theirs }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                ids: theirs.clone(),
+            },
+        )
+        .await;
         while waiting(&scratch) > 1 {
             // sleep: between looks; the test's WAIT bounds them.
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // A pass ran, and took only the new ones there.
+        assert_eq!(heard("other").len(), 2 * theirs.len());
         assert_eq!((outbox().0, outbox().1), (held.clone(), attempts));
         assert!(!heard("other").contains(&held));
 
