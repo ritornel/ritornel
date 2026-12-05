@@ -631,12 +631,13 @@ impl RenderOnce for ScrollView {
                 .child(page_area)
                 .children(self.overlay)
                 .child(scrollbar),
-            move |viewport, target, _, cx| {
+            move |viewport, target, window, cx| {
                 let delta = reveal_delta(viewport, target, top_inset, 8.);
                 if delta != 0. {
                     reveal_state.update(cx, |s, cx| {
                         s.jump(delta, f32::from(viewport.size.height), cx);
                     });
+                    window.request_animation_frame();
                 }
             },
         )
@@ -1000,6 +1001,7 @@ mod tests {
                     rows = rows.child(reveal_focus(
                         div()
                             .id(("row", i))
+                            .debug_selector(move || format!("row-{i}"))
                             .h(px(40.))
                             .w_full()
                             .keyboard_button(format!("Row {i}"), rgba(0x5588ffff)),
@@ -1035,7 +1037,7 @@ mod tests {
         assert!(cx.refresh().is_ok());
         assert_eq!(scroll.read_with(cx, |s, _| s.top()), 0.);
 
-        let press = |cx: &mut VisualTestContext, spec: &'static str| {
+        let press = |cx: &mut VisualTestContext, spec: &'static str| -> usize {
             let keystroke =
                 Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
             cx.update(|window, cx| {
@@ -1049,19 +1051,34 @@ mod tests {
                 );
                 let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
             });
-            assert!(cx.refresh().is_ok());
+            // Drive scheduled frames (including request_animation_frame) without
+            // forcing an extra refresh, verifying rendered bounds actually move.
             cx.run_until_parked();
-            assert!(cx.refresh().is_ok());
+            let scheduled = cx.update(|w, cx| w.simulate_next_frame(cx));
+            cx.run_until_parked();
+            scheduled
         };
 
         // Tab past the 3 visible rows (120px viewport / 40px rows) down to row 6.
+        let mut scheduled = 0;
         for _ in 0..7 {
-            press(cx, "tab");
+            scheduled += press(cx, "tab");
         }
+        assert!(
+            scheduled > 0,
+            "ScrollView autoscroll must schedule a real next frame via request_animation_frame"
+        );
         let scrolled = scroll.read_with(cx, |s, _| s.top());
         assert!(
             scrolled >= 160.,
             "tabbing into offscreen row 6 must scroll viewport down (got top={scrolled})"
+        );
+        let row6 = cx
+            .debug_bounds("row-6")
+            .unwrap_or_else(|| unreachable!("row-6 rendered"));
+        assert!(
+            f32::from(row6.top()) >= 0. && f32::from(row6.bottom()) <= 120.,
+            "row-6 rendered bounds must be inside viewport without forced refresh (got {row6:?})"
         );
 
         // Manual scroll back to top while focus stays on row 6 must NOT snap back.

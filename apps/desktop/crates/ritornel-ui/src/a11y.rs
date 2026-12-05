@@ -367,9 +367,10 @@ impl InteractiveExt for Stateful<Div> {
         on_activate: impl Fn(&mut Window, &mut App) + Clone + 'static,
     ) -> Self {
         let tag = modal_tag();
+        let click_tag = tag.clone();
         let a11y = on_activate.clone();
         self.on_click(move |event: &ClickEvent, window, cx| {
-            if matches!(event, ClickEvent::Keyboard(_)) {
+            if matches!(event, ClickEvent::Keyboard(_)) && modal_allows(&click_tag, window, cx) {
                 on_activate(window, cx);
             }
         })
@@ -410,12 +411,12 @@ impl InteractiveExt for Stateful<Div> {
             return base;
         }
         let tag = modal_tag();
-        let (inc_tag, dec_tag) = (tag.clone(), tag);
+        let (key_tag, inc_tag, dec_tag) = (tag.clone(), tag.clone(), tag);
         let (inc, dec) = (on_change.clone(), on_change.clone());
         base.keyboard_focus(ring)
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let mods = event.keystroke.modifiers;
-                if !plain_or_shift(mods) {
+                if !plain_or_shift(mods) || !modal_allows(&key_tag, window, cx) {
                     return;
                 }
                 let delta = if mods.shift { slider.big_step } else { step };
@@ -607,6 +608,116 @@ mod tests {
 
         cx.update(|w, cx| set_modal(None, w, cx));
         assert!(cx.update(|w, cx| modal_allows(&bg_tag, w, cx)));
+    }
+
+    #[gpui::test]
+    fn autoscroll_with_scroll_handle_renders_focused_row_into_view_via_animation_frame(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::ScrollHandle;
+
+        struct QueueHost {
+            focus: FocusHandle,
+            scroll: ScrollHandle,
+            revealed: Rc<RefCell<Option<FocusHandle>>>,
+        }
+        impl Render for QueueHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut rows = div()
+                    .id("body")
+                    .h(px(120.))
+                    .w(px(240.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .flex()
+                    .flex_col();
+                for i in 0..10usize {
+                    rows = rows.child(reveal_focus(
+                        div()
+                            .id(("q", i))
+                            .debug_selector(move || format!("q-{i}"))
+                            .h(px(40.))
+                            .flex_none()
+                            .keyboard_button(format!("Item {i}"), rgba(0x5588ffff)),
+                    ));
+                }
+                let scroll = self.scroll.clone();
+                div()
+                    .id("q-root")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(autoscroll_on_focus(
+                        Rc::clone(&self.revealed),
+                        rows,
+                        move |viewport, target, window, _| {
+                            let delta = reveal_delta(viewport, target, 0., 8.);
+                            if delta != 0. {
+                                let offset = scroll.offset();
+                                let max_y = scroll.max_offset().y.max(px(0.));
+                                let next_y = (offset.y - px(delta)).clamp(-max_y, px(0.));
+                                if next_y != offset.y {
+                                    scroll.set_offset(gpui::point(offset.x, next_y));
+                                    window.request_animation_frame();
+                                }
+                            }
+                        },
+                    ))
+            }
+        }
+
+        let scroll = ScrollHandle::new();
+        let scroll_ref = scroll.clone();
+        let (_host, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            QueueHost {
+                focus,
+                scroll: scroll_ref,
+                revealed: Rc::default(),
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(240.), px(120.)));
+        assert!(cx.refresh().is_ok());
+
+        let mut scheduled_frames = 0;
+        for _ in 0..7 {
+            let keystroke = Keystroke::parse("tab").unwrap_or_else(|e| unreachable!("{e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            cx.run_until_parked();
+            scheduled_frames += cx.update(|w, cx| w.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        assert!(
+            scheduled_frames > 0,
+            "autoscroll must schedule a real next frame via request_animation_frame"
+        );
+        assert!(
+            f32::from(scroll.offset().y) <= -160.,
+            "ScrollHandle offset moved down (got {:?})",
+            scroll.offset()
+        );
+        let q6 = cx
+            .debug_bounds("q-6")
+            .unwrap_or_else(|| unreachable!("q-6 rendered"));
+        assert!(
+            f32::from(q6.top()) >= 0. && f32::from(q6.bottom()) <= 120.,
+            "q-6 rendered bounds must be inside viewport without forced refresh (got {q6:?})"
+        );
     }
 
     #[gpui::test]

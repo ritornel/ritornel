@@ -1081,7 +1081,7 @@ impl Render for UpNextCard {
                                     let next_y = (offset.y - px(delta)).clamp(-max_y, px(0.));
                                     if next_y != offset.y {
                                         scroll.set_offset(gpui::point(offset.x, next_y));
-                                        window.refresh();
+                                        window.request_animation_frame();
                                     }
                                 }
                             }

@@ -504,7 +504,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scope = self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone());
+        let scope = self
+            .lean
+            .as_ref()
+            .filter(|(l, _)| !l.read(cx).leaving())
+            .map(|(l, _)| l.read(cx).focus.clone());
         if ritornel_ui::handle_tab_navigation(event, scope.as_ref(), window, cx) {
             cx.stop_propagation();
             return;
@@ -635,7 +639,7 @@ impl Shell {
         ritornel_ui::set_modal(Some(lean_focus.clone()), window, cx);
         let focus_guard = cx.on_focus_out(&lean_focus, window, |shell, _, window, cx| {
             if let Some((lean, _)) = &shell.lean
-                && !shell.search.read(cx).focused(window, cx)
+                && !(lean.read(cx).leaving() && shell.search.read(cx).focused(window, cx))
             {
                 let target = lean.read(cx).focus.clone();
                 if !target.contains_focused(window, cx) {
@@ -3632,8 +3636,19 @@ mod scrub_isolation_tests {
             "Tab inside Lean back must visit multiple dialog controls (got {})",
             lean_stops.len()
         );
-        // Attempting to pull focus outside Lean back while it is open (e.g. via
-        // AccessKit Action::Focus on a background node) snaps back into Lean back.
+        // Attempting to pull focus outside Lean back while it is open (including
+        // focusing Search directly without Cmd+F) snaps back into Lean back.
+        let search = shell.read_with(cx, |s, _| s.search.clone());
+        cx.update(|window, cx| {
+            search.update(cx, |s, cx| s.find(window, cx));
+        });
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
+            "focusing Search without leaving Lean back must snap back into Lean back"
+        );
         cx.update(|window, cx| window.focus(&root, cx));
         assert!(cx.refresh().is_ok());
         cx.run_until_parked();
