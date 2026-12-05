@@ -1724,15 +1724,25 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
             revisions(&scratch, "history.ingest"),
             vec![by_satellite(&scratch); ids.len()]
         );
-        let queued: Vec<u8> =
+        // The session each listen's record says queued it.
+        let queued: Vec<Vec<u8>> =
             rusqlite::Connection::open(scratch.data_dir("hub").join("library.db"))
                 .unwrap()
-                .query_row(
-                    "SELECT DISTINCT actor_session_pid FROM observation_listen",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
+                .prepare("SELECT record FROM history_observation WHERE kind = 'listen'")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|record| {
+                    let record: serde_json::Value = serde_json::from_str(&record.unwrap()).unwrap();
+                    let session: ritornel_client::contract::Id =
+                        record["actorSession"].as_str().unwrap().parse().unwrap();
+                    session.as_bytes().to_vec()
+                })
+                .collect();
+        queued
+            .windows(2)
+            .for_each(|pair| assert_eq!(pair[0], pair[1]));
+        let queued = queued.first().cloned().unwrap();
         assert_eq!(
             queued,
             session_of(&scratch, "desk", "actor_kind = 'person'")
@@ -1825,7 +1835,7 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
             rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
         let payload: String = hub_db
             .query_row(
-                "SELECT payload_json FROM history_observation WHERE kind = 'listen' LIMIT 1",
+                "SELECT record FROM history_observation WHERE kind = 'listen' LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -3959,9 +3969,11 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         let history =
             rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
         while history
-            .query_row("SELECT count(*) FROM observation_listen", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM history_observation WHERE kind = 'listen'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
             .unwrap()
             < 3
         {
@@ -3979,7 +3991,8 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         assert_eq!(joined, 1);
         let replaced: i64 = history
             .query_row(
-                "SELECT count(*) FROM observation_listen WHERE end_reason='replaced'",
+                "SELECT count(*) FROM history_observation
+                 WHERE kind = 'listen' AND record LIKE '%\"endReason\":\"replaced\"%'",
                 [],
                 |r| r.get(0),
             )

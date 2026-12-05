@@ -29,17 +29,18 @@ max_shipped_loc = 183000
 max_lint_exemptions = 57
 # Unique third-party normal dependency packages across all targets: every
 # package but the members of the root and apps/desktop workspaces (a path
-# crate outside both counts). Set to the exact counts at a2333053.
-max_workspace_deps = 361
-max_headless_hub_deps = 276
+# crate outside both counts). Set to the exact counts at a2333053, plus the
+# three packages `zstd` adds for history raw blobs (zstd, zstd-safe, zstd-sys).
+max_workspace_deps = 364
+max_headless_hub_deps = 279
 max_desktop_deps = 556
 
 [schema]
 # Final v0.2 targets: 60 library base tables (+ 1 FTS5), 0 views, 14 server
 # tables, and 16 replica tables (+ 1 FTS5).
-max_library_tables = 74
+max_library_tables = 68
 max_library_virtual_tables = 1
-max_library_views = 2
+max_library_views = 1
 max_server_tables = 14
 replica_schema_required = false
 max_replica_tables = 16

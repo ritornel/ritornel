@@ -1698,8 +1698,9 @@ fn whether_the_heard_ranges_are_approximate_is_a_fact_kept_through_staging_and_d
             .library
             .read(|connection| {
                 Ok(connection.query_row(
-                    "SELECT heard_ranges_approximate, json_array_length(heard_ranges_json)
-                     FROM observation_listen",
+                    "SELECT coalesce(json_extract(record, '$.heardRangesApproximate'), 0),
+                            json_array_length(record, '$.heardRanges')
+                     FROM history_observation WHERE kind = 'listen'",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?)
@@ -4673,7 +4674,7 @@ fn a_shutdown_before_release_delivers_both_the_pause_and_the_actual_close() {
     rig.player.shutdown(&rig.server).unwrap();
     assert_eq!(rig.deliver().delivered, [listen]);
     let (pause, ended): (i64,i64) = rig.library.read(|db| Ok(db.query_row(
-        "SELECT json_extract(payload_json,'$.handoffMonoMs'), json_extract(payload_json,'$.endedMonoMs')
+        "SELECT json_extract(record,'$.handoffMonoMs'), json_extract(record,'$.endedMonoMs')
          FROM history_observation WHERE source_key=?1", [listen.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?)))?)).unwrap();
     assert_eq!((pause, ended), (mono, mono + 90_000));
     assert_eq!(rig.server.handoff_pause(listen).unwrap(), None);

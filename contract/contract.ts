@@ -3960,7 +3960,7 @@ export type InspectedOutboxItem = {
 };
 
 /**
- * One `observation_correction` targeting an observation of a play.
+ * One correction targeting an observation of a play.
  */
 export type InspectedPlayCorrection = {
   /**

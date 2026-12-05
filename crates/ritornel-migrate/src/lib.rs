@@ -21,6 +21,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use tempfile::{NamedTempFile, TempDir};
 
 pub mod library_db;
+mod library_history;
 pub mod server_db;
 
 /// Why an import refused or failed. Nothing is written at the destination

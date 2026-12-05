@@ -291,7 +291,7 @@ fn a_full_read_sets_aside_a_scrobble_an_earlier_read_stored_twice() {
     );
     let counted = "SELECT count(*) FROM play_event WHERE excluded = 0";
     let corrections = format!(
-        "SELECT count(*) FROM observation_correction WHERE verb = 'exclude' AND note = '{}'",
+        "SELECT count(*) FROM history_adjustment WHERE verb = 'exclude' AND note = '{}'",
         DUPLICATE_NOTE
     );
 
@@ -311,12 +311,20 @@ fn a_full_read_sets_aside_a_scrobble_an_earlier_read_stored_twice() {
         "4",
         "nothing is removed"
     );
+    let set_aside: Vec<u8> = rig
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT r.raw_zstd FROM history_adjustment_target t
+                 JOIN history_observation_raw r ON r.observation_id = t.target_observation_id",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(
-        rig.one(
-            "SELECT o.payload_json FROM correction_target t
-             JOIN history_observation o ON o.id = t.target_observation_id"
-        ),
-        r#"{"name":"Paper Kites","ordinal":1}"#
+        ritornel_store::history_record::unpack_raw(&set_aside).unwrap(),
+        br#"{"name":"Paper Kites","ordinal":1}"#
     );
 
     // Again: already set aside, so nothing is written.
@@ -327,7 +335,7 @@ fn a_full_read_sets_aside_a_scrobble_an_earlier_read_stored_twice() {
     // Revoked by the owner, it counts again, and a full read leaves it be.
     let correction = rig.one(
         "SELECT hex(o.source_key) FROM history_observation o
-         JOIN observation_correction c ON c.observation_id = o.id",
+         JOIN history_adjustment c ON c.observation_id = o.id",
     );
     let correction: Id = format!(
         "{}-{}-{}-{}-{}",
@@ -472,7 +480,7 @@ fn a_full_read_keeps_a_repeat_deleted_at_the_source_and_lifts_one_listed_again()
     assert_eq!(rig.read(&added, true).set_aside, 0);
     assert_eq!(rig.one(counted), "6");
     assert_eq!(
-        rig.one("SELECT count(*) FROM observation_correction WHERE verb = 'revoke'"),
+        rig.one("SELECT count(*) FROM history_adjustment WHERE verb = 'revoke'"),
         "1"
     );
     // And it stays lifted.
@@ -788,12 +796,14 @@ impl Rig {
 
     /// The title each counted play is bound to, by what was scrobbled.
     fn bound(&self) -> Vec<String> {
-        let sql = "SELECT o.title || ' -> ' || coalesce(ta.display_title, '-')
+        let sql = "SELECT json_extract(o.record, '$.title') || ' -> '
+                          || coalesce(ta.display_title, '-')
                    FROM play_event pe
                    JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
-                   JOIN observation_import o ON o.observation_id = peo.observation_id
+                   JOIN history_observation o ON o.id = peo.observation_id
                    LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
-                   ORDER BY o.title";
+                   WHERE o.kind IN ('import', 'stream_import')
+                   ORDER BY json_extract(o.record, '$.title')";
         self.library
             .read(move |connection| {
                 let mut statement = connection.prepare(sql)?;
@@ -1541,8 +1551,8 @@ fn a_streams_track_binds_as_a_scrobble_of_its_names_does_and_is_held_back_off_it
         rig.one(&format!(
             "SELECT coalesce(si.current_recording_id, 0) FROM source_item si
              JOIN history_observation o ON o.source_item_id = si.id
-             JOIN observation_import i ON i.observation_id = o.id
-             WHERE si.item_kind = '{kind}' AND i.title = '{title}' LIMIT 1"
+             WHERE si.item_kind = '{kind}' AND json_extract(o.record, '$.title') = '{title}'
+             LIMIT 1"
         ))
     };
     assert_ne!(recording_of("spotify_track", "Paper Kites"), "0");
@@ -1663,7 +1673,7 @@ fn a_run_is_stored_once_in_one_write_and_undone_by_a_row_of_its_ledger() {
         stream(T0 - 2 * HOUR, 180_000, "Lanternfish"),
         stream(T0 - 2 * HOUR, 180_000, "Lanternfish"),
     ];
-    let observations = "SELECT count(*) FROM observation_import_stream";
+    let observations = "SELECT count(*) FROM history_observation WHERE kind = 'stream_import'";
 
     // One revision stores the three and derives every play again: the
     // scrobbles of Paper Kites and Lanternfish join their streams, which
@@ -1775,7 +1785,7 @@ fn a_row_a_later_archive_spells_otherwise_keeps_the_record_it_was_stored_with() 
     let rig = rig();
     let first = stream(T0 - 3 * HOUR, 200_000, "Paper Kites");
     apply(&rig, 1, vec![first.clone()]);
-    let stored = rig.one("SELECT payload_json FROM history_observation WHERE kind = 'import'");
+    let stored = rig.one("SELECT record FROM history_observation WHERE kind = 'stream_import'");
     let mut respelled = first.clone();
     respelled.album = Some("Tin Weather (Deluxe)".to_owned());
     let report = rig
@@ -1788,7 +1798,7 @@ fn a_row_a_later_archive_spells_otherwise_keeps_the_record_it_was_stored_with() 
     let again = apply(&rig, 2, vec![respelled]);
     assert_eq!(again.new_streams, 0);
     assert_eq!(
-        rig.one("SELECT payload_json FROM history_observation WHERE kind = 'import'"),
+        rig.one("SELECT record FROM history_observation WHERE kind = 'stream_import'"),
         stored
     );
     assert_eq!(rig.one("SELECT count(*) FROM history_ingest_conflict"), "0");
@@ -1801,9 +1811,10 @@ fn a_later_reader_says_again_what_a_stream_played_on_and_stores_no_row() {
     let first = stream(T0 - 3 * HOUR, 200_000, "Paper Kites");
     apply(&rig, 1, vec![first.clone()]);
     let device = "SELECT coalesce(platform, '-') || ' ' || coalesce(device_kind, '-') || ' ' || \
-                  coalesce(via, '-') || ' ' || run_id FROM stream_device";
+                  coalesce(via, '-') || ' ' || run_id FROM import_run_stream \
+                  ORDER BY run_id DESC LIMIT 1";
     assert_eq!(rig.one(device), "mac computer app 1");
-    let payload = rig.one("SELECT payload_json FROM history_observation WHERE kind = 'import'");
+    let payload = rig.one("SELECT record FROM history_observation WHERE kind = 'stream_import'");
     assert!(!payload.contains("mac"), "{payload}");
     let plays = "SELECT group_concat(hex(public_id), ',' ORDER BY public_id) FROM play_event";
     let played = rig.one(plays);
@@ -1820,11 +1831,11 @@ fn a_later_reader_says_again_what_a_stream_played_on_and_stores_no_row() {
     assert_eq!(again.new_streams, 0);
     assert_eq!(rig.one(device), "- speaker cast 2");
     assert_eq!(
-        rig.one("SELECT payload_json FROM history_observation WHERE kind = 'import'"),
+        rig.one("SELECT record FROM history_observation WHERE kind = 'stream_import'"),
         payload
     );
     assert_eq!(
-        rig.one("SELECT count(*) FROM observation_import_stream"),
+        rig.one("SELECT count(*) FROM history_observation WHERE kind = 'stream_import'"),
         "1"
     );
     assert_eq!(rig.one(plays), played);
@@ -1844,8 +1855,8 @@ fn a_stored_stream_and_a_runs_rows_are_never_changed_or_removed() {
     let rig = rig();
     apply(&rig, 1, vec![stream(T0 - 3 * HOUR, 200_000, "Paper Kites")]);
     for sql in [
-        "UPDATE observation_import_stream SET ms_played = 1",
-        "DELETE FROM observation_import_stream",
+        "UPDATE history_observation SET record = '{}' WHERE kind = 'stream_import'",
+        "DELETE FROM history_observation WHERE kind = 'stream_import'",
         "UPDATE import_run SET streams = 9",
         "DELETE FROM import_run",
         "UPDATE import_run_event SET state = 'undone'",
@@ -1918,7 +1929,7 @@ fn of_two_streams_that_ended_together_the_names_decide_whichever_came_first() {
     let second = rig();
     apply(&second, 1, vec![elsewhere, there]);
     assert_eq!(
-        first.one("SELECT count(*) FROM observation_import_stream"),
+        first.one("SELECT count(*) FROM history_observation WHERE kind = 'stream_import'"),
         "2"
     );
     // "A Record It Is Not On" sorts before "Tin Weather": its names win in
@@ -2415,5 +2426,166 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
     assert_eq!(
         rig.one("SELECT count(*) FROM history_observation"),
         obs_before
+    );
+}
+
+/// Every play, by its ID, with the observations it is of: all a rebuild
+/// could change of it but its row and the revision it was written at.
+fn plays_by_id(rig: &Rig) -> Vec<String> {
+    rig.library
+        .read(|connection| {
+            let columns: Vec<String> = connection
+                .prepare(
+                    "SELECT 'quote(pe.\"' || name || '\")' FROM pragma_table_info('play_event')
+                     WHERE name NOT IN ('id', 'rev')",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut statement = connection.prepare(&format!(
+                "SELECT concat_ws(',', {},
+                        (SELECT group_concat(peo.observation_id || peo.role, ' '
+                                             ORDER BY peo.observation_id)
+                         FROM play_event_observation peo WHERE peo.play_event_id = pe.id))
+                 FROM play_event pe ORDER BY pe.public_id",
+                columns.join(", ")
+            ))?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+/// Derives every play again by `rule`, and says how many changed.
+fn rebuild_by(rig: &Rig, rule: ritornel_domain::history::PlayRule) -> Result<i64, Error> {
+    rig.library
+        .history()
+        .rebuild_history_by(
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            false,
+            rule,
+            |rebuilt| rebuilt.changed.to_string(),
+        )
+        .map(|changed| changed.parse().unwrap())
+}
+
+#[test]
+fn rebuilding_in_batches_ends_where_incremental_derivation_left_every_play() {
+    use ritornel_domain::history::PlayRule;
+    let rig = rig();
+    // More plays than two batches of a rebuild hold, and a stream reported
+    // twice.
+    let records = (0..1_200)
+        .map(|at| {
+            record(
+                T0 - 100 * HOUR + at * 240_000,
+                "Moss Arcade",
+                "Paper Kites",
+                0,
+            )
+        })
+        .collect();
+    rig.ingest(&batch(records, T0 - 101 * HOUR, T0));
+    let lantern = stream(T0 - HOUR, 200_000, "Lanternfish");
+    apply(&rig, 1, vec![lantern.clone(), lantern]);
+    let incremental = plays_by_id(&rig);
+    assert_eq!(incremental.len(), 1_201);
+
+    // Derived again, nothing changes.
+    assert_eq!(rebuild_by(&rig, PlayRule::CURRENT).unwrap(), 0);
+    assert_eq!(plays_by_id(&rig), incremental);
+    // Under another rule, every play is judged by it, and under this rule
+    // again, every play is as incremental derivation left it.
+    let other = PlayRule {
+        version: PlayRule::CURRENT.version + 1,
+        ..PlayRule::CURRENT
+    };
+    assert_eq!(rebuild_by(&rig, other).unwrap(), 1_201);
+    assert_ne!(plays_by_id(&rig), incremental);
+    assert_eq!(rebuild_by(&rig, PlayRule::CURRENT).unwrap(), 1_201);
+    assert_eq!(plays_by_id(&rig), incremental);
+    assert_eq!(
+        rig.one("SELECT history_rebuild_pending FROM library_meta"),
+        "0"
+    );
+}
+
+#[test]
+fn full_reads_refuse_until_plays_are_whole_as_exports_do() {
+    let rig = rig();
+    rig.ingest(&first_batch());
+    // A rebuild under way, as one cut off leaves it.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.pending",
+                command: None,
+                client: None,
+            },
+            |write| {
+                write
+                    .connection()
+                    .execute("UPDATE library_meta SET history_rebuild_pending = 1", [])?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let full_read = || {
+        rig.library.history().ingest(Observations::Imports {
+            account: rig.account,
+            batch: &first_batch(),
+            full: true,
+        })
+    };
+    let into = crate::testing::Scratch::new();
+    let export = || rig.library.history().export_record(into.path(), T0);
+    assert!(matches!(full_read(), Err(Error::HistoryRebuilding)));
+    assert!(matches!(export(), Err(Error::HistoryRebuilding)));
+    // The server derives them again when it starts.
+    assert!(rig.library.history().history_needs_rebuild().unwrap());
+
+    rebuild_by(&rig, ritornel_domain::history::PlayRule::CURRENT).unwrap();
+    assert!(!rig.library.history().history_needs_rebuild().unwrap());
+    full_read().unwrap();
+    export().unwrap();
+}
+
+#[test]
+fn archive_read_again_after_a_rename_keeps_its_spelling_folding_its_repeats() {
+    let rig = rig();
+    let kites = stream(T0 - 3 * HOUR, 200_000, "Paper Kites");
+    let ferry = stream(T0 - 2 * HOUR, 180_000, "Night Ferry");
+    apply(&rig, 1, vec![kites.clone(), kites.clone(), ferry.clone()]);
+    let records = "SELECT group_concat(record, char(10) ORDER BY id) FROM history_observation
+                   WHERE kind = 'stream_import'";
+    let stored = rig.one(records);
+    let plays = "SELECT count(*) FROM play_event";
+    assert_eq!(rig.one(plays), "2");
+
+    // Spotify has renamed the track since, under the same URI, and a later
+    // archive holds a new stream besides.
+    let mut renamed = kites;
+    renamed.title = "Paper Kites (2026 Remaster)".to_owned();
+    let lantern = stream(T0 - HOUR, 190_000, "Lanternfish");
+    let again = apply(&rig, 2, vec![renamed.clone(), renamed, ferry, lantern]);
+    assert_eq!(again.new_streams, 1);
+    let now = rig.one(records);
+    assert!(now.starts_with(&stored), "{now}");
+    assert!(!now.contains("Remaster"), "{now}");
+    assert_eq!(rig.one(plays), "3");
+    // Each stream is of one play, and the repeat of the same one.
+    assert_eq!(
+        rig.one(
+            "SELECT count(*) FROM history_observation o WHERE o.kind = 'stream_import'
+               AND (SELECT count(*) FROM play_event_observation p WHERE p.observation_id = o.id) <> 1"
+        ),
+        "0"
+    );
+    assert_eq!(
+        rebuild_by(&rig, ritornel_domain::history::PlayRule::CURRENT).unwrap(),
+        0
     );
 }

@@ -17,6 +17,13 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::{Error, Id, Today};
 use ritornel_store::REACHED_RELEASE_R;
 
+/// The names an import's record gives its play.
+#[derive(serde::Deserialize)]
+struct Spelled {
+    artist: String,
+    album: Option<String>,
+}
+
 /// What a play's links are worked out from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ToLink {
@@ -480,14 +487,22 @@ impl<'c> Linker<'c> {
         // its song credits no one, and its album's, under its artist's
         // name, when it was heard from no record.
         if artists.is_empty() || album.is_none() {
-            let names: Option<(String, Option<String>)> = self
+            // Each import is read as it spelled them, in its own record.
+            let names: Option<Spelled> = self
                 .connection
                 .prepare_cached(
-                    "SELECT artist, album FROM observation_import WHERE observation_id = ?1",
+                    "SELECT record FROM history_observation
+                     WHERE id = ?1 AND kind IN ('import', 'stream_import')",
                 )?
-                .query_row([play.primary], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_row([play.primary], |row| {
+                    crate::history_store::record_of(row, 0)
+                })
                 .optional()?;
-            if let Some((artist_name, album_name)) = names {
+            if let Some(Spelled {
+                artist: artist_name,
+                album: album_name,
+            }) = names
+            {
                 let key = artist_key(&artist_name);
                 let artist_name = artist_spelling(&artist_name);
                 let album_name = album_name

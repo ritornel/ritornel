@@ -298,31 +298,36 @@ async fn listens(data_dir: &Path, count: usize) -> Vec<Listen1> {
     let found = until(&format!("history has {count} listens"), || async {
         let mut statement = db
             .prepare(
-                "SELECT o.source_key, e.player_pid, e.name, a.display_title, l.copy_kind,
-                        l.device_kind, l.via, l.start_reason, l.end_reason,
-                        l.continues_source_key, l.ms_played, l.end_position_ms
-                 FROM observation_listen l
-                 JOIN history_observation o ON o.id = l.observation_id
+                "SELECT o.source_key, e.player_pid, e.name, o.record, o.continues_source_key
+                 FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 JOIN track_appearance a ON a.id = l.queued_appearance_id
-                 ORDER BY l.started_at_utc_ms, l.observation_id",
+                 WHERE o.kind = 'listen'
+                 ORDER BY o.played_at_ms, o.id",
             )
             .unwrap();
         let rows = statement
             .query_map([], |row| {
+                let record: Value = serde_json::from_str(&row.get::<_, String>(3)?).unwrap();
+                let text = |key: &str| record[key].as_str().map(str::to_owned);
+                let appearance: ritornel_client::contract::Id =
+                    text("appearance").unwrap().parse().unwrap();
                 Ok(Listen1 {
                     id: row.get(0)?,
                     player: row.get(1)?,
                     endpoint: row.get(2)?,
-                    title: row.get(3)?,
-                    copy_kind: row.get(4)?,
-                    device_kind: row.get(5)?,
-                    via: row.get(6)?,
-                    start_reason: row.get(7)?,
-                    end_reason: row.get(8)?,
-                    continues: row.get(9)?,
-                    ms_played: row.get(10)?,
-                    end_position_ms: row.get(11)?,
+                    title: db.query_row(
+                        "SELECT display_title FROM track_appearance WHERE public_id = ?1",
+                        [appearance.as_bytes()],
+                        |row| row.get(0),
+                    )?,
+                    copy_kind: text("copyKind").unwrap(),
+                    device_kind: text("deviceKind"),
+                    via: text("via"),
+                    start_reason: text("startReason").unwrap(),
+                    end_reason: text("endReason").unwrap(),
+                    continues: row.get(4)?,
+                    ms_played: record["msPlayed"].as_i64().unwrap(),
+                    end_position_ms: record["endPositionMs"].as_i64().unwrap(),
                 })
             })
             .unwrap();

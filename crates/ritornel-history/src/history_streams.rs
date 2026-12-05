@@ -15,7 +15,9 @@ use ritornel_domain::streams::{
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::Error;
-use crate::stream_import::{STORED_STREAM, STORED_STREAM_JOINS, stored_stream};
+use crate::history_store::record_of;
+use crate::stream_import::{STORED_STREAM, stored_stream};
+use ritornel_store::history_record::ScrobbleRecord;
 
 /// The runs in force: those whose newest ledger entry is `applied`.
 macro_rules! runs_in_force {
@@ -42,8 +44,7 @@ const HELD: &str = concat!(
     "))"
 );
 
-/// A stream in force as derivation reads it, from its typed columns, from
-/// [`columns`] and [`STORED_STREAM_JOINS`].
+/// A stream in force as derivation reads it, from [`columns`].
 fn stream_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StreamImport> {
     Ok(StreamImport {
         observation: ObservationKey::from_raw(row.get(0)?),
@@ -69,15 +70,15 @@ pub(crate) fn streams(
     let Some(only) = only else {
         let mut statement = connection.prepare(&format!(
             "SELECT {columns} FROM ({IN_FORCE}) f
-             JOIN history_observation o ON o.id = f.observation_id {STORED_STREAM_JOINS}
+             JOIN history_observation o ON o.id = f.observation_id
              ORDER BY o.id"
         ))?;
         let rows = statement.query_map([], stream_row)?;
         return Ok(rows.collect::<Result<_, _>>()?);
     };
     let mut one = connection.prepare_cached(&format!(
-        "SELECT {columns} FROM history_observation o {STORED_STREAM_JOINS}
-         WHERE o.id = ?1 AND {HELD}"
+        "SELECT {columns} FROM history_observation o
+         WHERE o.id = ?1 AND o.kind = 'stream_import' AND {HELD}"
     ))?;
     let mut found = Vec::new();
     for observation in only {
@@ -107,8 +108,8 @@ pub(crate) fn lengths(
     tracks: &BTreeSet<i64>,
 ) -> Result<HashMap<String, i64>, Error> {
     let mut of_track = connection.prepare_cached(&format!(
-        "SELECT {} FROM history_observation o {STORED_STREAM_JOINS}
-         WHERE o.source_item_id = ?1 AND {HELD}",
+        "SELECT {} FROM history_observation o
+         WHERE o.source_item_id = ?1 AND o.kind = 'stream_import' AND {HELD}",
         columns()
     ))?;
     let mut found = Vec::new();
@@ -131,20 +132,17 @@ fn near(connection: &Connection, observation: i64) -> Result<Option<Near>, Error
     if let Some(stream) = streams(connection, Some(&BTreeSet::from([observation])))?.pop() {
         return Ok(Some(Near::Stream(stream.record)));
     }
-    let scrobble: Option<(i64, String, String)> = connection
+    let scrobble: Option<ScrobbleRecord> = connection
         .prepare_cached(
-            "SELECT i.played_at_utc_ms, i.artist, i.title FROM observation_import i
-             JOIN history_observation o ON o.id = i.observation_id
+            "SELECT o.record FROM history_observation o
              JOIN service_account a ON a.endpoint_id = o.endpoint_id
-             WHERE i.observation_id = ?1",
+             WHERE o.id = ?1 AND o.kind = 'import'",
         )?
-        .query_row([observation], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
+        .query_row([observation], |row| record_of(row, 0))
         .optional()?;
-    Ok(scrobble.map(|(at_ms, artist, title)| Near::Scrobble {
-        at_ms,
-        names: (name_key(&artist), name_key(&title)),
+    Ok(scrobble.map(|record| Near::Scrobble {
+        at_ms: record.played_at_ms,
+        names: (name_key(&record.artist), name_key(&record.title)),
     }))
 }
 
@@ -164,6 +162,21 @@ fn could_join(stream: &SpotifyStream, at_ms: i64, names: &(String, String)) -> b
     apart <= i128::from(WITHIN_MS) && (own.0 == names.0 || own.1 == names.1)
 }
 
+/// The plays of any endpoint that began between two instants, but one.
+pub(crate) const STREAMS_NEAR: &str = "SELECT o.id FROM history_endpoint e
+    JOIN history_observation o
+      ON o.kind IN ('import', 'stream_import') AND o.endpoint_id = e.id
+     AND o.played_at_ms BETWEEN ?1 AND ?2
+    WHERE o.id <> ?3";
+
+/// The streams of any endpoint that began between two instants, as
+/// [`stored_stream`] reads them from the third column.
+pub(crate) const STREAM_CANDIDATES: &str =
+    "SELECT o.id, o.played_at_ms, o.source_key, o.record FROM history_endpoint e
+     JOIN history_observation o
+       ON o.kind = 'stream_import' AND o.endpoint_id = e.id
+      AND o.played_at_ms BETWEEN ?1 AND ?2";
+
 /// The streams and scrobbles an import could be joined with by any tier,
 /// and a stream's repeats: what deriving it again must derive with it, so
 /// that the matcher sees all it would see in a rebuild.
@@ -179,10 +192,7 @@ pub(crate) fn neighbours(connection: &Connection, observation: i64) -> Result<Ve
                 .saturating_sub(PARTNER_WITHIN_MS);
             let to = record.ended_at.saturating_add(PARTNER_WITHIN_MS);
             connection
-                .prepare_cached(
-                    "SELECT observation_id FROM observation_import
-                 WHERE played_at_utc_ms BETWEEN ?1 AND ?2 AND observation_id <> ?3",
-                )?
+                .prepare_cached(STREAMS_NEAR)?
                 .query_map((from, to, observation), |row| row.get(0))?
                 .collect::<Result<_, _>>()?
         }
@@ -217,25 +227,23 @@ fn stream_candidates(connection: &Connection, at_ms: i64) -> Result<Vec<i64>, Er
     let from = at_ms.saturating_sub(PARTNER_WITHIN_MS);
     let earliest =
         at_ms.saturating_sub(PARTNER_WITHIN_MS.max(LONGEST_STREAM_MS.saturating_add(WITHIN_MS)));
-    Ok(connection
-        .prepare_cached(
-            "SELECT s.observation_id FROM observation_import i
-         JOIN observation_import_stream s ON s.observation_id = i.observation_id
-         -- Skip the import time index entirely in a library with no streams.
-         WHERE EXISTS (SELECT 1 FROM observation_import_stream)
-           AND i.played_at_utc_ms BETWEEN ?1 AND ?2
-           AND (i.played_at_utc_ms >= ?3 OR s.ended_at_utc_ms >= ?4)",
-        )?
-        .query_map(
-            (
-                earliest,
-                at_ms.saturating_add(PARTNER_WITHIN_MS),
-                from,
-                at_ms.saturating_sub(WITHIN_MS),
-            ),
-            |row| row.get(0),
-        )?
-        .collect::<Result<_, _>>()?)
+    let ended_by = at_ms.saturating_sub(WITHIN_MS);
+    let mut statement = connection.prepare_cached(STREAM_CANDIDATES)?;
+    let mut found = Vec::new();
+    let rows = statement.query_map((earliest, at_ms.saturating_add(PARTNER_WITHIN_MS)), |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            stored_stream(row, 3)?,
+        ))
+    })?;
+    for row in rows {
+        let (stream, started, record) = row?;
+        if started >= from || record.ended_at >= ended_by {
+            found.push(stream);
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -243,11 +251,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_scrobble_only_batch_reads_no_stream_candidates() {
+    fn scrobble_only_batch_reads_no_stream_candidates() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE observation_import(observation_id INTEGER PRIMARY KEY, played_at_utc_ms INTEGER);
-            CREATE TABLE observation_import_stream(observation_id INTEGER PRIMARY KEY, ended_at_utc_ms INTEGER);
-            INSERT INTO observation_import VALUES (1, 1000), (2, 2000), (3, 3000);").unwrap();
+        db.execute_batch(
+            "CREATE TABLE history_endpoint (id INTEGER PRIMARY KEY);
+             CREATE TABLE history_observation (id INTEGER PRIMARY KEY, endpoint_id INTEGER,
+               kind TEXT, played_at_ms INTEGER, source_key BLOB, record TEXT);
+             INSERT INTO history_endpoint VALUES (1);
+             INSERT INTO history_observation VALUES (1, 1, 'import', 1000, x'01', '{}'),
+               (2, 1, 'import', 2000, x'02', '{}'), (3, 1, 'import', 3000, x'03', '{}');",
+        )
+        .unwrap();
         for stamp in [1000, 2000, 3000] {
             assert!(stream_candidates(&db, stamp).unwrap().is_empty());
         }

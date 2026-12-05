@@ -4964,7 +4964,7 @@
           "type": "object"
         },
         "InspectedPlayCorrection": {
-          "description": "One `observation_correction` targeting an observation of a play.",
+          "description": "One correction targeting an observation of a play.",
           "properties": {
             "actorSessionId": {
               "anyOf": [

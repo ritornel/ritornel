@@ -17,8 +17,8 @@
 //! plays.csv            the plays derived from them, as a plain table
 //! ```
 //!
-//! A stream is an import whose line has a `stream` object: what only a
-//! stream knows. It is in force while a run that held it is: one whose
+//! A stream is a `stream_import` whose line has a `stream` object: what
+//! only a stream knows. It is in force while a run that held it is: one whose
 //! newest ledger entry in runs.jsonl is `applied`.
 //!
 //! A line of a player's log has a `deviceLog` object. One whose `file` is
@@ -30,8 +30,8 @@
 //! instant is `end - min(positionMs, trackDurationMs)`. It counts by
 //! `positionMs` of `trackDurationMs`, unless it may repeat a line held before.
 //!
-//! A play derived from a counter-based player's usage delta has a
-//! `deviceCounter` object (`objectKey`, `readAt`, `playOrdinal`, `playCount`,
+//! A play derived from a counter-based player's usage delta is a
+//! `device_counter` with a `deviceCounter` object (`objectKey`, `readAt`, `playOrdinal`, `playCount`,
 //! `rating`, `notBefore`, `notAfter`, and `file`). Counter plays are undated
 //! (`played_at_utc` is empty in `plays.csv`, with the `[notBefore, notAfter]`
 //! window preserved in `observations.jsonl`) and count by `source_verdict`.
@@ -81,7 +81,11 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use serde_json::{Value, json};
 
-use crate::Error;
+use crate::history_store::{CounterRecord, LineRecord, ListenRecord};
+use crate::{Error, Id};
+use ritornel_contract::SpotifyStream;
+use ritornel_store::HistorySnapshotToken;
+use ritornel_store::history_record::{ScrobbleRecord, unpack_raw};
 
 /// The format's name, in the manifest.
 pub const EXPORT_FORMAT: &str = "ritornel-record";
@@ -90,7 +94,9 @@ pub const EXPORT_FORMAT: &str = "ritornel-record";
 /// the next. Version 2 added `deliveries.jsonl`, and version 3 streams,
 /// `runs.jsonl` and `run_streams.jsonl`. Version 4 added the lines of
 /// players' logs. Version 5 added device counter plays (`deviceCounter`).
-pub const EXPORT_VERSION: u32 = 5;
+/// Version 6 names a stream's kind `stream_import` and a counter play's
+/// `device_counter`, and gives a scrobble's `record` as the reply it came in.
+pub const EXPORT_VERSION: u32 = 6;
 
 /// How many of each were written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -110,13 +116,15 @@ impl crate::History<'_> {
     pub fn export_record(&self, into: &Path, now_ms: i64) -> Result<Exported, Error> {
         let connection = self.location().open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.execute_batch("BEGIN")?;
+        // The plays are exported only whole, never while they are rebuilt.
+        let whole = HistorySnapshotToken::take(&connection)?;
         let exported = Exported {
             observations: observations(&connection, &into.join("observations.jsonl"))?,
             ratings: ratings(&connection, &into.join("ratings.jsonl"))?,
             deliveries: deliveries(&connection, &into.join("deliveries.jsonl"))?,
             runs: runs(&connection, &into.join("runs.jsonl"))?,
             run_streams: run_streams(&connection, &into.join("run_streams.jsonl"))?,
-            plays: plays(&connection, &into.join("plays.csv"))?,
+            plays: plays(&connection, &whole, &into.join("plays.csv"))?,
         };
         let manifest = manifest(&connection, self.library_id(), now_ms, exported)?;
         connection.execute_batch("COMMIT")?;
@@ -303,11 +311,12 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
         "SELECT o.id, e.public_id, o.source_key, o.kind, l.public_id,
                 o.captured_at_utc_ms, o.received_at_utc_ms, o.sent_at_utc_ms, o.clock_skew_ms,
                 o.zone_name, o.zone_basis, o.utc_offset_minutes, o.local_date, o.local_hour,
-                o.payload_json,
+                coalesce(raw.raw_zstd, o.record), raw.raw_zstd IS NOT NULL,
                 si.public_id, si.item_kind, si.provider_key, src.public_id,
                 rec.public_id, rec.display_title, credit.display_text,
-                o.sent_mono_ms, o.sent_boot_id
+                o.sent_mono_ms, o.sent_boot_id, o.record
          FROM history_observation o
+         LEFT JOIN history_observation_raw raw ON raw.observation_id = o.id
          JOIN history_endpoint e ON e.id = o.endpoint_id
          JOIN listener l ON l.id = o.listener_id
          LEFT JOIN source_item si ON si.id = o.source_item_id
@@ -332,8 +341,8 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
             "sentAt": utc(row.get(7)?),
             // What a listen's age is read from: the sender's monotonic clock
             // at the send, and the boot it counts from.
-            "sentMonoMs": row.get::<_, Option<i64>>(22)?,
-            "sentBoot": key(row.get(23)?),
+            "sentMonoMs": row.get::<_, Option<i64>>(23)?,
+            "sentBoot": key(row.get(24)?),
             "clockSkewMs": row.get::<_, Option<i64>>(8)?,
             "zone": {
                 "name": row.get::<_, Option<String>>(9)?,
@@ -342,35 +351,44 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
             },
             "localDate": date(row.get(12)?),
             "localHour": row.get::<_, Option<i64>>(13)?,
-            "record": record(&row.get::<_, String>(14)?),
+            // What an outside source sent, as it sent it, where it is kept;
+            // otherwise the record.
+            "record": if row.get::<_, bool>(15)? {
+                record(&String::from_utf8_lossy(&unpack_raw(&row.get::<_, Vec<u8>>(14)?)?))
+            } else {
+                record(&row.get::<_, String>(14)?)
+            },
         });
-        let item: Option<Vec<u8>> = row.get(15)?;
+        let item: Option<Vec<u8>> = row.get(16)?;
         if item.is_some() {
             put(
                 &mut value,
                 "item",
-                item_of(item, row.get(16)?, row.get(17)?, row.get(18)?),
+                item_of(item, row.get(17)?, row.get(18)?, row.get(19)?),
             );
             put(
                 &mut value,
                 "now",
                 json!({
-                    "recording": key(row.get(19)?),
-                    "title": row.get::<_, Option<String>>(20)?,
-                    "artist": row.get::<_, Option<String>>(21)?,
+                    "recording": key(row.get(20)?),
+                    "title": row.get::<_, Option<String>>(21)?,
+                    "artist": row.get::<_, Option<String>>(22)?,
                 }),
             );
         }
+        let text: String = row.get(25)?;
         match kind.as_str() {
-            "listen" => put(&mut value, "listen", listen(connection, id)?),
-            "import" => put(&mut value, "import", import(connection, id)?),
+            "listen" => put(&mut value, "listen", listen(connection, &text)?),
+            "import" => put(&mut value, "import", scrobble(&text)?),
+            "stream_import" => put(&mut value, "import", stream(connection, id, &text)?),
             "correction" => put(&mut value, "correction", correction(connection, id)?),
             "device_log" => {
-                if let Some(log) = device_log(connection, id, &periods)? {
-                    put(&mut value, "deviceLog", log);
-                } else if let Some(counter) = device_counter(connection, id)? {
-                    put(&mut value, "deviceCounter", counter);
-                }
+                let log = device_log(connection, id, &text, &periods)?;
+                put(&mut value, "deviceLog", log);
+            }
+            "device_counter" => {
+                let counter = device_counter(connection, id, &text)?;
+                put(&mut value, "deviceCounter", counter);
             }
             _ => {}
         }
@@ -381,103 +399,113 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
     Ok(written)
 }
 
-fn listen(connection: &Connection, observation: i64) -> Result<Value, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT s.public_id, ol.actor_session_pid, ol.copy_kind,
-                ol.started_at_utc_ms, ol.ended_at_utc_ms, ol.start_reason, ol.end_reason,
-                ol.continues_source_key, ol.start_position_ms, ol.end_position_ms,
-                ol.max_position_ms, ol.track_duration_ms, ol.ms_played, ol.heard_ranges_json,
-                ol.heard_ranges_approximate, ol.seek_count, ol.pause_count,
-                ol.context_kind, ol.context_ref, ol.shuffle,
-                coalesce(rel.display_title, art.display_name),
-                ta.display_title, queued_release.display_title, ol.device_kind, ol.via
-         FROM observation_listen ol
-         JOIN server s ON s.id = ol.played_on_server_id
-         LEFT JOIN release rel ON ol.context_kind = 'album' AND rel.public_id = ol.context_ref
-         LEFT JOIN artist art ON ol.context_kind = 'artist' AND art.public_id = ol.context_ref
-         LEFT JOIN track_appearance ta ON ta.id = ol.queued_appearance_id
-         LEFT JOIN release queued_release ON queued_release.id = ta.release_id
-         WHERE ol.observation_id = ?1",
-    )?;
-    Ok(statement.query_row([observation], |row| {
-        Ok(json!({
-            "playedOn": key(row.get(0)?),
-            "session": key(row.get(1)?),
-            "copy": row.get::<_, String>(2)?,
-            "deviceKind": row.get::<_, Option<String>>(23)?,
-            "playedVia": row.get::<_, Option<String>>(24)?,
-            "startedAt": utc(row.get(3)?),
-            "endedAt": utc(row.get(4)?),
-            "startReason": row.get::<_, String>(5)?,
-            "endReason": row.get::<_, String>(6)?,
-            "continues": row.get::<_, Option<Vec<u8>>>(7)?.map(|bytes| hex(&bytes)),
-            "startPositionMs": row.get::<_, i64>(8)?,
-            "endPositionMs": row.get::<_, i64>(9)?,
-            "maxPositionMs": row.get::<_, i64>(10)?,
-            "trackDurationMs": row.get::<_, i64>(11)?,
-            "msPlayed": row.get::<_, i64>(12)?,
-            "heardRanges": record(&row.get::<_, String>(13)?),
-            "heardRangesApproximate": row.get::<_, bool>(14)?,
-            "seekCount": row.get::<_, i64>(15)?,
-            "pauseCount": row.get::<_, i64>(16)?,
-            "playedFrom": {
-                "kind": row.get::<_, String>(17)?,
-                "id": key(row.get(18)?),
-                "title": row.get::<_, Option<String>>(20)?,
-            },
-            "shuffle": row.get::<_, bool>(19)?,
-            "queued": {
-                "title": row.get::<_, Option<String>>(21)?,
-                "album": row.get::<_, Option<String>>(22)?,
-            },
-        }))
-    })?)
+fn listen(connection: &Connection, text: &str) -> Result<Value, Error> {
+    let record: ListenRecord = serde_json::from_str(text)?;
+    let from = record.context_ref.as_ref().map(Id::as_bytes);
+    let played_from: Option<String> = connection
+        .prepare_cached(
+            "SELECT display_title FROM release WHERE ?1 = 'album' AND public_id = ?2
+             UNION ALL
+             SELECT display_name FROM artist WHERE ?1 = 'artist' AND public_id = ?2",
+        )?
+        .query_row((&record.context_kind, from), |row| row.get(0))
+        .optional()?;
+    let queued: Option<(Option<String>, Option<String>)> = connection
+        .prepare_cached(
+            "SELECT ta.display_title, rel.display_title FROM track_appearance ta
+             LEFT JOIN release rel ON rel.id = ta.release_id
+             WHERE ta.public_id = ?1",
+        )?
+        .query_row([record.appearance.as_bytes()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    let (queued_title, queued_album) = queued.unwrap_or_default();
+    Ok(json!({
+        "playedOn": record.played_on_server.to_string(),
+        "session": record.actor_session.map(|id| id.to_string()),
+        "copy": record.copy_kind,
+        "deviceKind": record.device_kind.map(|kind| kind.as_str()),
+        "playedVia": record.via.map(|via| via.as_str()),
+        "startedAt": utc(Some(record.started_at_ms)),
+        "endedAt": utc(Some(record.ended_at_ms)),
+        "startReason": record.start_reason,
+        "endReason": record.end_reason,
+        "continues": record.continues.map(|id| hex(id.as_bytes())),
+        "startPositionMs": record.start_position_ms,
+        "endPositionMs": record.end_position_ms,
+        "maxPositionMs": record.max_position_ms,
+        "trackDurationMs": record.track_duration_ms,
+        "msPlayed": record.ms_played,
+        "heardRanges": record.heard_ranges,
+        "heardRangesApproximate": record.heard_ranges_approximate,
+        "seekCount": record.seek_count,
+        "pauseCount": record.pause_count,
+        "playedFrom": {
+            "kind": record.context_kind,
+            "id": record.context_ref.map(|id| id.to_string()),
+            "title": played_from,
+        },
+        "shuffle": record.shuffle,
+        "queued": {
+            "title": queued_title,
+            "album": queued_album,
+        },
+    }))
 }
 
-fn import(connection: &Connection, observation: i64) -> Result<Value, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT i.played_at_utc_ms, i.artist, i.album, i.title, i.artist_mbid, i.album_mbid,
-                i.track_mbid, s.observation_id IS NOT NULL, s.ended_at_utc_ms, s.ms_played,
-                s.reason_start, s.reason_end, s.shuffle, s.skipped, s.offline,
-                s.offline_timestamp, s.incognito, d.platform, d.device_kind, d.via
-         FROM observation_import i
-         LEFT JOIN observation_import_stream s ON s.observation_id = i.observation_id
-         LEFT JOIN stream_device d ON d.observation_id = i.observation_id
-         WHERE i.observation_id = ?1",
-    )?;
-    Ok(statement.query_row([observation], |row| {
-        let mut import = json!({
-            "playedAt": utc(row.get(0)?),
-            "artist": row.get::<_, String>(1)?,
-            "album": row.get::<_, Option<String>>(2)?,
-            "title": row.get::<_, String>(3)?,
-            "artistMbid": row.get::<_, Option<String>>(4)?,
-            "albumMbid": row.get::<_, Option<String>>(5)?,
-            "trackMbid": row.get::<_, Option<String>>(6)?,
-        });
-        // A stream's playedAt is its end less the time it played.
-        if row.get::<_, bool>(7)? {
-            put(
-                &mut import,
-                "stream",
-                json!({
-                    "endedAt": utc(row.get(8)?),
-                    "msPlayed": row.get::<_, i64>(9)?,
-                    "reasonStart": row.get::<_, Option<String>>(10)?,
-                    "reasonEnd": row.get::<_, Option<String>>(11)?,
-                    "shuffle": row.get::<_, Option<bool>>(12)?,
-                    "skipped": row.get::<_, Option<bool>>(13)?,
-                    "offline": row.get::<_, Option<bool>>(14)?,
-                    "offlineTimestamp": row.get::<_, Option<i64>>(15)?,
-                    "incognito": row.get::<_, Option<bool>>(16)?,
-                    "platform": row.get::<_, Option<String>>(17)?,
-                    "deviceKind": row.get::<_, Option<String>>(18)?,
-                    "playedVia": row.get::<_, Option<String>>(19)?,
-                }),
-            );
-        }
-        Ok(import)
-    })?)
+/// What a scrobble's record says.
+fn scrobble(text: &str) -> Result<Value, Error> {
+    let record: ScrobbleRecord = serde_json::from_str(text)?;
+    Ok(json!({
+        "playedAt": utc(Some(record.played_at_ms)),
+        "artist": record.artist,
+        "album": record.album,
+        "title": record.title,
+        "artistMbid": record.artist_mbid,
+        "albumMbid": record.album_mbid,
+        "trackMbid": record.track_mbid,
+    }))
+}
+
+/// What a stream's record says, with what the newest run that held it
+/// said it was played on.
+fn stream(connection: &Connection, observation: i64, text: &str) -> Result<Value, Error> {
+    let record: SpotifyStream = serde_json::from_str(text)?;
+    let played_on: Option<(Option<String>, Option<String>, Option<String>)> = connection
+        .prepare_cached(
+            "SELECT platform, device_kind, via FROM import_run_stream
+             WHERE observation_id = ?1 ORDER BY run_id DESC LIMIT 1",
+        )?
+        .query_row([observation], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    let (platform, device_kind, via) = played_on.unwrap_or_default();
+    // A stream's playedAt is its end less the time it played.
+    Ok(json!({
+        "playedAt": utc(Some(record.ended_at.saturating_sub(record.ms_played))),
+        "artist": record.artist,
+        "album": record.album,
+        "title": record.title,
+        "artistMbid": null,
+        "albumMbid": null,
+        "trackMbid": null,
+        "stream": {
+            "endedAt": utc(Some(record.ended_at)),
+            "msPlayed": record.ms_played,
+            "reasonStart": record.reason_start,
+            "reasonEnd": record.reason_end,
+            "shuffle": record.shuffle,
+            "skipped": record.skipped,
+            "offline": record.offline,
+            "offlineTimestamp": record.offline_timestamp,
+            "incognito": record.incognito,
+            "platform": platform,
+            "deviceKind": device_kind,
+            "playedVia": via,
+        },
+    }))
 }
 
 /// A line of a player's log: what it says, the read that brought it in and
@@ -485,147 +513,141 @@ fn import(connection: &Connection, observation: i64) -> Result<Value, Error> {
 fn device_log(
     connection: &Connection,
     observation: i64,
+    text: &str,
     periods: &[ritornel_domain::history::ZonePeriod],
-) -> Result<Option<Value>, Error> {
+) -> Result<Value, Error> {
+    let line: LineRecord = serde_json::from_str(text)?;
     let mut statement = connection.prepare_cached(concat!(
-        "SELECT d.log_name, d.generation, d.byte_offset, d.device_ended_at, d.position_ms,
-                d.track_length_ms, d.device_path, d.possible_repeat, r.read_at_ms, s.public_id,
-                r.device_clock_ms, r.host_clock_ms,
-                coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone')),
-                o.listener_id, ",
+        "SELECT r.read_at_ms, s.public_id, r.device_clock_ms, r.host_clock_ms,
+                coalesce(r.host_zone, o.host_zone), o.listener_id, ",
         crate::history_store::endpoint_log_clock_sql!("o.endpoint_id"),
         ", held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
-         FROM observation_device_log d
-         JOIN history_observation o ON o.id = d.observation_id
-         JOIN device_log_read r ON r.id = d.read_id
+         FROM history_observation o
+         JOIN device_log_read r ON r.id = o.device_read_id
          JOIN server s ON s.id = r.host_server_id
-         LEFT JOIN sync_object held ON held.id = d.sync_object_id
+         LEFT JOIN sync_object held ON held.id = o.sync_object_id
          LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
-         WHERE d.observation_id = ?1"
+         WHERE o.id = ?1"
     ))?;
-    Ok(statement
-        .query_row([observation], |row| {
-            let wall = |seconds: Option<i64>| {
-                let text = seconds
-                    .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-                    .map(|at| at.to_string());
-                // A wall clock's, so no zone.
-                text.map_or(Value::Null, |text| {
-                    Value::String(text.trim_end_matches('Z').to_owned())
-                })
-            };
-            let device_ms: Option<i64> = row.get(10)?;
-            let host_ms: Option<i64> = row.get(11)?;
-            let host_zone: Option<String> = row.get(12)?;
-            let listener: i64 = row.get(13)?;
-            let log_clock_text: String = row.get(14)?;
-            let log_clock = ritornel_domain::history::LogClock::parse(&log_clock_text)
-                .unwrap_or(ritornel_domain::history::LogClock::Local);
-            let agreed = device_ms.zip(host_ms).and_then(|(device_ms, host_ms)| {
-                ritornel_domain::history::clock_agrees(
-                    ritornel_domain::key::ListenerKey::from_raw(listener),
-                    log_clock,
-                    device_ms,
-                    host_ms,
-                    host_zone.as_deref(),
-                    periods,
-                )
-            });
-            let file: Option<String> = row.get(15)?;
-            Ok(json!({
-                "log": row.get::<_, String>(0)?,
-                "generation": row.get::<_, i64>(1)?,
-                "offset": row.get::<_, i64>(2)?,
-                "endedAtWall": wall(row.get(3)?),
-                "logClock": log_clock.as_str(),
-                "positionMs": row.get::<_, Option<i64>>(4)?,
-                "trackDurationMs": row.get::<_, Option<i64>>(5)?,
-                "path": row.get::<_, String>(6)?,
-                "possibleRepeat": row.get::<_, bool>(7)?,
-                "readAt": utc(row.get(8)?),
-                "readBy": key(row.get(9)?),
-                "clock": {
-                    "deviceMs": device_ms,
-                    "hostMs": host_ms,
-                    "hostZone": host_zone,
-                    "agreed": agreed,
-                },
-                "file": match file {
-                    None => Value::Null,
-                    Some(path) => json!({
-                        "path": path,
-                        "writtenAt": utc(row.get(16)?),
-                        "endedAt": utc(row.get(17)?),
-                        "appearance": key(row.get(18)?),
-                    }),
-                },
-            }))
-        })
-        .optional()?)
+    Ok(statement.query_row([observation], |row| {
+        let wall = |seconds: Option<i64>| {
+            let text = seconds
+                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+                .map(|at| at.to_string());
+            // A wall clock's, so no zone.
+            text.map_or(Value::Null, |text| {
+                Value::String(text.trim_end_matches('Z').to_owned())
+            })
+        };
+        let device_ms: Option<i64> = row.get(2)?;
+        let host_ms: Option<i64> = row.get(3)?;
+        let host_zone: Option<String> = row.get(4)?;
+        let listener: i64 = row.get(5)?;
+        let log_clock_text: String = row.get(6)?;
+        let log_clock = ritornel_domain::history::LogClock::parse(&log_clock_text)
+            .unwrap_or(ritornel_domain::history::LogClock::Local);
+        let agreed = device_ms.zip(host_ms).and_then(|(device_ms, host_ms)| {
+            ritornel_domain::history::clock_agrees(
+                ritornel_domain::key::ListenerKey::from_raw(listener),
+                log_clock,
+                device_ms,
+                host_ms,
+                host_zone.as_deref(),
+                periods,
+            )
+        });
+        let file: Option<String> = row.get(7)?;
+        Ok(json!({
+            "log": line.log,
+            "generation": line.generation,
+            "offset": line.offset,
+            "endedAtWall": wall(line.ended_at),
+            "logClock": log_clock.as_str(),
+            "positionMs": line.position_ms,
+            "trackDurationMs": line.track_length_ms,
+            "path": line.path,
+            "possibleRepeat": line.possible_repeat,
+            "readAt": utc(row.get(0)?),
+            "readBy": key(row.get(1)?),
+            "clock": {
+                "deviceMs": device_ms,
+                "hostMs": host_ms,
+                "hostZone": host_zone,
+                "agreed": agreed,
+            },
+            "file": match file {
+                None => Value::Null,
+                Some(path) => json!({
+                    "path": path,
+                    "writtenAt": utc(row.get(8)?),
+                    "endedAt": utc(row.get(9)?),
+                    "appearance": key(row.get(10)?),
+                }),
+            },
+        }))
+    })?)
 }
 
 /// One play counted by a counter-based player: the counter snapshot, the read
 /// that brought it in, its `[notBefore, notAfter]` window, and the managed
 /// object it came from.
-fn device_counter(connection: &Connection, observation: i64) -> Result<Option<Value>, Error> {
+fn device_counter(connection: &Connection, observation: i64, text: &str) -> Result<Value, Error> {
+    let counter: CounterRecord = serde_json::from_str(text)?;
     let mut statement = connection.prepare_cached(
-        "SELECT c.object_key, c.play_ordinal, s.play_count, s.rating,
-                c.not_before_ms, c.not_after_ms, r.read_at_ms, srv.public_id,
+        "SELECT s.play_count, s.rating, r.read_at_ms, srv.public_id,
                 held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
-         FROM observation_device_counter c
-         JOIN device_counter_read r ON r.id = c.read_id
-         JOIN device_counter_snapshot s ON s.id = c.snapshot_id
+         FROM history_observation o
+         JOIN device_counter_read r ON r.id = ?2
+         JOIN device_counter_snapshot s ON s.id = ?3
          JOIN server srv ON srv.id = r.host_server_id
-         LEFT JOIN sync_object held ON held.id = c.sync_object_id
+         LEFT JOIN sync_object held ON held.id = o.sync_object_id
          LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
-         WHERE c.observation_id = ?1",
+         WHERE o.id = ?1",
     )?;
-    Ok(statement
-        .query_row([observation], |row| {
-            let file: Option<String> = row.get(8)?;
-            Ok(json!({
-                "objectKey": row.get::<_, String>(0)?,
-                "playOrdinal": row.get::<_, i64>(1)?,
-                "playCount": row.get::<_, i64>(2)?,
-                "rating": row.get::<_, i64>(3)?,
-                "notBefore": utc(row.get(4)?),
-                "notAfter": utc(row.get(5)?),
-                "readAt": utc(row.get(6)?),
-                "readBy": key(row.get(7)?),
-                "file": match file {
-                    None => Value::Null,
-                    Some(object_key) => json!({
-                        "key": object_key,
-                        "writtenAt": utc(row.get(9)?),
-                        "endedAt": utc(row.get(10)?),
-                        "appearance": key(row.get(11)?),
-                    }),
-                },
-            }))
-        })
-        .optional()?)
+    let at = (observation, counter.read_id, counter.snapshot_id);
+    Ok(statement.query_row(at, |row| {
+        let file: Option<String> = row.get(4)?;
+        Ok(json!({
+            "objectKey": counter.object_key,
+            "playOrdinal": counter.play_ordinal,
+            "playCount": row.get::<_, i64>(0)?,
+            "rating": row.get::<_, i64>(1)?,
+            "notBefore": utc(Some(counter.not_before_ms)),
+            "notAfter": utc(Some(counter.not_after_ms)),
+            "readAt": utc(row.get(2)?),
+            "readBy": key(row.get(3)?),
+            "file": match file {
+                None => Value::Null,
+                Some(object_key) => json!({
+                    "key": object_key,
+                    "writtenAt": utc(row.get(5)?),
+                    "endedAt": utc(row.get(6)?),
+                    "appearance": key(row.get(7)?),
+                }),
+            },
+        }))
+    })?)
 }
 
 fn correction(connection: &Connection, observation: i64) -> Result<Value, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT c.verb, l.public_id, e.public_id, c.target_from_utc_ms, c.target_to_utc_ms,
                 c.clock_offset_ms, c.note, c.actor_session_pid,
-                cr.correction_id IS NOT NULL, rec.public_id, now.public_id, ta.public_id,
+                c.verb = 'set_recording', rec.public_id, now.public_id, ta.public_id,
                 si.public_id,
                 CASE WHEN coalesce(sr_ta.successor_id, ta_now.recording_id) = now.id
                      THEN ta_now.public_id ELSE NULL END
-         FROM observation_correction c
+         FROM history_adjustment c
          LEFT JOIN listener l ON l.id = c.set_listener_id
          LEFT JOIN history_endpoint e ON e.id = c.target_endpoint_id
-         LEFT JOIN correction_recording cr ON cr.correction_id = c.observation_id
-         LEFT JOIN recording rec ON rec.id = cr.recording_id
+         LEFT JOIN recording rec ON rec.id = c.recording_id
          LEFT JOIN entity_successor s_rec ON s_rec.entity_id = rec.id
          LEFT JOIN recording now ON now.id = coalesce(s_rec.successor_id, rec.id)
-         LEFT JOIN track_appearance ta ON ta.id = cr.appearance_id
+         LEFT JOIN track_appearance ta ON ta.id = c.appearance_id
          LEFT JOIN entity_successor s_ta ON s_ta.entity_id = ta.id
          LEFT JOIN track_appearance ta_now ON ta_now.id = coalesce(s_ta.successor_id, ta.id)
          LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_now.recording_id
-         LEFT JOIN source_item si ON si.id = cr.source_item_id
+         LEFT JOIN source_item si ON si.id = c.source_item_id
          WHERE c.observation_id = ?1",
     )?;
     let mut value = statement.query_row([observation], |row| {
@@ -662,10 +684,10 @@ fn correction(connection: &Connection, observation: i64) -> Result<Value, Error>
         Ok(object)
     })?;
     let mut targets = connection.prepare_cached(
-        "SELECT e.public_id, o.source_key FROM correction_target t
+        "SELECT e.public_id, o.source_key FROM history_adjustment_target t
          JOIN history_observation o ON o.id = t.target_observation_id
          JOIN history_endpoint e ON e.id = o.endpoint_id
-         WHERE t.correction_id = ?1 ORDER BY t.id",
+         WHERE t.adjustment_id = ?1 ORDER BY t.id",
     )?;
     let named = targets.query_map([observation], |row| {
         Ok(json!({
@@ -890,7 +912,11 @@ fn run_streams(connection: &Connection, path: &Path) -> Result<u64, Error> {
     Ok(count)
 }
 
-fn plays(connection: &Connection, path: &Path) -> Result<u64, Error> {
+fn plays(
+    connection: &Connection,
+    _whole: &HistorySnapshotToken,
+    path: &Path,
+) -> Result<u64, Error> {
     let mut file = create(path)?;
     csv_row(
         &mut file,
@@ -898,16 +924,17 @@ fn plays(connection: &Connection, path: &Path) -> Result<u64, Error> {
     )?;
     let mut statement = connection.prepare(
         "SELECT p.public_id, l.public_id, p.event_at_utc_ms, p.local_date, p.zone_name,
-                coalesce(credit.display_text, imported.artist),
-                coalesce(ta.display_title, queued.display_title, rec.display_title, imported.title),
-                coalesce(rel.display_title, queued_release.display_title, imported.album),
+                credit.display_text,
+                coalesce(ta.display_title, queued.display_title, rec.display_title),
+                coalesce(rel.display_title, queued_release.display_title),
                 p.ms_played, p.track_duration_ms, p.outcome, p.counts, p.excluded,
                 p.context_kind, e.kind, e.public_id, o.source_key,
                 (SELECT group_concat(hex(ce.public_id) || ':' || hex(co.source_key), ' ')
                  FROM play_event_observation c
                  JOIN history_observation co ON co.id = c.observation_id
                  JOIN history_endpoint ce ON ce.id = co.endpoint_id
-                 WHERE c.play_event_id = p.id AND c.role = 'corroborating')
+                 WHERE c.play_event_id = p.id AND c.role = 'corroborating'),
+                p.recording_id IS NULL AND p.appearance_id IS NULL, o.kind, o.record
          FROM play_event p
          JOIN listener l ON l.id = p.listener_id
          -- Every play has a primary observation, and one that somehow had
@@ -916,17 +943,12 @@ fn plays(connection: &Connection, path: &Path) -> Result<u64, Error> {
            ON primary_one.play_event_id = p.id AND primary_one.role = 'primary'
          LEFT JOIN history_observation o ON o.id = primary_one.observation_id
          LEFT JOIN history_endpoint e ON e.id = o.endpoint_id
-         LEFT JOIN observation_import imported ON imported.observation_id = o.id
          -- The track as the library shows it: the play's own appearance,
-         -- or for one not bound, the appearance its listen queued or its
-         -- player's file was of, before the recording's own title and credit.
-         LEFT JOIN observation_listen heard ON heard.observation_id = o.id
-         LEFT JOIN observation_device_log logged ON logged.observation_id = o.id
-         LEFT JOIN observation_device_counter counted ON counted.observation_id = o.id
-         LEFT JOIN sync_object held ON held.id = coalesce(logged.sync_object_id, counted.sync_object_id)
+         -- or for one not bound, the appearance its player's file was of, or
+         -- its listen queued, before the recording's own title and credit.
+         LEFT JOIN sync_object held ON held.id = o.sync_object_id
          LEFT JOIN track_appearance queued
-           ON p.recording_id IS NULL
-          AND queued.id = coalesce(heard.queued_appearance_id, held.appearance_id)
+           ON p.recording_id IS NULL AND queued.id = held.appearance_id
          LEFT JOIN release queued_release ON queued_release.id = queued.release_id
          LEFT JOIN recording rec ON rec.id = p.recording_id
          LEFT JOIN track_appearance ta ON ta.id = p.appearance_id
@@ -936,9 +958,44 @@ fn plays(connection: &Connection, path: &Path) -> Result<u64, Error> {
            rec.display_artist_credit_id)
          ORDER BY p.event_at_utc_ms IS NULL, p.event_at_utc_ms, p.id",
     )?;
+    let mut queued = connection.prepare_cached(
+        "SELECT ac.display_text, ta.display_title, rel.display_title FROM track_appearance ta
+         LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
+         LEFT JOIN release rel ON rel.id = ta.release_id
+         WHERE ta.public_id = ?1",
+    )?;
     let mut rows = statement.query([])?;
     let mut written = 0;
     while let Some(row) = rows.next()? {
+        // Names the library does not give: an unbound listen's from the
+        // track it queued, an import's from what it named.
+        let mut names: [Option<String>; 3] = [row.get(5)?, row.get(6)?, row.get(7)?];
+        let found: Option<[Option<String>; 3]> = match row.get::<_, Option<String>>(19)?.as_deref()
+        {
+            Some("listen") if row.get(18)? => {
+                let record: ListenRecord = crate::history_store::record_of(row, 20)?;
+                queued
+                    .query_row([record.appearance.as_bytes()], |row| {
+                        Ok([row.get(0)?, row.get(1)?, row.get(2)?])
+                    })
+                    .optional()?
+            }
+            Some("import") => {
+                let record: ScrobbleRecord = crate::history_store::record_of(row, 20)?;
+                Some([Some(record.artist), Some(record.title), record.album])
+            }
+            Some("stream_import") => {
+                let record: SpotifyStream = crate::history_store::record_of(row, 20)?;
+                Some([Some(record.artist), Some(record.title), record.album])
+            }
+            _ => None,
+        };
+        for (name, found) in names.iter_mut().zip(found.into_iter().flatten()) {
+            if name.is_none() {
+                *name = found;
+            }
+        }
+        let [artist, title, album] = names;
         let text = |value: Value| match value {
             Value::String(text) => text,
             Value::Null => String::new(),
@@ -952,9 +1009,9 @@ fn plays(connection: &Connection, path: &Path) -> Result<u64, Error> {
             text(utc(row.get(2)?)),
             text(date(row.get(3)?)),
             row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-            row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-            row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            artist.unwrap_or_default(),
+            title.unwrap_or_default(),
+            album.unwrap_or_default(),
             number(row.get(8)?),
             number(row.get(9)?),
             row.get::<_, String>(10)?,
