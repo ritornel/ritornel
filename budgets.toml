@@ -150,3 +150,7 @@ shipped = true
 [crates."crates/ritornel-windows"]
 baseline_loc = 1207
 shipped = true
+
+[crates."crates/ritornel-diff"]
+baseline_loc = 0
+shipped = false

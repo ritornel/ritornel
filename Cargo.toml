@@ -21,6 +21,7 @@ members = [
     "crates/ritornel-windows",
     "crates/ritornel-conformance-server",
     "crates/ritornel-migrate",
+    "crates/ritornel-diff",
     "apps/server",
     "apps/ritornelctl",
 ]
