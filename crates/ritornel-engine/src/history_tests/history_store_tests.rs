@@ -3329,6 +3329,64 @@ fn rebuild_leaves_play_continued_after_its_snapshot_to_its_last_write() {
     }
 }
 
+#[test]
+fn rebuild_counts_play_forked_after_its_snapshot_in_its_last_write() {
+    // A listen arriving after the snapshot takes the continuation from the
+    // one the rebuild saw join, which then stands as a play of its own,
+    // holding nothing stored since.
+    let other = PlayRule {
+        version: PlayRule::CURRENT.version + 1,
+        ..PlayRule::CURRENT
+    };
+    for (rule, changed) in [(PlayRule::CURRENT, 0), (other, 2)] {
+        let at = library();
+        let start = T0 + 10 * MINUTE;
+        let (previous, resumed) = continued_listens(&at, start, false);
+        let mut earlier = at.listen(5, 1, start + 3 * MINUTE, 200_000);
+        earlier.start_reason = "resume".to_owned();
+        earlier.continues = Some(previous.listen_id);
+        earlier.start_position_ms = 155_000;
+        at.send(&previous, PlayRule::CURRENT);
+        at.send(&resumed, PlayRule::CURRENT);
+        assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+        let revision = at.library.meta().unwrap().revision;
+        let rebuilt = at
+            .library
+            .history()
+            .rebuild_history_between(
+                WriteRequest {
+                    method: "history.rebuild",
+                    command: None,
+                    client: None,
+                },
+                rule,
+                |rebuilt| rebuilt.changed.to_string(),
+                |_, attempt| {
+                    if attempt == 1 {
+                        at.send(&earlier, PlayRule::CURRENT);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(rebuilt, changed.to_string(), "{rule:?}");
+        let plays = "SELECT group_concat(play, ' ') FROM (
+                       SELECT (SELECT group_concat(observation_id, '+') FROM (
+                                 SELECT observation_id FROM play_event_observation
+                                 WHERE play_event_id = pe.id ORDER BY observation_id))
+                              || '/' || pe.play_rule_version AS play
+                       FROM play_event pe ORDER BY play)";
+        let found: String = at
+            .library
+            .read(move |connection| Ok(connection.query_row(plays, [], |row| row.get(0))?))
+            .unwrap();
+        assert_eq!(found, format!("1+3/{0} 2/{0}", rule.version), "{rule:?}");
+        // The mark, the listen and the last write: no batch wrote.
+        assert_eq!(at.library.meta().unwrap().revision, revision + 3);
+        assert_eq!(at.rebuild(rule, true).changed, 0);
+    }
+}
+
 /// Both a local recovery and a move can deliver the second half first.
 fn continued_listens(at: &Library, start: i64, moved: bool) -> (ListenRecord, ListenRecord) {
     let mut previous = at.listen(3, 1, start, 155_000);

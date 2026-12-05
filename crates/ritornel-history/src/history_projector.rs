@@ -35,8 +35,8 @@ use rusqlite::{Connection, ToSql};
 
 use crate::history_heard::{Linker, mend};
 use crate::history_store::{
-    PLAY_COLUMNS, PlayRows, Rebuilt, derive_all, derive_every_play_by, derived, derived_where,
-    insert_play, link_play, play_rows_of, rederive_new,
+    PLAY_COLUMNS, PlayRows, Rebuilt, around, derive_all, derive_every_play_by, derived,
+    derived_where, insert_play, link_play, play_rows_of, rederive_around,
 };
 use crate::library_store::{Write, Written};
 use crate::{Error, InvalidationSet, WriteRequest};
@@ -193,6 +193,11 @@ fn bounds(ids: BTreeSet<&Vec<u8>>) -> Vec<Option<Vec<u8>>> {
     bounds
 }
 
+/// The plays that hold any of the observations in a JSON array.
+const HOLDING: &str = "WHERE pe.id IN (
+    SELECT play_event_id FROM play_event_observation
+    WHERE observation_id IN (SELECT value FROM json_each(?1)))";
+
 /// The plays that hold an observation stored after `last`.
 const LIVE: &str = "WHERE pe.id IN (
     SELECT play_event_id FROM play_event_observation WHERE observation_id > ?1)";
@@ -307,12 +312,16 @@ fn finish(
             )?
             .query_map([last], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
-        let was = derived_where(connection, LIVE, &[&last])?;
-        rederive_new(write, &since, rule)?;
-        note(
-            &mut changed,
-            changes_between(was, derived_where(connection, LIVE, &[&last])?),
-        );
+        // Compared over every play the derive drops or makes, which may
+        // hold none of them, such as one a continuation forked off.
+        if !since.is_empty() {
+            let around = around(connection, &since)?;
+            let held = serde_json::to_string(&around)?;
+            let was = derived_where(connection, HOLDING, &[&held])?;
+            rederive_around(write, &around, rule)?;
+            let now = derived_where(connection, HOLDING, &[&held])?;
+            note(&mut changed, changes_between(was, now));
+        }
     } else if last_attempt {
         let was = derived(connection)?;
         derive_every_play_by(write, rule)?;
@@ -335,18 +344,27 @@ fn mark(write: &Write<'_>, pending: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// Where in an attempt a rebuild runs a test's `between`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// After its snapshot, before its batches.
+    AfterSnapshot,
+    /// After its batches, before its last write.
+    AfterBatches,
+}
+
 impl crate::History<'_> {
     /// Derives every play again by `rule`, in batches, and finishes in a
     /// write made for `request`, whose result `receipt` makes. A command
-    /// carried out before is answered from its receipt. `between` runs after
-    /// each attempt's snapshot, before its batches: a test changes there
-    /// what plays derive from.
+    /// carried out before is answered from its receipt. `between` runs at
+    /// each [`Phase`] of each attempt: a test changes there what plays derive
+    /// from.
     pub(crate) fn project_history(
         &self,
         request: WriteRequest,
         rule: PlayRule,
         receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
-        between: impl Fn(&Self, usize) -> Result<(), Error>,
+        between: impl Fn(&Self, usize, Phase) -> Result<(), Error>,
     ) -> Result<String, Error> {
         let _rebuilding = self.rebuilding_history()?;
         let command = request.command;
@@ -379,7 +397,7 @@ impl crate::History<'_> {
         let mut changed = Changed::new();
         for attempt in 1..=ATTEMPTS {
             let snapshot = self.read_snapshot(move |connection| snapshot(connection, rule))?;
-            between(self, attempt)?;
+            between(self, attempt, Phase::AfterSnapshot)?;
             before = before.or(Some(snapshot.stored.len() as i64));
             let (revision, last) = (snapshot.revision, snapshot.last_observation);
             let bounds = bounds(
@@ -436,6 +454,7 @@ impl crate::History<'_> {
                 }
                 after = upto;
             }
+            between(self, attempt, Phase::AfterBatches)?;
             let (so_far, last_attempt) = (changed.clone(), attempt == ATTEMPTS);
             let receipt = Arc::clone(&receipt);
             let finished = self.write(request, move |write| {

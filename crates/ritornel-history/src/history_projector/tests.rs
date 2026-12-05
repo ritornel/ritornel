@@ -7,7 +7,7 @@ use ritornel_domain::history::PlayRule;
 use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
 use ritornel_store::{Command, Fingerprint};
 
-use super::BATCH;
+use super::{BATCH, Phase};
 use crate::history_store::derive_every_play_by;
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{Error, History, Id, LibraryStore, Observations, ServerStore, WriteRequest};
@@ -107,7 +107,7 @@ fn pending(library: &LibraryStore) -> String {
 }
 
 /// Rebuilds by `rule` for `command`, running `between` after each
-/// attempt's snapshot, and says how many plays there were, are and changed.
+/// attempt's batches, and says how many plays there were, are and changed.
 fn rebuild(
     library: &LibraryStore,
     rule: PlayRule,
@@ -122,7 +122,10 @@ fn rebuild(
         request,
         rule,
         |rebuilt| format!("{} {} {}", rebuilt.before, rebuilt.after, rebuilt.changed),
-        between,
+        |history, attempt, phase| match phase {
+            Phase::AfterSnapshot => Ok(()),
+            Phase::AfterBatches => between(history, attempt),
+        },
     )
 }
 

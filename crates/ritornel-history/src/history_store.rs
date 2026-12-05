@@ -1196,7 +1196,16 @@ pub(crate) fn rederive_new(
     observations: &BTreeSet<i64>,
     rule: PlayRule,
 ) -> Result<(), Error> {
-    let connection = write.connection();
+    let around = around(write.connection(), observations)?;
+    rederive_around(write, &around, rule)
+}
+
+/// These observations, and every one chained to them or sharing a play
+/// with them: what [`rederive_new`] derives again.
+pub(crate) fn around(
+    connection: &Connection,
+    observations: &BTreeSet<i64>,
+) -> Result<BTreeSet<i64>, Error> {
     let mut around = BTreeSet::new();
     let mut todo: Vec<i64> = observations.iter().copied().collect();
     // Widen to every observation currently sharing a derived play with any
@@ -1224,15 +1233,26 @@ pub(crate) fn rederive_new(
             }
         }
     }
+    Ok(around)
+}
+
+/// Drops the plays of `around`, observations [`around`] returned, and
+/// derives theirs again by `rule`.
+pub(crate) fn rederive_around(
+    write: &Write<'_>,
+    around: &BTreeSet<i64>,
+    rule: PlayRule,
+) -> Result<(), Error> {
+    let connection = write.connection();
     // One linker drops the plays' links and makes the new ones, so that a
     // row the old plays and the new share is never dropped and made again.
     let mut heard = crate::history_heard::Linker::new(connection, write.rev());
-    drop_plays_of(write, &around, &mut heard)?;
-    let listens = listens(connection, Some(&around))?;
-    let imports = imports(connection, Some(&around))?;
-    let lines = device_lines(connection, Some(&around))?;
-    let counters = device_counters(connection, Some(&around))?;
-    let streams = crate::history_streams::streams(connection, Some(&around))?;
+    drop_plays_of(write, around, &mut heard)?;
+    let listens = listens(connection, Some(around))?;
+    let imports = imports(connection, Some(around))?;
+    let lines = device_lines(connection, Some(around))?;
+    let counters = device_counters(connection, Some(around))?;
+    let streams = crate::history_streams::streams(connection, Some(around))?;
     let items: BTreeSet<i64> = listens
         .iter()
         .map(|listen| listen.source_item.raw())
@@ -2363,7 +2383,16 @@ impl crate::History<'_> {
         receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
         between: impl Fn(&Self, usize) -> Result<(), Error>,
     ) -> Result<String, Error> {
-        self.project_history(request, rule, receipt, between)
+        use crate::history_projector::Phase;
+        self.project_history(
+            request,
+            rule,
+            receipt,
+            move |history, attempt, phase| match phase {
+                Phase::AfterSnapshot => between(history, attempt),
+                Phase::AfterBatches => Ok(()),
+            },
+        )
     }
 
     fn rebuild_history_with_rule(
@@ -2404,7 +2433,7 @@ impl crate::History<'_> {
                 Ok(_) => Err(Error::Corrupt("a dry run that was kept")),
             };
         }
-        self.project_history(request, rule, receipt, |_, _| Ok(()))
+        self.project_history(request, rule, receipt, |_, _, _| Ok(()))
     }
 
     /// The zones `listener` was in, by date, as the library has them, with
