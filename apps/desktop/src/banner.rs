@@ -12,12 +12,13 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, RenderImage, Rgba, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
-    rgba,
+    ParentElement, RenderImage, Rgba, Role as A11yRole, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, Window, div, img, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder, px, rgba,
 };
 use image::RgbaImage;
 use ritornel_contract::Phrase;
+use ritornel_ui::InteractiveExt as _;
 
 use crate::frost;
 use crate::icons::icon;
@@ -290,6 +291,7 @@ impl Banner {
                 .child(self.up_label.clone())
                 .when(live, |button| {
                     button
+                        .keyboard_button(self.up_label.clone(), theme::focus_ring())
                         .active(theme::pressed)
                         .on_click(cx.listener(move |view, _, _, cx| up(view, cx)))
                 })
@@ -317,11 +319,14 @@ impl Banner {
                     pill.bg(fill).text_color(ink).child(label)
                 };
                 if !self.playable {
-                    pill.opacity(theme::DISABLED)
+                    pill.role(A11yRole::Button)
+                        .aria_label(label)
+                        .opacity(theme::DISABLED)
                 } else if live {
                     // The pills sit on the banner's own picture, so they
                     // lighten as a solid control does rather than take a fill.
-                    pill.hover(theme::hovered_solid)
+                    pill.keyboard_button(label, theme::focus_ring())
+                        .hover(theme::hovered_solid)
                         .active(theme::pressed)
                         .on_click(cx.listener(move |view, _, _, cx| play(view, !primary, cx)))
                 } else {

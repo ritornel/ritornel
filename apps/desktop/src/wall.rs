@@ -26,6 +26,7 @@ use ritornel_contract::{
     AlbumRef, Id, ListKind, ListOpenParams, ListWindowParams, NoParams, Query, Row, ServerRole,
     Sort, SortKey, ViewParams,
 };
+use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
 
 use crate::blank::Blank;
@@ -905,6 +906,7 @@ impl Wall {
                 .iter()
                 .find(|(label, _)| *label == letter)
                 .map(|(_, start)| *start);
+            let label = format!("Jump to {letter}");
             let button = div()
                 .id(SharedString::from(format!("index-{letter}")))
                 .w(px(26.))
@@ -919,6 +921,7 @@ impl Wall {
                 .child(letter);
             match start {
                 Some(start) => button
+                    .keyboard_button(label, theme::focus_ring())
                     .hover(|style| theme::hovered_ink(theme::hovered(style)))
                     .active(theme::pressed)
                     .on_click(cx.listener(move |wall, _, _, cx| {
@@ -930,6 +933,16 @@ impl Wall {
             }
         });
         let panel = div()
+            .id("index-panel")
+            .role(gpui::Role::Dialog)
+            .aria_label("Jump to letter")
+            .on_key_down(cx.listener(|wall, event: &gpui::KeyDownEvent, _, cx| {
+                if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
+                    wall.index_at = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .absolute()
             .left(at.x)
             .top(at.y)
@@ -2089,6 +2102,8 @@ impl Wall {
             };
             return div()
                 .id("wall")
+                .role(gpui::Role::Main)
+                .aria_label("Library")
                 .relative()
                 .size_full()
                 .overflow_hidden()
@@ -2230,6 +2245,8 @@ impl Wall {
                         children.push(
                             div()
                                 .id(SharedString::from(format!("letter-{}", group.start)))
+                                .rounded(px(6.))
+                                .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(y))
@@ -2255,6 +2272,8 @@ impl Wall {
                         children.push(
                             div()
                                 .id(SharedString::from(format!("letter-{}", group.start)))
+                                .rounded(px(6.))
+                                .keyboard_button(format!("Jump to {label}"), theme::focus_ring())
                                 .absolute()
                                 .left(px(gutter))
                                 .top(px(group_top + 6.))
@@ -2455,6 +2474,8 @@ impl Wall {
 
         div()
             .id("wall")
+            .role(gpui::Role::Main)
+            .aria_label("Library")
             .relative()
             .size_full()
             .overflow_hidden()

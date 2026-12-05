@@ -40,7 +40,7 @@ use ritornel_contract::{
     PlayContext, Predicate, Query, RecordPlayed, Row, Section, Shelf, SongRow, Sort, SortKey,
     ViewParams,
 };
-use ritornel_ui::{ScrollState, ScrollView};
+use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
 use crate::banner::{self, Actions, Banner};
 use crate::link::{Link, LinkEvent};
@@ -1541,6 +1541,7 @@ impl Artist {
                     .h(px(42.))
                     .px(px(8.))
                     .rounded(px(9.))
+                    .keyboard_button(title.clone(), theme::focus_ring())
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -1806,6 +1807,7 @@ impl Render for Artist {
             page_content,
         )
         .wheel_reader(crate::elastic::wheel)
+        .aria_label("Artist")
         .transition(self.look.hop, body_opacity)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
         .wrap_content(move |area| crate::frost::faded(body_opacity, area).into_any_element())

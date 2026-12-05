@@ -28,6 +28,7 @@ use gpui::{
 };
 
 use ritornel_contract::Id;
+use ritornel_ui::InteractiveExt as _;
 
 use crate::icons::icon;
 use crate::places::{Look, Places, line, plays, waves};
@@ -498,6 +499,7 @@ impl Speaker {
         let bounds = Rc::clone(&self.slider);
         let this = cx.entity().downgrade();
         let holding = self.holding;
+        let step_this = cx.entity().downgrade();
         div()
             .id("volume")
             .group("volume")
@@ -507,7 +509,24 @@ impl Speaker {
             // within what takes the pointer at either end.
             .py(px(5.))
             .px(px(THUMB_HELD / 2.))
+            .rounded(px(4.))
             .relative()
+            .keyboard_slider(
+                "Volume",
+                ritornel_ui::Slider {
+                    value: (volume * 100.).round(),
+                    range: (0., 100.),
+                    step: (5., 10.),
+                    enabled: answers,
+                },
+                theme::focus_ring(),
+                move |next, _, cx| {
+                    let _ = step_this.update(cx, |s, cx| {
+                        s.places
+                            .update(cx, |p, cx| p.nudge(next / 100. - volume, cx));
+                    });
+                },
+            )
             .when(dimmed, |slider| slider.opacity(theme::DISABLED))
             .child(
                 div()
@@ -651,9 +670,14 @@ impl Speaker {
                     .flex()
                     .items_center()
                     .gap(px(10.))
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_label(name.clone())
+                    .aria_selected(chosen == Some(id))
+                    .when(at && choosable, |row| row.aria_active_descendant())
                     .when(at, |row| row.bg(lit))
                     .when(choosable, |row| {
-                        row.hover(move |style| style.bg(lit))
+                        row.keyboard_focus(theme::focus_ring())
+                            .hover(move |style| style.bg(lit))
                             .active(theme::pressed)
                             .on_hover(cx.listener(move |speaker, over: &bool, _, cx| {
                                 if *over {
@@ -729,6 +753,8 @@ impl Speaker {
             gpui::deferred(
                 theme::card(12.)
                     .id("picker")
+                    .role(gpui::Role::Dialog)
+                    .aria_label("Playback outputs")
                     // What is under the card takes no pointer while it is open.
                     .occlude()
                     .absolute()
@@ -754,6 +780,8 @@ impl Speaker {
                     .child(
                         div()
                             .id("picker-rows")
+                            .role(gpui::Role::ListBox)
+                            .aria_label("Playback outputs")
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -867,6 +895,7 @@ impl Render for Speaker {
         let speaker_button = div()
             .id("speaker-icon")
             .group("speaker-icon")
+            .keyboard_disclosure("Playback output", open, theme::focus_ring())
             .relative()
             .size(px(ICON))
             .flex_none()
@@ -904,9 +933,12 @@ impl Render for Speaker {
             div()
                 .id("mute")
                 .group("mute")
+                .rounded(px(6.))
                 .flex_none()
                 .flex()
                 .items_center()
+                .role(gpui::Role::Button)
+                .aria_label(if volume <= 0.001 { "Unmute" } else { "Mute" })
                 .when(dimmed, |button| button.opacity(theme::DISABLED))
                 .child(
                     icon(
@@ -922,6 +954,7 @@ impl Render for Speaker {
                 )
                 .when(answers, |button| {
                     button
+                        .keyboard_focus(theme::focus_ring())
                         .active(theme::pressed)
                         .on_click(cx.listener(|speaker, _, _, cx| speaker.toggle_mute(cx)))
                 })

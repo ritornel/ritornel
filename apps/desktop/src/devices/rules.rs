@@ -17,6 +17,7 @@ use ritornel_contract::{
     SyncDeviceFormatOffer, SyncDeviceKind, SyncDeviceOnLibraryChange, SyncDevicePlan,
     SyncDeviceRole, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceUnit, SyncDeviceWhenFull,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use super::model::{Devices, Open, View};
 use super::rows::{self, Row};
@@ -474,6 +475,7 @@ impl DevicesPage {
             };
             Some(
                 icon_button(SharedString::from(format!("{name}-{id}")), name)
+                    .aria_label(if up { "Move rule up" } else { "Move rule down" })
                     .enabled(may_change && can)
                     .on_click(cx.listener(move |page, _, _, cx| {
                         page.devices.update(cx, |devices, cx| {
@@ -484,6 +486,7 @@ impl DevicesPage {
         };
         let kept = spec.clone();
         let dots = icon_button(SharedString::from(format!("more-{id}")), "dots")
+            .aria_label("Rule actions")
             .enabled(may_change)
             .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
                 let entries = page.row_entries(&kept);
@@ -703,6 +706,7 @@ impl DevicesPage {
                 .h(px(32.))
                 .px(px(10.))
                 .rounded(px(7.))
+                .keyboard_option(hit.name.clone(), false, theme::focus_ring())
                 .hover(theme::hovered)
                 .active(theme::pressed)
                 .on_click(cx.listener(move |page, _, _, cx| page.add_hit(&kept, role, cx)))
@@ -739,6 +743,7 @@ impl DevicesPage {
                         .child(field.flex_1())
                         .child(
                             icon_button("find-close", "close")
+                                .aria_label("Close search")
                                 .on_click(cx.listener(|page, _, _, cx| page.stop_typing(cx))),
                         ),
                 )

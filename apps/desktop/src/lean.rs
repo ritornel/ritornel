@@ -60,6 +60,7 @@ use ritornel_contract::{
     Event, Fact, FactKind, Id, Phrase, QueueEntry, QueueOrder, QueueWindowParams, SkipDirection,
     TrackHistoryParams, TrackSummary,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use crate::bar::{clock, tabular};
 use crate::icons::icon;
@@ -1584,6 +1585,7 @@ impl Render for LeanBack {
         let lean = cx.entity().downgrade();
         let closer = div()
             .id("lean-close")
+            .keyboard_button("Close Lean back", theme::focus_ring())
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1871,13 +1873,19 @@ impl Render for LeanBack {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    skip("lean-previous", "previous").on_click(act(|player, cx| {
-                        player.skip(SkipDirection::Previous, cx);
-                    })),
+                    skip("lean-previous", "previous")
+                        .keyboard_button("Previous track", theme::focus_ring())
+                        .on_click(act(|player, cx| {
+                            player.skip(SkipDirection::Previous, cx);
+                        })),
                 )
                 .child(
                     div()
                         .id("lean-play")
+                        .keyboard_button(
+                            if playing { "Pause" } else { "Play" },
+                            theme::focus_ring(),
+                        )
                         .size(px(46.))
                         .flex_none()
                         .rounded_full()
@@ -1890,9 +1898,13 @@ impl Render for LeanBack {
                         .active(theme::pressed)
                         .on_click(act(|player, cx| player.toggle(cx))),
                 )
-                .child(skip("lean-next", "next").on_click(act(|player, cx| {
-                    player.skip(SkipDirection::Next, cx);
-                })))
+                .child(
+                    skip("lean-next", "next")
+                        .keyboard_button("Next track", theme::focus_ring())
+                        .on_click(act(|player, cx| {
+                            player.skip(SkipDirection::Next, cx);
+                        })),
+                )
                 .child(
                     div()
                         .flex_shrink(1.)
@@ -1975,6 +1987,9 @@ impl Render for LeanBack {
             .child(
                 div()
                     .id("lean")
+                    .role(gpui::Role::Dialog)
+                    .aria_label("Lean back")
+                    .tab_section(5)
                     .absolute()
                     .size_full()
                     .occlude()

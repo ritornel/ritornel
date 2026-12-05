@@ -619,6 +619,8 @@ impl SearchBox {
         }
         let mut card = theme::card(14.)
             .id("search-results")
+            .role(gpui::Role::ListBox)
+            .aria_label("Search results")
             .absolute()
             // 46 below the window's top and 16 in from its right, as the
             // real one sits: the field is 10 down and ends 16 in.
@@ -766,6 +768,10 @@ impl SearchBox {
         }
         div()
             .id(("search-row", index))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(title.clone())
+            .aria_selected(lit)
+            .when(lit, |row| row.aria_active_descendant())
             .h(px(50.))
             .px(px(10.))
             .rounded(px(9.))
@@ -827,6 +833,8 @@ impl Render for SearchBox {
         let drop_bounds = Rc::clone(&self.drop_bounds);
         div()
             .id("search")
+            .role(gpui::Role::Search)
+            .aria_label("Search library")
             .group("search")
             .w(px(wide))
             .flex_none()

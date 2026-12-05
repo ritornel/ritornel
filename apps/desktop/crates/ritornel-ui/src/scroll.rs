@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Context, Corners, ElementId, Entity, Hitbox, HitboxBehavior,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, RenderOnce, Rgba, ScrollEvent, Styled, Task, WeakEntity, Window, canvas,
-    div, fill, point, px, size,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, RenderOnce, Rgba, Role, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, canvas, div, fill,
+    point, px, size,
 };
 
 use crate::elastic::{Elastic, Wheel};
@@ -210,6 +211,31 @@ impl ScrollState {
     pub fn shift(&mut self, dy: f32) {
         self.elastic.reset();
         self.top = (self.top + dy).clamp(0., self.max());
+    }
+
+    /// Handles unmodified keyboard scroll keys (`PageUp`, `PageDown`, `Home`,
+    /// `End`, `Up`, `Down`). Returns `true` when the key was consumed.
+    pub fn scroll_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if keystroke.modifiers.modified() {
+            return false;
+        }
+        let vp = self.metrics.viewport.get();
+        let max = (self.metrics.height.get() - vp).max(0.);
+        if vp <= 0. || max <= OVERFLOW_EPSILON {
+            return false;
+        }
+        let page = (vp * 0.85).max(64.);
+        let dy = match keystroke.key.as_str() {
+            "pageup" => -page,
+            "pagedown" => page,
+            "home" => -self.top,
+            "end" => max - self.top,
+            "up" => -64.,
+            "down" => 64.,
+            _ => return false,
+        };
+        self.jump(dy, vp, cx);
+        true
     }
 
     /// Computes scrollbar opacity (`0.0..=1.0`) and whether fade-out is in flight.
@@ -437,6 +463,7 @@ pub struct ScrollView {
     content: AnyElement,
     wrap_content: Option<Box<dyn FnOnce(AnyElement) -> AnyElement>>,
     overlay: Option<AnyElement>,
+    aria_label: Option<SharedString>,
 }
 
 impl std::fmt::Debug for ScrollView {
@@ -468,7 +495,14 @@ impl ScrollView {
             content: content.into_any_element(),
             wrap_content: None,
             overlay: None,
+            aria_label: None,
         }
+    }
+
+    /// Accessible region label exposed to assistive technology.
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
     }
 
     /// Sets the platform wheel reader (e.g. AppKit rubber-band scroll details).
@@ -540,6 +574,7 @@ impl RenderOnce for ScrollView {
         };
 
         let (wheel_state, wheel_reader) = (self.state.clone(), self.wheel);
+        let key_state = self.state.clone();
         let (style, body_opacity) = (self.style, self.body_opacity);
         let bar_state = self.state.downgrade();
 
@@ -569,7 +604,7 @@ impl RenderOnce for ScrollView {
                 .size_full(),
             );
 
-        div()
+        let mut root = div()
             .id(self.id)
             .relative()
             .size_full()
@@ -578,9 +613,18 @@ impl RenderOnce for ScrollView {
                 let wheel = wheel_reader(event);
                 wheel_state.update(cx, |s, cx| s.wheel(wheel, cx));
             })
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                if key_state.update(cx, |s, cx| s.scroll_key(&event.keystroke, cx)) {
+                    cx.stop_propagation();
+                }
+            })
             .child(page_area)
             .children(self.overlay)
-            .child(scrollbar)
+            .child(scrollbar);
+        if let Some(label) = self.aria_label {
+            root = root.role(Role::Region).aria_label(label);
+        }
+        root
     }
 }
 
@@ -893,5 +937,31 @@ mod tests {
         cx.run_until_parked();
         assert!(!scroll.read_with(cx, |s, _| s.hovered));
         assert!(scroll.read_with(cx, |s, _| s.drag_grab.is_none()));
+    }
+
+    #[gpui::test]
+    fn keyboard_scroll_keys_scroll_and_clamp_when_overflowing(cx: &mut TestAppContext) {
+        let (_host, scroll, cx) = mount(1600., false, cx);
+        let key = |k: &str| Keystroke {
+            modifiers: Modifiers::none(),
+            key: k.to_owned(),
+            key_char: None,
+        };
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("pagedown"), cx)));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 340.).abs() < 1e-3);
+
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("down"), cx)));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 404.).abs() < 1e-3);
+
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("end"), cx)));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 1200.).abs() < 1e-3);
+
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("up"), cx)));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 1136.).abs() < 1e-3);
+
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("home"), cx)));
+        assert_eq!(scroll.read_with(cx, |s, _| s.top()), 0.);
+
+        assert!(!scroll.update(cx, |s, cx| s.scroll_key(&key("a"), cx)));
     }
 }

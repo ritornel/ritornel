@@ -30,15 +30,16 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred,
-    div, px, relative,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render,
+    Role as A11yRole, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, canvas, deferred, div, px, relative,
 };
 use ritornel_contract::{
     Id, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState, SyncDeviceActivity,
     SyncDeviceAttentionCode, SyncDeviceDetail, SyncDeviceKind, SyncDeviceOnConnect,
     SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceSetup, SyncDeviceUnit,
 };
+use ritornel_ui::{InteractiveExt as _, step_focus};
 
 pub(crate) use model::Devices;
 use model::{Doing, MainButton, Open, Primary, Shown, View};
@@ -554,9 +555,10 @@ impl DevicesPage {
         let mixed = ordered
             .first()
             .is_some_and(|first| ordered.iter().any(|one| group(one) != group(first)));
+        let ids: Rc<[Id]> = ordered.iter().map(|d| d.device_id).collect();
         let mut column = div().flex().flex_col().gap(px(3.));
         let mut last = None;
-        for device in ordered {
+        for (at, device) in ordered.into_iter().enumerate() {
             let of = group(device);
             if mixed && last != Some(of) {
                 column = column.child(
@@ -572,24 +574,26 @@ impl DevicesPage {
             }
             last = Some(of);
             let here = chosen == Some(device.device_id);
-            column = column.child(self.tab(device, here, clock, cx));
+            column = column.child(self.tab(device, here, at, Rc::clone(&ids), clock, cx));
         }
         let may_add = self.devices.read(cx).may_add();
         column.when(may_add, |column| {
-            column.child(div().mt(px(8.)).pl(px(6.)).child(
-                icon_button("add-device", "plus").on_click(cx.listener(
-                    |page, event: &ClickEvent, window, cx| {
-                        let entries = page.add_entries(cx);
-                        crate::menu::popup(
-                            "add-device".to_owned(),
-                            entries,
-                            event.position(),
-                            window,
-                            cx,
-                        );
-                    },
-                )),
-            ))
+            column.child(
+                div().mt(px(8.)).pl(px(6.)).child(
+                    icon_button("add-device", "plus")
+                        .aria_label("Add device")
+                        .on_click(cx.listener(|page, event: &ClickEvent, window, cx| {
+                            let entries = page.add_entries(cx);
+                            crate::menu::popup(
+                                "add-device".to_owned(),
+                                entries,
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
+            )
         })
     }
 
@@ -599,6 +603,8 @@ impl DevicesPage {
         &self,
         device: &SyncDevice,
         chosen: bool,
+        at: usize,
+        ids: Rc<[Id]>,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -639,6 +645,15 @@ impl DevicesPage {
                     .active(theme::pressed)
             })
             .when(quiet, |tab| tab.text_color(theme::dim()))
+            .keyboard_option(name.clone(), chosen, theme::focus_ring())
+            .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
+                if let Some(next) = step_focus(&event.keystroke, at, ids.len(), false, window, cx)
+                    && let Some(&target) = ids.get(next)
+                {
+                    page.open(target, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_click(cx.listener(move |page, _, _, cx| page.open(id, cx)))
             .child(
                 div()
@@ -735,6 +750,7 @@ impl DevicesPage {
                 }))
         });
         let more = icon_button("device-more", "dots")
+            .aria_label("Device actions")
             .size(36.)
             .on_click(cx.listener(|page, event: &ClickEvent, window, cx| {
                 let entries = page.device_entries(cx);
@@ -762,6 +778,7 @@ impl DevicesPage {
         };
         let aside = words::away(device, &state, clock);
         let about = icon_button("device-about", "info")
+            .aria_label("Device details")
             .size(24.)
             .lit(card == Some(Card::About))
             .on_click(cx.listener(|page, _, _, cx| page.toggle_card(Card::About, cx)));
@@ -982,7 +999,8 @@ impl DevicesPage {
             .child(state_mark(state, words))
             .child(state.words.clone())
             .when(opens, |pill| {
-                pill.child(icon("chevron", 12., words))
+                pill.keyboard_disclosure(state.words.clone(), open, theme::focus_ring())
+                    .child(icon("chevron", 12., words))
                     .active(theme::pressed)
                     .on_click(cx.listener(|page, _, _, cx| page.toggle_card(Card::State, cx)))
             })
@@ -1030,8 +1048,9 @@ impl DevicesPage {
         if mods.platform || mods.control || mods.alt || mods.function || mods.shift {
             return false;
         }
-        if self.card.is_some() && keystroke.key == "escape" {
+        if keystroke.key == "escape" && (self.card.is_some() || self.forgetting.is_some()) {
             self.close_card();
+            self.forgetting = None;
             cx.notify();
             return true;
         }
@@ -1104,6 +1123,13 @@ impl DevicesPage {
                     .rounded(px(8.))
                     .border_1()
                     .cursor_pointer()
+                    .keyboard_option(said, on, theme::focus_ring())
+                    .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
+                        if ritornel_ui::is_activate_key(&event.keystroke) {
+                            page.choose_drawing(key, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .when(on, |cell| cell.bg(theme::lit()).border_color(lit_edge()))
                     .when(!on, |cell| {
                         cell.border_color(gpui::transparent_black())
@@ -1178,6 +1204,8 @@ impl DevicesPage {
         deferred(
             theme::card(14.)
                 .id(name)
+                .role(A11yRole::Dialog)
+                .aria_label(name)
                 .debug_selector(move || name.into())
                 // What is under the card takes no pointer while it is open.
                 .occlude()
@@ -1476,15 +1504,20 @@ impl DevicesPage {
     /// rest on `fill`, and under the pointer take `fill2` and an edge. A part
     /// with something waiting to be done has an amber dot beside its name,
     /// whichever is shown.
-    fn tiles(&self, tiles: Vec<tiles::Tile>, shown: View, cx: &Context<Self>) -> Div {
+    fn tiles(&self, tiles: Vec<tiles::Tile>, shown: View, cx: &Context<Self>) -> Stateful<Div> {
+        let views: Vec<View> = tiles.iter().map(|tile| tile.view).collect();
         div()
+            .id("device-tiles")
+            .role(A11yRole::TabList)
+            .aria_label("Device sections")
             .debug_selector(|| "tiles".into())
             .flex()
             .gap(px(10.))
-            .children(tiles.into_iter().map(|tile| {
+            .children(tiles.into_iter().enumerate().map(|(at, tile)| {
                 let (view, label) = (tile.view, tile.label);
                 let on = view == shown;
                 let quiet = tile.quiet();
+                let views = views.clone();
                 let sub = match tile.status {
                     Some(status) => said(status.into(), tile.sub),
                     None => div().truncate().child(tile.sub),
@@ -1512,6 +1545,16 @@ impl DevicesPage {
                     .rounded(px(10.))
                     .border_1()
                     .cursor_pointer()
+                    .keyboard_tab(label, on, theme::focus_ring())
+                    .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
+                        if let Some(next) =
+                            step_focus(&event.keystroke, at, views.len(), true, window, cx)
+                            && let Some(&target) = views.get(next)
+                        {
+                            page.show(target, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .when(on, |tile| tile.bg(theme::lit()).border_color(lit_edge()))
                     .when(!on, |tile| {
                         tile.bg(theme::fill())
@@ -1886,6 +1929,9 @@ impl Render for DevicesPage {
                 )
         });
         let page = div()
+            .tab_group()
+            .tab_index(2)
+            .tab_stop(false)
             .absolute()
             .left(px(gutter + aside))
             .top_0()
@@ -1913,6 +1959,8 @@ impl Render for DevicesPage {
             .children(list);
         div()
             .id("devices")
+            .role(A11yRole::Main)
+            .aria_label("Devices")
             .relative()
             .size_full()
             .overflow_hidden()
@@ -1921,6 +1969,9 @@ impl Render for DevicesPage {
             .children(column.map(|column| {
                 div()
                     .id("device-column")
+                    .role(A11yRole::ListBox)
+                    .aria_label("Devices")
+                    .tab_section(1)
                     .debug_selector(|| "device-column".into())
                     .absolute()
                     .left(px(gutter - 10.))

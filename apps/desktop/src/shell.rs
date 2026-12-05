@@ -340,9 +340,21 @@ impl Render for MainWindow {
         crate::script::frame();
         crate::covers::flush_dropped(window, cx);
         let full = gpui::StyleRefinement::default().size_full();
+        let shell = self.shell.clone();
         div()
             .relative()
             .size_full()
+            .on_key_down(move |event, window, cx| {
+                if ritornel_ui::handle_tab_navigation(event, window, cx) {
+                    cx.stop_propagation();
+                } else if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
+                    let root = shell.read(cx).focus.clone();
+                    if window.focused(cx).is_some_and(|f| f != root) {
+                        window.focus(&root, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            })
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
     }
@@ -2217,18 +2229,31 @@ impl Render for Shell {
                         cx.stop_propagation();
                         return;
                     }
-                    if shell.lean.is_none()
-                        && matches!(shell.pages.current(), Page::Library)
-                        && shell
-                            .wall
-                            .update(cx, |wall, cx| wall.key(event, window, cx))
-                    {
-                        cx.stop_propagation();
-                        return;
+                    let at_root = window.focused(cx).is_none_or(|f| f == shell.focus);
+                    if shell.lean.is_none() && at_root {
+                        let scroll = match shell.pages.current() {
+                            Page::Album { album, .. } => Some(album.read(cx).scroll.clone()),
+                            Page::Artist { artist, .. } => Some(artist.read(cx).scroll.clone()),
+                            Page::History(history) => Some(history.read(cx).scroll.clone()),
+                            _ => None,
+                        };
+                        let handled = if matches!(shell.pages.current(), Page::Library) {
+                            shell
+                                .wall
+                                .update(cx, |wall, cx| wall.key(event, window, cx))
+                        } else {
+                            scroll.is_some_and(|s| {
+                                s.update(cx, |s, cx| s.scroll_key(&event.keystroke, cx))
+                            })
+                        };
+                        if handled {
+                            cx.stop_propagation();
+                            return;
+                        }
                     }
-                    // Space plays or pauses, and ⌥← and ⌥→ go to the
-                    // previous and next song (Ctrl+← and Ctrl+→ off a
-                    // Mac: `platform::KEYS`). Esc puts Up next away.
+                    // Space plays or pauses (only when no child control owns
+                    // focus), and ⌥← and ⌥→ skip tracks. Esc puts Up next away,
+                    // or returns focus from a child control to the shell.
                     let keys = &event.keystroke;
                     let mods = keys.modifiers;
                     let bare = !mods.platform && !mods.control && !mods.function;
@@ -2238,7 +2263,7 @@ impl Render for Shell {
                         return;
                     }
                     let action = match keys.key.as_str() {
-                        "space" if bare && !mods.alt && !mods.shift => Some(None),
+                        "space" if at_root && bare && !mods.alt && !mods.shift => Some(None),
                         "left" if mods == crate::platform::KEYS.skip => {
                             Some(Some(SkipDirection::Previous))
                         }
@@ -2298,7 +2323,15 @@ impl Render for Shell {
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
                         on_tab,
                     ))
-                    .child(div().flex_1().min_h_0().child(content))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .tab_group()
+                            .tab_index(2)
+                            .tab_stop(false)
+                            .child(content),
+                    )
                     .child(self.bar.clone()),
             )
             // A picture on its way goes under Up next's card, as the banner's
@@ -3277,5 +3310,124 @@ mod scrub_isolation_tests {
         assert_eq!(shell.read_with(cx, |shell, _| shell.renders), settled.0);
         assert_eq!(bar.read_with(cx, |bar, _| bar.renders), settled.1);
         assert!(scrub.read_with(cx, |scrub, _| scrub.renders) > settled.2);
+    }
+
+    #[gpui::test]
+    fn keyboard_tab_traversal_space_isolation_search_and_scroll_work_on_main_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+        let (Mounted { shell, link, .. }, cx) = mount_main(cx);
+        let player = shell.read_with(cx, |s, _| s.player.clone());
+        let entry = Id::from_bytes([19; 16]);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: playback_state(1, "playing", entry, 30_000),
+                },
+            ))));
+        });
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+        };
+
+        let root = shell.read_with(cx, |s, _| s.focus.clone());
+        cx.update(|window, cx| window.focus(&root, cx));
+        assert!(cx.refresh().is_ok());
+
+        // Tab moves focus across distinct title-bar, search, and player-bar stops,
+        // and Shift+Tab steps back.
+        let mut unique = Vec::new();
+        for _ in 0..8 {
+            press(cx, "tab");
+            if let Some(f) = cx.update(|window, cx| window.focused(cx))
+                && !unique.contains(&f)
+            {
+                unique.push(f);
+            }
+        }
+        assert!(
+            unique.len() >= 5,
+            "Tab should reach multiple controls across chrome and player bar (got {})",
+            unique.len()
+        );
+        let last = cx.update(|window, cx| window.focused(cx));
+        press(cx, "shift-tab");
+        assert_ne!(cx.update(|window, cx| window.focused(cx)), last);
+
+        // Verify focus_visible ring paints inside cached Shell on keyboard Tab.
+        cx.update(|window, cx| window.focus(&root, cx));
+        press(cx, "tab"); // Library tab (definitely uses theme::focus_ring())
+        let (has_ring, kb, shadows) = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let ring = gpui::Hsla::from(crate::theme::focus_ring());
+            let shadows: Vec<_> = window
+                .rendered_scene()
+                .shadows
+                .iter()
+                .map(|s| s.color)
+                .collect();
+            let found = shadows.contains(&ring);
+            (found, window.last_input_was_keyboard(), shadows)
+        });
+        assert!(
+            has_ring,
+            "focus_visible ring must paint in cached Shell (kb={kb}, shadows={shadows:?})"
+        );
+
+        // Space on a focused nav tab activates that tab and does NOT toggle Play/Pause.
+        cx.update(|window, cx| window.focus(&root, cx));
+        for _ in 0..4 {
+            press(cx, "tab"); // Today -> Library -> Playlists -> History
+        }
+        assert!(
+            player.read_with(cx, |p, _| p.advancing()),
+            "track starts playing"
+        );
+        press(cx, "space");
+        assert!(
+            shell.read_with(cx, |s, _| matches!(s.pages.current(), Page::History(_))),
+            "Space activated focused History tab"
+        );
+        assert!(
+            player.read_with(cx, |p, _| p.advancing()),
+            "Space on a focused tab must not toggle Play/Pause"
+        );
+
+        // Escape returns focus from child control to shell.focus.
+        press(cx, "escape");
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone())
+        );
+
+        // Existing Find shortcut focuses Search and Escape restores shell.focus.
+        cx.dispatch_action(crate::frame::Find);
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| shell.read(cx).search.read(cx).focused(window, cx)),
+            "Find action focuses Search field"
+        );
+        press(cx, "escape");
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(root));
     }
 }

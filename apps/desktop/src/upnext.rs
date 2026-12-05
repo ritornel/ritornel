@@ -26,6 +26,7 @@ use gpui::{
     Subscription, Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, QueueEntry, QueuePlace, Repeat, TrackSummary};
+use ritornel_ui::InteractiveExt as _;
 
 use crate::carry::{self, Carried};
 use crate::icons::icon;
@@ -634,6 +635,24 @@ impl UpNextCard {
             .items_center()
             .gap(px(10.))
             .rounded(px(9.))
+            .keyboard_option(
+                track.title.clone().unwrap_or_else(|| "Untitled".to_owned()),
+                false,
+                theme::focus_ring(),
+            )
+            .on_key_down(cx.listener(move |card, event: &gpui::KeyDownEvent, _, cx| {
+                let keys = &event.keystroke;
+                if ritornel_ui::is_activate_key(keys) {
+                    card.player.update(cx, |p, cx| p.jump(id, cx));
+                } else if !keys.modifiers.modified()
+                    && matches!(keys.key.as_str(), "delete" | "backspace")
+                {
+                    card.player.update(cx, |p, cx| p.remove(id, cx));
+                } else {
+                    return;
+                }
+                cx.stop_propagation();
+            }))
             .hover(theme::hovered)
             .when(menu > 0., |row| row.bg(crate::menu::fill(menu)))
             .when_some(line, |row, line| row.shadow(line))
@@ -712,6 +731,8 @@ impl UpNextCard {
                     .justify_center()
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
+                    .keyboard_button("Remove from queue", theme::focus_ring())
+                    .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).opacity(1.))
                     .hover(theme::hovered_on_fill)
                     .active(theme::pressed)
                     // Not a double-click on the row, nor a drag of it.
@@ -1030,6 +1051,10 @@ impl Render for UpNextCard {
             )
             .child(
                 div()
+                    .id("up-next-card")
+                    .role(gpui::Role::Region)
+                    .aria_label("Up next")
+                    .tab_section(3)
                     .size_full()
                     .flex()
                     .flex_col()
@@ -1083,6 +1108,7 @@ impl UpNextCard {
                 div()
                     .id("up-next-close")
                     .group("up-next-close")
+                    .keyboard_button("Close Up next", theme::focus_ring())
                     .size(px(28.))
                     .rounded_full()
                     .flex()

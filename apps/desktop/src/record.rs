@@ -18,6 +18,7 @@ use gpui::{
     Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{ArtColor, Id, YearPlays, YearSpan};
+use ritornel_ui::InteractiveExt as _;
 
 use crate::theme;
 use crate::tracked::tracked;
@@ -152,11 +153,14 @@ pub(crate) fn card(id: impl Into<ElementId>, card: Card, window: &Window) -> Sta
         .as_ref()
         .is_some_and(|(landings, record)| landings.hidden(*record));
     let picture = picture.filter(|_| !away);
+    let label = title.clone();
     let title = balanced(&title, side, words.title, words.weight, window).map_or(title, Into::into);
     let id = id.into();
     let group: SharedString = format!("record-{id}").into();
     div()
         .id(id)
+        .rounded(px(10.))
+        .keyboard_button(label, theme::focus_ring())
         .group(group.clone())
         .w(px(side))
         .flex_none()

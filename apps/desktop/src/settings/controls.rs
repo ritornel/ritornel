@@ -17,6 +17,7 @@ use gpui::{
 use crate::icons::icon;
 use crate::marks::Mark;
 use crate::theme::{self, Status};
+use ritornel_ui::InteractiveExt as _;
 
 /// The token for this appearance: dark first, light second.
 fn pick(dark: u32, light: u32) -> Rgba {
@@ -232,8 +233,12 @@ pub(crate) fn push(
         .rounded(px(if dark { 6. } else { 5. }))
         .bg(pick(0x2f2f2fff, 0xebebebff))
         .when(dark, |face| face.border_1().border_color(rgba(0x1e1e1eff)));
+    let label: SharedString = label.into();
     let base = div()
         .id(id)
+        .rounded(px(6.))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .relative()
         .flex()
         .flex_none()
@@ -247,14 +252,31 @@ pub(crate) fn push(
         .line_height(px(16.))
         .text_color(control_text(enabled))
         .child(face)
-        .child(div().relative().child(label.into()));
+        .child(div().relative().child(label));
     if enabled {
-        base.active(theme::pressed)
+        base.keyboard_focus(theme::focus_ring())
+            .active(theme::pressed)
             .on_click(on_click)
             .into_any_element()
     } else {
         base.into_any_element()
     }
+}
+
+fn row_overlay(
+    id: impl Into<ElementId>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .rounded(px(6.))
+        .keyboard_focus(theme::focus_ring())
+        .absolute()
+        .inset_0()
+        // Pressed, the row takes the ground a row takes under the
+        // pointer elsewhere: the layer is all that is pressed.
+        .active(theme::hovered)
+        .on_click(on_click)
 }
 
 /// A row a click on which does `on_click`, anywhere along it, as a
@@ -265,19 +287,8 @@ pub(crate) fn clickable(
     id: impl Into<ElementId>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    row.relative().child(
-        div()
-            .id(id)
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left_0()
-            .right_0()
-            // Pressed, the row takes the ground a row takes under the
-            // pointer elsewhere: the layer is all that is pressed.
-            .active(theme::hovered)
-            .on_click(on_click),
-    )
+    row.relative()
+        .child(row_overlay(id, on_click).role(gpui::Role::Button))
 }
 
 /// A row with a switch at its right, the whole row its label.
@@ -291,7 +302,11 @@ pub(crate) fn switch_row(
 ) -> Div {
     let row = row().child(label).child(switch(on, enabled, window_active));
     if enabled {
-        clickable(row, id, on_click)
+        row.relative().child(
+            row_overlay(id, on_click)
+                .role(gpui::Role::Switch)
+                .aria_toggled(ritornel_ui::toggled(on)),
+        )
     } else {
         row
     }
@@ -409,8 +424,11 @@ pub(crate) fn pop_up(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let dark = theme::dark();
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .rounded(px(6.))
+        .keyboard_disclosure(label.clone(), false, theme::focus_ring())
         .relative()
         .flex()
         .flex_none()
@@ -433,7 +451,7 @@ pub(crate) fn pop_up(
                 .bg(pick(0x2f2f2fff, 0xebebebff))
                 .when(dark, |face| face.border_1().border_color(rgba(0x1e1e1eff))),
         )
-        .child(div().relative().whitespace_nowrap().child(label.into()))
+        .child(div().relative().whitespace_nowrap().child(label))
         .child(
             div()
                 .relative()
@@ -492,8 +510,11 @@ pub(crate) fn edit(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = if glyph == "+" { "Add" } else { "Remove" };
     let base = div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .w(px(24.))
         .h(px(20.))
         .rounded(px(4.))
@@ -503,7 +524,8 @@ pub(crate) fn edit(
         .text_size(px(15.))
         .line_height(px(15.));
     if enabled {
-        base.hover(theme::hovered_on_fill)
+        base.keyboard_focus(theme::focus_ring())
+            .hover(theme::hovered_on_fill)
             .active(theme::pressed)
             .on_click(on_click)
             .child(glyph)

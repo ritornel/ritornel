@@ -31,6 +31,7 @@ use gpui::{
     WindowOptions, actions, canvas, div, prelude::FluentBuilder, px, size,
 };
 use jiff::tz::TimeZone;
+use ritornel_ui::InteractiveExt as _;
 
 use crate::link::{Link, State};
 use crate::{platform, remember, theme};
@@ -462,6 +463,9 @@ impl Render for Settings {
             }),
         );
         let section = div()
+            .id("settings-content")
+            .role(gpui::Role::Main)
+            .tab_section(2)
             .pt(px(20.))
             .px(px(24.))
             .pb(px(24.))
@@ -471,7 +475,13 @@ impl Render for Settings {
             .key_context("Settings")
             .track_focus(&self.focus)
             .on_action(|_: &CloseSettings, window, _| window.remove_window())
-            .on_key_down(cx.listener(|settings, event, _, cx| settings.arrows(event, cx)))
+            .on_key_down(cx.listener(|settings, event, window, cx| {
+                if ritornel_ui::handle_tab_navigation(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                settings.arrows(event, cx);
+            }))
             .size_full()
             .bg(theme::bg())
             .font_family(crate::platform::UI_FONT)
@@ -551,6 +561,7 @@ fn toolbar(current: Section, on_select: OnSection) -> impl IntoElement {
         let go = Rc::clone(&on_select);
         div()
             .id(section.id())
+            .keyboard_tab(section.title(), on, theme::focus_ring())
             .group(group.clone())
             .debug_selector(move || format!("settings-tab-{}", section.id()))
             .flex()
@@ -587,6 +598,10 @@ fn toolbar(current: Section, on_select: OnSection) -> impl IntoElement {
             )
     };
     div()
+        .id("settings-tabs")
+        .role(gpui::Role::TabList)
+        .aria_label("Settings sections")
+        .tab_section(1)
         .flex()
         .justify_center()
         .gap(px(4.))
@@ -681,5 +696,70 @@ mod tests {
                 .map(|bounds| bounds.size.height),
             Some(px(TITLE_HEIGHT)),
         );
+    }
+
+    #[gpui::test]
+    fn settings_tab_navigation_preserves_section_arrows_and_activates_switches(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+        let link = cx.update(crate::link::unlinked);
+        let model = cx.update(|cx| new_model(link, true, cx));
+        let (settings, cx) = cx.add_window_view(|window, cx| {
+            let mut s = Settings::new(model.clone(), Section::Appearance, false, window, cx);
+            s.section = Section::Appearance;
+            s
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(WIDTH), px(FIRST_HEIGHT)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+        };
+
+        // Left/Right section switching still works from Settings root.
+        assert_eq!(
+            settings.read_with(cx, |s, _| s.section),
+            Section::Appearance
+        );
+        press(cx, "right");
+        assert_eq!(settings.read_with(cx, |s, _| s.section), Section::Lastfm);
+        press(cx, "left");
+        assert_eq!(
+            settings.read_with(cx, |s, _| s.section),
+            Section::Appearance
+        );
+
+        // Tab traverses the 4 section tabs and reaches the Letters switch row
+        // on Tab #5 with zero ghost stops, where Space toggles Letters.
+        let before = cx.update(|_, cx| crate::remember::looks(cx).letters);
+        for _ in 0..5 {
+            press(cx, "tab");
+        }
+        press(cx, "space");
+        assert_ne!(
+            cx.update(|_, cx| crate::remember::looks(cx).letters),
+            before,
+            "Tab #5 + Space must land directly on the Letters switch in Settings",
+        );
+        // Shift+Tab moves back to the previous tab stop.
+        let at_switch = cx.update(|window, cx| window.focused(cx));
+        press(cx, "shift-tab");
+        assert_ne!(cx.update(|window, cx| window.focused(cx)), at_switch);
     }
 }

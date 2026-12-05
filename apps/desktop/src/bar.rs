@@ -18,6 +18,7 @@ use gpui::{
     canvas, div, img, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, OutputProblem, Repeat, SkipDirection};
+use ritornel_ui::InteractiveExt as _;
 
 use crate::icons::icon;
 use crate::link::{Link, LinkEvent};
@@ -107,6 +108,9 @@ pub(crate) fn scrub_overlay(scrub: Entity<ScrubBar>, slot: ScrubSlot) -> impl In
             );
             let size = gpui::size(bounds.size.width, px(PLAYER_BAR));
             let mut element = div()
+                .tab_group()
+                .tab_index(4)
+                .tab_stop(false)
                 .w(bounds.size.width)
                 .h(px(PLAYER_BAR))
                 .border_t_1()
@@ -257,8 +261,27 @@ impl Render for ScrubBar {
             .debug_selector(|| "bar-seek".into())
             .flex_1()
             .py(px(5.))
+            .rounded(px(4.))
             .relative()
             .group("seek")
+            .keyboard_slider(
+                "Playback position",
+                ritornel_ui::Slider {
+                    value: shown_ms as f64,
+                    range: (0., duration as f64),
+                    step: (5_000., 30_000.),
+                    enabled: live && entry.is_some(),
+                },
+                theme::focus_ring(),
+                {
+                    let player = self.player.clone();
+                    move |target, _, cx| {
+                        if let Some(entry) = entry {
+                            player.update(cx, |p, cx| p.seek(entry, target.round() as u64, cx));
+                        }
+                    }
+                },
+            )
             .child(
                 div()
                     .debug_selector(|| "bar-seek-track".into())
@@ -560,6 +583,7 @@ impl PlayerBar {
         div()
             .id("up-next")
             .group("up-next")
+            .keyboard_disclosure("Up next", open, theme::focus_ring())
             .size(px(32.))
             .rounded(px(8.))
             .flex()
@@ -853,11 +877,13 @@ impl Render for PlayerBar {
                             .child(cover)
                             .when(self.cover_away, |button| button.invisible())
                             .when_some(opens, |button, row| {
-                                button.active(theme::pressed).on_click(cx.listener(
-                                    move |_, _, _, cx| {
+                                button
+                                    .rounded(px(6.))
+                                    .keyboard_button("Open album", theme::focus_ring())
+                                    .active(theme::pressed)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(BarEvent::OpenAlbum(Arc::clone(&row)));
-                                    },
-                                ))
+                                    }))
                             }),
                     )
                     .child(
@@ -916,10 +942,12 @@ impl Render for PlayerBar {
         };
 
         // Pointed at, a control that works turns to the ink.
-        let toggle = |id: &'static str, name: &'static str, lit: bool| {
+        let toggle = |id: &'static str, name: &'static str, label: &'static str, lit: bool| {
             div()
                 .id(id)
                 .group(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
                 .relative()
                 .size(px(28.))
                 .rounded(px(8.))
@@ -939,10 +967,15 @@ impl Render for PlayerBar {
                 player.update(cx, doing);
             }
         };
-        let mut shuffle_button = toggle("shuffle", "shuffle", shuffle);
-        let mut repeat_button = toggle("repeat", "repeat", repeat != Repeat::Off).when(
-            repeat == Repeat::One,
-            |button| {
+        let mut shuffle_button = toggle("shuffle", "shuffle", "Shuffle", shuffle)
+            .aria_toggled(ritornel_ui::toggled(shuffle));
+        let repeat_label = match repeat {
+            Repeat::Off => "Repeat off",
+            Repeat::All => "Repeat all",
+            Repeat::One => "Repeat one",
+        };
+        let mut repeat_button = toggle("repeat", "repeat", repeat_label, repeat != Repeat::Off)
+            .when(repeat == Repeat::One, |button| {
                 button.child(
                     div()
                         .absolute()
@@ -954,13 +987,15 @@ impl Render for PlayerBar {
                         .text_color(theme::acc())
                         .child("1"),
                 )
-            },
-        );
+            });
         // Already in the ink, a step lightens under the pointer like Play
         // (no hover pill), keeping a 28-pt hit target without changing row spacing.
-        let step = |id: &'static str, name: &'static str| {
+        let step = |id: &'static str, name: &'static str, label: &'static str| {
             div()
                 .id(id)
+                .rounded(px(8.))
+                .role(gpui::Role::Button)
+                .aria_label(label)
                 .size(px(28.))
                 .mx(px(-5.5))
                 .flex()
@@ -968,10 +1003,12 @@ impl Render for PlayerBar {
                 .justify_center()
                 .child(icon(name, 17., theme::ink()))
         };
-        let mut previous = step("previous", "previous");
-        let mut next = step("next", "next");
+        let mut previous = step("previous", "previous", "Previous track");
+        let mut next = step("next", "next", "Next track");
         let mut play = div()
             .id("play")
+            .role(gpui::Role::Button)
+            .aria_label(if playing { "Pause" } else { "Play" })
             .size(px(34.))
             .rounded_full()
             .bg(theme::ink())
@@ -984,20 +1021,28 @@ impl Render for PlayerBar {
                 theme::bg(),
             ));
         if on {
-            shuffle_button = shuffle_button.active(theme::pressed);
-            repeat_button = repeat_button.active(theme::pressed);
-            previous = previous.hover(theme::hovered_solid).active(theme::pressed);
-            next = next.hover(theme::hovered_solid).active(theme::pressed);
-            play = play.hover(theme::hovered_solid).active(theme::pressed);
-            shuffle_button = shuffle_button.on_click(act(|player, cx| {
-                let shuffle = player.state.as_ref().is_some_and(|state| state.shuffle);
-                player.set_shuffle(!shuffle, cx);
-            }));
-            repeat_button = repeat_button.on_click(act(|player, cx| player.cycle_repeat(cx)));
-            previous =
-                previous.on_click(act(|player, cx| player.skip(SkipDirection::Previous, cx)));
-            next = next.on_click(act(|player, cx| player.skip(SkipDirection::Next, cx)));
-            play = play.on_click(act(|player, cx| player.toggle(cx)));
+            let ring = theme::focus_ring();
+            let press = |btn: gpui::Stateful<gpui::Div>,
+                         doing: fn(&mut Player, &mut Context<Player>)| {
+                btn.keyboard_focus(ring)
+                    .hover(theme::hovered_solid)
+                    .active(theme::pressed)
+                    .on_click(act(doing))
+            };
+            shuffle_button = shuffle_button
+                .keyboard_focus(ring)
+                .active(theme::pressed)
+                .on_click(act(|player, cx| {
+                    let shuffle = player.state.as_ref().is_some_and(|state| state.shuffle);
+                    player.set_shuffle(!shuffle, cx);
+                }));
+            repeat_button = repeat_button
+                .keyboard_focus(ring)
+                .active(theme::pressed)
+                .on_click(act(|player, cx| player.cycle_repeat(cx)));
+            previous = press(previous, |p, cx| p.skip(SkipDirection::Previous, cx));
+            next = press(next, |p, cx| p.skip(SkipDirection::Next, cx));
+            play = press(play, Player::toggle);
         }
 
         let scrub_row = match &self.scrub_slot {
@@ -1028,25 +1073,35 @@ impl Render for PlayerBar {
             }
         };
 
-        let side_button = |id: &'static str, name: &'static str, enabled: bool| {
-            div()
-                .id(id)
-                .group(id)
-                .size(px(32.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(!enabled, |button| button.opacity(theme::DISABLED))
-                .child(
-                    icon(name, 15., theme::dim())
-                        .when(enabled, |icon| icon.group_hover(id, theme::hovered_ink)),
-                )
-        };
+        let lean_back = div()
+            .id("lean-back")
+            .group("lean-back")
+            .size(px(32.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .role(gpui::Role::Button)
+            .aria_label("Lean back")
+            .when(!on, |button| button.opacity(theme::DISABLED))
+            .when(on, |button| {
+                button
+                    .keyboard_focus(theme::focus_ring())
+                    .active(theme::pressed)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BarEvent::LeanBack)))
+            })
+            .child(
+                icon("leanBack", 15., theme::dim())
+                    .when(on, |icon| icon.group_hover("lean-back", theme::hovered_ink)),
+            );
         if animating {
             window.request_animation_frame();
         }
         div()
+            .id("player-bar")
+            .role(gpui::Role::Toolbar)
+            .aria_label("Playback controls")
+            .tab_section(4)
             .h(px(PLAYER_BAR))
             .flex_none()
             .flex()
@@ -1104,11 +1159,7 @@ impl Render for PlayerBar {
                     .gap(px(6.))
                     .child(self.speaker.clone())
                     .child(self.up_next_button(cx))
-                    .child(side_button("lean-back", "leanBack", on).when(on, |button| {
-                        button
-                            .active(theme::pressed)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BarEvent::LeanBack)))
-                    })),
+                    .child(lean_back),
             )
     }
 }

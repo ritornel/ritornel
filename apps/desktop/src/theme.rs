@@ -470,6 +470,10 @@ const LIFT: f32 = 2.;
 pub(crate) fn hovered(style: StyleRefinement) -> StyleRefinement {
     style.bg(fill())
 }
+/// Keyboard focus ring colour, aligned with the active accent palette.
+pub(crate) fn focus_ring() -> Rgba {
+    acc()
+}
 /// A control that rests on `fill`, or in a row that does, under the pointer.
 pub(crate) fn hovered_on_fill(style: StyleRefinement) -> StyleRefinement {
     style.bg(fill2())

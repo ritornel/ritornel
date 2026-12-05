@@ -35,7 +35,7 @@ use ritornel_contract::{
     ListOpenParams, PlayContext, PlaySource, Predicate, Quality, Query, Row, Sort, SortKey,
     ViewParams,
 };
-use ritornel_ui::{ScrollState, ScrollView};
+use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
 use crate::banner::{self, Actions, Banner, Hung};
 use crate::link::{Link, LinkEvent};
@@ -889,6 +889,8 @@ impl Album {
             line = line.child(
                 div()
                     .id(("version", at))
+                    .rounded(px(4.))
+                    .keyboard_button(name.clone(), theme::focus_ring())
                     .text_color(theme::ink())
                     .font_weight(FontWeight(550.))
                     .hover(|style| style.underline())
@@ -980,6 +982,8 @@ impl Album {
                 .child(
                     div()
                         .id("more-by")
+                        .rounded(px(6.))
+                        .keyboard_button(format!("More by {artist}"), theme::focus_ring())
                         .mb(px(14.))
                         .flex()
                         .items_baseline()
@@ -1335,6 +1339,7 @@ impl Render for Album {
             page_content,
         )
         .wheel_reader(crate::elastic::wheel)
+        .aria_label("Album")
         .transition(self.look.hop, body_opacity)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
         .wrap_content(move |area| crate::frost::faded(body_opacity, area).into_any_element())

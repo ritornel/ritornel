@@ -484,6 +484,8 @@ impl HistoryPage {
         };
         let element = div()
             .id("stream")
+            .role(gpui::Role::Image)
+            .aria_label("Listening history stream")
             .relative()
             .w(px(drawn.width))
             .h(px(drawn.height))
@@ -880,6 +882,7 @@ impl Render for HistoryPage {
                 .child(div().h(px(48.)).flex_none()),
         )
         .wheel_reader(crate::elastic::wheel)
+        .aria_label("History")
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
     }
 }

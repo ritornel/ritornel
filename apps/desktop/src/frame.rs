@@ -7,10 +7,11 @@ use std::rc::Rc;
 
 use gpui::{
     Action, App, FontWeight, InteractiveElement, IntoElement, KeyBinding,
-    KeyBindingContextPredicate, Menu, MenuItem, ParentElement, SharedString,
+    KeyBindingContextPredicate, Menu, MenuItem, ParentElement, Role as A11yRole, SharedString,
     StatefulInteractiveElement, Styled, WindowControlArea, actions, div, prelude::FluentBuilder,
     px,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use crate::icons::icon;
 use crate::marks::{Mark, said};
@@ -218,6 +219,7 @@ pub(crate) fn title_bar(
             .id(label)
             .debug_selector(move || format!("tab-{label}"))
             .relative()
+            .keyboard_tab(label, on, theme::focus_ring())
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| go(tab, window, cx))
             .when(!on, |base| {
@@ -261,6 +263,9 @@ pub(crate) fn title_bar(
         .map(tab);
     div()
         .id("title-bar")
+        .role(A11yRole::Navigation)
+        .aria_label("Main navigation")
+        .tab_section(1)
         // On Windows the area answers the system's hit test as the caption.
         .window_control_area(WindowControlArea::Drag)
         // On a Mac a press here moves the window, as a title bar's does.
@@ -304,16 +309,27 @@ pub(crate) fn title_bar(
                         .items_center()
                         .justify_center()
                         .text_color(theme::dim())
+                        .role(A11yRole::Button)
+                        .aria_label("Back")
                         .when(!can_go_back, |back| back.opacity(theme::DISABLED))
                         .when(can_go_back, |back| {
-                            back.hover(theme::hovered).active(theme::pressed)
+                            back.keyboard_focus(theme::focus_ring())
+                                .hover(theme::hovered)
+                                .active(theme::pressed)
                         })
                         // The press must not start a window drag.
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(on_back)
                         .child(icon("back", 16., theme::dim())),
                 )
-                .child(div().flex().gap(px(2.)).children(tabs)),
+                .child(
+                    div()
+                        .id("nav-tabs")
+                        .role(A11yRole::TabList)
+                        .flex()
+                        .gap(px(2.))
+                        .children(tabs),
+                ),
         )
         .child(
             div()
@@ -395,8 +411,10 @@ fn connection(server: Option<Server>, unconnected: (&'static str, Status)) -> im
 /// The button that opens the app's menus where the system has no menu
 /// bar, as Back is drawn; they open below it on a press, as a menu bar's do.
 fn menu_button() -> impl IntoElement {
+    let at = gpui::point(px(platform::CHROME.padding.0 - 6.), px(TITLE_BAR - 10.));
     div()
         .id("menus")
+        .keyboard_disclosure("Menu", false, theme::focus_ring())
         .w(px(28.))
         .h(px(28.))
         .mx(px(-6.))
@@ -406,11 +424,15 @@ fn menu_button() -> impl IntoElement {
         .justify_center()
         .hover(theme::hovered)
         .active(theme::pressed)
-        .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
             // The press must not start a window drag.
             cx.stop_propagation();
-            let at = gpui::point(px(platform::CHROME.padding.0 - 6.), px(TITLE_BAR - 10.));
             crate::drawn::app_menus(at, window, cx);
+        })
+        .on_click(move |event, window, cx| {
+            if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                crate::drawn::app_menus(at, window, cx);
+            }
         })
         .child(icon("menu", 16., theme::dim()))
 }
@@ -458,6 +480,8 @@ fn caption_button(
     let close = area == WindowControlArea::Close;
     div()
         .id(id)
+        .role(A11yRole::Button)
+        .aria_label(id)
         .window_control_area(area)
         // GPUI answers the system's hit test with the first area under
         // the pointer, outermost first: the bar's caption, unless each

@@ -16,6 +16,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, PlayContext, PlaySource, QueuePlace, SongRow};
+use ritornel_ui::InteractiveExt as _;
 
 use crate::icons::icon;
 use crate::player::{Player, stars_of};
@@ -299,11 +300,13 @@ impl Tracks {
                 star_row
                     .invisible()
                     .group_hover(group.clone(), |style| style.visible())
+                    .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).visible())
             });
         // The + takes the place of the song's time while the pointer is on
         // the row, and says it worked for a moment.
         let plus = div()
             .id(("next", at))
+            .keyboard_button("Play next", theme::focus_ring())
             .absolute()
             .top(px(9.))
             .right(px(-4.))
@@ -315,6 +318,7 @@ impl Tracks {
             .when(!added, |plus| {
                 plus.invisible()
                     .group_hover(group.clone(), |style| style.visible())
+                    .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).visible())
                     .hover(theme::hovered_on_fill)
             })
             .active(theme::pressed)
@@ -335,8 +339,17 @@ impl Tracks {
                     .map(|ms| words::clock(ms.max(0) as u64))
                     .unwrap_or_default(),
             );
+        let label = song.title.clone().unwrap_or_else(|| "Untitled".to_owned());
         let mut row = div()
             .id(("track", at))
+            .rounded(px(9.))
+            .keyboard_option(label, current, theme::focus_ring())
+            .on_key_down(cx.listener(move |list, event: &gpui::KeyDownEvent, _, cx| {
+                if ritornel_ui::is_activate_key(&event.keystroke) {
+                    list.play_from(at, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .px(px(14.))
             .flex()
             .items_center()
@@ -470,7 +483,13 @@ impl Render for Tracks {
             })
             .collect();
         self.menued = crate::menu::marked(window, cx).filter(|(key, _)| key.starts_with("song:"));
-        let mut list = div().w(px(self.width)).flex().flex_col();
+        let mut list = div()
+            .id("tracks")
+            .role(gpui::Role::ListBox)
+            .aria_label("Tracks")
+            .w(px(self.width))
+            .flex()
+            .flex_col();
         if self.heading {
             list = list.child(
                 div()

@@ -13,6 +13,7 @@ use ritornel_contract::{
     SyncDeviceCounts, SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceGroupRow, SyncDeviceMode,
     SyncDeviceRow, SyncDeviceTrackRow,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use super::model::{Devices, Open, Rows, Shown, Whose};
 use super::rows::{self, Row};
@@ -422,6 +423,7 @@ impl DevicesPage {
         };
         let (pill, tone) = rows::kind_pill(group.kind, group.reason);
         let id = group.group_id.clone();
+        let label = title.clone();
         let row = Row::new(title)
             .lead(self.thumbs.of_group(by, group.art_id))
             .sub(Some(sub))
@@ -439,6 +441,7 @@ impl DevicesPage {
         };
         row.draw()
             .id(SharedString::from(format!("group-{id}")))
+            .keyboard_disclosure(label, expanded, theme::focus_ring())
             .hover(theme::hovered)
             .on_click(cx.listener(move |page, _, _, cx| {
                 page.devices

@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Bounds, ContentMask, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, canvas, div, point, prelude::FluentBuilder,
-    px, size,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, canvas, div, point,
+    prelude::FluentBuilder, px, size,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use crate::theme::{self, Status};
 
@@ -133,17 +134,38 @@ pub(crate) fn stars<V: 'static>(
     cx: &mut Context<V>,
     on_hover: impl Fn(&mut V, u32, bool, &mut Context<V>) + Clone + 'static,
     on_click: impl Fn(&mut V, u32, &mut Context<V>) + Clone + 'static,
-) -> Div {
+) -> Stateful<Div> {
     let off = gpui::Rgba {
         a: 0.2,
         ..theme::ink()
     };
+    let entity = cx.entity().downgrade();
+    let set = on_click.clone();
     let mut row = div()
+        .id(SharedString::from(format!("{key}-stars")))
+        .rounded(px(4.))
         .flex()
         .flex_none()
         .items_center()
         .text_size(px(size))
-        .line_height(px(size));
+        .line_height(px(size))
+        .keyboard_slider(
+            "Rating",
+            ritornel_ui::Slider {
+                value: f64::from(shown),
+                range: (0., 5.),
+                step: (1., 1.),
+                enabled,
+            },
+            theme::focus_ring(),
+            move |next, _, cx| {
+                let next = next.round() as u32;
+                let target = if next == 0 { shown } else { next };
+                if next != shown && target > 0 {
+                    let _ = entity.update(cx, |view, cx| set(view, target, cx));
+                }
+            },
+        );
     for star in 1..=5u32 {
         let color = match hovered.filter(|_| enabled) {
             Some(at) if star <= at => theme::ink(),

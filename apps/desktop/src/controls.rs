@@ -6,9 +6,11 @@
 //! AppKit's, are in `settings/controls.rs`.
 
 use gpui::{
-    App, ClickEvent, Context, ElementId, FontWeight, InteractiveElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    App, ClickEvent, Context, ElementId, FontWeight, InteractiveElement, KeyDownEvent,
+    ParentElement, Role as A11yRole, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
+use ritornel_ui::{InteractiveExt as _, step_focus};
 
 use crate::button::Button;
 use crate::marks::{Mark, SAID};
@@ -27,8 +29,10 @@ pub(crate) fn segmented<V: 'static>(
 ) -> Stateful<gpui::Div> {
     let id = id.into();
     let scope = id.to_string();
+    let count = choices.len();
     let segments = choices.iter().enumerate().map(|(at, &(label, on))| {
         let choose = on_choose.clone();
+        let arrow_choose = on_choose.clone();
         let selector = format!("{scope}-{label}");
         let base = div()
             .id(label)
@@ -39,6 +43,13 @@ pub(crate) fn segmented<V: 'static>(
             .px(px(13.))
             .rounded(px(8.))
             .whitespace_nowrap()
+            .keyboard_tab(label, on, theme::focus_ring())
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if let Some(next) = step_focus(&event.keystroke, at, count, true, window, cx) {
+                    arrow_choose(view, next, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_click(cx.listener(move |view, _, _, cx| choose(view, at, cx)));
         if on {
             base.bg(theme::raised())
@@ -56,6 +67,7 @@ pub(crate) fn segmented<V: 'static>(
     });
     div()
         .id(id)
+        .role(A11yRole::TabList)
         .flex()
         .p(px(2.))
         .rounded(px(10.))
@@ -73,6 +85,7 @@ pub(crate) fn pop_up(
     width: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<gpui::Div> {
+    let label = label.into();
     div()
         .id(id)
         .relative()
@@ -84,13 +97,14 @@ pub(crate) fn pop_up(
         .pl(px(12.))
         .rounded(px(8.))
         .bg(theme::fill())
+        .keyboard_disclosure(label.clone(), false, theme::focus_ring())
         .hover(theme::hovered_on_fill)
         .active(theme::pressed)
         .text_size(px(13.))
         .text_color(theme::ink())
         .font_weight(FontWeight(600.))
         .on_click(on_click)
-        .child(label.into())
+        .child(label)
         .child(
             div()
                 .absolute()
@@ -189,6 +203,7 @@ pub(crate) fn toggle(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<gpui::Div> {
     let id = id.into();
+    let label = label.into();
     let selector = id.to_string();
     let track = if on { theme::acc() } else { theme::fill2() };
     // Off, the edge is what shows the switch on its ground.
@@ -201,11 +216,18 @@ pub(crate) fn toggle(
         .flex_none()
         .items_center()
         .gap(px(9.))
+        .rounded(px(6.))
+        .role(A11yRole::Switch)
+        .aria_label(label.clone())
+        .aria_toggled(ritornel_ui::toggled(on))
         .when(!enabled, |toggle| toggle.opacity(theme::DISABLED))
         .when(enabled, |toggle| {
-            toggle.active(theme::pressed).on_click(on_click)
+            toggle
+                .keyboard_focus(theme::focus_ring())
+                .active(theme::pressed)
+                .on_click(on_click)
         })
-        .child(div().text_color(theme::ink()).child(label.into()))
+        .child(div().text_color(theme::ink()).child(label))
         .child(
             div()
                 .relative()
@@ -373,5 +395,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn shared_controls_expose_accesskit_roles_and_keyboard_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui::{Element as _, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+        // Direct AccessKit metadata verification via GPUI's Element a11y hooks.
+        let pop = pop_up("sort", "Title", 120., |_, _, _| {});
+        assert_eq!(pop.a11y_role(), Some(A11yRole::Button));
+
+        let sw = toggle("skip", "Skip retags", true, true, |_, _, _| {});
+        assert_eq!(sw.a11y_role(), Some(A11yRole::Switch));
+
+        struct ControlsHost {
+            focus: FocusHandle,
+            tab: usize,
+            toggled: bool,
+            slider: Rc<Cell<f64>>,
+        }
+
+        impl Render for ControlsHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let slider = Rc::clone(&self.slider);
+                let seg = segmented(
+                    "seg",
+                    &[("Albums", self.tab == 0), ("Artists", self.tab == 1)],
+                    cx,
+                    |h, choice, cx| {
+                        h.tab = choice;
+                        cx.notify();
+                    },
+                );
+                assert_eq!(seg.a11y_role(), Some(A11yRole::TabList));
+                div()
+                    .id("controls-host")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(seg)
+                    .child(toggle(
+                        "sw",
+                        "Auto",
+                        self.toggled,
+                        true,
+                        cx.listener(|h, _, _, cx| {
+                            h.toggled = !h.toggled;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().id("vol").size(px(100.)).keyboard_slider(
+                        "Volume",
+                        ritornel_ui::Slider {
+                            value: self.slider.get(),
+                            range: (0., 100.),
+                            step: (5., 20.),
+                            enabled: true,
+                        },
+                        theme::focus_ring(),
+                        move |next, _, _| slider.set(next),
+                    ))
+            }
+        }
+
+        let slider_val = Rc::new(Cell::new(50.));
+        let s = Rc::clone(&slider_val);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            ControlsHost {
+                focus,
+                tab: 0,
+                toggled: false,
+                slider: s,
+            }
+        });
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+        };
+
+        // Tab -> first segment -> Right arrow moves selection & focus to "Artists".
+        press(cx, "tab");
+        press(cx, "right");
+        assert_eq!(host.read_with(cx, |h, _| h.tab), 1);
+
+        // One more Tab advances from "Artists" onto the toggle -> Space flips toggle.
+        press(cx, "tab");
+        press(cx, "space");
+        assert!(host.read_with(cx, |h, _| h.toggled));
+
+        // Tab onto slider -> Right (+5), Shift+Right (+20), Home (0), End (100).
+        press(cx, "tab");
+        press(cx, "right");
+        assert_eq!(slider_val.get(), 55.);
+        press(cx, "shift-right");
+        assert_eq!(slider_val.get(), 75.);
+        press(cx, "home");
+        assert_eq!(slider_val.get(), 0.);
+        press(cx, "end");
+        assert_eq!(slider_val.get(), 100.);
     }
 }

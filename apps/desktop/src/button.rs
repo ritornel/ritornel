@@ -11,9 +11,10 @@
 
 use gpui::{
     App, ClickEvent, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    RenderOnce, Rgba, Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder, px,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use crate::icons::icon;
 use crate::marks::Mark;
@@ -217,8 +218,16 @@ impl RenderOnce for Button {
             .when_some(ground, |button, ground| button.bg(ground))
             .when_some(edge, |button, edge| button.border_1().border_color(edge))
             .when(self.disabled, |button| button.opacity(theme::DISABLED))
+            .role(A11yRole::Button)
+            .aria_label(self.label.clone())
             .when(!busy && !self.disabled, |button| {
+                let ring = if role == Role::Primary {
+                    theme::on_accent()
+                } else {
+                    theme::focus_ring()
+                };
                 button
+                    .keyboard_focus(ring)
                     .hover(move |style| match role {
                         Role::Play => theme::hovered_solid(style),
                         // Darker in the light and lighter in the dark, away
@@ -247,6 +256,7 @@ pub(crate) fn icon_button(id: impl Into<ElementId>, name: &'static str) -> IconB
     IconButton {
         id: id.into(),
         name,
+        aria_label: None,
         size: 28.,
         lit: false,
         enabled: true,
@@ -258,6 +268,7 @@ pub(crate) fn icon_button(id: impl Into<ElementId>, name: &'static str) -> IconB
 pub(crate) struct IconButton {
     id: ElementId,
     name: &'static str,
+    aria_label: Option<SharedString>,
     size: f32,
     lit: bool,
     enabled: bool,
@@ -265,6 +276,12 @@ pub(crate) struct IconButton {
 }
 
 impl IconButton {
+    /// Accessible label announced for this icon button.
+    pub(crate) fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
     /// How big it is, in points square: 28 unless said. Its icon is half that.
     pub(crate) fn size(mut self, size: f32) -> Self {
         self.size = size;
@@ -299,6 +316,7 @@ impl RenderOnce for IconButton {
         // can have the same.
         const GROUP: &str = "icon-button";
         let selector = self.id.to_string();
+        let label = self.aria_label.unwrap_or_else(|| self.name.into());
         let color = if self.lit { theme::acc() } else { theme::dim() };
         div()
             .id(self.id)
@@ -310,10 +328,13 @@ impl RenderOnce for IconButton {
             .flex()
             .items_center()
             .justify_center()
+            .role(A11yRole::Button)
+            .aria_label(label)
             .when(self.lit, |button| button.bg(theme::lit()))
             .when(!self.enabled, |button| button.opacity(theme::DISABLED))
             .when(self.enabled, |button| {
                 button
+                    .keyboard_focus(theme::focus_ring())
                     .active(theme::pressed)
                     .when_some(self.on_click, |button, on_click| button.on_click(on_click))
             })

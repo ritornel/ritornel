@@ -494,6 +494,7 @@ impl Popup {
             .child(
                 div()
                     .id(("menu-level", depth))
+                    .role(gpui::Role::Menu)
                     .max_h(px(tall))
                     .when(depth == 0, |rows| {
                         rows.overflow_y_scroll().track_scroll(&self.scroll)
@@ -550,6 +551,10 @@ impl Popup {
         };
         div()
             .id(("menu-row", depth * 100_000 + row))
+            .role(gpui::Role::MenuItem)
+            .aria_label(title.clone())
+            .aria_selected(lit && enabled)
+            .when(lit && enabled, |row| row.aria_active_descendant())
             .h(px(ROW))
             .px(px(8.))
             .rounded(px(6.))
