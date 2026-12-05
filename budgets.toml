@@ -83,6 +83,10 @@ shipped = true
 baseline_loc = 1701
 shipped = true
 
+[crates."crates/ritornel-conformance-server"]
+baseline_loc = 0
+shipped = false
+
 [crates."crates/ritornel-contract"]
 baseline_loc = 7641
 shipped = true

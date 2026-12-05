@@ -15,6 +15,7 @@ members = [
     "crates/ritornel-lastfm",
     "crates/ritornel-musicbrainz",
     "crates/ritornel-windows",
+    "crates/ritornel-conformance-server",
     "apps/server",
     "apps/ritornelctl",
 ]

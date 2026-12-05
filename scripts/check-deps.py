@@ -103,6 +103,14 @@ forbid("ritornel-engine", "ritornel-device-zune")
 # tests build on it.
 only("ritornel-windows")
 
+# Unshipped conformance and mixed-version test harness: never linked by shipped crates.
+forbid("ritornel-server", "ritornel-conformance-server")
+forbid("ritornel-engine", "ritornel-conformance-server")
+forbid("ritornelctl", "ritornel-conformance-server")
+forbid("ritornel-client", "ritornel-conformance-server")
+forbid("ritornel-desktop-gpui", "ritornel-conformance-server", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-ui", "ritornel-conformance-server", manifest="apps/desktop/Cargo.toml")
+
 
 def server_built_with(*features: str) -> list[str]:
     return names(
