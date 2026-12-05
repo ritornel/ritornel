@@ -24,7 +24,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::media::{image_size, mime_of};
 use crate::platform::refused;
-use crate::resolve_store::{artist_mbids, rows};
+use crate::resolver_task::{artist_mbids, rows};
 use crate::{Error, Id, LibraryStore, WriteRequest, Written};
 
 /// What an import of a picture folder found and did.

@@ -8,7 +8,6 @@
 //! `curation_decision`. Projections recompute directly from active decisions
 //! and member-anchored identity in a single resolution pass.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{
@@ -34,10 +33,11 @@ use ritornel_domain::{EXTRACTOR_VERSION, Policy};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::evidence_store::{revision, unsigned};
 use crate::library_store::Write;
-use crate::proposal_store::StoredValue;
-use crate::resolve_store::{Plan, Shown, load_in, resolve_in, rows};
+use crate::resolver_task::{
+    EvidenceCache, Plan, ProjectedWrite, Shown, StoredValue, disagree, evidence_key, file_value,
+    load_in, method, paths_of, reset_answers_for_undo, revision, rows, unsigned, watermarks,
+};
 use crate::{Error, LibraryStore, WriteRequest, Written};
 
 const ANSWERS_PAGE: u32 = 50;
@@ -192,27 +192,14 @@ fn active_rows_of_kind(connection: &Connection, kind: &str) -> Result<Vec<(i64, 
     Ok(out)
 }
 
-/// Loads all active (non-withdrawn) curation decisions into `library`, omitting
-/// any decision IDs listed in `undone` (used when previewing an undo).
-pub(crate) fn load_active_decisions(
-    connection: &Connection,
+/// Applies pre-fetched active `(id, kind, record)` rows from `curation_decision`
+/// onto `library`, skipping any IDs in `undone`.
+pub(crate) fn apply_active_decision_rows(
     library: &mut Library,
+    decisions: Vec<(i64, String, String)>,
     undone: &HashSet<i64>,
+    base_facts: Option<&mut HashMap<SourceItemKey, ritornel_domain::Facts>>,
 ) -> Result<(), Error> {
-    let decisions = rows(
-        connection,
-        "SELECT d.id, d.kind, d.record FROM curation_decision d
-         WHERE d.kind <> 'withdraw'
-           AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
-         ORDER BY d.id ASC",
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        },
-    )?;
     let mut confirm_values: Vec<(i64, StoredValue)> = Vec::new();
     let mut raw_joins: Vec<StoredJoin> = Vec::new();
     let item_keys = |ids: Vec<i64>| ids.into_iter().map(SourceItemKey::from_raw).collect();
@@ -370,6 +357,16 @@ pub(crate) fn load_active_decisions(
             })
             .filter_map(|(_, value)| value.value())
             .collect();
+        if let Some(base_facts) = base_facts {
+            let touched: HashSet<SourceItemKey> = in_force.iter().map(|v| v.item).collect();
+            for item in &library.items {
+                if touched.contains(&item.id) {
+                    base_facts
+                        .entry(item.id)
+                        .or_insert_with(|| item.facts.clone());
+                }
+            }
+        }
         values::apply(library, &in_force);
     }
     Ok(())
@@ -411,23 +408,6 @@ fn release_group_choices(connection: &Connection) -> Result<HashMap<i64, i64>, E
     Ok(choices)
 }
 
-/// Current canonical release for each live file.
-fn release_of_items(connection: &Connection) -> Result<HashMap<i64, i64>, Error> {
-    Ok(rows(
-        connection,
-        "SELECT a.source_item_id, coalesce(s.successor_id, ta.release_id)
-         FROM assignment a
-         JOIN source_item si ON si.id = a.source_item_id
-         JOIN track_appearance ta ON ta.id = a.appearance_id
-         LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
-         WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'
-           AND si.retired_at_ms IS NULL AND ta.release_id IS NOT NULL",
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-    )?
-    .into_iter()
-    .collect())
-}
-
 /// Those of `releases` whose files share a bucket key under `bucket` with
 /// another release's files; one release alone is kept as it is.
 fn shared_releases<K: Ord>(
@@ -456,15 +436,6 @@ fn shared_releases<K: Ord>(
         .collect()
 }
 
-fn resolve_and_mark(write: &Write<'_>, settled: bool) -> Result<bool, Error> {
-    let (_, resolved_shown) = resolve_in(write, |_| {})?;
-    let shown = resolved_shown || settled;
-    if !shown {
-        write.changes_nothing_shown();
-    }
-    Ok(shown)
-}
-
 fn withdraw_edit(write: &Write<'_>, request: &WriteRequest, id: i64) -> Result<(), Error> {
     insert_decision(
         write,
@@ -474,17 +445,6 @@ fn withdraw_edit(write: &Write<'_>, request: &WriteRequest, id: i64) -> Result<(
         Some(id),
     )?;
     Ok(())
-}
-
-/// Settles any pending resolution before an answer runs so pre-existing
-/// changes are not attributed to the answer.
-fn settle_owed(write: &Write<'_>) -> Result<bool, Error> {
-    if !crate::resolve_store::owes_resolution(write.connection())? {
-        return Ok(false);
-    }
-    let (_, shown) = resolve_in(write, |_| {})?;
-    crate::resolve_store::settle_pending_in(write)?;
-    Ok(shown)
 }
 
 /// The answers that undoing `answers` undoes: those, and every standing
@@ -575,84 +535,36 @@ pub(crate) fn undo_preview_items(
     Ok((said, touched, undoes))
 }
 
-/// Undoes answers in `write`, with every standing confirm that transitively
-/// rests on one of them. Returns `(undo_id, undone_id)` pairs and whether
-/// anything shown changed.
-pub(crate) fn undo_in(
-    write: &Write<'_>,
-    request: &WriteRequest,
-    answers: &[Id],
-) -> Result<(Vec<(Id, Id)>, bool), Error> {
-    let connection = write.connection();
-    let asked = asked_to_undo(connection, answers)?;
-    let settled = settle_owed(write)?;
-    let all = with_dependents(connection, &asked)?;
-    let undoing: HashSet<i64> = all.iter().copied().collect();
-
-    let mut details: HashMap<i64, (Id, String, String)> = HashMap::with_capacity(all.len());
-    let mut stmt = connection
-        .prepare_cached("SELECT public_uuid, kind, record FROM curation_decision WHERE id = ?1")?;
-    for &row in &all {
-        let (public, kind, raw): ([u8; 16], String, String) = stmt.query_row([row], |found| {
-            Ok((found.get(0)?, found.get(1)?, found.get(2)?))
-        })?;
-        details.insert(row, (Id::from_bytes(public), kind, raw));
-    }
-
-    let mut written = Vec::new();
-    for row in all {
-        let Some((answer, kind, raw)) = details.get(&row) else {
+fn resolved_releases_by_item(
+    resolution: &Resolution,
+    library: &Library,
+) -> HashMap<i64, Ref<ReleaseKey>> {
+    let app_rel: HashMap<Ref<TrackKey>, Option<usize>> = resolution
+        .appearances
+        .iter()
+        .map(|a| (a.r, a.release))
+        .collect();
+    let mut out = HashMap::new();
+    for item in &resolution.items {
+        let Some(app) = item.appearance else {
             continue;
         };
-        let mut evidence = serde_json::Map::new();
-        evidence.insert("undoes".to_owned(), serde_json::json!(answer.to_string()));
-        if !asked.contains(&row) && kind == "confirm" {
-            let rec: AnswerRecord = serde_json::from_str(raw)?;
-            let on: Vec<String> = rec
-                .depends_on
-                .into_iter()
-                .filter(|dep| undoing.contains(dep))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter_map(|dep| details.get(&dep).map(|(id, _, _)| id.to_string()))
-                .collect();
-            evidence.insert("restsOnAnswers".to_owned(), serde_json::json!(on));
-        }
-        let withdraw = AnswerRecord {
-            evidence: Some(serde_json::Value::Object(evidence)),
-            ..Default::default()
+        let rel = match app_rel.get(&app).copied() {
+            Some(Some(idx)) => resolution.releases.get(idx).map(|r| r.r),
+            Some(None) => None,
+            None => match app {
+                Ref::Row(row) => library
+                    .appearances
+                    .get(&row)
+                    .and_then(|(_, r)| r.map(Ref::Row)),
+                Ref::New(_) => None,
+            },
         };
-        let (_, id) = insert_decision(write, "withdraw", request, &withdraw, Some(row))?;
-        written.push((id, *answer));
+        if let Some(rel) = rel {
+            out.insert(item.item.raw(), rel);
+        }
     }
-
-    Ok((written, resolve_and_mark(write, settled)?))
-}
-
-fn load_proposal(
-    connection: &Connection,
-    proposal_id: Id,
-    expected_fingerprint: &str,
-) -> Result<(i64, String, String, Vec<i64>), Error> {
-    let found: Option<(i64, String, String)> = connection
-        .query_row(
-            "SELECT id, fingerprint, kind FROM proposal WHERE public_id = ?1",
-            [proposal_id.as_bytes()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let (row, fingerprint, kind) = found.ok_or(Error::NotFound("no such proposal"))?;
-    if fingerprint != expected_fingerprint {
-        return Err(Error::PlanStale);
-    }
-    let items: Vec<i64> = connection
-        .prepare_cached(
-            "SELECT source_item_id FROM proposal_item
-             WHERE proposal_id = ?1 ORDER BY source_item_id",
-        )?
-        .query_map([row], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    Ok((row, fingerprint, kind, items))
+    out
 }
 
 struct Chosen {
@@ -667,89 +579,85 @@ struct Chosen {
     evidence: serde_json::Value,
 }
 
-fn chosen(connection: &Connection, confirmation: &Confirmation) -> Result<Chosen, Error> {
-    let (row, fingerprint, kind, items) = load_proposal(
-        connection,
-        confirmation.proposal_id,
-        &confirmation.fingerprint,
-    )?;
-    if (kind == "edition") != confirmation.release.is_some() {
+fn chosen_from_cache(cache: &EvidenceCache, confirmation: &Confirmation) -> Result<Chosen, Error> {
+    let cached = cache
+        .proposals
+        .iter()
+        .find(|p| p.id == confirmation.proposal_id)
+        .ok_or(Error::NotFound("no such proposal"))?;
+    let prop = &cached.proposal;
+    if prop.fingerprint != confirmation.fingerprint {
+        return Err(Error::PlanStale);
+    }
+    if (prop.kind == "edition") != confirmation.release.is_some() {
         return Err(Error::Invalid(
             "a yes to an edition names its release, and a yes to an album none",
         ));
     }
-    let (values_json, onto, candidate_json): (String, String, serde_json::Value) = connection
-        .query_row(
-            "SELECT values_json, onto_json, title, artist, primary_type, first_date, releases
-             FROM proposal_candidate
-             WHERE proposal_id = ?1 AND release_group_mbid = ?2 AND release_mbid IS ?3",
-            (row, &confirmation.release_group, &confirmation.release),
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    serde_json::json!({
-                        "releaseGroup": confirmation.release_group,
-                        "release": confirmation.release,
-                        "title": r.get::<_, Option<String>>(2)?,
-                        "artist": r.get::<_, String>(3)?,
-                        "primaryType": r.get::<_, Option<String>>(4)?,
-                        "firstDate": r.get::<_, Option<String>>(5)?,
-                        "releases": r.get::<_, u32>(6)?,
-                    }),
-                ))
-            },
-        )
-        .optional()?
+    let cand = prop
+        .candidates
+        .iter()
+        .find(|c| {
+            c.release_group == confirmation.release_group && c.release == confirmation.release
+        })
         .ok_or(Error::NotFound("no such candidate"))?;
-    let rests_on: Vec<serde_json::Value> = connection
-        .prepare_cached(
-            "SELECT pe.disc_id, pe.lookup_response_id, lr.received_at_ms FROM proposal_evidence pe
-             JOIN lookup_response lr ON lr.id = pe.lookup_response_id
-             WHERE pe.proposal_id = ?1 ORDER BY pe.disc_id",
-        )?
-        .query_map([row], |r| {
-            Ok(serde_json::json!({
-                "discId": r.get::<_, String>(0)?,
-                "lookupResponseId": r.get::<_, i64>(1)?,
-                "repliedAtMs": r.get::<_, i64>(2)?,
-            }))
-        })?
-        .collect::<Result<_, _>>()?;
-    let layouts: Vec<serde_json::Value> = connection
-        .prepare_cached(
-            "SELECT pe.disc_id, ed.folder, ed.found_json, ed.provisional
-             FROM proposal_evidence pe
-             JOIN evidence_disc ed ON ed.disc_id = pe.disc_id
-             WHERE pe.proposal_id = ?1 ORDER BY pe.disc_id, ed.source_instance_id, ed.folder",
-        )?
-        .query_map([row], |r| {
-            let found: String = r.get(2)?;
-            Ok(serde_json::json!({
-                "discId": r.get::<_, String>(0)?,
-                "folder": r.get::<_, String>(1)?,
-                "found": serde_json::from_str::<serde_json::Value>(&found)
-                    .unwrap_or(serde_json::Value::Null),
-                "provisional": r.get::<_, bool>(3)?,
-            }))
-        })?
-        .collect::<Result<_, _>>()?;
-    let shown: Vec<serde_json::Value> = connection
-        .prepare_cached(
-            "SELECT release_group_mbid, title, release_mbid FROM proposal_candidate
-             WHERE proposal_id = ?1 ORDER BY ordinal",
-        )?
-        .query_map([row], |r| {
-            Ok(serde_json::json!({
-                "releaseGroup": r.get::<_, String>(0)?,
-                "title": r.get::<_, Option<String>>(1)?,
-                "release": r.get::<_, Option<String>>(2)?,
-            }))
-        })?
-        .collect::<Result<_, _>>()?;
-    let values: Vec<StoredValue> = serde_json::from_str(&values_json)?;
+    let values: Vec<StoredValue> = cand.values.iter().map(StoredValue::from_value).collect();
+    let candidate_json = serde_json::json!({
+        "releaseGroup": confirmation.release_group,
+        "release": confirmation.release,
+        "title": cand.title,
+        "artist": cand.artist,
+        "primaryType": cand.primary_type,
+        "firstDate": cand.first_date,
+        "releases": cand.releases,
+    });
+    let rests_on: Vec<serde_json::Value> = prop
+        .rests_on
+        .iter()
+        .map(|ev| {
+            let replied_at_ms = cache
+                .reply_meta
+                .get(&ev.reply.raw())
+                .map_or(0, |&(at, _)| at);
+            serde_json::json!({
+                "discId": ev.disc_id,
+                "lookupResponseId": ev.reply.raw(),
+                "repliedAtMs": replied_at_ms,
+            })
+        })
+        .collect();
+    let disc_ids: BTreeSet<&str> = prop.rests_on.iter().map(|ev| ev.disc_id.as_str()).collect();
+    let layouts: Vec<serde_json::Value> = cache
+        .discs
+        .iter()
+        .filter(|d| disc_ids.contains(d.disc_id.as_str()))
+        .map(|d| {
+            let found: Vec<serde_json::Value> = d
+                .found_ways
+                .iter()
+                .map(|(m, rev)| serde_json::json!({ "method": m, "sidecarRevisionId": rev }))
+                .collect();
+            serde_json::json!({
+                "discId": d.disc_id,
+                "folder": d.folder,
+                "found": found,
+                "provisional": d.provisional,
+            })
+        })
+        .collect();
+    let shown: Vec<serde_json::Value> = prop
+        .candidates
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "releaseGroup": c.release_group,
+                "title": c.title,
+                "release": c.release,
+            })
+        })
+        .collect();
     let evidence = serde_json::json!({
-        "kind": kind,
+        "kind": prop.kind,
         "candidate": candidate_json,
         "restsOn": rests_on,
         "layouts": layouts,
@@ -758,12 +666,12 @@ fn chosen(connection: &Connection, confirmation: &Confirmation) -> Result<Chosen
     });
     Ok(Chosen {
         proposal: *confirmation.proposal_id.as_bytes(),
-        kind,
-        fingerprint,
+        kind: prop.kind.to_owned(),
+        fingerprint: prop.fingerprint.clone(),
         candidate: confirmation.release_group.clone(),
         release: confirmation.release.clone(),
-        items,
-        onto: serde_json::from_str(&onto)?,
+        items: prop.items.iter().copied().map(SourceItemKey::raw).collect(),
+        onto: cand.onto.iter().copied().map(SourceItemKey::raw).collect(),
         values,
         evidence,
     })
@@ -893,110 +801,157 @@ fn entity_id_by_public(connection: &Connection, kind: Kind, entity: Id) -> Resul
 }
 
 impl LibraryStore {
+    fn replayed_curation(&self, request: &WriteRequest) -> Result<Option<ProjectedWrite>, Error> {
+        let Some(command) = &request.command else {
+            return Ok(None);
+        };
+        let Some(written) = self.replay(command)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.finish_curation_write(written)))
+    }
+
+    fn finish_curation_write(&self, written: Written) -> ProjectedWrite {
+        if written.replayed
+            && let Ok(wm) = self.read(watermarks)
+            && wm.projected_catalog_rev >= written.catalog_revision
+        {
+            return ProjectedWrite {
+                projected: true,
+                projected_catalog_revision: wm.projected_catalog_rev,
+                written,
+            };
+        }
+        let wait = self.wait_for_projection(written.catalog_revision);
+        ProjectedWrite {
+            written,
+            projected: wait.projected,
+            projected_catalog_revision: wait.projected_catalog_revision,
+        }
+    }
+
     /// Says yes to proposals, each with its candidate and the fingerprint it
-    /// was shown, in one write.
+    /// was shown. Commits durable `curation_decision` rows, releases the
+    /// writer lock, then wakes `ResolverTask` to project the catalog.
     pub fn confirm<F>(
         &self,
         request: WriteRequest,
         confirmations: Vec<Confirmation>,
         finish: F,
-    ) -> Result<Written, Error>
+    ) -> Result<ProjectedWrite, Error>
     where
         F: FnOnce(i64, Vec<(Id, Id)>, bool) -> String + Send + 'static,
     {
-        self.write(request, move |write| {
-            let connection = write.connection();
-            if confirmations.is_empty() {
-                return Err(Error::Invalid("confirm at least one proposal"));
+        if let Some(replayed) = self.replayed_curation(&request)? {
+            return Ok(replayed);
+        }
+        if confirmations.is_empty() {
+            return Err(Error::Invalid("confirm at least one proposal"));
+        }
+        let settled = self.settle_caught_up()?;
+        let (_, cache) = self.resolver().evidence()?;
+        let cache_key = cache.key;
+        if cache_key.projected_catalog_rev < cache_key.catalog_rev {
+            return Err(Error::PlanStale);
+        }
+        let mut seen = HashSet::new();
+        let mut all = Vec::new();
+        for confirmation in &confirmations {
+            if !seen.insert(confirmation.proposal_id) {
+                return Err(Error::Invalid(
+                    "a proposal is answered once, with one candidate",
+                ));
             }
-            if crate::evidence_store::layouts_are_stale(connection)? {
-                crate::evidence_store::apply(write)?;
-            }
-            let settled = settle_owed(write)?;
-            let mut seen = HashSet::new();
-            let mut all = Vec::new();
-            for confirmation in &confirmations {
-                if !seen.insert(confirmation.proposal_id) {
-                    return Err(Error::Invalid(
-                        "a proposal is answered once, with one candidate",
-                    ));
+            all.push(chosen_from_cache(&cache, confirmation)?);
+        }
+        let mut asked: Vec<(usize, Chosen)> = all.into_iter().enumerate().collect();
+        asked.sort_by_key(|(_, one)| one.kind == "edition");
+        let (positions, all): (Vec<usize>, Vec<Chosen>) = asked.into_iter().unzip();
+
+        let each: Vec<Vec<Value>> = all
+            .iter()
+            .map(|one| one.values.iter().filter_map(StoredValue::value).collect())
+            .collect();
+        if disagree(&each) {
+            return Err(Error::Invalid("the answers disagree about a file"));
+        }
+
+        let mut said: Vec<Value> = all
+            .iter()
+            .flat_map(|one| &one.values)
+            .filter_map(StoredValue::value)
+            .collect();
+        said.sort();
+        said.dedup();
+        let albums_said: Vec<Value> = all
+            .iter()
+            .filter(|one| one.kind == "album")
+            .flat_map(|one| &one.values)
+            .filter_map(StoredValue::value)
+            .collect();
+        let with_edition = all.iter().any(|one| one.kind == "edition");
+        let policy = Policy::current();
+
+        type StandingValues = HashMap<(i64, String), Vec<(i64, Option<String>)>>;
+        let (mut standing_by_item_field, joins, resolved_shown) =
+            self.resolver().with_resident(|res| {
+                if res.shown.catalog_revision != cache_key.catalog_rev
+                    || res.shown.projected_catalog_revision != cache_key.projected_catalog_rev
+                {
+                    return Err(Error::PlanStale);
                 }
-                all.push(chosen(connection, confirmation)?);
-            }
-            let mut asked: Vec<(usize, Chosen)> = all.into_iter().enumerate().collect();
-            asked.sort_by_key(|(_, one)| one.kind == "edition");
-            let (positions, all): (Vec<usize>, Vec<Chosen>) = asked.into_iter().unzip();
-
-            let each: Vec<Vec<Value>> = all
-                .iter()
-                .map(|one| one.values.iter().filter_map(StoredValue::value).collect())
-                .collect();
-            if crate::proposal_store::disagree(&each) {
-                return Err(Error::Invalid("the answers disagree about a file"));
-            }
-
-            type StandingValues = HashMap<(i64, String), Vec<(i64, Option<String>)>>;
-            let mut standing_by_item_field: StandingValues = HashMap::new();
-            for (id, record) in active_rows_of_kind(connection, "confirm")? {
-                let rec: AnswerRecord = serde_json::from_str(&record)?;
-                for value in rec.values {
-                    standing_by_item_field
-                        .entry((value.item, value.field))
-                        .or_default()
-                        .push((id, value.value));
-                }
-            }
-
-            for one in all.iter().filter(|one| one.kind == "edition") {
-                for &item in &one.items {
-                    let here = all.iter().any(|other| {
-                        other.values.iter().any(|value| {
-                            value.item == item
-                                && value.field == "mb_release_group"
-                                && value.value.as_deref() == Some(one.candidate.as_str())
-                        })
-                    });
-                    let standing = standing_by_item_field
-                        .get(&(item, "mb_release_group".to_owned()))
-                        .is_some_and(|entries| {
-                            entries
-                                .iter()
-                                .any(|(_, v)| v.as_deref() == Some(one.candidate.as_str()))
-                        });
-                    if !here && !standing {
-                        return Err(Error::Invalid(
-                            "an edition is said with or after the album of its discs",
-                        ));
+                let mut standing: StandingValues = HashMap::new();
+                for (id, kind, record) in &res.raw_curation {
+                    if kind != "confirm" {
+                        continue;
+                    }
+                    let rec: AnswerRecord = serde_json::from_str(record)?;
+                    for value in rec.values {
+                        standing
+                            .entry((value.item, value.field))
+                            .or_default()
+                            .push((*id, value.value));
                     }
                 }
-            }
-
-            let mut said: Vec<Value> = all
-                .iter()
-                .flat_map(|one| &one.values)
-                .filter_map(StoredValue::value)
-                .collect();
-            said.sort();
-            said.dedup();
-
-            let albums_said: Vec<Value> = all
-                .iter()
-                .filter(|one| one.kind == "album")
-                .flat_map(|one| &one.values)
-                .filter_map(StoredValue::value)
-                .collect();
-            let with_edition = all.iter().any(|one| one.kind == "edition");
-            let album_keys: RefCell<Option<HashMap<SourceItemKey, String>>> = RefCell::new(None);
-            let joins_cell: RefCell<Option<Vec<Join>>> = RefCell::new(None);
-            let was = release_of_items(connection)?;
-            let (_, resolved_shown) = resolve_in(write, |library| {
-                if with_edition {
-                    let mut alone = library.clone();
-                    values::apply(&mut alone, &albums_said);
-                    *album_keys.borrow_mut() = Some(values::release_keys(&alone));
+                for one in all.iter().filter(|one| one.kind == "edition") {
+                    for &item in &one.items {
+                        let here = all.iter().any(|other| {
+                            other.values.iter().any(|value| {
+                                value.item == item
+                                    && value.field == "mb_release_group"
+                                    && value.value.as_deref() == Some(one.candidate.as_str())
+                            })
+                        });
+                        let stood = standing
+                            .get(&(item, "mb_release_group".to_owned()))
+                            .is_some_and(|entries| {
+                                entries
+                                    .iter()
+                                    .any(|(_, v)| v.as_deref() == Some(one.candidate.as_str()))
+                            });
+                        if !here && !stood {
+                            return Err(Error::Invalid(
+                                "an edition is said with or after the album of its discs",
+                            ));
+                        }
+                    }
                 }
-                values::apply(library, &said);
-                let these: Vec<Join> = all
+                let was: HashMap<i64, i64> = res
+                    .library
+                    .items
+                    .iter()
+                    .filter_map(|it| Some((it.id.raw(), res.canonical_release_of(it)?)))
+                    .collect();
+                let mut sim_lib = res.library.clone();
+                let album_keys = if with_edition {
+                    let mut alone = sim_lib.clone();
+                    values::apply(&mut alone, &albums_said);
+                    Some(values::release_keys(&alone))
+                } else {
+                    None
+                };
+                values::apply(&mut sim_lib, &said);
+                let raw_joins: Vec<Join> = all
                     .iter()
                     .map(|one| {
                         let items: Vec<SourceItemKey> = one
@@ -1011,39 +966,39 @@ impl LibraryStore {
                             .copied()
                             .map(SourceItemKey::from_raw)
                             .collect();
-                        values::join_of(library, &items, &onto, &one.candidate)
+                        values::join_of(&sim_lib, &items, &onto, &one.candidate)
                     })
                     .collect();
-                library.answer_joins.extend(these.iter().cloned());
-                *joins_cell.borrow_mut() = Some(these);
-            })?;
-
-            let now = release_of_items(connection)?;
-            let album_keys = album_keys.into_inner();
-            let joins: Vec<Join> = joins_cell
-                .into_inner()
-                .unwrap_or_default()
-                .into_iter()
-                .zip(&all)
-                .map(|(mut join, one)| {
-                    let files = one.items.iter().chain(&one.onto).copied();
-                    join.releases = shared_releases(&join.releases, files.clone(), &was, |f| {
-                        now.get(&f).copied()
-                    });
-                    if let (Some(keys), "album") = (album_keys.as_ref(), one.kind.as_str()) {
-                        join.releases = shared_releases(&join.releases, files, &was, |f| {
-                            keys.get(&SourceItemKey::from_raw(f)).map(String::as_str)
+                sim_lib.answer_joins.extend(raw_joins.iter().cloned());
+                let sim_res = ritornel_domain::resolve(&sim_lib, &policy);
+                let now = resolved_releases_by_item(&sim_res, &sim_lib);
+                let resolved_shown =
+                    Plan::new(sim_res, &sim_lib, &res.shown, policy.version).changes_shown();
+                let joins: Vec<Join> = raw_joins
+                    .into_iter()
+                    .zip(&all)
+                    .map(|(mut join, one)| {
+                        let files = one.items.iter().chain(&one.onto).copied();
+                        join.releases = shared_releases(&join.releases, files.clone(), &was, |f| {
+                            now.get(&f).copied()
                         });
-                    }
-                    join
-                })
-                .collect();
+                        if let (Some(keys), "album") = (album_keys.as_ref(), one.kind.as_str()) {
+                            join.releases = shared_releases(&join.releases, files, &was, |f| {
+                                keys.get(&SourceItemKey::from_raw(f)).map(String::as_str)
+                            });
+                        }
+                        join
+                    })
+                    .collect();
+                Ok((standing, joins, resolved_shown))
+            })?;
+        let shown = resolved_shown || settled;
 
-            let shown = resolved_shown || settled;
-            if !shown {
-                write.changes_nothing_shown();
+        let written = self.write(request, move |write| {
+            let connection = write.connection();
+            if evidence_key(connection)?.1 != cache_key {
+                return Err(Error::PlanStale);
             }
-
             let base_id: i64 = connection.query_row(
                 "SELECT coalesce(max(id), 0) FROM curation_decision",
                 [],
@@ -1060,7 +1015,6 @@ impl LibraryStore {
                         .push((row_id, value.value.clone()));
                 }
             }
-
             let mut written = Vec::new();
             for ((&row_id, one), join) in planned_ids.iter().zip(&all).zip(joins) {
                 let mut depends_on: BTreeSet<i64> = BTreeSet::new();
@@ -1120,32 +1074,141 @@ impl LibraryStore {
                 )?;
                 written.push((id, proposal_id));
             }
-
-            crate::proposal_store::derive_proposals(write)?;
+            write.mark_curation_only();
+            write.advance_catalog_revision();
+            write.changes_nothing_shown();
             let mut in_order: Vec<(usize, (Id, Id))> = positions.into_iter().zip(written).collect();
             in_order.sort_by_key(|(at, _)| *at);
             let written = in_order.into_iter().map(|(_, pair)| pair).collect();
             Ok(finish(write.rev(), written, shown))
-        })
+        })?;
+        Ok(self.finish_curation_write(written))
     }
 
-    /// Undoes answers, in one write, with every standing answer that rests on
-    /// one of them.
+    fn settle_caught_up(&self) -> Result<bool, Error> {
+        let wait = self.catch_up_catalog()?;
+        if !wait.projected {
+            return Err(Error::PlanStale);
+        }
+        Ok(wait.resolved != crate::Resolved::default())
+    }
+
+    fn caught_up_watermarks(
+        connection: &Connection,
+    ) -> Result<crate::resolver_task::Watermarks, Error> {
+        let wm = watermarks(connection)?;
+        if wm.projected_catalog_rev < wm.catalog_rev {
+            return Err(Error::PlanStale);
+        }
+        Ok(wm)
+    }
+
+    fn check_watermarks(
+        cat_rev: i64,
+        proj_rev: i64,
+        snap: crate::resolver_task::Watermarks,
+    ) -> Result<(), Error> {
+        if cat_rev != snap.catalog_rev || proj_rev != snap.projected_catalog_rev {
+            return Err(Error::PlanStale);
+        }
+        Ok(())
+    }
+
+    /// Undoes answers, with every standing answer that rests on one of them.
     pub fn undo<F>(
         &self,
         request: WriteRequest,
         answers: Vec<Id>,
         finish: F,
-    ) -> Result<Written, Error>
+    ) -> Result<ProjectedWrite, Error>
     where
         F: FnOnce(i64, Vec<(Id, Id)>, bool) -> String + Send + 'static,
     {
-        let asked_by = request;
-        self.write(request, move |write| {
-            let (written, shown) = undo_in(write, &asked_by, &answers)?;
-            crate::proposal_store::derive_proposals(write)?;
+        if let Some(replayed) = self.replayed_curation(&request)? {
+            return Ok(replayed);
+        }
+        let settled = self.settle_caught_up()?;
+        let (snap_wm, asked, all, details, has_touched) =
+            self.read_snapshot(move |connection| {
+                let wm = Self::caught_up_watermarks(connection)?;
+                let asked = asked_to_undo(connection, &answers)?;
+                let all = with_dependents(connection, &asked)?;
+                let mut details: HashMap<i64, (Id, String, AnswerRecord)> =
+                    HashMap::with_capacity(all.len());
+                let mut has_touched = false;
+                let mut stmt = connection.prepare_cached(
+                    "SELECT public_uuid, kind, record FROM curation_decision WHERE id = ?1",
+                )?;
+                for &row in &all {
+                    let (public, kind, raw): ([u8; 16], String, String) =
+                        stmt.query_row([row], |f| Ok((f.get(0)?, f.get(1)?, f.get(2)?)))?;
+                    let rec: AnswerRecord = serde_json::from_str(&raw)?;
+                    if !rec.values.is_empty()
+                        || !rec.items.is_empty()
+                        || !rec.left.is_empty()
+                        || !rec.right.is_empty()
+                    {
+                        has_touched = true;
+                    }
+                    details.insert(row, (Id::from_bytes(public), kind, rec));
+                }
+                Ok((wm, asked, all, details, has_touched))
+            })?;
+        let undone: HashSet<i64> = all.iter().copied().collect();
+        let policy = Policy::current();
+        let resolved_shown = if !has_touched {
+            false
+        } else {
+            self.resolver().with_resident(|res| {
+                Self::check_watermarks(
+                    res.shown.catalog_revision,
+                    res.shown.projected_catalog_revision,
+                    snap_wm,
+                )?;
+                let mut sim_lib = res.library.clone();
+                reset_answers_for_undo(&mut sim_lib, &res.base_facts, &res.raw_curation, &undone)?;
+                let sim_res = ritornel_domain::resolve(&sim_lib, &policy);
+                Ok(Plan::new(sim_res, &sim_lib, &res.shown, policy.version).changes_shown())
+            })?
+        };
+        let shown = resolved_shown || settled;
+
+        let written = self.write(request, move |write| {
+            let cur = watermarks(write.connection())?;
+            Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
+            let undoing: HashSet<i64> = all.iter().copied().collect();
+            let mut written = Vec::new();
+            for row in all {
+                let Some((answer, kind, rec)) = details.get(&row) else {
+                    continue;
+                };
+                let mut evidence = serde_json::Map::new();
+                evidence.insert("undoes".to_owned(), serde_json::json!(answer.to_string()));
+                if !asked.contains(&row) && kind == "confirm" {
+                    let on: Vec<String> = rec
+                        .depends_on
+                        .iter()
+                        .copied()
+                        .filter(|dep| undoing.contains(dep))
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .filter_map(|dep| details.get(&dep).map(|(id, _, _)| id.to_string()))
+                        .collect();
+                    evidence.insert("restsOnAnswers".to_owned(), serde_json::json!(on));
+                }
+                let withdraw = AnswerRecord {
+                    evidence: Some(serde_json::Value::Object(evidence)),
+                    ..Default::default()
+                };
+                let (_, id) = insert_decision(write, "withdraw", &request, &withdraw, Some(row))?;
+                written.push((id, *answer));
+            }
+            write.mark_curation_only();
+            write.advance_catalog_revision();
+            write.changes_nothing_shown();
             Ok(finish(write.rev(), written, shown))
-        })
+        })?;
+        Ok(self.finish_curation_write(written))
     }
 
     /// `corrections.decline`: not this candidate for a proposal's files, or
@@ -1159,90 +1222,123 @@ impl LibraryStore {
     where
         F: FnOnce(i64, Vec<(Id, Id)>, bool) -> String + Send + 'static,
     {
-        self.write(request, move |write| {
-            let connection = write.connection();
-            if crate::evidence_store::layouts_are_stale(connection)? {
-                crate::evidence_store::apply(write)?;
+        if let Some(command) = &request.command
+            && let Some(replayed) = self.replay(command)?
+        {
+            return Ok(replayed);
+        }
+        let _ = self.catch_up_catalog()?;
+        let (_, cache) = self.resolver().evidence()?;
+        let cache_key = cache.key;
+        let cached = cache
+            .proposals
+            .iter()
+            .find(|p| p.id == params.proposal_id)
+            .ok_or(Error::NotFound("no such proposal"))?;
+        let prop = &cached.proposal;
+        if prop.fingerprint != params.fingerprint {
+            return Err(Error::PlanStale);
+        }
+        let kind = prop.kind.to_owned();
+        let fingerprint = prop.fingerprint.clone();
+        let items: Vec<i64> = prop.items.iter().copied().map(SourceItemKey::raw).collect();
+        let mut shown: Option<(Option<String>, String, String)> = None;
+        let candidate = if params.stop_asking {
+            if params.release_group.is_some() || params.release.is_some() {
+                return Err(Error::Invalid(
+                    "say no to a candidate, or stop asking, not both",
+                ));
             }
-            let (row, fingerprint, kind, items) =
-                load_proposal(connection, params.proposal_id, &params.fingerprint)?;
-            let mut shown: Option<(Option<String>, String, String)> = None;
-            let candidate = if params.stop_asking {
-                if params.release_group.is_some() || params.release.is_some() {
-                    return Err(Error::Invalid(
-                        "say no to a candidate, or stop asking, not both",
-                    ));
-                }
-                None
-            } else {
-                if params.release_group.is_none() && params.release.is_none() {
-                    return Err(Error::Invalid("name the candidate to say no to"));
-                }
-                let offered: Option<(Option<String>, String, String)> = connection
-                    .query_row(
-                        "SELECT title, artist, release_group_mbid FROM proposal_candidate
-                         WHERE proposal_id = ?1 AND (?2 IS NULL OR release_group_mbid = ?2)
-                           AND release_mbid IS ?3",
-                        (row, &params.release_group, &params.release),
-                        |found| Ok((found.get(0)?, found.get(1)?, found.get(2)?)),
-                    )
-                    .optional()?;
-                let (title, artist, group) = offered.ok_or(Error::NotFound("no such candidate"))?;
-                shown = Some((title, artist, group.clone()));
-                Some(params.release.clone().unwrap_or(group))
-            };
-            let evidence = serde_json::json!({
-                "kind": kind,
-                "candidate": shown.map(|(title, artist, group)| serde_json::json!({
-                    "releaseGroup": group,
-                    "release": params.release,
-                    "title": title,
-                    "artist": artist,
-                })),
-                "files": items.len(),
-            });
-            let (decision_kind, about) = if params.stop_asking {
-                ("stop_asking", Some(kind.clone()))
-            } else {
-                ("decline", None)
-            };
-            let record = AnswerRecord {
-                proposal_kind: Some(kind),
-                proposal_id: Some(params.proposal_id.to_string()),
-                proposal_fingerprint: Some(fingerprint),
-                candidate,
-                about,
-                items,
-                layout_version: Some(LAYOUT_VERSION),
-                reader_version: Some(READER_VERSION),
-                proposer_version: Some(PROPOSER_VERSION),
-                evidence: Some(evidence),
-                ..Default::default()
-            };
+            None
+        } else {
+            if params.release_group.is_none() && params.release.is_none() {
+                return Err(Error::Invalid("name the candidate to say no to"));
+            }
+            let cand = prop
+                .candidates
+                .iter()
+                .find(|c| {
+                    params
+                        .release_group
+                        .as_deref()
+                        .is_none_or(|rg| c.release_group == rg)
+                        && c.release == params.release
+                })
+                .ok_or(Error::NotFound("no such candidate"))?;
+            shown = Some((
+                cand.title.clone(),
+                cand.artist.clone(),
+                cand.release_group.clone(),
+            ));
+            Some(
+                params
+                    .release
+                    .clone()
+                    .unwrap_or_else(|| cand.release_group.clone()),
+            )
+        };
+        let evidence = serde_json::json!({
+            "kind": kind,
+            "candidate": shown.map(|(title, artist, group)| serde_json::json!({
+                "releaseGroup": group,
+                "release": params.release,
+                "title": title,
+                "artist": artist,
+            })),
+            "files": items.len(),
+        });
+        let (decision_kind, about) = if params.stop_asking {
+            ("stop_asking", Some(kind.clone()))
+        } else {
+            ("decline", None)
+        };
+        let record = AnswerRecord {
+            proposal_kind: Some(kind),
+            proposal_id: Some(params.proposal_id.to_string()),
+            proposal_fingerprint: Some(fingerprint),
+            candidate,
+            about,
+            items,
+            layout_version: Some(LAYOUT_VERSION),
+            reader_version: Some(READER_VERSION),
+            proposer_version: Some(PROPOSER_VERSION),
+            evidence: Some(evidence),
+            ..Default::default()
+        };
+        let proposal_id = params.proposal_id;
+        let written = self.write(request, move |write| {
+            if evidence_key(write.connection())?.1 != cache_key {
+                return Err(Error::PlanStale);
+            }
             let (_, id) = insert_decision(write, decision_kind, &request, &record, None)?;
+            write.mark_curation_only();
             write.changes_nothing_shown();
-            crate::proposal_store::derive_proposals(write)?;
-            Ok(finish(write.rev(), vec![(id, params.proposal_id)], false))
-        })
+            Ok(finish(write.rev(), vec![(id, proposal_id)], false))
+        })?;
+        Ok(written)
     }
 
     /// `corrections.keepApart`: the files on two releases now are never on one
-    /// release or in one release group, in one write.
+    /// release or in one release group.
     pub fn keep_apart<F>(
         &self,
         request: WriteRequest,
         releases: Vec<Id>,
         finish: F,
-    ) -> Result<Written, Error>
+    ) -> Result<ProjectedWrite, Error>
     where
         F: FnOnce(i64, Id, bool) -> String + Send + 'static,
     {
-        self.write(request, move |write| {
-            let connection = write.connection();
-            let [one, other] = releases.as_slice() else {
-                return Err(Error::Invalid("name two releases to keep apart"));
-            };
-            let settled = settle_owed(write)?;
+        if let Some(replayed) = self.replayed_curation(&request)? {
+            return Ok(replayed);
+        }
+        let [one, other] = releases.as_slice() else {
+            return Err(Error::Invalid("name two releases to keep apart"));
+        };
+        let (one, other) = (*one, *other);
+        let settled = self.settle_caught_up()?;
+        let (snap_wm, left, right) = self.read_snapshot(move |connection| {
+            let wm = Self::caught_up_watermarks(connection)?;
             let chosen_groups = release_group_choices(connection)?;
             let files_of = |release: &Id| -> Result<(Vec<i64>, Option<i64>), Error> {
                 let row: Option<i64> = connection
@@ -1270,7 +1366,7 @@ impl LibraryStore {
                     .collect::<Result<_, _>>()?;
                 Ok((files, chosen_groups.get(&row).copied()))
             };
-            let ((left, left_chosen), (right, right_chosen)) = (files_of(one)?, files_of(other)?);
+            let ((left, left_chosen), (right, right_chosen)) = (files_of(&one)?, files_of(&other)?);
             if left.is_empty() || right.is_empty() || left == right {
                 return Err(Error::Invalid(
                     "keep apart two releases that each have files of their own",
@@ -1281,25 +1377,49 @@ impl LibraryStore {
                     "the two releases are of a group chosen for both, so they stay together",
                 ));
             }
-            let evidence = serde_json::json!({
-                "releases": [one.to_string(), other.to_string()],
-                "files": [left.len(), right.len()],
-            });
-            let record = AnswerRecord {
-                about: Some("album".to_owned()),
-                left,
-                right,
-                layout_version: Some(LAYOUT_VERSION),
-                reader_version: Some(READER_VERSION),
-                proposer_version: Some(PROPOSER_VERSION),
-                evidence: Some(evidence),
-                ..Default::default()
-            };
+            Ok((wm, left, right))
+        })?;
+        let left_keys: Vec<SourceItemKey> =
+            left.iter().copied().map(SourceItemKey::from_raw).collect();
+        let right_keys: Vec<SourceItemKey> =
+            right.iter().copied().map(SourceItemKey::from_raw).collect();
+        let policy = Policy::current();
+        let resolved_shown = self.resolver().with_resident(|res| {
+            Self::check_watermarks(
+                res.shown.catalog_revision,
+                res.shown.projected_catalog_revision,
+                snap_wm,
+            )?;
+            let mut sim_lib = res.library.clone();
+            sim_lib.noes.apart.push((left_keys, right_keys));
+            let sim_res = ritornel_domain::resolve(&sim_lib, &policy);
+            Ok(Plan::new(sim_res, &sim_lib, &res.shown, policy.version).changes_shown())
+        })?;
+        let shown = resolved_shown || settled;
+        let evidence = serde_json::json!({
+            "releases": [one.to_string(), other.to_string()],
+            "files": [left.len(), right.len()],
+        });
+        let record = AnswerRecord {
+            about: Some("album".to_owned()),
+            left,
+            right,
+            layout_version: Some(LAYOUT_VERSION),
+            reader_version: Some(READER_VERSION),
+            proposer_version: Some(PROPOSER_VERSION),
+            evidence: Some(evidence),
+            ..Default::default()
+        };
+        let written = self.write(request, move |write| {
+            let cur = watermarks(write.connection())?;
+            Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
             let (_, id) = insert_decision(write, "keep_apart", &request, &record, None)?;
-            let shown = resolve_and_mark(write, settled)?;
-            crate::proposal_store::derive_proposals(write)?;
+            write.mark_curation_only();
+            write.advance_catalog_revision();
+            write.changes_nothing_shown();
             Ok(finish(write.rev(), id, shown))
-        })
+        })?;
+        Ok(self.finish_curation_write(written))
     }
 
     /// `corrections.answers`: one page of the answer ledger, newest first.
@@ -1360,17 +1480,14 @@ impl LibraryStore {
                 .optional()?
                 .ok_or(Error::NotFound("no such answer"))?;
             let evidence: Kept = serde_json::from_value(evidence_val)?;
-            let paths = crate::proposal_store::paths_of(
-                connection,
-                evidence.values.iter().map(|value| value.item),
-            )?;
+            let paths = paths_of(connection, evidence.values.iter().map(|value| value.item))?;
             let methods = |found: &serde_json::Value| -> Vec<LayoutMethod> {
                 found
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|way| way.get("method")?.as_str())
-                    .filter_map(crate::evidence_store::method)
+                    .filter_map(method)
                     .collect()
             };
             Ok(AnswerGot {
@@ -1401,7 +1518,7 @@ impl LibraryStore {
                         .values
                         .into_iter()
                         .map(|value| {
-                            crate::proposal_store::file_value(
+                            file_value(
                                 &paths,
                                 value.item,
                                 value.field,
@@ -1422,8 +1539,8 @@ impl LibraryStore {
     }
 
     /// Records a metadata edit on the exact entity named, withdraws any prior
-    /// active edit on that same `(kind, entity, field)`, and re-projects the
-    /// catalog in the same transaction.
+    /// active edit on that same `(kind, entity, field)`, releases the writer
+    /// lock, and waits for `ResolverTask` to project the catalog.
     pub fn set_metadata_edit(
         &self,
         request: WriteRequest,
@@ -1431,7 +1548,7 @@ impl LibraryStore {
         entity: Id,
         field: &str,
         value: &str,
-    ) -> Result<Written, Error> {
+    ) -> Result<ProjectedWrite, Error> {
         if value.is_empty() {
             return Err(Error::Invalid("an edit value may not be empty"));
         }
@@ -1460,7 +1577,7 @@ impl LibraryStore {
         }
         let field = field.to_owned();
         let value = value.to_owned();
-        self.write(request, move |write| {
+        let written = self.write(request, move |write| {
             let connection = write.connection();
             let entity_id = entity_id_by_public(connection, kind, entity)?;
             if let Some(prior_id) = find_active_metadata_edit(connection, kind, entity_id, &field)?
@@ -1474,22 +1591,25 @@ impl LibraryStore {
                 value,
             };
             insert_decision(write, "metadata_edit", &request, &record, None)?;
-            resolve_and_mark(write, false)?;
+            write.mark_curation_only();
+            write.advance_catalog_revision();
+            write.changes_nothing_shown();
             Ok(serde_json::to_string(&write.rev())?)
-        })
+        })?;
+        Ok(self.finish_curation_write(written))
     }
 
-    /// Withdraws the active metadata edit on the exact entity named and
-    /// re-projects the catalog in the same transaction. Returns `Ok(None)`
-    /// without taking a revision when that named row has no active edit on
-    /// `field`.
+    /// Withdraws the active metadata edit on the exact entity named, releases
+    /// the writer lock, and waits for `ResolverTask` to project the catalog.
+    /// Returns `Ok(None)` without taking a revision when that named row has no
+    /// active edit on `field`.
     pub fn withdraw_metadata_edit(
         &self,
         request: WriteRequest,
         kind: Kind,
         entity: Id,
         field: &str,
-    ) -> Result<Option<Written>, Error> {
+    ) -> Result<Option<ProjectedWrite>, Error> {
         if field.is_empty() {
             return Err(Error::Invalid("an edit must name a field"));
         }
@@ -1502,10 +1622,12 @@ impl LibraryStore {
                 return Err(Error::Invalid(NO_ACTIVE_EDIT));
             };
             withdraw_edit(write, &request, active_id)?;
-            resolve_and_mark(write, false)?;
+            write.mark_curation_only();
+            write.advance_catalog_revision();
+            write.changes_nothing_shown();
             Ok(serde_json::to_string(&write.rev())?)
         }) {
-            Ok(written) => Ok(Some(written)),
+            Ok(written) => Ok(Some(self.finish_curation_write(written))),
             Err(Error::Invalid(NO_ACTIVE_EDIT)) => Ok(None),
             Err(err) => Err(err),
         }
@@ -1565,8 +1687,13 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
             row.get(0)
         })?;
     let claims_stale = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM metadata_claim WHERE extractor_version <> ?1)
-             OR EXISTS (SELECT 1 FROM identifier_claim WHERE extractor_version <> ?1)",
+        "SELECT EXISTS (
+           SELECT 1 FROM source_item si
+           JOIN source_item_revision sr ON sr.id = si.current_revision_id
+           LEFT JOIN source_item_facts f ON f.revision_id = sr.id
+           WHERE si.item_kind = 'file'
+             AND (f.revision_id IS NULL OR f.extractor_version <> ?1)
+         )",
         [EXTRACTOR_VERSION],
         |row| row.get(0),
     )?;

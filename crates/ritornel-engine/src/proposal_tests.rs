@@ -307,9 +307,10 @@ fn proposals_derived_again_keep_their_ids_and_write_nothing_new() {
         .iter()
         .map(|p| p.proposal_id)
         .collect();
-    let before = rig.rows("SELECT public_id, rev FROM proposal ORDER BY id");
+    let revisions_before =
+        rig.one("SELECT count(*) FROM library_revision WHERE method LIKE 'corrections.%'");
     // A file changes: the layouts are due, and the proposals are worked
-    // out again with them.
+    // out again with them in RAM without writing new SQLite proposal rows.
     write(
         &mut rig,
         "Moss Arcade/Tin Weather Bonus/notes.cue",
@@ -326,44 +327,33 @@ fn proposals_derived_again_keep_their_ids_and_write_nothing_new() {
         .collect();
     assert_eq!(again, ids);
     assert_eq!(
-        rig.rows("SELECT public_id, rev FROM proposal ORDER BY id"),
-        before
+        rig.one("SELECT count(*) FROM library_revision WHERE method LIKE 'corrections.%'"),
+        revisions_before
     );
 }
 
 #[test]
-fn proposals_of_another_proposer_are_worked_out_again_when_the_server_starts() {
+fn proposals_are_derived_deterministically_in_ram_after_cache_invalidation() {
     let rig = album();
-    let before = rig.rows("SELECT public_id, fingerprint FROM proposal ORDER BY public_id");
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test",
-                command: None,
-                client: None,
-            },
-            |write| {
-                write.connection().execute_batch(
-                    "DELETE FROM proposal_candidate; DELETE FROM proposal_item;
-                     DELETE FROM proposal_evidence; DELETE FROM proposal;
-                     UPDATE library_setting SET value_json = '0'
-                     WHERE key = 'corrections.proposer_version';",
-                )?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    let request = WriteRequest {
-        method: crate::FACTS_METHOD,
-        command: None,
-        client: None,
-    };
-    assert!(rig.library.refresh_corrections(request).unwrap().is_some());
-    assert_eq!(
-        rig.rows("SELECT public_id, fingerprint FROM proposal ORDER BY public_id"),
-        before
-    );
-    assert!(rig.library.refresh_corrections(request).unwrap().is_none());
+    let before: Vec<(Id, String)> = rig
+        .library
+        .proposals()
+        .unwrap()
+        .proposals
+        .into_iter()
+        .map(|p| (p.proposal_id, p.fingerprint))
+        .collect();
+    assert!(!before.is_empty());
+    rig.library.resolver().clear_evidence_cache();
+    let after: Vec<(Id, String)> = rig
+        .library
+        .proposals()
+        .unwrap()
+        .proposals
+        .into_iter()
+        .map(|p| (p.proposal_id, p.fingerprint))
+        .collect();
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -460,7 +450,7 @@ pub(crate) fn aiff_for_tests(
 
 #[test]
 fn a_field_of_one_value_has_it_once_and_a_credit_as_many_as_it_names() {
-    use crate::proposal_store::{now_of, values_of};
+    use crate::resolver_task::{now_of, values_of};
     let facts = ritornel_domain::Facts {
         album: Some("Tin Weather".to_owned()),
         album_artist: vec!["Moss Arcade".to_owned(), "Salt Road".to_owned()],

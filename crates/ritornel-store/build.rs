@@ -1,8 +1,9 @@
-//! Compiles `schema/tables.toml` into static `SERVER_TABLES` metadata for
-//! `ritornel-store`'s `SQLITE_DENY` ops authorizer and fixed-template `ops.table`.
+//! Compiles `schema/tables.toml` into static `SERVER_TABLES` and
+//! `LIBRARY_TABLES` metadata for `ritornel-store`'s `SQLITE_DENY` ops
+//! authorizer, fixed-template `ops.table`, and catalog projection authorizer.
 //!
 //! `scripts/check-schema.py` validates the manifest against `schema/server.sql`
-//! (roles, layers, the secret/public column split); this only reads it.
+//! and `schema/library.sql`; this only reads it.
 
 use std::error::Error;
 use std::{env, fs, path::PathBuf};
@@ -21,6 +22,26 @@ fn strings(entry: &toml::Table, key: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
+fn layer_variant(section: &str, name: &str, entry: &toml::Table) -> Result<&'static str, String> {
+    match entry.get("layer").and_then(toml::Value::as_str) {
+        Some("evidence") => Ok("Evidence"),
+        Some("decision") => Ok("Decision"),
+        Some("rebuildable") => Ok("Rebuildable"),
+        Some("bookkeeping") => Ok("Bookkeeping"),
+        other => Err(format!("[{section}.{name}] unknown layer {other:?}")),
+    }
+}
+
+fn library_role_variant(name: &str, entry: &toml::Table) -> Result<&'static str, String> {
+    match entry.get("role").and_then(toml::Value::as_str) {
+        Some("durable_immutable") => Ok("DurableImmutable"),
+        Some("durable_mutable") => Ok("DurableMutable"),
+        Some("derived_catalog") => Ok("DerivedCatalog"),
+        Some("derived_history") => Ok("DerivedHistory"),
+        other => Err(format!("[library.{name}] unknown role {other:?}")),
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let toml_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../../schema/tables.toml");
     println!("cargo:rerun-if-changed={}", toml_path.display());
@@ -37,18 +58,33 @@ fn main() -> Result<(), Box<dyn Error>> {
         let entry = entry
             .as_table()
             .ok_or_else(|| format!("[server.{name}] is not a table"))?;
-        let layer = match entry.get("layer").and_then(toml::Value::as_str) {
-            Some("evidence") => "Evidence",
-            Some("decision") => "Decision",
-            Some("rebuildable") => "Rebuildable",
-            Some("bookkeeping") => "Bookkeeping",
-            other => return Err(format!("[server.{name}] unknown layer {other:?}").into()),
-        };
+        let layer = layer_variant("server", name, entry)?;
         out.push_str(&format!(
-            "    TableManifest {{ name: {name:?}, layer: ritornel_contract::TableLayer::{layer}, secret_columns: &{:?}, ops_public_columns: &{:?}, path_redacted_columns: &{:?} }},\n",
+            "    TableManifest {{ name: {name:?}, layer: ritornel_contract::TableLayer::{layer}, \
+             secret_columns: &{:?}, ops_public_columns: &{:?}, path_redacted_columns: &{:?} }},\n",
             strings(entry, "secret_columns")?,
             strings(entry, "ops_public_columns")?,
             strings(entry, "path_redacted_columns")?,
+        ));
+    }
+    out.push_str("];\n\n");
+
+    let library = manifest
+        .get("library")
+        .and_then(toml::Value::as_table)
+        .ok_or("schema/tables.toml declared no [library.<table>] sections")?;
+    let mut lib_entries: Vec<_> = library.iter().collect();
+    lib_entries.sort_by_key(|(a, _)| *a);
+    out.push_str("pub const LIBRARY_TABLES: &[LibraryTableManifest] = &[\n");
+    for (name, entry) in lib_entries {
+        let entry = entry
+            .as_table()
+            .ok_or_else(|| format!("[library.{name}] is not a table"))?;
+        let role = library_role_variant(name, entry)?;
+        let layer = layer_variant("library", name, entry)?;
+        out.push_str(&format!(
+            "    LibraryTableManifest {{ name: {name:?}, role: LibraryTableRole::{role}, \
+             layer: ritornel_contract::TableLayer::{layer} }},\n",
         ));
     }
     out.push_str("];\n");

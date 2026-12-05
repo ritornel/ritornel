@@ -922,48 +922,40 @@ fn load_inspected_source_item(
         None
     };
 
-    let identifier_claims = if let Some(rev_id) = current_revision_id {
-        let mut stmt = connection.prepare(
-            "SELECT ic.scope, ic.namespace, ic.value, ms.kind
-             FROM identifier_claim ic
-             JOIN metadata_source ms ON ms.id = ic.metadata_source_id
-             WHERE ic.source_item_id = ?1 AND ic.revision_id = ?2
-             ORDER BY ic.scope, ic.namespace, ic.ordinal
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map([si_id, rev_id, MAX_PROVENANCE_CHILDREN], |row| {
-            Ok(InspectedIdentifierClaim {
-                scope: row.get(0)?,
-                namespace: row.get(1)?,
-                value: row.get(2)?,
-                source: row.get(3)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
+    let (identifier_claims, metadata_claims) = if let Some(rev_id) = current_revision_id {
+        let mut claims = crate::resolver_task::claims_for_revision(connection, rev_id)?;
+        claims.sort_by(|a, b| {
+            a.scope
+                .as_str()
+                .cmp(b.scope.as_str())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.ordinal.cmp(&b.ordinal))
+        });
+        let limit = usize::try_from(MAX_PROVENANCE_CHILDREN).unwrap_or(usize::MAX);
+        let mut id_claims = Vec::new();
+        let mut meta_claims = Vec::new();
+        for claim in claims {
+            if claim.identifier {
+                if id_claims.len() < limit {
+                    id_claims.push(InspectedIdentifierClaim {
+                        scope: claim.scope.as_str().to_owned(),
+                        namespace: claim.name,
+                        value: claim.value,
+                        source: claim.source.as_str().to_owned(),
+                    });
+                }
+            } else if meta_claims.len() < limit {
+                meta_claims.push(InspectedMetadataClaim {
+                    scope: claim.scope.as_str().to_owned(),
+                    field: claim.name,
+                    value: claim.value,
+                    source: claim.source.as_str().to_owned(),
+                });
+            }
+        }
+        (id_claims, meta_claims)
     } else {
-        Vec::new()
-    };
-
-    let metadata_claims = if let Some(rev_id) = current_revision_id {
-        let mut stmt = connection.prepare(
-            "SELECT mc.scope, mc.field, mc.value, ms.kind
-             FROM metadata_claim mc
-             JOIN metadata_source ms ON ms.id = mc.metadata_source_id
-             WHERE mc.source_item_id = ?1 AND mc.revision_id = ?2
-             ORDER BY mc.scope, mc.field, mc.ordinal
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map([si_id, rev_id, MAX_PROVENANCE_CHILDREN], |row| {
-            Ok(InspectedMetadataClaim {
-                scope: row.get(0)?,
-                field: row.get(1)?,
-                value: row.get(2)?,
-                source: row.get(3)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let assignments = {

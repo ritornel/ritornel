@@ -96,10 +96,12 @@ impl Fanout {
         let revision = revision(committed.revision);
         let sessions: Vec<Arc<Session>> = self.lock().values().filter_map(Weak::upgrade).collect();
         // A write that says it changed nothing shown tells no one.
-        let changed = if committed.shown {
-            changes(committed.method)
-        } else {
+        let changed = if !committed.shown {
             Vec::new()
+        } else if committed.method == ritornel_engine::CATALOG_PROJECT_METHOD {
+            committed.touched.library_changes()
+        } else {
+            changes(committed.method)
         };
         if changed.is_empty() {
             return;
@@ -167,12 +169,9 @@ fn is_counter_ingest(method: &str) -> bool {
 /// every kind; a write of the resolver that moves a play with its file is
 /// among those.
 fn changes(method: &str) -> Vec<LibraryChange> {
-    // Sidecars and the disc layouts read from them are evidence: nothing
-    // shown reads them.
+    // Sidecars and lookups are evidence: nothing shown reads them.
     let evidence = [
         ritornel_engine::SIDECARS_METHOD,
-        ritornel_engine::LAYOUTS_METHOD,
-        ritornel_engine::FACTS_METHOD,
         LibrarySetSettings::NAME,
         CorrectionsLookup::NAME,
         // What is synced to a device is no part of the library shown (except
@@ -585,6 +584,7 @@ mod tests {
         let (session, fanout) = watching();
         fanout.changed(Committed {
             revision: 9,
+            catalog_revision: 0,
             method: ritornel_engine::INGEST_METHOD,
             shown: true,
             touched: ritornel_engine::InvalidationSet::NONE,
@@ -622,6 +622,7 @@ mod tests {
         ] {
             fanout.changed(Committed {
                 revision: 9,
+                catalog_revision: 0,
                 method,
                 shown: true,
                 touched: ritornel_engine::InvalidationSet::NONE,
@@ -642,6 +643,7 @@ mod tests {
         let (session, fanout) = watching();
         fanout.changed(Committed {
             revision: 9,
+            catalog_revision: 0,
             method: ritornel_contract::methods::HistoryRebuild::NAME,
             shown: true,
             touched: ritornel_engine::InvalidationSet::NONE,
@@ -651,6 +653,7 @@ mod tests {
         assert_eq!(lists.len(), 1);
         fanout.changed(Committed {
             revision: 10,
+            catalog_revision: 0,
             method: "scan.step",
             shown: true,
             touched: ritornel_engine::InvalidationSet::NONE,
@@ -669,17 +672,13 @@ mod tests {
     #[test]
     fn evidence_written_for_corrections_tells_no_one() {
         let (session, fanout) = watching();
-        for (revision, method) in [
-            (9, ritornel_engine::SIDECARS_METHOD),
-            (10, ritornel_engine::LAYOUTS_METHOD),
-        ] {
-            fanout.changed(Committed {
-                revision,
-                method,
-                shown: true,
-                touched: ritornel_engine::InvalidationSet::NONE,
-            });
-        }
+        fanout.changed(Committed {
+            revision: 9,
+            catalog_revision: 0,
+            method: ritornel_engine::SIDECARS_METHOD,
+            shown: true,
+            touched: ritornel_engine::InvalidationSet::NONE,
+        });
         let (library, lists) = told(&session);
         assert!(
             library.is_empty() && lists.is_empty(),
@@ -697,6 +696,7 @@ mod tests {
         ] {
             fanout.changed(Committed {
                 revision: 11,
+                catalog_revision: 0,
                 method,
                 shown: true,
                 touched: ritornel_engine::InvalidationSet::NONE,

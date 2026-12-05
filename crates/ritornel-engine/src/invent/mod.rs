@@ -862,6 +862,10 @@ impl Rows {
                         artist: by
                             .and_then(|index| artists.get(index))
                             .map_or(owner.name.as_str(), |artist| artist.name.as_str()),
+                        album_artist: album
+                            .artist
+                            .and_then(|index| artists.get(index))
+                            .map(|artist| artist.name.as_str()),
                         album: &version.title,
                     },
                 )?;
@@ -929,13 +933,52 @@ impl Rows {
             track.added,
             rev,
         ))?;
-        let payload = format!(
-            "{{\"invented\":true,\"path\":{},\"tags\":{{\"title\":{},\"artist\":{},\"album\":{}}}}}",
-            json_text(track.path),
-            json_text(track.title),
-            json_text(track.artist),
-            json_text(track.album),
-        );
+        use ritornel_domain::payload::{Audio, PAYLOAD_VERSION, Payload, Tag};
+        let tag = |key: &str, value: String| Tag {
+            key: key.to_owned(),
+            block: Some("vorbis".to_owned()),
+            sub: None,
+            values: vec![value],
+            binary_len: None,
+        };
+        let mut tags = vec![
+            tag("TITLE", track.title.to_owned()),
+            tag("ARTIST", track.artist.to_owned()),
+            tag("DISCNUMBER", track.disc.to_string()),
+            tag("TRACKNUMBER", track.track.to_string()),
+        ];
+        if !track.album.is_empty() {
+            tags.push(tag("ALBUM", track.album.to_owned()));
+        }
+        if let Some(aa) = track.album_artist {
+            tags.push(tag("ALBUMARTIST", aa.to_owned()));
+        }
+        let duration_ms = u64::try_from(track.duration).unwrap_or(0);
+        let payload_obj = Payload {
+            v: PAYLOAD_VERSION,
+            path: track.path.to_owned(),
+            size: u64::try_from(size).unwrap_or(0),
+            mtime_ms: track.added,
+            container: Some(track.format.extension.to_owned()),
+            audio: Some(Audio {
+                hash_scheme: 1,
+                hash: blake3::Hash::from_bytes(audio_hash).to_hex().to_string(),
+                codec: track.format.codec.to_owned(),
+                sample_rate: Some(track.format.rate),
+                channels: Some(2),
+                bits: track.format.bit_depth,
+                duration_ms,
+                packets: 1,
+                payload_bytes: u64::try_from(size).unwrap_or(0),
+                flac_md5: None,
+                opus_output_gain_q8: None,
+            }),
+            tags,
+            pictures: Vec::new(),
+            folder_images: Vec::new(),
+            error: None,
+        };
+        let payload = serde_json::to_string(&payload_obj)?;
         let payload_hash: [u8; 32] = *blake3::hash(payload.as_bytes()).as_bytes();
         statements.source_item_revision.execute((
             revision,
@@ -947,6 +990,16 @@ impl Rows {
             rev,
         ))?;
         statements.current_revision.execute((revision, item))?;
+        let claims = ritornel_domain::extract(&payload_obj);
+        let facts = crate::resolver_task::facts_upsert(revision, &claims)?;
+        statements.source_item_facts.execute((
+            facts.revision_id,
+            ritornel_domain::EXTRACTOR_VERSION,
+            facts.claims_json,
+            i64::from(facts.has_mbid),
+            i64::from(facts.has_original_date_year),
+            rev,
+        ))?;
         let decision = self.key("identity_decision");
         statements
             .identity_decision
@@ -1002,6 +1055,7 @@ struct Statements<'a> {
     audio_asset: rusqlite::Statement<'a>,
     source_item: rusqlite::Statement<'a>,
     source_item_revision: rusqlite::Statement<'a>,
+    source_item_facts: rusqlite::Statement<'a>,
     identity_decision: rusqlite::Statement<'a>,
     assignment: rusqlite::Statement<'a>,
     origin_memory: rusqlite::Statement<'a>,
@@ -1065,6 +1119,12 @@ impl<'a> Statements<'a> {
             source_item_revision: connection.prepare("INSERT INTO source_item_revision (id, source_item_id, revision_no, payload_hash,
                                                    payload_json, audio_asset_id, observed_at_ms, rev)
                  VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)")?,
+            source_item_facts: connection.prepare(
+                "INSERT INTO source_item_facts
+                   (revision_id, extractor_version, claims_json, has_mbid,
+                    has_original_date_year, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?,
             identity_decision: connection.prepare("INSERT INTO identity_decision (id, action, source_item_id, method, resolver_version,
                                                 normalizer_version, score, evidence_json, actor_kind,
                                                 decided_at_ms, rev)
@@ -1100,6 +1160,7 @@ struct Track<'a> {
     format: Format,
     picture: Option<i64>,
     artist: &'a str,
+    album_artist: Option<&'a str>,
     album: &'a str,
 }
 
@@ -1495,7 +1556,7 @@ impl Churn {
             connection.execute(
                 "INSERT INTO source_item_revision (id, source_item_id, revision_no, payload_hash,
                                                    payload_json, observed_at_ms, rev)
-                 VALUES (?1, ?2, 1, ?3, '{\"invented\":true}', ?4, ?5)",
+                 VALUES (?1, ?2, 1, ?3, '{}', ?4, ?5)",
                 (revision, item, painted.hash, now_ms, write.rev()),
             )?;
             connection.execute(

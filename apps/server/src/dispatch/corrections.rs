@@ -76,6 +76,25 @@ fn answered(
     serde_json::to_string(&done).unwrap_or_default()
 }
 
+/// Decodes a stored `Answered` receipt and downgrades the live response status
+/// to `Accepted` when background catalog projection has not yet caught up.
+fn answered_response(
+    method: &str,
+    written: ritornel_engine::ProjectedWrite,
+) -> Result<Answered, RpcError> {
+    let mut reply: Answered = stored(method, &written.written.result_json)?;
+    if !written.projected {
+        tracing::warn!(
+            method,
+            catalog_revision = written.written.catalog_revision,
+            projected_catalog_revision = written.projected_catalog_revision,
+            "curation write committed while catalog projection is still pending"
+        );
+        reply.receipt.status = ReceiptStatus::Accepted;
+    }
+    Ok(reply)
+}
+
 /// An answer refused: a proposal changed since it was shown is a conflict.
 fn answer_refused(error: ritornel_engine::Error) -> RpcError {
     match error {
@@ -118,7 +137,9 @@ impl Core {
         stores: &Stores,
         params: &DiscsParams,
     ) -> Result<DiscList, RpcError> {
-        Self::library(stores, |library| library.discs(params).map_err(refused))
+        Self::library(stores, |library| {
+            library.discs(params).map_err(answer_refused)
+        })
     }
 
     /// `corrections.summary`.
@@ -127,13 +148,15 @@ impl Core {
         stores: &Stores,
     ) -> Result<CorrectionsSummary, RpcError> {
         Self::library(stores, |library| {
-            library.corrections_summary().map_err(refused)
+            library.corrections_summary().map_err(answer_refused)
         })
     }
 
     /// `corrections.list`.
     pub(super) fn corrections_list(&self, stores: &Stores) -> Result<ProposalList, RpcError> {
-        Self::library(stores, |library| library.proposals().map_err(refused))
+        Self::library(stores, |library| {
+            library.proposals().map_err(answer_refused)
+        })
     }
 
     /// `corrections.get`.
@@ -143,7 +166,9 @@ impl Core {
         params: &ProposalGetParams,
     ) -> Result<ProposalGot, RpcError> {
         Self::library(stores, |library| {
-            let (revision, proposal) = library.proposal(params.proposal_id).map_err(refused)?;
+            let (revision, proposal) = library
+                .proposal(params.proposal_id)
+                .map_err(answer_refused)?;
             Ok(ProposalGot {
                 library_revision: revision,
                 proposal,
@@ -167,10 +192,10 @@ impl Core {
                 "preview choices or an undo, not both",
             )),
             (false, true) => Self::library(stores, |library| {
-                library.preview(&params.choices).map_err(refused)
+                library.preview(&params.choices).map_err(answer_refused)
             }),
             (true, false) => Self::library(stores, |library| {
-                library.preview_undo(&params.undo).map_err(refused)
+                library.preview_undo(&params.undo).map_err(answer_refused)
             }),
         }
     }
@@ -211,7 +236,7 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        stored(CorrectionsConfirm::NAME, &written.result_json)
+        answered_response(CorrectionsConfirm::NAME, written)
     }
 
     /// `corrections.undo`: undoes answers, in one write.
@@ -250,7 +275,7 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        stored(CorrectionsUndo::NAME, &written.result_json)
+        answered_response(CorrectionsUndo::NAME, written)
     }
 
     /// `corrections.decline`: not this candidate, or ask no more, in one
@@ -326,7 +351,7 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        stored(CorrectionsKeepApart::NAME, &written.result_json)
+        answered_response(CorrectionsKeepApart::NAME, written)
     }
 
     /// `corrections.answers`: the ledger.
@@ -473,7 +498,9 @@ impl Core {
         let (album, root, folder) = (params.album, params.root.clone(), params.folder.clone());
         let discs = self
             .lookup_library_async(move |library| {
-                library.discs_of(album, root, folder).map_err(refused)
+                library
+                    .discs_of(album, root, folder)
+                    .map_err(answer_refused)
             })
             .await?;
         let Some(first) = discs.first() else {
@@ -1491,5 +1518,12 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(answer(5).unwrap()["status"], "done");
+    }
+
+    #[test]
+    fn plan_stale_maps_to_conflict_with_plan_stale_reason() {
+        let err = super::answer_refused(ritornel_engine::Error::PlanStale);
+        assert_eq!(err.data.code, ErrorCode::Conflict);
+        assert_eq!(err.data.details["reason"], json!("plan_stale"));
     }
 }

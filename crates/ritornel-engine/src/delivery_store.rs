@@ -1108,6 +1108,7 @@ impl LibraryStore {
                 client: None,
             },
             move |write| {
+                write.mark_non_catalog();
                 let connection = write.connection();
                 let (endpoint, listener) = endpoint_of(connection, account)?;
                 // While a restore hold is active for this account, defer the
@@ -1216,6 +1217,7 @@ impl LibraryStore {
                 client: None,
             },
             move |write| {
+                write.mark_non_catalog();
                 let connection = write.connection();
                 let (endpoint, _) = endpoint_of(connection, account)?;
                 let mut seconds = std::collections::BTreeSet::new();
@@ -1339,6 +1341,7 @@ impl LibraryStore {
                 client: None,
             },
             move |write| {
+                write.mark_non_catalog();
                 let connection = write.connection();
                 for (delivery, outcome) in &settled {
                     let (state, accepted, code, detail, next): Columns<'_> = match outcome {
@@ -1410,6 +1413,7 @@ impl LibraryStore {
                 client: None,
             },
             |write| {
+                write.mark_non_catalog();
                 write.connection().execute(
                     "UPDATE history_delivery
                      SET state = 'unknown', detail = 'the server stopped while it was being sent',
@@ -1460,6 +1464,7 @@ impl LibraryStore {
             },
             cancel,
             move |write| {
+                write.mark_non_catalog();
                 let connection = write.connection();
                 let mut again = 0;
                 for (delivery, rechecked) in found(connection)? {

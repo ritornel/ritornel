@@ -1,16 +1,43 @@
-//! What a scan writes to `library.db` as it records files: sources, source
-//! items, revisions, audio assets, pictures and claims. See "Scanning and
-//! audio hashing" and "Rescans and file moves" in docs/internals/identity.md.
-//! Which recording a file is comes after, in `resolve_store`.
+//! What a scan writes to `library.db` as it records files and sidecars:
+//! sources, source items, revisions, audio assets, pictures, and sidecars.
+//! See "Scanning and audio hashing" and "Rescans and file moves" in
+//! docs/internals/identity.md. Which recording a file is comes after, in
+//! `resolver_task`.
 
 use std::collections::HashMap;
 
 use ritornel_domain::payload::{FolderImage, Payload, Picture};
-use ritornel_domain::{EXTRACTOR_VERSION, extract};
 use rusqlite::OptionalExtension;
 
 use crate::library_store::Write;
-use crate::{Error, Id, LibraryStore, WriteRequest, Written};
+use crate::{Error, Id, InvalidationSet, LibraryStore, WriteRequest, Written};
+
+/// The write that records a scan's sidecars. It changes nothing shown.
+pub const SIDECARS_METHOD: &str = "scan.sidecars";
+
+/// A sidecar the library has for a source, as a walk compares it with what
+/// it finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KnownSidecar {
+    pub(crate) id: i64,
+    pub(crate) size: i64,
+    pub(crate) mtime_ms: i64,
+    pub(crate) missing: bool,
+}
+
+/// One thing to record about one sidecar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidecarOp {
+    /// The file at this path, as read.
+    Read {
+        path: String,
+        size: u64,
+        mtime_ms: i64,
+        bytes: Vec<u8>,
+    },
+    /// The sidecar's file is gone, or is no longer one.
+    Gone { id: i64 },
+}
 
 /// One place items come from: for a scan, a folder that is the whole of one
 /// master root.
@@ -112,21 +139,14 @@ fn signed(number: u64) -> i64 {
     i64::try_from(number).unwrap_or(i64::MAX)
 }
 
-/// The rows a recording writes through, with the metadata sources' keys.
+/// The rows a recording writes through.
 struct Recorder<'a> {
     write: &'a Write<'a>,
-    sources: HashMap<String, i64>,
 }
 
 impl<'a> Recorder<'a> {
-    fn new(write: &'a Write<'a>) -> Result<Self, Error> {
-        let mut statement = write
-            .connection()
-            .prepare("SELECT kind, id FROM metadata_source")?;
-        let sources = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        Ok(Self { write, sources })
+    fn new(write: &'a Write<'a>) -> Self {
+        Self { write }
     }
 
     /// The asset with this audio, made if the library has not seen it.
@@ -206,10 +226,10 @@ impl<'a> Recorder<'a> {
         Ok(connection.last_insert_rowid())
     }
 
-    /// Records the payload as the item's current revision, with its asset,
-    /// its pictures and its claims. A payload the item has had before is
-    /// that revision again, and none is written twice.
-    fn revision(&self, item: i64, payload: &Payload, is_new: bool) -> Result<(), Error> {
+    /// Records the payload as the item's current revision, with its asset and
+    /// its pictures. A payload the item has had before is that revision again,
+    /// and none is written twice.
+    fn revision(&self, item: i64, payload: &Payload) -> Result<bool, Error> {
         let (connection, rev) = (self.write.connection(), self.write.rev());
         let asset = self.asset(payload)?;
         let json = serde_json::to_string(payload)?;
@@ -271,6 +291,11 @@ impl<'a> Recorder<'a> {
             revision,
             ritornel_audio::gain::of_tags(&payload.tags, opus),
         )?;
+        let was_missing: bool = connection
+            .prepare_cached("SELECT missing_since_ms IS NOT NULL FROM source_item WHERE id = ?1")?
+            .query_row([item], |row| row.get(0))
+            .optional()?
+            .unwrap_or(false);
         connection
             .prepare_cached(
                 "UPDATE source_item
@@ -286,58 +311,7 @@ impl<'a> Recorder<'a> {
                 payload.mtime_ms,
                 rev,
             ))?;
-        self.claims(item, revision, payload, !is_new)
-    }
-
-    /// Rebuilds the item's claims from a payload: extractor 1. `clear` is
-    /// whether the item may have claims to remove first. No index finds an
-    /// item's claims, so a new item's are not looked for.
-    fn claims(
-        &self,
-        item: i64,
-        revision: i64,
-        payload: &Payload,
-        clear: bool,
-    ) -> Result<(), Error> {
-        let (connection, rev) = (self.write.connection(), self.write.rev());
-        for table in ["identifier_claim", "metadata_claim"]
-            .into_iter()
-            .filter(|_| clear)
-        {
-            connection
-                .prepare_cached(&format!("DELETE FROM {table} WHERE source_item_id = ?1"))?
-                .execute([item])?;
-        }
-        for claim in extract(payload) {
-            let (table, column) = if claim.identifier {
-                ("identifier_claim", "namespace")
-            } else {
-                ("metadata_claim", "field")
-            };
-            let source = self
-                .sources
-                .get(claim.source.as_str())
-                .ok_or(Error::Corrupt("no metadata source"))?;
-            connection
-                .prepare_cached(&format!(
-                    "INSERT INTO {table}
-                       (source_item_id, revision_id, extractor_version, scope, {column}, value, ordinal,
-                        metadata_source_id, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-                ))?
-                .execute((
-                    item,
-                    revision,
-                    EXTRACTOR_VERSION,
-                    claim.scope.as_str(),
-                    &claim.name,
-                    &claim.value,
-                    claim.ordinal,
-                    source,
-                    rev,
-                ))?;
-        }
-        Ok(())
+        Ok(was_missing)
     }
 
     fn new_item(&self, source: i64, payload: &Payload) -> Result<(), Error> {
@@ -355,31 +329,14 @@ impl<'a> Recorder<'a> {
                 self.write.now_ms(),
                 self.write.rev(),
             ))?;
-        self.revision(connection.last_insert_rowid(), payload, true)
+        let _ = self.revision(connection.last_insert_rowid(), payload)?;
+        Ok(())
     }
 }
 
-/// The versions the library's claims and bindings were made by, kept as a
-/// setting that follows the library.
+/// The versions the library's bindings were made by, kept as a setting that
+/// follows the library.
 pub(crate) const VERSIONS_SETTING: &str = "identity.versions";
-
-/// The setting that says something was recorded that no resolution has
-/// seen yet. It lives in the library, beside what was recorded, so that a
-/// scan cancelled before it resolved leaves it for the next one. Only a
-/// resolution that completes removes it.
-pub(crate) const PENDING_SETTING: &str = "identity.resolution_pending";
-
-/// Says, in the write's transaction, that a resolution is owed, and that the
-/// disc layouts are due.
-pub(crate) fn mark_pending(write: &Write<'_>) -> Result<(), Error> {
-    write.connection().execute(
-        "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, 'true', ?2)
-         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
-        (PENDING_SETTING, write.rev()),
-    )?;
-    // What the files are is what the disc layouts are read against.
-    crate::evidence_store::mark_layouts_pending(write)
-}
 
 impl LibraryStore {
     /// Adds a source: a named master root on this server and the folder
@@ -558,7 +515,7 @@ impl LibraryStore {
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
         self.write_guarded(request, cancel, move |write| {
-            let recorder = Recorder::new(write)?;
+            let recorder = Recorder::new(write);
             let retire = |item: &i64| {
                 write.connection().execute(
                     "UPDATE source_item SET retired_at_ms = ?2, rev = ?3 WHERE id = ?1",
@@ -584,11 +541,12 @@ impl LibraryStore {
                     _ => {}
                 }
             }
+            let mut reclaimed = false;
             for op in &ops {
                 match op {
                     RecordOp::New(payload) => recorder.new_item(source, payload)?,
                     RecordOp::Update { item, payload } | RecordOp::Move { item, payload } => {
-                        recorder.revision(*item, payload, false)?;
+                        reclaimed |= recorder.revision(*item, payload)?;
                     }
                     RecordOp::Retire { item, payload } => {
                         retire(item)?;
@@ -597,6 +555,11 @@ impl LibraryStore {
                     RecordOp::Displace(_) => {}
                 }
             }
+            let mut touched = if reclaimed {
+                InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA
+            } else {
+                InvalidationSet::NONE
+            };
             // A file retired can leave an artist or a record without one,
             // which a name heard was found to be: it is found again now,
             // before the resolve that follows, which a scan cut off may not
@@ -604,11 +567,18 @@ impl LibraryStore {
             if ops
                 .iter()
                 .any(|op| matches!(op, RecordOp::Displace(_) | RecordOp::Retire { .. }))
+                && crate::history_heard::find_names_again(write.connection(), write.rev())?
             {
-                crate::history_heard::find_names_again(write.connection(), write.rev())?;
+                touched |= InvalidationSet::STATS;
             }
             if !ops.is_empty() {
-                mark_pending(write)?;
+                write.advance_catalog_revision();
+            }
+            write.mark_items_only();
+            if !touched.is_empty() {
+                write.touch(touched);
+            } else {
+                write.changes_nothing_shown();
             }
             Ok(receipt)
         })
@@ -629,54 +599,137 @@ impl LibraryStore {
                 "UPDATE source_item SET missing_since_ms = ?2, rev = ?3
                  WHERE id = ?1 AND missing_since_ms IS NULL",
             )?;
+            let mut marked = 0usize;
             for item in &items {
-                update.execute((item, write.now_ms(), write.rev()))?;
+                marked += update.execute((item, write.now_ms(), write.rev()))?;
             }
             drop(update);
-            mark_pending(write)?;
+            write.mark_items_only();
+            if marked > 0 {
+                write.advance_catalog_revision();
+                write.touch(InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA);
+            } else {
+                write.changes_nothing_shown();
+            }
             Ok(receipt)
         })
     }
 
-    /// Whether the library's claims were made by another version of the
-    /// extractor than this one.
-    pub(crate) fn claims_are_stale(&self) -> Result<bool, Error> {
+    /// Every sidecar the library has for a source, by its relative path.
+    pub(crate) fn known_sidecars(
+        &self,
+        source: i64,
+    ) -> Result<HashMap<String, KnownSidecar>, Error> {
         self.read(|connection| {
-            Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM metadata_claim WHERE extractor_version <> ?1)
-                     OR EXISTS (SELECT 1 FROM identifier_claim WHERE extractor_version <> ?1)",
-                [EXTRACTOR_VERSION],
-                |row| row.get(0),
-            )?)
+            let mut statement = connection.prepare(
+                "SELECT rel_path, id, size_bytes, mtime_ms, missing_since_ms IS NOT NULL
+                 FROM sidecar WHERE source_instance_id = ?1",
+            )?;
+            let known = statement.query_map([source], |row| {
+                Ok((
+                    row.get(0)?,
+                    KnownSidecar {
+                        id: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime_ms: row.get(3)?,
+                        missing: row.get(4)?,
+                    },
+                ))
+            })?;
+            Ok(known.collect::<Result<_, _>>()?)
         })
     }
 
-    /// Rebuilds every item's claims from its stored payload, as a changed
-    /// extractor asks.
-    pub(crate) fn rebuild_claims(
+    /// Records what a scan found of a source's sidecars, in one transaction.
+    pub(crate) fn record_sidecars(
         &self,
         request: WriteRequest,
+        source: i64,
+        ops: Vec<SidecarOp>,
+        receipt: String,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
-        self.write_guarded(request, cancel, |write| {
-            let recorder = Recorder::new(write)?;
-            mark_pending(write)?;
-            write
-                .connection()
-                .execute_batch("DELETE FROM identifier_claim; DELETE FROM metadata_claim;")?;
-            let mut statement = write.connection().prepare(
-                "SELECT si.id, sr.id, sr.payload_json FROM source_item si
-                 JOIN source_item_revision sr ON sr.id = si.current_revision_id",
-            )?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
-                })?
-                .collect::<Result<Vec<(i64, i64, String)>, _>>()?;
-            for (item, revision, json) in &rows {
-                recorder.claims(*item, *revision, &serde_json::from_str(json)?, false)?;
+        self.write_guarded(request, cancel, move |write| {
+            let (connection, rev, now_ms) = (write.connection(), write.rev(), write.now_ms());
+            for op in &ops {
+                match op {
+                    SidecarOp::Gone { id } => {
+                        connection
+                            .prepare_cached(
+                                "UPDATE sidecar SET missing_since_ms = ?2, rev = ?3
+                                 WHERE id = ?1 AND missing_since_ms IS NULL",
+                            )?
+                            .execute((id, now_ms, rev))?;
+                    }
+                    SidecarOp::Read {
+                        path,
+                        size,
+                        mtime_ms,
+                        bytes,
+                    } => {
+                        let existing: Option<i64> = connection
+                            .prepare_cached(
+                                "SELECT id FROM sidecar
+                                 WHERE source_instance_id = ?1 AND rel_path = ?2",
+                            )?
+                            .query_row((source, path), |row| row.get(0))
+                            .optional()?;
+                        let sidecar = match existing {
+                            Some(id) => id,
+                            None => {
+                                connection
+                                    .prepare_cached(
+                                        "INSERT INTO sidecar
+                                           (source_instance_id, rel_path, size_bytes, mtime_ms,
+                                            first_seen_at_ms, rev)
+                                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                    )?
+                                    .execute((
+                                        source,
+                                        path,
+                                        signed(*size),
+                                        mtime_ms,
+                                        now_ms,
+                                        rev,
+                                    ))?;
+                                connection.last_insert_rowid()
+                            }
+                        };
+                        let hash = blake3::hash(bytes);
+                        let had: Option<i64> = connection
+                            .prepare_cached(
+                                "SELECT id FROM sidecar_revision
+                                 WHERE sidecar_id = ?1 AND content_hash = ?2",
+                            )?
+                            .query_row((sidecar, hash.as_bytes()), |row| row.get(0))
+                            .optional()?;
+                        let revision = match had {
+                            Some(id) => id,
+                            None => {
+                                connection
+                                    .prepare_cached(
+                                        "INSERT INTO sidecar_revision
+                                           (sidecar_id, content_hash, content,
+                                            observed_at_ms, rev)
+                                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                                    )?
+                                    .execute((sidecar, hash.as_bytes(), bytes, now_ms, rev))?;
+                                connection.last_insert_rowid()
+                            }
+                        };
+                        connection
+                            .prepare_cached(
+                                "UPDATE sidecar SET current_revision_id = ?2, size_bytes = ?3,
+                                   mtime_ms = ?4, missing_since_ms = NULL, rev = ?5
+                                 WHERE id = ?1",
+                            )?
+                            .execute((sidecar, revision, signed(*size), mtime_ms, rev))?;
+                    }
+                }
             }
-            Ok(rows.len().to_string())
+            write.mark_non_catalog();
+            write.changes_nothing_shown();
+            Ok(receipt)
         })
     }
 }

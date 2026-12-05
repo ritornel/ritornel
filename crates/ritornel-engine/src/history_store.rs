@@ -1749,7 +1749,10 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
 /// catalog.
 pub(crate) fn catalog_changed(write: &Write<'_>) -> Result<(), Error> {
     rebind(write)?;
-    crate::history_heard::catalog_changed(write.connection(), write.rev())
+    if crate::history_heard::catalog_changed(write.connection(), write.rev())? {
+        write.touch(crate::InvalidationSet::STATS);
+    }
+    Ok(())
 }
 
 /// Derives again the plays whose binding has moved, in the transaction that
@@ -1760,7 +1763,9 @@ pub(crate) fn rebind(write: &Write<'_>) -> Result<(), Error> {
     if stale.is_empty() {
         return Ok(());
     }
-    rederive(write, &stale, PlayRule::CURRENT)
+    rederive(write, &stale, PlayRule::CURRENT)?;
+    write.touch(crate::InvalidationSet::STATS);
+    Ok(())
 }
 
 /// The endpoint of `player`, if it has one, with the public ID of the server
@@ -2161,6 +2166,7 @@ impl LibraryStore {
                 client: None,
             },
             move |write| {
+                write.mark_non_catalog();
                 let connection = write.connection();
                 match player_endpoint(connection, player)? {
                     Some((endpoint, driven_by, _)) if driven_by == server => {
@@ -2273,6 +2279,7 @@ impl LibraryStore {
             },
             cancel,
             move |write| {
+                write.mark_non_catalog();
                 let ingested = ingest(write, &record, stamps, received_at_ms, &payload, rule)?;
                 Ok(match ingested {
                     Ingested::Stored(_) => "stored",
@@ -2341,6 +2348,7 @@ impl LibraryStore {
             };
         }
         let written = self.write(request, move |write| {
+            write.mark_non_catalog();
             let (before, after) = rebuild(write)?;
             Ok(receipt(Rebuilt {
                 before: before.len() as i64,
@@ -2415,6 +2423,7 @@ impl LibraryStore {
             }
         }
         let written = self.write(request, move |write| {
+            write.mark_non_catalog();
             // Refused here, after the receipt is looked for: a command an
             // older build took, sent again, is answered as it was then.
             let mut spans: Vec<_> = periods
@@ -2625,6 +2634,7 @@ impl LibraryStore {
         }
         let session = request.client.map(|client| client.session);
         let written = self.write(request, move |write| {
+            write.mark_non_catalog();
             let connection = write.connection();
             let manual: i64 = connection
                 .query_row(
@@ -2838,6 +2848,7 @@ impl LibraryStore {
     ) -> Result<(crate::Written, Id), Error> {
         let session = request.client.map(|client| client.session);
         let written = self.write(request, move |write| {
+            write.mark_non_catalog();
             let connection = write.connection();
             let target: i64 = connection
                 .query_row(

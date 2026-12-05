@@ -9,24 +9,17 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ritornel_contract::CatalogueAlbum;
-use ritornel_domain::reply::{READER_VERSION, read_disc_reply};
+use ritornel_domain::key::LookupReplyKey;
+use ritornel_domain::propose::ReplyRelease;
+use ritornel_domain::reply::read_disc_reply;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::library_store::Write;
-use crate::resolve_store::rows;
 use crate::walk::folder_of;
 use crate::{Error, Id, LibraryStore, WriteRequest, Written};
 
 /// The setting that says whether the library may be asked about. Absent
 /// is off.
 const LOOKUPS_SETTING: &str = "corrections.lookups";
-
-/// The setting that holds the reader version the stored facts were read
-/// by.
-const READER_SETTING: &str = "corrections.reader_version";
-
-/// The write that reads the kept replies again when the reader changed.
-pub const FACTS_METHOD: &str = "corrections.facts";
 
 /// One reply to keep: what was asked about, its status and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,94 +86,25 @@ fn setting(connection: &Connection, key: &str) -> Result<Option<String>, Error> 
         .optional()?)
 }
 
-/// The current reply to one request: the newest. Its row, status and the
-/// hash of its body.
+type CurrentReply = (i64, u16, String, [u8; 32]);
+
+/// The current reply to one request: the newest. Its row, status, body, and
+/// the hash of its body.
 fn current(
     connection: &Connection,
     asked: Asked<'_>,
     key: &str,
-) -> Result<Option<(i64, u16, [u8; 32])>, Error> {
+) -> Result<Option<CurrentReply>, Error> {
     Ok(connection
         .prepare_cached(
-            "SELECT id, status, body_hash FROM lookup_response
+            "SELECT id, status, body, body_hash FROM lookup_response
              WHERE catalogue = ?1 AND request_kind = ?2 AND request_key = ?3 AND includes = ?4
              ORDER BY id DESC LIMIT 1",
         )?
         .query_row((asked.catalogue, asked.kind, key, asked.includes), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .optional()?)
-}
-
-/// Writes the facts one reply states. A reply kept by an older build that
-/// this reader cannot read states nothing.
-fn read_into_claims(
-    write: &Write<'_>,
-    reply: i64,
-    key: &str,
-    status: u16,
-    body: &str,
-) -> Result<(), Error> {
-    let facts = read_disc_reply(key, status, body).unwrap_or_default();
-    let mut insert = write.connection().prepare_cached(
-        "INSERT INTO evidence_claim
-           (lookup_response_id, release_mbid, field, value, ordinal, reader_version, rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    )?;
-    for fact in facts {
-        insert.execute((
-            reply,
-            &fact.release,
-            fact.field,
-            &fact.value,
-            fact.ordinal,
-            READER_VERSION,
-            write.rev(),
-        ))?;
-    }
-    Ok(())
-}
-
-/// Whether the stored facts were read by another reader version than this
-/// one, in a library that has replies.
-fn facts_are_stale(connection: &Connection) -> Result<bool, Error> {
-    let any: bool =
-        connection.query_row("SELECT EXISTS (SELECT 1 FROM lookup_response)", [], |row| {
-            row.get(0)
-        })?;
-    Ok(any && setting(connection, READER_SETTING)? != Some(READER_VERSION.to_string()))
-}
-
-/// Reads every kept reply to a disc lookup again, if the stored facts were
-/// read by another reader version.
-fn refresh_facts(write: &Write<'_>) -> Result<bool, Error> {
-    let connection = write.connection();
-    if setting(connection, READER_SETTING)? == Some(READER_VERSION.to_string()) {
-        return Ok(false);
-    }
-    connection.execute("DELETE FROM evidence_claim", [])?;
-    for (id, key, status, body) in rows(
-        connection,
-        "SELECT id, request_key, status, body FROM lookup_response
-         WHERE catalogue = 'musicbrainz' AND request_kind = 'disc'",
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u16>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        },
-    )? {
-        read_into_claims(write, id, &key, status, &body)?;
-    }
-    crate::evidence_store::set_setting(
-        write.connection(),
-        READER_SETTING,
-        &READER_VERSION.to_string(),
-        write.rev(),
-    )?;
-    Ok(true)
 }
 
 /// A credit as written: each name with the join phrase after it, by
@@ -205,73 +129,104 @@ pub(crate) fn credit_text(names: &[(i64, String)], joins: &[(i64, String)]) -> S
         .collect()
 }
 
+/// Parses a stored MusicBrainz disc reply into its [`ReplyRelease`] entries
+/// and total release count.
+pub(crate) fn parse_disc_reply(
+    reply_id: i64,
+    key: &str,
+    status: u16,
+    body: &str,
+) -> (Vec<ReplyRelease>, u32) {
+    type Fields = BTreeMap<String, Vec<(i64, String)>>;
+    let mut by_release: BTreeMap<String, Fields> = BTreeMap::new();
+    for fact in read_disc_reply(key, status, body).unwrap_or_default() {
+        by_release
+            .entry(fact.release)
+            .or_default()
+            .entry(fact.field.to_owned())
+            .or_default()
+            .push((i64::from(fact.ordinal), fact.value));
+    }
+    let release_count = u32::try_from(by_release.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(by_release.len());
+    for (release, mut fields) in by_release {
+        for values in fields.values_mut() {
+            values.sort();
+        }
+        let first = |field: &str| {
+            fields
+                .get(field)
+                .and_then(|values| values.first())
+                .map(|(_, value)| value.clone())
+        };
+        let Some(group) = first("mb_release_group") else {
+            continue;
+        };
+        let all = |field: &str| fields.get(field).cloned().unwrap_or_default();
+        let artist = if fields.contains_key("group_artist") {
+            credit_text(&all("group_artist"), &all("group_artist_join"))
+        } else {
+            credit_text(&all("album_artist"), &all("album_artist_join"))
+        };
+        out.push(ReplyRelease {
+            reply: LookupReplyKey::from_raw(reply_id),
+            release,
+            group,
+            group_title: first("release_group_title"),
+            artist,
+            primary_type: first("primary_type"),
+            first_date: first("first_release_date"),
+            title: first("title"),
+            date: first("date"),
+            country: first("country"),
+            media: first("medium_count").and_then(|count| count.parse().ok()),
+            positions: fields
+                .get("disc_number")
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, value)| value.parse().ok())
+                .collect(),
+        });
+    }
+    (out, release_count)
+}
+
 /// The albums the current reply about each key names, with each album's
-/// own credit.
+/// own credit, parsed on demand from `lookup_response.body`.
 fn albums(
     connection: &Connection,
     asked: Asked<'_>,
     keys: &[String],
 ) -> Result<HashMap<String, Vec<CatalogueAlbum>>, Error> {
-    /// One release's facts, by field, with their positions.
-    type Facts = HashMap<String, Vec<(i64, String)>>;
     let mut by_key = HashMap::new();
-    let mut statement = connection.prepare_cached(
-        "SELECT release_mbid, field, ordinal, value FROM evidence_claim
-         WHERE lookup_response_id = ?1 ORDER BY release_mbid, field, ordinal",
-    )?;
     for key in keys {
-        let Some((reply, _, _)) = current(connection, asked, key)? else {
+        let Some((reply_id, status, body, _)) = current(connection, asked, key)? else {
             continue;
         };
-        let mut releases: BTreeMap<String, Facts> = BTreeMap::new();
-        let facts = statement.query_map([reply], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        for fact in facts {
-            let (release, field, ordinal, value) = fact?;
-            releases
-                .entry(release)
-                .or_default()
-                .entry(field)
-                .or_default()
-                .push((ordinal, value));
-        }
+        let (releases, _) = parse_disc_reply(reply_id, key, status, &body);
         let mut found: Vec<CatalogueAlbum> = Vec::new();
-        for facts in releases.values() {
-            let all = |field: &str| facts.get(field).cloned().unwrap_or_default();
-            let first = |field: &str| all(field).into_iter().next().map(|(_, value)| value);
-            let Some(group) = first("mb_release_group") else {
-                continue;
-            };
-            if let Some(album) = found.iter_mut().find(|album| album.release_group == group) {
+        for rel in releases {
+            if let Some(album) = found.iter_mut().find(|a| a.release_group == rel.group) {
                 album.releases += 1;
                 continue;
             }
-            // The album's own credit, or the edition's if it has none.
-            let (names, joins) = if facts.contains_key("group_artist") {
-                (all("group_artist"), all("group_artist_join"))
-            } else {
-                (all("album_artist"), all("album_artist_join"))
-            };
             found.push(CatalogueAlbum {
-                release_group: group,
-                title: first("release_group_title")
-                    .or_else(|| first("title"))
-                    .unwrap_or_default(),
-                artist: credit_text(&names, &joins),
-                first_year: first("first_release_date")
-                    .and_then(|date| date.get(..4).and_then(|year| year.parse().ok())),
+                release_group: rel.group,
+                title: rel.group_title.or(rel.title).unwrap_or_default(),
+                artist: rel.artist,
+                first_year: rel
+                    .first_date
+                    .and_then(|d| d.get(..4).and_then(|y| y.parse().ok())),
                 releases: 1,
             });
         }
         by_key.insert(key.clone(), found);
     }
     Ok(by_key)
+}
+
+pub(crate) fn lookups_enabled_in(connection: &Connection) -> Result<bool, Error> {
+    Ok(setting(connection, LOOKUPS_SETTING)?.is_some_and(|value| value == "true"))
 }
 
 impl LibraryStore {
@@ -300,12 +255,14 @@ impl LibraryStore {
         R: FnOnce(i64) -> String + Send + 'static,
     {
         self.write(request, move |write| {
-            crate::evidence_store::set_setting(
+            write.mark_non_catalog();
+            crate::resolver_task::set_setting(
                 write.connection(),
                 LOOKUPS_SETTING,
                 if enabled { "true" } else { "false" },
                 write.rev(),
             )?;
+            write.changes_nothing_shown();
             Ok(receipt(write.rev()))
         })
     }
@@ -313,19 +270,14 @@ impl LibraryStore {
     /// The disc IDs of one album, each once, in the order of their folders:
     /// those of the folders a release's files are in, or of one folder of
     /// a root, named by its name or else the only root that has it.
-    /// [`Error::NotFound`] if the release or the root is not the library's,
-    /// and [`Error::Invalid`] if the folder is in more than one root and no
-    /// root is named.
     pub fn discs_of(
         &self,
         album: Option<Id>,
         root: Option<String>,
         folder: Option<String>,
     ) -> Result<Vec<String>, Error> {
-        self.read_snapshot(move |connection| {
-            // The folders, each with its source.
-            let mut folders: Vec<(i64, String)> = Vec::new();
-            if let Some(album) = album {
+        let (cache, mut folders) = if let Some(album) = album {
+            let (_, cache, album_folders) = self.resolver().evidence_with(move |connection| {
                 let release: Option<i64> = connection
                     .query_row(
                         "SELECT coalesce(s.successor_id, r.id) FROM release r
@@ -347,66 +299,58 @@ impl LibraryStore {
                        AND si.item_kind = 'file'
                        AND si.retired_at_ms IS NULL",
                 )?;
-                let paths = statement.query_map([release], |row| {
+                let mut out = Vec::new();
+                for path in statement.query_map([release], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?;
-                for path in paths {
+                })? {
                     let (source, path) = path?;
-                    folders.push((source, folder_of(&path).to_owned()));
+                    out.push((source, folder_of(&path).to_owned()));
+                }
+                Ok(out)
+            })?;
+            (cache, album_folders)
+        } else {
+            (self.resolver().evidence()?.1, Vec::new())
+        };
+        if let Some(folder) = folder {
+            let mut roots: Vec<(i64, String)> = Vec::new();
+            for disc in cache
+                .discs
+                .iter()
+                .filter(|d| !d.provisional && d.folder == folder)
+            {
+                let pair = (disc.source, disc.root.clone());
+                if !roots.contains(&pair) {
+                    roots.push(pair);
                 }
             }
-            if let Some(folder) = folder {
-                let mut statement = connection.prepare(
-                    "SELECT DISTINCT ed.source_instance_id, src.name FROM evidence_disc ed
-                     JOIN source_instance src ON src.id = ed.source_instance_id
-                     WHERE ed.folder = ?1 AND ed.provisional = 0",
-                )?;
-                let roots: Vec<(i64, String)> = statement
-                    .query_map([&folder], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<_, _>>()?;
-                let named: Vec<i64> = roots
-                    .iter()
-                    .filter(|(_, name)| root.as_ref().is_none_or(|root| root == name))
-                    .map(|(source, _)| *source)
-                    .collect();
-                match named.as_slice() {
-                    [] if root.is_some() => {
-                        return Err(Error::NotFound("no such folder in that root"));
-                    }
-                    [_, _, ..] => {
-                        return Err(Error::Invalid(
-                            "the folder is in more than one root: name the root",
-                        ));
-                    }
-                    _ => folders.extend(named.into_iter().map(|source| (source, folder.clone()))),
+            let named: Vec<i64> = roots
+                .iter()
+                .filter(|(_, name)| root.as_ref().is_none_or(|r| r == name))
+                .map(|(source, _)| *source)
+                .collect();
+            match named.as_slice() {
+                [] if root.is_some() => {
+                    return Err(Error::NotFound("no such folder in that root"));
                 }
-            }
-            // A provisional layout, such as a CUE sheet that disagrees with
-            // the disc ID it prints, is proposed from never, so it is not
-            // asked about.
-            let mut discs: Vec<String> = Vec::new();
-            for (source, path, disc) in rows(
-                connection,
-                "SELECT source_instance_id, folder, disc_id FROM evidence_disc
-                 WHERE provisional = 0
-                 ORDER BY folder, disc_id, source_instance_id",
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )? {
-                let wanted = folders
-                    .iter()
-                    .any(|(at, folder)| *at == source && *folder == path);
-                if wanted && !discs.contains(&disc) {
-                    discs.push(disc);
+                [_, _, ..] => {
+                    return Err(Error::Invalid(
+                        "the folder is in more than one root: name the root",
+                    ));
                 }
+                _ => folders.extend(named.into_iter().map(|source| (source, folder.clone()))),
             }
-            Ok(discs)
-        })
+        }
+        let mut discs: Vec<String> = Vec::new();
+        for disc in cache.discs.iter().filter(|d| !d.provisional) {
+            let wanted = folders
+                .iter()
+                .any(|(at, path)| *at == disc.source && *path == disc.folder);
+            if wanted && !discs.contains(&disc.disc_id) {
+                discs.push(disc.disc_id.clone());
+            }
+        }
+        Ok(discs)
     }
 
     /// Whether this key has a reply to this request already.
@@ -415,13 +359,7 @@ impl LibraryStore {
         self.read(move |connection| Ok(current(connection, asked.borrow(), &key)?.is_some()))
     }
 
-    /// Keeps the replies to one request each, in one transaction, and reads
-    /// the facts each states. A reply the same as the current one for its
-    /// request is not kept again; one that differs becomes the current one.
-    /// Only a reply the reader can read as an answer to its disc lookup is
-    /// kept. `finish` is given the revision and the albums the current
-    /// reply about each of `keys` names, and returns the result to store
-    /// and answer with.
+    /// Keeps the replies to one request each, in one transaction.
     pub fn keep_replies<F>(
         &self,
         request: WriteRequest,
@@ -435,16 +373,16 @@ impl LibraryStore {
     {
         let asked = AskedOwned::of(asked);
         self.write(request, move |write| {
+            write.mark_non_catalog();
             let asked = asked.borrow();
             let connection = write.connection();
-            let mut changed = refresh_facts(write)?;
             for reply in &replies {
                 if read_disc_reply(&reply.key, reply.status, &reply.body).is_err() {
                     return Err(Error::Invalid("only a reply to a disc lookup is kept"));
                 }
                 let hash = blake3::hash(reply.body.as_bytes());
                 let same =
-                    current(connection, asked, &reply.key)?.is_some_and(|(_, status, had)| {
+                    current(connection, asked, &reply.key)?.is_some_and(|(_, status, _, had)| {
                         status == reply.status && had == *hash.as_bytes()
                     });
                 if same {
@@ -453,8 +391,8 @@ impl LibraryStore {
                 connection
                     .prepare_cached(
                         "INSERT INTO lookup_response
-                           (catalogue, request_kind, request_key, includes, status, body, body_hash,
-                            received_at_ms, rev)
+                           (catalogue, request_kind, request_key, includes, status, body,
+                            body_hash, received_at_ms, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     )?
                     .execute((
@@ -468,48 +406,10 @@ impl LibraryStore {
                         write.now_ms(),
                         write.rev(),
                     ))?;
-                let id = connection.last_insert_rowid();
-                read_into_claims(write, id, &reply.key, reply.status, &reply.body)?;
-                changed = true;
             }
-            // What the proposals rest on changed, if anything was kept.
-            if changed {
-                crate::proposal_store::derive_proposals(write)?;
-            }
+            write.changes_nothing_shown();
             let found = albums(connection, asked, &keys)?;
             Ok(finish(write.rev(), found))
         })
-    }
-
-    /// Works out again, from stored rows and with no network, whatever
-    /// another version of this build worked out otherwise: the facts of the
-    /// kept replies, the disc layouts, and the proposals. It is what a
-    /// server does when it starts. `None`, and nothing written, if nothing
-    /// is due.
-    pub fn refresh_corrections(&self, request: WriteRequest) -> Result<Option<Written>, Error> {
-        let due = |connection: &Connection| -> Result<(bool, bool, bool), Error> {
-            Ok((
-                facts_are_stale(connection)?,
-                crate::evidence_store::layouts_are_stale(connection)?,
-                crate::proposal_store::proposals_are_stale(connection)?,
-            ))
-        };
-        let (facts, layouts, proposals) = self.read(due)?;
-        if !(facts || layouts || proposals) {
-            return Ok(None);
-        }
-        let written = self.write(request, move |write| {
-            if facts {
-                refresh_facts(write)?;
-            }
-            if layouts {
-                // The proposals are worked out again with the layouts.
-                crate::evidence_store::apply(write)?;
-            } else if facts || proposals {
-                crate::proposal_store::derive_proposals(write)?;
-            }
-            Ok(String::new())
-        })?;
-        Ok(Some(written))
     }
 }

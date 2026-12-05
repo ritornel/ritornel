@@ -84,10 +84,14 @@ impl ServerStore {
     }
 }
 
-/// An open `library.db`, backed by [`ritornel_store::LibraryStore`].
+/// An open `library.db`, backed by [`ritornel_store::LibraryStore`] and its
+/// resident `ResolverTask`.
 #[derive(Debug)]
 pub struct LibraryStore {
-    inner: ritornel_store::LibraryStore,
+    // Declared before `inner` so `Drop` shuts down the resolver worker before
+    // the underlying SQLite handle closes.
+    resolver: crate::resolver_task::ResolverHandle,
+    inner: Arc<ritornel_store::LibraryStore>,
 }
 
 impl Deref for LibraryStore {
@@ -101,7 +105,13 @@ impl Deref for LibraryStore {
 impl LibraryStore {
     fn wrap(inner: ritornel_store::LibraryStore) -> Self {
         inner.on_history_input_change(Arc::new(crate::history_store::catalog_changed));
-        Self { inner }
+        let inner = Arc::new(inner);
+        let resolver = crate::resolver_task::ResolverHandle::start(Arc::clone(&inner));
+        Self { resolver, inner }
+    }
+
+    pub(crate) fn resolver(&self) -> &crate::resolver_task::ResolverHandle {
+        &self.resolver
     }
 
     /// Creates the library in the file at `path`, with `server` as its hub,
@@ -156,9 +166,16 @@ impl LibraryStore {
         ritornel_store::LibraryStore::check(path, server_id)
     }
 
-    /// Closes the database cleanly: drains the writer, checkpoints and
-    /// truncates the WAL, and joins the writer thread.
+    /// Closes the database cleanly: stops the resolver worker, drains the
+    /// writer, checkpoints and truncates the WAL, and joins the writer thread.
     pub fn close(self) -> Result<(), Error> {
-        self.inner.close()
+        self.resolver.shutdown();
+        drop(self.resolver);
+        match Arc::into_inner(self.inner) {
+            Some(inner) => inner.close(),
+            None => Err(Error::Io(std::io::Error::other(
+                "library store still has active references",
+            ))),
+        }
     }
 }

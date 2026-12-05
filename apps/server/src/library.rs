@@ -378,6 +378,8 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "PRAGMA journal_mode = DELETE;
+                 DROP TRIGGER IF EXISTS schema_migration_no_delete;
+                 DROP TRIGGER IF EXISTS schema_migration_no_update;
                  DELETE FROM schema_migration
                  WHERE version = (SELECT max(version) FROM schema_migration);",
             )

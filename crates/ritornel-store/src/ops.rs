@@ -44,6 +44,38 @@ pub struct TableManifest {
     pub path_redacted_columns: &'static [&'static str],
 }
 
+/// Static role classification for a `library.db` table from `schema/tables.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryTableRole {
+    /// Append-only durable table with `_no_update` and `_no_delete` triggers.
+    DurableImmutable,
+    /// Mutable durable table backed up with the library.
+    DurableMutable,
+    /// Rebuildable catalog projection table writable by the catalog projector.
+    DerivedCatalog,
+    /// Rebuildable history projection table writable by the history projector.
+    DerivedHistory,
+}
+
+#[cfg(test)]
+impl LibraryTableRole {
+    /// Whether this table holds durable data (blocked to catalog projection SQL).
+    pub const fn is_durable(self) -> bool {
+        matches!(self, Self::DurableImmutable | Self::DurableMutable)
+    }
+}
+
+/// Static schema classification for a `library.db` table from `schema/tables.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LibraryTableManifest {
+    /// SQLite table name.
+    pub name: &'static str,
+    /// Durability and projector ownership role.
+    pub role: LibraryTableRole,
+    /// Inspection layer reported by `inspect.db` / `inspect.table`.
+    pub layer: TableLayer,
+}
+
 include!(concat!(env!("OUT_DIR"), "/tables_manifest.rs"));
 
 /// Looks up a `server.db` table in the compiled manifest.
@@ -52,6 +84,14 @@ pub fn server_table(name: &str) -> Option<&'static TableManifest> {
         .binary_search_by_key(&name, |entry| entry.name)
         .ok()
         .and_then(|idx| SERVER_TABLES.get(idx))
+}
+
+/// Looks up a `library.db` table in the compiled manifest.
+pub fn library_table(name: &str) -> Option<&'static LibraryTableManifest> {
+    LIBRARY_TABLES
+        .binary_search_by_key(&name, |entry| entry.name)
+        .ok()
+        .and_then(|idx| LIBRARY_TABLES.get(idx))
 }
 
 /// Maximum text cell length returned by `ops.table` before truncation.
@@ -747,73 +787,7 @@ fn library_browsable(name: &str) -> bool {
 
 /// Which layer a `library.db` table belongs to, for `inspect.db` and `inspect.table`.
 fn library_table_layer(name: &str) -> TableLayer {
-    match name {
-        "source_item"
-        | "source_item_revision"
-        | "audio_asset"
-        | "picture"
-        | "revision_picture"
-        | "sidecar"
-        | "sidecar_revision"
-        | "lookup_response"
-        | "history_observation"
-        | "observation_listen"
-        | "observation_import"
-        | "observation_import_stream"
-        | "import_run"
-        | "import_run_event"
-        | "import_run_stream"
-        | "stream_device"
-        | "history_ingest_conflict"
-        | "device_log_read"
-        | "device_log_segment"
-        | "observation_device_log"
-        | "device_counter_read"
-        | "device_counter_snapshot"
-        | "observation_device_counter"
-        | "sync_object"
-        | "sync_run"
-        | "sync_action" => TableLayer::Evidence,
-        "entity"
-        | "entity_origin_memory"
-        | "entity_emptied_memory"
-        | "curation_decision"
-        | "identity_decision"
-        | "assignment"
-        | "listener_rating"
-        | "observation_correction"
-        | "correction_target"
-        | "correction_recording"
-        | "listener_zone_period"
-        | "artist"
-        | "artist_credit"
-        | "artist_credit_name"
-        | "recording"
-        | "release_group"
-        | "release"
-        | "track_appearance"
-        | "picture_folder"
-        | "sync_target"
-        | "sync_rule"
-        | "device_skip_choice" => TableLayer::Decision,
-        "schema_migration"
-        | "server"
-        | "library_meta"
-        | "library_revision"
-        | "library_command"
-        | "library_setting"
-        | "metadata_source"
-        | "library_root"
-        | "source_instance"
-        | "listener"
-        | "history_endpoint"
-        | "service_account"
-        | "history_cursor"
-        | "history_delivery"
-        | "sync_target_identity"
-        | "sync_target_epoch" => TableLayer::Bookkeeping,
-        _ => TableLayer::Rebuildable,
-    }
+    library_table(name).map_or(TableLayer::Rebuildable, |entry| entry.layer)
 }
 
 impl LibraryStore {

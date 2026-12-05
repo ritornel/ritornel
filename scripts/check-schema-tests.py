@@ -101,6 +101,11 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
         "CREATE TABLE session (id INTEGER PRIMARY KEY, label TEXT NOT NULL, secret_token_hash BLOB NOT NULL) STRICT;\n"
     )
     good_manifest = (
+        "[library.obs]\n"
+        'role = "durable_mutable"\n'
+        'layer = "evidence"\n'
+        "backup = true\n"
+        "replica = false\n\n"
         "[server.schema_migration]\n"
         'role = "durable_immutable"\n'
         'layer = "bookkeeping"\n'

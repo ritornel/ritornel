@@ -405,6 +405,7 @@ pub fn seed_showcase(
                     format: super::FORMATS.get(2).copied().unwrap_or(super::CD),
                     picture: None,
                     artist: &by.name,
+                    album_artist: None,
                     album: "",
                 },
             )?;

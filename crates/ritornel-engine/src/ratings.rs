@@ -125,6 +125,7 @@ impl LibraryStore {
         }
         let (actor, session) = request.actor();
         self.write(request, move |write| {
+            write.mark_non_catalog();
             let connection = write.connection();
             let found: Option<(i64, [u8; 16])> = connection
                 .query_row(
