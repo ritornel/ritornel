@@ -23,7 +23,7 @@ use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
 use crate::bar::{PlayerBar, ScrubBar, ScrubSlot, scrub_overlay};
 use crate::devices::{Devices, DevicesPage};
-use crate::frame::{self, Back};
+use crate::frame::{self, Back, Find, LeanBack, ToggleUpNext};
 use crate::frost;
 use crate::history::HistoryPage;
 use crate::link::Link;
@@ -347,32 +347,28 @@ impl Render for MainWindow {
             .key_context("Ritornel")
             .on_action(window.listener_for(&self.shell, |s, _: &Back, w, cx| s.back(w, cx)))
             // Disabled while Lean back is open or closing.
-            .on_action(window.listener_for(
-                &self.shell,
-                |s, _: &crate::frame::ToggleUpNext, _, cx| {
+            .on_action(
+                window.listener_for(&self.shell, |s, _: &ToggleUpNext, _, cx| {
                     if s.lean.is_none() {
                         s.toggle_card(None, cx);
                     }
-                },
-            ))
-            .on_action(
-                window.listener_for(&self.shell, |s, _: &crate::frame::Find, w, cx| {
-                    s.places.update(cx, |p, cx| p.close_picker(cx));
-                    s.clear_lean(w, cx);
-                    s.search.update(cx, |search, cx| search.find(w, cx));
                 }),
             )
+            .on_action(window.listener_for(&self.shell, |s, _: &Find, w, cx| {
+                s.places.update(cx, |p, cx| p.close_picker(cx));
+                s.clear_lean(w, cx);
+                s.search.update(cx, |search, cx| search.find(w, cx));
+            }))
             .on_action(
-                window.listener_for(&self.shell, |s, _: &crate::frame::LeanBack, w, cx| {
-                    s.places.update(cx, |p, cx| p.close_picker(cx));
-                    s.toggle_lean(w, cx);
-                }),
+                window.listener_for(&self.shell, |s, _: &LeanBack, w, cx| s.toggle_lean(w, cx)),
             )
             .relative()
             .size_full()
             .capture_any_mouse_down(
                 window.listener_for(&self.shell, |s, _, w, cx| s.clear_button_focus(w, cx)),
             )
+            // Keep this bubble-only so Lean back's keystroke interceptor stops
+            // stray keys before any descendant capture/bubble handler runs.
             .on_key_down(window.listener_for(&self.shell, Shell::window_key))
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
@@ -617,6 +613,7 @@ impl Shell {
 
     /// Opens Lean back while something is playing, or closes it.
     pub(crate) fn toggle_lean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.places.update(cx, |p, cx| p.close_picker(cx));
         if let Some((lean, _)) = &self.lean {
             if !lean.read(cx).leaving() {
                 lean.update(cx, |lean, cx| lean.close(cx));
@@ -626,6 +623,8 @@ impl Shell {
         if !self.player.read(cx).on() {
             return;
         }
+        self.search.update(cx, |s, cx| s.close(window, cx));
+        crate::drawn::dismiss(cx);
         let lean =
             cx.new(|cx| crate::lean::LeanBack::new(self.link.clone(), self.player.clone(), cx));
         let lean_focus = lean.read(cx).focus.clone();
@@ -2383,7 +2382,7 @@ impl Render for Shell {
             .children(flying)
             .children(card)
             .children(self.lean.as_ref().map(|(lean, _)| lean.clone()))
-            .children(toast)
+            .children(toast.map(|t| gpui::deferred(t).with_priority(3)))
             .children(crate::drawn::layer(window, cx))
     }
 }
@@ -3616,9 +3615,22 @@ mod scrub_isolation_tests {
             "Tab works immediately after focus-loss recovery"
         );
 
-        // B5: Opening Lean back moves focus into the dialog and traps Tab inside it.
+        // B5: Opening Lean back dismisses any open Search dropdown, moves focus
+        // into the dialog, and traps Tab inside it.
+        cx.dispatch_action(crate::frame::Find);
+        assert!(cx.refresh().is_ok());
+        cx.simulate_input("harbour");
+        cx.run_until_parked();
+        assert!(
+            shell.read_with(cx, |s, cx| s.search.read(cx).is_open()),
+            "typing in Search opens its dropdown before opening Lean back"
+        );
         cx.dispatch_action(crate::frame::LeanBack);
         assert!(cx.refresh().is_ok());
+        assert!(
+            !shell.read_with(cx, |s, cx| s.search.read(cx).is_open()),
+            "opening Lean back must dismiss open Search results"
+        );
         let lean_focus = shell.read_with(cx, |s, cx| {
             s.lean
                 .as_ref()

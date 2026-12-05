@@ -271,6 +271,11 @@ impl SearchBox {
         self.field.read(cx).focused(window)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.view.open
+    }
+
     /// ⌘F, from anywhere: to the field, with what is in it selected.
     pub(crate) fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.field

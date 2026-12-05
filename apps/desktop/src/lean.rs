@@ -1989,25 +1989,29 @@ impl Render for LeanBack {
             self.drift_tick = None;
         }
 
-        div()
-            .absolute()
-            .size_full()
-            .child(ritornel_ui::tab_group(
-                5,
-                div()
-                    .id("lean")
-                    .track_focus(&self.focus)
-                    .role(gpui::Role::Dialog)
-                    .aria_label("Lean back")
-                    .absolute()
-                    .size_full()
-                    .occlude()
-                    .overflow_hidden()
-                    .bg(bg)
-                    .opacity(opacity)
-                    .children(layers),
-            ))
-            .children(flying)
+        // Deferred above priority-1 popovers (Search, picker, Devices cards, menus).
+        gpui::deferred(
+            div()
+                .absolute()
+                .size_full()
+                .child(ritornel_ui::tab_group(
+                    5,
+                    div()
+                        .id("lean")
+                        .track_focus(&self.focus)
+                        .role(gpui::Role::Dialog)
+                        .aria_label("Lean back")
+                        .absolute()
+                        .size_full()
+                        .occlude()
+                        .overflow_hidden()
+                        .bg(bg)
+                        .opacity(opacity)
+                        .children(layers),
+                ))
+                .children(flying),
+        )
+        .with_priority(2)
     }
 }
 
