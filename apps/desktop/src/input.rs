@@ -129,6 +129,7 @@ pub(crate) struct Field {
     focus: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    pub(crate) aria_label: SharedString,
     selected: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
@@ -147,10 +148,12 @@ impl Focusable for Field {
 
 impl Field {
     pub(crate) fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let placeholder = placeholder.into();
         Self {
             focus: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
-            placeholder: placeholder.into(),
+            aria_label: placeholder.clone(),
+            placeholder,
             selected: 0..0,
             reversed: false,
             marked: None,
@@ -850,6 +853,7 @@ impl Render for Field {
         div()
             .id("field")
             .role(gpui::Role::TextInput)
+            .aria_label(self.aria_label.clone())
             .aria_placeholder(self.placeholder.clone())
             .aria_value(self.content.clone())
             .flex()

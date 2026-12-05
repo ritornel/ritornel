@@ -219,7 +219,7 @@ pub(crate) fn toggle(
         .rounded(px(6.))
         .role(A11yRole::Switch)
         .aria_label(label.clone())
-        .aria_toggled(ritornel_ui::toggled(on))
+        .aria_toggled(on.into())
         .when(!enabled, |toggle| toggle.opacity(theme::DISABLED))
         .when(enabled, |toggle| {
             toggle
@@ -438,7 +438,7 @@ mod tests {
                     .track_focus(&self.focus)
                     .size_full()
                     .on_key_down(|event: &KeyDownEvent, window, cx| {
-                        if ritornel_ui::handle_tab_navigation(event, window, cx) {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
                             cx.stop_propagation();
                         }
                     })
@@ -457,8 +457,9 @@ mod tests {
                         "Volume",
                         ritornel_ui::Slider {
                             value: self.slider.get(),
-                            range: (0., 100.),
-                            step: (5., 20.),
+                            range: 0.0..=100.,
+                            step: 5.,
+                            big_step: 20.,
                             enabled: true,
                         },
                         theme::focus_ring(),

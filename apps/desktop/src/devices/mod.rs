@@ -252,6 +252,13 @@ impl DevicesPage {
         self.found = rules::Found::default();
         let text = text.into();
         self.field.update(cx, |field, cx| {
+            field.aria_label = match typing {
+                Typing::Name => "Device name",
+                Typing::Reserve => "Reserved space",
+                Typing::Limit => "Space limit",
+                Typing::Find(_) => "Find artist, album, or track",
+            }
+            .into();
             field.fill(text, cx);
             field.focus_all(window, cx);
         });
@@ -578,22 +585,20 @@ impl DevicesPage {
         }
         let may_add = self.devices.read(cx).may_add();
         column.when(may_add, |column| {
-            column.child(
-                div().mt(px(8.)).pl(px(6.)).child(
-                    icon_button("add-device", "plus")
-                        .aria_label("Add device")
-                        .on_click(cx.listener(|page, event: &ClickEvent, window, cx| {
-                            let entries = page.add_entries(cx);
-                            crate::menu::popup(
-                                "add-device".to_owned(),
-                                entries,
-                                event.position(),
-                                window,
-                                cx,
-                            );
-                        })),
-                ),
-            )
+            column.child(div().mt(px(8.)).pl(px(6.)).child(
+                icon_button("add-device", "plus", "Add device").on_click(cx.listener(
+                    |page, event: &ClickEvent, window, cx| {
+                        let entries = page.add_entries(cx);
+                        crate::menu::popup(
+                            "add-device".to_owned(),
+                            entries,
+                            event.position(),
+                            window,
+                            cx,
+                        );
+                    },
+                )),
+            ))
         })
     }
 
@@ -645,7 +650,10 @@ impl DevicesPage {
                     .active(theme::pressed)
             })
             .when(quiet, |tab| tab.text_color(theme::dim()))
-            .keyboard_option(name.clone(), chosen, theme::focus_ring())
+            .keyboard_focus(theme::focus_ring())
+            .role(A11yRole::ListBoxOption)
+            .aria_label(name.clone())
+            .aria_selected(chosen)
             .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
                 if let Some(next) = step_focus(&event.keystroke, at, ids.len(), false, window, cx)
                     && let Some(&target) = ids.get(next)
@@ -749,8 +757,7 @@ impl DevicesPage {
                     page.devices.update(cx, |devices, cx| devices.eject(cx));
                 }))
         });
-        let more = icon_button("device-more", "dots")
-            .aria_label("Device actions")
+        let more = icon_button("device-more", "dots", "Device actions")
             .size(36.)
             .on_click(cx.listener(|page, event: &ClickEvent, window, cx| {
                 let entries = page.device_entries(cx);
@@ -777,8 +784,7 @@ impl DevicesPage {
             other => other,
         };
         let aside = words::away(device, &state, clock);
-        let about = icon_button("device-about", "info")
-            .aria_label("Device details")
+        let about = icon_button("device-about", "info", "Device details")
             .size(24.)
             .lit(card == Some(Card::About))
             .on_click(cx.listener(|page, _, _, cx| page.toggle_card(Card::About, cx)));
@@ -1123,13 +1129,10 @@ impl DevicesPage {
                     .rounded(px(8.))
                     .border_1()
                     .cursor_pointer()
-                    .keyboard_option(said, on, theme::focus_ring())
-                    .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
-                        if ritornel_ui::is_activate_key(&event.keystroke) {
-                            page.choose_drawing(key, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
+                    .role(A11yRole::ListBoxOption)
+                    .aria_label(said)
+                    .aria_selected(on)
+                    .when(marked == Some(key), |cell| cell.aria_active_descendant())
                     .when(on, |cell| cell.bg(theme::lit()).border_color(lit_edge()))
                     .when(!on, |cell| {
                         cell.border_color(gpui::transparent_black())
@@ -1929,9 +1932,8 @@ impl Render for DevicesPage {
                 )
         });
         let page = div()
-            .tab_group()
-            .tab_index(2)
-            .tab_stop(false)
+            .id("device-page")
+            .tab_section(2)
             .absolute()
             .left(px(gutter + aside))
             .top_0()

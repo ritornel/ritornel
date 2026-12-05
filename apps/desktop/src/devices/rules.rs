@@ -473,9 +473,10 @@ impl DevicesPage {
                 Some((at, _)) if up => ("up", at > 0),
                 Some((at, all)) => ("down", at + 1 < all),
             };
+            let label = if up { "Move rule up" } else { "Move rule down" };
+            let key: SharedString = format!("{name}-{id}").into();
             Some(
-                icon_button(SharedString::from(format!("{name}-{id}")), name)
-                    .aria_label(if up { "Move rule up" } else { "Move rule down" })
+                icon_button(key, name, label)
                     .enabled(may_change && can)
                     .on_click(cx.listener(move |page, _, _, cx| {
                         page.devices.update(cx, |devices, cx| {
@@ -485,8 +486,8 @@ impl DevicesPage {
             )
         };
         let kept = spec.clone();
-        let dots = icon_button(SharedString::from(format!("more-{id}")), "dots")
-            .aria_label("Rule actions")
+        let more_id: SharedString = format!("more-{id}").into();
+        let dots = icon_button(more_id, "dots", "Rule actions")
             .enabled(may_change)
             .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
                 let entries = page.row_entries(&kept);
@@ -706,7 +707,7 @@ impl DevicesPage {
                 .h(px(32.))
                 .px(px(10.))
                 .rounded(px(7.))
-                .keyboard_option(hit.name.clone(), false, theme::focus_ring())
+                .keyboard_button(hit.name.clone(), theme::focus_ring())
                 .hover(theme::hovered)
                 .active(theme::pressed)
                 .on_click(cx.listener(move |page, _, _, cx| page.add_hit(&kept, role, cx)))
@@ -742,8 +743,7 @@ impl DevicesPage {
                         .gap(px(6.))
                         .child(field.flex_1())
                         .child(
-                            icon_button("find-close", "close")
-                                .aria_label("Close search")
+                            icon_button("find-close", "close", "Close search")
                                 .on_click(cx.listener(|page, _, _, cx| page.stop_typing(cx))),
                         ),
                 )

@@ -305,7 +305,7 @@ pub(crate) fn switch_row(
         row.relative().child(
             row_overlay(id, on_click)
                 .role(gpui::Role::Switch)
-                .aria_toggled(ritornel_ui::toggled(on)),
+                .aria_toggled(on.into()),
         )
     } else {
         row
@@ -510,11 +510,10 @@ pub(crate) fn edit(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let label = if glyph == "+" { "Add" } else { "Remove" };
     let base = div()
         .id(id)
         .role(gpui::Role::Button)
-        .aria_label(label)
+        .aria_label(if glyph == "+" { "Add" } else { "Remove" })
         .w(px(24.))
         .h(px(20.))
         .rounded(px(4.))

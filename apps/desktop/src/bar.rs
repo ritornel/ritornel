@@ -108,9 +108,8 @@ pub(crate) fn scrub_overlay(scrub: Entity<ScrubBar>, slot: ScrubSlot) -> impl In
             );
             let size = gpui::size(bounds.size.width, px(PLAYER_BAR));
             let mut element = div()
-                .tab_group()
-                .tab_index(4)
-                .tab_stop(false)
+                .id("scrub-bar")
+                .tab_section(4)
                 .w(bounds.size.width)
                 .h(px(PLAYER_BAR))
                 .border_t_1()
@@ -118,6 +117,8 @@ pub(crate) fn scrub_overlay(scrub: Entity<ScrubBar>, slot: ScrubSlot) -> impl In
                 .items_center()
                 .child(
                     div()
+                        .id("scrub-slot")
+                        .tab_section(2)
                         .w_full()
                         .flex()
                         .flex_col()
@@ -256,6 +257,7 @@ impl Render for ScrubBar {
         let this = cx.entity().downgrade();
         let held = self.held.is_some();
         let bar_color = if held { theme::acc() } else { theme::ink() };
+        let seek_player = self.player.clone();
         let seek = div()
             .id("seek")
             .debug_selector(|| "bar-seek".into())
@@ -268,17 +270,15 @@ impl Render for ScrubBar {
                 "Playback position",
                 ritornel_ui::Slider {
                     value: shown_ms as f64,
-                    range: (0., duration as f64),
-                    step: (5_000., 30_000.),
+                    range: 0.0..=duration as f64,
+                    step: 5_000.,
+                    big_step: 30_000.,
                     enabled: live && entry.is_some(),
                 },
                 theme::focus_ring(),
-                {
-                    let player = self.player.clone();
-                    move |target, _, cx| {
-                        if let Some(entry) = entry {
-                            player.update(cx, |p, cx| p.seek(entry, target.round() as u64, cx));
-                        }
+                move |target, _, cx| {
+                    if let Some(entry) = entry {
+                        seek_player.update(cx, |p, cx| p.seek(entry, target.round() as u64, cx));
                     }
                 },
             )
@@ -869,7 +869,9 @@ impl Render for PlayerBar {
                     .child(
                         div()
                             .id("bar-cover")
-                            .size(px(50.))
+                            .p(px(2.))
+                            .m(px(-2.))
+                            .size(px(54.))
                             .flex_none()
                             .flex()
                             .items_center()
@@ -878,7 +880,7 @@ impl Render for PlayerBar {
                             .when(self.cover_away, |button| button.invisible())
                             .when_some(opens, |button, row| {
                                 button
-                                    .rounded(px(6.))
+                                    .rounded(px(8.))
                                     .keyboard_button("Open album", theme::focus_ring())
                                     .active(theme::pressed)
                                     .on_click(cx.listener(move |_, _, _, cx| {
@@ -942,7 +944,8 @@ impl Render for PlayerBar {
         };
 
         // Pointed at, a control that works turns to the ink.
-        let toggle = |id: &'static str, name: &'static str, label: &'static str, lit: bool| {
+        let ring = theme::focus_ring();
+        let toggle = |id: &'static str, label: &'static str, lit: bool| {
             div()
                 .id(id)
                 .group(id)
@@ -955,8 +958,9 @@ impl Render for PlayerBar {
                 .items_center()
                 .justify_center()
                 .when(lit, |button| button.bg(theme::lit()))
+                .when(on, |b| b.keyboard_focus(ring).active(theme::pressed))
                 .child(
-                    icon(name, 16., if lit { theme::acc() } else { theme::faint() })
+                    icon(id, 16., if lit { theme::acc() } else { theme::faint() })
                         .when(on, |icon| icon.group_hover(id, theme::hovered_ink)),
                 )
         };
@@ -967,15 +971,15 @@ impl Render for PlayerBar {
                 player.update(cx, doing);
             }
         };
-        let mut shuffle_button = toggle("shuffle", "shuffle", "Shuffle", shuffle)
-            .aria_toggled(ritornel_ui::toggled(shuffle));
+        let mut shuffle_button = toggle("shuffle", "Shuffle", shuffle).aria_toggled(shuffle.into());
         let repeat_label = match repeat {
             Repeat::Off => "Repeat off",
             Repeat::All => "Repeat all",
             Repeat::One => "Repeat one",
         };
-        let mut repeat_button = toggle("repeat", "repeat", repeat_label, repeat != Repeat::Off)
-            .when(repeat == Repeat::One, |button| {
+        let mut repeat_button = toggle("repeat", repeat_label, repeat != Repeat::Off).when(
+            repeat == Repeat::One,
+            |button| {
                 button.child(
                     div()
                         .absolute()
@@ -987,10 +991,11 @@ impl Render for PlayerBar {
                         .text_color(theme::acc())
                         .child("1"),
                 )
-            });
+            },
+        );
         // Already in the ink, a step lightens under the pointer like Play
         // (no hover pill), keeping a 28-pt hit target without changing row spacing.
-        let step = |id: &'static str, name: &'static str, label: &'static str| {
+        let step = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
                 .rounded(px(8.))
@@ -1001,10 +1006,10 @@ impl Render for PlayerBar {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(name, 17., theme::ink()))
+                .child(icon(id, 17., theme::ink()))
         };
-        let mut previous = step("previous", "previous", "Previous track");
-        let mut next = step("next", "next", "Next track");
+        let mut previous = step("previous", "Previous track");
+        let mut next = step("next", "Next track");
         let mut play = div()
             .id("play")
             .role(gpui::Role::Button)
@@ -1021,28 +1026,20 @@ impl Render for PlayerBar {
                 theme::bg(),
             ));
         if on {
-            let ring = theme::focus_ring();
-            let press = |btn: gpui::Stateful<gpui::Div>,
-                         doing: fn(&mut Player, &mut Context<Player>)| {
-                btn.keyboard_focus(ring)
+            let live = |b: gpui::Stateful<gpui::Div>, f: fn(&mut Player, &mut Context<Player>)| {
+                b.keyboard_focus(ring)
                     .hover(theme::hovered_solid)
                     .active(theme::pressed)
-                    .on_click(act(doing))
+                    .on_click(act(f))
             };
-            shuffle_button = shuffle_button
-                .keyboard_focus(ring)
-                .active(theme::pressed)
-                .on_click(act(|player, cx| {
-                    let shuffle = player.state.as_ref().is_some_and(|state| state.shuffle);
-                    player.set_shuffle(!shuffle, cx);
-                }));
-            repeat_button = repeat_button
-                .keyboard_focus(ring)
-                .active(theme::pressed)
-                .on_click(act(|player, cx| player.cycle_repeat(cx)));
-            previous = press(previous, |p, cx| p.skip(SkipDirection::Previous, cx));
-            next = press(next, |p, cx| p.skip(SkipDirection::Next, cx));
-            play = press(play, Player::toggle);
+            shuffle_button = shuffle_button.on_click(act(|player, cx| {
+                let shuffle = player.state.as_ref().is_some_and(|state| state.shuffle);
+                player.set_shuffle(!shuffle, cx);
+            }));
+            repeat_button = repeat_button.on_click(act(|player, cx| player.cycle_repeat(cx)));
+            previous = live(previous, |p, cx| p.skip(SkipDirection::Previous, cx));
+            next = live(next, |p, cx| p.skip(SkipDirection::Next, cx));
+            play = live(play, Player::toggle);
         }
 
         let scrub_row = match &self.scrub_slot {
@@ -1076,17 +1073,16 @@ impl Render for PlayerBar {
         let lean_back = div()
             .id("lean-back")
             .group("lean-back")
+            .role(gpui::Role::Button)
+            .aria_label("Lean back")
             .size(px(32.))
             .rounded(px(8.))
             .flex()
             .items_center()
             .justify_center()
-            .role(gpui::Role::Button)
-            .aria_label("Lean back")
             .when(!on, |button| button.opacity(theme::DISABLED))
-            .when(on, |button| {
-                button
-                    .keyboard_focus(theme::focus_ring())
+            .when(on, |b| {
+                b.keyboard_focus(ring)
                     .active(theme::pressed)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(BarEvent::LeanBack)))
             })
@@ -1128,6 +1124,8 @@ impl Render for PlayerBar {
             // stays in the middle.
             .child(
                 div()
+                    .id("bar-transport")
+                    .tab_section(1)
                     .debug_selector(|| "bar-transport".into())
                     .w(px(TRANSPORT))
                     .flex()
@@ -1150,6 +1148,8 @@ impl Render for PlayerBar {
             )
             .child(
                 div()
+                    .id("bar-side")
+                    .tab_section(3)
                     .debug_selector(|| "bar-side".into())
                     .flex_1()
                     .min_w(px(SIDE))

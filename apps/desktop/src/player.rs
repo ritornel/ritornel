@@ -1476,6 +1476,8 @@ impl Player {
 
     /// A click on star `star` of `recording`, whose stars the server last
     /// said were `said`: that many, or none when it has exactly that many.
+    /// Passing `0` (from the keyboard rating slider) clears an existing rating
+    /// without writing when none is set.
     pub(crate) fn click_star(
         &mut self,
         recording: Id,
@@ -1484,8 +1486,14 @@ impl Player {
         star: u32,
         cx: &mut Context<Self>,
     ) {
-        let to = clicked(star, self.own(recording, said, row_revision));
-        self.rate(recording, to, cx);
+        let own = self.own(recording, said, row_revision);
+        if star == 0 {
+            if own.is_some() {
+                self.rate(recording, None, cx);
+            }
+            return;
+        }
+        self.rate(recording, clicked(star, own), cx);
     }
 
     /// Sets a recording's stars, or takes them away with `None`.
@@ -2339,5 +2347,126 @@ mod tests {
             assert_eq!(call(code, None), Some(Mark::here(Status::Fail)));
         }
         assert_eq!(call(ErrorCode::Conflict, None), None);
+    }
+
+    #[gpui::test]
+    fn keyboard_rating_slider_clears_without_writing_loved_unrated_track(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
+            Keystroke, ParentElement, PlatformInput, Render, Styled, VisualContext, Window, div,
+            px, size,
+        };
+
+        cx.executor().allow_parking();
+        let _runtime = crate::net::rt().enter();
+        let (send, mut calls) = mpsc::channel::<String>(8);
+        let (_answers, receive) = mpsc::channel::<String>(8);
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let net = Arc::new(Net::satellite(client, true));
+        let link = cx.update(crate::link::unlinked);
+        let notices = gpui::AppContext::new(cx, |_| Notices::default());
+        let player = gpui::AppContext::new(cx, |cx| Player::new(&link, notices, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(net)));
+
+        let rec = Id::from_bytes([42; 16]);
+        struct Host {
+            focus: FocusHandle,
+            player: Entity<Player>,
+            rec: Id,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let own = self.player.read(cx).own(self.rec, None, None);
+                let shown = stars_of(own, true); // loved with no explicit rating => 5
+                let rec = self.rec;
+                div()
+                    .id("rating-host")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(crate::marks::stars(
+                        "loved".into(),
+                        shown,
+                        None,
+                        true,
+                        14.,
+                        cx,
+                        |_, _, _, _| {},
+                        move |host: &mut Self, star, cx| {
+                            host.player
+                                .update(cx, |p, cx| p.click_star(rec, None, None, star, cx));
+                        },
+                    ))
+            }
+        }
+
+        let (_host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Host {
+                focus,
+                player: player.clone(),
+                rec,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(300.), px(100.)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+        };
+
+        let recv_rpc = |calls: &mut mpsc::Receiver<String>| {
+            crate::net::rt()
+                .block_on(tokio::time::timeout(Duration::from_secs(2), calls.recv()))
+                .unwrap_or_else(|_| unreachable!("timed out waiting for RatingsSet RPC"))
+                .unwrap_or_else(|| unreachable!("RPC channel closed"))
+        };
+
+        // Focus the Rating slider on a loved, unrated track (shown == 5).
+        press(cx, "tab");
+        // Pressing Home (0) must NOT write a 100 rating; no RPC should be sent.
+        press(cx, "home");
+        assert_eq!(
+            player.read_with(cx, |p, _| p.ratings_version()),
+            0,
+            "Home on loved unrated track must not write a rating"
+        );
+        assert!(calls.try_recv().is_err());
+
+        // Pressing Left drops from 5 -> 4, writing rating = 80.
+        press(cx, "left");
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec, None, None)),
+            Some(80)
+        );
+        let set_rpc = recv_rpc(&mut calls);
+        assert!(set_rpc.contains("\"rating\":80"), "got {set_rpc}");
+
+        // Now that an explicit rating exists (80), Home clears it explicitly (null).
+        press(cx, "home");
+        assert_eq!(player.read_with(cx, |p, _| p.own(rec, None, None)), None);
+        let clear_rpc = recv_rpc(&mut calls);
+        assert!(clear_rpc.contains("\"rating\":null"), "got {clear_rpc}");
     }
 }

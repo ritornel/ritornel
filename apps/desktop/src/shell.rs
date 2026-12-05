@@ -18,6 +18,7 @@ use gpui::{
     IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString, Styled,
     StyledImage, Subscription, Window, div, img, linear_color_stop, linear_gradient, px,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
@@ -340,20 +341,15 @@ impl Render for MainWindow {
         crate::script::frame();
         crate::covers::flush_dropped(window, cx);
         let full = gpui::StyleRefinement::default().size_full();
-        let shell = self.shell.clone();
+        let (shell, click_shell) = (self.shell.clone(), self.shell.clone());
         div()
             .relative()
             .size_full()
+            .capture_any_mouse_down(move |_, window, cx| {
+                click_shell.update(cx, |s, cx| s.clear_button_focus(window, cx));
+            })
             .on_key_down(move |event, window, cx| {
-                if ritornel_ui::handle_tab_navigation(event, window, cx) {
-                    cx.stop_propagation();
-                } else if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
-                    let root = shell.read(cx).focus.clone();
-                    if window.focused(cx).is_some_and(|f| f != root) {
-                        window.focus(&root, cx);
-                        cx.stop_propagation();
-                    }
-                }
+                shell.update(cx, |s, cx| s.window_key(event, window, cx));
             })
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
@@ -406,6 +402,7 @@ impl Shell {
         );
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        ritornel_ui::restore_focus_on_loss(window, cx);
         // Search gives the keys back to the shell, whose keys are the
         // window's shortcuts.
         let search = cx.new(|cx| SearchBox::new(link.clone(), focus.clone(), window, cx));
@@ -467,6 +464,51 @@ impl Shell {
         self.lean.is_some() || self.carry.is_some()
     }
 
+    fn root_focus(&self, cx: &gpui::App) -> FocusHandle {
+        self.lean
+            .as_ref()
+            .map_or_else(|| self.focus.clone(), |(l, _)| l.read(cx).focus.clone())
+    }
+
+    fn in_text_field(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.search.read(cx).focused(window, cx)
+            || matches!(self.pages.current(), Page::Devices(d) if d.read(cx).typing(window, cx))
+    }
+
+    fn window_key(&self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone());
+        if ritornel_ui::handle_tab_navigation(event, scope.as_ref(), window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let keys = &event.keystroke;
+        if !keys.modifiers.modified() && keys.key == "escape" {
+            let root = self.root_focus(cx);
+            if window.focused(cx).is_some_and(|f| f != root) {
+                window.focus(&root, cx);
+                cx.stop_propagation();
+            }
+        } else if keys.modifiers == crate::platform::KEYS.skip && !self.in_text_field(window, cx) {
+            let dir = match keys.key.as_str() {
+                "left" => SkipDirection::Previous,
+                "right" => SkipDirection::Next,
+                _ => return,
+            };
+            self.player.update(cx, |p, cx| p.skip(dir, cx));
+            cx.stop_propagation();
+        }
+    }
+
+    fn clear_button_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root_focus(cx);
+        if window.focused(cx).is_some_and(|f| f != root)
+            && crate::drawn::layer(window, cx).is_none()
+            && !self.in_text_field(window, cx)
+        {
+            window.focus(&root, cx);
+        }
+    }
+
     /// Opens Lean back while something is playing, or closes it.
     pub(crate) fn toggle_lean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((lean, _)) = &self.lean {
@@ -478,10 +520,11 @@ impl Shell {
         if !self.player.read(cx).on() {
             return;
         }
-        // Nothing keeps the key focus that opened it: space plays and pauses.
-        window.focus(&self.focus, cx);
         let lean =
             cx.new(|cx| crate::lean::LeanBack::new(self.link.clone(), self.player.clone(), cx));
+        // Move keyboard focus into the Lean back dialog root so Tab stays
+        // trapped inside it while Space still plays and pauses.
+        window.focus(&lean.read(cx).focus.clone(), cx);
         let heard = cx.subscribe(&lean, |shell: &mut Self, _, event, cx| match event {
             crate::lean::LeanEvent::BarCover(away) => {
                 let away = *away;
@@ -2179,14 +2222,8 @@ impl Render for Shell {
             // the arrows, Return and Esc.
             .on_key_down(
                 cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
-                    // Typing in the search field is the field's.
-                    if shell.search.read(cx).focused(window, cx) {
-                        return;
-                    }
-                    // As is typing in a field of a device's page.
-                    if let Page::Devices(devices) = shell.pages.current()
-                        && devices.read(cx).typing(window, cx)
-                    {
+                    // Typing in Search or a Devices field belongs to the field.
+                    if shell.in_text_field(window, cx) {
                         return;
                     }
                     // The picker's keys while it is open, and ⌥↑ and ⌥↓
@@ -2220,31 +2257,24 @@ impl Render for Shell {
                             return;
                         }
                     }
-                    // The keys of a device's card of drawings while it is
-                    // open, before Space plays and Esc puts Up next away.
-                    if shell.lean.is_none()
-                        && let Page::Devices(devices) = shell.pages.current()
-                        && devices.update(cx, |devices, cx| devices.key(&event.keystroke, cx))
-                    {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    let at_root = window.focused(cx).is_none_or(|f| f == shell.focus);
-                    if shell.lean.is_none() && at_root {
-                        let scroll = match shell.pages.current() {
-                            Page::Album { album, .. } => Some(album.read(cx).scroll.clone()),
-                            Page::Artist { artist, .. } => Some(artist.read(cx).scroll.clone()),
-                            Page::History(history) => Some(history.read(cx).scroll.clone()),
-                            _ => None,
-                        };
-                        let handled = if matches!(shell.pages.current(), Page::Library) {
-                            shell
-                                .wall
-                                .update(cx, |wall, cx| wall.key(event, window, cx))
-                        } else {
-                            scroll.is_some_and(|s| {
-                                s.update(cx, |s, cx| s.scroll_key(&event.keystroke, cx))
-                            })
+                    let at_root = window.focused(cx).is_none_or(|f| f == shell.root_focus(cx));
+                    if shell.lean.is_none() {
+                        let handled = match shell.pages.current() {
+                            Page::Devices(d) => d.update(cx, |d, cx| d.key(keys, cx)),
+                            Page::Library if at_root => {
+                                shell.wall.update(cx, |w, cx| w.key(event, window, cx))
+                            }
+                            _ if at_root || !shell.player.read(cx).open => {
+                                match shell.pages.current() {
+                                    Page::Album { album, .. } => Some(&album.read(cx).scroll),
+                                    Page::Artist { artist, .. } => Some(&artist.read(cx).scroll),
+                                    Page::History(history) => Some(&history.read(cx).scroll),
+                                    _ => None,
+                                }
+                                .cloned()
+                                .is_some_and(|s| s.update(cx, |s, cx| s.scroll_key(keys, cx)))
+                            }
+                            _ => false,
                         };
                         if handled {
                             cx.stop_propagation();
@@ -2252,31 +2282,21 @@ impl Render for Shell {
                         }
                     }
                     // Space plays or pauses (only when no child control owns
-                    // focus), and ⌥← and ⌥→ skip tracks. Esc puts Up next away,
-                    // or returns focus from a child control to the shell.
-                    let keys = &event.keystroke;
-                    let mods = keys.modifiers;
+                    // focus); Esc puts the letter index or Up next away.
                     let bare = !mods.platform && !mods.control && !mods.function;
-                    if keys.key == "escape" && bare && !mods.alt && shell.player.read(cx).open {
-                        shell.toggle_card(Some(false), cx);
-                        cx.stop_propagation();
-                        return;
+                    if keys.key == "escape" && bare && !mods.alt {
+                        let closed = shell.wall.update(cx, |w, cx| w.close_index(cx))
+                            || (shell.player.read(cx).open && {
+                                shell.toggle_card(Some(false), cx);
+                                true
+                            });
+                        if closed {
+                            cx.stop_propagation();
+                            return;
+                        }
                     }
-                    let action = match keys.key.as_str() {
-                        "space" if at_root && bare && !mods.alt && !mods.shift => Some(None),
-                        "left" if mods == crate::platform::KEYS.skip => {
-                            Some(Some(SkipDirection::Previous))
-                        }
-                        "right" if mods == crate::platform::KEYS.skip => {
-                            Some(Some(SkipDirection::Next))
-                        }
-                        _ => None,
-                    };
-                    if let Some(skip) = action {
-                        shell.player.update(cx, |player, cx| match skip {
-                            None => player.toggle(cx),
-                            Some(direction) => player.skip(direction, cx),
-                        });
+                    if keys.key == "space" && at_root && bare && !mods.alt && !mods.shift {
+                        shell.player.update(cx, Player::toggle);
                         cx.stop_propagation();
                     }
                 }),
@@ -2325,11 +2345,10 @@ impl Render for Shell {
                     ))
                     .child(
                         div()
+                            .id("page-content")
+                            .tab_section(2)
                             .flex_1()
                             .min_h_0()
-                            .tab_group()
-                            .tab_index(2)
-                            .tab_stop(false)
                             .child(content),
                     )
                     .child(self.bar.clone()),
@@ -3428,6 +3447,90 @@ mod scrub_isolation_tests {
             "Find action focuses Search field"
         );
         press(cx, "escape");
-        assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(root));
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone())
+        );
+
+        // B1: Clicking a focusable button after keyboard traversal returns focus
+        // to shell.focus instead of leaving focus on a control.
+        press(cx, "tab");
+        assert_ne!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone())
+        );
+        let tab_bounds = cx
+            .debug_bounds("tab-Library")
+            .unwrap_or_else(|| unreachable!("tab-Library rendered"));
+        cx.simulate_click(tab_bounds.center(), gpui::Modifiers::none());
+        assert!(cx.refresh().is_ok());
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone()),
+            "pointer click on button must keep focus at shell root"
+        );
+
+        // B2: Opening Up next, tabbing to Close Up next and activating it with
+        // Enter unmounts the focused control; on_focus_lost restores shell.focus
+        // so keyboard traversal keeps working immediately.
+        cx.dispatch_action(crate::frame::ToggleUpNext);
+        assert!(cx.refresh().is_ok());
+        assert!(player.read_with(cx, |p, _| p.open));
+        let mut closed_via_key = false;
+        for _ in 0..16 {
+            press(cx, "tab");
+            if cx.update(|window, cx| window.focused(cx)) != Some(root.clone()) {
+                let was_open = player.read_with(cx, |p, _| p.open);
+                press(cx, "enter");
+                if was_open && !player.read_with(cx, |p, _| p.open) {
+                    closed_via_key = true;
+                    break;
+                }
+            }
+        }
+        assert!(closed_via_key, "Tab+Enter closed Up next via Close button");
+        // Finish Up next's slide-out animation so its Close button unmounts.
+        shell.update(cx, |s, cx| {
+            if let Some(card) = &mut s.card {
+                card.closing = Some(Instant::now() - Duration::from_secs(5));
+            }
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone()),
+            "closing Up next restores focus when focused Close button unmounts"
+        );
+        press(cx, "tab");
+        assert_ne!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone()),
+            "Tab works immediately after focus-loss recovery"
+        );
+
+        // B5: Opening Lean back moves focus into the dialog and traps Tab inside it.
+        cx.dispatch_action(crate::frame::LeanBack);
+        assert!(cx.refresh().is_ok());
+        let lean_focus = shell.read_with(cx, |s, cx| {
+            s.lean
+                .as_ref()
+                .map(|(l, _)| l.read(cx).focus.clone())
+                .unwrap_or_else(|| unreachable!("Lean back opened"))
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(lean_focus.clone()),
+            "opening Lean back moves focus into the dialog"
+        );
+        for _ in 0..8 {
+            press(cx, "tab");
+            assert!(
+                cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
+                "Tab must stay trapped inside Lean back while open"
+            );
+        }
+        press(cx, "escape");
+        assert!(cx.refresh().is_ok());
     }
 }

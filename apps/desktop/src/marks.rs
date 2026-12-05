@@ -121,9 +121,9 @@ fn said_after(mark: gpui::AnyElement, words: impl Into<SharedString>) -> Div {
 /// filled up to the one it is on. `hovered` is the star the pointer is on,
 /// which the view holding them keeps since a star's colour depends on its
 /// neighbour's hover. A click sets that many; whether it takes them away is
-/// the caller's to decide. The pointer coming onto a star and leaving it are
-/// told apart, since leaving one star for the next may be heard after coming
-/// onto it.
+/// the caller's to decide. Passing `0` from the keyboard slider clears an
+/// explicit rating. The pointer coming onto a star and leaving it are told
+/// apart, since leaving one star for the next may be heard after coming onto it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stars<V: 'static>(
     key: SharedString,
@@ -153,16 +153,16 @@ pub(crate) fn stars<V: 'static>(
             "Rating",
             ritornel_ui::Slider {
                 value: f64::from(shown),
-                range: (0., 5.),
-                step: (1., 1.),
+                range: 0.0..=5.,
+                step: 1.,
+                big_step: 1.,
                 enabled,
             },
             theme::focus_ring(),
             move |next, _, cx| {
                 let next = next.round() as u32;
-                let target = if next == 0 { shown } else { next };
-                if next != shown && target > 0 {
-                    let _ = entity.update(cx, |view, cx| set(view, target, cx));
+                if next != shown {
+                    let _ = entity.update(cx, |view, cx| set(view, next, cx));
                 }
             },
         );

@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Context, Corners, ElementId, Entity, Hitbox, HitboxBehavior,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, RenderOnce, Rgba, Role, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, canvas, div, fill,
-    point, px, size,
+    InteractiveElement, IntoElement, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, RenderOnce, Rgba, Role, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, canvas, div, fill, point,
+    prelude::FluentBuilder as _, px, size,
 };
 
 use crate::elastic::{Elastic, Wheel};
@@ -216,12 +216,9 @@ impl ScrollState {
     /// Handles unmodified keyboard scroll keys (`PageUp`, `PageDown`, `Home`,
     /// `End`, `Up`, `Down`). Returns `true` when the key was consumed.
     pub fn scroll_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
-        if keystroke.modifiers.modified() {
-            return false;
-        }
         let vp = self.metrics.viewport.get();
         let max = (self.metrics.height.get() - vp).max(0.);
-        if vp <= 0. || max <= OVERFLOW_EPSILON {
+        if keystroke.modifiers.modified() || vp <= 0. || max <= OVERFLOW_EPSILON {
             return false;
         }
         let page = (vp * 0.85).max(64.);
@@ -574,7 +571,6 @@ impl RenderOnce for ScrollView {
         };
 
         let (wheel_state, wheel_reader) = (self.state.clone(), self.wheel);
-        let key_state = self.state.clone();
         let (style, body_opacity) = (self.style, self.body_opacity);
         let bar_state = self.state.downgrade();
 
@@ -604,8 +600,11 @@ impl RenderOnce for ScrollView {
                 .size_full(),
             );
 
-        let mut root = div()
+        div()
             .id(self.id)
+            .when_some(self.aria_label, |root, label| {
+                root.role(Role::Region).aria_label(label)
+            })
             .relative()
             .size_full()
             .overflow_hidden()
@@ -613,18 +612,9 @@ impl RenderOnce for ScrollView {
                 let wheel = wheel_reader(event);
                 wheel_state.update(cx, |s, cx| s.wheel(wheel, cx));
             })
-            .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                if key_state.update(cx, |s, cx| s.scroll_key(&event.keystroke, cx)) {
-                    cx.stop_propagation();
-                }
-            })
             .child(page_area)
             .children(self.overlay)
-            .child(scrollbar);
-        if let Some(label) = self.aria_label {
-            root = root.role(Role::Region).aria_label(label);
-        }
-        root
+            .child(scrollbar)
     }
 }
 

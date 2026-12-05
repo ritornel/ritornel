@@ -906,7 +906,6 @@ impl Wall {
                 .iter()
                 .find(|(label, _)| *label == letter)
                 .map(|(_, start)| *start);
-            let label = format!("Jump to {letter}");
             let button = div()
                 .id(SharedString::from(format!("index-{letter}")))
                 .w(px(26.))
@@ -918,10 +917,10 @@ impl Wall {
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::dim())
-                .child(letter);
+                .child(letter.clone());
             match start {
                 Some(start) => button
-                    .keyboard_button(label, theme::focus_ring())
+                    .keyboard_button(format!("Jump to {letter}"), theme::focus_ring())
                     .hover(|style| theme::hovered_ink(theme::hovered(style)))
                     .active(theme::pressed)
                     .on_click(cx.listener(move |wall, _, _, cx| {
@@ -936,13 +935,6 @@ impl Wall {
             .id("index-panel")
             .role(gpui::Role::Dialog)
             .aria_label("Jump to letter")
-            .on_key_down(cx.listener(|wall, event: &gpui::KeyDownEvent, _, cx| {
-                if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
-                    wall.index_at = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }))
             .absolute()
             .left(at.x)
             .top(at.y)
@@ -959,6 +951,11 @@ impl Wall {
             .children(buttons)
             .into_any_element();
         vec![veil, panel]
+    }
+
+    /// Closes the A–Z letter jump panel when open. Returns whether it was open.
+    pub(crate) fn close_index(&mut self, cx: &mut Context<Self>) -> bool {
+        self.index_at.take().inspect(|_| cx.notify()).is_some()
     }
 
     /// A key pressed while the Library is on screen: letters and digits find

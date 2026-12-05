@@ -450,38 +450,28 @@ fn caption_buttons() -> impl IntoElement {
     div()
         .flex()
         .ml(px(8.))
-        .child(caption_button(
-            "minimize",
-            "\u{E921}",
-            WindowControlArea::Min,
-            TITLE_BAR,
-        ))
-        .child(caption_button(
-            "maximize",
-            "\u{E922}",
-            WindowControlArea::Max,
-            TITLE_BAR,
-        ))
+        .child(caption_button(WindowControlArea::Min, TITLE_BAR))
+        .child(caption_button(WindowControlArea::Max, TITLE_BAR))
         .child(close_button(TITLE_BAR))
 }
 
 /// A single close caption button for a non-resizable, non-minimizable
 /// window whose title bar is the app's (such as Settings on Windows).
 pub(crate) fn close_button(height: f32) -> impl IntoElement {
-    caption_button("close", "\u{E8BB}", WindowControlArea::Close, height)
+    caption_button(WindowControlArea::Close, height)
 }
 
-fn caption_button(
-    id: &'static str,
-    glyph: &'static str,
-    area: WindowControlArea,
-    height: f32,
-) -> impl IntoElement {
+fn caption_button(area: WindowControlArea, height: f32) -> impl IntoElement {
+    let (id, label, glyph) = match area {
+        WindowControlArea::Min => ("minimize", "Minimize", "\u{E921}"),
+        WindowControlArea::Max => ("maximize", "Maximize", "\u{E922}"),
+        _ => ("close", "Close", "\u{E8BB}"),
+    };
     let close = area == WindowControlArea::Close;
     div()
         .id(id)
         .role(A11yRole::Button)
-        .aria_label(id)
+        .aria_label(label)
         .window_control_area(area)
         // GPUI answers the system's hit test with the first area under
         // the pointer, outermost first: the bar's caption, unless each

@@ -434,6 +434,7 @@ pub(crate) enum LeanEvent {
 impl EventEmitter<LeanEvent> for LeanBack {}
 
 pub(crate) struct LeanBack {
+    pub(crate) focus: gpui::FocusHandle,
     player: Entity<Player>,
     net: Option<Arc<Net>>,
     stage: Stage,
@@ -542,6 +543,7 @@ impl LeanBack {
             Stage::Waiting { asked: now }
         };
         let mut lean = Self {
+            focus: cx.focus_handle(),
             player,
             net,
             stage,
@@ -1805,9 +1807,10 @@ impl Render for LeanBack {
                     player.update(cx, doing);
                 }
             };
-            let skip = |id: &'static str, name: &'static str| {
+            let skip = |id: &'static str, name: &'static str, label: &'static str| {
                 div()
                     .id(id)
+                    .keyboard_button(label, theme::focus_ring())
                     .size(px(36.))
                     .flex_none()
                     .rounded_full()
@@ -1873,11 +1876,8 @@ impl Render for LeanBack {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    skip("lean-previous", "previous")
-                        .keyboard_button("Previous track", theme::focus_ring())
-                        .on_click(act(|player, cx| {
-                            player.skip(SkipDirection::Previous, cx);
-                        })),
+                    skip("lean-previous", "previous", "Previous track")
+                        .on_click(act(|p, cx| p.skip(SkipDirection::Previous, cx))),
                 )
                 .child(
                     div()
@@ -1899,11 +1899,8 @@ impl Render for LeanBack {
                         .on_click(act(|player, cx| player.toggle(cx))),
                 )
                 .child(
-                    skip("lean-next", "next")
-                        .keyboard_button("Next track", theme::focus_ring())
-                        .on_click(act(|player, cx| {
-                            player.skip(SkipDirection::Next, cx);
-                        })),
+                    skip("lean-next", "next", "Next track")
+                        .on_click(act(|p, cx| p.skip(SkipDirection::Next, cx))),
                 )
                 .child(
                     div()
@@ -1987,6 +1984,7 @@ impl Render for LeanBack {
             .child(
                 div()
                     .id("lean")
+                    .track_focus(&self.focus)
                     .role(gpui::Role::Dialog)
                     .aria_label("Lean back")
                     .tab_section(5)

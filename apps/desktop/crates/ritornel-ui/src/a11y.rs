@@ -1,94 +1,110 @@
 //! Shared keyboard navigation, `focus_visible` ring styling, and native GPUI
 //! AccessKit accessibility helpers.
 
+use std::ops::RangeInclusive;
+
 use gpui::{
-    AccessibleAction, App, BoxShadow, Div, InteractiveElement, KeyDownEvent, Keystroke, Rgba, Role,
-    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Toggled, Window, px,
+    AccessibleAction, App, BoxShadow, Div, FocusHandle, InteractiveElement, KeyDownEvent,
+    Keystroke, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement,
+    Window, px,
 };
+
+/// Restores window focus to the nearest rendered ancestor whenever a focused
+/// child control unmounts, preventing keyboard input from dropping to the root.
+pub fn restore_focus_on_loss<V: 'static>(window: &mut Window, cx: &mut gpui::Context<V>) {
+    cx.on_focus_lost(window, |_, window, cx| {
+        if let Some(target) = window.focus_lost_restore_target(cx) {
+            window.focus(&target, cx);
+        }
+    })
+    .detach();
+}
 
 /// Applies a 2-point inset focus ring without altering layout metrics or
 /// existing borders. Intended for use inside [`InteractiveElement::focus_visible`].
 pub fn focus_ring(color: Rgba, mut style: StyleRefinement) -> StyleRefinement {
-    style.box_shadow = Some(vec![
-        BoxShadow::new(px(0.), px(0.), color.into())
-            .spread_radius(px(2.))
-            .inset(),
-    ]);
+    let ring = BoxShadow::new(px(0.), px(0.), color.into()).spread_radius(px(2.));
+    style.box_shadow = Some(vec![ring.inset()]);
     style
 }
 
-/// Converts a boolean switch/toggle state into GPUI's AccessKit [`Toggled`].
-pub fn toggled(on: bool) -> Toggled {
-    if on { Toggled::True } else { Toggled::False }
+fn plain_or_shift(mods: gpui::Modifiers) -> bool {
+    !mods.platform && !mods.control && !mods.alt && !mods.function
 }
 
 /// Handles `Tab` and `Shift+Tab` focus traversal across the window's registered
-/// tab stops. Returns `true` when the keystroke was consumed.
-pub fn handle_tab_navigation(event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+/// tab stops. When `scope` is `Some`, traversal wraps strictly within `scope`
+/// (for modal dialogs). Returns `true` when the keystroke was consumed.
+pub fn handle_tab_navigation(
+    event: &KeyDownEvent,
+    scope: Option<&FocusHandle>,
+    win: &mut Window,
+    cx: &mut App,
+) -> bool {
     let mods = event.keystroke.modifiers;
-    if event.keystroke.key != "tab" || mods.platform || mods.control || mods.alt || mods.function {
+    if event.keystroke.key != "tab" || !plain_or_shift(mods) {
         return false;
     }
-    if mods.shift {
-        window.focus_prev(cx);
+    let step = if mods.shift {
+        Window::focus_prev
     } else {
-        window.focus_next(cx);
+        Window::focus_next
+    };
+    step(win, cx);
+    if let Some(scope) = scope {
+        let first = win.focused(cx);
+        while let Some(now) = win.focused(cx)
+            && !(scope.contains_focused(win, cx) && now != *scope)
+        {
+            step(win, cx);
+            let next = win.focused(cx);
+            if next == first || next == Some(now) {
+                win.focus(scope, cx);
+                break;
+            }
+        }
     }
     true
 }
 
 /// Computes the next index for arrow/`Home`/`End` navigation inside a control
 /// list (horizontal uses `left`/`right`; vertical uses `up`/`down`).
-pub fn step_index(
-    keystroke: &Keystroke,
-    current: usize,
-    len: usize,
-    horizontal: bool,
-) -> Option<usize> {
-    if len == 0 || keystroke.modifiers.modified() {
+pub fn step_index(key: &Keystroke, at: usize, len: usize, horizontal: bool) -> Option<usize> {
+    if len == 0 || key.modifiers.modified() {
         return None;
     }
-    let (prev, next) = if horizontal {
-        ("left", "right")
-    } else {
-        ("up", "down")
-    };
-    match keystroke.key.as_str() {
-        k if k == prev => Some(current.checked_sub(1).unwrap_or(len - 1)),
-        k if k == next => Some((current + 1) % len),
-        "home" => Some(0),
-        "end" => Some(len - 1),
+    match (horizontal, key.key.as_str()) {
+        (true, "left") | (false, "up") => Some(at.checked_sub(1).unwrap_or(len - 1)),
+        (true, "right") | (false, "down") => Some((at + 1) % len),
+        (_, "home") => Some(0),
+        (_, "end") => Some(len - 1),
         _ => None,
     }
 }
 
 /// Like [`step_index`], and moves GPUI focus across contiguous sibling tab stops
-/// from `current` to the returned index.
+/// from `at` to the returned index.
 pub fn step_focus(
-    keystroke: &Keystroke,
-    current: usize,
+    key: &Keystroke,
+    at: usize,
     len: usize,
     horizontal: bool,
-    window: &mut Window,
+    win: &mut Window,
     cx: &mut App,
 ) -> Option<usize> {
-    let next = step_index(keystroke, current, len, horizontal)?;
-    (current..next).for_each(|_| window.focus_next(cx));
-    (next..current).for_each(|_| window.focus_prev(cx));
+    let next = step_index(key, at, len, horizontal)?;
+    (at..next).for_each(|_| win.focus_next(cx));
+    (next..at).for_each(|_| win.focus_prev(cx));
     Some(next)
 }
 
-/// Returns whether a keystroke is an unmodified `Enter` or `Space` activation.
-pub fn is_activate_key(keystroke: &Keystroke) -> bool {
-    !keystroke.modifiers.modified() && matches!(keystroke.key.as_str(), "enter" | "space")
-}
-
 /// Range and step settings for [`InteractiveExt::keyboard_slider`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Slider {
     pub value: f64,
-    pub range: (f64, f64),
-    pub step: (f64, f64),
+    pub range: RangeInclusive<f64>,
+    pub step: f64,
+    pub big_step: f64,
     pub enabled: bool,
 }
 
@@ -99,13 +115,7 @@ pub trait InteractiveExt: Sized {
     fn keyboard_focus(self, ring: Rgba) -> Self;
     fn keyboard_button(self, label: impl Into<SharedString>, ring: Rgba) -> Self;
     fn keyboard_tab(self, label: impl Into<SharedString>, selected: bool, ring: Rgba) -> Self;
-    fn keyboard_option(self, label: impl Into<SharedString>, selected: bool, ring: Rgba) -> Self;
-    fn keyboard_disclosure(
-        self,
-        label: impl Into<SharedString>,
-        expanded: bool,
-        ring: Rgba,
-    ) -> Self;
+    fn keyboard_disclosure(self, label: impl Into<SharedString>, open: bool, ring: Rgba) -> Self;
     fn keyboard_slider(
         self,
         label: impl Into<SharedString>,
@@ -123,6 +133,7 @@ impl InteractiveExt for Stateful<Div> {
     fn keyboard_focus(self, ring: Rgba) -> Self {
         self.focusable()
             .tab_stop(true)
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .focus_visible(move |s| focus_ring(ring, s))
     }
 
@@ -139,20 +150,8 @@ impl InteractiveExt for Stateful<Div> {
             .aria_selected(selected)
     }
 
-    fn keyboard_option(self, label: impl Into<SharedString>, selected: bool, ring: Rgba) -> Self {
-        self.keyboard_focus(ring)
-            .role(Role::ListBoxOption)
-            .aria_label(label)
-            .aria_selected(selected)
-    }
-
-    fn keyboard_disclosure(
-        self,
-        label: impl Into<SharedString>,
-        expanded: bool,
-        ring: Rgba,
-    ) -> Self {
-        self.keyboard_button(label, ring).aria_expanded(expanded)
+    fn keyboard_disclosure(self, label: impl Into<SharedString>, open: bool, ring: Rgba) -> Self {
+        self.keyboard_button(label, ring).aria_expanded(open)
     }
 
     fn keyboard_slider(
@@ -162,13 +161,14 @@ impl InteractiveExt for Stateful<Div> {
         ring: Rgba,
         on_set: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
     ) -> Self {
-        let (min, max) = slider.range;
+        let (min, max) = (*slider.range.start(), *slider.range.end());
+        let (step, val) = (slider.step, slider.value);
         let base = self
             .role(Role::Slider)
             .aria_label(label)
             .aria_min_numeric_value(min)
             .aria_max_numeric_value(max)
-            .aria_numeric_value(slider.value);
+            .aria_numeric_value(val);
         if !slider.enabled {
             return base;
         }
@@ -176,17 +176,13 @@ impl InteractiveExt for Stateful<Div> {
         base.keyboard_focus(ring)
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let mods = event.keystroke.modifiers;
-                if mods.platform || mods.control || mods.alt || mods.function {
+                if !plain_or_shift(mods) {
                     return;
                 }
-                let delta = if mods.shift {
-                    slider.step.1
-                } else {
-                    slider.step.0
-                };
+                let delta = if mods.shift { slider.big_step } else { step };
                 let next = match event.keystroke.key.as_str() {
-                    "left" | "down" => Some(slider.value - delta),
-                    "right" | "up" => Some(slider.value + delta),
+                    "left" | "down" => Some(val - delta),
+                    "right" | "up" => Some(val + delta),
                     "home" => Some(min),
                     "end" => Some(max),
                     _ => None,
@@ -197,10 +193,10 @@ impl InteractiveExt for Stateful<Div> {
                 }
             })
             .on_a11y_action(AccessibleAction::Increment, move |_, window, cx| {
-                inc((slider.value + slider.step.0).clamp(min, max), window, cx);
+                inc((val + step).clamp(min, max), window, cx);
             })
             .on_a11y_action(AccessibleAction::Decrement, move |_, window, cx| {
-                dec((slider.value - slider.step.0).clamp(min, max), window, cx);
+                dec((val - step).clamp(min, max), window, cx);
             })
     }
 }
@@ -246,22 +242,18 @@ mod tests {
             "Vol",
             Slider {
                 value: 50.,
-                range: (0., 100.),
-                step: (5., 10.),
+                range: 0.0..=100.,
+                step: 5.,
+                big_step: 10.,
                 enabled: true,
             },
             ring,
             |_, _, _| {},
         );
         assert_eq!(sl.a11y_role(), Some(Role::Slider));
-        assert_eq!(toggled(true), Toggled::True);
-        assert_eq!(toggled(false), Toggled::False);
 
         let tab = div().id("t").keyboard_tab("Library", true, ring);
         assert_eq!(tab.a11y_role(), Some(Role::Tab));
-
-        let opt = div().id("o").keyboard_option("Album", false, ring);
-        assert_eq!(opt.a11y_role(), Some(Role::ListBoxOption));
 
         let disc = div().id("d").keyboard_disclosure("More", true, ring);
         assert_eq!(disc.a11y_role(), Some(Role::Button));
@@ -283,7 +275,7 @@ mod tests {
                 .track_focus(&self.focus)
                 .size_full()
                 .on_key_down(|event: &KeyDownEvent, window, cx| {
-                    if handle_tab_navigation(event, window, cx) {
+                    if handle_tab_navigation(event, None, window, cx) {
                         cx.stop_propagation();
                     }
                 })

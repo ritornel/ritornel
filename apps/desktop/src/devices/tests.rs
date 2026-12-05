@@ -6043,7 +6043,7 @@ fn devices_tab_traversal_arrow_keys_activation_and_escape_work_without_mouse(
                 .track_focus(&self.focus)
                 .size_full()
                 .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if ritornel_ui::handle_tab_navigation(event, window, cx) {
+                    if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
                         cx.stop_propagation();
                         return;
                     }

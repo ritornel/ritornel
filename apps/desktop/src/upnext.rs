@@ -607,7 +607,7 @@ impl UpNextCard {
         let summary = track.clone();
         let carried = Carried::Entries {
             ids: vec![id],
-            name: title,
+            name: title.clone(),
         };
         let hovered = self.hovered == Some(index);
         div()
@@ -635,23 +635,19 @@ impl UpNextCard {
             .items_center()
             .gap(px(10.))
             .rounded(px(9.))
-            .keyboard_option(
-                track.title.clone().unwrap_or_else(|| "Untitled".to_owned()),
-                false,
-                theme::focus_ring(),
-            )
+            .keyboard_button(title, theme::focus_ring())
+            .on_click(cx.listener(move |card, event: &gpui::ClickEvent, _, cx| {
+                if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                    card.player.update(cx, |p, cx| p.jump(id, cx));
+                }
+            }))
             .on_key_down(cx.listener(move |card, event: &gpui::KeyDownEvent, _, cx| {
                 let keys = &event.keystroke;
-                if ritornel_ui::is_activate_key(keys) {
-                    card.player.update(cx, |p, cx| p.jump(id, cx));
-                } else if !keys.modifiers.modified()
-                    && matches!(keys.key.as_str(), "delete" | "backspace")
+                if !keys.modifiers.modified() && matches!(keys.key.as_str(), "delete" | "backspace")
                 {
                     card.player.update(cx, |p, cx| p.remove(id, cx));
-                } else {
-                    return;
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
             }))
             .hover(theme::hovered)
             .when(menu > 0., |row| row.bg(crate::menu::fill(menu)))

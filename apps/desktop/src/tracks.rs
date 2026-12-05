@@ -16,7 +16,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, PlayContext, PlaySource, QueuePlace, SongRow};
-use ritornel_ui::InteractiveExt as _;
+use ritornel_ui::{InteractiveExt as _, focus_ring};
 
 use crate::icons::icon;
 use crate::player::{Player, stars_of};
@@ -156,7 +156,7 @@ impl Tracks {
         self.added.insert(id, shown);
     }
 
-    /// A click on star `star` of the song at `at`.
+    /// A click on star `star` of the song at `at` (or `0` to clear).
     pub(crate) fn rate(&mut self, at: usize, star: u32, cx: &mut Context<Self>) {
         let Some((recording, said)) = self
             .songs
@@ -298,9 +298,9 @@ impl Tracks {
                 star_row
             } else {
                 star_row
-                    .invisible()
-                    .group_hover(group.clone(), |style| style.visible())
-                    .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).visible())
+                    .opacity(0.)
+                    .group_hover(group.clone(), |style| style.opacity(1.))
+                    .focus_visible(|s| focus_ring(theme::focus_ring(), s).opacity(1.))
             });
         // The + takes the place of the song's time while the pointer is on
         // the row, and says it worked for a moment.
@@ -316,9 +316,13 @@ impl Tracks {
             .items_center()
             .justify_center()
             .when(!added, |plus| {
-                plus.invisible()
-                    .group_hover(group.clone(), |style| style.visible())
-                    .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).visible())
+                plus.opacity(0.)
+                    .group_hover(group.clone(), |style| style.opacity(1.))
+                    .focus_visible(|s| {
+                        focus_ring(theme::focus_ring(), s)
+                            .opacity(1.)
+                            .bg(theme::bg())
+                    })
                     .hover(theme::hovered_on_fill)
             })
             .active(theme::pressed)
@@ -339,15 +343,18 @@ impl Tracks {
                     .map(|ms| words::clock(ms.max(0) as u64))
                     .unwrap_or_default(),
             );
-        let label = song.title.clone().unwrap_or_else(|| "Untitled".to_owned());
+        let title = song.title.clone().unwrap_or_else(|| "Untitled".to_owned());
         let mut row = div()
             .id(("track", at))
-            .rounded(px(9.))
-            .keyboard_option(label, current, theme::focus_ring())
-            .on_key_down(cx.listener(move |list, event: &gpui::KeyDownEvent, _, cx| {
-                if ritornel_ui::is_activate_key(&event.keystroke) {
+            .keyboard_button(title.clone(), theme::focus_ring())
+            .focus_visible(|s| {
+                focus_ring(theme::focus_ring(), s)
+                    .rounded(px(9.))
+                    .border_color(gpui::rgba(0xffffff00))
+            })
+            .on_click(cx.listener(move |list, event: &gpui::ClickEvent, _, cx| {
+                if matches!(event, gpui::ClickEvent::Keyboard(_)) {
                     list.play_from(at, cx);
-                    cx.stop_propagation();
                 }
             }))
             .px(px(14.))
@@ -431,23 +438,20 @@ impl Tracks {
                     .when(current, |title| title.font_weight(FontWeight(650.)))
                     // A song credited otherwise runs on in the same line,
                     // its credit dim, the whole cut short as one.
-                    .child({
-                        let title = song.title.clone().unwrap_or_else(|| "Untitled".to_owned());
-                        match by {
-                            None => gpui::StyledText::new(title),
-                            Some(by) => {
-                                let from = title.len();
-                                let text = format!("{title} · {by}");
-                                let to = text.len();
-                                gpui::StyledText::new(text).with_highlights([(
-                                    from..to,
-                                    gpui::HighlightStyle {
-                                        color: Some(theme::dim().into()),
-                                        font_weight: Some(FontWeight::NORMAL),
-                                        ..Default::default()
-                                    },
-                                )])
-                            }
+                    .child(match by {
+                        None => gpui::StyledText::new(title),
+                        Some(by) => {
+                            let from = title.len();
+                            let text = format!("{title} · {by}");
+                            let to = text.len();
+                            gpui::StyledText::new(text).with_highlights([(
+                                from..to,
+                                gpui::HighlightStyle {
+                                    color: Some(theme::dim().into()),
+                                    font_weight: Some(FontWeight::NORMAL),
+                                    ..Default::default()
+                                },
+                            )])
                         }
                     }),
             )
@@ -485,7 +489,7 @@ impl Render for Tracks {
         self.menued = crate::menu::marked(window, cx).filter(|(key, _)| key.starts_with("song:"));
         let mut list = div()
             .id("tracks")
-            .role(gpui::Role::ListBox)
+            .role(gpui::Role::List)
             .aria_label("Tracks")
             .w(px(self.width))
             .flex()
@@ -568,5 +572,135 @@ impl Render for Tracks {
             }
         }
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{
+        AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+        KeyUpEvent, Keystroke, ParentElement, PlatformInput, Render, Styled, VisualContext, Window,
+        div, px, size,
+    };
+    use ritornel_contract::{ContextKind, Id, PlayContext};
+    use tokio::sync::mpsc;
+
+    use super::Tracks;
+    use crate::link::LinkEvent;
+    use crate::net::Net;
+    use crate::notices::Notices;
+    use crate::player::Player;
+
+    #[gpui::test]
+    fn enter_on_row_child_buttons_does_not_play_row(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let _runtime = crate::net::rt().enter();
+        let (send, mut calls) = mpsc::channel::<String>(8);
+        let (_answers, receive) = mpsc::channel::<String>(8);
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let net = Arc::new(Net::satellite(client, true));
+        let link = cx.update(crate::link::unlinked);
+        let notices = AppContext::new(cx, |_| Notices::default());
+        let player = AppContext::new(cx, |cx| Player::new(&link, notices, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(net)));
+
+        let song = Id::from_bytes([7; 16]);
+        let row = serde_json::from_value(serde_json::json!({
+            "appearanceId": song, "recordingId": song, "title": "Song",
+            "playCount": 0, "copies": [], "loved": false
+        }))
+        .unwrap_or_else(|e| unreachable!("row parses: {e}"));
+        let tracks = AppContext::new(cx, |cx| Tracks::new(player, false, cx));
+        tracks.update(cx, |t, cx| {
+            t.width = 500.;
+            let ctx = PlayContext {
+                kind: ContextKind::Album,
+                reference: None,
+            };
+            t.set(vec![row], 1, None, ctx, cx);
+        });
+
+        struct Host {
+            focus: FocusHandle,
+            tracks: Entity<Tracks>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("tracks-host")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(self.tracks.clone())
+            }
+        }
+        let (_host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Host { focus, tracks }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(600.), px(200.)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+        };
+
+        let recv_rpc = |calls: &mut mpsc::Receiver<String>| {
+            crate::net::rt()
+                .block_on(tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    calls.recv(),
+                ))
+                .unwrap_or_else(|_| unreachable!("timed out waiting for RPC"))
+                .unwrap_or_else(|| unreachable!("RPC channel closed"))
+        };
+
+        // Tab #1: track row, #2: Rating slider, #3: Play next button.
+        press(cx, "tab");
+        press(cx, "tab");
+        // Enter/Space on Rating slider must not start playing the row.
+        press(cx, "space");
+        assert!(
+            calls.try_recv().is_err(),
+            "Space on stars must not play row"
+        );
+
+        // Tab #3: Play next button — Enter queues next and must NOT replace queue.
+        press(cx, "tab");
+        press(cx, "enter");
+        let first = recv_rpc(&mut calls);
+        assert!(first.contains("queue.add"), "got {first}");
+        assert!(
+            calls.try_recv().is_err(),
+            "Enter on Play next must not also trigger row playback"
+        );
+
+        // Shift+Tab twice back to track row — Enter starts playback.
+        press(cx, "shift-tab");
+        press(cx, "shift-tab");
+        press(cx, "enter");
+        let play_rpc = recv_rpc(&mut calls);
+        assert!(play_rpc.contains("playback.play"), "got {play_rpc}");
     }
 }

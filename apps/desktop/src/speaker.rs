@@ -499,7 +499,7 @@ impl Speaker {
         let bounds = Rc::clone(&self.slider);
         let this = cx.entity().downgrade();
         let holding = self.holding;
-        let step_this = cx.entity().downgrade();
+        let places = self.places.clone();
         div()
             .id("volume")
             .group("volume")
@@ -515,17 +515,13 @@ impl Speaker {
                 "Volume",
                 ritornel_ui::Slider {
                     value: (volume * 100.).round(),
-                    range: (0., 100.),
-                    step: (5., 10.),
+                    range: 0.0..=100.,
+                    step: 5.,
+                    big_step: 10.,
                     enabled: answers,
                 },
                 theme::focus_ring(),
-                move |next, _, cx| {
-                    let _ = step_this.update(cx, |s, cx| {
-                        s.places
-                            .update(cx, |p, cx| p.nudge(next / 100. - volume, cx));
-                    });
-                },
+                move |next, _, cx| places.update(cx, |p, cx| p.nudge(next / 100. - volume, cx)),
             )
             .when(dimmed, |slider| slider.opacity(theme::DISABLED))
             .child(
@@ -676,8 +672,7 @@ impl Speaker {
                     .when(at && choosable, |row| row.aria_active_descendant())
                     .when(at, |row| row.bg(lit))
                     .when(choosable, |row| {
-                        row.keyboard_focus(theme::focus_ring())
-                            .hover(move |style| style.bg(lit))
+                        row.hover(move |style| style.bg(lit))
                             .active(theme::pressed)
                             .on_hover(cx.listener(move |speaker, over: &bool, _, cx| {
                                 if *over {

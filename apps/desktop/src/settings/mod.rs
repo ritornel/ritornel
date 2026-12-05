@@ -230,6 +230,7 @@ pub(crate) struct Settings {
     model: Entity<Model>,
     section: Section,
     focus: FocusHandle,
+    tab_focus: [FocusHandle; 4],
     zones_focus: FocusHandle,
     zone: TimeZone,
     style: Style,
@@ -288,11 +289,14 @@ impl Settings {
         if !quiet {
             window.focus(&focus, cx);
         }
+        ritornel_ui::restore_focus_on_loss(window, cx);
+        let tab_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let style = Style::of_locale(&platform::locale().unwrap_or_else(|| "en-US".to_owned()));
         Self {
             model,
             section,
             focus,
+            tab_focus,
             zones_focus: cx.focus_handle(),
             zone: TimeZone::system(),
             style,
@@ -356,22 +360,28 @@ impl Settings {
     }
 
     /// The arrows move between sections, as a toolbar's tabs do.
-    fn arrows(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+    fn arrows(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keys = &event.keystroke;
         if keys.modifiers.modified() {
             return;
         }
         let at = Section::ALL
             .iter()
-            .position(|section| *section == self.section)
+            .position(|s| *s == self.section)
             .unwrap_or(0);
         let next = match keys.key.as_str() {
-            "right" => Section::ALL.get(at + 1),
-            "left" => at.checked_sub(1).and_then(|at| Section::ALL.get(at)),
+            "right" => Some(at + 1),
+            "left" => at.checked_sub(1),
             _ => None,
         };
-        if let Some(next) = next {
-            self.go(*next, cx);
+        if let Some(idx) = next
+            && let Some(&section) = Section::ALL.get(idx)
+        {
+            let on_tab = self.tab_focus.iter().any(|h| h.is_focused(window));
+            self.go(section, cx);
+            if on_tab && let Some(tab) = self.tab_focus.get(idx) {
+                window.focus(tab, cx);
+            }
             cx.stop_propagation();
         }
     }
@@ -455,9 +465,9 @@ impl Render for Settings {
         .size_full();
         let settings = cx.entity().clone();
         let header = header(
-            title,
             self.section,
             platform::CHROME.app_buttons,
+            &self.tab_focus,
             Rc::new(move |section, _, cx| {
                 settings.update(cx, |settings, cx| settings.go(section, cx));
             }),
@@ -474,13 +484,19 @@ impl Render for Settings {
             .id("settings")
             .key_context("Settings")
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|s, _, w, cx| {
+                let keep = |f| f == s.focus || f == s.zones_focus;
+                if w.focused(cx).is_some_and(|f| !keep(f)) && crate::drawn::layer(w, cx).is_none() {
+                    w.focus(&s.focus, cx);
+                }
+            }))
             .on_action(|_: &CloseSettings, window, _| window.remove_window())
             .on_key_down(cx.listener(|settings, event, window, cx| {
-                if ritornel_ui::handle_tab_navigation(event, window, cx) {
+                if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
                     cx.stop_propagation();
                     return;
                 }
-                settings.arrows(event, cx);
+                settings.arrows(event, window, cx);
             }))
             .size_full()
             .bg(theme::bg())
@@ -510,9 +526,9 @@ type OnSection = Rc<dyn Fn(Section, &mut Window, &mut App)>;
 /// app draws its own caption buttons, a close button flush in the top-right
 /// corner (Settings is neither resizable nor minimizable).
 fn header(
-    title: &'static str,
     current: Section,
     app_buttons: bool,
+    tabs: &[FocusHandle; 4],
     on_select: OnSection,
 ) -> impl IntoElement {
     let title_height = if app_buttons {
@@ -539,9 +555,9 @@ fn header(
                 .line_height(px(title_height))
                 .text_center()
                 .debug_selector(|| "settings-title".into())
-                .child(title),
+                .child(current.title()),
         )
-        .child(toolbar(current, on_select))
+        .child(toolbar(current, tabs, on_select))
         .when(app_buttons, |header| {
             header.child(
                 div()
@@ -554,13 +570,14 @@ fn header(
         })
 }
 
-fn toolbar(current: Section, on_select: OnSection) -> impl IntoElement {
-    let tab = move |section: Section| {
+fn toolbar(current: Section, tabs: &[FocusHandle; 4], on_select: OnSection) -> impl IntoElement {
+    let tabs = Section::ALL.into_iter().zip(tabs).map(|(section, focus)| {
         let on = section == current;
         let group = format!("tab-{}", section.id());
         let go = Rc::clone(&on_select);
         div()
             .id(section.id())
+            .track_focus(focus)
             .keyboard_tab(section.title(), on, theme::focus_ring())
             .group(group.clone())
             .debug_selector(move || format!("settings-tab-{}", section.id()))
@@ -596,7 +613,7 @@ fn toolbar(current: Section, on_select: OnSection) -> impl IntoElement {
                     .when(on, |label| label.text_color(theme::ink()))
                     .child(section.title()),
             )
-    };
+    });
     div()
         .id("settings-tabs")
         .role(gpui::Role::TabList)
@@ -607,7 +624,7 @@ fn toolbar(current: Section, on_select: OnSection) -> impl IntoElement {
         .gap(px(4.))
         .pt(px(2.))
         .pb(px(7.))
-        .children(Section::ALL.map(tab))
+        .children(tabs)
 }
 
 #[cfg(test)]
@@ -619,15 +636,16 @@ mod tests {
     struct HeaderHost {
         section: Section,
         app_buttons: bool,
+        tab_focus: [FocusHandle; 4],
     }
 
     impl Render for HeaderHost {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let host = cx.entity().clone();
             div().w(px(WIDTH)).child(header(
-                self.section.title(),
                 self.section,
                 self.app_buttons,
+                &self.tab_focus,
                 Rc::new(move |section, _, cx| {
                     host.update(cx, |host, cx| {
                         host.section = section;
@@ -642,9 +660,10 @@ mod tests {
     fn app_buttons_lays_out_close_button_flush_top_right_and_switches_tabs(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (host, cx) = cx.add_window_view(|_, _| HeaderHost {
+        let (host, cx) = cx.add_window_view(|_, cx| HeaderHost {
             section: Section::Library,
             app_buttons: true,
+            tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
         });
         cx.simulate_window_resize(cx.window_handle(), size(px(WIDTH), px(FIRST_HEIGHT)));
         assert!(cx.refresh().is_ok());
@@ -683,9 +702,10 @@ mod tests {
 
     #[gpui::test]
     fn without_app_buttons_draws_no_close_button(cx: &mut gpui::TestAppContext) {
-        let (_host, cx) = cx.add_window_view(|_, _| HeaderHost {
+        let (_host, cx) = cx.add_window_view(|_, cx| HeaderHost {
             section: Section::Library,
             app_buttons: false,
+            tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
         });
         cx.simulate_window_resize(cx.window_handle(), size(px(WIDTH), px(FIRST_HEIGHT)));
         assert!(cx.refresh().is_ok());
@@ -757,9 +777,25 @@ mod tests {
             before,
             "Tab #5 + Space must land directly on the Letters switch in Settings",
         );
-        // Shift+Tab moves back to the previous tab stop.
-        let at_switch = cx.update(|window, cx| window.focused(cx));
-        press(cx, "shift-tab");
-        assert_ne!(cx.update(|window, cx| window.focused(cx)), at_switch);
+        // B2: Pressing Right while the Letters switch has focus unmounts that
+        // switch, and on_focus_lost restores Settings focus so Left still works.
+        press(cx, "right");
+        assert_eq!(settings.read_with(cx, |s, _| s.section), Section::Lastfm);
+        press(cx, "left");
+        assert_eq!(
+            settings.read_with(cx, |s, _| s.section),
+            Section::Appearance,
+            "keyboard must stay alive after a focused Settings switch unmounts",
+        );
+
+        // Arrow keys while focused on a toolbar tab move focus to the new tab.
+        press(cx, "tab");
+        assert!(cx.update(|window, cx| settings.read(cx).tab_focus[0].is_focused(window)));
+        press(cx, "right");
+        assert_eq!(settings.read_with(cx, |s, _| s.section), Section::Lastfm);
+        assert!(
+            cx.update(|window, cx| settings.read(cx).tab_focus[2].is_focused(window)),
+            "Right on focused toolbar tab must move focus to the next tab",
+        );
     }
 }
