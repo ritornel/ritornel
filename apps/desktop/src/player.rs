@@ -294,12 +294,7 @@ impl Ratings {
     }
 
     /// Completes an in-flight edit, returning `(was_current, queued_next)`.
-    fn finish(
-        &mut self,
-        recording: Id,
-        key: Id,
-        same_session: bool,
-    ) -> (bool, Option<(Id, Option<u32>)>) {
+    fn finish(&mut self, recording: Id, key: Id) -> (bool, Option<(Id, Option<u32>)>) {
         match self.pending.get(&recording).copied() {
             Some((pending, _)) if pending == key => {
                 self.pending.remove(&recording);
@@ -307,12 +302,9 @@ impl Ratings {
                 self.version += 1;
                 (true, None)
             }
-            Some(next) if same_session => (false, Some(next)),
-            _ => {
+            Some(next) => (false, Some(next)),
+            None => {
                 self.in_flight.remove(&recording);
-                if !same_session {
-                    self.pending.remove(&recording);
-                }
                 (false, None)
             }
         }
@@ -1510,7 +1502,9 @@ impl Player {
             crate::marks::StarAction::Adjust(change) => {
                 let shown = stars_of(own, loved);
                 let (min, is_home) = match change {
-                    ritornel_ui::SliderChange::Step(_) => (if loved { 1. } else { 0. }, false),
+                    ritornel_ui::SliderChange::Step(_) => {
+                        (if loved && shown > 0 { 1. } else { 0. }, false)
+                    }
                     ritornel_ui::SliderChange::Set(v) => (0., v <= 0.),
                 };
                 let next = change.apply(f64::from(shown), min..=5.).round() as u32;
@@ -1545,13 +1539,17 @@ impl Player {
         cx.spawn(async move |this, cx| {
             let answer = sent.await;
             this.update(cx, |player, cx| {
-                let same_session = session
-                    .as_ref()
-                    .zip(player.net.as_ref())
-                    .is_some_and(|(from, current)| from.same_session(current));
-                let (current_edit, next) = player.rated.finish(recording, key, same_session);
+                let same_session = match (&session, &player.net) {
+                    (Some(from), Some(current)) => from.same_session(current),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_session {
+                    return;
+                }
+                let (current_edit, next) = player.rated.finish(recording, key);
                 if let Some(set) = answer {
-                    if same_session && let Some(revision) = set.receipt.revision {
+                    if let Some(revision) = set.receipt.revision {
                         player.rated.confirm(recording, set.rating, revision);
                         if set.recording_id != recording {
                             player.rated.confirm(set.recording_id, set.rating, revision);
@@ -2122,12 +2120,9 @@ mod tests {
         let mut ratings = Ratings::default();
         assert!(ratings.start(song, first, Some(80)));
         assert!(!ratings.start(song, second, None));
-        assert_eq!(
-            ratings.finish(song, first, true),
-            (false, Some((second, None)))
-        );
+        assert_eq!(ratings.finish(song, first), (false, Some((second, None))));
         assert_eq!(ratings.own(song, Some(40), None), None);
-        assert_eq!(ratings.finish(song, second, true), (true, None));
+        assert_eq!(ratings.finish(song, second), (true, None));
         assert_eq!(ratings.own(song, Some(40), None), Some(40));
     }
 
@@ -2140,7 +2135,7 @@ mod tests {
             if event_first {
                 ratings.revision = 5;
             }
-            assert_eq!(ratings.finish(song, edit, true), (true, None));
+            assert_eq!(ratings.finish(song, edit), (true, None));
             ratings.confirm(song, Some(80), 5);
             ratings.revision = 5;
             assert_eq!(ratings.own(song, Some(20), None), Some(80));
@@ -2400,20 +2395,29 @@ mod tests {
         let _runtime = crate::net::rt().enter();
         let (send, mut calls) = mpsc::channel::<String>(8);
         let (answers, receive) = mpsc::channel::<String>(8);
+        let reply_on =
+            |tx: &mpsc::Sender<String>, rpc: &str, rec_id: Id, rating: Option<u32>, rev: u64| {
+                let v: serde_json::Value =
+                    serde_json::from_str(rpc).unwrap_or_else(|e| unreachable!("rpc json: {e}"));
+                let result = ritornel_contract::RatingSet {
+                    receipt: ritornel_contract::Receipt {
+                        command_id: Id::from_bytes([rev as u8; 16]),
+                        status: ritornel_contract::ReceiptStatus::Done,
+                        revision: Some(rev),
+                    },
+                    recording_id: rec_id,
+                    rating,
+                };
+                let msg = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": v.get("id"),
+                    "result": result,
+                })
+                .to_string();
+                let _ = tx.try_send(msg);
+            };
         let reply = |rpc: &str, rec_id: Id, rating: Option<u32>, rev: u64| {
-            let v: serde_json::Value =
-                serde_json::from_str(rpc).unwrap_or_else(|e| unreachable!("rpc json: {e}"));
-            let msg = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": v.get("id"),
-                "result": {
-                    "recordingId": rec_id,
-                    "rating": rating,
-                    "receipt": {"revision": rev, "applied": true}
-                }
-            })
-            .to_string();
-            let _ = answers.try_send(msg);
+            reply_on(&answers, rpc, rec_id, rating, rev);
         };
         let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
         let net = Arc::new(Net::satellite(client, true));
@@ -2575,8 +2579,27 @@ mod tests {
         let second_c = second_c.unwrap_or_else(|| unreachable!("coalesced RPC received"));
         assert!(second_c.contains("\"rating\":100"), "got {second_c}");
         reply(&second_c, rec_c, Some(100), 5);
-        cx.run_until_parked();
+        crate::places::tests::until(cx, "coalesced 100 confirmed", |cx| {
+            player.read_with(cx, |p, _| {
+                p.rated.confirmed.get(&rec_c) == Some(&(5, Some(100)))
+            })
+        });
         assert!(calls.try_recv().is_err(), "intermediate 80 was coalesced");
+
+        // Loved track rated 5 (displays 0 stars): Decrement must NOT raise to 20.
+        let rec_loved_low = Id::from_bytes([22; 16]);
+        player.update(cx, |p, cx| {
+            let dec = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(-1.));
+            p.star(rec_loved_low, Some(5), None, true, dec, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_loved_low, Some(5), None)),
+            Some(5)
+        );
+        assert!(
+            calls.try_recv().is_err(),
+            "Left on loved track rated 5 must not raise to 20"
+        );
 
         // Left/Decrement at 0 displayed stars on explicit rating 5 must NOT
         // clear; explicit Home (Set(0)) DOES clear it to null.
@@ -2625,5 +2648,52 @@ mod tests {
             p.star(rec_e, Some(20), None, true, home, cx);
         });
         assert!(recv_rpc(&mut calls).contains("\"rating\":null"));
+
+        // Stale reply from an old connection after reconnect must NOT drop a
+        // queued edit or in-flight state on the new connection.
+        let rec_reconn = Id::from_bytes([23; 16]);
+        player.update(cx, |p, cx| p.rate(rec_reconn, Some(40), cx));
+        let old_rpc = recv_rpc(&mut calls);
+        let (send2, mut calls2) = mpsc::channel::<String>(8);
+        let (answers2, receive2) = mpsc::channel::<String>(8);
+        let net2 = Arc::new(Net::satellite(
+            Arc::new(ritornel_client::Client::over_memory(send2, receive2)),
+            true,
+        ));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(net2)));
+        cx.run_until_parked();
+        // Drain the initial playback.get triggered by LinkEvent::Connected.
+        let init_rpc = recv_rpc(&mut calls2);
+        assert!(init_rpc.contains("playback.get"), "got {init_rpc}");
+        player.update(cx, |p, cx| {
+            p.rate(rec_reconn, Some(60), cx);
+            p.rate(rec_reconn, Some(80), cx);
+        });
+        let new_first = recv_rpc(&mut calls2);
+        assert!(new_first.contains("\"rating\":60"), "got {new_first}");
+        // Deliver the stale reply from the old connection while new_first is in flight.
+        reply(&old_rpc, rec_reconn, Some(40), 1);
+        cx.run_until_parked();
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_reconn, None, None)),
+            Some(80),
+            "stale old-session reply must not clear new session's queued edit"
+        );
+        assert!(
+            calls2.try_recv().is_err(),
+            "stale old-session reply must not release new session's in-flight lock"
+        );
+        reply_on(&answers2, &new_first, rec_reconn, Some(60), 1);
+        let mut new_second = None;
+        crate::places::tests::until(cx, "new session queued 80 sent", |_| {
+            new_second = calls2.try_recv().ok();
+            new_second.is_some()
+        });
+        assert!(
+            new_second
+                .as_deref()
+                .is_some_and(|s| s.contains("\"rating\":80")),
+            "got {new_second:?}"
+        );
     }
 }

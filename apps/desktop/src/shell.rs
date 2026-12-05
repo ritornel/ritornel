@@ -504,11 +504,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scope = self
-            .lean
-            .as_ref()
-            .filter(|(l, _)| !l.read(cx).leaving())
-            .map(|(l, _)| l.read(cx).focus.clone());
+        let mods = event.keystroke.modifiers;
+        let plain_tab = event.keystroke.key == "tab"
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.function;
+        if plain_tab
+            && self.lean.as_ref().is_some_and(|(l, _)| {
+                l.read(cx).leaving() && self.search.read(cx).focused(window, cx)
+            })
+        {
+            cx.stop_propagation();
+            return;
+        }
+        let scope = self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone());
         if ritornel_ui::handle_tab_navigation(event, scope.as_ref(), window, cx) {
             cx.stop_propagation();
             return;
@@ -3656,6 +3666,20 @@ mod scrub_isolation_tests {
         assert!(
             cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
             "focus must not escape Lean back while modal is open"
+        );
+        // Find starts Lean back's closing fade and moves focus to Search; Tab
+        // while Lean back is still fading stays in Search instead of reaching
+        // background buttons.
+        cx.dispatch_action(crate::frame::Find);
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| shell.read(cx).search.read(cx).focused(window, cx)),
+            "Find moves focus to Search while Lean back fades out"
+        );
+        press(cx, "tab");
+        assert!(
+            cx.update(|window, cx| shell.read(cx).search.read(cx).focused(window, cx)),
+            "Tab from Search during Lean back closing fade must not escape to background controls"
         );
         press(cx, "escape");
         assert!(cx.refresh().is_ok());
