@@ -2390,6 +2390,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-conformance-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "ritornel-client",
+ "ritornel-contract",
+ "ritornel-server",
+ "ritornel-store",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ritornel-contract"
 version = "0.1.0"
 dependencies = [
