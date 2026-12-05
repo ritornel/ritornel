@@ -7,6 +7,8 @@
 
 ALTER TABLE library_meta ADD COLUMN catalog_revision INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE library_meta ADD COLUMN projected_catalog_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE library_command ADD COLUMN catalog_revision INTEGER NOT NULL DEFAULT 0;
+UPDATE library_command SET catalog_revision = rev;
 
 UPDATE library_meta
 SET catalog_revision = rev,
@@ -62,7 +64,7 @@ SELECT
       END
     )
   ),
-  max(CASE WHEN c.is_id = 1 AND c.name LIKE 'mb_%' THEN 1 ELSE 0 END),
+  max(CASE WHEN c.is_id = 1 AND substr(c.name, 1, 3) = 'mb_' THEN 1 ELSE 0 END),
   max(CASE WHEN c.is_id = 0 AND c.name = 'original_date'
             AND length(c.value) >= 4
             AND substr(c.value, 1, 1) IN ('1', '2')
@@ -76,11 +78,13 @@ FROM (
          mc.field AS name, mc.value, mc.ordinal, ms.kind AS source_kind, mc.rev
   FROM metadata_claim mc
   JOIN metadata_source ms ON ms.id = mc.metadata_source_id
+  WHERE ms.kind IN ('file_tags', 'inferred')
   UNION ALL
   SELECT ic.revision_id, ic.extractor_version, 1 AS is_id, ic.scope,
          ic.namespace AS name, ic.value, ic.ordinal, ms.kind AS source_kind, ic.rev
   FROM identifier_claim ic
   JOIN metadata_source ms ON ms.id = ic.metadata_source_id
+  WHERE ms.kind IN ('file_tags', 'inferred')
 ) c
 GROUP BY c.revision_id;
 

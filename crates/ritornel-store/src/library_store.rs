@@ -467,7 +467,7 @@ sql_row! {
         request_fingerprint: Vec<u8>,
         result_json: String,
         rev: i64,
-        catalog_revision: i64 = "(SELECT catalog_revision FROM library_meta WHERE id = 1)",
+        catalog_revision: i64,
     }
 }
 
@@ -826,10 +826,13 @@ impl LibraryStore {
                 on_history_input_change.as_ref(),
                 work,
             )?;
-            transaction.commit()?;
+            // Record the scope watermark BEFORE commit so any reader whose WAL
+            // snapshot observes `written.revision` is guaranteed to observe the
+            // matching `write_revs` watermark after pinning its snapshot.
             if !written.replayed {
                 write_revs.record(scope, written.revision);
             }
+            transaction.commit()?;
             // The one place a write is known to have committed. A replayed
             // command wrote nothing, so there is nothing to tell. Catch any
             // hook panic here so a durable commit is never reported as failed.
@@ -961,7 +964,14 @@ impl LibraryStore {
             let touched = write.touched();
             let shown = !touched.is_empty();
             let result_json = std::mem::take(&mut delta.result_json);
-            record_revision_and_command(tx.conn, rev, now_ms, &request, &result_json)?;
+            record_revision_and_command(
+                tx.conn,
+                rev,
+                current_catalog_rev,
+                now_ms,
+                &request,
+                &result_json,
+            )?;
             tx.commit()?;
 
             let written = Written {
@@ -1368,6 +1378,7 @@ fn fire_commit_hook(hook: &CommitHook, committed: Committed) {
 fn record_revision_and_command(
     connection: &Connection,
     rev: i64,
+    catalog_revision: i64,
     now_ms: i64,
     request: &WriteRequest,
     result_json: &str,
@@ -1392,14 +1403,16 @@ fn record_revision_and_command(
     if let Some(command) = &request.command {
         connection.execute(
             "INSERT INTO library_command
-               (command_id, request_fingerprint, method, result_json, rev, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+               (command_id, request_fingerprint, method, result_json,
+                rev, catalog_revision, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             (
                 command.id.as_bytes(),
                 command.fingerprint.0,
                 request.method,
                 result_json,
                 rev,
+                catalog_revision,
                 now_ms,
             ),
         )?;
@@ -1514,7 +1527,14 @@ fn write_in(
     let touched = write.touched();
     let shown = !touched.is_empty();
 
-    record_revision_and_command(transaction, rev, now_ms, request, &result_json)?;
+    record_revision_and_command(
+        transaction,
+        rev,
+        catalog_revision,
+        now_ms,
+        request,
+        &result_json,
+    )?;
     Ok((
         Written {
             revision: rev,

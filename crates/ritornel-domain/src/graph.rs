@@ -228,10 +228,17 @@ fn item_title_entry(item: &Item, policy: &Policy) -> Option<TitleEntry> {
         }
     };
     let artist = item.facts.artist_text().as_deref().map(normalize).map(fold);
-    let album_full = item.facts.album.as_deref().map(normalize).map(fold);
-    let album_core = item
-        .facts
-        .album
+    let stripped_album = item.facts.album.as_deref().map(|raw| {
+        if policy.disc_from_album_title {
+            disc_in_title(raw)
+                .map(|(t, _)| t)
+                .unwrap_or_else(|| raw.to_owned())
+        } else {
+            raw.to_owned()
+        }
+    });
+    let album_full = stripped_album.as_deref().map(normalize).map(fold);
+    let album_core = stripped_album
         .as_deref()
         .map(|t| fold(policy.title_core(t)));
     Some(TitleEntry {
@@ -245,9 +252,11 @@ fn item_title_entry(item: &Item, policy: &Policy) -> Option<TitleEntry> {
 }
 
 /// Sound lower-bound check matching `resolve::Matcher::distance`: returns true
-/// only when two same-title items can produce a binding, runner-up gap, or
-/// review-worthy distance without a shared ISRC/AcoustID (which is coupled
-/// unconditionally via `CouplingKey::SharedId`).
+/// whenever two same-title items can affect binding, bindable runner-up gap,
+/// withheld/across-albums decisions, or `needs_review` without a shared
+/// ISRC/AcoustID (which is coupled unconditionally via `CouplingKey::SharedId`).
+/// Non-binding diagnostic candidates above `max_d` on `Outcome::New` stay scoped
+/// to the dirty cluster.
 fn title_pair_may_interact(
     a: &TitleEntry,
     b: &TitleEntry,
@@ -526,8 +535,7 @@ impl ClusterIndex {
         item_ids: &[SourceItemKey],
     ) -> Vec<SourceItemKey> {
         let mut old_neighbors: BTreeSet<SourceItemKey> = BTreeSet::new();
-        let artist_aliases =
-            CurationGraph::from_library(library, policy, &self.item_learned_aliases).artist_aliases;
+        let curation = CurationGraph::from_library(library, policy, &self.item_learned_aliases);
         for &id in item_ids {
             if let Some(old_keys) = self.item_keys.remove(&id) {
                 for key in old_keys {
@@ -544,7 +552,7 @@ impl ClusterIndex {
                 if let Some(members) = self.title_core_items.get_mut(&old_title.core) {
                     for &other in members.iter().filter(|&&o| o != id) {
                         if self.item_titles.get(&other).is_some_and(|e| {
-                            title_pair_may_interact(&old_title, e, policy, &artist_aliases)
+                            title_pair_may_interact(&old_title, e, policy, &curation.artist_aliases)
                         }) {
                             old_neighbors.insert(other);
                         }
@@ -552,6 +560,28 @@ impl ClusterIndex {
                     members.remove(&id);
                     if members.is_empty() {
                         self.title_core_items.remove(&old_title.core);
+                    }
+                }
+                if let Some(aliases) = curation.title_aliases.get(&old_title.full) {
+                    for alias in aliases {
+                        for &other in self
+                            .title_full_items
+                            .get(alias)
+                            .into_iter()
+                            .flatten()
+                            .filter(|&&o| o != id)
+                        {
+                            if self.item_titles.get(&other).is_some_and(|e| {
+                                title_pair_may_interact(
+                                    &old_title,
+                                    e,
+                                    policy,
+                                    &curation.artist_aliases,
+                                )
+                            }) {
+                                old_neighbors.insert(other);
+                            }
+                        }
                     }
                 }
                 if let Some(members) = self.title_full_items.get_mut(&old_title.full) {
@@ -637,6 +667,19 @@ impl ClusterIndex {
                 external_artists: Vec::new(),
             };
         };
+        let Some(ext_aliases) = self.external_learned_aliases_for(&dirty_items, &seqs) else {
+            return ClusterSlice {
+                library: library.clone(),
+                scope: DirtyScope {
+                    full: true,
+                    items: library.items.iter().map(|i| i.id).collect(),
+                    entities: HashSet::new(),
+                    appearances: HashSet::new(),
+                },
+                global_seqs: Vec::new(),
+                external_artists: Vec::new(),
+            };
+        };
         let resolved_items: Vec<SourceItemKey> = seqs
             .iter()
             .filter_map(|&seq| library.items.get(seq).map(|item| item.id))
@@ -651,6 +694,7 @@ impl ClusterIndex {
             &scope_entities,
             &closed_artist_keys,
             &closed_artist_ids,
+            &ext_aliases,
         );
         ClusterSlice {
             library: sub_library,
@@ -918,6 +962,9 @@ impl ClusterIndex {
         else {
             return self.resolve_full(library, policy);
         };
+        let Some(ext_aliases) = self.external_learned_aliases_for(&dirty_items, &seqs) else {
+            return self.resolve_full(library, policy);
+        };
         let resolved_items: Vec<SourceItemKey> = seqs
             .iter()
             .filter_map(|&seq| library.items.get(seq).map(|item| item.id))
@@ -933,6 +980,7 @@ impl ClusterIndex {
             &scope_entities,
             &closed_artist_keys,
             &closed_artist_ids,
+            &ext_aliases,
         );
         let ctx = SubsetContext {
             global_seqs: &seqs,
@@ -1089,6 +1137,35 @@ impl ClusterIndex {
             }
         }
         self.item_mentions.insert(item_id, mentions);
+    }
+
+    /// Collects runtime-learned aliases taught by items *before* the dirty
+    /// cluster's first `seq`. Returns `None` (forcing a full pass) if an
+    /// external item interleaved inside `first_seq..last_seq` teaches an alias,
+    /// since mid-cluster alias arrival depends on global sequence order.
+    fn external_learned_aliases_for(
+        &self,
+        dirty_items: &HashSet<SourceItemKey>,
+        seqs: &[usize],
+    ) -> Option<Vec<LearnedAlias>> {
+        let (Some(&first_seq), Some(&last_seq)) = (seqs.first(), seqs.last()) else {
+            return Some(Vec::new());
+        };
+        let mut prior = Vec::new();
+        for (item_id, aliases) in &self.item_learned_aliases {
+            if dirty_items.contains(item_id) || aliases.is_empty() {
+                continue;
+            }
+            let Some(&seq) = self.item_pos.get(item_id) else {
+                continue;
+            };
+            if seq < first_seq {
+                prior.extend(aliases.iter().cloned());
+            } else if seq < last_seq {
+                return None;
+            }
+        }
+        Some(prior)
     }
 
     fn external_artists_for(
@@ -1289,7 +1366,10 @@ fn build_sub_library(
     scope: &HashSet<(Kind, EntityKey)>,
     artist_keys: &HashSet<ArtistKey>,
     artist_ids: &HashSet<ArtistIdKey>,
+    prior_learned_aliases: &[LearnedAlias],
 ) -> Library {
+    let mut aliases = library.aliases.clone();
+    aliases.extend(prior_learned_aliases.iter().cloned());
     Library {
         items: seqs
             .iter()
@@ -1323,7 +1403,7 @@ fn build_sub_library(
             .filter(|(item, _)| dirty_items.contains(item))
             .copied()
             .collect(),
-        aliases: library.aliases.clone(),
+        aliases,
         origin_memory: scope
             .iter()
             .filter_map(|&k| library.origin_memory.get(&k).map(|v| (k, v.clone())))
@@ -1700,5 +1780,141 @@ mod tests {
             assert_eq!(inc_out.recording, full_out.recording);
             assert_eq!(inc_out.changed, full_out.changed);
         }
+    }
+
+    #[test]
+    fn dirty_cluster_preserves_external_learned_aliases() {
+        let mut a1 = item(1, "r/early1", "Intro", "Amber", "EarlyA", Some("Amber"), 1);
+        let mut a2 = item(2, "r/early2", "Intro", "Violet", "EarlyB", Some("Violet"), 1);
+        a2.audio = a1.audio; // Same audio teaches Amber <-> Violet before items 3 & 4.
+        a1.facts.duration_ms = Some(200_000);
+        a2.facts.duration_ms = Some(200_000);
+
+        let mut b1 = item(3, "r/late1", "Shared Song", "Amber", "LateA", Some("Amber"), 1);
+        let mut b2 = item(4, "r/late2", "Shared Song", "Violet", "LateB", Some("Violet"), 1);
+        b1.facts.duration_ms = Some(210_000);
+        b2.facts.duration_ms = Some(210_000);
+
+        // Add padding items so the dirty cluster is < 75% of the library.
+        let mut items = vec![a1, a2, b1, b2];
+        for id in 5..=12 {
+            items.push(item(
+                id,
+                &format!("r/pad{id}"),
+                &format!("Pad {id}"),
+                &format!("Band {id}"),
+                &format!("Album {id}"),
+                Some(&format!("Band {id}")),
+                1,
+            ));
+        }
+
+        let mut db = SimDb::new(items);
+        let policy = Policy::current();
+        let (mut index, init_res) = ClusterIndex::build(&db.library, &policy);
+        db.apply(&init_res);
+        index.rebuild_coupling(&db.library, &policy);
+
+        // Dirty only item 3; item 4 must still see the externally learned Amber <-> Violet alias.
+        let cluster = index.resolve_dirty(
+            &db.library,
+            &policy,
+            &[SourceItemKey::from_raw(3)],
+            &[],
+            false,
+        );
+        assert!(!cluster.scope.full);
+        assert!(cluster.scope.items.contains(&SourceItemKey::from_raw(4)));
+        let full = crate::catalog::resolve(&db.library, &policy);
+        for id in [3, 4] {
+            let k = SourceItemKey::from_raw(id);
+            let inc_out = cluster.resolution.items.iter().find(|i| i.item == k).unwrap();
+            let full_out = full.items.iter().find(|i| i.item == k).unwrap();
+            assert_eq!(inc_out.recording, full_out.recording);
+            assert_eq!(inc_out.changed, full_out.changed);
+        }
+    }
+
+    #[test]
+    fn dirty_cluster_matches_disc_stripped_albums_and_alias_retags() {
+        // 1. Policy 3 strips "Disc 1" / "Disc 2" before scoring album penalty.
+        let mut d1 = item(1, "r/f1", "Pulse", "Moss", "Field Disc 1", Some("AA One"), 1);
+        let mut d2 = item(2, "r/f2", "Pulse", "Moss", "Field Disc 2", Some("AA Two"), 1);
+        d1.facts.duration_ms = Some(200_000);
+        d2.facts.duration_ms = Some(216_000); // 16s apart -> needs_review only with stripped album
+        let mut items = vec![d1, d2];
+        for id in 3..=10 {
+            items.push(item(
+                id,
+                &format!("r/p{id}"),
+                &format!("Other {id}"),
+                &format!("OtherBand {id}"),
+                &format!("OtherAlb {id}"),
+                Some(&format!("OtherBand {id}")),
+                1,
+            ));
+        }
+        let mut db = SimDb::new(items);
+        let policy = Policy::current();
+        let (mut index, init_res) = ClusterIndex::build(&db.library, &policy);
+        db.apply(&init_res);
+        index.rebuild_coupling(&db.library, &policy);
+
+        let cluster = index.resolve_dirty(
+            &db.library,
+            &policy,
+            &[SourceItemKey::from_raw(2)],
+            &[],
+            false,
+        );
+        assert!(!cluster.scope.full);
+        assert!(
+            cluster.scope.items.contains(&SourceItemKey::from_raw(1)),
+            "disc-stripped same-album title peer must be coupled"
+        );
+        let full = crate::catalog::resolve(&db.library, &policy);
+        for id in [1, 2] {
+            let k = SourceItemKey::from_raw(id);
+            let inc_out = cluster.resolution.items.iter().find(|i| i.item == k).unwrap();
+            let full_out = full.items.iter().find(|i| i.item == k).unwrap();
+            assert_eq!(
+                inc_out.decision.as_ref().map(|d| d.needs_review),
+                full_out.decision.as_ref().map(|d| d.needs_review),
+            );
+        }
+
+        // 2. Retagging one of two aliased titles must retain the old alias-title peer as dirty.
+        let mut x = item(1, "r/x", "Old Name", "Solo", "Solo A", Some("Solo"), 1);
+        let mut y = item(2, "r/y", "Alias Name", "Solo", "Solo B", Some("Solo"), 1);
+        x.facts.duration_ms = Some(200_000);
+        y.facts.duration_ms = Some(200_000);
+        let mut alias_items = vec![x, y];
+        for id in 3..=10 {
+            alias_items.push(item(
+                id,
+                &format!("r/q{id}"),
+                &format!("Pad {id}"),
+                &format!("Band {id}"),
+                &format!("Alb {id}"),
+                Some(&format!("Band {id}")),
+                1,
+            ));
+        }
+        let mut db2 = SimDb::new(alias_items);
+        db2.library.aliases.push((
+            Kind::Recording,
+            "old name".to_owned(),
+            "alias name".to_owned(),
+        ));
+        let (mut idx2, init2) = ClusterIndex::build(&db2.library, &policy);
+        db2.apply(&init2);
+        idx2.rebuild_coupling(&db2.library, &policy);
+
+        db2.library.items[0].facts.title = Some("Unrelated".to_owned());
+        let old_neighbors = idx2.reindex_items(&db2.library, &policy, &[SourceItemKey::from_raw(1)]);
+        assert!(
+            old_neighbors.contains(&SourceItemKey::from_raw(2)),
+            "old alias-title neighbor must be returned by reindex_items"
+        );
     }
 }
