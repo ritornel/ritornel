@@ -17,8 +17,11 @@ use super::*;
 use crate::data_dir::HeldDir;
 use crate::media_session::{Controls, Key, Keys, MediaSession};
 use crate::session::SessionGrant;
-use crate::testing::Scratch;
+use crate::testing::{PNG, Scratch};
 use crate::{Bounds, Listen, Run, Server};
+
+#[path = "../../../../../fixtures/support/tone.rs"]
+mod tone;
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -855,8 +858,9 @@ impl Pair {
             .unwrap();
         let music = scratch.path().join("music");
         std::fs::create_dir(&music).unwrap();
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
-        std::fs::copy(fixtures.join("a.flac"), music.join("a.flac")).unwrap();
+        let seconds = u32::try_from(WAIT.as_secs()).unwrap() + 1;
+        tone::write_aiff(&music.join("tone.aiff"), "Tone", "1", 440.0, seconds);
+        std::fs::write(music.join("cover.png"), PNG).unwrap();
         let source = hub_client
             .call::<SourcesAdd>(&SourcesAddParams {
                 idempotency_key: key(),
@@ -921,10 +925,8 @@ impl Pair {
         }
     }
 
-    /// Plays the song over and over on `player`, or on the client's own.
+    /// Plays the song on `player`, or on the client's own.
     async fn play(&self, client: &Client, player: Option<Id>) {
-        let repeat = json!({ "idempotencyKey": key(), "player": player, "repeat": "all" });
-        client.call_raw("playback.set", repeat).await.unwrap();
         let play = json!({
             "idempotencyKey": key(),
             "player": player,
