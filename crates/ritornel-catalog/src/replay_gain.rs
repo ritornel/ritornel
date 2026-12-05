@@ -23,7 +23,7 @@ const NOT_READ: &str = "FROM source_item si
        AND NOT EXISTS (SELECT 1 FROM source_item_facts rg WHERE rg.revision_id = sr.id
                        AND rg.gain_read)";
 
-/// What a stored payload says of its tags: the rest of it is not read.
+/// The backfill deserializes only the tags and codec from each stored payload.
 #[derive(serde::Deserialize)]
 struct StoredTags {
     #[serde(default)]

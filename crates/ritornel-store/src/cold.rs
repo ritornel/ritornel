@@ -38,7 +38,9 @@ fn decode(bytes: &[u8]) -> io::Result<Vec<u8>> {
         check_length(size)?;
     }
     let mut out = Vec::new();
-    zstd::stream::read::Decoder::with_buffer(bytes)?
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(bytes)?;
+    decoder.window_log_max(24)?;
+    decoder
         .take((MAX_BYTES + 1) as u64)
         .read_to_end(&mut out)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -92,6 +94,12 @@ mod tests {
             encode(&vec![0; MAX_BYTES + 1]).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn large_window_frame_fails_to_decode() {
+        // A one-byte raw block with a 128 MiB window.
+        rejected(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x88, 0x09, 0x00, 0x00, 0x78]);
     }
 
     #[test]
