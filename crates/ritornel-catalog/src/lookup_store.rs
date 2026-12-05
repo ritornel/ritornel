@@ -128,66 +128,68 @@ pub(crate) fn credit_text(names: &[(i64, String)], joins: &[(i64, String)]) -> S
         .collect()
 }
 
-/// Parses a stored MusicBrainz disc reply into its [`ReplyRelease`] entries
-/// and total release count.
-pub fn parse_disc_reply(
-    reply_id: i64,
-    key: &str,
-    status: u16,
-    body: &str,
-) -> (Vec<ReplyRelease>, u32) {
-    type Fields = BTreeMap<String, Vec<(i64, String)>>;
-    let mut by_release: BTreeMap<String, Fields> = BTreeMap::new();
-    for fact in read_disc_reply(key, status, body).unwrap_or_default() {
-        by_release
-            .entry(fact.release)
-            .or_default()
-            .entry(fact.field.to_owned())
-            .or_default()
-            .push((i64::from(fact.ordinal), fact.value));
-    }
-    let release_count = u32::try_from(by_release.len()).unwrap_or(u32::MAX);
-    let mut out = Vec::with_capacity(by_release.len());
-    for (release, mut fields) in by_release {
-        for values in fields.values_mut() {
-            values.sort();
+test_helper! {
+    /// Parses a stored MusicBrainz disc reply into its [`ReplyRelease`] entries
+    /// and total release count.
+    fn parse_disc_reply(
+        reply_id: i64,
+        key: &str,
+        status: u16,
+        body: &str,
+    ) -> (Vec<ReplyRelease>, u32) {
+        type Fields = BTreeMap<String, Vec<(i64, String)>>;
+        let mut by_release: BTreeMap<String, Fields> = BTreeMap::new();
+        for fact in read_disc_reply(key, status, body).unwrap_or_default() {
+            by_release
+                .entry(fact.release)
+                .or_default()
+                .entry(fact.field.to_owned())
+                .or_default()
+                .push((i64::from(fact.ordinal), fact.value));
         }
-        let first = |field: &str| {
-            fields
-                .get(field)
-                .and_then(|values| values.first())
-                .map(|(_, value)| value.clone())
-        };
-        let Some(group) = first("mb_release_group") else {
-            continue;
-        };
-        let all = |field: &str| fields.get(field).cloned().unwrap_or_default();
-        let artist = if fields.contains_key("group_artist") {
-            credit_text(&all("group_artist"), &all("group_artist_join"))
-        } else {
-            credit_text(&all("album_artist"), &all("album_artist_join"))
-        };
-        out.push(ReplyRelease {
-            reply: LookupReplyKey::from_raw(reply_id),
-            release,
-            group,
-            group_title: first("release_group_title"),
-            artist,
-            primary_type: first("primary_type"),
-            first_date: first("first_release_date"),
-            title: first("title"),
-            date: first("date"),
-            country: first("country"),
-            media: first("medium_count").and_then(|count| count.parse().ok()),
-            positions: fields
-                .get("disc_number")
-                .into_iter()
-                .flatten()
-                .filter_map(|(_, value)| value.parse().ok())
-                .collect(),
-        });
+        let release_count = u32::try_from(by_release.len()).unwrap_or(u32::MAX);
+        let mut out = Vec::with_capacity(by_release.len());
+        for (release, mut fields) in by_release {
+            for values in fields.values_mut() {
+                values.sort();
+            }
+            let first = |field: &str| {
+                fields
+                    .get(field)
+                    .and_then(|values| values.first())
+                    .map(|(_, value)| value.clone())
+            };
+            let Some(group) = first("mb_release_group") else {
+                continue;
+            };
+            let all = |field: &str| fields.get(field).cloned().unwrap_or_default();
+            let artist = if fields.contains_key("group_artist") {
+                credit_text(&all("group_artist"), &all("group_artist_join"))
+            } else {
+                credit_text(&all("album_artist"), &all("album_artist_join"))
+            };
+            out.push(ReplyRelease {
+                reply: LookupReplyKey::from_raw(reply_id),
+                release,
+                group,
+                group_title: first("release_group_title"),
+                artist,
+                primary_type: first("primary_type"),
+                first_date: first("first_release_date"),
+                title: first("title"),
+                date: first("date"),
+                country: first("country"),
+                media: first("medium_count").and_then(|count| count.parse().ok()),
+                positions: fields
+                    .get("disc_number")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, value)| value.parse().ok())
+                    .collect(),
+            });
+        }
+        (out, release_count)
     }
-    (out, release_count)
 }
 
 /// The albums the current reply about each key names, with each album's

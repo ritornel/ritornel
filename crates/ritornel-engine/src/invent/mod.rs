@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ritornel_contract::Id;
+use ritornel_domain::normalize::fold;
 use rusqlite::Connection;
 
 use crate::library_store::Write;
@@ -1019,9 +1020,9 @@ impl Rows {
         }
         statements.search_text.execute((
             appearance,
-            crate::list::fold::fold(track.title),
-            crate::list::fold::fold(track.artist),
-            crate::list::fold::fold(track.album),
+            fold(track.title),
+            fold(track.artist),
+            fold(track.album),
         ))?;
         Ok(())
     }
@@ -1490,7 +1491,7 @@ impl Churn {
                     for appearance in appearances {
                         connection.execute(
                             "UPDATE search_text SET album = ?1 WHERE rowid = ?2",
-                            (crate::list::fold::fold(title), appearance),
+                            (fold(title), appearance),
                         )?;
                     }
                 }

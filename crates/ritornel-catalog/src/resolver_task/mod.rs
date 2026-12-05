@@ -45,28 +45,32 @@ pub const CATALOG_PROJECT_METHOD: &str = "catalog.project";
 
 type Text = Option<String>;
 
-/// Library and catalog projection watermarks from `library_meta`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Watermarks {
-    pub rev: i64,
-    pub catalog_rev: i64,
-    pub projected_catalog_rev: i64,
+test_helper! {
+    /// Library and catalog projection watermarks from `library_meta`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct Watermarks {
+        pub rev: i64,
+        pub catalog_rev: i64,
+        pub projected_catalog_rev: i64,
+    }
 }
 
-/// Reads `(rev, catalog_revision, projected_catalog_revision)` from `library_meta`.
-pub fn watermarks(connection: &Connection) -> Result<Watermarks, Error> {
-    Ok(connection.query_row(
-        "SELECT rev, catalog_revision, projected_catalog_revision
-         FROM library_meta WHERE id = 1",
-        [],
-        |r| {
-            Ok(Watermarks {
-                rev: r.get(0)?,
-                catalog_rev: r.get(1)?,
-                projected_catalog_rev: r.get(2)?,
-            })
-        },
-    )?)
+test_helper! {
+    /// Reads `(rev, catalog_revision, projected_catalog_revision)` from `library_meta`.
+    fn watermarks(connection: &Connection) -> Result<Watermarks, Error> {
+        Ok(connection.query_row(
+            "SELECT rev, catalog_revision, projected_catalog_revision
+             FROM library_meta WHERE id = 1",
+            [],
+            |r| {
+                Ok(Watermarks {
+                    rev: r.get(0)?,
+                    catalog_rev: r.get(1)?,
+                    projected_catalog_rev: r.get(2)?,
+                })
+            },
+        )?)
+    }
 }
 
 /// What a resolution wrote.
@@ -94,14 +98,16 @@ pub struct ProjectedWrite {
     pub projected_catalog_revision: i64,
 }
 
-/// Runs a parameterless SQL query and decodes every row with `read`.
-pub fn rows<T>(
-    connection: &Connection,
-    sql: &str,
-    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>, Error> {
-    let mut stmt = connection.prepare(sql)?;
-    Ok(stmt.query_map([], read)?.collect::<Result<_, _>>()?)
+test_helper! {
+    /// Runs a parameterless SQL query and decodes every row with `read`.
+    fn rows<T>(
+        connection: &Connection,
+        sql: &str,
+        read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, Error> {
+        let mut stmt = connection.prepare(sql)?;
+        Ok(stmt.query_map([], read)?.collect::<Result<_, _>>()?)
+    }
 }
 
 /// The MusicBrainz ID each artist row owns in `artist_key`.
@@ -149,44 +155,48 @@ fn versions(resolver: i64) -> String {
 }
 
 impl Catalog {
-    pub fn load(&self) -> Result<(Library, Shown), Error> {
-        self.read_snapshot(load_in)
+    test_helper! {
+        fn load(&self) -> Result<(Library, Shown), Error> {
+            self.read_snapshot(load_in)
+        }
     }
 
-    pub fn needs_resolving(&self) -> Result<bool, Error> {
-        self.read_snapshot(|conn| {
-            let wm = watermarks(conn)?;
-            if wm.projected_catalog_rev < wm.catalog_rev {
-                return Ok(true);
-            }
-            let stored: Text = conn
-                .query_row(
-                    "SELECT value_json FROM library_setting WHERE key = ?1",
-                    [VERSIONS_SETTING],
+    test_helper! {
+        fn needs_resolving(&self) -> Result<bool, Error> {
+            self.read_snapshot(|conn| {
+                let wm = watermarks(conn)?;
+                if wm.projected_catalog_rev < wm.catalog_rev {
+                    return Ok(true);
+                }
+                let stored: Text = conn
+                    .query_row(
+                        "SELECT value_json FROM library_setting WHERE key = ?1",
+                        [VERSIONS_SETTING],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if stored.is_some_and(|v| v != versions(RESOLVER_VERSION)) {
+                    return Ok(true);
+                }
+                Ok(conn.query_row(
+                    "SELECT EXISTS (
+                       SELECT 1 FROM source_item si
+                       JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                       LEFT JOIN source_item_facts f ON f.revision_id = sr.id
+                       WHERE si.item_kind = 'file'
+                         AND (f.revision_id IS NULL OR f.extractor_version <> ?1)
+                     ) OR EXISTS (
+                       SELECT 1 FROM source_item si
+                       JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                       WHERE si.item_kind = 'file'
+                         AND sr.audio_asset_id IS NOT NULL AND si.retired_at_ms IS NULL
+                         AND si.current_recording_id IS NULL
+                     )",
+                    [EXTRACTOR_VERSION],
                     |r| r.get(0),
-                )
-                .optional()?;
-            if stored.is_some_and(|v| v != versions(RESOLVER_VERSION)) {
-                return Ok(true);
-            }
-            Ok(conn.query_row(
-                "SELECT EXISTS (
-                   SELECT 1 FROM source_item si
-                   JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                   LEFT JOIN source_item_facts f ON f.revision_id = sr.id
-                   WHERE si.item_kind = 'file'
-                     AND (f.revision_id IS NULL OR f.extractor_version <> ?1)
-                 ) OR EXISTS (
-                   SELECT 1 FROM source_item si
-                   JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                   WHERE si.item_kind = 'file'
-                     AND sr.audio_asset_id IS NOT NULL AND si.retired_at_ms IS NULL
-                     AND si.current_recording_id IS NULL
-                 )",
-                [EXTRACTOR_VERSION],
-                |r| r.get(0),
-            )?)
-        })
+                )?)
+            })
+        }
     }
 
     pub fn resolve(&self, request: WriteRequest) -> Result<Option<(Written, Resolved)>, Error> {

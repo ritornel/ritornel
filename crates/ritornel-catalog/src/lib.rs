@@ -10,6 +10,20 @@
     )
 )]
 
+// Rust visibility cannot be selected with cfg_attr. Keep one definition for
+// helpers used by both the catalog and the engine's cross-crate tests.
+macro_rules! test_helper {
+    ($(#[$attr:meta])* $kind:ident $($rest:tt)*) => {
+        #[cfg(feature = "test-helpers")]
+        $(#[$attr])*
+        pub $kind $($rest)*
+
+        #[cfg(not(feature = "test-helpers"))]
+        $(#[$attr])*
+        pub(crate) $kind $($rest)*
+    };
+}
+
 pub mod artist_pictures;
 pub mod covers;
 pub mod curation_store;

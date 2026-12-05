@@ -86,9 +86,11 @@ pub fn under(root: &Path, rel: &str) -> PathBuf {
     path
 }
 
-/// The folder a file is in, relative to the root: empty at the root.
-pub fn folder_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+test_helper! {
+    /// The folder a file is in, relative to the root: empty at the root.
+    fn folder_of(path: &str) -> &str {
+        path.rsplit_once('/').map_or("", |(folder, _)| folder)
+    }
 }
 
 pub fn mtime_ms(metadata: &std::fs::Metadata) -> i64 {

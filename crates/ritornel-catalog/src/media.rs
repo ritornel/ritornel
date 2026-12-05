@@ -1,5 +1,6 @@
 //! Filesystem side of a scan. Tags and packets come from the same open file.
-pub use ritornel_audio::{MAX_PICTURE_BYTES, UNAVAILABLE, audio_end};
+pub use ritornel_audio::audio_end;
+test_helper! { use ritornel_audio::{MAX_PICTURE_BYTES, UNAVAILABLE}; }
 use ritornel_audio::{failed, io_failed, picture, probe};
 use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, ReadError};
 use std::fs::File;
@@ -190,39 +191,41 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
     }
 }
 
-/// Reads one file under a root and returns its payload. A file that cannot
-/// be read as audio still has a payload, with the error in it; one read in
-/// part has both the error and the hash of what was read. `size` and
-/// `mtime_ms` are the walk's, and stand only if the file cannot be opened.
-pub fn read_file(
-    root: &Path,
-    rel_path: &str,
-    size: u64,
-    mtime_ms: i64,
-    folder_images: Vec<FolderImage>,
-) -> Payload {
-    let mut payload = Payload {
-        v: PAYLOAD_VERSION,
-        path: rel_path.to_owned(),
-        size,
-        mtime_ms,
-        container: None,
-        audio: None,
-        tags: Vec::new(),
-        pictures: Vec::new(),
-        folder_images,
-        error: None,
-    };
-    payload.error = caught(&mut payload, |payload| read_audio(root, rel_path, payload)).err();
-    if payload
-        .error
-        .as_ref()
-        .is_some_and(|error| error.kind == UNAVAILABLE)
-    {
-        // What was read before the system said no is not the file's audio.
-        payload.audio = None;
+test_helper! {
+    /// Reads one file under a root and returns its payload. A file that cannot
+    /// be read as audio still has a payload, with the error in it; one read in
+    /// part has both the error and the hash of what was read. `size` and
+    /// `mtime_ms` are the walk's, and stand only if the file cannot be opened.
+    fn read_file(
+        root: &Path,
+        rel_path: &str,
+        size: u64,
+        mtime_ms: i64,
+        folder_images: Vec<FolderImage>,
+    ) -> Payload {
+        let mut payload = Payload {
+            v: PAYLOAD_VERSION,
+            path: rel_path.to_owned(),
+            size,
+            mtime_ms,
+            container: None,
+            audio: None,
+            tags: Vec::new(),
+            pictures: Vec::new(),
+            folder_images,
+            error: None,
+        };
+        payload.error = caught(&mut payload, |payload| read_audio(root, rel_path, payload)).err();
+        if payload
+            .error
+            .as_ref()
+            .is_some_and(|error| error.kind == UNAVAILABLE)
+        {
+            // What was read before the system said no is not the file's audio.
+            payload.audio = None;
+        }
+        payload
     }
-    payload
 }
 
 /// Runs `read` on `payload`, and takes a panic in it, as a decoder may

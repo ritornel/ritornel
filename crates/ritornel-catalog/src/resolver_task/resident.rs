@@ -185,22 +185,24 @@ pub fn claims_for_revision(connection: &Connection, revision_id: i64) -> Result<
     }
 }
 
-/// What the derived catalog rows show now, for [`super::plan::Plan`] to diff against.
-#[derive(Debug, Default, Clone)]
-pub struct Shown {
-    pub(super) artists: HashMap<ArtistIdKey, (Text, Text, Text)>,
-    pub(super) recordings: HashMap<RecordingKey, (Text, Option<CreditKey>)>,
-    pub(super) groups: HashMap<ReleaseGroupKey, GroupShown>,
-    pub(super) releases: HashMap<ReleaseKey, ReleaseShown>,
-    pub(super) appearances: HashMap<TrackKey, AppearanceShown>,
-    pub(crate) successors: HashMap<EntityKey, EntityKey>,
-    pub(super) live_members: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
-    pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
-    pub(super) search: HashMap<TrackKey, (String, String, String)>,
-    pub(super) versions: Text,
-    pub(super) revision: i64,
-    pub(crate) catalog_revision: i64,
-    pub(crate) projected_catalog_revision: i64,
+test_helper! {
+    /// What the derived catalog rows show now, for [`super::plan::Plan`] to diff against.
+    #[derive(Debug, Default, Clone)]
+    struct Shown {
+        pub(super) artists: HashMap<ArtistIdKey, (Text, Text, Text)>,
+        pub(super) recordings: HashMap<RecordingKey, (Text, Option<CreditKey>)>,
+        pub(super) groups: HashMap<ReleaseGroupKey, GroupShown>,
+        pub(super) releases: HashMap<ReleaseKey, ReleaseShown>,
+        pub(super) appearances: HashMap<TrackKey, AppearanceShown>,
+        pub(crate) successors: HashMap<EntityKey, EntityKey>,
+        pub(super) live_members: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
+        pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
+        pub(super) search: HashMap<TrackKey, (String, String, String)>,
+        pub(super) versions: Text,
+        pub(super) revision: i64,
+        pub(crate) catalog_revision: i64,
+        pub(crate) projected_catalog_revision: i64,
+    }
 }
 
 impl Shown {

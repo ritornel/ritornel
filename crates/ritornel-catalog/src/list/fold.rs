@@ -2,7 +2,7 @@
 //! matching what was typed. See "Large lists" in docs/internals/contract.md
 //! and "Library walls and cover loading" in docs/internals/desktop.md.
 
-pub use ritornel_domain::normalize::fold;
+pub(crate) use ritornel_domain::normalize::fold;
 
 /// The words a person files a name under, from the start: folded, with
 /// anything that is not a letter or a digit read as a space between words.
@@ -33,30 +33,32 @@ pub(crate) fn spaced(text: &str) -> String {
     spaced
 }
 
-/// What a name or a title is filed under: its folded words, with a leading
-/// "the", "a" or "an" set aside when it is a word of its own and more
-/// follows. A sort name that is given is taken as it is written, since
-/// whoever wrote it chose the order; one that only repeats the name says
-/// nothing, and a scan writes the name there when the tags have no sort
-/// name.
-pub fn sort_text(display: &str, sort_name: Option<&str>) -> String {
-    if let Some(sort_name) =
-        sort_name.filter(|name| !name.trim().is_empty() && name.trim() != display.trim())
-    {
-        let words = words(sort_name);
-        if !words.is_empty() {
-            return words.join(" ");
+test_helper! {
+    /// What a name or a title is filed under: its folded words, with a leading
+    /// "the", "a" or "an" set aside when it is a word of its own and more
+    /// follows. A sort name that is given is taken as it is written, since
+    /// whoever wrote it chose the order; one that only repeats the name says
+    /// nothing, and a scan writes the name there when the tags have no sort
+    /// name.
+    fn sort_text(display: &str, sort_name: Option<&str>) -> String {
+        if let Some(sort_name) =
+            sort_name.filter(|name| !name.trim().is_empty() && name.trim() != display.trim())
+        {
+            let words = words(sort_name);
+            if !words.is_empty() {
+                return words.join(" ");
+            }
         }
+        let mut words = words(display);
+        if words.len() > 1 && starts_with_article(display) {
+            words.remove(0);
+        }
+        if words.is_empty() {
+            // A name with no letter or digit in it is filed as it is written.
+            return fold(display);
+        }
+        words.join(" ")
     }
-    let mut words = words(display);
-    if words.len() > 1 && starts_with_article(display) {
-        words.remove(0);
-    }
-    if words.is_empty() {
-        // A name with no letter or digit in it is filed as it is written.
-        return fold(display);
-    }
-    words.join(" ")
 }
 
 /// Whether `text` begins with "the", "a" or "an" and a space: "A.C." and
@@ -72,12 +74,14 @@ fn starts_with_article(text: &str) -> bool {
     })
 }
 
-/// The letter a filed name goes under: A to Z, or `#` for one that begins
-/// with anything else, which comes after Z.
-pub fn letter(sort_text: &str) -> char {
-    match sort_text.chars().next() {
-        Some(first @ 'a'..='z') => first.to_ascii_uppercase(),
-        _ => '#',
+test_helper! {
+    /// The letter a filed name goes under: A to Z, or `#` for one that begins
+    /// with anything else, which comes after Z.
+    fn letter(sort_text: &str) -> char {
+        match sort_text.chars().next() {
+            Some(first @ 'a'..='z') => first.to_ascii_uppercase(),
+            _ => '#',
+        }
     }
 }
 
@@ -86,22 +90,26 @@ pub(crate) fn rank(sort_text: &str) -> u8 {
     u8::from(letter(sort_text) == '#')
 }
 
-/// What was typed, read for matching: folded, and trimmed.
-pub fn needle(typed: &str) -> String {
-    // Trim ignored NULs along with spaces so neither can hide the other.
-    fold(typed.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+test_helper! {
+    /// What was typed, read for matching: folded, and trimmed.
+    fn needle(typed: &str) -> String {
+        // Trim ignored NULs along with spaces so neither can hide the other.
+        fold(typed.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+    }
 }
 
-/// Whether `haystack`, folded, matches `needle`: contains it, or for a
-/// needle of one or two characters, has a word that starts with it.
-pub fn matches(haystack: &str, needle: &str) -> bool {
-    let folded = fold(haystack);
-    if needle.chars().count() >= 3 {
-        return folded.contains(needle);
+test_helper! {
+    /// Whether `haystack`, folded, matches `needle`: contains it, or for a
+    /// needle of one or two characters, has a word that starts with it.
+    fn matches(haystack: &str, needle: &str) -> bool {
+        let folded = fold(haystack);
+        if needle.chars().count() >= 3 {
+            return folded.contains(needle);
+        }
+        folded
+            .split(|character: char| !character.is_alphanumeric())
+            .any(|word| word.starts_with(needle))
     }
-    folded
-        .split(|character: char| !character.is_alphanumeric())
-        .any(|word| word.starts_with(needle))
 }
 
 #[cfg(test)]
