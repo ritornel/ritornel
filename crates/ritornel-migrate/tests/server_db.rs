@@ -716,6 +716,25 @@ fn refuses_existing_destination() {
     assert_eq!(std::fs::read(&destination).unwrap(), b"kept");
 }
 
+/// A path named as the source's journal or WAL is: SQLite would delete or
+/// play in what was written there when it next opened the source.
+#[test]
+fn refuses_sidecar_destination() {
+    let (_dir, source, db) = satellite();
+    db.close().unwrap();
+    let v01 = V01Server::open(&source).unwrap();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut destination = source.clone().into_os_string();
+        destination.push(suffix);
+        let destination = PathBuf::from(destination);
+        let Err(Error::Refused(why)) = import_satellite(&v01, &destination) else {
+            panic!("imported into {destination:?}");
+        };
+        assert!(why.contains("journal or WAL"), "{why}");
+        assert!(!destination.exists());
+    }
+}
+
 #[test]
 fn refuses_changed_migration() {
     let (dir, source, db) = satellite();

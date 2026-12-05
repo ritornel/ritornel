@@ -124,7 +124,7 @@ impl fmt::Display for Ledger {
 /// Makes a new database at `destination` with `fill`, all or nothing.
 ///
 /// It refuses if anything is at `destination`, or at the journal and WAL
-/// paths beside it. The database is written to
+/// paths beside it, or if `destination` is named as a journal or WAL is. The database is written to
 /// a file beside it, readable and writable by its owner only on Unix, and
 /// moved into place, never over a file, only once `fill` has returned and
 /// the file is on disk. If anything fails, the file beside it is removed and
@@ -133,6 +133,21 @@ pub fn write_new<T>(
     destination: &Path,
     fill: impl FnOnce(&mut Connection) -> Result<T, Error>,
 ) -> Result<T, Error> {
+    // A database there would take this one for its journal or WAL, and
+    // delete or play it in when next opened.
+    let name = destination
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    if ["-journal", "-wal", "-shm"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        return Err(Error::Refused(format!(
+            "{} is named as a database's journal or WAL is; name another path",
+            destination.display()
+        )));
+    }
     // SQLite would take a journal or WAL file left there for the new
     // database's own, and play it into it.
     for suffix in ["", "-journal", "-wal", "-shm"] {

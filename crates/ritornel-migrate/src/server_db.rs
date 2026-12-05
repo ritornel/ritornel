@@ -468,15 +468,12 @@ impl V01Server {
         // `v0.2` will not start with a handoff marker that names no command.
         let mut statement = self.connection.prepare(
             "SELECT key, value_json FROM server_setting
-             WHERE key GLOB 'handoff.load.*' ORDER BY key",
+             WHERE key GLOB 'handoff.load.*'",
         )?;
-        let markers = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Value>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (key, value) in markers {
-            let Value::Text(json) = value else {
+        let mut markers = statement.query([])?;
+        while let Some(row) = markers.next()? {
+            let key: String = row.get(0)?;
+            let Value::Text(json) = row.get(1)? else {
                 return Err(unnamed(&key));
             };
             if serde_json::from_str::<String>(&json)
