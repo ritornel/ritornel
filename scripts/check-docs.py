@@ -117,8 +117,8 @@ for doc_path in [ROOT / "ARCHITECTURE.md", *sorted((ROOT / "docs").rglob("*.md")
 #    and reject legacy `docs/design/` or `docs/plan.md` citations outside
 #    already-frozen migration SQL.
 FROZEN_MIGRATIONS = {
-    "crates/ritornel-engine/migrations/library/0001_library.sql",
-    "crates/ritornel-engine/migrations/library/0004_observation_recording_correction.sql",
+    "crates/ritornel-migrate/migrations/library/0001_library.sql",
+    "crates/ritornel-migrate/migrations/library/0004_observation_recording_correction.sql",
 }
 path_re = re.compile(r"docs/internals/([A-Za-z0-9._-]+\.md)")
 legacy_doc_re = re.compile(r"docs/(?:design/[A-Za-z0-9._-]+|plan\.md)")

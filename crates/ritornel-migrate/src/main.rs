@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! ritornel-migrate satellite --src <v0.1 server.db> --dst <new v0.2 server.db>
+//! ritornel-migrate hub --src <v0.1 data folder> --dst <v0.2 data folder>
 //! ```
 
 use std::ffi::OsString;
@@ -10,19 +11,21 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use ritornel_migrate::Error;
+use ritornel_migrate::library_db::import_hub;
 use ritornel_migrate::server_db::{V01Server, import_satellite};
-use ritornel_migrate::{Error, Ledger};
 
 const USAGE: &str =
-    "usage: ritornel-migrate satellite --src <v0.1 server.db> --dst <new v0.2 server.db>";
+    "usage: ritornel-migrate satellite --src <v0.1 server.db> --dst <new v0.2 server.db>
+       ritornel-migrate hub --src <v0.1 data folder> --dst <v0.2 data folder>";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Nothing is left to do if the terminal is gone, so a failed write is
     // not reported.
     match run(&args) {
-        Ok(ledger) => {
-            let _ = write!(std::io::stdout(), "{ledger}");
+        Ok(said) => {
+            let _ = write!(std::io::stdout(), "{said}");
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -32,16 +35,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[OsString]) -> Result<Ledger, Error> {
+/// What was imported, as the ledgers say it.
+fn run(args: &[OsString]) -> Result<String, Error> {
     let usage = || Error::Refused(USAGE.to_owned());
     let [command, flags @ ..] = args else {
         return Err(usage());
     };
-    if command != "satellite" {
-        return Err(usage());
-    }
     let (src, dst) = paths(flags).ok_or_else(usage)?;
-    import_satellite(&V01Server::open(&src)?, &dst)
+    match command.to_str() {
+        Some("satellite") => Ok(import_satellite(&V01Server::open(&src)?, &dst)?.to_string()),
+        Some("hub") => {
+            let (library, server) = import_hub(&src, &dst)?;
+            Ok(format!("{library}\n{server}"))
+        }
+        _ => Err(usage()),
+    }
 }
 
 /// `--src` and `--dst`, each given once, in either order.

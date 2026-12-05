@@ -814,17 +814,14 @@ mod tests {
             Some(identity.server_id)
         );
 
-        // A library at an older schema, which opening would migrate, and
-        // which reading leaves as it was.
+        // A v0.1 library, which this program imports rather than migrates,
+        // and which reading leaves as it was.
         let mut db = rusqlite::Connection::open(&library).unwrap();
-        migrate::run(
-            &mut db,
-            &migrate::LIBRARY[..2],
-            &FixedClock::at(1_763_000_000_000),
-        )
+        crate::testing::in_place(&mut db, 2);
+        db.execute_batch(include_str!(
+            "../../ritornel-migrate/tests/fixtures/library/0002.sql"
+        ))
         .unwrap();
-        db.execute_batch(include_str!("../saved/library/0002.sql"))
-            .unwrap();
         drop(db);
         let before = std::fs::read(&library).unwrap();
         assert_eq!(
@@ -834,7 +831,7 @@ mod tests {
         assert!(
             pending_migrations(&library, Database::Library)
                 .unwrap()
-                .is_some()
+                .is_none()
         );
         assert_eq!(std::fs::read(&library).unwrap(), before);
     }

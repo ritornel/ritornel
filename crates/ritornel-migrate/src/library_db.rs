@@ -1,0 +1,604 @@
+//! `library.db`, from `v0.1` to `v0.2`.
+//!
+//! Before `v0.2`, the server changed `library.db` in place, a numbered
+//! migration at a time. `v0.2` starts over at one, `0001_initial`, whose
+//! schema is the one those migrations end at. A `v0.1` library's schema is
+//! held to the one the migrations its ledger names made. It is then copied
+//! to a scratch file and brought to the end of them there, by the same SQL
+//! that once ran in place ([`IN_PLACE`]). Its rows then go table for table,
+//! with their row IDs, into a new database that `0001_initial` made. The
+//! source is never written.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use ritornel_store::SystemClock;
+use ritornel_store::migrate::{self, Migrated, Migration};
+use rusqlite::backup::NO_PROGRESS;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, MAIN_DB, OptionalExtension, Transaction};
+use tempfile::{NamedTempFile, PersistError, TempDir};
+
+use crate::server_db::{Ejection, SkipChoice, V01Server};
+use crate::{
+    Error, Ledger, Source, first_read, folder, intact, linked, private_tempdir, read_only, refused,
+    scratch, staged, unlike_sidecar, vacant, with_suffix, write_new,
+};
+
+/// In-place migrations of `library.db`, each by its number and file name.
+macro_rules! shipped {
+    ($($version:literal $name:literal)*) => {
+        [$(Migration {
+            version: $version,
+            name: $name,
+            sql: include_str!(concat!("../migrations/library/", $name, ".sql")),
+        }),*]
+    };
+}
+
+/// The in-place migrations of `library.db`, as they shipped: `v0.1`'s
+/// thirteen, then three made before `v0.2` started over. A library whose
+/// ledger holds any first part of them is imported.
+pub const IN_PLACE: [Migration; 16] = shipped! {
+    1 "0001_library"
+    2 "0002_fold_search_text"
+    3 "0003_claim_and_love_indexes"
+    4 "0004_observation_recording_correction"
+    5 "0005_artist_keys"
+    6 "0006_alias_spellings_and_unbind"
+    7 "0007_delivery_sender"
+    8 "0008_spotify_streams"
+    9 "0009_corrections"
+    10 "0010_actor_attribution"
+    11 "0011_external_players"
+    12 "0012_portable_sync"
+    13 "0013_mtp_zune_sync"
+    14 "0014_device_skip_choice"
+    15 "0015_member_anchored_identity_and_curation_decision"
+    16 "0016_resolver_task_and_catalog_revisions"
+};
+
+/// The rows a library import wrote, by `v0.2` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Copied {
+    /// Each table, by name, and how many rows went into it.
+    pub tables: Vec<(String, i64)>,
+}
+
+impl fmt::Display for Copied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{:<34} {:>9}", "v0.2 library.db", "rows")?;
+        for (table, rows) in &self.tables {
+            writeln!(f, "{table:<34} {rows:>9}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Brings `connection` forward through the first `upto` of [`IN_PLACE`], as
+/// the server did before `v0.2`, with the `search_fold` function `0002`
+/// calls.
+pub fn in_place(
+    connection: &mut Connection,
+    upto: usize,
+) -> Result<Migrated, ritornel_store::Error> {
+    let migrations = IN_PLACE.get(..upto).ok_or(ritornel_store::Error::Invalid(
+        "there are 16 in-place migrations",
+    ))?;
+    connection.create_scalar_function(
+        "search_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(ctx
+                .get::<Option<String>>(0)?
+                .as_deref()
+                .map(ritornel_domain::normalize::fold))
+        },
+    )?;
+    let migrated = migrate::run(connection, migrations, &SystemClock);
+    let removed = connection.remove_function("search_fold", 1);
+    migrated.and_then(|migrated| removed.map(|()| migrated).map_err(Into::into))
+}
+
+/// Imports the `v0.1` `library.db` at `source` into a new `v0.2` one at
+/// `destination`, with [`write_new`], and says how many rows went into each
+/// table.
+///
+/// It refuses a database that is damaged, holds no library, has a ledger
+/// that is not a first part of [`IN_PLACE`] as shipped, or has tables that
+/// were changed after the migrations made them. A hub's cutover is
+/// [`import_hub`], which adds what the hub's `server.db` holds for the
+/// library.
+pub fn import(source: &Path, destination: &Path) -> Result<Copied, Error> {
+    let v01 = open(source)?;
+    vacant(destination)?;
+    // Removed only after the database it is attached to is closed.
+    let scratch = scratch(folder(destination))?;
+    write_new(destination, |connection| {
+        fill(&v01, &scratch, connection, |_| Ok(()))
+    })
+}
+
+/// Imports a hub: the `v0.1` `library.db` and `server.db` in the folder
+/// `source` into new `v0.2` ones in the folder `destination`, whose own
+/// folder must be there.
+///
+/// The library takes the sync skip choices and device ejections `v0.1` kept
+/// in `server.db`, at the revision the library is at. Before it writes
+/// anything, it refuses a `server.db` that `v0.2` would not open the library
+/// with, a `destination` that would put a file or folder where SQLite looks
+/// for a source database or its journal or WAL, and what [`import`] and
+/// [`V01Server::open`] refuse.
+///
+/// Both new files are written and on disk before either is put in place. If
+/// `destination` is not there, they are put in a new folder beside it that
+/// only its owner may open on Unix, which is then renamed to it. If it is,
+/// they are moved into it one after the other, and if the second cannot be,
+/// the first is removed again. Stopped between the two, it leaves
+/// `library.db` there without `server.db`, which an import again refuses
+/// until `library.db` is removed.
+pub fn import_hub(source: &Path, destination: &Path) -> Result<(Copied, Ledger), Error> {
+    if destination.as_os_str().is_empty() {
+        return Err(refused("name a folder to import the hub into"));
+    }
+    apart(source, destination)?;
+    for name in ["library.db", "server.db"] {
+        vacant(&destination.join(name))?;
+    }
+    let server = V01Server::open(&source.join("server.db"))?;
+    let library = open(&source.join("library.db"))?;
+    hub(&server, &library)?;
+    let staging = match destination.symlink_metadata() {
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some(private_tempdir(folder(destination))?)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let into = staging.as_ref().map_or(destination, TempDir::path);
+    let scratch = scratch(into)?;
+    let (library_file, copied) = staged(into, |connection| {
+        fill(&library, &scratch, connection, |transaction| {
+            take(transaction, &server.skip_choices()?, &server.ejections()?)
+        })
+    })?;
+    scratch.close()?;
+    let (server_file, ledger) = staged(into, |connection| server.fill(connection))?;
+    let library_at = into.join("library.db");
+    library_file
+        .persist_noclobber(&library_at)
+        .map_err(|error| error.error)?;
+    if let Err(PersistError { error, .. }) = server_file.persist_noclobber(into.join("server.db")) {
+        // A file in the folder made for them goes with it.
+        let unlinked = staging.is_none().then(|| std::fs::remove_file(&library_at));
+        return Err(match unlinked {
+            Some(Err(unlinked)) => Error::Io(std::io::Error::other(format!(
+                "server.db could not be put in place ({error}), nor library.db removed again \
+                 ({unlinked}): remove {} before importing again",
+                library_at.display()
+            ))),
+            _ => error.into(),
+        });
+    }
+    // The folder that now lists the new files.
+    let listing = match staging {
+        None => destination,
+        Some(staging) => {
+            sync(staging.path())?;
+            std::fs::rename(staging.path(), destination)?;
+            // Renamed, it is no longer there to be removed when dropped.
+            let _ = staging.keep();
+            folder(destination)
+        }
+    };
+    sync(listing).map_err(|error| {
+        Error::Io(std::io::Error::other(format!(
+            "library.db and server.db are in {}, but the folder's list of files may not be on \
+             disk: {error}",
+            destination.display()
+        )))
+    })?;
+    Ok((copied, ledger))
+}
+
+/// Opens the `v0.1` library at `source` without writing to it, and refuses
+/// it unless it can be imported.
+fn open(source: &Path) -> Result<Source, Error> {
+    let v01 = read_only(source)?;
+    check(&v01).map_err(|error| first_read(source, error))?;
+    Ok(v01)
+}
+
+/// Refuses a `destination` that is, or would hold, a `v0.1` database in
+/// `source`, or a journal or WAL of one, where SQLite would take what is
+/// made for the database's own, or that is named as a journal or WAL is.
+fn apart(source: &Path, destination: &Path) -> Result<(), Error> {
+    // Folders may not tell `Server.db` from `server.db`.
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    // Where the folder will be, links followed, and the files made in it.
+    let made = lower(&match destination.canonicalize() {
+        Ok(real) => real,
+        Err(_) => folder(destination)
+            .canonicalize()
+            .map_err(|error| refused(format!("{}: {error}", folder(destination).display())))?
+            .join(destination.file_name().unwrap_or_default()),
+    });
+    let made = ["library.db", "server.db"].map(|new| made.join(new));
+    for name in ["library.db", "server.db"] {
+        // A source that is not there is refused when it is opened.
+        let files = [
+            source.canonicalize().map(|source| source.join(name)),
+            source.join(name).canonicalize(),
+        ];
+        for file in files.into_iter().flatten() {
+            for suffix in ["", "-journal", "-wal", "-shm"] {
+                let taken = lower(&with_suffix(&file, suffix));
+                if made.iter().any(|made| made.starts_with(&taken)) {
+                    return Err(refused(format!(
+                        "{} would put a file or folder at {}{suffix}, which SQLite reads with a \
+                         v0.1 database: name another folder",
+                        destination.display(),
+                        file.display()
+                    )));
+                }
+            }
+        }
+    }
+    // Folders may not tell `café-wal` from `cafe\u{301}-wal` either, or a
+    // source's WAL from it under another spelling.
+    unlike_sidecar(destination)
+}
+
+/// Refuses a `server.db` that `v0.2` would not open `library` with when it
+/// starts: one that is not the server the library's hub pointer names, or
+/// does not say it is that library's hub, unless it has no role yet and no
+/// hub, when `v0.2` finishes making it the hub.
+fn hub(server: &V01Server, library: &Connection) -> Result<(), Error> {
+    let (library_id, hub): (Vec<u8>, Option<Vec<u8>>) = library.query_row(
+        "SELECT m.library_id, s.public_id
+         FROM library_meta m LEFT JOIN server s ON s.id = m.hub_server_id",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let ours: Option<bool> = server
+        .connection
+        .query_row(
+            "SELECT server_id IS ?1
+                    AND ((role = 'hub' AND library_id IS ?2)
+                         OR (role = 'unassigned' AND NOT EXISTS (SELECT 1 FROM hub_link)))
+             FROM server_identity",
+            (hub, library_id),
+            |row| row.get(0),
+        )
+        .optional()?;
+    if ours != Some(true) {
+        return Err(refused(
+            "this server.db is not the library's hub's: import the hub's own with its \
+             library.db, or a satellite's alone",
+        ));
+    }
+    Ok(())
+}
+
+/// Puts a hub's sync skip choices and device ejections from its `server.db`
+/// into its library.
+fn take(
+    transaction: &Transaction<'_>,
+    skips: &[SkipChoice],
+    ejections: &[Ejection],
+) -> Result<(), Error> {
+    let failed = |from, into| move |source| Error::Copy { from, into, source };
+    for skip in skips {
+        let written = transaction
+            .execute(
+                "INSERT INTO device_skip_choice
+                   (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+                 SELECT t.id, ?2, ?3, ?4, ?5, m.rev
+                 FROM sync_target t, library_meta m WHERE t.public_id = ?1",
+                (
+                    skip.target_uuid,
+                    skip.action_uuid,
+                    skip.sync_object_id,
+                    &skip.signature,
+                    skip.updated_at_ms,
+                ),
+            )
+            .map_err(failed("sync_choice", "device_skip_choice"))?;
+        if written == 0 {
+            return Err(refused(
+                "a sync skip choice in server.db is for a device the library does not have",
+            ));
+        }
+    }
+    // Of two ejections that differ, neither is surely the later: clocks
+    // step, and the two copies may have gone their own ways.
+    for ejection in ejections {
+        let written = transaction
+            .execute(
+                "UPDATE sync_target SET ejected_at_ms = ?2,
+                   rev = iif(ejected_at_ms IS NULL, (SELECT rev FROM library_meta), rev)
+                 WHERE public_id = ?1 AND coalesce(ejected_at_ms, ?2) = ?2",
+                (ejection.target_uuid, ejection.ejected_at_ms),
+            )
+            .map_err(failed("sync_eject", "sync_target"))?;
+        if written == 0 {
+            return Err(refused(
+                "a device ejection in server.db is for a device the library does not have, or \
+                 differs from the one the library holds",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Writes the list of files in `folder` to its disk, on Unix, where a
+/// folder opens as a file.
+fn sync(folder: &Path) -> Result<(), Error> {
+    if cfg!(unix) {
+        std::fs::File::open(folder)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Fills `connection`, a new database, from `v01`, a checked library, by
+/// way of a copy in `scratch`, an empty file. `also` is run on it after
+/// its rows are in and before it is committed. It says how many rows each
+/// table then holds.
+fn fill(
+    v01: &Connection,
+    scratch: &NamedTempFile,
+    connection: &mut Connection,
+    also: impl FnOnce(&Transaction<'_>) -> Result<(), Error>,
+) -> Result<Copied, Error> {
+    let Some(scratch_path) = scratch.path().to_str() else {
+        return Err(refused(format!(
+            "{}: SQLite cannot attach a path that is not UTF-8",
+            scratch.path().display()
+        )));
+    };
+    // The source was read whole when it was checked, so what fails here is
+    // the scratch file.
+    v01.backup(MAIN_DB, scratch_path, NO_PROGRESS)?;
+    let mut forward = Connection::open(scratch_path)?;
+    // In WAL mode, it would leave a WAL beside it if anything fails.
+    forward.pragma_update(None, "journal_mode", "DELETE")?;
+    in_place(&mut forward, IN_PLACE.len())?;
+    forward.close().map_err(|(_, error)| error)?;
+    migrate::run(connection, migrate::LIBRARY, &SystemClock)?;
+    connection.execute("ATTACH DATABASE ?1 AS v01", [scratch_path])?;
+    let copied = commit(connection, also);
+    // Detached before the scratch file is removed, as Windows needs.
+    let detached = connection.execute_batch("DETACH DATABASE v01");
+    copied.and_then(|copied| detached.map(|()| copied).map_err(Error::from))
+}
+
+/// Copies the attached `v01` into `connection` with `also`, in one
+/// transaction, and says how many rows each table then holds.
+fn commit(
+    connection: &mut Connection,
+    also: impl FnOnce(&Transaction<'_>) -> Result<(), Error>,
+) -> Result<Copied, Error> {
+    connection.pragma_update(None, "foreign_keys", false)?;
+    let transaction = connection.transaction()?;
+    let tables = copy(&transaction)?;
+    also(&transaction)?;
+    linked(&transaction, "")?;
+    let mut copied = Copied::default();
+    for table in tables {
+        let rows = transaction.query_row(
+            &format!("SELECT count(*) FROM main.\"{table}\""),
+            [],
+            |row| row.get(0),
+        )?;
+        copied.tables.push((table, rows));
+    }
+    transaction.commit()?;
+    Ok(copied)
+}
+
+/// Refuses a `v0.1` library that cannot be taken forward.
+fn check(v01: &Connection) -> Result<(), Error> {
+    intact(v01)?;
+    let not_ours = || refused("this is not a Ritornel library.db: it has no migration ledger");
+    let at = migrate::check_compatible(v01, &IN_PLACE).map_err(|error| match error {
+        ritornel_store::Error::ForeignDatabase => not_ours(),
+        error => refused(format!(
+            "this library.db's migrations are not those v0.1 shipped: {error}"
+        )),
+    })?;
+    if at == 0 {
+        return Err(not_ours());
+    }
+    let mut shipped = Connection::open_in_memory()?;
+    in_place(&mut shipped, at)?;
+    same_schema(&shipped, v01, at)?;
+    let names = v01
+        .prepare("SELECT name FROM schema_migration ORDER BY version")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let ran = IN_PLACE.map(|shipped| shipped.name);
+    if names != ran.get(..at).unwrap_or_default() {
+        return Err(refused(
+            "this library.db's migrations were renamed after v0.1 ran them",
+        ));
+    }
+    linked(v01, "the database is damaged: ")?;
+    let libraries: i64 =
+        v01.query_row("SELECT count(*) FROM library_meta", [], |row| row.get(0))?;
+    if libraries == 0 {
+        return Err(refused(
+            "this library.db holds no library: create one under v0.1, or start v0.2 without it",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses unless `v01` has every table, index, trigger and view `shipped`,
+/// which the first `at` of [`IN_PLACE`] made, has, made by the same SQL but
+/// for its comments and spacing, and nothing else. A library made by an
+/// early build keeps the comments its tables were first made with. SQLite's
+/// planner statistics are not schema.
+fn same_schema(shipped: &Connection, v01: &Connection, at: usize) -> Result<(), Error> {
+    type Object = (String, String, String, Option<String>);
+    let objects = |db: &Connection| -> Result<BTreeSet<Object>, Error> {
+        let mut statement = db.prepare(
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema
+             WHERE name NOT LIKE 'sqlite\\_stat%' ESCAPE '\\'",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                let sql: Option<String> = row.get(3)?;
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    sql.as_deref().map(bare),
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    };
+    let (shipped, found) = (objects(shipped)?, objects(v01)?);
+    if let Some((kind, name, ..)) = shipped.symmetric_difference(&found).next() {
+        return Err(refused(format!(
+            "this library.db's schema differs from what v0.1's first {at} migrations made, at \
+             the {kind} {name}: it was changed after they made it"
+        )));
+    }
+    Ok(())
+}
+
+/// `sql` as SQLite reads it, without its comments, and with every run of
+/// white space one space, or none beside a parenthesis, comma or semicolon.
+fn bare(sql: &str) -> String {
+    // No token runs on into one of these.
+    let tight = |c: char| matches!(c, '(' | ')' | ',' | ';');
+    let mut words = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut space = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '-' if chars.peek() == Some(&'-') => {
+                while chars.next_if(|&next| next != '\n').is_some() {}
+                space = true;
+                continue;
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for next in chars.by_ref() {
+                    if (last, next) == ('*', '/') {
+                        break;
+                    }
+                    last = next;
+                }
+                space = true;
+                continue;
+            }
+            ' ' | '\t' | '\n' | '\r' | '\x0c' => {
+                space = true;
+                continue;
+            }
+            _ => {}
+        }
+        if space && words.chars().next_back().is_some_and(|last| !tight(last)) && !tight(c) {
+            words.push(' ');
+        }
+        space = false;
+        words.push(c);
+        // A doubled quote inside one ends it and starts another at once,
+        // and is kept as it was.
+        let close = match c {
+            '\'' | '"' | '`' => c,
+            '[' => ']',
+            _ => continue,
+        };
+        for next in chars.by_ref() {
+            words.push(next);
+            if next == close {
+                break;
+            }
+        }
+    }
+    words
+}
+
+/// Copies every row of every table but the ledger from the attached `v01`,
+/// with its row ID, and names the tables. The new tables' triggers are set
+/// aside while it does, as they were not there when many of the rows were
+/// first written, and the tables FTS5 keeps for the search index are copied
+/// as they are.
+fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
+    let triggers: Vec<(String, String)> = transaction
+        .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY rowid")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (name, _) in &triggers {
+        transaction.execute_batch(&format!("DROP TRIGGER main.\"{name}\""))?;
+    }
+    let tables: Vec<(String, String, bool)> = transaction
+        .prepare(
+            "SELECT name, type, wr FROM pragma_table_list
+             WHERE schema = 'main' AND type IN ('table', 'shadow')
+               AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name <> 'schema_migration'
+             ORDER BY name",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut copied = Vec::new();
+    for (table, kind, without_rowid) in tables {
+        let columns: Vec<String> = transaction
+            .prepare("SELECT '\"' || name || '\"' FROM pragma_table_info(?1, 'main') ORDER BY cid")?
+            .query_map([&table], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut columns = columns.join(", ");
+        if !without_rowid {
+            columns = format!("rowid, {columns}");
+        }
+        if kind == "shadow" {
+            transaction.execute(&format!("DELETE FROM main.\"{table}\""), [])?;
+        }
+        transaction.execute(
+            &format!(
+                "INSERT INTO main.\"{table}\" ({columns}) SELECT {columns} FROM v01.\"{table}\""
+            ),
+            [],
+        )?;
+        copied.push(table);
+    }
+    for (_, sql) in &triggers {
+        transaction.execute_batch(sql)?;
+    }
+    Ok(copied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bare;
+
+    #[test]
+    fn bare_normalizes_like_sqlite() {
+        for (sql, same) in [
+            ("x INTEGER /* note */)", "x INTEGER)"),
+            ("t ( /**/ x , y )", "t(x,y)"),
+            ("a/*c*/b", "a b"),
+            ("CREATE/*x*/TABLE t", "CREATE TABLE t"),
+            ("a -- to the end", "a"),
+            ("a /*/ b */ c", "a c"),
+            ("a/**/b", "a b"),
+        ] {
+            assert_eq!(bare(sql), bare(same), "{sql}");
+        }
+        for (sql, other) in [
+            ("a\u{a0}b", "a b"),
+            ("a\u{2003}b", "a b"),
+            ("'a''b'", "'a' 'b'"),
+            ("'a /* b */ c'", "'a c'"),
+            ("- -1", "--1"),
+        ] {
+            assert_ne!(bare(sql), bare(other), "{sql}");
+        }
+    }
+}

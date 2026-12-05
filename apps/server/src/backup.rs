@@ -1104,224 +1104,6 @@ mod tests {
         dir
     }
 
-    #[tokio::test]
-    async fn a_failed_upgrade_takes_one_snapshot_until_repaired() {
-        let scratch = Scratch::new();
-        let dir = data(&scratch);
-        with_library(&dir);
-        let start = || async {
-            crate::Server::start(
-                crate::HeldDir::take(dir.root().to_owned())?,
-                crate::Listen::on_port(0),
-                Arc::new(SystemClock),
-                Arc::new(OsEntropy),
-            )
-            .await
-        };
-        // Complete initial server startup (e.g. computer-name initialization)
-        // before rolling back library.db so failed upgrade retries leave
-        // server.db unchanged until the test explicitly modifies it.
-        start().await.unwrap().stop().await.unwrap();
-        // Build a library database one migration behind current (schema 14)
-        // with the same hub identity so startup exercises pre-migration
-        // snapshots, retry reuse, state invalidation, and a real migration 15.
-        let old = scratch.path().join("previous-library.db");
-        {
-            let migrations_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../crates/ritornel-engine/migrations/library");
-            let mut entries: Vec<_> = std::fs::read_dir(&migrations_dir)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|s| s.split('_').next())
-                        .and_then(|n| n.parse::<i64>().ok())
-                        .is_some_and(|v| v <= 14)
-                })
-                .collect();
-            entries.sort();
-            let conn = rusqlite::Connection::open(&old).unwrap();
-            conn.create_scalar_function(
-                "search_fold",
-                1,
-                rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-                |ctx| ctx.get::<Option<String>>(0),
-            )
-            .unwrap();
-            for path in entries {
-                let sql = std::fs::read_to_string(&path).unwrap();
-                conn.execute_batch(&sql).unwrap();
-            }
-            conn.execute(
-                "ATTACH DATABASE ?1 AS cur",
-                [dir.library_db().to_str().unwrap()],
-            )
-            .unwrap();
-            conn.execute_batch(
-                "INSERT INTO schema_migration
-                   SELECT version, name, checksum, applied_at_ms
-                   FROM cur.schema_migration WHERE version <= 14;
-                 INSERT INTO server SELECT * FROM cur.server;
-                 INSERT INTO library_meta
-                   (id, library_id, hub_server_id, hub_epoch, rev, created_at_ms)
-                   SELECT id, library_id, hub_server_id, hub_epoch, rev, created_at_ms
-                   FROM cur.library_meta;
-                 INSERT INTO library_revision SELECT * FROM cur.library_revision;
-                 INSERT INTO listener SELECT * FROM cur.listener;
-                 INSERT INTO history_endpoint SELECT * FROM cur.history_endpoint;
-                 DETACH DATABASE cur;",
-            )
-            .unwrap();
-        }
-        std::fs::copy(&old, dir.library_db()).unwrap();
-        rusqlite::Connection::open(dir.server_db())
-            .unwrap()
-            .execute(
-                "INSERT INTO server_setting (key, value_json) VALUES ('test.setting', '1')",
-                [],
-            )
-            .unwrap();
-        rusqlite::Connection::open(dir.library_db())
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER fail_upgrade BEFORE INSERT ON schema_migration BEGIN
-                 SELECT raise(ABORT, 'migration failed'); END",
-            )
-            .unwrap();
-        assert!(matches!(
-            start().await,
-            Err(crate::Error::Library(
-                ritornel_engine::Error::MigrationFailed { .. }
-            ))
-        ));
-        let original = finished(&dir.backups());
-        assert_eq!(original.len(), 1);
-        for _ in 0..3 {
-            assert!(matches!(
-                start().await,
-                Err(crate::Error::Library(
-                    ritornel_engine::Error::MigrationFailed { .. }
-                ))
-            ));
-        }
-        assert_eq!(finished(&dir.backups()), original);
-
-        // A previous build changes an existing setting while the failed
-        // upgrade's marker remains. The row count, ID and schema all match.
-        let sqlite = rusqlite::Connection::open(dir.server_db()).unwrap();
-        assert_eq!(
-            sqlite
-                .execute(
-                    "UPDATE server_setting SET value_json = '2' WHERE key = 'test.setting'",
-                    []
-                )
-                .unwrap(),
-            1
-        );
-        drop(sqlite);
-        assert!(matches!(
-            start().await,
-            Err(crate::Error::Library(
-                ritornel_engine::Error::MigrationFailed { .. }
-            ))
-        ));
-        let updated = finished(&dir.backups());
-        assert_eq!(updated.len(), 2);
-        let marker = MigrationBackup::read(&dir.root().join(MIGRATION_BACKUP)).unwrap();
-        let value: String = rusqlite::Connection::open(marker.path.join("server.db"))
-            .unwrap()
-            .query_row(
-                "SELECT value_json FROM server_setting WHERE key = 'test.setting'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(value, "2");
-
-        rusqlite::Connection::open(dir.library_db())
-            .unwrap()
-            .execute_batch("DROP TRIGGER fail_upgrade")
-            .unwrap();
-        start().await.unwrap().stop().await.unwrap();
-        assert_eq!(finished(&dir.backups()), updated);
-        assert!(!dir.root().join(MIGRATION_BACKUP).exists());
-
-        std::fs::copy(&old, dir.library_db()).unwrap();
-        start().await.unwrap().stop().await.unwrap();
-        assert_eq!(finished(&dir.backups()).len(), 3);
-    }
-
-    #[tokio::test]
-    async fn a_failed_library_migration_keeps_one_snapshot_as_receipts_expire() {
-        const THIRTY_DAYS_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
-        let scratch = Scratch::new();
-        let dir = data(&scratch);
-        with_library(&dir);
-        let clock = Arc::new(crate::testing::SetClock::at(AT));
-        let start = || async {
-            crate::Server::start(
-                crate::HeldDir::take(dir.root().to_owned())?,
-                crate::Listen::on_port(0),
-                clock.clone(),
-                Arc::new(OsEntropy),
-            )
-            .await
-        };
-        start().await.unwrap().stop().await.unwrap();
-
-        // Make library migration 2 fail when it records its ledger entry.
-        let library = rusqlite::Connection::open(dir.library_db()).unwrap();
-        library
-            .execute_batch(
-                "DROP TRIGGER IF EXISTS schema_migration_no_delete;
-                 CREATE TEMP TABLE later_migrations AS
-                   SELECT * FROM schema_migration WHERE version > 1;
-                 DELETE FROM schema_migration WHERE version > 1;
-                 CREATE TRIGGER fail_migration BEFORE INSERT ON schema_migration BEGIN
-                   SELECT raise(ABORT, 'migration failed');
-                 END",
-            )
-            .unwrap();
-        let server = rusqlite::Connection::open(dir.server_db()).unwrap();
-        for (key, created_at) in [(1u8, AT - THIRTY_DAYS_MS - 1), (2, AT - THIRTY_DAYS_MS + 1)] {
-            server
-                .execute(
-                    "INSERT INTO command_receipt
-                     (command_uuid, request_fingerprint, method, result_json, created_at_ms)
-                     VALUES (?1, zeroblob(32), 'queue.clear', 'null', ?2)",
-                    ([key; 16], created_at),
-                )
-                .unwrap();
-        }
-        let receipts = || -> i64 {
-            server
-                .query_row("SELECT count(*) FROM command_receipt", [], |row| row.get(0))
-                .unwrap()
-        };
-        for elapsed in [0, 10_000, 20_000] {
-            clock.set(AT + elapsed);
-            assert!(matches!(
-                start().await,
-                Err(crate::Error::Library(
-                    ritornel_engine::Error::MigrationFailed { version: 2, .. }
-                ))
-            ));
-            assert_eq!(finished(&dir.backups()).len(), 1);
-            assert_eq!(receipts(), 2);
-        }
-        library
-            .execute_batch(
-                "DROP TRIGGER fail_migration;
-                 INSERT INTO schema_migration SELECT * FROM later_migrations",
-            )
-            .unwrap();
-        drop(library);
-        start().await.unwrap().stop().await.unwrap();
-        assert_eq!(receipts(), 0);
-        assert_eq!(finished(&dir.backups()).len(), 1);
-    }
-
     #[test]
     fn retries_replace_missing_or_incomplete_snapshots_and_back_up_a_replaced_database() {
         let scratch = Scratch::new();
@@ -1412,6 +1194,124 @@ mod tests {
             .execute("UPDATE library_meta SET rev = rev + 1", [])
             .unwrap();
         assert_ne!(take(AT), earlier);
+    }
+
+    /// A setting changed in place keeps the row count, row IDs and schema,
+    /// and still needs a new copy.
+    #[test]
+    fn a_setting_changed_in_place_requires_a_new_copy() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let server = rusqlite::Connection::open(dir.server_db()).unwrap();
+        server
+            .execute(
+                "INSERT INTO server_setting (key, value_json) VALUES ('test.setting', '1')",
+                [],
+            )
+            .unwrap();
+        let place = elsewhere(&scratch);
+        let take = |at| {
+            before_migrations(&dir, Some(&place), at, server_pending(), &|_| {})
+                .unwrap()
+                .taken
+                .unwrap()
+        };
+        let first = take(AT);
+        assert_eq!(take(AT + 1), first);
+        let changed = server
+            .execute(
+                "UPDATE server_setting SET value_json = '2' WHERE key = 'test.setting'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let updated = take(AT + 2);
+        assert_ne!(updated, first);
+        let value: String = rusqlite::Connection::open(updated.path.join("server.db"))
+            .unwrap()
+            .query_row(
+                "SELECT value_json FROM server_setting WHERE key = 'test.setting'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "2");
+    }
+
+    /// A library that does not open stops the start before old receipts
+    /// are swept or the marker of a migration's copy is cleared; one that
+    /// opens does both.
+    #[tokio::test]
+    async fn a_library_that_does_not_open_keeps_receipts_and_marker() {
+        const THIRTY_DAYS_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        with_library(&dir);
+        let clock = Arc::new(crate::testing::SetClock::at(AT));
+        let start = || async {
+            crate::Server::start(
+                crate::HeldDir::take(dir.root().to_owned())?,
+                crate::Listen::on_port(0),
+                clock.clone(),
+                Arc::new(OsEntropy),
+            )
+            .await
+        };
+        start().await.unwrap().stop().await.unwrap();
+        let library = rusqlite::Connection::open(dir.library_db()).unwrap();
+        let (trigger, checksum): (String, Vec<u8>) = library
+            .query_row(
+                "SELECT (SELECT sql FROM sqlite_schema WHERE name = 'schema_migration_no_update'),
+                        checksum
+                 FROM schema_migration WHERE version = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        library
+            .execute_batch(
+                "DROP TRIGGER schema_migration_no_update;
+                 UPDATE schema_migration SET checksum = zeroblob(32)",
+            )
+            .unwrap();
+        let server = rusqlite::Connection::open(dir.server_db()).unwrap();
+        server
+            .execute(
+                "INSERT INTO command_receipt
+                 (command_uuid, request_fingerprint, method, result_json, created_at_ms)
+                 VALUES (?1, zeroblob(32), 'queue.clear', 'null', ?2)",
+                ([1u8; 16], AT - THIRTY_DAYS_MS - 1),
+            )
+            .unwrap();
+        let receipts = || -> i64 {
+            server
+                .query_row("SELECT count(*) FROM command_receipt", [], |row| row.get(0))
+                .unwrap()
+        };
+        let marker = dir.root().join(MIGRATION_BACKUP);
+        std::fs::write(&marker, b"{}").unwrap();
+        let started = start().await;
+        assert!(
+            matches!(
+                started,
+                Err(crate::Error::Library(
+                    ritornel_engine::Error::ChangedMigration { version: 1 }
+                ))
+            ),
+            "{:?}",
+            started.err()
+        );
+        assert_eq!(receipts(), 1);
+        assert!(marker.exists());
+
+        library
+            .execute("UPDATE schema_migration SET checksum = ?1", [checksum])
+            .unwrap();
+        library.execute_batch(&trigger).unwrap();
+        drop(library);
+        start().await.unwrap().stop().await.unwrap();
+        assert_eq!(receipts(), 0);
+        assert!(!marker.exists());
     }
 
     #[test]

@@ -1,0 +1,1119 @@
+//! Importing invented `v0.1` libraries, saved at earlier schemas, and
+//! holding the result to what the in-place migrations made of the same
+//! library.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use ritornel_migrate::Error;
+use ritornel_migrate::library_db::{IN_PLACE, import, import_hub, in_place};
+use ritornel_migrate::server_db::{V01_MIGRATIONS, V01Server};
+use ritornel_store::{Id, LibraryStore, OsEntropy, ServerStore, SystemClock, migrate};
+use rusqlite::{Connection, params};
+use tempfile::TempDir;
+
+/// The target of the invented library's portable player.
+const PLAYER: [u8; 16] = [0xa1; 16];
+
+/// The invented library's hub.
+const HUB: [u8; 16] = [0x01; 16];
+
+fn folder() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("ritornel-migrate-")
+        .tempdir()
+        .unwrap()
+}
+
+/// The saved invented library at `schema`, at least 12, at `path`: rows
+/// loaded at schemas 2, 9, 10, 11 and 12, then brought forward in place.
+fn v01_library(path: &Path, schema: usize) {
+    let mut db = Connection::open(path).unwrap();
+    for (at, rows) in [
+        (2, include_str!("fixtures/library/0002.sql")),
+        (9, include_str!("fixtures/library/0009.sql")),
+        (10, include_str!("fixtures/library/0010.sql")),
+        (11, include_str!("fixtures/library/0011.sql")),
+        (12, include_str!("fixtures/library/0012.sql")),
+    ] {
+        in_place(&mut db, at).unwrap();
+        db.execute_batch(rows).unwrap();
+    }
+    in_place(&mut db, schema).unwrap();
+}
+
+/// Every row of every table but the ledger, with its row ID where it has
+/// one, as SQL literals: FTS5's own tables included, SQLite's planner
+/// statistics not.
+fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
+    let tables: Vec<(String, bool)> = db
+        .prepare(
+            "SELECT name, wr FROM pragma_table_list
+             WHERE schema = 'main' AND type IN ('table', 'shadow')
+               AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name <> 'schema_migration'",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    tables
+        .into_iter()
+        .map(|(table, without_rowid)| {
+            let mut columns: Vec<String> = db
+                .prepare("SELECT 'quote(\"' || name || '\")' FROM pragma_table_info(?1)")
+                .unwrap()
+                .query_map([&table], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            if !without_rowid {
+                columns.insert(0, "rowid".to_owned());
+            }
+            let rows = db
+                .prepare(&format!(
+                    "SELECT concat_ws(',', {}) FROM \"{table}\" ORDER BY 1",
+                    columns.join(", ")
+                ))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (table, rows)
+        })
+        .collect()
+}
+
+fn one<T: rusqlite::types::FromSql>(db: &Connection, sql: &str) -> T {
+    db.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+/// What is in `dir`, by name.
+fn files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Imports `source` into `dir`, which must be refused with nothing written,
+/// and says why it was.
+fn refusal(dir: &Path, source: &Path) -> String {
+    let before = files(dir);
+    let imported = import(source, &dir.join("library.db"));
+    let Err(Error::Refused(why)) = imported else {
+        panic!("imported, or failed otherwise: {imported:?}");
+    };
+    assert_eq!(files(dir), before, "a refused import left something behind");
+    why
+}
+
+/// Each object's every column, foreign key and index, as SQLite describes
+/// them, in the order the objects were made.
+fn schema(db: &Connection) -> Vec<String> {
+    let described = |sql: &str, name: &str| -> Vec<String> {
+        let mut statement = db.prepare(sql).unwrap();
+        let width = statement.column_count();
+        statement
+            .query_map([name], |row| {
+                (0..width)
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+            .map(|row| format!("{name}: {:?}", row.unwrap()))
+            .collect()
+    };
+    let objects: Vec<(String, String, Option<String>)> = db
+        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut said = Vec::new();
+    for (kind, name, sql) in objects {
+        said.push(format!("{kind} {name}: {sql:?}"));
+        if kind == "table" {
+            said.extend(described("SELECT * FROM pragma_table_xinfo(?1)", &name));
+            said.extend(described(
+                "SELECT * FROM pragma_foreign_key_list(?1)",
+                &name,
+            ));
+            said.extend(described("SELECT * FROM pragma_index_list(?1)", &name));
+        } else if kind == "index" {
+            said.extend(described("SELECT * FROM pragma_index_xinfo(?1)", &name));
+        }
+    }
+    said
+}
+
+#[test]
+fn initial_schema_is_where_in_place_migrations_end() {
+    let mut fresh = Connection::open_in_memory().unwrap();
+    migrate::run(&mut fresh, migrate::LIBRARY, &SystemClock).unwrap();
+    let mut migrated = Connection::open_in_memory().unwrap();
+    in_place(&mut migrated, IN_PLACE.len()).unwrap();
+    assert_eq!(schema(&fresh), schema(&migrated));
+}
+
+/// A library at each schema imported, against the same library brought to
+/// the end of the in-place migrations: every row of every table is the same.
+#[test]
+fn import_matches_in_place() {
+    for schema in [12, 13, 16] {
+        matches_in_place(schema);
+    }
+}
+
+fn matches_in_place(schema: usize) {
+    let dir = folder();
+    let (source, answer) = (dir.path().join("v01.db"), dir.path().join("answer.db"));
+    v01_library(&source, schema);
+    std::fs::copy(&source, &answer).unwrap();
+    let mut answer = Connection::open(&answer).unwrap();
+    in_place(&mut answer, IN_PLACE.len()).unwrap();
+
+    let destination = dir.path().join("library.db");
+    let copied = import(&source, &destination).unwrap();
+    let imported = Connection::open(&destination).unwrap();
+    let expected = rows(&answer);
+    assert_eq!(rows(&imported), expected);
+    let counted: BTreeMap<String, usize> = copied
+        .tables
+        .into_iter()
+        .map(|(table, rows)| (table, usize::try_from(rows).unwrap()))
+        .collect();
+    let held: BTreeMap<String, usize> = expected
+        .into_iter()
+        .map(|(table, rows)| (table, rows.len()))
+        .collect();
+    assert_eq!(counted, held);
+    let ledger: Vec<(i64, String)> = imported
+        .prepare("SELECT version, name FROM schema_migration")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ledger, [(1, "0001_initial".to_owned())]);
+    assert_eq!(one::<String>(&imported, "PRAGMA integrity_check"), "ok");
+    assert_eq!(
+        one::<i64>(&imported, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+    imported
+        .execute(
+            "INSERT INTO search_text (search_text) VALUES ('integrity-check')",
+            [],
+        )
+        .unwrap();
+    // The new library has the triggers a fresh one has.
+    let mut fresh = Connection::open_in_memory().unwrap();
+    migrate::run(&mut fresh, migrate::LIBRARY, &SystemClock).unwrap();
+    let triggers = |db: &Connection| -> Vec<(String, String)> {
+        db.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(triggers(&imported), triggers(&fresh));
+}
+
+/// A frozen migration edited, even in a comment, no longer matches the
+/// ledger of a library it was run on.
+#[test]
+fn in_place_checksums_are_as_shipped() {
+    const SHIPPED: [&str; 16] = [
+        "62cec2a19a590384d34a42a3b8b3bb1c4cabdcc21f7f7371bcd49f848bebee56",
+        "6c46673f3d3da76a0115cc787be0537d9f2ec2660002ca9f579514ff617b498e",
+        "4247daecea906f0640d8aec80e338886d707b933201711d07a6ad210e0b9efb1",
+        "f500fbf7eb27851be43e1fc97395fa05818b4bd0186480758c6161fafd92059a",
+        "87f1f257a31ef76053a0f7f6591d42176859dca46c9e4b8e809a5ea30467b36f",
+        "5d6f0f953a8e5dab6217e7eeb472fcd0c9f5154ea3a65befc16b174ab20e21d1",
+        "273949eacea8c041c35ba8fc54bc4e9c3f74a65a1c73bbf43106c987140c45cb",
+        "e9ce8045bd8ecad934d57ecb7150f891907050e0591b711f9884c1231d1747e1",
+        "55ebfb0e5fc33e399a26a4e8320c51ee33b1f930f98a9327b159c5b5160676dd",
+        "0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1",
+        "6edfa0cbf846ddd34496f299625f01e9ccb53c577905a3cbcfacde5660201b8e",
+        "3d914927a3e61868c895fc77280cb30330795a6bacd6486894293a23172b979e",
+        "4be2faa3b9c1f8af4efb93e2e07378c2a0326483b5f98d3b93d4452eec086969",
+        "f824811452ddb57e76ac61bd134b6c3e7cb5153807917a128daa386ce1c7d539",
+        "9ac0b66fef7b2b73f6e8126f5cb761f73503355119cd8d94e536f30bc8ceaa18",
+        "b935489e05f446f9f78ee2762961d7b3552bbaff64ad6e1e8f3b679f18a81a04",
+    ];
+    let mut db = Connection::open_in_memory().unwrap();
+    in_place(&mut db, IN_PLACE.len()).unwrap();
+    let ledger: Vec<String> = db
+        .prepare("SELECT lower(hex(checksum)) FROM schema_migration ORDER BY version")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ledger, SHIPPED);
+}
+
+#[test]
+fn store_opens_import() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 13);
+    let destination = dir.path().join("library.db");
+    import(&source, &destination).unwrap();
+    let store = LibraryStore::open(
+        &destination,
+        Id::from_bytes(HUB),
+        Arc::new(SystemClock),
+        Arc::new(OsEntropy),
+    )
+    .unwrap();
+    assert_eq!(store.migrations_applied(), 0);
+}
+
+#[test]
+fn import_leaves_source_unchanged() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 12);
+    let before = std::fs::read(&source).unwrap();
+    import(&source, &dir.path().join("library.db")).unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+    assert_eq!(files(dir.path()), ["library.db", "v01.db"]);
+}
+
+/// A library saved at schema 1, before its search text was folded.
+#[test]
+fn schema_1_library_is_found_by_folded_search() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    {
+        let mut db = Connection::open(&source).unwrap();
+        in_place(&mut db, 1).unwrap();
+        db.execute_batch(include_str!("fixtures/library/0001.sql"))
+            .unwrap();
+    }
+    let destination = dir.path().join("library.db");
+    import(&source, &destination).unwrap();
+    let imported = Connection::open(&destination).unwrap();
+    for query in ["title:quael", "artist:solen", "album:blae"] {
+        let key: i64 = imported
+            .query_row(
+                "SELECT rowid FROM search_text WHERE search_text MATCH ?1",
+                [query],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(key, 7 * 8 + 5);
+    }
+}
+
+#[test]
+fn refuses_changed_migration() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 12);
+    Connection::open(&source)
+        .unwrap()
+        .execute(
+            "UPDATE schema_migration SET checksum = zeroblob(32) WHERE version = 3",
+            [],
+        )
+        .unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("migration 3 "), "{why}");
+}
+
+#[test]
+fn refuses_newer_ledger() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 16);
+    Connection::open(&source)
+        .unwrap()
+        .execute(
+            "INSERT INTO schema_migration (version, name, checksum, applied_at_ms)
+             VALUES (17, '0017_later', zeroblob(32), 1)",
+            [],
+        )
+        .unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("schema version 17"), "{why}");
+}
+
+#[test]
+fn refuses_foreign_database() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch("CREATE TABLE somebody_elses (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("not a Ritornel library.db"), "{why}");
+}
+
+#[test]
+fn refuses_library_less_database() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    in_place(&mut Connection::open(&source).unwrap(), 13).unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("holds no library"), "{why}");
+}
+
+#[test]
+fn refuses_changed_schema() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 13);
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch("CREATE TABLE somebody_elses (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("schema differs"), "{why}");
+}
+
+/// `source`, saved at `schema`, with `sql` run on it, which must change
+/// something.
+fn v01_changed(source: &Path, schema: usize, sql: &str) {
+    v01_library(source, schema);
+    let db = Connection::open(source).unwrap();
+    db.execute_batch(&format!(
+        "PRAGMA writable_schema = ON; {sql}; PRAGMA writable_schema = OFF;"
+    ))
+    .unwrap();
+    assert!(db.changes() > 0);
+}
+
+/// A column added, filled, then rebuilt away by migration 15, is still
+/// found: the schema is held to the one its ledger says it is at.
+#[test]
+fn refuses_column_added_before_rebuild() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_changed(
+        &source,
+        13,
+        "ALTER TABLE artist ADD COLUMN curator_note TEXT; UPDATE artist SET curator_note = 'x'",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("the table artist"), "{why}");
+}
+
+/// A name a character SQLite does not take for space was added to.
+#[test]
+fn refuses_alias_changed_by_unicode_space() {
+    for space in [0xa0, 0x2003] {
+        let dir = folder();
+        let source = dir.path().join("v01.db");
+        v01_changed(
+            &source,
+            13,
+            &format!(
+                "UPDATE sqlite_schema
+                 SET sql = replace(sql, 'AS play_event_id', 'AS play_event_id' || char({space}))
+                 WHERE name = 'play_effective'"
+            ),
+        );
+        let why = refusal(dir.path(), &source);
+        assert!(why.contains("the view play_effective"), "{space:x}: {why}");
+    }
+}
+
+#[test]
+fn refuses_renamed_migration() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 13);
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch("UPDATE schema_migration SET name = '0003_renamed' WHERE version = 3")
+        .unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("renamed"), "{why}");
+}
+
+#[test]
+fn refuses_library_without_meta() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 13);
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE library_meta")
+        .unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("the table library_meta"), "{why}");
+}
+
+/// The first page, which holds the schema, written over.
+#[test]
+fn refuses_damaged_first_page() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 13);
+    let mut bytes = std::fs::read(&source).unwrap();
+    bytes[100..4096].fill(0xee);
+    std::fs::write(&source, bytes).unwrap();
+    refusal(dir.path(), &source);
+}
+
+/// A library made by an early build keeps the comments its tables were
+/// first made with.
+#[test]
+fn imports_tables_whose_comments_differ() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_changed(
+        &source,
+        13,
+        "UPDATE sqlite_schema
+         SET sql = replace(sql, '-- ''folder'' and ''lastfm'' in M1', '/* an older
+           word */-- and more')
+         WHERE name = 'source_instance'",
+    );
+    import(&source, &dir.path().join("library.db")).unwrap();
+}
+
+/// Comments right beside a parenthesis.
+#[test]
+fn imports_tables_commented_beside_parentheses() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_changed(
+        &source,
+        13,
+        "UPDATE sqlite_schema
+         SET sql = replace(replace(sql, '(', '( /**/'), ')', ' /* note */)')
+         WHERE name = 'library_meta'",
+    );
+    import(&source, &dir.path().join("library.db")).unwrap();
+}
+
+/// SQLite here reads a journal or WAL beside the file a link leads to, so
+/// one beside the link, which another system would read, is refused rather
+/// than passed over.
+#[cfg(unix)]
+#[test]
+fn hub_refuses_journal_beside_link() {
+    for name in ["library.db", "server.db"] {
+        for suffix in ["-wal", "-journal"] {
+            let (dir, source) = v01_hub(HUB, 13);
+            let linked = dir.path().join("linked");
+            std::fs::create_dir(&linked).unwrap();
+            for file in ["library.db", "server.db"] {
+                std::os::unix::fs::symlink(source.join(file), linked.join(file)).unwrap();
+            }
+            std::fs::write(linked.join(format!("{name}{suffix}")), b"").unwrap();
+            let why = hub_refusal(dir.path(), &linked);
+            assert!(
+                why.contains("a journal or WAL is at"),
+                "{name}{suffix}: {why}"
+            );
+        }
+    }
+}
+
+/// A link that leads to another, with a WAL beside the one between,
+/// which no system's SQLite reads.
+#[cfg(unix)]
+#[test]
+fn refuses_wal_beside_link_between() {
+    let dir = folder();
+    for name in ["real", "between", "linked"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    v01_library(&dir.path().join("real/v01.db"), 13);
+    std::os::unix::fs::symlink("../real/v01.db", dir.path().join("between/v01.db")).unwrap();
+    std::os::unix::fs::symlink("../between/v01.db", dir.path().join("linked/v01.db")).unwrap();
+    std::fs::write(dir.path().join("between/v01.db-wal"), b"").unwrap();
+    let why = refusal(dir.path(), &dir.path().join("linked/v01.db"));
+    assert!(why.contains("between/v01.db-wal"), "{why}");
+}
+
+/// A WAL link that leads nowhere is refused, not passed over, which would
+/// import the library without what is in its WAL.
+#[cfg(unix)]
+#[test]
+fn refuses_dangling_wal_link() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 13);
+    std::os::unix::fs::symlink("gone", dir.path().join("v01.db-wal")).unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("No such file"), "{why}");
+}
+
+/// A file named in another case than it was saved in is no link, on a
+/// system whose folders do not tell cases apart, so its WAL is read.
+#[test]
+fn imports_wal_of_file_named_in_another_case() {
+    let dir = folder();
+    v01_library(&dir.path().join("V01.db"), 13);
+    std::fs::write(dir.path().join("V01.db-wal"), b"").unwrap();
+    let source = dir.path().join("v01.db");
+    if !source.exists() {
+        return;
+    }
+    import(&source, &dir.path().join("library.db")).unwrap();
+}
+
+/// A folder named as a WAL is may be a source's WAL under a spelling that
+/// folders may not tell from the source's own: `Café` here, and `Cafe`
+/// with a combining accent there.
+#[test]
+fn hub_refuses_destination_named_as_sidecar() {
+    let (dir, source) = v01_hub(HUB, 13);
+    #[cfg(unix)]
+    {
+        std::fs::rename(source.join("library.db"), dir.path().join("Caf\u{e9}")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("Caf\u{e9}"), source.join("library.db"))
+            .unwrap();
+    }
+    let before = files(dir.path());
+    for name in ["Cafe\u{301}-wal", "v02-WAL", "v02.db-shm", "v02-journal"] {
+        let imported = import_hub(&source, &dir.path().join(name));
+        let Err(Error::Refused(why)) = imported else {
+            panic!("imported, or failed otherwise: {imported:?}");
+        };
+        assert!(
+            why.contains("named as a database's journal or WAL is"),
+            "{why}"
+        );
+        assert_eq!(files(dir.path()), before);
+    }
+}
+
+/// What SQLite made of a library left with commits in its WAL, and no
+/// `-shm`, in a folder no one may write to: nothing is made beside it.
+#[cfg(unix)]
+#[test]
+fn imports_wal_without_writing_beside_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder();
+    let (live, source) = (dir.path().join("live"), dir.path().join("v01"));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
+    v01_library(&live.join("library.db"), 13);
+    let db = Connection::open(live.join("library.db")).unwrap();
+    db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    db.execute("UPDATE server SET name = 'Only in the WAL'", [])
+        .unwrap();
+    for file in ["library.db", "library.db-wal"] {
+        std::fs::copy(live.join(file), source.join(file)).unwrap();
+    }
+    drop(db);
+    let before =
+        ["library.db", "library.db-wal"].map(|file| std::fs::read(source.join(file)).unwrap());
+    let mode = |mode| {
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let destination = dir.path().join("library.db");
+    let imported = import(&source.join("library.db"), &destination);
+    mode(0o700);
+    imported.unwrap();
+    assert_eq!(files(&source), ["library.db", "library.db-wal"]);
+    assert_eq!(
+        ["library.db", "library.db-wal"].map(|file| std::fs::read(source.join(file)).unwrap()),
+        before
+    );
+    let imported = Connection::open(&destination).unwrap();
+    let others: i64 = one(
+        &imported,
+        "SELECT count(*) FROM server WHERE name <> 'Only in the WAL'",
+    );
+    assert_eq!(others, 0);
+    let mode = std::fs::metadata(&destination)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn refuses_dangling_reference() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 14);
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO device_skip_choice
+               (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+             VALUES (99, zeroblob(16), 1, 'changed on both', 1, 1);",
+        )
+        .unwrap();
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("refers to a row that is gone"), "{why}");
+}
+
+#[test]
+fn refuses_existing_destination() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 13);
+    std::fs::write(dir.path().join("library.db"), b"kept").unwrap();
+    let imported = import(&source, &dir.path().join("library.db"));
+    assert!(matches!(imported, Err(Error::Refused(_))), "{imported:?}");
+    assert_eq!(
+        std::fs::read(dir.path().join("library.db")).unwrap(),
+        b"kept"
+    );
+    assert_eq!(files(dir.path()), ["library.db", "v01.db"]);
+}
+
+/// A row the migration to 15 cannot carry: an edit of a field past its
+/// first value.
+#[test]
+fn failed_migration_writes_nothing() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 14);
+    Connection::open(&source)
+        .unwrap()
+        .execute(
+            "INSERT INTO metadata_edit
+               (entity_kind, entity_id, field, value, ordinal, actor_kind, edited_at_ms, rev)
+             VALUES ('recording', 1, 'genre', 'Post-Rock', 1, 'person', 1794776470000, 7)",
+            [],
+        )
+        .unwrap();
+    let imported = import(&source, &dir.path().join("library.db"));
+    assert!(
+        matches!(
+            imported,
+            Err(Error::Store(ritornel_store::Error::MigrationFailed {
+                version: 15,
+                ..
+            }))
+        ),
+        "{imported:?}"
+    );
+    assert_eq!(files(dir.path()), ["v01.db"]);
+}
+
+/// A hub's `v0.1` data folder: the invented library at `schema`, and a
+/// `server.db` that is `server`'s, with a sync choice of each kind and an
+/// ejection of the library's player.
+fn v01_hub(server: [u8; 16], schema: usize) -> (TempDir, PathBuf) {
+    let dir = folder();
+    let source = dir.path().join("v01");
+    std::fs::create_dir(&source).unwrap();
+    v01_library(&source.join("library.db"), schema);
+    let db = Connection::open(source.join("server.db")).unwrap();
+    db.execute_batch(include_str!("fixtures/v01_server.sql"))
+        .unwrap();
+    for (version, (name, checksum)) in (1..).zip(V01_MIGRATIONS) {
+        db.execute(
+            "INSERT INTO schema_migration (version, name, checksum, applied_at_ms)
+             VALUES (?1, ?2, unhex(?3), 1000)",
+            params![version, name, checksum],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO server_identity
+           (id, server_id, signing_key, public_key, name, role, library_id, created_at_ms)
+         VALUES (1, ?1, zeroblob(32), zeroblob(32), 'Desk', 'hub', ?2, 1000)",
+        params![server, [0x02_u8; 16]],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO sync_choice
+           (target_pid, action_pid, sync_object_id, signature, choice, updated_at_ms)
+         VALUES (?1, ?2, 1, 'changed on both', 'skip', 4000),
+                (?1, ?3, 1, 'changed on both', 'keep_library', 4001)",
+        params![PLAYER, [0xc1_u8; 16], [0xc2_u8; 16]],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO sync_eject (target_pid, ejected_at_ms) VALUES (?1, 5000)",
+        [PLAYER],
+    )
+    .unwrap();
+    (dir, source)
+}
+
+/// Runs `sql` on the `name` database in the folder `source`.
+fn change(source: &Path, name: &str, sql: &str) {
+    Connection::open(source.join(name))
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+/// Imports the hub in `source` into `v02` beside it, which must fail with
+/// nothing written there or beside it, and says how.
+fn hub_failure(dir: &Path, source: &Path) -> Error {
+    let before = files(dir);
+    let error = import_hub(source, &dir.join("v02")).unwrap_err();
+    assert_eq!(files(dir), before, "a failed import left something behind");
+    error
+}
+
+/// [`hub_failure`], which must be a refusal, and why.
+fn hub_refusal(dir: &Path, source: &Path) -> String {
+    match hub_failure(dir, source) {
+        Error::Refused(why) => why,
+        other => panic!("failed otherwise: {other:?}"),
+    }
+}
+
+#[test]
+fn hub_takes_skip_choices_and_ejections_into_library() {
+    let (dir, source) = v01_hub(HUB, 13);
+    let destination = dir.path().join("v02");
+    let (copied, ledger) = import_hub(&source, &destination).unwrap();
+    assert_eq!(
+        ledger.rows("sync_choice", Some("library.db device_skip_choice")),
+        1
+    );
+    assert_eq!(
+        ledger.rows("sync_eject", Some("library.db sync_target.ejected_at_ms")),
+        1
+    );
+    assert!(
+        copied
+            .tables
+            .contains(&("device_skip_choice".to_owned(), 1)),
+        "{copied}"
+    );
+    let library = Connection::open(destination.join("library.db")).unwrap();
+    let skip: (Vec<u8>, i64, String, i64, i64) = library
+        .query_row(
+            "SELECT c.action_uuid, c.sync_object_id, c.signature, c.updated_at_ms,
+                    c.rev = (SELECT rev FROM library_meta)
+             FROM device_skip_choice c JOIN sync_target t ON t.id = c.target_id
+             WHERE t.public_id = ?1",
+            [PLAYER],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        skip,
+        (vec![0xc1; 16], 1, "changed on both".to_owned(), 4000, 1)
+    );
+    let ejected: i64 = library
+        .query_row(
+            "SELECT ejected_at_ms FROM sync_target WHERE public_id = ?1",
+            [PLAYER],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ejected, 5000);
+    drop(library);
+    assert_eq!(files(&destination), ["library.db", "server.db"]);
+    assert_eq!(files(dir.path()), ["v01", "v02"]);
+    #[cfg(unix)]
+    for name in ["library.db", "server.db"] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(destination.join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    ServerStore::open(
+        &destination.join("server.db"),
+        Arc::new(SystemClock),
+        Arc::new(OsEntropy),
+    )
+    .unwrap();
+    LibraryStore::open(
+        &destination.join("library.db"),
+        Id::from_bytes(HUB),
+        Arc::new(SystemClock),
+        Arc::new(OsEntropy),
+    )
+    .unwrap();
+}
+
+/// Into a folder that is there, the two files and nothing else.
+#[test]
+fn hub_imports_into_existing_folder() {
+    let (dir, source) = v01_hub(HUB, 13);
+    let destination = dir.path().join("v02");
+    std::fs::create_dir(&destination).unwrap();
+    import_hub(&source, &destination).unwrap();
+    assert_eq!(files(&destination), ["library.db", "server.db"]);
+}
+
+#[test]
+fn hub_refuses_empty_destination() {
+    let (_dir, source) = v01_hub(HUB, 13);
+    let imported = import_hub(&source, Path::new(""));
+    assert!(matches!(imported, Err(Error::Refused(_))), "{imported:?}");
+}
+
+/// A library a cleanly stopped server left in WAL mode, whose skip choice
+/// cannot be taken, leaves nothing in the folder it was to go into.
+#[test]
+fn hub_failure_leaves_existing_folder_empty() {
+    for sql in [
+        "UPDATE sync_choice SET signature = ''",
+        "UPDATE sync_choice SET sync_object_id = 999",
+    ] {
+        let (dir, source) = v01_hub(HUB, 13);
+        change(&source, "library.db", "PRAGMA journal_mode = WAL");
+        change(&source, "server.db", sql);
+        let destination = dir.path().join("v02");
+        std::fs::create_dir(&destination).unwrap();
+        import_hub(&source, &destination).unwrap_err();
+        assert_eq!(files(&destination), Vec::<String>::new(), "{sql}");
+    }
+}
+
+/// The folder's list of files cannot be read to be written to disk, so the
+/// import says so rather than that it is done.
+#[cfg(unix)]
+#[test]
+fn hub_reports_folder_it_cannot_sync() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, source) = v01_hub(HUB, 13);
+    let destination = dir.path().join("v02");
+    std::fs::create_dir(&destination).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o300);
+    // Whoever may read any folder cannot be kept from this one.
+    let readable = std::fs::File::open(&destination).is_ok();
+    let imported = import_hub(&source, &destination);
+    mode(0o700);
+    if readable {
+        return;
+    }
+    let Err(Error::Io(error)) = imported else {
+        panic!("imported, or failed otherwise: {imported:?}");
+    };
+    assert!(error.to_string().contains("may not be on disk"), "{error}");
+}
+
+/// A device's ejection the library did not hold takes the library's
+/// revision, as the server gives one it records; one it held keeps its own.
+#[test]
+fn hub_stamps_new_ejection_with_library_revision() {
+    for (held, kept) in [("NULL", false), ("5000", true)] {
+        let (dir, source) = v01_hub(HUB, 14);
+        change(
+            &source,
+            "library.db",
+            &format!("UPDATE sync_target SET rev = 0, ejected_at_ms = {held}"),
+        );
+        let destination = dir.path().join("v02");
+        import_hub(&source, &destination).unwrap();
+        let library = Connection::open(destination.join("library.db")).unwrap();
+        let (rev, library_rev): (i64, i64) = library
+            .query_row(
+                "SELECT t.rev, m.rev FROM sync_target t, library_meta m WHERE t.public_id = ?1",
+                [PLAYER],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(library_rev, 0);
+        assert_eq!(rev, if kept { 0 } else { library_rev }, "{held}");
+    }
+}
+
+/// A server that has no role yet, which the library names as its hub: `v0.2`
+/// finishes making it the hub when it starts.
+#[test]
+fn hub_imports_unassigned_server_library_names() {
+    let (dir, source) = v01_hub(HUB, 13);
+    change(
+        &source,
+        "server.db",
+        "UPDATE server_identity SET role = 'unassigned', library_id = NULL",
+    );
+    import_hub(&source, &dir.path().join("v02")).unwrap();
+}
+
+#[test]
+fn hub_refuses_server_that_is_not_hub() {
+    for sql in [
+        "UPDATE server_identity SET role = 'satellite'",
+        "UPDATE server_identity SET library_id = zeroblob(16)",
+        "UPDATE server_identity SET role = 'unassigned';
+         INSERT INTO hub_link
+           (id, hub_server_id, hub_public_key, hub_name, library_id, hub_epoch, routes_json,
+            token, linked_at_ms)
+         VALUES (1, zeroblob(16), zeroblob(32), 'Other', zeroblob(16), 1, '[]', 'token', 1)",
+    ] {
+        let (dir, source) = v01_hub(HUB, 13);
+        change(&source, "server.db", sql);
+        let why = hub_refusal(dir.path(), &source);
+        assert!(why.contains("not the library's hub's"), "{sql}: {why}");
+    }
+}
+
+#[test]
+fn hub_refuses_another_servers_library() {
+    let (dir, source) = v01_hub([0x09; 16], 13);
+    let why = hub_refusal(dir.path(), &source);
+    assert!(why.contains("not the library's hub's"), "{why}");
+}
+
+/// A folder made where SQLite looks for the source's WAL would leave the
+/// source unreadable.
+#[test]
+fn hub_refuses_destination_at_source_sidecar() {
+    let (_dir, source) = v01_hub(HUB, 13);
+    let before = files(&source);
+    for name in [
+        "server.db-wal",
+        "library.db-journal",
+        "Server.db-SHM",
+        "server.db",
+    ] {
+        let imported = import_hub(&source, &source.join(name));
+        let Err(Error::Refused(why)) = imported else {
+            panic!("imported, or failed otherwise: {imported:?}");
+        };
+        assert!(why.contains("would put a file or folder at"), "{why}");
+        assert_eq!(files(&source), before);
+    }
+    V01Server::open(&source.join("server.db")).unwrap();
+}
+
+#[test]
+fn hub_refuses_skip_choice_or_ejection_of_unknown_device() {
+    for sql in [
+        "UPDATE sync_choice SET target_pid = zeroblob(16) WHERE choice = 'skip'",
+        "UPDATE sync_eject SET target_pid = zeroblob(16)",
+    ] {
+        let (dir, source) = v01_hub(HUB, 13);
+        change(&source, "server.db", sql);
+        let why = hub_refusal(dir.path(), &source);
+        assert!(why.contains("the library does not have"), "{sql}: {why}");
+    }
+}
+
+#[test]
+fn hub_refuses_skip_choice_of_missing_object() {
+    let (dir, source) = v01_hub(HUB, 13);
+    change(
+        &source,
+        "server.db",
+        "UPDATE sync_choice SET sync_object_id = 999",
+    );
+    let why = hub_refusal(dir.path(), &source);
+    assert!(
+        why.contains("device_skip_choice refers to a row that is gone"),
+        "{why}"
+    );
+}
+
+/// An empty signature, and a skip the library holds already.
+#[test]
+fn hub_fails_skip_choice_library_does_not_take() {
+    for (schema, library_sql, server_sql) in [
+        (13, "", "UPDATE sync_choice SET signature = ''"),
+        (
+            14,
+            "INSERT INTO device_skip_choice
+               (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+             VALUES (1, X'c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1', 1, 'older', 1, 1)",
+            "",
+        ),
+    ] {
+        let (dir, source) = v01_hub(HUB, schema);
+        change(&source, "library.db", library_sql);
+        change(&source, "server.db", server_sql);
+        let failed = hub_failure(dir.path(), &source);
+        assert!(
+            matches!(
+                failed,
+                Error::Copy {
+                    from: "sync_choice",
+                    into: "device_skip_choice",
+                    ..
+                }
+            ),
+            "{failed:?}"
+        );
+    }
+}
+
+/// An ejection the library holds already is kept, and one that differs,
+/// earlier or later, refused.
+#[test]
+fn hub_refuses_ejection_library_holds_otherwise() {
+    for (held, refused) in [(5000, false), (6000, true), (4000, true)] {
+        let (dir, source) = v01_hub(HUB, 14);
+        change(
+            &source,
+            "library.db",
+            &format!("UPDATE sync_target SET ejected_at_ms = {held}"),
+        );
+        if refused {
+            let why = hub_refusal(dir.path(), &source);
+            assert!(
+                why.contains("differs from the one the library holds"),
+                "{why}"
+            );
+        } else {
+            import_hub(&source, &dir.path().join("v02")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn cli_imports_hub() {
+    let (dir, source) = v01_hub(HUB, 13);
+    let destination = dir.path().join("v02");
+    let output = Command::new(env!("CARGO_BIN_EXE_ritornel-migrate"))
+        .arg("hub")
+        .arg("--src")
+        .arg(&source)
+        .arg("--dst")
+        .arg(&destination)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "exit {:?}\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("device_skip_choice"), "{stdout}");
+    assert!(stdout.contains("sync_choice"), "{stdout}");
+    assert_eq!(files(&destination), ["library.db", "server.db"]);
+}

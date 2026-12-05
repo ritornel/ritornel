@@ -1193,22 +1193,20 @@ fn a_tied_mbid_vote_on_one_credit_never_creates_a_new_artist_on_rescan() {
 #[test]
 fn migrating_a_saved_schema_1_library_backfills_artist_keys() {
     let scratch = crate::testing::Scratch::new();
-    let path = scratch.path().join("library.db");
+    let v01 = scratch.path().join("v01-library.db");
     {
-        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        let mut connection = rusqlite::Connection::open(&v01).unwrap();
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
             .unwrap();
-        crate::migrate::run(
-            &mut connection,
-            &crate::migrate::LIBRARY[..2],
-            &crate::testing::FixedClock::at(1_794_780_000_000),
-        )
-        .unwrap();
+        crate::testing::in_place(&mut connection, 2);
         connection
-            .execute_batch(include_str!("../saved/library/0002.sql"))
+            .execute_batch(include_str!(
+                "../../ritornel-migrate/tests/fixtures/library/0002.sql"
+            ))
             .unwrap();
     }
+    let path = crate::testing::import(&v01);
     let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
     let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
     let store = crate::LibraryStore::open(&path, crate::Id::from_bytes([0x01; 16]), clock, entropy)
@@ -2678,20 +2676,17 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
 #[test]
 fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() {
     let scratch = crate::testing::Scratch::new();
-    let db = scratch.path().join("library.db");
+    let v01 = scratch.path().join("v01-library.db");
     let (decisions_before, aliases_before): (i64, Vec<(String, String, String)>) = {
-        let mut connection = rusqlite::Connection::open(&db).unwrap();
+        let mut connection = rusqlite::Connection::open(&v01).unwrap();
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
             .unwrap();
-        crate::migrate::run(
-            &mut connection,
-            &crate::migrate::LIBRARY[..2],
-            &crate::testing::FixedClock::at(1_794_780_000_000),
-        )
-        .unwrap();
+        crate::testing::in_place(&mut connection, 2);
         connection
-            .execute_batch(include_str!("../saved/library/0002.sql"))
+            .execute_batch(include_str!(
+                "../../ritornel-migrate/tests/fixtures/library/0002.sql"
+            ))
             .unwrap();
         let decisions: i64 = connection
             .query_row("SELECT count(*) FROM identity_decision", [], |r| r.get(0))
@@ -2707,12 +2702,7 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
         };
         // Verify migration 0006 preserves alias_observation rows and enforces
         // raw-spelling CHECK constraints at schema 6 before migrating to latest.
-        crate::migrate::run(
-            &mut connection,
-            &crate::migrate::LIBRARY[..6],
-            &crate::testing::FixedClock::at(1_794_780_000_000),
-        )
-        .unwrap();
+        crate::testing::in_place(&mut connection, 6);
         type AliasRow = (String, String, String, Option<String>, Option<String>);
         let mut stmt = connection
             .prepare(
@@ -2752,6 +2742,7 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
         );
         (decisions, aliases)
     };
+    let db = crate::testing::import(&v01);
     assert!(decisions_before > 0);
     assert!(!aliases_before.is_empty());
 

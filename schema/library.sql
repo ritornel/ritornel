@@ -1,25 +1,10 @@
 -- library.db: the schema after every migration, as SQLite keeps it.
--- Generated from crates/ritornel-engine/migrations. Do not edit it: change the
+-- Generated from crates/ritornel-store/migrations. Do not edit it: change the
 -- schema with a new migration, then run `mise run schema`.
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_library  62cec2a19a590384d34a42a3b8b3bb1c4cabdcc21f7f7371bcd49f848bebee56
---   0002_fold_search_text  6c46673f3d3da76a0115cc787be0537d9f2ec2660002ca9f579514ff617b498e
---   0003_claim_and_love_indexes  4247daecea906f0640d8aec80e338886d707b933201711d07a6ad210e0b9efb1
---   0004_observation_recording_correction  f500fbf7eb27851be43e1fc97395fa05818b4bd0186480758c6161fafd92059a
---   0005_artist_keys  87f1f257a31ef76053a0f7f6591d42176859dca46c9e4b8e809a5ea30467b36f
---   0006_alias_spellings_and_unbind  5d6f0f953a8e5dab6217e7eeb472fcd0c9f5154ea3a65befc16b174ab20e21d1
---   0007_delivery_sender  273949eacea8c041c35ba8fc54bc4e9c3f74a65a1c73bbf43106c987140c45cb
---   0008_spotify_streams  e9ce8045bd8ecad934d57ecb7150f891907050e0591b711f9884c1231d1747e1
---   0009_corrections  55ebfb0e5fc33e399a26a4e8320c51ee33b1f930f98a9327b159c5b5160676dd
---   0010_actor_attribution  0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1
---   0011_external_players  6edfa0cbf846ddd34496f299625f01e9ccb53c577905a3cbcfacde5660201b8e
---   0012_portable_sync  3d914927a3e61868c895fc77280cb30330795a6bacd6486894293a23172b979e
---   0013_mtp_zune_sync  4be2faa3b9c1f8af4efb93e2e07378c2a0326483b5f98d3b93d4452eec086969
---   0014_device_skip_choice  f824811452ddb57e76ac61bd134b6c3e7cb5153807917a128daa386ce1c7d539
---   0015_member_anchored_identity_and_curation_decision  9ac0b66fef7b2b73f6e8126f5cb761f73503355119cd8d94e536f30bc8ceaa18
---   0016_resolver_task_and_catalog_revisions  b935489e05f446f9f78ee2762961d7b3552bbaff64ad6e1e8f3b679f18a81a04
+--   0001_initial  bb7d502aee5380c71f742dd70cd60923e3afa3414f6d6bcbaaa77c86ebe2a51d
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,

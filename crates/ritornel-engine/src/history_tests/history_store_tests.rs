@@ -3098,22 +3098,20 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
 #[test]
 fn migrating_a_saved_schema_1_library_preserves_rows_and_enables_recording_corrections() {
     let scratch = crate::testing::Scratch::new();
-    let path = scratch.path().join("library.db");
+    let v01 = scratch.path().join("v01-library.db");
     {
-        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        let mut connection = rusqlite::Connection::open(&v01).unwrap();
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
             .unwrap();
-        crate::migrate::run(
-            &mut connection,
-            &crate::migrate::LIBRARY[..2],
-            &FixedClock::at(T0),
-        )
-        .unwrap();
+        crate::testing::in_place(&mut connection, 2);
         connection
-            .execute_batch(include_str!("../../saved/library/0002.sql"))
+            .execute_batch(include_str!(
+                "../../../ritornel-migrate/tests/fixtures/library/0002.sql"
+            ))
             .unwrap();
     }
+    let path = crate::testing::import(&v01);
     let clock = Arc::new(FixedClock::at(T0 + 60 * MINUTE));
     let entropy = Arc::new(CountingEntropy::default());
     let store = LibraryStore::open(&path, Id::from_bytes([0x01; 16]), clock, entropy).unwrap();

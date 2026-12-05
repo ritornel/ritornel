@@ -126,11 +126,8 @@ fn a_rating_sent_again_is_answered_from_its_receipt_and_one_out_of_range_is_refu
 #[test]
 fn a_library_from_before_servers_were_attributed_keeps_its_ratings_and_takes_a_servers() {
     let scratch = crate::testing::Scratch::new();
-    let path = scratch.path().join("library.db");
+    let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_nine);
     let clock = Arc::new(FixedClock::at(1_794_780_000_000));
-    let mut connection = rusqlite::Connection::open(&path).unwrap();
-    crate::testing::library_at_schema_nine(&mut connection);
-    drop(connection);
     let library = LibraryStore::open(
         &path,
         Id::from_bytes([0x01; 16]),

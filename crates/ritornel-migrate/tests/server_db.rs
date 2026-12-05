@@ -634,7 +634,7 @@ fn ledger_counts_dropped_rows() {
         0
     );
     assert_eq!(
-        ledger.rows("sync_eject", Some("library.db device.ejected_at_ms")),
+        ledger.rows("sync_eject", Some("library.db sync_target.ejected_at_ms")),
         0
     );
 }
@@ -830,6 +830,42 @@ fn imports_read_only_source() {
     imported.unwrap();
 }
 
+/// A copy left with its commits in the WAL and no `-shm`, in a folder no one
+/// may write to: the commits are read, and nothing is made beside it.
+#[cfg(unix)]
+#[test]
+fn imports_wal_without_writing_beside_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, source, db) = satellite();
+    let copy = tempfile::Builder::new()
+        .prefix("ritornel-migrate-")
+        .tempdir()
+        .unwrap();
+    for suffix in ["", "-wal"] {
+        let name = format!("v01-server.db{suffix}");
+        std::fs::copy(source.with_file_name(&name), copy.path().join(&name)).unwrap();
+    }
+    drop(db);
+    let mode = |mode| {
+        std::fs::set_permissions(copy.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let out = tempfile::Builder::new()
+        .prefix("ritornel-migrate-")
+        .tempdir()
+        .unwrap();
+    let (_, imported) = import(out.path(), &copy.path().join("v01-server.db"));
+    mode(0o700);
+    let ledger = imported.unwrap();
+    assert_eq!(ledger.rows("listen_staging", Some("observation_outbox")), 3);
+    let mut left: Vec<_> = std::fs::read_dir(copy.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["v01-server.db", "v01-server.db-wal"]);
+}
+
 /// The receipt a handoff marker names outlives startup's sweep of old
 /// receipts, and the rest do not.
 #[test]
@@ -902,7 +938,7 @@ fn import_counts_rows_for_library() {
         1
     );
     assert_eq!(
-        ledger.rows("sync_eject", Some("library.db device.ejected_at_ms")),
+        ledger.rows("sync_eject", Some("library.db sync_target.ejected_at_ms")),
         1
     );
 }

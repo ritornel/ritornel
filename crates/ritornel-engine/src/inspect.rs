@@ -1142,11 +1142,9 @@ mod tests {
     #[test]
     fn an_entitys_decisions_and_exclusions_name_who_made_them_and_through_which_session() {
         let scratch = crate::testing::Scratch::new();
-        let path = scratch.path().join("library.db");
+        let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_nine);
         let clock = Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
-        let mut connection = rusqlite::Connection::open(&path).unwrap();
-        crate::testing::library_at_schema_nine(&mut connection);
-        crate::migrate::run(&mut connection, crate::migrate::LIBRARY, &*clock).unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .execute_batch(
                 "INSERT INTO curation_decision

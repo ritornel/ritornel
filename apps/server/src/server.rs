@@ -800,6 +800,67 @@ mod tests {
         start_with(scratch, Bounds::default()).await
     }
 
+    /// A library imported from v0.1 that is owed a resolution is projected
+    /// up to its catalog revision before the server serves it.
+    #[test]
+    fn catalog_catch_up_projects_imported_library() {
+        use ritornel_migrate::library_db::{import, in_place};
+        let scratch = Scratch::new();
+        let v01 = scratch.path().join("v01-library.db");
+        let mut db = rusqlite::Connection::open(&v01).unwrap();
+        for (at, rows) in [
+            (
+                2,
+                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0002.sql"),
+            ),
+            (
+                9,
+                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0009.sql"),
+            ),
+            (
+                10,
+                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0010.sql"),
+            ),
+            (
+                11,
+                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0011.sql"),
+            ),
+            (
+                12,
+                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0012.sql"),
+            ),
+        ] {
+            in_place(&mut db, at).unwrap();
+            db.execute_batch(rows).unwrap();
+        }
+        in_place(&mut db, 13).unwrap();
+        drop(db);
+        let path = scratch.path().join("library.db");
+        import(&v01, &path).unwrap();
+        let revisions = || -> (i64, i64) {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT catalog_revision, projected_catalog_revision FROM library_meta",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let (catalog, projected) = revisions();
+        assert!(catalog > 0 && projected == 0, "{catalog}, {projected}");
+        let library = ritornel_engine::LibraryStore::open(
+            &path,
+            Id::from_bytes([0x01; 16]),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        catalog_catch_up(&library).unwrap();
+        drop(library);
+        assert_eq!(revisions(), (catalog, catalog));
+    }
+
     #[test]
     fn whether_the_player_plays_is_read_without_waiting_on_the_player() {
         watched(|| async {
