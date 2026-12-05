@@ -3,20 +3,15 @@
 //! version, a scrobble's record, the raw-reply codec, and the token a reader
 //! of derived history takes. See "Observation records" in docs/internals/history.md.
 
-use std::io::Read;
-
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use ritornel_contract::{DeviceKind, Id, Platform, PlayedVia};
 
-use crate::Error;
+use crate::{Error, cold};
 
 /// The `record_version` of every record this program writes.
 pub const RECORD_VERSION: i64 = 1;
-
-/// The zstd level raw replies are kept at.
-const RAW_LEVEL: i32 = 3;
 
 /// What a correction's record says: why an exclusion was made, if it says.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -197,36 +192,17 @@ pub struct CounterRecord {
 /// `raw` as `history_observation_raw.raw_zstd` keeps it. More than
 /// [`MAX_RAW_BYTES`], which [`unpack_raw`] would refuse, is refused.
 pub fn pack_raw(raw: &[u8]) -> Result<Vec<u8>, Error> {
-    if raw.len() as u64 > MAX_RAW_BYTES {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "a raw reply larger than any kept",
-        )));
-    }
-    zstd::bulk::compress(raw, RAW_LEVEL).map_err(Error::Io)
+    cold::encode(raw).map_err(Error::Io)
 }
 
 /// The most a raw reply unpacks to: far more than any service's reply of
 /// one play, and little enough that a damaged one cannot exhaust memory.
-pub const MAX_RAW_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_RAW_BYTES: u64 = cold::MAX_BYTES as u64;
 
 /// What [`pack_raw`] packed. Nothing packed, or more than [`MAX_RAW_BYTES`]
 /// unpacked, is refused.
 pub fn unpack_raw(packed: &[u8]) -> Result<Vec<u8>, Error> {
-    let refused = |why: &str| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
-    if packed.is_empty() {
-        return Err(refused("a raw reply that holds nothing"));
-    }
-    let mut raw = Vec::new();
-    zstd::stream::Decoder::new(packed)
-        .map_err(Error::Io)?
-        .take(MAX_RAW_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(Error::Io)?;
-    if raw.len() as u64 > MAX_RAW_BYTES {
-        return Err(refused("a raw reply larger than any kept"));
-    }
-    Ok(raw)
+    cold::decode(packed).map_err(Error::Io)
 }
 
 /// Proof that derived history, in the snapshot it was taken in, is whole:
@@ -265,10 +241,18 @@ mod tests {
     }
 
     #[test]
+    fn raw_reply_with_trailing_data_is_refused() {
+        let mut packed = pack_raw(b"reply").unwrap();
+        packed.push(0);
+        assert!(matches!(unpack_raw(&packed), Err(Error::Io(e)) if
+            e.kind() == std::io::ErrorKind::InvalidData));
+    }
+
+    #[test]
     fn raw_reply_too_large_or_empty_is_refused() {
         let huge = vec![b'a'; usize::try_from(MAX_RAW_BYTES).unwrap() + 1];
         assert!(pack_raw(&huge).is_err());
-        let packed = zstd::bulk::compress(&huge, RAW_LEVEL).unwrap();
+        let packed = zstd::bulk::compress(&huge, 3).unwrap();
         assert!(unpack_raw(&packed).is_err());
         assert!(unpack_raw(&[]).is_err());
     }

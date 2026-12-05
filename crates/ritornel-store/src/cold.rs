@@ -8,7 +8,7 @@ use rusqlite::{Connection, Error};
 
 /// A frame must fit the largest supported lookup response, both when archived
 /// and when read back. The bound also applies to untrusted frame headers.
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 fn check_length(length: u64) -> io::Result<()> {
     if length > MAX_BYTES as u64 {
@@ -20,12 +20,12 @@ fn check_length(length: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     check_length(bytes.len() as u64)?;
     zstd::bulk::compress(bytes, 3)
 }
 
-fn decode(bytes: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn decode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     use zstd::zstd_safe::{find_frame_compressed_size, get_frame_content_size};
 
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
