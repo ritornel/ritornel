@@ -380,6 +380,7 @@ fn commit(
 ) -> Result<Copied, Error> {
     connection.pragma_update(None, "foreign_keys", false)?;
     let transaction = connection.transaction()?;
+    ritornel_store::cold::register(&transaction)?;
     let tables = copy(&transaction)?;
     also(&transaction)?;
     linked(&transaction, "")?;
@@ -546,39 +547,35 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         )?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_, _>>()?;
+    copy_sources(transaction)?;
     let mut copied = Vec::new();
     for (table, kind, without_rowid) in tables {
-        if table == "placement" {
-            copy_placements(transaction)?;
-            copied.push(table);
-            continue;
+        match table.as_str() {
+            table if library_history::TABLES.contains(&table) => {}
+            "placement" => copy_placements(transaction)?,
+            "source" => {} // Already copied so artist pictures can find their folders.
+            "artist_picture" => transaction.execute_batch(
+                "INSERT INTO main.artist_picture
+                   (id, artist_id, kind, picture_id, folder_id, path, matched_by,
+                    source, chosen_by, rev)
+                 SELECT p.id, p.artist_id, p.kind, p.picture_id, f.id, p.path, p.matched_by,
+                        p.source, p.chosen_by, p.rev
+                 FROM v01.artist_picture p JOIN v01.picture_folder old ON old.id = p.folder_id
+                 JOIN main.source f ON f.role = 'pictures' AND f.public_id = old.public_id",
+            )?,
+            "sidecar" => copy_sidecars(transaction)?,
+            "source_item_revision" => copy_revisions(transaction)?,
+            "source_item_facts" => copy_facts(transaction)?,
+            "lookup_response" => transaction.execute_batch(
+                "INSERT INTO main.lookup_response
+                   (id, catalogue, request_kind, request_key, includes, status, body_zstd,
+                    body_hash, received_at_ms, rev)
+                 SELECT id, catalogue, request_kind, request_key, includes, status,
+                        zstd_compress(body), body_hash, received_at_ms, rev
+                 FROM v01.lookup_response",
+            )?,
+            _ => copy_unchanged(transaction, &table, &kind, without_rowid)?,
         }
-        if library_history::TABLES.contains(&table.as_str()) {
-            copied.push(table);
-            continue;
-        }
-        // A column `v0.2` added, which `v0.1` did not have, takes its default.
-        let columns: Vec<String> = transaction
-            .prepare(
-                "SELECT '\"' || name || '\"' FROM pragma_table_info(?1, 'main')
-                 WHERE name IN (SELECT name FROM pragma_table_info(?1, 'v01'))
-                 ORDER BY cid",
-            )?
-            .query_map([&table], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        let mut columns = columns.join(", ");
-        if !without_rowid {
-            columns = format!("rowid, {columns}");
-        }
-        if kind == "shadow" {
-            transaction.execute(&format!("DELETE FROM main.\"{table}\""), [])?;
-        }
-        transaction.execute(
-            &format!(
-                "INSERT INTO main.\"{table}\" ({columns}) SELECT {columns} FROM v01.\"{table}\""
-            ),
-            [],
-        )?;
         copied.push(table);
     }
     library_history::take(transaction)?;
@@ -586,6 +583,141 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         transaction.execute_batch(sql)?;
     }
     Ok(copied)
+}
+
+fn copy_unchanged(
+    tx: &Transaction<'_>,
+    table: &str,
+    kind: &str,
+    without_rowid: bool,
+) -> Result<(), Error> {
+    let columns: Vec<String> = tx
+        .prepare(
+            "SELECT '\"' || name || '\"' FROM pragma_table_info(?1, 'main')
+             WHERE name IN (SELECT name FROM pragma_table_info(?1, 'v01'))
+             ORDER BY cid",
+        )?
+        .query_map([table], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut columns = columns.join(", ");
+    if !without_rowid {
+        columns = format!("rowid, {columns}");
+    }
+    if kind == "shadow" {
+        tx.execute(&format!("DELETE FROM main.\"{table}\""), [])?;
+    }
+    tx.execute(
+        &format!("INSERT INTO main.\"{table}\" ({columns}) SELECT {columns} FROM v01.\"{table}\""),
+        [],
+    )?;
+    Ok(())
+}
+
+fn copy_sources(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "INSERT INTO main.source
+           (id, role, public_id, server_id, name, kind, manage_tags, manage_layout,
+            created_at_ms, rev)
+         SELECT (SELECT coalesce(max(id), 0) FROM v01.source_instance)
+                  + row_number() OVER (ORDER BY id),
+                'root', public_id, server_id, name, kind, manage_tags, manage_layout,
+                created_at_ms, rev
+         FROM v01.library_root;
+         INSERT INTO main.source (id, role, public_id, kind, name, root_id, created_at_ms, rev)
+         SELECT i.id, 'items', i.public_id, i.kind, i.name, r.id, i.created_at_ms, i.rev
+         FROM v01.source_instance i LEFT JOIN v01.library_root old ON old.id = i.root_id
+         LEFT JOIN main.source r ON r.role = 'root' AND r.public_id = old.public_id;
+         INSERT INTO main.source (role, public_id, server_id, name, kind, created_at_ms, rev)
+         SELECT 'pictures', public_id, server_id, name, 'pictures', created_at_ms, rev
+         FROM v01.picture_folder ORDER BY id;",
+    )?;
+    Ok(())
+}
+
+fn copy_sidecars(tx: &Transaction<'_>) -> Result<(), Error> {
+    if let Some(id) = tx
+        .query_row(
+            "SELECT s.id FROM v01.sidecar s WHERE NOT EXISTS
+               (SELECT 1 FROM v01.sidecar_revision r
+                WHERE r.id = s.current_revision_id AND r.sidecar_id = s.id) LIMIT 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Err(refused(format!("sidecar {id} has no current revision")));
+    }
+    tx.execute_batch(
+        "INSERT INTO main.sidecar
+           (id, source_instance_id, rel_path, current, content_hash, content_zstd,
+            observed_at_ms, content_rev, size_bytes, mtime_ms, missing_since_ms,
+            first_seen_at_ms, rev)
+         SELECT r.id, s.source_instance_id, s.rel_path, r.id IS s.current_revision_id,
+                r.content_hash, zstd_compress(r.content), r.observed_at_ms, r.rev,
+                s.size_bytes, s.mtime_ms, s.missing_since_ms, s.first_seen_at_ms, s.rev
+         FROM v01.sidecar_revision r JOIN v01.sidecar s ON s.id = r.sidecar_id;",
+    )?;
+    Ok(())
+}
+
+fn copy_revisions(tx: &Transaction<'_>) -> Result<(), Error> {
+    let mut read = tx.prepare(
+        "SELECT id, source_item_id, revision_no, payload_hash, payload_json, audio_asset_id,
+                observed_at_ms, rev FROM v01.source_item_revision",
+    )?;
+    let mut insert = tx.prepare(
+        "INSERT INTO main.source_item_revision
+           (id, source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+            observed_at_ms, rev, container, scan_error_kind, scan_error_message,
+            opus_output_gain_q8)
+         VALUES (?1, ?2, ?3, ?4, zstd_compress(?5), ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    let mut rows = read.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let payload = row
+            .get_ref(4)?
+            .as_str()
+            .map_err(|_| refused("invalid source item payload type"))?;
+        let json: serde_json::Value = serde_json::from_str(payload)
+            .map_err(|err| refused(format!("invalid source item revision {id}: {err}")))?;
+        let text = |path| json.pointer(path).and_then(serde_json::Value::as_str);
+        insert.execute((
+            id,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+            payload,
+            row.get::<_, Option<i64>>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(7)?,
+            text("/container"),
+            text("/error/kind"),
+            text("/error/message"),
+            json.pointer("/audio/opus_output_gain_q8")
+                .and_then(serde_json::Value::as_i64),
+        ))?;
+    }
+    Ok(())
+}
+
+fn copy_facts(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "INSERT INTO main.source_item_facts
+           (revision_id, extractor_version, claims_json, has_mbid, has_original_date_year, rev)
+         SELECT revision_id, extractor_version, claims_json, has_mbid, has_original_date_year, rev
+         FROM v01.source_item_facts;
+         INSERT INTO main.source_item_facts
+           (revision_id, extractor_version, claims_json, has_mbid, has_original_date_year,
+            gain_read, track_gain_db, track_peak, album_gain_db, album_peak, rev)
+         SELECT revision_id, 0, '[]', 0, 0, 1, track_gain_db, track_peak, album_gain_db,
+                album_peak, rev FROM v01.revision_replay_gain WHERE true
+         ON CONFLICT (revision_id) DO UPDATE SET
+           gain_read = 1, track_gain_db = excluded.track_gain_db, track_peak = excluded.track_peak,
+           album_gain_db = excluded.album_gain_db, album_peak = excluded.album_peak,
+           rev = max(source_item_facts.rev, excluded.rev);",
+    )?;
+    Ok(())
 }
 
 fn copy_placements(tx: &Transaction<'_>) -> Result<(), Error> {

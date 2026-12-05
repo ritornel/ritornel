@@ -85,10 +85,9 @@ fn setting(connection: &Connection, key: &str) -> Result<Option<String>, Error> 
         .optional()?)
 }
 
-type CurrentReply = (i64, u16, String, [u8; 32]);
+type CurrentReply = (i64, u16, [u8; 32]);
 
-/// The current reply to one request: the newest. Its row, status, body, and
-/// the hash of its body.
+/// The newest reply ID, status and body hash. Only album reads need the bytes.
 fn current(
     connection: &Connection,
     asked: Asked<'_>,
@@ -96,12 +95,12 @@ fn current(
 ) -> Result<Option<CurrentReply>, Error> {
     Ok(connection
         .prepare_cached(
-            "SELECT id, status, body, body_hash FROM lookup_response
+            "SELECT id, status, body_hash FROM lookup_response
              WHERE catalogue = ?1 AND request_kind = ?2 AND request_key = ?3 AND includes = ?4
              ORDER BY id DESC LIMIT 1",
         )?
         .query_row((asked.catalogue, asked.kind, key, asked.includes), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?)
 }
@@ -193,17 +192,21 @@ test_helper! {
 }
 
 /// The albums the current reply about each key names, with each album's
-/// own credit, parsed on demand from `lookup_response.body`.
+/// own credit, parsed on demand from `lookup_response.body_zstd`.
 fn albums(
     connection: &Connection,
     asked: Asked<'_>,
     keys: &[String],
 ) -> Result<HashMap<String, Vec<CatalogueAlbum>>, Error> {
     let mut by_key = HashMap::new();
+    let mut bodies = connection.prepare_cached(
+        "SELECT CAST(zstd_decompress(body_zstd) AS TEXT) FROM lookup_response WHERE id = ?1",
+    )?;
     for key in keys {
-        let Some((reply_id, status, body, _)) = current(connection, asked, key)? else {
+        let Some((reply_id, status, _)) = current(connection, asked, key)? else {
             continue;
         };
+        let body: String = bodies.query_row([reply_id], |row| row.get(0))?;
         let (releases, _) = parse_disc_reply(reply_id, key, status, &body);
         let mut found: Vec<CatalogueAlbum> = Vec::new();
         for rel in releases {
@@ -383,7 +386,7 @@ impl Catalog {
                 }
                 let hash = blake3::hash(reply.body.as_bytes());
                 let same =
-                    current(connection, asked, &reply.key)?.is_some_and(|(_, status, _, had)| {
+                    current(connection, asked, &reply.key)?.is_some_and(|(_, status, had)| {
                         status == reply.status && had == *hash.as_bytes()
                     });
                 if same {
@@ -392,9 +395,9 @@ impl Catalog {
                 connection
                     .prepare_cached(
                         "INSERT INTO lookup_response
-                           (catalogue, request_kind, request_key, includes, status, body,
+                           (catalogue, request_kind, request_key, includes, status, body_zstd,
                             body_hash, received_at_ms, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, zstd_compress(?6), ?7, ?8, ?9)",
                     )?
                     .execute((
                         asked.catalogue,

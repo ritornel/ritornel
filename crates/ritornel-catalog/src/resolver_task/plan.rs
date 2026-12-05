@@ -465,6 +465,7 @@ impl Plan {
                    has_original_date_year = excluded.has_original_date_year,
                    rev = excluded.rev",
             )?;
+            let mut gains = conn.prepare_cached(crate::replay_gain::KEEP)?;
             for f in &self.facts_upserts {
                 stmt.execute((
                     f.revision_id,
@@ -474,6 +475,9 @@ impl Plan {
                     f.has_original_date_year,
                     rev,
                 ))?;
+                if let Some(tags) = f.gain {
+                    crate::replay_gain::keep(&mut gains, f.revision_id, tags, rev)?;
+                }
             }
         }
 

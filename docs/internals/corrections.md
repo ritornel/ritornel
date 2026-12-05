@@ -14,8 +14,8 @@ The walk (`walk.rs`) lists every file that may be a sidecar: `.cue`, `.log` and 
 
 Sidecars are read after the audio and before the resolver, in a phase of the scan job of their own (`Phase::Sidecars`): each step reads files whose sizes, as the walk found them, come to at most `SIDECAR_BATCH_BYTES` (8 MiB), kept or not, and never more than one byte past the cap from any file, and each batch that changes anything is recorded in one library write (`SIDECARS_METHOD`, `scan.sidecars`):
 
-- **`sidecar`** is one file by `(source_instance_id, rel_path)`, with its size and modification time so an unchanged file is not read again, and `missing_since_ms` set when a scan of a reachable root no longer finds it, or finds it no longer a sidecar, such as a text file that no longer reads as a rip log. A file in a folder the walk could not read is left as it was, and a folder of audio the walk could not read still counts as one, so the log above it is kept.
-- **`sidecar_revision`** holds the bytes as read, deduplicated per sidecar by their BLAKE3 hash, and is immutable (`sidecar_revision_no_update`, `sidecar_revision_no_delete`, and `sidecar_revision_no_replace` against an `INSERT OR REPLACE`). A file that changes and changes back takes its earlier revision again.
+- **The current `sidecar` row** tracks one file by `(source_instance_id, rel_path)`, with its size and modification time so an unchanged file is not read again, and `missing_since_ms` set when a scan of a reachable root no longer finds it, or finds it no longer a sidecar, such as a text file that no longer reads as a rip log. A file in a folder the walk could not read is left as it was, and a folder of audio the walk could not read still counts as one, so the log above it is kept.
+- **Each distinct version** has its own `sidecar` row, with immutable compressed bytes and their BLAKE3 hash. A partial unique index allows one current version per path. A file that changes and changes back takes its earlier revision again.
 
 Bytes are stored as found. Rip logs come as UTF-16 with a byte order mark, as UTF-8, and as Windows-1252, and `layout::decode` reads each.
 
@@ -37,7 +37,7 @@ Two layouts of one folder's files that disagree are both kept, such as a drive's
 
 ### Derivation
 
-Layouts and proposals are derived on demand in process RAM inside `ResolverHandle`'s `EvidenceCache` (`crates/ritornel-catalog/src/resolver_task/`) rather than persisted in SQLite tables. Cache entries are keyed by `EvidenceKey`: `(catalog_revision, projected_catalog_revision, max(sidecar.rev), max(lookup_response.id), max(curation_decision.id))`. Non-catalog writes such as listens leave `EvidenceKey` unchanged and reuse the cached layouts and proposals. When any input changes, `EvidenceCache` rebuilds from durable rows (`sidecar`, `sidecar_revision`, `lookup_response`, `source_item`, `source_item_facts`, and the synced resident `Library`) inside a consistent snapshot without taking a library revision.
+Layouts and proposals are derived on demand in process RAM inside `ResolverHandle`'s `EvidenceCache` (`crates/ritornel-catalog/src/resolver_task/`) rather than persisted in SQLite tables. Cache entries are keyed by `EvidenceKey`: `(catalog_revision, projected_catalog_revision, max(sidecar.rev), max(lookup_response.id), max(curation_decision.id))`. Non-catalog writes such as listens leave `EvidenceKey` unchanged and reuse the cached layouts and proposals. When any input changes, `EvidenceCache` rebuilds from durable rows (`sidecar`, `lookup_response`, `source_item`, `source_item_facts`, and the synced resident `Library`) inside a consistent snapshot without taking a library revision.
 
 ### Queries
 
@@ -149,7 +149,7 @@ An answer that moved nothing shown says so (`Write::changes_nothing_shown`), and
 
 ## Decisions
 
-- **Evidence moves no wall.** No evidence table (`sidecar`, `sidecar_revision`, `lookup_response`) is read by the catalog resolver or projector, and the writes that change them (`scan.sidecars`, `library.setSettings`, `corrections.lookup`) send no `library` or `list` event (`changes` in `apps/server/src/dispatch/lists.rs`). A scan that finds only sidecars leaves the catalog untouched.
+- **Evidence moves no wall.** No evidence table (`sidecar`, `lookup_response`) is read by the catalog resolver or projector, and the writes that change them (`scan.sidecars`, `library.setSettings`, `corrections.lookup`) send no `library` or `list` event (`changes` in `apps/server/src/dispatch/lists.rs`). A scan that finds only sidecars leaves the catalog untouched.
 - **Bytes kept, layouts derived.** Sidecar bytes are durable and immutable, and layouts are a versioned pure function of them and the stored lengths, so a better reader is a new `LAYOUT_VERSION` and no rescan.
 - **Lengths from the stored duration.** Sectors are worked out from `duration_ms`, not from a sample count the payload does not carry, because the cut to the millisecond still fixes a whole number of sectors. A wrong layout fails safe: an exact disc lookup finds nothing.
 - **Read-only roots.** A sidecar is read and never written, renamed or removed, as audio is.

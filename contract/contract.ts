@@ -4022,7 +4022,7 @@ export type InspectedSourceItem = {
    */
   serverName?: string,
   /**
-   * Logical root name in `library_root`, when backed by a root.
+   * Logical root name, when backed by a root.
    */
   rootName?: string,
   /**

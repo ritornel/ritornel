@@ -496,7 +496,7 @@ pub struct InspectedSourceItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub server_name: Option<String>,
-    /// Logical root name in `library_root`, when backed by a root.
+    /// Logical root name, when backed by a root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub root_name: Option<String>,

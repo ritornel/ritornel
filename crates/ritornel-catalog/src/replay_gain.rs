@@ -2,10 +2,9 @@
 //! nothing that only asks what a file's tags would be opens the file. See
 //! "ReplayGain" in docs/internals/transcoding.md.
 
-use ritornel_domain::payload::Tag;
+use ritornel_domain::payload::{Payload, Tag};
 use rusqlite::{Connection, OptionalExtension, Row};
 
-use crate::library_store::Write;
 use crate::{Catalog, Error, Id, WriteRequest};
 use ritornel_audio::gain::{GainTag, GainTags, of_tags};
 
@@ -21,9 +20,10 @@ const REVISIONS_PER_WRITE: i64 = 2_000;
 const NOT_READ: &str = "FROM source_item si
      JOIN source_item_revision sr ON sr.id = si.current_revision_id
      WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL AND sr.audio_asset_id IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM revision_replay_gain rg WHERE rg.revision_id = sr.id)";
+       AND NOT EXISTS (SELECT 1 FROM source_item_facts rg WHERE rg.revision_id = sr.id
+                       AND rg.gain_read)";
 
-/// What a stored payload says of its tags: the rest of it is not read.
+/// The backfill deserializes only the tags and codec from each stored payload.
 #[derive(serde::Deserialize)]
 struct StoredTags {
     #[serde(default)]
@@ -36,29 +36,42 @@ struct StoredCodec {
     codec: String,
 }
 
+pub(crate) fn from_payload(payload: &Payload) -> GainTags {
+    let opus = payload
+        .audio
+        .as_ref()
+        .is_some_and(|audio| audio.codec == "opus");
+    of_tags(&payload.tags, opus)
+}
+
+pub(crate) const KEEP: &str = "INSERT INTO source_item_facts
+    (revision_id, track_gain_db, track_peak, album_gain_db, album_peak, rev,
+     extractor_version, claims_json, has_mbid, has_original_date_year, gain_read)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, '[]', 0, 0, 1)
+    ON CONFLICT (revision_id) DO UPDATE SET
+      gain_read = 1, track_gain_db = excluded.track_gain_db, track_peak = excluded.track_peak,
+      album_gain_db = excluded.album_gain_db, album_peak = excluded.album_peak
+    WHERE NOT gain_read";
+
 /// Keeps a revision's ReplayGain, unless it is kept already.
-pub(crate) fn keep(write: &Write<'_>, revision: i64, tags: GainTags) -> Result<(), Error> {
-    let kept = |number: Option<f32>| number.map(f64::from);
-    write
-        .connection()
-        .prepare_cached(
-            "INSERT INTO revision_replay_gain
-               (revision_id, track_gain_db, track_peak, album_gain_db, album_peak, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (revision_id) DO NOTHING",
-        )?
-        .execute((
-            revision,
-            kept(tags.track.gain_db),
-            kept(tags.track.peak),
-            kept(tags.album.gain_db),
-            kept(tags.album.peak),
-            write.rev(),
-        ))?;
+pub(crate) fn keep(
+    statement: &mut rusqlite::Statement<'_>,
+    revision: i64,
+    tags: GainTags,
+    rev: i64,
+) -> Result<(), Error> {
+    statement.execute((
+        revision,
+        tags.track.gain_db,
+        tags.track.peak,
+        tags.album.gain_db,
+        tags.album.peak,
+        rev,
+    ))?;
     Ok(())
 }
 
-/// The four columns of `revision_replay_gain`, from the one at `first`.
+/// The four columns of `source_item_facts`, from the one at `first`.
 pub fn columns(row: &Row<'_>, first: usize) -> rusqlite::Result<GainTags> {
     let number = |at: usize| -> rusqlite::Result<Option<f32>> {
         Ok(row.get::<_, Option<f64>>(first + at)?.map(|n| n as f32))
@@ -85,9 +98,9 @@ pub fn of_revision(
     Ok(connection
         .prepare_cached(
             "SELECT rg.track_gain_db, rg.track_peak, rg.album_gain_db, rg.album_peak
-             FROM revision_replay_gain rg
+             FROM source_item_facts rg
              JOIN source_item_revision sr ON sr.id = rg.revision_id
-             WHERE sr.source_item_id = ?1 AND sr.revision_no = ?2",
+             WHERE sr.source_item_id = ?1 AND sr.revision_no = ?2 AND rg.gain_read",
         )?
         .query_row((item, revision_no), |row| columns(row, 0))
         .optional()?)
@@ -129,14 +142,23 @@ impl Catalog {
                 client: None,
             };
             self.write(request, move |write| {
-                let mut payload = write
-                    .connection()
-                    .prepare("SELECT payload_json FROM source_item_revision WHERE id = ?1")?;
+                write.mark_non_catalog();
+                write.changes_nothing_shown();
+                let mut gains = write.connection().prepare_cached(KEEP)?;
+                let mut payload = write.connection().prepare(
+                    "SELECT CAST(zstd_decompress(payload_zstd) AS TEXT)
+                     FROM source_item_revision WHERE id = ?1",
+                )?;
                 for revision in revisions {
                     let json: String = payload.query_row([revision], |row| row.get(0))?;
                     let stored: StoredTags = serde_json::from_str(&json)?;
                     let opus = stored.audio.is_some_and(|audio| audio.codec == "opus");
-                    keep(write, revision, of_tags(&stored.tags, opus))?;
+                    keep(
+                        &mut gains,
+                        revision,
+                        of_tags(&stored.tags, opus),
+                        write.rev(),
+                    )?;
                 }
                 Ok(String::new())
             })?;

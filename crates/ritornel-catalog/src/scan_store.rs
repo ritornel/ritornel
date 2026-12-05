@@ -98,7 +98,8 @@ pub enum RecordOp {
 }
 
 const SOURCE_COLUMNS: &str = "src.id, src.public_id, src.name, src.kind,
-    (SELECT s.public_id FROM library_root r JOIN server s ON s.id = r.server_id WHERE r.id = src.root_id)";
+    (SELECT s.public_id FROM source r JOIN server s ON s.id = r.server_id
+     WHERE r.id = src.root_id)";
 
 fn source(row: &rusqlite::Row<'_>, hub: Id) -> rusqlite::Result<Source> {
     Ok(Source {
@@ -244,12 +245,25 @@ impl<'a> Recorder<'a> {
                 connection
                     .prepare_cached(
                         "INSERT INTO source_item_revision
-                           (source_item_id, revision_no, payload_hash, payload_json, audio_asset_id,
-                            observed_at_ms, rev)
+                           (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                            observed_at_ms, rev, container, scan_error_kind, scan_error_message,
+                            opus_output_gain_q8)
                          VALUES (?1, (SELECT coalesce(max(revision_no), 0) + 1 FROM source_item_revision
-                                      WHERE source_item_id = ?1), ?2, ?3, ?4, ?5, ?6)",
+                                      WHERE source_item_id = ?1), ?2, zstd_compress(?3), ?4, ?5, ?6,
+                                 ?7, ?8, ?9, ?10)",
                     )?
-                    .execute((item, hash.as_bytes(), &json, asset, self.write.now_ms(), rev))?;
+                    .execute((
+                        item,
+                        hash.as_bytes(),
+                        &json,
+                        asset,
+                        self.write.now_ms(),
+                        rev,
+                        &payload.container,
+                        payload.error.as_ref().map(|error| &error.kind),
+                        payload.error.as_ref().map(|error| &error.message),
+                        payload.audio.as_ref().and_then(|audio| audio.opus_output_gain_q8),
+                    ))?;
                 let revision = connection.last_insert_rowid();
                 // Embedded pictures first, then the folder's own.
                 let embedded = payload.pictures.iter().map(|picture| (picture, None));
@@ -282,14 +296,11 @@ impl<'a> Recorder<'a> {
                 revision
             }
         };
-        let opus = payload
-            .audio
-            .as_ref()
-            .is_some_and(|audio| audio.codec == "opus");
         crate::replay_gain::keep(
-            self.write,
+            &mut *connection.prepare_cached(crate::replay_gain::KEEP)?,
             revision,
-            ritornel_audio::gain::of_tags(&payload.tags, opus),
+            crate::replay_gain::from_payload(payload),
+            rev,
         )?;
         let was_missing: bool = connection
             .prepare_cached("SELECT missing_since_ms IS NOT NULL FROM source_item WHERE id = ?1")?
@@ -361,9 +372,9 @@ impl Catalog {
             let (connection, rev, now_ms) = (write.connection(), write.rev(), write.now_ms());
             let existing: Option<[u8; 16]> = connection
                 .query_row(
-                    "SELECT src.public_id FROM library_root r
+                    "SELECT src.public_id FROM source r
                      JOIN server s ON s.id = r.server_id
-                     JOIN source_instance src ON src.root_id = r.id
+                     JOIN source src ON src.root_id = r.id
                      WHERE s.public_id = ?1 AND r.name = ?2",
                     (hub.as_bytes(), &name),
                     |row| row.get(0),
@@ -374,9 +385,10 @@ impl Catalog {
                     source: Id::from_bytes(source),
                 });
             }
-            connection.execute(
-                "INSERT INTO library_root (public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES (?1, (SELECT id FROM server WHERE public_id = ?2), ?3, 'master', ?4, ?5)",
+            let root: i64 = connection.query_row(
+                "INSERT INTO source (role, public_id, server_id, name, kind, created_at_ms, rev)
+                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_id = ?2),
+                         ?3, 'master', ?4, ?5) RETURNING id",
                 (
                     write.new_id()?.as_bytes(),
                     hub.as_bytes(),
@@ -384,12 +396,12 @@ impl Catalog {
                     now_ms,
                     rev,
                 ),
+                |row| row.get(0),
             )?;
-            let root = connection.last_insert_rowid();
             let public_id = write.new_id()?;
             connection.execute(
-                "INSERT INTO source_instance (public_id, kind, name, root_id, created_at_ms, rev)
-                 VALUES (?1, 'folder', ?2, ?3, ?4, ?5)",
+                "INSERT INTO source (role, public_id, kind, name, root_id, created_at_ms, rev)
+                 VALUES ('items', ?1, 'folder', ?2, ?3, ?4, ?5)",
                 (public_id.as_bytes(), &name, root, now_ms, rev),
             )?;
             let added = Source {
@@ -408,7 +420,7 @@ impl Catalog {
         let hub = self.hub();
         self.read(|connection| {
             let mut statement = connection.prepare(&format!(
-                "SELECT {SOURCE_COLUMNS} FROM source_instance src ORDER BY src.id"
+                "SELECT {SOURCE_COLUMNS} FROM source src WHERE src.role = 'items' ORDER BY src.id"
             ))?;
             let rows = statement.query_map([], |row| source(row, hub))?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -422,7 +434,8 @@ impl Catalog {
             Ok(connection
                 .query_row(
                     &format!(
-                        "SELECT {SOURCE_COLUMNS} FROM source_instance src WHERE src.public_id = ?1"
+                        "SELECT {SOURCE_COLUMNS} FROM source src
+                         WHERE src.role = 'items' AND src.public_id = ?1"
                     ),
                     [id.as_bytes()],
                     |row| source(row, hub),
@@ -446,17 +459,23 @@ impl Catalog {
                            WHERE er.source_item_id = si.id)
                         END,
                         aa.audio_hash IS NULL
-                          AND json_extract(sr.payload_json, '$.error.kind') IN ('io', 'unavailable'),
-                        json_extract(sr.payload_json, '$.folder_images')
+                          AND sr.scan_error_kind IN ('io', 'unavailable'),
+                        zstd_decompress(sr.payload_zstd)
                  FROM source_item si
                  LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                  WHERE si.source_instance_id = ?1 AND si.item_kind = 'file' AND si.retired_at_ms IS NULL",
             )?;
             let rows = statement.query_map([source], |row| {
-                let images: Option<String> = row.get(8)?;
-                let images: Vec<FolderImage> =
-                    images.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+                #[derive(serde::Deserialize)]
+                struct Images {
+                    #[serde(default)]
+                    folder_images: Vec<FolderImage>,
+                }
+                let images = row.get::<_, Option<Vec<u8>>>(8)?
+                    .and_then(|bytes| serde_json::from_slice::<Images>(&bytes).ok())
+                    .map(|images| images.folder_images)
+                    .unwrap_or_default();
                 Ok((
                     row.get(0)?,
                     Known {
@@ -626,7 +645,7 @@ impl Catalog {
         self.read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT rel_path, id, size_bytes, mtime_ms, missing_since_ms IS NOT NULL
-                 FROM sidecar WHERE source_instance_id = ?1",
+                 FROM sidecar WHERE current = 1 AND source_instance_id = ?1",
             )?;
             let known = statement.query_map([source], |row| {
                 Ok((
@@ -660,7 +679,7 @@ impl Catalog {
                         connection
                             .prepare_cached(
                                 "UPDATE sidecar SET missing_since_ms = ?2, rev = ?3
-                                 WHERE id = ?1 AND missing_since_ms IS NULL",
+                                 WHERE id = ?1 AND current = 1 AND missing_since_ms IS NULL",
                             )?
                             .execute((id, now_ms, rev))?;
                     }
@@ -670,63 +689,51 @@ impl Catalog {
                         mtime_ms,
                         bytes,
                     } => {
-                        let existing: Option<i64> = connection
-                            .prepare_cached(
-                                "SELECT id FROM sidecar
-                                 WHERE source_instance_id = ?1 AND rel_path = ?2",
-                            )?
-                            .query_row((source, path), |row| row.get(0))
-                            .optional()?;
-                        let sidecar = match existing {
-                            Some(id) => id,
-                            None => {
-                                connection
-                                    .prepare_cached(
-                                        "INSERT INTO sidecar
-                                           (source_instance_id, rel_path, size_bytes, mtime_ms,
-                                            first_seen_at_ms, rev)
-                                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                                    )?
-                                    .execute((
-                                        source,
-                                        path,
-                                        signed(*size),
-                                        mtime_ms,
-                                        now_ms,
-                                        rev,
-                                    ))?;
-                                connection.last_insert_rowid()
-                            }
-                        };
                         let hash = blake3::hash(bytes);
-                        let had: Option<i64> = connection
-                            .prepare_cached(
-                                "SELECT id FROM sidecar_revision
-                                 WHERE sidecar_id = ?1 AND content_hash = ?2",
-                            )?
-                            .query_row((sidecar, hash.as_bytes()), |row| row.get(0))
-                            .optional()?;
-                        let revision = match had {
-                            Some(id) => id,
-                            None => {
-                                connection
-                                    .prepare_cached(
-                                        "INSERT INTO sidecar_revision
-                                           (sidecar_id, content_hash, content,
-                                            observed_at_ms, rev)
-                                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                                    )?
-                                    .execute((sidecar, hash.as_bytes(), bytes, now_ms, rev))?;
-                                connection.last_insert_rowid()
-                            }
-                        };
+                        // A returning version uses its original evidence ID.
                         connection
                             .prepare_cached(
-                                "UPDATE sidecar SET current_revision_id = ?2, size_bytes = ?3,
-                                   mtime_ms = ?4, missing_since_ms = NULL, rev = ?5
-                                 WHERE id = ?1",
+                                "UPDATE sidecar SET current = 0, rev = ?4
+                             WHERE source_instance_id = ?1 AND rel_path = ?2 AND current = 1
+                               AND content_hash <> ?3",
                             )?
-                            .execute((sidecar, revision, signed(*size), mtime_ms, rev))?;
+                            .execute((source, path, hash.as_bytes(), rev))?;
+                        let seen = connection
+                            .prepare_cached(
+                                "UPDATE sidecar SET current = 1, size_bytes = ?4, mtime_ms = ?5,
+                                    missing_since_ms = NULL, rev = ?6
+                             WHERE source_instance_id = ?1 AND rel_path = ?2 AND content_hash = ?3",
+                            )?
+                            .execute((
+                                source,
+                                path,
+                                hash.as_bytes(),
+                                signed(*size),
+                                mtime_ms,
+                                rev,
+                            ))?;
+                        if seen == 0 {
+                            connection
+                                .prepare_cached(
+                                    "INSERT INTO sidecar
+                                   (source_instance_id, rel_path, content_hash, content_zstd,
+                                    size_bytes, mtime_ms, observed_at_ms, content_rev, rev, current,
+                                    first_seen_at_ms)
+                                 SELECT ?1, ?2, ?3, zstd_compress(?4), ?5, ?6, ?7, ?8, ?8, 1,
+                                    coalesce(min(first_seen_at_ms), ?7)
+                                 FROM sidecar WHERE source_instance_id = ?1 AND rel_path = ?2",
+                                )?
+                                .execute((
+                                    source,
+                                    path,
+                                    hash.as_bytes(),
+                                    bytes,
+                                    signed(*size),
+                                    mtime_ms,
+                                    now_ms,
+                                    rev,
+                                ))?;
+                        }
                     }
                 }
             }

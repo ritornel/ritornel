@@ -183,7 +183,7 @@ fn a_changed_sidecar_is_a_new_revision_and_a_removed_one_takes_its_layout_away()
 
     write(&mut rig, "a/rip.log", log().as_bytes());
     rig.scan();
-    assert_eq!(rig.one("SELECT count(*) FROM sidecar_revision"), "2");
+    assert_eq!(rig.one("SELECT count(*) FROM sidecar"), "2");
     assert_eq!(
         rig.library
             .discs(&DiscsParams::default())
@@ -196,10 +196,10 @@ fn a_changed_sidecar_is_a_new_revision_and_a_removed_one_takes_its_layout_away()
     std::fs::remove_file(rig.root().join("a/rip.log")).unwrap();
     rig.scan();
     assert_eq!(
-        rig.one("SELECT missing_since_ms IS NOT NULL FROM sidecar"),
+        rig.one("SELECT missing_since_ms IS NOT NULL FROM sidecar WHERE current = 1"),
         "1"
     );
-    assert_eq!(rig.one("SELECT count(*) FROM sidecar_revision"), "2");
+    assert_eq!(rig.one("SELECT count(*) FROM sidecar"), "2");
     let list = rig.library.discs(&DiscsParams::default()).unwrap();
     assert!(list.discs.is_empty());
     assert_eq!((list.folders, list.with_layout), (1, 0));
@@ -208,7 +208,7 @@ fn a_changed_sidecar_is_a_new_revision_and_a_removed_one_takes_its_layout_away()
     write(&mut rig, "a/rip.log", log().as_bytes());
     rig.scan();
     assert_eq!(
-        rig.one("SELECT count(*), missing_since_ms IS NULL FROM sidecar_revision, sidecar"),
+        rig.one("SELECT count(*), max(current AND missing_since_ms IS NULL) FROM sidecar"),
         "2|1"
     );
     assert_eq!(
@@ -374,7 +374,7 @@ fn a_rip_log_that_becomes_notes_is_gone_once_and_quiet_after() {
     write(&mut rig, "a/rip.txt", b"Notes on the pressing.");
     rig.scan();
     assert_eq!(
-        rig.one("SELECT missing_since_ms IS NOT NULL FROM sidecar"),
+        rig.one("SELECT missing_since_ms IS NOT NULL FROM sidecar WHERE current = 1"),
         "1"
     );
     assert!(
@@ -444,14 +444,15 @@ fn a_kept_sidecar_revision_is_not_replaced_by_its_id_or_its_bytes() {
     rig.scan();
     let kept = rig.dump();
     for sql in [
-        "INSERT OR REPLACE INTO sidecar_revision
-           (id, sidecar_id, content_hash, content, observed_at_ms, rev)
-         SELECT id, sidecar_id, content_hash, x'00', observed_at_ms, rev FROM sidecar_revision
-         WHERE id NOT IN (SELECT current_revision_id FROM sidecar)",
-        "INSERT OR REPLACE INTO sidecar_revision
-           (id, sidecar_id, content_hash, content, observed_at_ms, rev)
-         SELECT id + 100, sidecar_id, content_hash, x'00', observed_at_ms, rev FROM sidecar_revision
-         WHERE id NOT IN (SELECT current_revision_id FROM sidecar)",
+        "INSERT OR REPLACE INTO sidecar SELECT * FROM sidecar WHERE current = 0",
+        "INSERT OR REPLACE INTO sidecar
+           SELECT id + 100, source_instance_id, rel_path, current, content_hash,
+                  x'00', observed_at_ms, content_rev, size_bytes, mtime_ms, missing_since_ms,
+                  first_seen_at_ms, rev FROM sidecar WHERE current = 0",
+        "INSERT OR REPLACE INTO sidecar
+           SELECT id + 100, source_instance_id, rel_path, 1, randomblob(32),
+                  x'00', observed_at_ms, content_rev, size_bytes, mtime_ms, missing_since_ms,
+                  first_seen_at_ms, rev FROM sidecar WHERE current = 0",
     ] {
         let request = WriteRequest {
             method: "test.replace",
@@ -500,6 +501,40 @@ fn reply(status: u16, body: &str) -> crate::KeptReply {
 }
 
 #[test]
+fn cold_evidence_round_trips_byte_for_byte() {
+    let mut rig = Rig::new();
+    rig.put("track.flac", "a.flac");
+    let cue = b"REM comment with an original byte \xe9\r\n";
+    write(&mut rig, "disc.cue", cue);
+    let payload = crate::media::read_file(&rig.root(), "track.flac", 0, 0, Vec::new());
+    rig.scan();
+    keep(&mut rig, 1, vec![reply(200, REPLY)]);
+
+    rig.library
+        .read(|db| {
+            for (sql, expected) in [
+                (
+                    "SELECT zstd_decompress(payload_zstd) FROM source_item_revision",
+                    serde_json::to_vec(&payload)?,
+                ),
+                (
+                    "SELECT zstd_decompress(content_zstd) FROM sidecar",
+                    cue.to_vec(),
+                ),
+                (
+                    "SELECT zstd_decompress(body_zstd) FROM lookup_response",
+                    REPLY.as_bytes().to_vec(),
+                ),
+            ] {
+                let actual: Vec<u8> = db.query_row(sql, [], |r| r.get(0))?;
+                assert_eq!(actual, expected, "{sql}");
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn a_reply_is_kept_once_and_a_different_one_after_it() {
     let mut rig = Rig::new();
     keep(&mut rig, 1, vec![reply(200, REPLY)]);
@@ -543,10 +578,10 @@ fn a_reply_is_kept_once_and_a_different_one_after_it() {
     for sql in [
         "DELETE FROM lookup_response",
         "INSERT OR REPLACE INTO lookup_response
-           (id, catalogue, request_kind, request_key, includes, status, body, body_hash,
+           (id, catalogue, request_kind, request_key, includes, status, body_zstd, body_hash,
             received_at_ms, rev)
-         SELECT id, catalogue, request_kind, request_key, includes, 404, '{}', body_hash,
-                received_at_ms, rev
+         SELECT id, catalogue, request_kind, request_key, includes, 404,
+                zstd_compress('{}'), body_hash, received_at_ms, rev
          FROM lookup_response WHERE id = 1",
     ] {
         let refused = rig.library.write(

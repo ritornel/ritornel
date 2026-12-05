@@ -254,9 +254,9 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
     let mut statement = connection.prepare(
         "SELECT coalesce(sta.successor_id, ta.id), si.id, aa.id, aa.lossless, aa.sample_rate_hz,
                 aa.bit_depth, aa.bitrate_kbps, si.missing_since_ms IS NOT NULL, aa.codec,
-                json_extract(sr.payload_json, '$.container'), s.public_id = ?1, lr.name,
+                sr.container, s.public_id = ?1, lr.name,
                 si.provider_key, aa.hash_scheme, aa.audio_hash, si.size_bytes, si.mtime_ms,
-                rg.revision_id IS NOT NULL, rg.track_gain_db, rg.track_peak, rg.album_gain_db,
+                coalesce(rg.gain_read, 0), rg.track_gain_db, rg.track_peak, rg.album_gain_db,
                 rg.album_peak, si.public_id, sr.id, aa.duration_ms
          FROM placement a
          JOIN track_appearance ta ON ta.id = a.track_id
@@ -264,10 +264,10 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
          JOIN source_item si ON si.id = a.source_item_id
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-         JOIN source_instance src ON src.id = si.source_instance_id
-         JOIN library_root lr ON lr.id = src.root_id AND lr.kind = 'master'
+         JOIN source src ON src.id = si.source_instance_id
+         JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
          JOIN server s ON s.id = lr.server_id
-         LEFT JOIN revision_replay_gain rg ON rg.revision_id = sr.id
+         LEFT JOIN source_item_facts rg ON rg.revision_id = sr.id
          WHERE si.retired_at_ms IS NULL
            AND si.item_kind = 'file'",
     )?;
@@ -1121,8 +1121,8 @@ impl LibraryStore {
                  LEFT JOIN entity_successor sa ON sa.entity_id = a.track_id
                  JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
-                 JOIN source_instance src ON src.id = si.source_instance_id
-                 JOIN library_root lr ON lr.id = src.root_id AND lr.kind = 'master'
+                 JOIN source src ON src.id = si.source_instance_id
+                 JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
                  JOIN server s ON s.id = lr.server_id
                  WHERE asked.public_id = ?1
                    AND coalesce(sa.successor_id, a.track_id)

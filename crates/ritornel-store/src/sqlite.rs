@@ -80,6 +80,7 @@ impl Location {
             Self::File(path) => Connection::open_with_flags(path, flags)?,
             Self::Memory(name) => Connection::open_with_flags_and_vfs(name, flags, c"memdb")?,
         };
+        crate::cold::register(&connection)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.pragma_update(None, "recursive_triggers", true)?;

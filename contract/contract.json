@@ -5126,7 +5126,7 @@
               "type": "array"
             },
             "rootName": {
-              "description": "Logical root name in `library_root`, when backed by a root.",
+              "description": "Logical root name, when backed by a root.",
               "type": [
                 "string",
                 "null"

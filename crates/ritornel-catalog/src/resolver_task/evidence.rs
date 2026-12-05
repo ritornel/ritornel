@@ -112,7 +112,7 @@ pub(crate) fn paths_of(
 ) -> Result<HashMap<i64, (Id, String, String)>, Error> {
     let mut stmt = connection.prepare_cached(
         "SELECT si.public_id, src.name, si.provider_key
-         FROM source_item si JOIN source_instance src ON src.id = si.source_instance_id
+         FROM source_item si JOIN source src ON src.id = si.source_instance_id
          WHERE si.id = ?1",
     )?;
     let mut out = HashMap::new();
@@ -264,7 +264,8 @@ fn current_replies(connection: &Connection) -> Result<(ReplyMap, ReplyMetaMap), 
     let mut meta: HashMap<i64, (i64, u32)> = HashMap::new();
     for (reply_id, key, status, body, received_at_ms) in rows(
         connection,
-        "SELECT id, request_key, status, body, received_at_ms FROM lookup_response
+        "SELECT id, request_key, status, CAST(zstd_decompress(body_zstd) AS TEXT), received_at_ms
+         FROM lookup_response
          WHERE id IN (
            SELECT max(id) FROM lookup_response
            WHERE catalogue = 'musicbrainz' AND request_kind = 'disc'
@@ -289,14 +290,15 @@ fn current_replies(connection: &Connection) -> Result<(ReplyMap, ReplyMetaMap), 
 
 fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, Error> {
     let (rev, key) = evidence_key(connection)?;
-    let source_names: HashMap<i64, String> =
-        rows(connection, "SELECT id, name FROM source_instance", |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?
-        .into_iter()
-        .collect();
+    let source_names: HashMap<i64, String> = rows(
+        connection,
+        "SELECT id, name FROM source WHERE role = 'items'",
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )?
+    .into_iter()
+    .collect();
     let has_sidecars: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sidecar WHERE missing_since_ms IS NULL)",
+        "SELECT EXISTS (SELECT 1 FROM sidecar WHERE current = 1 AND missing_since_ms IS NULL)",
         [],
         |r| r.get(0),
     )?;
@@ -406,9 +408,10 @@ fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, E
     let mut sidecars: BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>> = BTreeMap::new();
     for (source, path, rev_id, bytes) in rows(
         connection,
-        "SELECT s.source_instance_id, s.rel_path, r.id, r.content
-                 FROM sidecar s JOIN sidecar_revision r ON r.id = s.current_revision_id
-                 WHERE s.missing_since_ms IS NULL ORDER BY s.source_instance_id, s.rel_path",
+        "SELECT s.source_instance_id, s.rel_path, s.id, zstd_decompress(s.content_zstd)
+                 FROM sidecar s
+                 WHERE s.current = 1 AND s.missing_since_ms IS NULL
+                 ORDER BY s.source_instance_id, s.rel_path",
         |r| {
             Ok((
                 r.get::<_, i64>(0)?,

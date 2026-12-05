@@ -170,13 +170,7 @@ layer = "bookkeeping"
 backup = true
 replica = false
 
-[library.library_root]
-role = "durable_mutable"
-layer = "bookkeeping"
-backup = true
-replica = false
-
-[library.source_instance]
+[library.source]
 role = "durable_mutable"
 layer = "bookkeeping"
 backup = true
@@ -212,12 +206,6 @@ layer = "evidence"
 backup = true
 replica = false
 
-[library.picture_folder]
-role = "durable_mutable"
-layer = "decision"
-backup = true
-replica = false
-
 [library.artist_picture]
 role = "durable_mutable"
 layer = "rebuildable"
@@ -226,12 +214,6 @@ replica = true
 
 [library.sidecar]
 role = "durable_mutable"
-layer = "evidence"
-backup = true
-replica = false
-
-[library.sidecar_revision]
-role = "durable_immutable"
 layer = "evidence"
 backup = true
 replica = false
@@ -276,12 +258,6 @@ replica = false
 role = "durable_mutable"
 layer = "decision"
 backup = true
-replica = false
-
-[library.revision_replay_gain]
-role = "durable_mutable"
-layer = "rebuildable"
-backup = false
 replica = false
 
 [library.source_item_facts]

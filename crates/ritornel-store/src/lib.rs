@@ -19,6 +19,7 @@
 )]
 
 mod clock;
+pub mod cold;
 mod entropy;
 mod error;
 pub mod history_record;

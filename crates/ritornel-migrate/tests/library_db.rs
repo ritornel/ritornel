@@ -83,8 +83,8 @@ fn v01_library(path: &Path, schema: usize) {
 /// Every row of every table but the ledger, with its row ID where it has
 /// one, as SQL literals: FTS5's own tables included, SQLite's planner
 /// statistics not.
-fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
-    let tables: Vec<(String, bool)> = db
+fn rows(db: &Connection, schema: &Connection, folded: bool) -> BTreeMap<String, Vec<String>> {
+    let tables: Vec<(String, bool)> = schema
         .prepare(
             "SELECT name, wr FROM pragma_table_list
              WHERE schema = 'main' AND type IN ('table', 'shadow')
@@ -97,8 +97,9 @@ fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
         .unwrap();
     tables
         .into_iter()
+        .filter(|(table, _)| !folded || !COLLAPSED.contains(&table.as_str()))
         .map(|(table, without_rowid)| {
-            let mut columns: Vec<String> = db
+            let mut columns: Vec<String> = schema
                 .prepare("SELECT 'quote(\"' || name || '\")' FROM pragma_table_info(?1)")
                 .unwrap()
                 .query_map([&table], |row| row.get(0))
@@ -108,9 +109,13 @@ fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
             if !without_rowid {
                 columns.insert(0, "rowid".to_owned());
             }
+            let from = if folded { legacy_rows(&table) } else { None };
+            let from = from
+                .map(|sql| format!("({sql})"))
+                .unwrap_or_else(|| format!("\"{table}\""));
             let rows = db
                 .prepare(&format!(
-                    "SELECT concat_ws(',', {}) FROM \"{table}\" ORDER BY 1",
+                    "SELECT concat_ws(',', {}) FROM {from} ORDER BY 1",
                     columns.join(", ")
                 ))
                 .unwrap()
@@ -121,6 +126,58 @@ fn rows(db: &Connection) -> BTreeMap<String, Vec<String>> {
             (table, rows)
         })
         .collect()
+}
+
+/// Project the folded rows back into each v0.1 table's original column names.
+fn legacy_rows(table: &str) -> Option<&'static str> {
+    Some(match table {
+        "library_root" => {
+            "SELECT old.id AS rowid, old.id, f.* FROM source f
+             LEFT JOIN original.library_root old USING (public_id) WHERE f.role = 'root'"
+        }
+        "picture_folder" => {
+            "SELECT old.id AS rowid, old.id, f.* FROM source f
+             LEFT JOIN original.picture_folder old USING (public_id) WHERE f.role = 'pictures'"
+        }
+        "source_instance" => {
+            "SELECT i.id AS rowid, old.id AS root_id, i.* FROM source i
+             LEFT JOIN source r ON i.root_id = r.id AND r.role = 'root'
+             LEFT JOIN original.library_root old ON old.public_id = r.public_id
+             WHERE i.role = 'items'"
+        }
+        "artist_picture" => {
+            "SELECT p.id AS rowid, old.id AS folder_id, p.* FROM artist_picture p
+             LEFT JOIN source f ON f.id = p.folder_id AND f.role = 'pictures'
+             LEFT JOIN original.picture_folder old ON old.public_id = f.public_id"
+        }
+        "source_item_revision" => {
+            "SELECT id AS rowid, *,
+                CAST(zstd_decompress(payload_zstd) AS TEXT) AS payload_json
+                FROM source_item_revision"
+        }
+        "sidecar" => {
+            "SELECT old.id AS rowid, old.id, s.id AS current_revision_id, s.* FROM sidecar s
+             LEFT JOIN original.sidecar old USING (source_instance_id, rel_path) WHERE s.current"
+        }
+        "sidecar_revision" => {
+            "SELECT s.id AS rowid, old.id AS sidecar_id, s.content_rev AS rev,
+                    zstd_decompress(s.content_zstd) AS content, s.* FROM sidecar s
+             LEFT JOIN original.sidecar old USING (source_instance_id, rel_path)"
+        }
+        "lookup_response" => {
+            "SELECT id AS rowid, *,
+                CAST(zstd_decompress(body_zstd) AS TEXT) AS body FROM lookup_response"
+        }
+        "revision_replay_gain" => {
+            "SELECT revision_id AS rowid, * FROM source_item_facts
+             WHERE gain_read"
+        }
+        "source_item_facts" => {
+            "SELECT revision_id AS rowid, * FROM source_item_facts
+             WHERE extractor_version <> 0"
+        }
+        _ => return None,
+    })
 }
 
 fn one<T: rusqlite::types::FromSql>(db: &Connection, sql: &str) -> T {
@@ -169,7 +226,10 @@ fn schema(db: &Connection) -> Vec<String> {
     let objects: Vec<(String, String, Option<String>, String)> = db
         .prepare(
             "SELECT type, name, sql, tbl_name FROM sqlite_schema
-             WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement')
+             WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement', 'source',
+               'library_root', 'picture_folder', 'source_instance', 'sidecar', 'sidecar_revision',
+               'lookup_response', 'source_item_revision', 'source_item_facts',
+               'revision_replay_gain', 'asset_location')
              ORDER BY rowid",
         )
         .unwrap()
@@ -184,11 +244,18 @@ fn schema(db: &Connection) -> Vec<String> {
         if COLLAPSED.contains(&table.as_str()) {
             continue;
         }
+        let sql = sql.map(|sql| {
+            sql.replace("REFERENCES source_instance(id)", "REFERENCES source(id)")
+                .replace("REFERENCES picture_folder(id)", "REFERENCES source(id)")
+        });
         said.push(format!("{kind} {name}: {sql:?}"));
         if kind == "table" {
             said.extend(described("SELECT * FROM pragma_table_xinfo(?1)", &name));
             said.extend(described(
-                "SELECT * FROM pragma_foreign_key_list(?1)",
+                "SELECT id, seq, CASE \"table\" WHEN 'source_instance' THEN 'source'
+                   WHEN 'picture_folder' THEN 'source' ELSE \"table\" END,
+                        \"from\", \"to\", on_update, on_delete, match
+                 FROM pragma_foreign_key_list(?1)",
                 &name,
             ));
             said.extend(described("SELECT * FROM pragma_index_list(?1)", &name));
@@ -366,7 +433,7 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
              ORDER BY 1, 2"
         )
     );
-    for row in rows(v02).values().flatten() {
+    for row in rows(v02, v02, false).values().flatten() {
         assert!(!row.contains("MARKED"), "{row}");
     }
 
@@ -491,6 +558,35 @@ fn matches_in_place(schema: usize) {
     let dir = folder();
     let (source, answer) = (dir.path().join("v01.db"), dir.path().join("answer.db"));
     v01_library(&source, schema);
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "INSERT INTO library_root VALUES
+           (2, randomblob(16), 1, 'cache', 'cache', 0, 0, 101, 2),
+           (3, randomblob(16), 1, 'more', 'master', 0, 0, 101, 2);
+         INSERT INTO source_instance VALUES (3, randomblob(16), 'folder', 'more', 3, 101, 2);
+         INSERT INTO picture_folder VALUES
+           (1, randomblob(16), 1, 'main', 101, 2),
+           (2, randomblob(16), 1, 'other', 101, 2),
+           (3, randomblob(16), 1, 'more', 101, 2);
+         INSERT INTO revision_replay_gain VALUES (1, -2.75, 0.5, NULL, NULL, 2);
+         INSERT INTO picture VALUES (19, randomblob(16), x'1829', 'image/png', 2, 3, 32, 2);
+         INSERT INTO artist_picture (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
+           SELECT id, 'portrait', 19, row_number() OVER (ORDER BY id), 'portrait.png', 'name', 2
+           FROM artist ORDER BY id LIMIT 3;
+         INSERT INTO revision_picture VALUES (72, 1, 19, 4, 'folder_image', 'cover.png', NULL, 2);
+         INSERT INTO sidecar VALUES (7, 1, 'disc/rip.log', NULL, 3, 6, NULL, 101, 7);
+         INSERT INTO sidecar_revision VALUES (71, 7, zeroblob(32), x'fffe00', 103, 5);
+         INSERT INTO sidecar_revision VALUES (84, 7, randomblob(32), x'ff0020', 110, 7);
+         UPDATE sidecar SET current_revision_id = 84 WHERE id = 7;
+         INSERT INTO lookup_response VALUES
+           (76, 'musicbrainz', 'disc', 'disc-1', '', 200, '  {  }  ', zeroblob(32), 4, 1);
+         INSERT INTO source_item_revision
+            (id, source_item_id, revision_no, payload_hash, payload_json, observed_at_ms, rev)
+         VALUES (99, 1, 2, x'99', '{ \"container\":\"ogg\", \"audio\":{\"opus_output_gain_q8\":-64},
+                   \"error\":{\"kind\":\"io\", \"message\":\"read error\"}}', 5, 2);",
+    )
+    .unwrap();
+    drop(db);
     std::fs::copy(&source, &answer).unwrap();
     let mut answer = Connection::open(&answer).unwrap();
     in_place(&mut answer, IN_PLACE.len()).unwrap();
@@ -513,13 +609,18 @@ fn matches_in_place(schema: usize) {
            (3, 10, 13, 'scrobble_text', 0, 0, 0, 3);",
         )
         .unwrap();
-    let held = rows(&imported);
-    let outside = |mut rows: BTreeMap<String, Vec<String>>| {
-        rows.retain(|table, _| !COLLAPSED.contains(&table.as_str()));
-        rows
-    };
-    assert_eq!(outside(held.clone()), outside(rows(&answer)));
+    imported
+        .execute("ATTACH DATABASE ?1 AS original", [source.to_str().unwrap()])
+        .unwrap();
+    ritornel_store::cold::register(&imported).unwrap();
+    let mut expected = rows(&answer, &answer, false);
+    expected.retain(|table, _| !COLLAPSED.contains(&table.as_str()));
+    assert_eq!(rows(&imported, &answer, true), expected);
     history_is_lossless(&answer, &imported);
+    assert_eq!(one::<String>(&imported,
+        "SELECT concat_ws('|', container, scan_error_kind, scan_error_message, opus_output_gain_q8)
+         FROM source_item_revision WHERE id = 99"), "ogg|io|read error|-64");
+    let held = rows(&imported, &imported, false);
     let counted: BTreeMap<String, usize> = copied
         .tables
         .into_iter()
@@ -561,6 +662,21 @@ fn matches_in_place(schema: usize) {
             .unwrap()
     };
     assert_eq!(triggers(&imported), triggers(&fresh));
+}
+
+#[test]
+fn sidecar_without_current_revision_refuses_import() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, IN_PLACE.len());
+    Connection::open(&source)
+        .unwrap()
+        .execute(
+            "INSERT INTO sidecar VALUES (9, 1, 'disc/empty.log', NULL, 0, 8, 9, 102, 7)",
+            [],
+        )
+        .unwrap();
+    assert!(refusal(dir.path(), &source).contains("sidecar 9 has no current revision"));
 }
 
 /// A frozen migration edited, even in a comment, no longer matches the
