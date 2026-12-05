@@ -7,8 +7,9 @@ use std::io;
 use ritornel_device::mounted::on_disk;
 use ritornel_device::{
     Authority, CarryUsage, Close, DeviceError, DeviceSession, Digest, Expected, InventoryPage,
-    InventoryScope, Logging, Marker, MtpEndpoint, Object, ObjectKey, ObjectUsage, PlayLog, Probe,
-    Progress, Put, Result, RootMarker, SAMPLE_BYTES, Signature, Storage, Token, TrackMetadata,
+    InventoryScope, Logging, Marker, MtpEndpoint, Object, ObjectDbStorage, ObjectKey, ObjectUsage,
+    PlayCounterSource, Probe, Progress, Put, Result, RootMarker, SAMPLE_BYTES, Signature, Storage,
+    Token, TrackMetadata,
 };
 
 use crate::mtpz;
@@ -1767,64 +1768,6 @@ impl DeviceSession for ZuneSession {
         self.whole_of_handle(handle, info.size)
     }
 
-    fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
-        Ok(Vec::new())
-    }
-
-    fn read_play_log(&mut self, _name: &str, _offset: u64, _len: usize) -> Result<Vec<u8>> {
-        Err(DeviceError::NotFound)
-    }
-
-    fn read_usage(&mut self) -> Result<Vec<ObjectUsage>> {
-        self.ensure_handles_loaded()?;
-        if self.by_puoid.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut counts: HashMap<u32, u32> = HashMap::new();
-        for entry in self.bulk_prop_list(FMT_MP3, PROP_USE_COUNT)? {
-            if entry.prop == PROP_USE_COUNT
-                && let PropValue::U32(count) = entry.value
-            {
-                counts.insert(entry.handle, count);
-            }
-        }
-        let mut ratings: HashMap<u32, u16> = HashMap::new();
-        for entry in self.bulk_prop_list(FMT_MP3, PROP_RATING)? {
-            if entry.prop == PROP_RATING
-                && let PropValue::U16(rating) = entry.value
-            {
-                ratings.insert(entry.handle, rating);
-            }
-        }
-        let pairs: Vec<(u128, u32)> = self.by_puoid.iter().map(|(&p, &h)| (p, h)).collect();
-        let mut usage = Vec::with_capacity(pairs.len());
-        for (puoid, handle) in pairs {
-            let play_count = match counts.get(&handle).copied() {
-                Some(count) => count,
-                None => match self.transport.get_object_prop_value(handle, PROP_USE_COUNT) {
-                    Ok(raw) => parse_u32_prop(&raw)?,
-                    Err(DeviceError::NotFound) => continue,
-                    Err(err) => return Err(err),
-                },
-            };
-            let rating = match ratings.get(&handle).copied() {
-                Some(rating) => rating,
-                None => match self.transport.get_object_prop_value(handle, PROP_RATING) {
-                    Ok(raw) => parse_u16_prop(&raw)?,
-                    Err(DeviceError::NotFound) => continue,
-                    Err(err) => return Err(err),
-                },
-            };
-            usage.push(ObjectUsage {
-                key: ObjectKey::Persistent(puoid),
-                play_count,
-                rating,
-            });
-        }
-        usage.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(usage)
-    }
-
     fn storage(&mut self) -> Result<Storage> {
         let info = self.transport.get_storage_info(self.storage_id)?;
         Ok(Storage {
@@ -2107,51 +2050,6 @@ impl DeviceSession for ZuneSession {
         mutate.map_err(post_mutation_error)
     }
 
-    fn retag(
-        &mut self,
-        authority: &Authority,
-        key: &ObjectKey,
-        signature: Signature,
-        metadata: &TrackMetadata,
-    ) -> Result<()> {
-        self.authorised(authority)?;
-        let (_, handle) = match self.handle_for(key) {
-            Ok(found) => found,
-            Err(DeviceError::NotFound) => return Err(DeviceError::Conflict(None)),
-            Err(err) => return Err(err),
-        };
-        let info = match self.transport.get_object_info(handle) {
-            Ok(info) => info,
-            Err(DeviceError::NotFound) => return Err(DeviceError::Conflict(None)),
-            Err(err) => return Err(err),
-        };
-        let found = self.signature_of_handle(handle, info.size)?;
-        if found != signature {
-            return Err(DeviceError::Conflict(Some(found)));
-        }
-        self.ensure_albums_loaded(authority.root)?;
-        self.ensure_artists_loaded(authority.root)?;
-        self.check_write_budget(authority, 0, Some(metadata), None, false, Some(handle))?;
-        // Device mutation begins here: mark artist GC dirty and never return
-        // pre-publish error variants once mutation has started.
-        if self.supports_abstract_artist {
-            self.artist_gc_dirty = Some(authority.root);
-        }
-        let mutate = (|| -> Result<()> {
-            let track_artist_handle =
-                self.resolve_or_create_artist(authority.root, metadata.artist.as_deref())?;
-            let mut opl = PropListBuilder::new();
-            self.append_track_props(&mut opl, handle, metadata, track_artist_handle, false, true);
-            let (code, _) =
-                self.transport
-                    .execute_with_send(OP_SET_OBJECT_PROP_LIST, &[], &opl.finish())?;
-            check_response(code, "SetObjectPropList(MP3)")?;
-            self.sync_album_for_track(authority.root, authority.reserve_bytes, handle, metadata)?;
-            Ok(())
-        })();
-        mutate.map_err(post_mutation_error)
-    }
-
     fn delete(
         &mut self,
         authority: &Authority,
@@ -2295,5 +2193,112 @@ impl DeviceSession for ZuneSession {
         self.closed = true;
         mtpz::end_handshake(self.transport.as_mut());
         self.transport.close()
+    }
+
+    fn object_db(&mut self) -> Option<&mut dyn ObjectDbStorage> {
+        Some(self)
+    }
+
+    fn play_counters(&mut self) -> Option<&mut dyn PlayCounterSource> {
+        Some(self)
+    }
+}
+
+impl ObjectDbStorage for ZuneSession {
+    fn retag(
+        &mut self,
+        authority: &Authority,
+        key: &ObjectKey,
+        signature: Signature,
+        metadata: &TrackMetadata,
+    ) -> Result<()> {
+        self.authorised(authority)?;
+        let (_, handle) = match self.handle_for(key) {
+            Ok(found) => found,
+            Err(DeviceError::NotFound) => return Err(DeviceError::Conflict(None)),
+            Err(err) => return Err(err),
+        };
+        let info = match self.transport.get_object_info(handle) {
+            Ok(info) => info,
+            Err(DeviceError::NotFound) => return Err(DeviceError::Conflict(None)),
+            Err(err) => return Err(err),
+        };
+        let found = self.signature_of_handle(handle, info.size)?;
+        if found != signature {
+            return Err(DeviceError::Conflict(Some(found)));
+        }
+        self.ensure_albums_loaded(authority.root)?;
+        self.ensure_artists_loaded(authority.root)?;
+        self.check_write_budget(authority, 0, Some(metadata), None, false, Some(handle))?;
+        // Device mutation begins here: mark artist GC dirty and never return
+        // pre-publish error variants once mutation has started.
+        if self.supports_abstract_artist {
+            self.artist_gc_dirty = Some(authority.root);
+        }
+        let mutate = (|| -> Result<()> {
+            let track_artist_handle =
+                self.resolve_or_create_artist(authority.root, metadata.artist.as_deref())?;
+            let mut opl = PropListBuilder::new();
+            self.append_track_props(&mut opl, handle, metadata, track_artist_handle, false, true);
+            let (code, _) =
+                self.transport
+                    .execute_with_send(OP_SET_OBJECT_PROP_LIST, &[], &opl.finish())?;
+            check_response(code, "SetObjectPropList(MP3)")?;
+            self.sync_album_for_track(authority.root, authority.reserve_bytes, handle, metadata)?;
+            Ok(())
+        })();
+        mutate.map_err(post_mutation_error)
+    }
+}
+
+impl PlayCounterSource for ZuneSession {
+    fn read_usage(&mut self) -> Result<Vec<ObjectUsage>> {
+        self.ensure_handles_loaded()?;
+        if self.by_puoid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for entry in self.bulk_prop_list(FMT_MP3, PROP_USE_COUNT)? {
+            if entry.prop == PROP_USE_COUNT
+                && let PropValue::U32(count) = entry.value
+            {
+                counts.insert(entry.handle, count);
+            }
+        }
+        let mut ratings: HashMap<u32, u16> = HashMap::new();
+        for entry in self.bulk_prop_list(FMT_MP3, PROP_RATING)? {
+            if entry.prop == PROP_RATING
+                && let PropValue::U16(rating) = entry.value
+            {
+                ratings.insert(entry.handle, rating);
+            }
+        }
+        let pairs: Vec<(u128, u32)> = self.by_puoid.iter().map(|(&p, &h)| (p, h)).collect();
+        let mut usage = Vec::with_capacity(pairs.len());
+        for (puoid, handle) in pairs {
+            let play_count = match counts.get(&handle).copied() {
+                Some(count) => count,
+                None => match self.transport.get_object_prop_value(handle, PROP_USE_COUNT) {
+                    Ok(raw) => parse_u32_prop(&raw)?,
+                    Err(DeviceError::NotFound) => continue,
+                    Err(err) => return Err(err),
+                },
+            };
+            let rating = match ratings.get(&handle).copied() {
+                Some(rating) => rating,
+                None => match self.transport.get_object_prop_value(handle, PROP_RATING) {
+                    Ok(raw) => parse_u16_prop(&raw)?,
+                    Err(DeviceError::NotFound) => continue,
+                    Err(err) => return Err(err),
+                },
+            };
+            usage.push(ObjectUsage {
+                key: ObjectKey::Persistent(puoid),
+                play_count,
+                rating,
+            });
+        }
+        usage.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(usage)
     }
 }

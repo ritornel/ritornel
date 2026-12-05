@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ritornel_device::{Usb, Volume, VolumeIdentity};
+use ritornel_sync::device::{Usb, Volume, VolumeIdentity};
 
 /// Where the kernel and udev say what there is.
 #[derive(Debug, Clone)]

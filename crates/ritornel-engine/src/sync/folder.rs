@@ -456,7 +456,7 @@ mod tests {
         assert!(!driver.recognises(&volume(&root, "card")));
         let mut session = driver.open(&volume(&root, "card")).unwrap();
         assert_eq!(session.probe().unwrap(), Probe::default());
-        assert!(session.play_logs().unwrap().is_empty());
+        assert!(session.play_log().unwrap().play_logs().unwrap().is_empty());
         assert!(session.storage().unwrap().cluster_bytes > 0);
         mark(&root, TARGET, ROOT);
         assert!(driver.recognises(&volume(&root, "card")));

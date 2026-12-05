@@ -9,13 +9,13 @@ use ritornel_contract::{
     Id, SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind, SyncDeviceProblemReason,
     SyncDeviceSetup,
 };
-use ritornel_device::{
-    Attachment, DeviceDriver, ObjectKeyKind, ObjectPath, Token, Volume, VolumeIdentity,
-};
 use ritornel_engine::sync::{
     FolderDriver, KnownFolder, MtpIdentity, NewTarget, SyncTarget, TargetIdentity, find_folder,
 };
 use ritornel_engine::{Error, LibraryStore, ServerStore, WriteRequest};
+use ritornel_sync::device::{
+    Attachment, DeviceDriver, ObjectKeyKind, ObjectPath, Token, Volume, VolumeIdentity,
+};
 use tracing::info;
 
 use super::{Here, log_failed, plan, read};

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use ritornel_device::{
     Authority, CarryUsage, Close, DeviceError, DeviceSession, Digest, Expected, InventoryScope,
-    Logging, Marker, MtpEndpoint, ObjectKey, ObjectPath, Progress, Put, Replaces, Result,
-    RootMarker, SAMPLE_BYTES, Signature, Token, TrackMetadata,
+    Logging, Marker, MtpEndpoint, ObjectDbStorage, ObjectKey, ObjectPath, PlayCounterSource,
+    Progress, Put, Replaces, Result, RootMarker, SAMPLE_BYTES, Signature, Token, TrackMetadata,
 };
 
 use crate::mtpz::{aes128_cmac_single_block, build_test_device_response};

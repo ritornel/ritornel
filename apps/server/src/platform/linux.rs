@@ -31,13 +31,13 @@ pub(crate) fn is_hidden_removable(_: &Path) -> bool {
 
 /// Every mounted volume that can be taken away.
 #[cfg(feature = "portable-sync")]
-pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
+pub(crate) fn volumes() -> Vec<ritornel_sync::device::Volume> {
     super::linux_volumes::Places::default().volumes()
 }
 
 /// What tells the disk a volume is on from every other.
 #[cfg(feature = "portable-sync")]
-pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<String> {
+pub(crate) fn disk_of(volume: &ritornel_sync::device::Volume) -> std::io::Result<String> {
     super::linux_volumes::Places::default()
         .on_disk(volume)
         .map(|(disk, ..)| disk)
@@ -46,7 +46,7 @@ pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<Strin
 
 /// Unmounts a volume and powers its disk off.
 #[cfg(feature = "portable-sync")]
-pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
+pub(crate) fn eject_volume(volume: &ritornel_sync::device::Volume) -> std::io::Result<()> {
     let places = super::linux_volumes::Places::default();
     super::linux_volumes::eject(&places, volume, &udisks)
 }

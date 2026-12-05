@@ -14,6 +14,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tomllib
 
 os.chdir(pathlib.Path(__file__).resolve().parent.parent)
 
@@ -105,6 +106,23 @@ only("ritornel-device-zune", "ritornel-device", "ritornel-windows")
 forbid("ritornel-device-zune", "rusqlite")
 forbid("ritornel-engine", "ritornel-device-zune")
 
+# Sync registers the families, and the server reaches them through it alone.
+only("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-windows")
+forbid("ritornel-engine", "ritornel-sync")
+forbid("ritornel-server", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", direct=True)
+
+# Nor does it declare a family, or the traits, in any of its tables, even for
+# tests or builds, which the trees above do not count.
+server = tomllib.loads(pathlib.Path("apps/server/Cargo.toml").read_text(encoding="utf-8"))
+kinds = ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies")
+tables = [server, *server.get("target", {}).values()]
+for kind, deps in ((kind, table.get(kind, {})) for table in tables for kind in kinds):
+    for key, spec in deps.items():
+        package = spec.get("package", key) if isinstance(spec, dict) else key
+        if package == "ritornel-device" or package.startswith("ritornel-device-"):
+            print(f"error: apps/server/Cargo.toml declares {package} in {kind}", file=sys.stderr)
+            failed = True
+
 # What Windows asks for that takes unsafe code stands beside the core: it
 # builds on no crate of the workspace, and the engine, the server and the
 # tests build on it.
@@ -136,7 +154,7 @@ for crate in ("ritornel-lastfm", "scrobl", "ritornel-device-zune", "mtp-rs", "so
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
         failed = True
 
-for crate in ("ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
+for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
     if crate not in hub:
         print(f"error: the headless hub is missing {crate}", file=sys.stderr)
         failed = True
@@ -144,7 +162,7 @@ for crate in ("ritornel-device", "ritornel-device-rockbox", "gif", "image-webp")
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # MusicBrainz plugin brings.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
         failed = True

@@ -14,6 +14,7 @@ members = [
     "crates/ritornel-device",
     "crates/ritornel-device-rockbox",
     "crates/ritornel-device-zune",
+    "crates/ritornel-sync",
     "crates/ritornel-lastfm",
     "crates/ritornel-musicbrainz",
     "crates/ritornel-windows",
@@ -36,7 +37,9 @@ publish = false
 # Dependencies point one way: contract <- domain <- {audio, store} <- history <-
 # engine <- server, and contract <- client <- each client program. A plugin stands beside
 # them: source <- {history, engine}, and source <- each plugin <- server, and no plugin
-# depends on history or the engine. A device family stands the same way on device. `scripts/check-deps.py` enforces it. See "Workspace and tooling" in docs/internals/server.md.
+# depends on history or the engine. A device family stands the same way on device, and
+# the server reaches the families through sync alone. `scripts/check-deps.py` enforces it.
+# See "Workspace and tooling" in docs/internals/server.md.
 [workspace.dependencies]
 # Scheme 1 hashes the packets and codec headers delivered by these demuxers.
 symphonia = { version = "=0.6.1", default-features = false }
@@ -53,6 +56,7 @@ ritornel-source = { path = "crates/ritornel-source" }
 ritornel-device = { path = "crates/ritornel-device" }
 ritornel-device-rockbox = { path = "crates/ritornel-device-rockbox" }
 ritornel-device-zune = { path = "crates/ritornel-device-zune" }
+ritornel-sync = { path = "crates/ritornel-sync" }
 ritornel-lastfm = { path = "crates/ritornel-lastfm" }
 ritornel-musicbrainz = { path = "crates/ritornel-musicbrainz" }
 ritornel-windows = { path = "crates/ritornel-windows" }

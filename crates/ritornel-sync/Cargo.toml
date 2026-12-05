@@ -1,0 +1,20 @@
+[package]
+name = "ritornel-sync"
+description = "Portable sync: the device families a build drives, registered for the server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# USB MTP players (such as Microsoft Zune over MTPZ), through
+# `ritornel-device-zune`. A build without it links no USB MTP code.
+mtp = ["dep:ritornel-device-zune"]
+
+[dependencies]
+ritornel-device.workspace = true
+ritornel-device-rockbox.workspace = true
+ritornel-device-zune = { workspace = true, optional = true }
+
+[lints]
+workspace = true

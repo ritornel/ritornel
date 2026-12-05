@@ -2580,14 +2580,12 @@ dependencies = [
  "ritornel-build",
  "ritornel-client",
  "ritornel-contract",
- "ritornel-device",
- "ritornel-device-rockbox",
- "ritornel-device-zune",
  "ritornel-engine",
  "ritornel-lastfm",
  "ritornel-migrate",
  "ritornel-musicbrainz",
  "ritornel-source",
+ "ritornel-sync",
  "ritornel-windows",
  "roxmltree",
  "rusqlite",
@@ -2630,6 +2628,15 @@ dependencies = [
  "tempfile",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "ritornel-sync"
+version = "0.1.0"
+dependencies = [
+ "ritornel-device",
+ "ritornel-device-rockbox",
+ "ritornel-device-zune",
 ]
 
 [[package]]

@@ -19,8 +19,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::platform::{Folder, Kind, not_plain};
 use crate::{
     Authority, Close, DeviceError, DeviceSession, Digest, Expected, InventoryPage, InventoryScope,
-    Marker, Object, ObjectKey, ObjectPath, PlayLog, Probe, Progress, Put, Result, RootMarker,
-    SAMPLE_BYTES, Sidecars, Signature, Storage, Volume,
+    Marker, MountedStorage, Object, ObjectKey, ObjectPath, PlayLog, PlayLogSource, Probe, Progress,
+    Put, Result, RootMarker, SAMPLE_BYTES, Sidecars, Signature, Storage, Volume,
 };
 
 /// The folder Ritornel keeps on a device for itself.
@@ -804,34 +804,6 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         Ok(whole_of(&mut file)?)
     }
 
-    fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
-        let mut logs = Vec::new();
-        for (name, path) in self.family.logs(&self.files)? {
-            let path = named(&path)?;
-            // What is there and is no file that can be read is an error, and
-            // not no log.
-            match self.files.reached(&path, self.files.open(&path)) {
-                Ok(file) => logs.push(PlayLog {
-                    name,
-                    bytes: file.metadata()?.len(),
-                }),
-                Err(DeviceError::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(logs)
-    }
-
-    fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let (_, path) = self
-            .family
-            .logs(&self.files)?
-            .into_iter()
-            .find(|(log, _)| log == name)
-            .ok_or(DeviceError::NotFound)?;
-        self.files.read(&named(&path)?, offset, len)
-    }
-
     fn storage(&mut self) -> Result<Storage> {
         Ok(self.files.folder(&[])?.storage()?)
     }
@@ -985,6 +957,40 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         Ok(())
     }
 
+    fn flush(&mut self) -> Result<()> {
+        self.files.folder(&[])?.sync()?;
+        Ok(())
+    }
+
+    fn close(mut self: Box<Self>, how: Close) -> Result<()> {
+        if how == Close::Keep {
+            return Ok(());
+        }
+        self.flush()?;
+        let Self {
+            volume,
+            files,
+            eject,
+            ..
+        } = *self;
+        // A volume whose root is held is in use, and is not ejected.
+        drop(files);
+        match eject {
+            Some(eject) if volume.removable => Ok(eject.eject(&volume)?),
+            _ => Err(DeviceError::Unsupported),
+        }
+    }
+
+    fn mounted(&mut self) -> Option<&mut dyn MountedStorage> {
+        Some(self)
+    }
+
+    fn play_log(&mut self) -> Option<&mut dyn PlayLogSource> {
+        Some(self)
+    }
+}
+
+impl<F: Family> MountedStorage for MountedSession<F> {
     fn clear_sidecars(&mut self, authority: &Authority, written: &[ObjectKey]) -> Result<Sidecars> {
         self.authorised(authority)?;
         let taken = self.stands_on(authority)?;
@@ -1033,29 +1039,35 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         }
         Ok(found)
     }
+}
 
-    fn flush(&mut self) -> Result<()> {
-        self.files.folder(&[])?.sync()?;
-        Ok(())
+impl<F: Family> PlayLogSource for MountedSession<F> {
+    fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
+        let mut logs = Vec::new();
+        for (name, path) in self.family.logs(&self.files)? {
+            let path = named(&path)?;
+            // What is there and is no file that can be read is an error, and
+            // not no log.
+            match self.files.reached(&path, self.files.open(&path)) {
+                Ok(file) => logs.push(PlayLog {
+                    name,
+                    bytes: file.metadata()?.len(),
+                }),
+                Err(DeviceError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(logs)
     }
 
-    fn close(mut self: Box<Self>, how: Close) -> Result<()> {
-        if how == Close::Keep {
-            return Ok(());
-        }
-        self.flush()?;
-        let Self {
-            volume,
-            files,
-            eject,
-            ..
-        } = *self;
-        // A volume whose root is held is in use, and is not ejected.
-        drop(files);
-        match eject {
-            Some(eject) if volume.removable => Ok(eject.eject(&volume)?),
-            _ => Err(DeviceError::Unsupported),
-        }
+    fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let (_, path) = self
+            .family
+            .logs(&self.files)?
+            .into_iter()
+            .find(|(log, _)| log == name)
+            .ok_or(DeviceError::NotFound)?;
+        self.files.read(&named(&path)?, offset, len)
     }
 }
 

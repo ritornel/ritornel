@@ -14,15 +14,15 @@ use ritornel_contract::{
     SyncDeviceLossyTarget, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDevicePlan,
     SyncDevicePurpose, SyncDeviceRoom, SyncDeviceSetup,
 };
-use ritornel_device::{
-    Description, DeviceDriver, MetadataMode, ObjectKeyKind, ObjectPath, Storage,
-};
 use ritornel_engine::sync::{
     Breaker, Choice, Inputs, MarkerState, Master, Naming, Plan, PlanPreview, PlanRow, Seen, Speed,
     SyncInputs, SyncTarget, TargetCache, breakers, purpose_defaults,
 };
 use ritornel_engine::transcode::{Derivative, EncoderId, GainTags, Profile, Target};
 use ritornel_engine::{Error, LibraryStore, ListError, ServerStore};
+use ritornel_sync::device::{
+    Description, DeviceDriver, MetadataMode, ObjectKeyKind, ObjectPath, Storage,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{Device, Logs, ReadNow, log_failed, read};
@@ -122,25 +122,6 @@ pub(crate) fn folder_plays(target: &SyncTarget) -> Vec<&'static str> {
     .plays
 }
 
-/// Static capability description for Zune targets when the server is compiled
-/// without the optional `mtp` USB feature (for example, a headless hub), so
-/// read-only views and settings validation still reflect Zune's real rules.
-fn zune_fallback_description() -> Description {
-    Description {
-        family: "zune",
-        icon: "player.zune",
-        key_kind: ritornel_device::ObjectKeyKind::Persistent,
-        metadata_mode: MetadataMode::OutOfBand,
-        plays: vec!["mp3"],
-        cover_px: vec![300, 500],
-        play_source: ritornel_device::PlaySource::Counters {
-            heart_rating: std::num::NonZeroU16::new(8),
-        },
-        max_path_bytes: None,
-        write_bps: 8_000_000,
-    }
-}
-
 /// What a registered or built-in family can do, and what its devices play.
 /// `None` only when the target names a family unknown to this build.
 pub(crate) fn known_description(core: &Core, target: &SyncTarget) -> Option<Description> {
@@ -154,7 +135,7 @@ pub(crate) fn known_description(core: &Core, target: &SyncTarget) -> Option<Desc
         .iter()
         .map(|family| family.description())
         .find(|description| description.family == target.family)
-        .or_else(|| (target.family == "zune").then(zune_fallback_description))
+        .or_else(|| (target.family == "zune").then(ritornel_sync::zune_description))
 }
 
 /// What a target's family can do, and what its devices play, falling back to
@@ -162,7 +143,7 @@ pub(crate) fn known_description(core: &Core, target: &SyncTarget) -> Option<Desc
 /// family.
 pub(crate) fn description(core: &Core, target: &SyncTarget) -> Description {
     known_description(core, target)
-        .unwrap_or_else(|| ritornel_device_rockbox::RockboxDriver::default().description())
+        .unwrap_or_else(|| ritornel_sync::RockboxDriver::default().description())
 }
 
 /// The program a format is encoded with, if this hub has it.
@@ -860,15 +841,5 @@ mod tests {
             }
         }
         assert_eq!(offered(&["mp3"]).len(), 3);
-    }
-
-    #[cfg(feature = "mtp")]
-    #[test]
-    fn zune_fallback_description_matches_driver_description() {
-        use ritornel_device::DeviceDriver;
-        assert_eq!(
-            zune_fallback_description(),
-            ritornel_device_zune::ZuneDriver.description()
-        );
     }
 }
