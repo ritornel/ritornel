@@ -621,7 +621,7 @@ impl LeanBack {
     #[cfg(test)]
     pub(crate) fn start_leaving(&mut self) {
         self.stage = Stage::Leaving {
-            start: Instant::now(),
+            start: Instant::now() + Duration::from_secs(60),
             from: self.cover_at.unwrap_or_default(),
         };
     }

@@ -289,8 +289,8 @@ pub(crate) struct Shell {
     /// When each frame of the change of page now under way was drawn, for
     /// the trace.
     move_frames: Vec<Instant>,
-    /// Lean back, while it is open, its events, and its modal focus guard.
-    lean: Option<(Entity<crate::lean::LeanBack>, [Subscription; 2])>,
+    /// Lean back, while it is open, its events, and its modal focus guards.
+    lean: Option<(Entity<crate::lean::LeanBack>, [Subscription; 3])>,
     /// The window's width as last drawn.
     width: f32,
     /// A devices page just left, whose field may have the keys still: it is
@@ -373,6 +373,12 @@ impl Render for MainWindow {
             .capture_any_mouse_down(
                 window.listener_for(&self.shell, |s, _, w, cx| s.clear_button_focus(w, cx)),
             )
+            .capture_key_down(window.listener_for(&self.shell, |s, _, w, cx| {
+                if s.confine_lean(w, cx) {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(window.listener_for(&self.shell, Shell::window_key))
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
@@ -634,12 +640,10 @@ impl Shell {
         window.focus(&lean_focus, cx);
         ritornel_ui::set_modal(Some(lean_focus.clone()), window, cx);
         let focus_guard = cx.on_focus_out(&lean_focus, window, |shell, _, window, cx| {
-            if let Some((lean, _)) = &shell.lean {
-                let target = lean.read(cx).focus.clone();
-                if !target.contains_focused(window, cx) {
-                    window.focus(&target, cx);
-                }
-            }
+            shell.confine_lean(window, cx);
+        });
+        let active_guard = cx.observe_window_activation(window, |shell, window, cx| {
+            shell.confine_lean(window, cx);
         });
         let heard =
             cx.subscribe_in(
@@ -656,8 +660,22 @@ impl Shell {
                     crate::lean::LeanEvent::Gone => shell.clear_lean(window, cx),
                 },
             );
-        self.lean = Some((lean, [heard, focus_guard]));
+        self.lean = Some((lean, [heard, focus_guard, active_guard]));
         cx.notify();
+    }
+
+    /// Snaps stray focus back into Lean back while it is open. Returns `true`
+    /// when focus had escaped and was pulled back.
+    fn confine_lean(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((lean, _)) = &self.lean else {
+            return false;
+        };
+        let target = lean.read(cx).focus.clone();
+        if target.contains_focused(window, cx) {
+            return false;
+        }
+        window.focus(&target, cx);
+        true
     }
 
     /// Removes Lean back immediately, clearing its modal scope and bar cover lock.
@@ -3684,6 +3702,55 @@ mod scrub_isolation_tests {
             cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
             "Tab must stay trapped inside Lean back during Stage::Leaving"
         );
+        // Deactivating the window, moving focus to a background control while
+        // inactive, and reactivating (or receiving a key) must still confine
+        // focus inside Lean back instead of activating the background control.
+        let bg_stop = unique
+            .first()
+            .cloned()
+            .unwrap_or_else(|| unreachable!("at least one background tab stop"));
+        let other = cx
+            .update(|_, cx| {
+                cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                    window.activate_window();
+                    cx.new(|_| gpui::Empty)
+                })
+            })
+            .unwrap_or_else(|e| unreachable!("open inactive helper window: {e}"));
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            !cx.update(|window, _| window.is_window_active()),
+            "main window should be inactive after focusing helper window"
+        );
+        cx.update(|window, cx| window.focus(&bg_stop, cx));
+        assert!(cx.refresh().is_ok());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| {
+                window.is_window_active() && lean_focus.contains_focused(window, cx)
+            }),
+            "reactivating window must pull stray background focus back into Lean back"
+        );
+        // Even if a key arrives before reactivation while focus escaped, capture
+        // snaps focus back into Lean back instead of activating the background control.
+        assert!(
+            cx.update(|_, cx| { other.update(cx, |_, window, _| window.activate_window()) })
+                .is_ok()
+        );
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        cx.update(|window, cx| window.focus(&bg_stop, cx));
+        assert!(cx.refresh().is_ok());
+        press(cx, "enter");
+        assert!(
+            cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
+            "key press on stray background focus must snap back into Lean back"
+        );
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         // Find dismisses Lean back immediately (clearing modal state) and moves
         // focus cleanly to Search regardless of Reduce Motion.
         cx.dispatch_action(crate::frame::Find);
