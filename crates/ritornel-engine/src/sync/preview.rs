@@ -1,7 +1,7 @@
 //! The preview of a target's next sync, kept in memory while the server runs:
 //! recomputed on demand and the record of nothing. Persistent `skip` conflict
 //! choices live in `library.db` (`device_skip_choice`); clean-eject timestamps
-//! live in `library.db` (`sync_target.ejected_at_ms`), while eject command
+//! live in `library.db` (`device.ejected_at_ms`), while eject command
 //! receipts remain in `server.db` (`command_receipt`).
 
 use std::collections::{HashMap, HashSet};
@@ -131,7 +131,8 @@ impl PlanRow {
             path: action
                 .destination
                 .as_ref()
-                .map(|destination| destination.storage_key(action.id)),
+                .and_then(|destination| destination.key())
+                .map(|key| key.to_storage()),
             bytes: action.size.bytes,
             exact: action.size.exact,
             state: None,
@@ -601,7 +602,7 @@ impl ServerStore {
     /// once, atomically validating and consuming `plan_revision` under the
     /// RAM lock so no concurrent run can consume the same preview, verifying
     /// conflict action IDs and signatures, recording durable `skip` choices
-    /// (and their `library_command` receipt) atomically in `library.db` or
+    /// (and their `library_revision` receipt) atomically in `library.db` or
     /// recording a server-local receipt when only ephemeral choices change,
     /// invalidating any preview saved during the write, and updating RAM
     /// choices without holding `sync_state` across database writes.
@@ -785,7 +786,7 @@ impl ServerStore {
         }
 
         // Commit at most ONE database transaction: if durable skip rows change,
-        // `library.db` commits them together with `library_command`; otherwise
+        // `library.db` commits them together with `library_revision`; otherwise
         // `server.db` records `command_receipt` for the ephemeral choice.
         let library_revision = library
             .apply_device_skip_choices(request, target, &skips, &cleared_skips)
@@ -906,7 +907,7 @@ impl ServerStore {
     ///
     /// When transitioning from [`Eject::Begun`] to [`Eject::Done`] with
     /// `stamp_at = Some(at_ms)`, persists `ejected_at_ms` in `library.db`
-    /// (`sync_target`) for every device still listed in `Begun.devices`.
+    /// (`device`) for every device still listed in `Begun.devices`.
     pub fn end_eject(
         &self,
         library: &LibraryStore,

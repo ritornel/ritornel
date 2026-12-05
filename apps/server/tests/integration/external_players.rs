@@ -298,7 +298,7 @@ async fn listens(data_dir: &Path, count: usize) -> Vec<Listen1> {
     let found = until(&format!("history has {count} listens"), || async {
         let mut statement = db
             .prepare(
-                "SELECT o.source_key, e.player_pid, e.name, o.record, o.continues_source_key
+                "SELECT o.external_key, e.player_uuid, e.name, o.record, o.continues_external_key
                  FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  WHERE o.kind = 'listen'
@@ -316,7 +316,7 @@ async fn listens(data_dir: &Path, count: usize) -> Vec<Listen1> {
                     player: row.get(1)?,
                     endpoint: row.get(2)?,
                     title: db.query_row(
-                        "SELECT display_title FROM track_appearance WHERE public_id = ?1",
+                        "SELECT display_title FROM track WHERE public_id = ?1",
                         [appearance.as_bytes()],
                         |row| row.get(0),
                     )?,
@@ -399,7 +399,7 @@ async fn a_speaker_found_is_listed_and_nothing_is_kept_of_it_until_it_is_played_
 
         let (server, library) = (hub.database("server.db"), hub.database("library.db"));
         let session = "SELECT count(*) FROM playback_session WHERE player_uuid = ?1";
-        let endpoint = "SELECT count(*) FROM history_endpoint WHERE player_pid = ?1";
+        let endpoint = "SELECT count(*) FROM history_endpoint WHERE player_uuid = ?1";
         assert_eq!((count(&server, session), count(&library, endpoint)), (0, 0));
         hub.play(PLAYER).await;
         assert_eq!((count(&server, session), count(&library, endpoint)), (1, 1));

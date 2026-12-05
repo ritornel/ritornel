@@ -39,7 +39,7 @@ fn folder() -> TempDir {
 
 /// The tables `v0.2` keeps listening history in otherwise than `v0.1` did,
 /// those it no longer has, and `library_meta`, which gained a column.
-const COLLAPSED: [&str; 16] = [
+const COLLAPSED: [&str; 18] = [
     "correction_recording",
     "correction_target",
     "history_adjustment",
@@ -48,6 +48,8 @@ const COLLAPSED: [&str; 16] = [
     "history_observation_raw",
     "import_run_stream",
     "library_meta",
+    "library_command",
+    "library_revision",
     "observation_correction",
     "observation_device_counter",
     "observation_device_log",
@@ -80,6 +82,34 @@ fn v01_library(path: &Path, schema: usize) {
     in_place(&mut db, schema).unwrap();
 }
 
+/// Storage names shared by the independent row and schema comparisons.
+fn canonical(text: &str) -> String {
+    let mut text = text.to_owned();
+    for (old, new) in [
+        ("sync_target_identity", "device_identity"),
+        ("sync_target_epoch", "device_epoch"),
+        ("sync_target", "device"),
+        ("sync_unmanaged", "device_unmanaged"),
+        ("sync_object_appearance", "device_object_track"),
+        ("sync_object", "device_object"),
+        ("track_appearance", "track"),
+        ("display_picture_id", "display_image_id"),
+        ("revision_picture", "revision_image"),
+        ("artist_picture", "artist_image"),
+        ("picture_id", "image_id"),
+        ("picture", "image"),
+        ("appearance_id", "track_id"),
+        ("target_id", "device_id"),
+        ("source_key", "external_key"),
+        ("usb_vid", "usb_vendor_id"),
+        ("usb_pid", "usb_product_id"),
+        ("_pid", "_uuid"),
+    ] {
+        text = text.replace(old, new);
+    }
+    text
+}
+
 /// Every row of every table but the ledger, with its row ID where it has
 /// one, as SQL literals: FTS5's own tables included, SQLite's planner
 /// statistics not.
@@ -106,13 +136,32 @@ fn rows(db: &Connection, schema: &Connection, folded: bool) -> BTreeMap<String, 
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
+            if folded && table != "placement" && table != "picture_folder" {
+                for column in &mut columns {
+                    if !column.contains("picture_type") {
+                        *column = canonical(column);
+                    }
+                }
+            }
+            if folded && table == "sync_run" {
+                for column in &mut columns {
+                    *column = column
+                        .replace("command_id", "command_uuid")
+                        .replace("session_uuid", "device_run_nonce");
+                }
+            }
             if !without_rowid {
                 columns.insert(0, "rowid".to_owned());
             }
             let from = if folded { legacy_rows(&table) } else { None };
-            let from = from
-                .map(|sql| format!("({sql})"))
-                .unwrap_or_else(|| format!("\"{table}\""));
+            let from = from.map(|sql| format!("({sql})")).unwrap_or_else(|| {
+                let table = if folded {
+                    canonical(&table)
+                } else {
+                    table.clone()
+                };
+                format!("main.\"{table}\"")
+            });
             let rows = db
                 .prepare(&format!(
                     "SELECT concat_ws(',', {}) FROM {from} ORDER BY 1",
@@ -146,7 +195,7 @@ fn legacy_rows(table: &str) -> Option<&'static str> {
              WHERE i.role = 'items'"
         }
         "artist_picture" => {
-            "SELECT p.id AS rowid, old.id AS folder_id, p.* FROM artist_picture p
+            "SELECT p.id AS rowid, old.id AS folder_id, p.* FROM main.artist_image p
              LEFT JOIN source f ON f.id = p.folder_id AND f.role = 'pictures'
              LEFT JOIN original.picture_folder old ON old.public_id = f.public_id"
         }
@@ -241,7 +290,12 @@ fn schema(db: &Connection) -> Vec<String> {
         .unwrap();
     let mut said = Vec::new();
     for (kind, name, sql, table) in objects {
-        if COLLAPSED.contains(&table.as_str()) {
+        if COLLAPSED.contains(&table.as_str())
+            || matches!(
+                canonical(&table).as_str(),
+                "device_identity" | "device_object" | "image" | "sync_action" | "sync_run"
+            )
+        {
             continue;
         }
         let sql = sql.map(|sql| {
@@ -263,7 +317,7 @@ fn schema(db: &Connection) -> Vec<String> {
             said.extend(described("SELECT * FROM pragma_index_xinfo(?1)", &name));
         }
     }
-    said
+    said.into_iter().map(|line| canonical(&line)).collect()
 }
 
 /// `0001_initial` is where the frozen migrations end, but for listening
@@ -309,7 +363,10 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
         received_at_utc_ms, sent_at_utc_ms, sent_mono_ms, sent_boot_id, clock_skew_ms, zone_name,
         zone_basis, utc_offset_minutes, local_date, local_hour, rev";
     let observations = format!("SELECT {kept} FROM history_observation ORDER BY id");
-    assert_eq!(listed(v02, &observations), listed(v01, &observations));
+    assert_eq!(
+        listed(v02, &canonical(&observations)),
+        listed(v01, &observations)
+    );
     let meta = "SELECT id, library_id, hub_server_id, hub_epoch, rev, created_at_ms
                 FROM library_meta";
     assert_eq!(listed(v02, meta), listed(v01, meta));
@@ -332,7 +389,7 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
     assert_eq!(
         listed(
             v02,
-            "SELECT id, record, played_at_ms, continues_source_key FROM history_observation
+            "SELECT id, record, played_at_ms, continues_external_key FROM history_observation
              WHERE kind IN ('listen', 'correction') ORDER BY id"
         ),
         listed(
@@ -440,7 +497,7 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
     // A log line's and a counter play's detail rows are in their records.
     let lines: Vec<Vec<Value>> = listed(
         v02,
-        "SELECT id, device_read_id, sync_object_id, played_at_ms, record
+        "SELECT id, device_read_id, device_object_id, played_at_ms, record
          FROM history_observation WHERE kind = 'device_log' ORDER BY id",
     )
     .into_iter()
@@ -480,7 +537,7 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
     );
     let counters: Vec<Vec<Value>> = listed(
         v02,
-        "SELECT id, sync_object_id, record FROM history_observation
+        "SELECT id, device_object_id, record FROM history_observation
          WHERE kind = 'device_counter' ORDER BY id",
     )
     .into_iter()
@@ -519,7 +576,7 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
             v02,
             "SELECT observation_id, verb, set_listener_id, target_endpoint_id,
                     target_from_utc_ms, target_to_utc_ms, clock_offset_ms, recording_id,
-                    appearance_id, source_item_id, note, actor_session_pid, rev
+                    track_id, source_item_id, note, actor_session_uuid, rev
              FROM history_adjustment ORDER BY 1"
         ),
         listed(
@@ -564,12 +621,17 @@ fn matches_in_place(schema: usize) {
            (2, randomblob(16), 1, 'cache', 'cache', 0, 0, 101, 2),
            (3, randomblob(16), 1, 'more', 'master', 0, 0, 101, 2);
          INSERT INTO source_instance VALUES (3, randomblob(16), 'folder', 'more', 3, 101, 2);
+         UPDATE library_revision SET command_id = zeroblob(16) WHERE rev = 1;
+         INSERT INTO library_command
+           (command_id, request_fingerprint, method, result_json, rev, created_at_ms)
+         SELECT command_id, zeroblob(32), method, '{\"created\":true}', rev, committed_at_ms
+         FROM library_revision WHERE rev = 1;
          INSERT INTO picture_folder VALUES
            (1, randomblob(16), 1, 'main', 101, 2),
            (2, randomblob(16), 1, 'other', 101, 2),
            (3, randomblob(16), 1, 'more', 101, 2);
          INSERT INTO revision_replay_gain VALUES (1, -2.75, 0.5, NULL, NULL, 2);
-         INSERT INTO picture VALUES (19, randomblob(16), x'1829', 'image/png', 2, 3, 32, 2);
+         INSERT INTO picture VALUES (19, zeroblob(16), x'1829', 'image/png', 2, 3, 32, 2);
          INSERT INTO artist_picture (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
            SELECT id, 'portrait', 19, row_number() OVER (ORDER BY id), 'portrait.png', 'name', 2
            FROM artist ORDER BY id LIMIT 3;
@@ -586,6 +648,10 @@ fn matches_in_place(schema: usize) {
                    \"error\":{\"kind\":\"io\", \"message\":\"read error\"}}', 5, 2);",
     )
     .unwrap();
+    let covers = dir.path().join("cache/covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    let art = Id::from_bytes([0; 16]);
+    std::fs::write(covers.join(format!("{art}.color")), "240 75").unwrap();
     drop(db);
     std::fs::copy(&source, &answer).unwrap();
     let mut answer = Connection::open(&answer).unwrap();
@@ -616,6 +682,29 @@ fn matches_in_place(schema: usize) {
     let mut expected = rows(&answer, &answer, false);
     expected.retain(|table, _| !COLLAPSED.contains(&table.as_str()));
     assert_eq!(rows(&imported, &answer, true), expected);
+    assert_eq!(
+        listed(
+            &imported,
+            "SELECT rev, method, actor_session_uuid, actor_kind, committed_at_ms, command_uuid,
+                request_fingerprint, result_json, catalog_revision FROM library_revision
+                  ORDER BY rev"
+        ),
+        listed(
+            &answer,
+            "SELECT r.rev, r.method, r.client_session_pid, r.client_kind, r.committed_at_ms,
+                coalesce(r.command_id, c.command_id), c.request_fingerprint, c.result_json,
+                coalesce(c.catalog_revision, 0)
+         FROM library_revision r LEFT JOIN library_command c ON c.rev = r.rev ORDER BY r.rev"
+        )
+    );
+    assert!(one::<bool>(
+        &imported,
+        "SELECT derived_schema_version = 1 AND normalizer_version = 1 FROM library_meta"
+    ));
+    assert_eq!(
+        one::<i64>(&imported, "SELECT dominant_color FROM image WHERE id = 19"),
+        (240 << 8) | 75
+    );
     history_is_lossless(&answer, &imported);
     assert_eq!(one::<String>(&imported,
         "SELECT concat_ws('|', container, scan_error_kind, scan_error_message, opus_output_gain_q8)
@@ -662,6 +751,50 @@ fn matches_in_place(schema: usize) {
             .unwrap()
     };
     assert_eq!(triggers(&imported), triggers(&fresh));
+}
+
+#[test]
+fn device_import_preserves_lineage_and_unassigned_keys() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 16);
+    let old = Connection::open(&source).unwrap();
+    old.execute_batch(
+        "UPDATE sync_object SET ended_at_ms = 1794780010000, end_reason = 'replaced' WHERE id = 1;
+         INSERT INTO sync_object
+           (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         SELECT 2, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                'assigned', projection_key, size_bytes, sampled_hash, file_hash, ended_at_ms, rev
+         FROM sync_object WHERE id = 1;
+         UPDATE sync_action SET kind = 'replace', object_id = 1, object_key = 'assigned',
+                issued_at_ms = 1794780010000, expect_old_bytes = 1000,
+                expect_old_sampled = zeroblob(32) WHERE id = 1;
+         INSERT INTO sync_action
+           (public_id, run_id, target_id, ordinal, kind, reason, appearance_id, source_item_id,
+            source_revision_id, object_key, projection_key, bytes, expect_new_bytes,
+            expect_new_sampled, expect_new_hash, state, detail_json, issued_at_ms, rev)
+         SELECT zeroblob(16), run_id, target_id, 1, 'add', reason, appearance_id, source_item_id,
+                source_revision_id, 'pending:00000000-0000-0000-0000-000000000000', projection_key,
+                bytes, expect_new_bytes, expect_new_sampled, expect_new_hash, 'issued',
+                detail_json, issued_at_ms + 1, rev FROM sync_action WHERE id = 1;",
+    )
+    .unwrap();
+    drop(old);
+    let into = dir.path().join("v02.db");
+    import(&source, &into).unwrap();
+    let db = Connection::open(into).unwrap();
+    assert_eq!(
+        one::<i64>(
+            &db,
+            "SELECT replaces_object_id FROM device_object WHERE id = 2"
+        ),
+        1
+    );
+    assert!(one::<bool>(
+        &db,
+        "SELECT state = 'issued' AND object_key IS NULL FROM sync_action WHERE ordinal = 1"
+    ));
 }
 
 #[test]
@@ -1262,7 +1395,7 @@ fn hub_takes_skip_choices_and_ejections_into_library() {
         1
     );
     assert_eq!(
-        ledger.rows("sync_eject", Some("library.db sync_target.ejected_at_ms")),
+        ledger.rows("sync_eject", Some("library.db device.ejected_at_ms")),
         1
     );
     assert!(
@@ -1274,9 +1407,9 @@ fn hub_takes_skip_choices_and_ejections_into_library() {
     let library = Connection::open(destination.join("library.db")).unwrap();
     let skip: (Vec<u8>, i64, String, i64, i64) = library
         .query_row(
-            "SELECT c.action_uuid, c.sync_object_id, c.signature, c.updated_at_ms,
+            "SELECT c.action_uuid, c.device_object_id, c.signature, c.updated_at_ms,
                     c.rev = (SELECT rev FROM library_meta)
-             FROM device_skip_choice c JOIN sync_target t ON t.id = c.target_id
+             FROM device_skip_choice c JOIN device t ON t.id = c.device_id
              WHERE t.public_id = ?1",
             [PLAYER],
             |row| {
@@ -1296,7 +1429,7 @@ fn hub_takes_skip_choices_and_ejections_into_library() {
     );
     let ejected: i64 = library
         .query_row(
-            "SELECT ejected_at_ms FROM sync_target WHERE public_id = ?1",
+            "SELECT ejected_at_ms FROM device WHERE public_id = ?1",
             [PLAYER],
             |row| row.get(0),
         )
@@ -1416,7 +1549,7 @@ fn hub_stamps_new_ejection_with_library_revision() {
         let library = Connection::open(destination.join("library.db")).unwrap();
         let (rev, library_rev): (i64, i64) = library
             .query_row(
-                "SELECT t.rev, m.rev FROM sync_target t, library_meta m WHERE t.public_id = ?1",
+                "SELECT t.rev, m.rev FROM device t, library_meta m WHERE t.public_id = ?1",
                 [PLAYER],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

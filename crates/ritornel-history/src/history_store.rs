@@ -238,7 +238,7 @@ fn play_id(endpoint: &[u8; 16], source_key: &[u8]) -> [u8; 16] {
     bytes
 }
 
-const LISTEN_COLUMNS: &str = "o.id, o.endpoint_id, o.source_key, o.listener_id, o.source_item_id,
+const LISTEN_COLUMNS: &str = "o.id, o.endpoint_id, o.external_key, o.listener_id, o.source_item_id,
     o.received_at_utc_ms, o.sent_mono_ms, o.sent_boot_id, o.clock_skew_ms, o.zone_name, o.record
     FROM history_observation o WHERE o.kind = 'listen'";
 
@@ -308,7 +308,7 @@ fn listens(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
 macro_rules! forgotten_log_clock_sql {
     ($endpoint:literal) => {
         concat!(
-            "(SELECT prev.log_clock FROM sync_target prev
+            "(SELECT prev.log_clock FROM device prev
               WHERE prev.endpoint_id = ",
             $endpoint,
             " AND prev.setup = 'forgotten'
@@ -325,7 +325,7 @@ macro_rules! endpoint_log_clock_sql {
     ($endpoint:literal) => {
         concat!(
             "coalesce(
-                (SELECT active.log_clock FROM sync_target active
+                (SELECT active.log_clock FROM device active
                  WHERE active.endpoint_id = ",
             $endpoint,
             " AND active.setup <> 'forgotten'),
@@ -347,7 +347,7 @@ const LINE_COLUMNS: &str = concat!(
     ", coalesce(r.host_zone, o.host_zone)
     FROM history_observation o
     JOIN device_log_read r ON r.id = o.device_read_id
-    JOIN sync_object held ON held.id = o.sync_object_id"
+    JOIN device_object held ON held.id = o.device_object_id"
 );
 
 fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
@@ -464,7 +464,7 @@ pub(crate) fn bindings(
          FROM placement a
          LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
          LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-         LEFT JOIN track_appearance ta_canon
+         LEFT JOIN track ta_canon
            ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
          LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id";
     let binding = |row: &Row<'_>| -> rusqlite::Result<(SourceItemKey, Binding)> {
@@ -501,8 +501,8 @@ pub(crate) const CORRECTIONS: &str = "SELECT c.observation_id, c.verb, c.target_
         c.source_item_id, t.target_observation_id
     FROM history_adjustment c
     LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
-    LEFT JOIN entity_successor sta ON sta.entity_id = c.appearance_id
-    LEFT JOIN track_appearance ta_canon ON ta_canon.id = coalesce(sta.successor_id, c.appearance_id)
+    LEFT JOIN entity_successor sta ON sta.entity_id = c.track_id
+    LEFT JOIN track ta_canon ON ta_canon.id = coalesce(sta.successor_id, c.track_id)
     LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
     LEFT JOIN history_adjustment_target t ON t.adjustment_id = c.observation_id
     ORDER BY c.observation_id, t.target_observation_id";
@@ -707,7 +707,7 @@ pub(crate) fn scrobbles_at(
 }
 
 const IMPORT_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id, o.record,
-    o.source_key FROM history_observation o WHERE o.kind = 'import'";
+    o.external_key FROM history_observation o WHERE o.kind = 'import'";
 
 /// The reason an exclusion of a phantom duplicate of an earlier shifted
 /// paged read names.
@@ -833,12 +833,12 @@ pub(crate) const CONTINUATION: [&str; 2] = [
     "SELECT p.id FROM history_observation o
      JOIN history_endpoint ep ON ep.kind = 'player'
      JOIN history_observation p ON p.endpoint_id = ep.id
-                               AND p.source_key = o.continues_source_key
+                               AND p.external_key = o.continues_external_key
                                AND +p.kind = 'listen'
                                AND (p.endpoint_id = o.endpoint_id OR p.listener_id = o.listener_id)
      WHERE o.id = ?1",
     "SELECT m.id FROM history_observation o
-     JOIN history_observation m ON m.continues_source_key = o.source_key
+     JOIN history_observation m ON m.continues_external_key = o.external_key
                                AND m.kind = 'listen'
                                AND (m.endpoint_id = o.endpoint_id OR m.listener_id = o.listener_id)
      WHERE o.id = ?1",
@@ -954,7 +954,7 @@ fn drop_plays_of(
 fn keys(connection: &Connection, observation: i64) -> Result<([u8; 16], Vec<u8>), Error> {
     Ok(connection
         .prepare_cached(
-            "SELECT e.public_id, o.source_key FROM history_observation o
+            "SELECT e.public_id, o.external_key FROM history_observation o
              JOIN history_endpoint e ON e.id = o.endpoint_id WHERE o.id = ?1",
         )?
         .query_row([observation], |row| Ok((row.get(0)?, row.get(1)?)))?)
@@ -968,7 +968,7 @@ fn insert_plays(write: &Write<'_>, plays: &[Play]) -> Result<(), Error> {
 }
 
 /// The columns of `play_event` a play is written with, in order, but `rev`.
-pub(crate) const PLAY_COLUMNS: &str = "public_id, listener_id, recording_id, appearance_id,
+pub(crate) const PLAY_COLUMNS: &str = "public_id, listener_id, recording_id, track_id,
     source_item_id, event_at_utc_ms, time_anchor, clock_basis, time_precision_ms, zone_name,
     zone_basis, utc_offset_minutes, local_date, month_day, local_hour, local_dow, calendar_basis,
     evidence_class, ms_played, track_duration_ms, outcome, counts, count_basis, play_rule_version,
@@ -1333,7 +1333,7 @@ pub(crate) fn derived_where(
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<String>, Error> {
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT hex(pe.public_id), pe.listener_id, pe.recording_id, pe.appearance_id,
+        "SELECT hex(pe.public_id), pe.listener_id, pe.recording_id, pe.track_id,
                 pe.source_item_id, pe.event_at_utc_ms, pe.time_anchor, pe.clock_basis,
                 pe.time_precision_ms, pe.zone_name, pe.zone_basis, pe.utc_offset_minutes,
                 pe.local_date, pe.month_day, pe.local_hour, pe.local_dow, pe.calendar_basis,
@@ -1455,7 +1455,7 @@ fn insert_correction(
     connection
         .prepare_cached(
             "INSERT INTO history_observation
-               (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
+               (endpoint_id, external_key, kind, listener_id, captured_at_utc_ms,
                 received_at_utc_ms, zone_basis, record_version, record, rev)
              VALUES (?1, ?2, 'correction', ?3, ?4, ?4, 'none', ?5, ?6, ?7)",
         )?
@@ -1474,7 +1474,7 @@ fn insert_correction(
         .prepare_cached(
             "INSERT INTO history_adjustment
                (observation_id, verb, target_endpoint_id, target_from_utc_ms, target_to_utc_ms,
-                recording_id, appearance_id, source_item_id, note, actor_session_pid, rev)
+                recording_id, track_id, source_item_id, note, actor_session_uuid, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(rusqlite::params![
@@ -1574,7 +1574,7 @@ fn revoke_by(
 ) -> Result<Id, Error> {
     let connection = write.connection();
     let (manual, listener, target): (i64, i64, [u8; 16]) = connection.query_row(
-        "SELECT endpoint_id, listener_id, source_key FROM history_observation WHERE id = ?1",
+        "SELECT endpoint_id, listener_id, external_key FROM history_observation WHERE id = ?1",
         [correction],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
@@ -1726,11 +1726,11 @@ pub(crate) fn stale_bindings_sql(scoped: bool, overridden: bool) -> String {
              LEFT JOIN placement a ON a.source_item_id = pe.source_item_id
              LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
              LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-             LEFT JOIN track_appearance ta_canon
+             LEFT JOIN track ta_canon
                ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
              LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
              WHERE {only} (pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
-                OR pe.appearance_id IS NOT
+                OR pe.track_id IS NOT
                    (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                               = coalesce(sr.successor_id, a.recording_id)
                          THEN coalesce(sta.successor_id, a.track_id) END))"
@@ -1797,15 +1797,15 @@ pub(crate) fn stale_bindings_sql(scoped: bool, overridden: bool) -> String {
          LEFT JOIN placement a ON a.source_item_id = pe.source_item_id
          LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
          LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-         LEFT JOIN track_appearance ta_canon
+         LEFT JOIN track ta_canon
            ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
          LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
          JOIN play_event_observation peo ON peo.play_event_id = pe.id
          WHERE {only} ((w.play_event_id IS NOT NULL
-                AND (pe.recording_id IS NOT w.want_rec OR pe.appearance_id IS NOT w.want_app))
+                AND (pe.recording_id IS NOT w.want_rec OR pe.track_id IS NOT w.want_app))
             OR (w.play_event_id IS NULL
                 AND (pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
-                     OR pe.appearance_id IS NOT
+                     OR pe.track_id IS NOT
                         (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                                    = coalesce(sr.successor_id, a.recording_id)
                               THEN coalesce(sta.successor_id, a.track_id) END))))"
@@ -1864,7 +1864,7 @@ fn player_endpoint(
         .prepare_cached(
             "SELECT e.id, s.public_id, e.name FROM history_endpoint e
              JOIN server s ON s.id = e.server_id
-             WHERE e.kind = 'player' AND e.player_pid = ?1",
+             WHERE e.kind = 'player' AND e.player_uuid = ?1",
         )?
         .query_row([player.as_bytes()], |row| {
             Ok((row.get(0)?, Id::from_bytes(row.get(1)?), row.get(2)?))
@@ -1928,7 +1928,8 @@ fn ingest(
     };
     let existing: Option<(i64, String)> = connection
         .query_row(
-            "SELECT id, record FROM history_observation WHERE endpoint_id = ?1 AND source_key = ?2",
+            "SELECT id, record FROM history_observation WHERE endpoint_id = ?1
+              AND external_key = ?2",
             (endpoint, record.listen_id.as_bytes()),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1939,7 +1940,7 @@ fn ingest(
         }
         connection.execute(
             "INSERT INTO history_ingest_conflict
-               (endpoint_id, source_key, existing_observation_id, payload_json,
+               (endpoint_id, external_key, existing_observation_id, payload_json,
                 received_at_utc_ms, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             (
@@ -2014,10 +2015,10 @@ fn ingest(
         .and_then(|zone| derive::local_time(record.started_at_ms, zone));
     connection.execute(
         "INSERT INTO history_observation
-           (endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
+           (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_utc_ms,
             received_at_utc_ms, sent_at_utc_ms, sent_mono_ms, sent_boot_id, clock_skew_ms,
             zone_name, zone_basis, utc_offset_minutes, local_date, local_hour, played_at_ms,
-            continues_source_key, record_version, record, rev)
+            continues_external_key, record_version, record, rev)
          VALUES (?1, ?2, 'listen', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                  ?16, ?17, ?18, ?19, ?20)",
         rusqlite::params![
@@ -2078,18 +2079,18 @@ fn play_rows(
          LEFT JOIN history_observation po ON po.id = (
            SELECT peo.observation_id FROM play_event_observation peo
            WHERE peo.play_event_id = pe.id AND peo.role = 'primary')
-         LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+         LEFT JOIN track ta ON ta.id = pe.track_id
          LEFT JOIN recording r ON r.id = pe.recording_id
-         LEFT JOIN sync_object held ON held.id = po.sync_object_id
-         LEFT JOIN track_appearance shown ON shown.id = coalesce(
-           pe.appearance_id, CASE WHEN pe.recording_id IS NULL THEN held.appearance_id END)
+         LEFT JOIN device_object held ON held.id = po.device_object_id
+         LEFT JOIN track shown ON shown.id = coalesce(
+           pe.track_id, CASE WHEN pe.recording_id IS NULL THEN held.track_id END)
          LEFT JOIN artist_credit ac
            ON ac.id = coalesce(shown.display_artist_credit_id, r.display_artist_credit_id)
          LEFT JOIN release rel ON rel.id = shown.release_id
          {filter}"
     ))?;
     let mut queued = connection.prepare_cached(
-        "SELECT ta.display_title, ac.display_text, rel.display_title FROM track_appearance ta
+        "SELECT ta.display_title, ac.display_text, rel.display_title FROM track ta
          LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
          LEFT JOIN release rel ON rel.id = ta.release_id
          WHERE ta.public_id = ?1",
@@ -2144,7 +2145,7 @@ fn play_rows(
         found.push((row.get(0)?, play));
     }
     let mut behind = connection.prepare_cached(
-        "SELECT o.source_key, o.zone_name, o.record
+        "SELECT o.external_key, o.zone_name, o.record
          FROM play_event_observation peo
          JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'listen'
          WHERE peo.play_event_id = ?1
@@ -2327,7 +2328,7 @@ impl crate::History<'_> {
                 .query_row(
                     "SELECT o.record FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
-                     WHERE e.kind = 'player' AND e.player_pid = ?1 AND o.source_key = ?2",
+                     WHERE e.kind = 'player' AND e.player_uuid = ?1 AND o.external_key = ?2",
                     (player.as_bytes(), key.as_bytes()),
                     |row| row.get(0),
                 )
@@ -2806,7 +2807,7 @@ impl crate::History<'_> {
                             .query_row(
                                 "SELECT ta.id, ta.recording_id,
                                         coalesce(s.successor_id, ta.recording_id)
-                                 FROM track_appearance ta
+                                 FROM track ta
                                  LEFT JOIN entity_successor s ON s.entity_id = ta.recording_id
                                  WHERE ta.public_id = ?1",
                                 [app_id.as_bytes()],
@@ -2837,7 +2838,7 @@ impl crate::History<'_> {
                     let mut find = connection.prepare_cached(
                         "SELECT o.id, o.kind FROM history_observation o
                          JOIN history_endpoint e ON e.id = o.endpoint_id
-                         WHERE e.public_id = ?1 AND o.source_key = ?2",
+                         WHERE e.public_id = ?1 AND o.external_key = ?2",
                     )?;
                     for (endpoint_id, source_key) in list {
                         let found: Option<(i64, String)> = find
@@ -2947,7 +2948,7 @@ impl crate::History<'_> {
                 .query_row(
                     "SELECT o.id FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
-                     WHERE e.kind = 'manual' AND o.source_key = ?1 AND o.kind = 'correction'",
+                     WHERE e.kind = 'manual' AND o.external_key = ?1 AND o.kind = 'correction'",
                     [correction.as_bytes()],
                     |row| row.get(0),
                 )

@@ -392,9 +392,9 @@ pub(crate) fn facts(gathered: &Gathered, today: Today) -> Vec<Fact> {
 /// the release it is on and that release's group, where it is on one.
 const APPEARANCE: &str = "
 SELECT coalesce(sr.successor_id, cta.recording_id), rel.id, rel.release_group_id
-FROM track_appearance ta
+FROM track ta
 LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
-JOIN track_appearance cta ON cta.id = coalesce(sta.successor_id, ta.id)
+JOIN track cta ON cta.id = coalesce(sta.successor_id, ta.id)
 LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
 LEFT JOIN entity_successor srel ON srel.entity_id = cta.release_id
 LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, cta.release_id)
@@ -431,7 +431,7 @@ SELECT cr.id, coalesce(ta.display_title, cr.display_title),
          AND {reached}
 FROM release rel
 LEFT JOIN entity_successor srel ON srel.entity_id = rel.id
-JOIN track_appearance ta ON ta.release_id = rel.id
+JOIN track ta ON ta.release_id = rel.id
 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
 JOIN recording cr ON cr.id = coalesce(sr.successor_id, ta.recording_id)
 WHERE rel.release_group_id = ?2
@@ -473,7 +473,7 @@ fn read_record(
     // Its songs a file reaches, as its page lists them.
     let size: i64 = connection
         .prepare_cached(&format!(
-            "SELECT count(*) FROM track_appearance ta
+            "SELECT count(*) FROM track ta
              WHERE ta.release_id = ?1
                AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND {}",
             ritornel_store::REACHED_TA

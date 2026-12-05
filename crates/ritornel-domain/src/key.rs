@@ -75,7 +75,7 @@ define_keys!(
     ReleaseGroupTag => ReleaseGroupKey,
     /// Opaque key for a `release` entity.
     ReleaseTag => ReleaseKey,
-    /// Opaque key for a `track_appearance` entity.
+    /// Opaque key for a `track` entity.
     TrackTag => TrackKey,
     /// Opaque key for a `history_observation`.
     ObservationTag => ObservationKey,

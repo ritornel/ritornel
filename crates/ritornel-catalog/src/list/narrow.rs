@@ -107,7 +107,7 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             found(
                 connection,
                 concat!(
-                    "SELECT ta.id, ta.release_id FROM track_appearance ta
+                    "SELECT ta.id, ta.release_id FROM track ta
                      LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                      WHERE coalesce(sr.successor_id, ta.recording_id)
                            IN (SELECT value FROM json_each(?1))
@@ -121,7 +121,7 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
         }
         Predicate::AddedWithin { days } => found(
             connection,
-            "SELECT id, release_id FROM track_appearance WHERE display_added_at_ms >= ?1",
+            "SELECT id, release_id FROM track WHERE display_added_at_ms >= ?1",
             &[&since(now_ms, *days)],
         ),
         Predicate::PlayedWithin { days } => {
@@ -130,7 +130,7 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             found(
                 connection,
                 concat!(
-                    "SELECT ta.id, ta.release_id FROM track_appearance ta
+                    "SELECT ta.id, ta.release_id FROM track ta
                      LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                      WHERE coalesce(sr.successor_id, ta.recording_id) IN (
                        SELECT recording_id FROM play_event
@@ -145,7 +145,7 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
         }
         Predicate::OfKind { kind } => found(
             connection,
-            "SELECT ta.id, ta.release_id FROM track_appearance ta
+            "SELECT ta.id, ta.release_id FROM track ta
              JOIN release r ON r.id = ta.release_id
              JOIN release_group rg ON rg.id = r.release_group_id
              WHERE rg.display_primary_type = ?1",
@@ -156,7 +156,7 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             found(
                 connection,
                 &format!(
-                    "SELECT ta.id, ta.release_id FROM track_appearance ta
+                    "SELECT ta.id, ta.release_id FROM track ta
                      LEFT JOIN release r ON r.id = ta.release_id
                      WHERE ta.display_artist_credit_id IN ({CREDITS})
                         OR r.display_artist_credit_id IN ({CREDITS})"
@@ -168,7 +168,7 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             let (groups, releases) = album_keys(connection, albums)?;
             found(
                 connection,
-                "SELECT ta.id, ta.release_id FROM track_appearance ta
+                "SELECT ta.id, ta.release_id FROM track ta
                  JOIN release r ON r.id = ta.release_id
                  LEFT JOIN entity_successor srel ON srel.entity_id = r.id
                  WHERE r.release_group_id IN (SELECT value FROM json_each(?1))
@@ -177,14 +177,10 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             )
         }
         Predicate::Tracks { appearance_ids } => {
-            let keys = keys_json(
-                connection,
-                "track_appearance",
-                appearance_ids.iter().copied(),
-            )?;
+            let keys = keys_json(connection, "track", appearance_ids.iter().copied())?;
             found(
                 connection,
-                "SELECT id, release_id FROM track_appearance
+                "SELECT id, release_id FROM track
                  WHERE id IN (SELECT value FROM json_each(?1))",
                 &[&keys],
             )
@@ -316,7 +312,7 @@ pub(super) fn played_on(
     let mut on: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut statement = connection.prepare(concat!(
         "SELECT DISTINCT ta.release_id, coalesce(sr.successor_id, ta.recording_id)
-         FROM track_appearance ta
+         FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          WHERE ta.release_id IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",

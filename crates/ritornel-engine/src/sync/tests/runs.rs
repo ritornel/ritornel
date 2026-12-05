@@ -168,7 +168,7 @@ impl Rig {
             .read(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT ta.id, si.id, si.current_revision_id
-                     FROM track_appearance ta
+                     FROM track ta
                      JOIN source_item si ON si.current_recording_id = ta.recording_id
                      ORDER BY ta.id",
                 )?;
@@ -259,7 +259,7 @@ fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
     at.issue(1, Vec::new(), &[0, 1]).unwrap();
     // One that was never issued is no result, and then nothing of it holds.
     assert!(at.issue(1, vec![done(0), done(2)], &[]).is_err());
-    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+    assert_eq!(at.count("SELECT count(*) FROM device_object"), 0);
     let failed = WindowResult {
         ordinal: 1,
         settled: Some(Settled::NotDone),
@@ -267,7 +267,7 @@ fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
         failed: Some(("failed", SyncDeviceActionErrorCode::NoSpace, None)),
     };
     at.issue(1, vec![done(0), failed], &[2]).unwrap();
-    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 1);
+    assert_eq!(at.count("SELECT count(*) FROM device_object"), 1);
     assert_eq!(at.count("SELECT actions_failed FROM sync_run"), 1);
     // Issued once alone.
     assert!(at.issue(1, Vec::new(), &[2]).is_err());
@@ -321,7 +321,7 @@ fn a_replacement_begins_at_the_moment_what_it_replaced_ends_whatever_the_clock_d
         (3, T0 - 5000, T0 - 4000, T0 + 1000),
     ] {
         at.clock.set(asked);
-        let object = at.count("SELECT id FROM sync_object WHERE ended_at_ms IS NULL");
+        let object = at.count("SELECT id FROM device_object WHERE ended_at_ms IS NULL");
         at.frozen_to(n, 1, false, Some((object, expected(1).signature)));
         at.issue(n, Vec::new(), &[0]).unwrap();
         at.clock.set(recorded);
@@ -335,10 +335,10 @@ fn a_replacement_begins_at_the_moment_what_it_replaced_ends_whatever_the_clock_d
                 None,
             )
             .unwrap();
-        let ended = format!("SELECT ended_at_ms FROM sync_object WHERE id = {object}");
+        let ended = format!("SELECT ended_at_ms FROM device_object WHERE id = {object}");
         assert_eq!(at.count(&ended), began);
         assert_eq!(
-            at.count("SELECT written_at_ms FROM sync_object WHERE ended_at_ms IS NULL"),
+            at.count("SELECT written_at_ms FROM device_object WHERE ended_at_ms IS NULL"),
             began
         );
     }
@@ -346,7 +346,7 @@ fn a_replacement_begins_at_the_moment_what_it_replaced_ends_whatever_the_clock_d
     at.clock.set(T0 - 9000);
     at.library.forget_sync_target(request(), at.target).unwrap();
     assert_eq!(
-        at.count("SELECT count(*) FROM sync_object WHERE ended_at_ms < written_at_ms"),
+        at.count("SELECT count(*) FROM device_object WHERE ended_at_ms < written_at_ms"),
         0
     );
 }
@@ -570,7 +570,7 @@ fn a_new_epoch_ends_the_records_of_the_one_before_and_forgetting_ends_them_all()
     assert_eq!((target.epoch, target.tracks), (Some((9, root)), 0));
     assert_eq!(target.identities[0].root, Some(root));
     assert_eq!(
-        at.count("SELECT count(*) FROM sync_object WHERE end_reason = 'epoch_ended'"),
+        at.count("SELECT count(*) FROM device_object WHERE end_reason = 'epoch_ended'"),
         1
     );
     at.library.close_open_sync_runs(|_| false).unwrap();
@@ -599,7 +599,7 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         rows,
         choice_generation: None,
     };
-    // Seed a real live sync_object so device_skip_choice's composite FK holds.
+    // Seed a live device_object so device_skip_choice's composite FK holds.
     at.frozen(1, 1, true);
     at.issue(1, Vec::new(), &[0]).unwrap();
     at.issue(1, vec![done(0)], &[]).unwrap();
@@ -616,7 +616,7 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         .library
         .read(|db| {
             Ok(db.query_row(
-                "SELECT id FROM sync_object WHERE ended_at_ms IS NULL LIMIT 1",
+                "SELECT id FROM device_object WHERE ended_at_ms IS NULL LIMIT 1",
                 [],
                 |row| row.get(0),
             )?)
@@ -731,7 +731,7 @@ fn a_changed_file_stays_in_doubt_until_a_later_run_says_what_it_is() {
             .unwrap();
     };
     close(1, SyncDeviceOutcome::Complete);
-    let object = at.count("SELECT id FROM sync_object WHERE ended_at_ms IS NULL");
+    let object = at.count("SELECT id FROM device_object WHERE ended_at_ms IS NULL");
     let replacing = Some((object, expected(1).signature));
     let conflict = WindowResult {
         ordinal: 0,
@@ -899,12 +899,12 @@ fn sync_music_aggregates_duplicate_live_objects_by_canonical_appearance() {
     let target_before = at.library.sync_target(at.target).unwrap().unwrap();
     assert_eq!((target_before.tracks, target_before.albums), (2, 1));
 
-    // Point the second track_appearance at the first via entity_successor.
+    // Point the second track at the first via entity_successor.
     at.library
         .write(request(), |write| {
             let mut ids = write
                 .connection()
-                .prepare("SELECT id FROM track_appearance ORDER BY id LIMIT 2")?;
+                .prepare("SELECT id FROM track ORDER BY id LIMIT 2")?;
             let pair: Vec<i64> = ids.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
             write.connection().execute(
                 "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
@@ -1114,7 +1114,7 @@ fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
         .read(|connection| {
             Ok(connection.query_row(
                 "SELECT ta.id, si.id, si.current_revision_id
-                 FROM track_appearance ta
+                 FROM track ta
                  JOIN source_item si ON si.current_recording_id = ta.recording_id
                  ORDER BY ta.id LIMIT 1",
                 [],
@@ -1123,7 +1123,7 @@ fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
         })
         .unwrap();
     let mut pending = row(0, Kind::Add, Reason::Rule);
-    pending.path = Some(format!("pending:{}", pending.id));
+    pending.path = None;
     let proj = ProjectionKey::from_bytes([0x5a; 32]);
     at.library
         .freeze_sync_run(
@@ -1164,7 +1164,7 @@ fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
         )
         .unwrap();
 
-    // Settling without the device-assigned key is refused (never writes placeholder to sync_object).
+    // Settling without the device-assigned key is refused (stores no placeholder on the object).
     let missing_key = at.library.sync_window(
         run_id(1),
         ObjectKeyKind::Persistent,
@@ -1178,9 +1178,9 @@ fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
         Vec::new(),
     );
     assert!(missing_key.is_err());
-    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+    assert_eq!(at.count("SELECT count(*) FROM device_object"), 0);
 
-    // Passing the device-assigned Persistent key records it on both sync_object and sync_action.
+    // Passing the device-assigned Persistent key records it on the object and action.
     let assigned = ObjectKey::Persistent(0x0100_018d);
     at.library
         .sync_window(
@@ -1226,7 +1226,7 @@ fn persistent_key_content_settle_zeros_metadata_and_handles_replace_with_old_rem
         .read(|connection| {
             Ok(connection.query_row(
                 "SELECT ta.id, si.id, si.current_revision_id
-                 FROM track_appearance ta
+                 FROM track ta
                  JOIN source_item si ON si.current_recording_id = ta.recording_id
                  ORDER BY ta.id LIMIT 1",
                 [],
@@ -1235,7 +1235,7 @@ fn persistent_key_content_settle_zeros_metadata_and_handles_replace_with_old_rem
         })
         .unwrap();
     let mut pending_add = row(0, Kind::Add, Reason::Rule);
-    pending_add.path = Some(format!("pending:{}", pending_add.id));
+    pending_add.path = None;
     let proj = ProjectionKey::from_bytes([0xab; 32]);
     at.library
         .freeze_sync_run(
@@ -1325,7 +1325,7 @@ fn persistent_key_content_settle_zeros_metadata_and_handles_replace_with_old_rem
     let old_row = baselines[0].object;
     at.open(2, false).unwrap();
     let mut pending_replace = row(0, Kind::Replace, Reason::Audio);
-    pending_replace.path = Some(format!("pending:{}", pending_replace.id));
+    pending_replace.path = None;
     let proj2 = ProjectionKey::from_bytes([0xcd; 32]);
     at.library
         .freeze_sync_run(
@@ -1415,7 +1415,7 @@ fn sync_in_doubt_rejects_corrupt_stored_keys_instead_of_settling_silently() {
         .read(|connection| {
             Ok(connection.query_row(
                 "SELECT ta.id, si.id, si.current_revision_id
-                 FROM track_appearance ta
+                 FROM track ta
                  JOIN source_item si ON si.current_recording_id = ta.recording_id
                  ORDER BY ta.id LIMIT 1",
                 [],
@@ -1481,7 +1481,7 @@ fn sync_in_doubt_rejects_corrupt_stored_keys_instead_of_settling_silently() {
     // An invalid destination key on an Add also fails loudly (never silently enters ByContent).
     at.open(2, false).unwrap();
     let mut bad_add = row(0, Kind::Add, Reason::Rule);
-    bad_add.path = Some("pending:not-a-uuid".to_owned());
+    bad_add.path = Some("invalid-key".to_owned());
     at.library
         .freeze_sync_run(
             run_id(2),
@@ -1576,7 +1576,7 @@ mod sync_preview {
         at.library
             .read(|db| {
                 Ok(db.query_row(
-                    "SELECT id FROM sync_object WHERE ended_at_ms IS NULL LIMIT 1",
+                    "SELECT id FROM device_object WHERE ended_at_ms IS NULL LIMIT 1",
                     [],
                     |row| row.get(0),
                 )?)
@@ -2130,7 +2130,7 @@ mod sync_preview {
             .unwrap()
             .expect("durable skip returns committed library revision");
 
-        // Receipt committed atomically inside library_command (not split across server.db).
+        // The revision and its receipt commit together in the library.
         let stored_receipt = at.library.replay(&cmd).unwrap().unwrap();
         assert_eq!(stored_receipt.revision, initial_rev);
         assert!(!at.servers.device_command_done(&cmd).unwrap());

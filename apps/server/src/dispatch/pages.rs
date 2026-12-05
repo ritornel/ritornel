@@ -3,6 +3,8 @@
 //! `ritornel_contract`'s `pages` module. And `library.search`, which holds
 //! no view either.
 
+use std::sync::Arc;
+
 use ritornel_contract::{
     AlbumGetParams, AlbumPage, ArtColor, ArtistGetParams, ArtistPage, ErrorCode, Id,
     MAX_SEARCH_RESULTS, RpcError, SearchParams, SearchResults,
@@ -32,27 +34,28 @@ impl Core {
     fn art_color(
         &self,
         stores: &Stores,
-        library: &LibraryStore,
+        library: &Arc<LibraryStore>,
         art: Option<Id>,
     ) -> Option<ArtColor> {
         let art = art?;
-        if let Some(known) = self.covers.quick_color(art) {
-            return known;
+        if let Ok(Some(color)) = library.image_color(art) {
+            return Some(color);
         }
-        let sources = library.picture_sources(art).ok()?;
-        let roots = stores.server.roots().ok()?;
+        let known = self.covers.quick_color(art);
+        if known == Some(None) {
+            return None;
+        }
+        let library = Arc::downgrade(library);
+        let server = Arc::clone(&stores.server);
         let covers = self.covers.clone();
         self.cover_pool.submit_color(art, move || {
-            let started = std::time::Instant::now();
-            let color = covers.color_from(art, &roots, &sources);
-            debug!(
-                art = %art,
-                found = color.is_ok(),
-                ms = started.elapsed().as_secs_f64() * 1000.0,
-                "worked out a cover's colour"
-            );
+            if let Some(library) = library.upgrade()
+                && let Err(error) = covers.color(&library, &server, art)
+            {
+                debug!(%art, %error, "could not store image color");
+            }
         });
-        None
+        known.flatten()
     }
 
     pub(super) fn artist_get(
@@ -60,17 +63,19 @@ impl Core {
         stores: &Stores,
         params: &ArtistGetParams,
     ) -> Result<ArtistPage, RpcError> {
-        Self::library(stores, |library| {
-            let (artist, revision) = library
-                .artist_row(params.artist_id)
-                .map_err(failed)?
-                .ok_or_else(|| not_found("artist"))?;
-            let art_color = self.art_color(stores, library, artist.art_id);
-            Ok(ArtistPage {
-                artist,
-                art_color,
-                library_revision: revision,
-            })
+        let library = stores
+            .handles()
+            .library
+            .ok_or_else(super::calls::no_library)?;
+        let (artist, revision) = library
+            .artist_row(params.artist_id)
+            .map_err(failed)?
+            .ok_or_else(|| not_found("artist"))?;
+        let art_color = self.art_color(stores, &library, artist.art_id);
+        Ok(ArtistPage {
+            artist,
+            art_color,
+            library_revision: revision,
         })
     }
 
@@ -103,13 +108,15 @@ impl Core {
         stores: &Stores,
         params: &AlbumGetParams,
     ) -> Result<AlbumPage, RpcError> {
-        Self::library(stores, |library| {
-            let mut page = library
-                .album_page(params.album)
-                .map_err(failed)?
-                .ok_or_else(|| not_found("album"))?;
-            page.art_color = self.art_color(stores, library, page.tile.art_id);
-            Ok(page)
-        })
+        let library = stores
+            .handles()
+            .library
+            .ok_or_else(super::calls::no_library)?;
+        let mut page = library
+            .album_page(params.album)
+            .map_err(failed)?
+            .ok_or_else(|| not_found("album"))?;
+        page.art_color = self.art_color(stores, &library, page.tile.art_id);
+        Ok(page)
     }
 }

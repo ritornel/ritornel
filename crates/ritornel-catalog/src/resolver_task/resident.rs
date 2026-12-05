@@ -41,7 +41,7 @@ type ReleaseShown = (
     Option<i64>,
     Option<ImageKey>,
 );
-/// Cached display columns of a `track_appearance` row:
+/// Cached display columns of a `track` row:
 /// `(title, artist_credit_id, disc_number, track_number, duration_ms, added_at_ms)`.
 type AppearanceShown = (
     Text,
@@ -235,7 +235,7 @@ fn load_entity_members(
                 ta.release_id, rel.release_group_id
          FROM placement a
          JOIN source_item si ON si.id = a.source_item_id
-         LEFT JOIN track_appearance ta ON ta.id = a.track_id
+         LEFT JOIN track ta ON ta.id = a.track_id
          LEFT JOIN release rel ON rel.id = ta.release_id
          WHERE si.item_kind = 'file'",
         |row| {
@@ -325,8 +325,8 @@ fn load_items(
 
     let mut covers: HashMap<SourceItemKey, (u8, ImageKey)> = HashMap::new();
     let mut cover_stmt = connection.prepare_cached(
-        "SELECT si.id, rp.picture_id, rp.source_kind = 'embedded', rp.picture_type
-         FROM revision_picture rp
+        "SELECT si.id, rp.image_id, rp.source_kind = 'embedded', rp.picture_type
+         FROM revision_image rp
          JOIN source_item si ON si.current_revision_id = rp.revision_id
          LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
          WHERE si.item_kind = 'file' AND (?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1)
@@ -516,7 +516,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         connection,
         "SELECT id, recording_id, release_id, display_title, display_artist_credit_id,
                 display_disc_number, display_track_number, display_duration_ms, display_added_at_ms
-         FROM track_appearance",
+         FROM track",
         |r| {
             Ok((
                 TrackKey::from_raw(r.get(0)?),
@@ -539,7 +539,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     for (id, group, disp) in rows(
         connection,
         "SELECT id, release_group_id, display_title, display_artist_credit_id,
-                display_date, display_year, display_picture_id
+                display_date, display_year, display_image_id
          FROM release",
         |r| {
             let group = ReleaseGroupKey::from_raw(r.get(1)?);

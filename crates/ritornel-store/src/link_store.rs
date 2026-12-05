@@ -534,7 +534,8 @@ impl LibraryStore {
                     sql_row::scalar,
                 )?;
                 let has_player: bool = connection.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM history_endpoint WHERE kind = 'player' AND player_pid = ?1)",
+                    "SELECT EXISTS (SELECT 1 FROM history_endpoint WHERE kind = 'player'
+                      AND player_uuid = ?1)",
                     [server.as_bytes()],
                     sql_row::scalar,
                 )?;

@@ -707,7 +707,7 @@ impl Plan {
                         conn.prepare_cached(
                             "UPDATE release SET release_group_id = ?2, display_title = ?3,
                                     display_artist_credit_id = ?4, display_date = ?5,
-                                    display_year = ?6, display_picture_id = ?7, rev = ?8
+                                    display_year = ?6, display_image_id = ?7, rev = ?8
                              WHERE id = ?1",
                         )?
                         .execute((
@@ -729,7 +729,7 @@ impl Plan {
                     conn.prepare_cached(
                         "INSERT INTO release (id, public_id, release_group_id, display_title,
                                 display_artist_credit_id, display_date, display_year,
-                                display_picture_id, rev)
+                                display_image_id, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     )?
                     .execute((
@@ -779,7 +779,7 @@ impl Plan {
                 Ref::Row(r) => {
                     if dirty {
                         conn.prepare_cached(
-                            "UPDATE track_appearance SET display_title = ?2,
+                            "UPDATE track SET display_title = ?2,
                                     display_artist_credit_id = ?3, display_disc_number = ?4,
                                     display_track_number = ?5, display_duration_ms = ?6,
                                     display_added_at_ms = ?7, rev = ?8 WHERE id = ?1",
@@ -801,7 +801,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO track_appearance (id, public_id, recording_id, release_id,
+                        "INSERT INTO track (id, public_id, recording_id, release_id,
                                 display_title, display_artist_credit_id, display_disc_number,
                                 display_track_number, display_duration_ms, display_added_at_ms, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -1092,14 +1092,14 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
           AND si.retired_at_ms IS NULL AND sr.audio_asset_id IS NOT NULL
           AND a.track_id IS NOT NULL";
     let live_rels = format!(
-        "SELECT ta.release_id FROM track_appearance ta
+        "SELECT ta.release_id FROM track ta
          WHERE ta.id IN ({live_apps}) AND ta.release_id IS NOT NULL
          UNION
-         SELECT s.successor_id FROM track_appearance ta
+         SELECT s.successor_id FROM track ta
          JOIN entity_successor s ON s.entity_id = ta.release_id WHERE ta.id IN ({live_apps})"
     );
     let live_credits = format!(
-        "SELECT ta.display_artist_credit_id FROM track_appearance ta WHERE ta.id IN ({live_apps})
+        "SELECT ta.display_artist_credit_id FROM track ta WHERE ta.id IN ({live_apps})
          UNION
          SELECT rel.display_artist_credit_id FROM release rel WHERE rel.id IN ({live_rels})"
     );
@@ -1135,11 +1135,11 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
         ),
         format!(
             "UPDATE release SET display_title = NULL, display_artist_credit_id = NULL,
-                    display_date = NULL, display_year = NULL, display_picture_id = NULL, rev = ?1
+                    display_date = NULL, display_year = NULL, display_image_id = NULL, rev = ?1
              WHERE id IN ({live_rels})"
         ),
         format!(
-            "UPDATE track_appearance SET display_title = NULL, display_artist_credit_id = NULL,
+            "UPDATE track SET display_title = NULL, display_artist_credit_id = NULL,
                     display_disc_number = NULL, display_track_number = NULL,
                     display_duration_ms = NULL, display_added_at_ms = NULL, rev = ?1
              WHERE id IN ({live_apps})"

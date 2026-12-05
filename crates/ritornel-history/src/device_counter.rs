@@ -27,7 +27,7 @@ pub const MAX_PLAUSIBLE_DELTA: u32 = 2_000;
 /// One object's usage counters read from a counter-based player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CounterEntry {
-    /// Persistent device object key as stored in `sync_object.object_key`.
+    /// Persistent device object key as stored in `device_object.object_key`.
     pub object_key: String,
     /// Cumulative play count reported by the device.
     pub play_count: u32,
@@ -88,7 +88,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
             "SELECT id, name, endpoint_id,
                     coalesce(listener_id, (SELECT min(id) FROM listener)),
                     setup = 'ready' AND read_plays = 1
-             FROM sync_target WHERE public_id = ?1",
+             FROM device WHERE public_id = ?1",
             [target.as_bytes()],
             |row| {
                 Ok(Target {
@@ -114,7 +114,7 @@ pub(crate) fn ensure_counter_endpoint(
     let connection = write.connection();
     let existing: Option<i64> = connection
         .query_row(
-            "SELECT endpoint_id FROM sync_target WHERE id = ?1",
+            "SELECT endpoint_id FROM device WHERE id = ?1",
             [target_row],
             |row| row.get(0),
         )
@@ -130,7 +130,7 @@ pub(crate) fn ensure_counter_endpoint(
     )?;
     let endpoint = connection.last_insert_rowid();
     connection.execute(
-        "UPDATE sync_target
+        "UPDATE device
          SET endpoint_id = ?2, log_clock = coalesce(log_clock, 'utc'), rev = ?3
          WHERE id = ?1",
         (target_row, endpoint, write.rev()),
@@ -157,7 +157,7 @@ pub fn seed_written_snapshot(
 ) -> Result<(), Error> {
     let connection = write.connection();
     let (name, endpoint, read_plays): (String, Option<i64>, bool) = connection.query_row(
-        "SELECT name, endpoint_id, read_plays FROM sync_target WHERE id = ?1",
+        "SELECT name, endpoint_id, read_plays FROM device WHERE id = ?1",
         [target_row],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
@@ -168,7 +168,8 @@ pub fn seed_written_snapshot(
     let (play_count, rating) = carry.unwrap_or((0, 0));
     connection.execute(
         "INSERT INTO device_counter_snapshot
-           (endpoint_id, read_id, sync_object_id, object_key, kind, at_ms, play_count, rating, rev)
+           (endpoint_id, read_id, device_object_id, object_key, kind, at_ms, play_count,
+             rating, rev)
          VALUES (?1, NULL, ?2, ?3, 'written', ?4, ?5, ?6, ?7)",
         params![
             endpoint,
@@ -242,10 +243,10 @@ fn live_object(
 ) -> Result<Option<LiveObject>, Error> {
     connection
         .prepare_cached(
-            "SELECT id, epoch_id, appearance_id, source_item_id,
+            "SELECT id, epoch_id, track_id, source_item_id,
                     written_at_ms, last_observed_at_ms
-             FROM sync_object
-             WHERE target_id = ?1 AND object_key = ?2 AND ended_at_ms IS NULL
+             FROM device_object
+             WHERE device_id = ?1 AND object_key = ?2 AND ended_at_ms IS NULL
              ORDER BY id DESC LIMIT 1",
         )?
         .query_row((target_row, object_key), |row| {
@@ -273,8 +274,8 @@ fn earliest_written_at_ms(
 ) -> Result<i64, Error> {
     let earliest: Option<i64> = connection
         .prepare_cached(
-            "SELECT min(written_at_ms) FROM sync_object
-             WHERE target_id = ?1 AND epoch_id = ?2 AND object_key = ?3",
+            "SELECT min(written_at_ms) FROM device_object
+             WHERE device_id = ?1 AND epoch_id = ?2 AND object_key = ?3",
         )?
         .query_row((target_row, epoch_id, object_key), |row| row.get(0))?;
     Ok(earliest.unwrap_or(fallback))
@@ -376,7 +377,7 @@ impl ToIngest {
         for object_id in observed {
             connection
                 .prepare_cached(
-                    "UPDATE sync_object
+                    "UPDATE device_object
                      SET last_observed_at_ms = ?2, rev = ?3
                      WHERE id = ?1 AND ended_at_ms IS NULL
                        AND (last_observed_at_ms IS NULL OR last_observed_at_ms < ?2)",
@@ -389,7 +390,7 @@ impl ToIngest {
         {
             let updated = connection.execute(
                 "UPDATE sync_run SET plays_read = plays_read + ?3, rev = ?4
-                 WHERE public_id = ?1 AND target_id = ?2 AND ended_at_ms IS NULL",
+                 WHERE public_id = ?1 AND device_id = ?2 AND ended_at_ms IS NULL",
                 (
                     run.as_bytes(),
                     target.row,
@@ -403,7 +404,7 @@ impl ToIngest {
         }
 
         connection.execute(
-            "UPDATE sync_target SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
+            "UPDATE device SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
             (target.row, self.read_at_ms, write.rev()),
         )?;
         if done.plays == 0 && done.loves == 0 {
@@ -412,7 +413,7 @@ impl ToIngest {
         Ok(done)
     }
 
-    /// Resolves the target's endpoint, collects every live managed `sync_object`
+    /// Resolves the target's endpoint, collects every live managed `device_object`
     /// observed in this read (ignoring unmanaged device objects), and separates
     /// those whose `(play_count, rating)` changed or have no prior snapshot.
     fn collect_observed<'a>(
@@ -477,7 +478,7 @@ impl ToIngest {
         connection
             .prepare_cached(
                 "INSERT INTO device_counter_snapshot
-                   (endpoint_id, read_id, sync_object_id, object_key, kind, at_ms,
+                   (endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
                     play_count, rating, rev)
                  VALUES (?1, ?2, ?3, ?4, 'read', ?5, ?6, ?7, ?8)",
             )?
@@ -556,8 +557,8 @@ impl ToIngest {
             connection
                 .prepare_cached(
                     "INSERT INTO history_observation
-                       (endpoint_id, source_key, kind, source_item_id, listener_id,
-                        captured_at_utc_ms, received_at_utc_ms, zone_basis, sync_object_id,
+                       (endpoint_id, external_key, kind, source_item_id, listener_id,
+                        captured_at_utc_ms, received_at_utc_ms, zone_basis, device_object_id,
                         record_version, record, rev)
                      VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10)",
                 )?
@@ -640,7 +641,7 @@ impl ToIngest {
 
 /// Collects `live.source_item_id` plus any predecessor `source_item_id` in
 /// `live`'s continuous replacement/retag history on this target and epoch
-/// (same canonical `track_appearance`, stepping back only across same-key
+/// (same canonical `track`, stepping back only across same-key
 /// retags or carried-heart replaces so independent appearances of the same
 /// recording or previously removed copies are never cleared).
 fn love_lineage_items(
@@ -662,7 +663,7 @@ fn love_lineage_items(
 
     let canonical_appearance: Option<i64> = connection
         .prepare_cached(
-            "SELECT coalesce(s.successor_id, ta.id) FROM track_appearance ta
+            "SELECT coalesce(s.successor_id, ta.id) FROM track ta
              LEFT JOIN entity_successor s ON s.entity_id = ta.id
              WHERE ta.id = ?1",
         )?
@@ -675,15 +676,15 @@ fn love_lineage_items(
     let mut statement = connection.prepare_cached(
         "SELECT so.source_item_id, so.object_key, so.end_reason,
                 (SELECT dcs.rating FROM device_counter_snapshot dcs
-                 WHERE dcs.sync_object_id = so.id
+                 WHERE dcs.device_object_id = so.id
                    AND dcs.endpoint_id = ?4
                    AND dcs.kind = 'written'
                  ORDER BY dcs.id ASC LIMIT 1) AS written_rating
-         FROM sync_object so
-         LEFT JOIN entity_successor sta ON sta.entity_id = so.appearance_id
-         WHERE so.target_id = ?1
+         FROM device_object so
+         LEFT JOIN entity_successor sta ON sta.entity_id = so.track_id
+         WHERE so.device_id = ?1
            AND so.epoch_id = ?2
-           AND coalesce(sta.successor_id, so.appearance_id) = ?3
+           AND coalesce(sta.successor_id, so.track_id) = ?3
            AND so.id <= ?5
          ORDER BY so.id DESC",
     )?;
@@ -772,8 +773,8 @@ fn clear_endpoint_loves(
             let still_live_elsewhere: bool = connection
                 .prepare_cached(
                     "SELECT EXISTS (
-                         SELECT 1 FROM sync_object
-                         WHERE target_id = ?1
+                         SELECT 1 FROM device_object
+                         WHERE device_id = ?1
                            AND ended_at_ms IS NULL
                            AND id <> ?2
                            AND source_item_id = ?3
@@ -870,7 +871,7 @@ impl crate::History<'_> {
         self.read_snapshot(move |connection| {
             let endpoint: Option<i64> = connection
                 .query_row(
-                    "SELECT endpoint_id FROM sync_target WHERE public_id = ?1",
+                    "SELECT endpoint_id FROM device WHERE public_id = ?1",
                     [target.as_bytes()],
                     |row| row.get(0),
                 )

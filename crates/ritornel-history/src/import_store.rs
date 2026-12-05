@@ -183,7 +183,7 @@ pub fn catalog_recordings(connection: &Connection) -> Result<Vec<Recording>, Err
     let mut statement = connection.prepare(&format!(
         "SELECT ta.id, ta.recording_id, coalesce(sr.successor_id, ta.recording_id),
                 ta.display_title, ac.display_text, rel.display_title
-         FROM track_appearance ta
+         FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
          LEFT JOIN release rel ON rel.id = ta.release_id
@@ -467,7 +467,7 @@ fn stored_keys(
     keys: impl Iterator<Item = impl AsRef<[u8]>>,
 ) -> Result<HashSet<Vec<u8>>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT 1 FROM history_observation WHERE endpoint_id = ?1 AND source_key = ?2",
+        "SELECT 1 FROM history_observation WHERE endpoint_id = ?1 AND external_key = ?2",
     )?;
     let mut found = HashSet::new();
     for key in keys {
@@ -487,7 +487,7 @@ fn gone(connection: &Connection, endpoint: i64, batch: &Batch) -> Result<u64, Er
         .map(|record| record.source_key.as_slice())
         .collect();
     let mut statement = connection.prepare_cached(
-        "SELECT source_key FROM history_observation
+        "SELECT external_key FROM history_observation
          WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms >= ?2 AND played_at_ms < ?3",
     )?;
     let held: Vec<Vec<u8>> = statement
@@ -535,7 +535,7 @@ struct Relisted {
 }
 
 /// The imports of an endpoint in a span.
-pub(crate) const IMPORTS_IN: &str = "SELECT id, source_key, record FROM history_observation
+pub(crate) const IMPORTS_IN: &str = "SELECT id, external_key, record FROM history_observation
     WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms >= ?2 AND played_at_ms < ?3";
 
 /// The batch's records that are scrobbles the library holds already under
@@ -708,7 +708,7 @@ fn recheck(
     }
     let shifted = crate::history_store::excluded_for(connection, SHIFTED_READ)?;
     let mut statement = connection.prepare_cached(
-        "SELECT o.id, o.rev, o.source_key, o.record,
+        "SELECT o.id, o.rev, o.external_key, o.record,
                 EXISTS (SELECT 1 FROM play_event_observation peo
                         JOIN play_event pe ON pe.id = peo.play_event_id
                         WHERE peo.observation_id = o.id AND pe.excluded = 1
@@ -854,7 +854,8 @@ pub(crate) fn ingest_imports(
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
-                   (endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
+                   (endpoint_id, external_key, kind, source_item_id, listener_id,
+                     captured_at_utc_ms,
                     received_at_utc_ms, zone_basis, played_at_ms, record_version, record, rev)
                  VALUES (?1, ?2, 'import', ?3, ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?9)",
             )?
@@ -1557,7 +1558,7 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
     type Rank = (Reverse<i64>, String, String, String, Vec<u8>);
     let mut newest: BTreeMap<i64, (Rank, Option<String>)> = BTreeMap::new();
     let mut statement = connection.prepare(&format!(
-        "SELECT o.source_item_id, o.source_key, o.record FROM ({IN_FORCE}) f
+        "SELECT o.source_item_id, o.external_key, o.record FROM ({IN_FORCE}) f
          JOIN history_observation o ON o.id = f.observation_id"
     ))?;
     let mut rows = statement.query([])?;
@@ -1778,7 +1779,7 @@ fn track_detail(connection: &Connection, appearance: Id) -> Result<Option<TrackD
             "SELECT rc.id, rc.public_id,
                     coalesce(ta.display_title, rc.display_title), ac.display_text,
                     rel.display_title
-             FROM track_appearance ta
+             FROM track ta
              LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
              JOIN recording rc ON rc.id = coalesce(sr.successor_id, ta.recording_id)
              LEFT JOIN artist_credit ac

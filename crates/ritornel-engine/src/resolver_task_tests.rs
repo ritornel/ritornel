@@ -228,16 +228,16 @@ fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<Strin
             "release",
             "SELECT id, release_group_id, coalesce(display_title,''),
                     coalesce(display_artist_credit_id, -1), coalesce(display_date,''),
-                    coalesce(display_year, -1), coalesce(display_picture_id, -1)
+                    coalesce(display_year, -1), coalesce(display_image_id, -1)
              FROM release ORDER BY id",
         ),
         (
-            "track_appearance",
+            "track",
             "SELECT id, recording_id, coalesce(release_id, -1), coalesce(display_title,''),
                     coalesce(display_artist_credit_id, -1), coalesce(display_disc_number, -1),
                     coalesce(display_track_number, -1), coalesce(display_duration_ms, -1),
                     coalesce(display_added_at_ms, -1)
-             FROM track_appearance ORDER BY id",
+             FROM track ORDER BY id",
         ),
         (
             "placement",
@@ -1316,7 +1316,7 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
                     r.get(0)
                 })?;
             let duration_ms: Option<i64> = c.query_row(
-                "SELECT display_duration_ms FROM track_appearance WHERE id = 50",
+                "SELECT display_duration_ms FROM track WHERE id = 50",
                 [],
                 |r| r.get(0),
             )?;
@@ -1755,7 +1755,7 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
     rig.library
         .write(req("test.sim0016"), |w| {
             w.connection()
-                .execute("UPDATE library_command SET catalog_revision = rev", [])?;
+                .execute("UPDATE library_revision SET catalog_revision = rev", [])?;
             w.connection().execute(
                 "UPDATE library_meta SET catalog_revision = rev, projected_catalog_revision = 0
                  WHERE id = 1",

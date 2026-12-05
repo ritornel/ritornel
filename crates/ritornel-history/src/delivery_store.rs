@@ -63,7 +63,7 @@ macro_rules! trusted_clock {
         concat!(
             "(pe.clock_basis = 'hub_age' OR (pe.clock_basis = 'device_wall' AND EXISTS (
                SELECT 1 FROM history_observation lo
-               JOIN sync_target target ON target.endpoint_id = lo.endpoint_id
+               JOIN device target ON target.endpoint_id = lo.endpoint_id
                 AND target.setup = 'ready' AND target.read_plays = 1
                 AND target.scrobble_plays = 1
                WHERE lo.kind = 'device_log' AND lo.id = ",
@@ -95,7 +95,7 @@ fn device_read_clock_ok(
                     target.log_clock
              FROM history_observation lo
              JOIN device_log_read r ON r.id = lo.device_read_id
-             JOIN sync_target target ON target.endpoint_id = lo.endpoint_id
+             JOIN device target ON target.endpoint_id = lo.endpoint_id
               AND target.setup = 'ready'
              WHERE lo.id = ?1",
         )?
@@ -473,7 +473,7 @@ fn check_pending(
                ON peo.observation_id = d.observation_id AND peo.role = 'primary'
              JOIN play_event pe ON pe.id = peo.play_event_id
              LEFT JOIN recording r ON r.id = pe.recording_id
-             LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+             LEFT JOIN track ta ON ta.id = pe.track_id
              {NAME_JOINS}
              WHERE d.id = ?1",
             trusted_clock!("d.observation_id")
@@ -941,7 +941,7 @@ fn unplanned_listens(
          JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
          JOIN history_observation o ON o.id = peo.observation_id AND o.kind IN {OURS}
          JOIN recording r ON r.id = pe.recording_id
-         LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+         LEFT JOIN track ta ON ta.id = pe.track_id
          {NAME_JOINS}
          WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms >= ?3
            AND pe.counts = 1 AND pe.excluded = 0 AND pe.evidence_class = 'observed'
@@ -1047,12 +1047,12 @@ impl crate::History<'_> {
             let found = connection
                 .query_row(
                     &format!(
-                        "SELECT {NAMES}, ta.public_id FROM track_appearance ta
+                        "SELECT {NAMES}, ta.public_id FROM track ta
                          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                          JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
                          {NAME_JOINS}
                          WHERE ta.id =
-                           (SELECT coalesce(s.successor_id, x.id) FROM track_appearance x
+                           (SELECT coalesce(s.successor_id, x.id) FROM track x
                             LEFT JOIN entity_successor s ON s.entity_id = x.id
                             WHERE x.public_id = ?1)"
                     ),
@@ -1823,7 +1823,7 @@ fn current_play_snapshot(
                ON peo.observation_id = d.observation_id AND peo.role = 'primary'
              JOIN play_event pe ON pe.id = peo.play_event_id
              JOIN recording r ON r.id = pe.recording_id
-             LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+             LEFT JOIN track ta ON ta.id = pe.track_id
              {NAME_JOINS}
              WHERE d.id = ?1 AND pe.counts = 1 AND pe.excluded = 0
                AND pe.event_at_utc_ms IS NOT NULL"
@@ -2292,7 +2292,7 @@ pub(crate) fn reconcile_late_listens(
                      JOIN history_observation o
                        ON o.id = primary_peo.observation_id AND o.kind IN {OURS}
                      JOIN recording r ON r.id = pe.recording_id
-                     LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+                     LEFT JOIN track ta ON ta.id = pe.track_id
                      {NAME_JOINS}
                      WHERE mine.observation_id = ?1
                        AND pe.listener_id = ?2

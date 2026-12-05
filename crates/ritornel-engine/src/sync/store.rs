@@ -20,8 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::estimate::{FileSize, MasterFacts, NominalRatio, around, nominal_bytes};
 use super::names::Names;
 use super::plan::{
-    Baseline, EndReason, Made, Master, Settings, Track, Unmade, canonical, is_pending_object_key,
-    signature_text,
+    Baseline, EndReason, Made, Master, Settings, Track, Unmade, canonical, signature_text,
 };
 use super::policy::{Policy, codec};
 use super::preview::RowDetail;
@@ -259,7 +258,7 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
                 coalesce(rg.gain_read, 0), rg.track_gain_db, rg.track_peak, rg.album_gain_db,
                 rg.album_peak, si.public_id, sr.id, aa.duration_ms
          FROM placement a
-         JOIN track_appearance ta ON ta.id = a.track_id
+         JOIN track ta ON ta.id = a.track_id
          LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
          JOIN source_item si ON si.id = a.source_item_id
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
@@ -341,10 +340,10 @@ pub(super) fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Erro
         "SELECT ta.id, ta.public_id, rel.public_id, coalesce(ta.display_title, rec.display_title),
                 ac.display_text, rel.display_title, rac.display_text, ta.display_disc_number,
                 ta.display_track_number, rel.display_year, pic.public_id, pic.content_hash,
-                (SELECT count(DISTINCT other.display_disc_number) FROM track_appearance other
+                (SELECT count(DISTINCT other.display_disc_number) FROM track other
                  WHERE other.release_id = ta.release_id
                    AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = other.id)) > 1
-         FROM track_appearance ta
+         FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          JOIN recording rec ON rec.id = coalesce(sr.successor_id, ta.recording_id)
          LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
@@ -352,7 +351,7 @@ pub(super) fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Erro
          LEFT JOIN artist_credit ac
            ON ac.id = coalesce(ta.display_artist_credit_id, rec.display_artist_credit_id)
          LEFT JOIN artist_credit rac ON rac.id = rel.display_artist_credit_id
-         LEFT JOIN picture pic ON pic.id = rel.display_picture_id
+         LEFT JOIN image pic ON pic.id = rel.display_image_id
          WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)",
     )?;
     let number = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<u32>> {
@@ -396,7 +395,7 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
     let (format, settings) = connection.query_row(
         "SELECT format_json, cover_px, id3v1, music_root, reserve_bytes, limit_bytes, when_full,
                 write_bps
-         FROM sync_target WHERE id = ?1",
+         FROM device WHERE id = ?1",
         [target],
         |row| {
             let format: String = row.get(0)?;
@@ -442,7 +441,7 @@ fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>,
     type Stored = (Id, String, String, String, Option<i64>);
     let mut statement = connection.prepare(
         "SELECT public_id, role, unit, query_json, row_limit FROM sync_rule
-         WHERE target_id = ?1 ORDER BY position",
+         WHERE device_id = ?1 ORDER BY position",
     )?;
     let stored: Vec<Stored> = statement
         .query_map([target], |row| {
@@ -493,13 +492,13 @@ fn baselines(
     let mut statement = connection.prepare(
         "SELECT so.id, now.id, now.public_id, rel.public_id, so.object_key, so.projection_key,
                 so.size_bytes, so.sampled_hash
-         FROM sync_object so
-         JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
-         LEFT JOIN entity_successor sta ON sta.entity_id = so.appearance_id
-         JOIN track_appearance now ON now.id = coalesce(sta.successor_id, so.appearance_id)
+         FROM device_object so
+         JOIN device_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
+         LEFT JOIN entity_successor sta ON sta.entity_id = so.track_id
+         JOIN track now ON now.id = coalesce(sta.successor_id, so.track_id)
          LEFT JOIN entity_successor srel ON srel.entity_id = now.release_id
          LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, now.release_id)
-         WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL ORDER BY so.object_key",
+         WHERE so.device_id = ?1 AND so.ended_at_ms IS NULL ORDER BY so.object_key",
     )?;
     let rows = statement.query_map([target], |row| {
         Ok((
@@ -539,8 +538,9 @@ fn doubted(
 ) -> Result<BTreeSet<ObjectKey>, Error> {
     let mut statement = connection.prepare(
         "SELECT coalesce(so.object_key, a.object_key) FROM sync_action a
-         LEFT JOIN sync_object so ON so.id = a.object_id
-         WHERE a.target_id = ?1 AND a.state = 'conflict' AND a.object_key IS NOT NULL",
+         LEFT JOIN device_object so ON so.id = a.object_id
+         WHERE a.device_id = ?1 AND a.state = 'conflict'
+           AND coalesce(so.object_key, a.object_key) IS NOT NULL",
     )?;
     let raw: Vec<String> = statement
         .query_map([target], |row| row.get(0))?
@@ -557,8 +557,8 @@ pub(super) fn epoch(
 ) -> Result<Option<(i64, u64, Token)>, Error> {
     Ok(connection
         .query_row(
-            "SELECT id, number, root_pid FROM sync_target_epoch
-             WHERE target_id = ?1 AND ended_at_ms IS NULL",
+            "SELECT id, number, root_uuid FROM device_epoch
+             WHERE device_id = ?1 AND ended_at_ms IS NULL",
             [target],
             |row| {
                 Ok((
@@ -574,7 +574,7 @@ pub(super) fn epoch(
 pub(super) fn target_row(connection: &Connection, target: Id) -> Result<i64, Error> {
     connection
         .query_row(
-            "SELECT id FROM sync_target WHERE public_id = ?1",
+            "SELECT id FROM device WHERE public_id = ?1",
             [target.as_bytes()],
             |row| row.get(0),
         )
@@ -1115,7 +1115,7 @@ impl LibraryStore {
         let places = self.read(move |connection| {
             let mut statement = connection.prepare_cached(
                 "SELECT s.public_id = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
-                 FROM track_appearance asked
+                 FROM track asked
                  LEFT JOIN entity_successor s_asked ON s_asked.entity_id = asked.id
                  JOIN placement a ON a.track_id IS NOT NULL
                  LEFT JOIN entity_successor sa ON sa.entity_id = a.track_id
@@ -1154,7 +1154,7 @@ impl LibraryStore {
                 let found = connection
                     .query_row(
                         "SELECT outcome, expected_marker FROM sync_run
-                             WHERE target_id = ?1 AND public_id = ?2",
+                             WHERE device_id = ?1 AND public_id = ?2",
                         (row, run.0),
                         |found| {
                             Ok(KnownRun {
@@ -1218,7 +1218,7 @@ impl LibraryStore {
                         if matches!(action.issued.kind, IssuedKind::Remove | IssuedKind::Retag) {
                             DoubtTarget::None
                         } else if key_kind == ObjectKeyKind::Persistent
-                            && is_pending_object_key(&action.object_key)
+                            && action.object_key.is_none()
                         {
                             let expected = action.issued.expect_new.ok_or(Error::Corrupt(
                                 "an issued write is missing its expected digest",
@@ -1239,11 +1239,13 @@ impl LibraryStore {
                                 exclude_keys,
                             }
                         } else {
-                            let key = ObjectKey::from_storage(key_kind, &action.object_key).ok_or(
-                                Error::Corrupt(
+                            let key = action
+                                .object_key
+                                .as_deref()
+                                .and_then(|key| ObjectKey::from_storage(key_kind, key))
+                                .ok_or(Error::Corrupt(
                                     "sync action holds a key that does not match its device kind",
-                                ),
-                            )?;
+                                ))?;
                             DoubtTarget::Key(key)
                         };
                     let old_key = match action.old_key.as_deref() {
@@ -1390,18 +1392,18 @@ impl LibraryStore {
                                 sa.carry_play_count, sa.carry_rating, so.end_reason
                          FROM sync_action sa
                          JOIN sync_run sr ON sr.id = sa.run_id
-                         JOIN sync_target st ON st.id = sr.target_id
-                         JOIN sync_target_epoch se
+                         JOIN device st ON st.id = sr.device_id
+                         JOIN device_epoch se
                            ON se.id = sr.epoch_id
-                          AND se.target_id = st.id
+                          AND se.device_id = st.id
                           AND se.ended_at_ms IS NULL
-                         LEFT JOIN entity_successor s_sa ON s_sa.entity_id = sa.appearance_id
-                         JOIN track_appearance wanted ON wanted.public_id = ?2
+                         LEFT JOIN entity_successor s_sa ON s_sa.entity_id = sa.track_id
+                         JOIN track wanted ON wanted.public_id = ?2
                          LEFT JOIN entity_successor s_w ON s_w.entity_id = wanted.id
-                         LEFT JOIN sync_object so ON so.id = sa.object_id
+                         LEFT JOIN device_object so ON so.id = sa.object_id
                          WHERE st.public_id = ?1
-                           AND sa.appearance_id IS NOT NULL
-                           AND coalesce(s_sa.successor_id, sa.appearance_id)
+                           AND sa.track_id IS NOT NULL
+                           AND coalesce(s_sa.successor_id, sa.track_id)
                              = coalesce(s_w.successor_id, wanted.id)
                            AND sa.kind IN ('add', 'replace', 'remove')
                            AND sa.state IN ('done', 'failed')
@@ -1533,12 +1535,13 @@ fn end(
     let connection = write.connection();
     connection
         .prepare_cached(
-            "UPDATE sync_object SET ended_at_ms = max(written_at_ms, ?3), end_reason = ?4, rev = ?5
-             WHERE id = ?1 AND target_id = ?2 AND ended_at_ms IS NULL",
+            "UPDATE device_object SET ended_at_ms = max(written_at_ms, ?3), end_reason = ?4,
+              rev = ?5
+             WHERE id = ?1 AND device_id = ?2 AND ended_at_ms IS NULL",
         )?
         .execute((object, target, at_ms, reason.as_str(), write.rev()))?;
     Ok(connection
-        .prepare_cached("SELECT ended_at_ms FROM sync_object WHERE id = ?1 AND target_id = ?2")?
+        .prepare_cached("SELECT ended_at_ms FROM device_object WHERE id = ?1 AND device_id = ?2")?
         .query_row((object, target), |row| row.get(0))?)
 }
 
@@ -1559,7 +1562,7 @@ pub(super) fn recompute_actions_failed(
     Ok(())
 }
 
-/// What is written to `sync_action` and `sync_object` when settling one
+/// What is written to `sync_action` and `device_object` when settling one
 /// [`InDoubt`] action.
 pub(super) struct RecordOutcome<'a> {
     pub(super) settled: Settled,
@@ -1579,7 +1582,7 @@ pub(super) struct InDoubt {
     epoch_open: bool,
     appearance: Option<i64>,
     object: Option<i64>,
-    object_key: String,
+    object_key: Option<String>,
     old_key: Option<String>,
     exclude_keys: Vec<String>,
     key: Option<[u8; 32]>,
@@ -1601,7 +1604,7 @@ pub(super) fn issued(
 ) -> Result<Vec<InDoubt>, Error> {
     let mut statement = connection.prepare(
         "SELECT a.id, a.run_id, r.epoch_id, e.id IS NOT NULL AND e.ended_at_ms IS NULL, a.kind,
-                a.appearance_id, a.object_id, a.object_key, so.object_key, a.projection_key,
+                a.track_id, a.object_id, a.object_key, so.object_key, a.projection_key,
                 a.expect_old_bytes, a.expect_old_sampled, a.expect_new_bytes,
                 a.expect_new_sampled, a.expect_new_hash, a.issued_at_ms, a.source_item_id,
                 a.source_revision_id, a.ordinal, a.bytes, a.detail_json,
@@ -1609,9 +1612,9 @@ pub(super) fn issued(
          FROM sync_action a
          JOIN sync_run r ON r.id = a.run_id
           AND CASE WHEN ?2 IS NULL THEN r.ended_at_ms IS NOT NULL ELSE r.id = ?2 END
-         LEFT JOIN sync_target_epoch e ON e.id = r.epoch_id
-         LEFT JOIN sync_object so ON so.id = a.object_id
-         WHERE a.target_id = ?1 AND a.state = 'issued' ORDER BY a.id",
+         LEFT JOIN device_epoch e ON e.id = r.epoch_id
+         LEFT JOIN device_object so ON so.id = a.object_id
+         WHERE a.device_id = ?1 AND a.state = 'issued' ORDER BY a.id",
     )?;
     let pair = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<Signature>> {
         let bytes: Option<i64> = row.get(at)?;
@@ -1622,7 +1625,7 @@ pub(super) fn issued(
     };
     let rows = statement.query_map((target, run), |row| {
         let kind: String = row.get(4)?;
-        let object_key: String = row.get(7)?;
+        let object_key: Option<String> = row.get(7)?;
         let old_key: Option<String> = row.get(8)?;
         let item: Option<i64> = row.get(16)?;
         let revision: Option<i64> = row.get(17)?;
@@ -1651,7 +1654,7 @@ pub(super) fn issued(
                 key: row.get(9)?,
                 issued: Issued {
                     kind,
-                    same_key: old_key.as_ref().is_none_or(|old| *old == object_key),
+                    same_key: old_key.is_none() || old_key == object_key,
                     expect_old: pair(row, 10)?,
                     expect_new: pair(row, 12)?.zip(row.get::<_, Option<[u8; 32]>>(14)?).map(
                         |(signature, digest)| Expected {
@@ -1661,7 +1664,7 @@ pub(super) fn issued(
                     ),
                 },
                 // A remove or retag names what it acts on.
-                old_key: old_key.or_else(|| (kind != IssuedKind::Add).then(|| object_key.clone())),
+                old_key: old_key.or_else(|| object_key.clone().filter(|_| kind != IssuedKind::Add)),
                 object_key,
                 exclude_keys: Vec::new(),
                 issued_at_ms: row.get(15)?,
@@ -1781,8 +1784,8 @@ impl InDoubt {
                 Option<i64>,
             ) = connection.query_row(
                 "SELECT object_key, size_bytes, sampled_hash, file_hash, last_observed_at_ms
-                 FROM sync_object
-                 WHERE id = ?1 AND target_id = ?2",
+                 FROM device_object
+                 WHERE id = ?1 AND device_id = ?2",
                 (old_object, self.target),
                 |row| {
                     Ok((
@@ -1796,11 +1799,11 @@ impl InDoubt {
             )?;
             let projection_key = ProjectionKey::from_bytes(key);
             connection.execute(
-                "INSERT INTO sync_object
-                   (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                "INSERT INTO device_object
+                   (device_id, epoch_id, track_id, source_item_id, source_revision_id,
                     object_key, projection_key, size_bytes, sampled_hash, file_hash,
-                    written_at_ms, last_observed_at_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    written_at_ms, last_observed_at_ms, rev, replaces_object_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 rusqlite::params![
                     self.target,
                     self.epoch,
@@ -1815,6 +1818,7 @@ impl InDoubt {
                     at_ms,
                     observed_at_ms,
                     write.rev(),
+                    self.object,
                 ],
             )?;
             recorded_key = Some(object_key);
@@ -1831,10 +1835,12 @@ impl InDoubt {
                         "a written object key is not of this device's kind",
                     ));
                 }
-                None if ObjectKey::from_storage(outcome.key_kind, &self.object_key).is_some() => {
-                    self.object_key.clone()
-                }
-                None => return Err(Error::Corrupt("a written object has no device key")),
+                None => self
+                    .object_key
+                    .as_deref()
+                    .filter(|key| ObjectKey::from_storage(outcome.key_kind, key).is_some())
+                    .ok_or(Error::Corrupt("a written object has no device key"))?
+                    .to_owned(),
             };
             let projection_key = ProjectionKey::from_bytes(key);
             let projection_key = if outcome.metadata_unverified {
@@ -1844,11 +1850,11 @@ impl InDoubt {
             };
             bytes = new.signature.bytes;
             connection.execute(
-                "INSERT INTO sync_object
-                   (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                "INSERT INTO device_object
+                   (device_id, epoch_id, track_id, source_item_id, source_revision_id,
                     object_key, projection_key, size_bytes, sampled_hash, file_hash,
-                    written_at_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    written_at_ms, rev, replaces_object_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
                     self.target,
                     self.epoch,
@@ -1862,6 +1868,7 @@ impl InDoubt {
                     new.digest.0,
                     at_ms,
                     write.rev(),
+                    self.object,
                 ],
             )?;
             let new_object_id = connection.last_insert_rowid();

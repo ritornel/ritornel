@@ -98,14 +98,9 @@ async fn as_client(server: &Server, session: Id, kind: SubjectKind) -> Client {
 
 /// The newest row of `table`, as who it says made it.
 fn newest(data_dir: &Path, table: &str) -> Who {
-    let session_col = if table == "curation_decision" {
-        "actor_session_uuid"
-    } else {
-        "actor_session_pid"
-    };
     library(data_dir)
         .query_row(
-            &format!("SELECT actor_kind, {session_col} FROM {table} ORDER BY id DESC LIMIT 1"),
+            &format!("SELECT actor_kind, actor_session_uuid FROM {table} ORDER BY id DESC LIMIT 1"),
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -116,7 +111,7 @@ fn newest(data_dir: &Path, table: &str) -> Who {
 fn revised<M: Method>(data_dir: &Path) -> Who {
     library(data_dir)
         .query_row(
-            "SELECT client_kind, client_session_pid FROM library_revision
+            "SELECT actor_kind, actor_session_uuid FROM library_revision
              WHERE method = ?1 ORDER BY rev DESC LIMIT 1",
             [M::NAME],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -176,7 +171,7 @@ fn two_releases(data_dir: &Path) -> Vec<Id> {
         .prepare(
             "SELECT DISTINCT rel.public_id FROM placement a
              JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
              WHERE si.retired_at_ms IS NULL
              ORDER BY rel.id LIMIT 2",
@@ -277,7 +272,7 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
     until_ended(client, job.job_id).await;
     let asked: Option<[u8; 16]> = library(data_dir)
         .query_row(
-            "SELECT session_pid FROM import_run ORDER BY id DESC LIMIT 1",
+            "SELECT session_uuid FROM import_run ORDER BY id DESC LIMIT 1",
             [],
             |row| row.get(0),
         )
@@ -547,7 +542,7 @@ async fn what_an_agent_queues_names_the_agents_session() {
                 player: None,
                 idempotency_key: key(),
                 source: PlaySource::Tracks {
-                    ids: vec![row(&data_dir, "track_appearance")],
+                    ids: vec![row(&data_dir, "track")],
                 },
                 place: QueuePlace::End,
                 context: None,

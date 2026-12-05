@@ -334,7 +334,7 @@ fn a_full_read_sets_aside_a_scrobble_an_earlier_read_stored_twice() {
 
     // Revoked by the owner, it counts again, and a full read leaves it be.
     let correction = rig.one(
-        "SELECT hex(o.source_key) FROM history_observation o
+        "SELECT hex(o.external_key) FROM history_observation o
          JOIN history_adjustment c ON c.observation_id = o.id",
     );
     let correction: Id = format!(
@@ -762,7 +762,7 @@ impl Rig {
                         |row| row.get(0),
                     )?;
                     let (recording, appearance): (i64, i64) = connection.query_row(
-                        "SELECT recording_id, id FROM track_appearance WHERE display_title = ?1",
+                        "SELECT recording_id, id FROM track WHERE display_title = ?1",
                         [&title],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
@@ -801,7 +801,7 @@ impl Rig {
                    FROM play_event pe
                    JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
                    JOIN history_observation o ON o.id = peo.observation_id
-                   LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+                   LEFT JOIN track ta ON ta.id = pe.track_id
                    WHERE o.kind IN ('import', 'stream_import')
                    ORDER BY json_extract(o.record, '$.title')";
         self.library
@@ -917,7 +917,7 @@ fn a_recording_the_owner_excluded_is_never_bound_even_through_a_merge() {
             move |write| {
                 let connection = write.connection();
                 let kept: i64 = connection.query_row(
-                    "SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'",
+                    "SELECT recording_id FROM track WHERE display_title = 'Paper Kites'",
                     [],
                     |row| row.get(0),
                 )?;
@@ -1038,11 +1038,11 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
     plain.track.album = None;
     rig.ingest(&batch(vec![plain], T0 - 2 * HOUR, T0));
     let orig_rec: i64 = rig
-        .one("SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .one("SELECT recording_id FROM track WHERE display_title = 'Paper Kites'")
         .parse()
         .unwrap();
     let orig_app: i64 = rig
-        .one("SELECT id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .one("SELECT id FROM track WHERE display_title = 'Paper Kites'")
         .parse()
         .unwrap();
     // A second file of the song, once a recording of its own and since
@@ -1055,13 +1055,13 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
            VALUES (900, X'09000900090009000900090009000900', 'Paper Kites', ?1);
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 900, 'recording', recording_id, ?1
-           FROM track_appearance WHERE display_title = 'Paper Kites';
+           FROM track WHERE display_title = 'Paper Kites';
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (901, 'track', X'09010901090109010901090109010901', ?1);
-         INSERT INTO track_appearance
+         INSERT INTO track
            (id, public_id, recording_id, release_id, display_title, rev)
            SELECT 901, X'09010901090109010901090109010901', 900, release_id, 'Paper Kites', ?1
-           FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 901;
+           FROM track WHERE display_title = 'Paper Kites' AND id <> 901;
          INSERT INTO source_item
            (id, public_id, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
             first_seen_at_ms, rev)
@@ -1099,16 +1099,14 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
     // So too a binding to an appearance merged into another.
     rig.exec(
         "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-           SELECT 901, 'track', id, ?1 FROM track_appearance
+           SELECT 901, 'track', id, ?1 FROM track
            WHERE display_title = 'Paper Kites' AND id <> 901;
          UPDATE placement SET recording_id = 900, track_id = 901
            WHERE source_item_id IN
              (SELECT id FROM source_item WHERE item_kind = 'scrobble_subject');",
     );
     assert_eq!(
-        rig.one(
-            "SELECT id FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 901"
-        ),
+        rig.one("SELECT id FROM track WHERE display_title = 'Paper Kites' AND id <> 901"),
         orig_app.to_string()
     );
     let before = rig.revision();
@@ -1133,12 +1131,12 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
            VALUES (950, X'09500950095009500950095009500950', 'Paper Kites', ?1);
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (951, 'track', X'09510951095109510951095109510951', ?1);
-         INSERT INTO track_appearance
+         INSERT INTO track
            (id, public_id, recording_id, release_id, display_title, rev)
            SELECT 951, X'09510951095109510951095109510951', 950, release_id, 'Paper Kites', ?1
-           FROM track_appearance WHERE display_title = 'Paper Kites' AND id NOT IN (901, 951);
+           FROM track WHERE display_title = 'Paper Kites' AND id NOT IN (901, 951);
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-           SELECT 951, 'track', id, ?1 FROM track_appearance
+           SELECT 951, 'track', id, ?1 FROM track
            WHERE display_title = 'Paper Kites' AND id NOT IN (901, 951);
          UPDATE placement SET recording_id = 950, track_id = 951
            WHERE source_item_id IN
@@ -1157,13 +1155,13 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
 }
 
 /// The recording and song the play counts for.
-const PLAYED: &str = "SELECT recording_id || ' ' || coalesce(appearance_id, '-') FROM play_event";
+const PLAYED: &str = "SELECT recording_id || ' ' || coalesce(track_id, '-') FROM play_event";
 
 #[test]
 fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
     let rig = rig();
     let orig_rec: i64 = rig
-        .one("SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .one("SELECT recording_id FROM track WHERE display_title = 'Paper Kites'")
         .parse()
         .unwrap();
     // The song is also on another record, as a recording once of its own
@@ -1175,23 +1173,23 @@ fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
            VALUES (971, X'09710971097109710971097109710971', 'Paper Kites', ?1);
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 971, 'recording', recording_id, ?1
-           FROM track_appearance WHERE display_title = 'Paper Kites';
+           FROM track WHERE display_title = 'Paper Kites';
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (970, 'recording', X'09700970097009700970097009700970', ?1);
          INSERT INTO recording (id, public_id, display_title, rev)
            VALUES (970, X'09700970097009700970097009700970', 'Paper Kites', ?1);
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 970, 'recording', recording_id, ?1
-           FROM track_appearance WHERE display_title = 'Paper Kites';
+           FROM track WHERE display_title = 'Paper Kites';
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (972, 'release', X'09720972097209720972097209720972', ?1);
          INSERT INTO release (id, public_id, release_group_id, display_title, rev)
            SELECT 972, X'09720972097209720972097209720972', release_group_id, 'Night Drives', ?1
            FROM release
-           WHERE id = (SELECT release_id FROM track_appearance WHERE display_title = 'Paper Kites');
+           WHERE id = (SELECT release_id FROM track WHERE display_title = 'Paper Kites');
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (973, 'track', X'09730973097309730973097309730973', ?1);
-         INSERT INTO track_appearance
+         INSERT INTO track
            (id, public_id, recording_id, release_id, display_title, rev)
            VALUES (973, X'09730973097309730973097309730973', 970, 972, 'Paper Kites', ?1);
          INSERT INTO source_item
@@ -1229,11 +1227,11 @@ fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
 fn a_play_bound_to_a_song_no_file_reaches_is_bound_again() {
     let rig = rig();
     let orig_rec: i64 = rig
-        .one("SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .one("SELECT recording_id FROM track WHERE display_title = 'Paper Kites'")
         .parse()
         .unwrap();
     let orig_app: i64 = rig
-        .one("SELECT id FROM track_appearance WHERE display_title = 'Paper Kites'")
+        .one("SELECT id FROM track WHERE display_title = 'Paper Kites'")
         .parse()
         .unwrap();
     rig.ingest(&batch(
@@ -1254,16 +1252,16 @@ fn a_play_bound_to_a_song_no_file_reaches_is_bound_again() {
          INSERT INTO release (id, public_id, release_group_id, display_title, rev)
            SELECT 960, X'09600960096009600960096009600960', release_group_id, 'Tin Weather', ?1
            FROM release
-           WHERE id = (SELECT release_id FROM track_appearance WHERE display_title = 'Paper Kites');
+           WHERE id = (SELECT release_id FROM track WHERE display_title = 'Paper Kites');
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (961, 'track', X'09610961096109610961096109610961', ?1);
-         INSERT INTO track_appearance
+         INSERT INTO track
            (id, public_id, recording_id, release_id, display_title, rev)
            SELECT 961, X'09610961096109610961096109610961', recording_id, 960, 'Paper Kites', ?1
-           FROM track_appearance WHERE display_title = 'Paper Kites';
+           FROM track WHERE display_title = 'Paper Kites';
          UPDATE placement SET track_id = 961, method = 'tags_duration'
            WHERE track_id = (
-             SELECT id FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 961
+             SELECT id FROM track WHERE display_title = 'Paper Kites' AND id <> 961
            ) AND source_item_id IN (SELECT id FROM source_item WHERE item_kind = 'file');",
     );
     // At the next judgement the play follows the song to the copy a file
@@ -1359,12 +1357,12 @@ fn unmatched_scrobble_loses_placement() {
          FROM recording WHERE display_title = 'Paper Kites' AND id <> 990;
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (991, 'track', X'09910991099109910991099109910991', ?1);
-         INSERT INTO track_appearance
+         INSERT INTO track
            (id, public_id, recording_id, release_id, display_title,
             display_artist_credit_id, rev)
          SELECT 991, X'09910991099109910991099109910991', 990, release_id, display_title,
                 display_artist_credit_id, ?1
-         FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 991;
+         FROM track WHERE display_title = 'Paper Kites' AND id <> 991;
          INSERT INTO source_item
            (id, public_id, source_instance_id, provider_key, item_kind, current_recording_id,
             first_seen_at_ms, rev)
@@ -1415,7 +1413,7 @@ fn unmatched_scrobble_loses_placement() {
                 json_object(
                   'sourceItemId', si.id,
                   'recordingId', (
-                    SELECT recording_id FROM track_appearance WHERE display_title = 'Paper Kites'
+                    SELECT recording_id FROM track WHERE display_title = 'Paper Kites'
                   )
                 ), 1, ?1
          FROM source_item si WHERE si.item_kind = 'scrobble_subject';",
@@ -1961,7 +1959,7 @@ fn the_owners_binding_of_a_track_is_never_judged_again() {
                     |row| row.get(0),
                 )?;
                 let (recording, appearance): (i64, i64) = connection.query_row(
-                    "SELECT recording_id, id FROM track_appearance
+                    "SELECT recording_id, id FROM track
                      WHERE display_title = 'Paper Kites'",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2145,7 +2143,7 @@ fn a_correction_by_time_finds_a_joined_scrobble_by_its_own_stamp() {
         .read(|connection| {
             Ok(connection.query_row(
                 "SELECT r.public_id, r.id FROM recording r
-                 JOIN track_appearance ta ON ta.recording_id = r.id
+                 JOIN track ta ON ta.recording_id = r.id
                  WHERE ta.display_title = 'Paper Kites'",
                 [],
                 |row| {
@@ -2640,7 +2638,7 @@ fn streams_of_one_track_keep_each_its_own_spelling() {
     late.album = Some("LOW TIDE".to_owned());
     apply(&rig, 1, vec![early, late]);
     assert_eq!(
-        rig.one("SELECT count(DISTINCT source_key) FROM history_observation"),
+        rig.one("SELECT count(DISTINCT external_key) FROM history_observation"),
         "2"
     );
 

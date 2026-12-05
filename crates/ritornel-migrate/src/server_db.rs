@@ -314,7 +314,7 @@ const COUNTED: &[(&str, Option<&str>, &str)] = &[
     ),
     (
         "sync_eject",
-        Some("library.db sync_target.ejected_at_ms"),
+        Some("library.db device.ejected_at_ms"),
         "SELECT count(*) FROM sync_eject",
     ),
     (

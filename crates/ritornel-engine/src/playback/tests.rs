@@ -148,7 +148,7 @@ pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (
                 )?;
                 let appearance = connection.last_insert_rowid();
                 connection.execute(
-                    "INSERT INTO track_appearance
+                    "INSERT INTO track
                        (id, public_id, recording_id, release_id, display_title,
                         display_artist_credit_id, display_disc_number, display_track_number,
                         display_duration_ms, rev)
@@ -4673,9 +4673,16 @@ fn a_shutdown_before_release_delivers_both_the_pause_and_the_actual_close() {
     rig.wait(90_000);
     rig.player.shutdown(&rig.server).unwrap();
     assert_eq!(rig.deliver().delivered, [listen]);
-    let (pause, ended): (i64,i64) = rig.library.read(|db| Ok(db.query_row(
+    let (pause, ended): (i64, i64) = rig
+        .library
+        .read(|db| {
+            Ok(db.query_row(
         "SELECT json_extract(record,'$.handoffMonoMs'), json_extract(record,'$.endedMonoMs')
-         FROM history_observation WHERE source_key=?1", [listen.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?)))?)).unwrap();
+         FROM history_observation WHERE external_key=?1",
+                 [listen.as_bytes()],
+                 |r| Ok((r.get(0)?,r.get(1)?)))?)
+        })
+        .unwrap();
     assert_eq!((pause, ended), (mono, mono + 90_000));
     assert_eq!(rig.server.handoff_pause(listen).unwrap(), None);
 }

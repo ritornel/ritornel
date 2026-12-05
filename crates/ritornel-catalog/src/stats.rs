@@ -25,7 +25,7 @@ apps AS (
   WHERE live.appearance IS NOT NULL),
 rels AS (
   SELECT DISTINCT coalesce(srel.successor_id, ta.release_id) AS id FROM apps
-  JOIN track_appearance ta ON ta.id = apps.id
+  JOIN track ta ON ta.id = apps.id
   LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
   WHERE ta.release_id IS NOT NULL),
 grps AS (
@@ -102,7 +102,7 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
              FROM artist_credit_name n
              LEFT JOIN entity_successor sa ON sa.entity_id = n.artist_id
              WHERE n.artist_credit_id IN (
-               SELECT ta.display_artist_credit_id FROM apps JOIN track_appearance ta ON ta.id = apps.id
+               SELECT ta.display_artist_credit_id FROM apps JOIN track ta ON ta.id = apps.id
                UNION SELECT rel.display_artist_credit_id FROM rels JOIN release rel ON rel.id = rels.id)",
         )?,
         release_groups: live("SELECT count(*) FROM grps")?,
@@ -114,7 +114,8 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
         )?,
         appearances: live("SELECT count(*) FROM apps")?,
         loose_tracks: live(
-            "SELECT count(*) FROM apps JOIN track_appearance ta ON ta.id = apps.id WHERE ta.release_id IS NULL",
+            "SELECT count(*) FROM apps JOIN track ta ON ta.id = apps.id
+              WHERE ta.release_id IS NULL",
         )?,
         decisions: counts(
             connection,
@@ -143,14 +144,15 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
             "SELECT count(DISTINCT rel.release_group_id) FROM live
              JOIN source_item si ON si.id = live.item
              JOIN source_item_facts f ON f.revision_id = si.current_revision_id
-             JOIN track_appearance ta ON ta.id = live.appearance
+             JOIN track ta ON ta.id = live.appearance
              JOIN release rel ON rel.id = ta.release_id
              JOIN release_group g ON g.id = rel.release_group_id
              WHERE f.has_original_date_year = 1 AND g.display_first_year IS NOT NULL",
         )?,
-        pictures: one("SELECT count(*) FROM picture")?,
+        pictures: one("SELECT count(*) FROM image")?,
         releases_with_cover: live(
-            "SELECT count(*) FROM rels JOIN release rel ON rel.id = rels.id WHERE rel.display_picture_id IS NOT NULL",
+            "SELECT count(*) FROM rels JOIN release rel ON rel.id = rels.id
+              WHERE rel.display_image_id IS NOT NULL",
         )?,
     })
 }

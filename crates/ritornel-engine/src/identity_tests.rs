@@ -328,7 +328,7 @@ fn a_retag_recorded_by_a_scan_that_was_cancelled_is_resolved_by_the_next_scan() 
         rig.one(&format!(
             "SELECT ta.display_title FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
-             JOIN track_appearance ta ON ta.id = a.track_id WHERE si.provider_key = '{COPY}'"
+             JOIN track ta ON ta.id = a.track_id WHERE si.provider_key = '{COPY}'"
         )),
         "Another Name Entirely"
     );
@@ -1301,7 +1301,7 @@ fn rebuild_display_preserves_retired_rows_and_migrates_stale_keys_safely() {
         rig.one(
             "SELECT coalesce(ta.display_title, '') FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              WHERE si.provider_key = 'Other/track.ogg'"
         ),
         ""
@@ -1591,8 +1591,7 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
     let apps: Vec<(i64, crate::Id)> = rig
         .library
         .read(|connection| {
-            let mut stmt =
-                connection.prepare("SELECT id, public_id FROM track_appearance ORDER BY id")?;
+            let mut stmt = connection.prepare("SELECT id, public_id FROM track ORDER BY id")?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get(0)?, crate::Id::from_bytes(row.get(1)?)))
             })?;
@@ -1650,7 +1649,7 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
         .unwrap();
     assert_eq!(
         rig.one(&format!(
-            "SELECT display_title FROM track_appearance WHERE id = {ta_a}"
+            "SELECT display_title FROM track WHERE id = {ta_a}"
         )),
         "Merged Appearance Title"
     );
@@ -1721,7 +1720,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                      JOIN placement a ON a.source_item_id = si.id
-                     JOIN track_appearance ta ON ta.id = a.track_id
+                     JOIN track ta ON ta.id = a.track_id
                      WHERE si.provider_key = ?1",
                 [COPY],
                 |row| {
@@ -1839,7 +1838,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT e.public_id, o.source_key FROM history_observation o
+                "SELECT e.public_id, o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  WHERE o.kind = 'listen'
                  ORDER BY o.id LIMIT 1",
@@ -2008,7 +2007,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
     assert_eq!(
         rig.one(
             "SELECT count(DISTINCT ta.release_id) FROM placement a
-             JOIN track_appearance ta ON ta.id = a.track_id"
+             JOIN track ta ON ta.id = a.track_id"
         ),
         "1"
     );
@@ -2034,7 +2033,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                  JOIN placement a ON a.source_item_id = si.id
                  JOIN recording r ON r.id = a.recording_id
-                 JOIN track_appearance ta ON ta.id = a.track_id
+                 JOIN track ta ON ta.id = a.track_id
                  JOIN release rel ON rel.id = ta.release_id
                  JOIN release_group rg ON rg.id = rel.release_group_id
                  WHERE si.provider_key = 'Moss Arcade/Tin Weather/03 Second Track.ogg'",
@@ -2208,7 +2207,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                 "SELECT rel.id, rel.release_group_id, ta.public_id
                  FROM source_item si
                  JOIN placement a ON a.source_item_id = si.id
-                 JOIN track_appearance ta ON ta.id = a.track_id
+                 JOIN track ta ON ta.id = a.track_id
                  JOIN release rel ON rel.id = ta.release_id
                  WHERE si.provider_key = 'Moss Arcade/Tin Weather/03 Second Track.ogg'",
                 [],
@@ -2776,7 +2775,7 @@ fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_foundi
         rig.one(&format!(
             "SELECT count(*) FROM placement a
              JOIN source_item si ON si.id = a.source_item_id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              WHERE si.retired_at_ms IS NULL
                AND ta.release_id = {orig_rel}"
         )),
@@ -2857,7 +2856,7 @@ fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_foundi
         .one(&format!(
             "SELECT ta.release_id FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              WHERE si.provider_key = '{F2}'"
         ))
         .parse()
@@ -3318,7 +3317,7 @@ fn history_hook_hears_only_what_history_reads() {
     );
     edit(
         Kind::TrackAppearance,
-        pid("track_appearance"),
+        pid("track"),
         "title",
         "Paper Kites II",
     );

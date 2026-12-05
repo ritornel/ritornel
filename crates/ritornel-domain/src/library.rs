@@ -131,7 +131,7 @@ pub struct Item {
     pub retired: bool,
     /// When it was first seen, as Unix milliseconds.
     pub first_seen_ms: i64,
-    /// The `picture` key of its cover, when it has one.
+    /// The `image` key of its cover, when it has one.
     pub cover: Option<ImageKey>,
     /// What its claims say, with any tag values an answer gave put in place
     /// of its own.
@@ -585,7 +585,7 @@ pub struct ReleaseOut {
     pub date: Option<String>,
     /// The year of that date.
     pub year: Option<i64>,
-    /// The `picture` key of the cover.
+    /// The `image` key of the cover.
     pub picture: Option<ImageKey>,
 }
 

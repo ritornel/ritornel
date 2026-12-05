@@ -1612,7 +1612,7 @@ fn at_hub(scratch: &Scratch, satellite: ritornel_client::contract::Id) -> Vec<Ve
     let db = rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
     let mut statement = db
         .prepare(
-            "SELECT o.source_key FROM history_observation o
+            "SELECT o.external_key FROM history_observation o
              JOIN history_endpoint e ON e.id = o.endpoint_id
              JOIN server s ON s.id = e.server_id
              WHERE e.kind = 'player' AND s.public_id = ?1 ORDER BY o.id",
@@ -1631,7 +1631,7 @@ fn revisions(scratch: &Scratch, method: &str) -> Vec<Who> {
     let db = rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
     let mut statement = db
         .prepare(
-            "SELECT client_kind, client_session_pid FROM library_revision
+            "SELECT actor_kind, actor_session_uuid FROM library_revision
              WHERE method = ?1 ORDER BY rev",
         )
         .unwrap();
@@ -3300,7 +3300,7 @@ fn add_view_rows(scratch: &Scratch, count: u64) {
     tx.execute_batch(
         "INSERT INTO entity(id, kind, public_uuid, rev)
            SELECT id, 'track', randomblob(16), 1 FROM added;
-         INSERT INTO track_appearance(id, public_id, recording_id, display_title, rev)
+         INSERT INTO track(id, public_id, recording_id, display_title, rev)
            SELECT e.id, e.public_uuid, (SELECT min(id) FROM recording), 'A fixture ' || e.id, 1
            FROM entity e JOIN added a ON a.id = e.id;
          INSERT INTO source_item(id, public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
@@ -3383,7 +3383,7 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
             let changed = db
                 .execute(
                     "UPDATE source_item SET retired_at_ms = 1
-                 WHERE id = (SELECT id FROM track_appearance WHERE public_id = ?1)",
+                 WHERE id = (SELECT id FROM track WHERE public_id = ?1)",
                     [id.as_bytes()],
                 )
                 .unwrap();
@@ -5271,7 +5271,7 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
                     "UPDATE source_item SET retired_at_ms = 1
                      WHERE id IN (
                          SELECT a.source_item_id FROM placement a
-                         JOIN track_appearance ta ON ta.id = a.track_id
+                         JOIN track ta ON ta.id = a.track_id
                          WHERE ta.public_id = ?1
                      )",
                     [first_id.as_bytes()],

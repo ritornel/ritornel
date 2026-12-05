@@ -204,7 +204,7 @@ impl<'a> Recorder<'a> {
     fn picture(&self, picture: &Picture) -> Result<i64, Error> {
         let (connection, hash) = (self.write.connection(), unhex(&picture.hash, HASH_BYTES)?);
         let existing: Option<i64> = connection
-            .prepare_cached("SELECT id FROM picture WHERE content_hash = ?1")?
+            .prepare_cached("SELECT id FROM image WHERE content_hash = ?1")?
             .query_row([&hash], |row| row.get(0))
             .optional()?;
         if let Some(row) = existing {
@@ -212,7 +212,8 @@ impl<'a> Recorder<'a> {
         }
         connection
             .prepare_cached(
-                "INSERT INTO picture (public_id, content_hash, mime_type, width, height, size_bytes, rev)
+                "INSERT INTO image
+                  (public_id, content_hash, mime_type, width, height, size_bytes, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
             .execute((
@@ -279,8 +280,9 @@ impl<'a> Recorder<'a> {
                     };
                     connection
                         .prepare_cached(
-                            "INSERT INTO revision_picture
-                               (revision_id, picture_id, position, source_kind, file_name, picture_type, rev)
+                            "INSERT INTO revision_image
+                                 (revision_id, image_id, position, source_kind, file_name,
+                                  picture_type, rev)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         )?
                         .execute((

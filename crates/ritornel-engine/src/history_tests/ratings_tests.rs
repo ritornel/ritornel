@@ -175,7 +175,7 @@ fn a_library_from_before_servers_were_attributed_keeps_its_ratings_and_takes_a_s
             )
             .unwrap();
         for (table, session_col) in [
-            ("listener_rating", "actor_session_pid"),
+            ("listener_rating", "actor_session_uuid"),
             ("curation_decision", "actor_session_uuid"),
         ] {
             let newest: (String, [u8; 16]) = library

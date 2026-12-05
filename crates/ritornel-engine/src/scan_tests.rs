@@ -264,7 +264,7 @@ impl Rig {
              LEFT JOIN placement a ON a.source_item_id = si.id
              LEFT JOIN recording r ON r.id = a.recording_id
              LEFT JOIN artist_credit rc ON rc.id = r.display_artist_credit_id
-             LEFT JOIN track_appearance ta ON ta.id = a.track_id
+             LEFT JOIN track ta ON ta.id = a.track_id
              LEFT JOIN release rel ON rel.id = ta.release_id
              LEFT JOIN artist_credit relc ON relc.id = rel.display_artist_credit_id
              LEFT JOIN release_group g ON g.id = rel.release_group_id
@@ -348,8 +348,8 @@ fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
     );
     assert_eq!(
         rig.one(
-            "SELECT p.mime_type, p.width, p.height, rp.source_kind, r.display_picture_id = p.id
-             FROM picture p JOIN revision_picture rp ON rp.picture_id = p.id, release r"
+            "SELECT p.mime_type, p.width, p.height, rp.source_kind, r.display_image_id = p.id
+             FROM image p JOIN revision_image rp ON rp.image_id = p.id, release r"
         ),
         "image/png|8|8|embedded|1"
     );
@@ -638,7 +638,7 @@ fn a_retagged_file_keeps_its_item_and_asset_and_shows_its_new_tags() {
     assert_eq!(
         rig.one(&format!(
             "SELECT ta.display_title, ta.release_id FROM placement a
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              WHERE a.source_item_id = {item}"
         )),
         "Another Name Entirely|-"
@@ -1251,30 +1251,26 @@ fn a_scan_cut_off_among_replaced_files_keeps_what_was_judged_of_the_rest() {
         rig.try_scan(&source, cut_off),
         Err(Error::FailPoint)
     ));
-    // The step's result holds the verdicts of the five left: each is of
-    // another song. To show that they are what is recorded, rather than the
-    // files judged again without those recorded, each is turned round.
-    let verdicts = "SELECT sum(json_extract(verdict.value, '$.kept') = 0), count(*)
-                    FROM library_command command,
-                         json_each(command.result_json, '$.checkpoint.verdicts') verdict
-                    WHERE command.rev = (SELECT max(rev) FROM library_command)";
-    assert_eq!(rig.one(verdicts), "5|5");
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.turn",
-                command: None,
-                client: None,
-            },
-            |write| {
-                write.connection().execute_batch(
-                    "UPDATE library_command
-                     SET result_json = replace(result_json, '\"kept\":false', '\"kept\":true')
-                     WHERE rev = (SELECT max(rev) FROM library_command)",
-                )?;
-                Ok(String::new())
-            },
-        )
+    assert_eq!(
+        rig.one(
+            "SELECT json_type(result_json, '$.counts'), json_type(result_json, '$.checkpoint')
+         FROM library_revision WHERE method = 'scan.step' ORDER BY rev DESC LIMIT 1"
+        ),
+        "object|-"
+    );
+    // Reverse the outstanding judgments in the durable job checkpoint. Recovery
+    // must use those judgments even though some files have already been recorded.
+    rig.server
+        .transact(|tx, _, _| {
+            let changed = tx.execute(
+                "UPDATE job SET checkpoint_json = replace(checkpoint_json,
+                 '\"kept\":false', '\"kept\":true')
+             WHERE state = 'running' AND checkpoint_json LIKE '%\"kept\":false%'",
+                [],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
         .unwrap();
     let retired = "SELECT count(*) FROM source_item
                    WHERE retired_at_ms IS NOT NULL AND provider_key LIKE '%.wav'";
@@ -1290,7 +1286,7 @@ fn a_folder_image_too_large_to_read_leaves_a_rescan_quiet() {
     let image = rig.root().join("Tin Weather/cover.jpg");
     std::fs::write(&image, b"a small picture").unwrap();
     rig.scan();
-    let pictures = "SELECT count(*) FROM revision_picture rp
+    let pictures = "SELECT count(*) FROM revision_image rp
                     JOIN source_item si ON si.current_revision_id = rp.revision_id";
     assert_eq!(rig.one(pictures), "1");
     // It grows past what a picture may be: the file is read again without
@@ -1747,16 +1743,16 @@ fn a_folders_image_is_recorded_for_each_file_and_replacing_it_reads_them_again()
     assert_eq!(
         rig.rows(
             "SELECT rp.source_kind, rp.file_name, p.width, p.height, p.mime_type
-                  FROM revision_picture rp JOIN picture p ON p.id = rp.picture_id ORDER BY rp.id"
+                  FROM revision_image rp JOIN image p ON p.id = rp.image_id ORDER BY rp.id"
         ),
         [
             "folder_image|cover.png|30|20|image/png",
             "folder_image|cover.png|30|20|image/png"
         ]
     );
-    assert_eq!(rig.one("SELECT count(*) FROM picture"), "1");
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
     assert_eq!(
-        rig.one("SELECT count(*) FROM release WHERE display_picture_id = 1"),
+        rig.one("SELECT count(*) FROM release WHERE display_image_id = 1"),
         "1"
     );
     let revision = rig.revision();
@@ -1770,7 +1766,7 @@ fn a_folders_image_is_recorded_for_each_file_and_replacing_it_reads_them_again()
     assert_eq!((summary.changed, summary.unchanged), (2, 0));
     assert_eq!(rig.one("SELECT count(*) FROM source_item_revision"), "4");
     assert_eq!(
-        rig.one("SELECT p.width FROM release r JOIN picture p ON p.id = r.display_picture_id"),
+        rig.one("SELECT p.width FROM release r JOIN image p ON p.id = r.display_image_id"),
         "40"
     );
 }
@@ -2801,13 +2797,7 @@ fn an_asset_taken_for_lossless_under_an_earlier_rule_is_ranked_by_its_codec() {
     rig.scan();
     let (appearance, root): ([u8; 16], PathBuf) = (
         rig.library
-            .read(|db| {
-                Ok(
-                    db.query_row("SELECT public_id FROM track_appearance", [], |row| {
-                        row.get(0)
-                    })?,
-                )
-            })
+            .read(|db| Ok(db.query_row("SELECT public_id FROM track", [], |row| row.get(0))?))
             .unwrap(),
         rig.root(),
     );

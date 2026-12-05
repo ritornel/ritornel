@@ -1331,7 +1331,7 @@ impl Catalog {
                     .prepare_cached(
                         "SELECT a.source_item_id FROM placement a
                          JOIN source_item si ON si.id = a.source_item_id
-                         JOIN track_appearance ta ON ta.id = a.track_id
+                         JOIN track ta ON ta.id = a.track_id
                          LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
                          WHERE coalesce(s.successor_id, ta.release_id) = ?1
                            AND si.item_kind = 'file' AND si.retired_at_ms IS NULL

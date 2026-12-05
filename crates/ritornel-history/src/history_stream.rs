@@ -68,9 +68,8 @@ fn month_of(date: i64) -> i64 {
 /// The plays of each day by each credit, counted from the scan.
 fn by_day(connection: &Connection, listener: i64) -> Result<HashMap<(i64, Credit), u64>, Error> {
     let mut statement = connection.prepare(PLAYS)?;
-    let mut queued = connection.prepare_cached(
-        "SELECT display_artist_credit_id FROM track_appearance WHERE public_id = ?1",
-    )?;
+    let mut queued = connection
+        .prepare_cached("SELECT display_artist_credit_id FROM track WHERE public_id = ?1")?;
     let mut credits: HashMap<Id, Option<i64>> = HashMap::new();
     let mut rows = statement.query([listener])?;
     let mut counted: HashMap<(i64, Credit), u64> = HashMap::new();

@@ -33,7 +33,7 @@ async fn a_registered_device_blocks_a_new_source_until_it_is_forgotten() {
         // This build can read targets registered by a full hub, but cannot create one.
         let db = Connection::open(&library).unwrap();
         db.execute_batch(
-            "INSERT INTO sync_target
+            "INSERT INTO device
              (public_id, kind, family, removable, name, setup, format_json, id3v1, layout,
               music_root, when_full, on_library_change, read_plays, scrobble_plays, created_at_ms, rev)
              VALUES (randomblob(16), 'folder', 'folder', 0, 'Car', 'ready', '{}', 0,
@@ -72,7 +72,7 @@ async fn a_registered_device_blocks_a_new_source_until_it_is_forgotten() {
 
         Connection::open(&library)
             .unwrap()
-            .execute("UPDATE sync_target SET setup = 'forgotten', forgotten_at_ms = 2", [])
+            .execute("UPDATE device SET setup = 'forgotten', forgotten_at_ms = 2", [])
             .unwrap();
         let hub = Running::on_scratch(hub.scratch, Bounds::default()).await;
         let client = hub.greeted(Via::Memory).await;

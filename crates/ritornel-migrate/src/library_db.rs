@@ -115,7 +115,9 @@ pub fn import(source: &Path, destination: &Path) -> Result<Copied, Error> {
     // Removed only after the database it is attached to is closed.
     let scratch = scratch(folder(destination))?;
     write_new(destination, |connection| {
-        fill(&v01, &scratch, connection, |_| Ok(()))
+        fill(&v01, &scratch, connection, |tx| {
+            copy_colors(tx, folder(source))
+        })
     })
 }
 
@@ -159,6 +161,7 @@ pub fn import_hub(source: &Path, destination: &Path) -> Result<(Copied, Ledger),
     let scratch = scratch(into)?;
     let (library_file, copied) = staged(into, |connection| {
         fill(&library, &scratch, connection, |transaction| {
+            copy_colors(transaction, source)?;
             take(transaction, &server.skip_choices()?, &server.ejections()?)
         })
     })?;
@@ -292,9 +295,9 @@ fn take(
         let written = transaction
             .execute(
                 "INSERT INTO device_skip_choice
-                   (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
+                   (device_id, action_uuid, device_object_id, signature, updated_at_ms, rev)
                  SELECT t.id, ?2, ?3, ?4, ?5, m.rev
-                 FROM sync_target t, library_meta m WHERE t.public_id = ?1",
+                 FROM device t, library_meta m WHERE t.public_id = ?1",
                 (
                     skip.target_uuid,
                     skip.action_uuid,
@@ -315,17 +318,42 @@ fn take(
     for ejection in ejections {
         let written = transaction
             .execute(
-                "UPDATE sync_target SET ejected_at_ms = ?2,
+                "UPDATE device SET ejected_at_ms = ?2,
                    rev = iif(ejected_at_ms IS NULL, (SELECT rev FROM library_meta), rev)
                  WHERE public_id = ?1 AND coalesce(ejected_at_ms, ?2) = ?2",
                 (ejection.target_uuid, ejection.ejected_at_ms),
             )
-            .map_err(failed("sync_eject", "sync_target"))?;
+            .map_err(failed("sync_eject", "device"))?;
         if written == 0 {
             return Err(refused(
                 "a device ejection in server.db is for a device the library does not have, or \
                  differs from the one the library holds",
             ));
+        }
+    }
+    Ok(())
+}
+
+/// v0.1 kept measured hue and saturation beside its rendered covers. A
+/// database-only import has no cache and leaves these optional colors unknown.
+fn copy_colors(tx: &Transaction<'_>, source: &Path) -> Result<(), Error> {
+    let covers = source.join("cache/covers");
+    if !covers.is_dir() {
+        return Ok(());
+    }
+    let mut images = tx.prepare("SELECT public_id FROM main.image")?;
+    let mut update =
+        tx.prepare("UPDATE main.image SET dominant_color = (?2 << 8) | ?3 WHERE public_id = ?1")?;
+    for id in images.query_map([], |row| row.get::<_, [u8; 16]>(0))? {
+        let id = ritornel_contract::Id::from_bytes(id?);
+        let Ok(text) = std::fs::read_to_string(covers.join(format!("{id}.color"))) else {
+            continue;
+        };
+        let mut parts = text.split_whitespace();
+        if let (Some(h), Some(s), None) = (parts.next(), parts.next(), parts.next())
+            && let (Ok(h @ 0..=359), Ok(s @ 0..=100)) = (h.parse::<u16>(), s.parse::<u8>())
+        {
+            update.execute((id.as_bytes(), h, s))?;
         }
     }
     Ok(())
@@ -547,6 +575,16 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         )?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_, _>>()?;
+    let inconsistent: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM v01.library_command c JOIN v01.library_revision r
+           ON r.rev = c.rev WHERE (r.command_id IS NOT NULL AND c.command_id <> r.command_id)
+             OR c.method <> r.method OR c.created_at_ms <> r.committed_at_ms)",
+        [],
+        |row| row.get(0),
+    )?;
+    if inconsistent {
+        return Err(refused("a command receipt disagrees with its revision"));
+    }
     copy_sources(transaction)?;
     let mut copied = Vec::new();
     for (table, kind, without_rowid) in tables {
@@ -554,14 +592,23 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
             table if library_history::TABLES.contains(&table) => {}
             "placement" => copy_placements(transaction)?,
             "source" => {} // Already copied so artist pictures can find their folders.
-            "artist_picture" => transaction.execute_batch(
-                "INSERT INTO main.artist_picture
-                   (id, artist_id, kind, picture_id, folder_id, path, matched_by,
+            "artist_image" => transaction.execute_batch(
+                "INSERT INTO main.artist_image
+                   (id, artist_id, kind, image_id, folder_id, path, matched_by,
                     source, chosen_by, rev)
                  SELECT p.id, p.artist_id, p.kind, p.picture_id, f.id, p.path, p.matched_by,
                         p.source, p.chosen_by, p.rev
                  FROM v01.artist_picture p JOIN v01.picture_folder old ON old.id = p.folder_id
                  JOIN main.source f ON f.role = 'pictures' AND f.public_id = old.public_id",
+            )?,
+            "library_revision" => transaction.execute_batch(
+                "INSERT INTO main.library_revision
+                   (rev, command_uuid, method, actor_session_uuid, actor_kind, committed_at_ms,
+                    request_fingerprint, result_json, catalog_revision)
+                 SELECT r.rev, coalesce(r.command_id, c.command_id), r.method, r.client_session_pid,
+                        r.client_kind, r.committed_at_ms, c.request_fingerprint, c.result_json,
+                        coalesce(c.catalog_revision, 0)
+                 FROM v01.library_revision r LEFT JOIN v01.library_command c ON c.rev = r.rev",
             )?,
             "sidecar" => copy_sidecars(transaction)?,
             "source_item_revision" => copy_revisions(transaction)?,
@@ -578,6 +625,32 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         }
         copied.push(table);
     }
+    // A completed replacement journal names the old lifetime, final key and
+    // issuance time. Ambiguous historical rows have no proven predecessor.
+    transaction.execute_batch(
+        "WITH candidates AS (
+             SELECT o.id, a.object_id, count(*) OVER (PARTITION BY o.id) AS new_matches,
+                    count(*) OVER (PARTITION BY a.id) AS action_matches
+             FROM main.sync_action a JOIN main.sync_run r ON r.id = a.run_id
+             JOIN main.device_object old ON old.id = a.object_id
+             JOIN main.device_object o ON o.epoch_id = r.epoch_id AND o.id <> old.id
+               AND o.device_id = a.device_id AND o.object_key = a.object_key
+               AND o.track_id = a.track_id AND o.source_revision_id = a.source_revision_id
+               AND o.written_at_ms = max(a.issued_at_ms, old.written_at_ms)
+             WHERE old.id < o.id AND a.state = 'done' AND a.kind IN ('replace', 'retag')
+         )
+         UPDATE main.device_object SET replaces_object_id = c.object_id
+         FROM candidates c WHERE device_object.id = c.id
+           AND c.new_matches = 1 AND c.action_matches = 1",
+    )?;
+    // Only the key minted for this exact action can denote an unassigned upload.
+    transaction.execute_batch(
+        "UPDATE main.sync_action SET object_key = NULL
+         WHERE kind IN ('add', 'replace') AND state <> 'done'
+           AND object_key = 'pending:' || lower(substr(hex(public_id), 1, 8) || '-' ||
+               substr(hex(public_id), 9, 4) || '-' || substr(hex(public_id), 13, 4) || '-' ||
+               substr(hex(public_id), 17, 4) || '-' || substr(hex(public_id), 21))",
+    )?;
     library_history::take(transaction)?;
     for (_, sql) in &triggers {
         transaction.execute_batch(sql)?;
@@ -591,23 +664,63 @@ fn copy_unchanged(
     kind: &str,
     without_rowid: bool,
 ) -> Result<(), Error> {
-    let columns: Vec<String> = tx
-        .prepare(
-            "SELECT '\"' || name || '\"' FROM pragma_table_info(?1, 'main')
-             WHERE name IN (SELECT name FROM pragma_table_info(?1, 'v01'))
-             ORDER BY cid",
-        )?
-        .query_map([table], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    let mut columns = columns.join(", ");
+    let old_table = match table {
+        "device" => "sync_target",
+        "device_identity" => "sync_target_identity",
+        "device_epoch" => "sync_target_epoch",
+        "device_object" => "sync_object",
+        "device_unmanaged" => "sync_unmanaged",
+        "track" => "track_appearance",
+        "image" => "picture",
+        "revision_image" => "revision_picture",
+        same => same,
+    };
+    let columns = |schema, table: &str| -> Result<Vec<String>, Error> {
+        Ok(tx
+            .prepare("SELECT name FROM pragma_table_info(?1, ?2) ORDER BY cid")?
+            .query_map([table, schema], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    };
+    let old = columns("v01", old_table)?;
+    let mut into = Vec::new();
+    let mut from = Vec::new();
     if !without_rowid {
-        columns = format!("rowid, {columns}");
+        into.push("rowid".to_owned());
+        from.push("rowid".to_owned());
     }
+    for name in columns("main", table)? {
+        let source = match name.as_str() {
+            "device_id" => "target_id",
+            "device_object_id" => "sync_object_id",
+            "track_id" => "appearance_id",
+            "device_run_nonce" => "session_pid",
+            "command_uuid" if table == "sync_run" => "command_id",
+            "image_id" => "picture_id",
+            "display_image_id" => "display_picture_id",
+            "external_key" => "source_key",
+            "usb_vendor_id" => "usb_vid",
+            "usb_product_id" => "usb_pid",
+            same => same,
+        };
+        let pid = source
+            .strip_suffix("_uuid")
+            .map(|stem| format!("{stem}_pid"));
+        let source = pid
+            .as_ref()
+            .filter(|pid| old.contains(pid))
+            .map_or(source, String::as_str);
+        if old.iter().any(|column| column == source) {
+            into.push(format!("\"{name}\""));
+            from.push(format!("\"{source}\""));
+        }
+    }
+    let into = into.join(", ");
+    let from = from.join(", ");
     if kind == "shadow" {
         tx.execute(&format!("DELETE FROM main.\"{table}\""), [])?;
     }
     tx.execute(
-        &format!("INSERT INTO main.\"{table}\" ({columns}) SELECT {columns} FROM v01.\"{table}\""),
+        &format!("INSERT INTO main.\"{table}\" ({into}) SELECT {from} FROM v01.\"{old_table}\""),
         [],
     )?;
     Ok(())

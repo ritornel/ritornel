@@ -38,7 +38,7 @@ fn favourite(store: &LibraryStore) -> (Id, Id) {
         .read(|connection| {
             Ok(connection.query_row(
                 "SELECT rg.public_id, ta.public_id FROM play_event pe
-                 JOIN track_appearance ta ON ta.id = pe.appearance_id
+                 JOIN track ta ON ta.id = pe.track_id
                  JOIN release rel ON rel.id = ta.release_id
                  JOIN release_group rg ON rg.id = rel.release_group_id
                  WHERE pe.counts = 1
@@ -58,11 +58,11 @@ fn lean_back_counts_a_record_as_its_page_does() {
     // Before any plays, a song has nothing to say.
     let any: Id = store
         .read(|connection| {
-            Ok(connection.query_row(
-                "SELECT public_id FROM track_appearance LIMIT 1",
-                [],
-                |row| Ok(Id::from_bytes(row.get(0)?)),
-            )?)
+            Ok(
+                connection.query_row("SELECT public_id FROM track LIMIT 1", [], |row| {
+                    Ok(Id::from_bytes(row.get(0)?))
+                })?,
+            )
         })
         .unwrap();
     let quiet = store
@@ -149,9 +149,9 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
     let nth_play = |offset: u32| {
         format!(
             "(SELECT pe.id FROM play_event pe
-              JOIN track_appearance ta ON ta.public_id = x'{hex}'
+              JOIN track ta ON ta.public_id = x'{hex}'
               LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
-              JOIN track_appearance cta ON cta.id = coalesce(sta.successor_id, ta.id)
+              JOIN track cta ON cta.id = coalesce(sta.successor_id, ta.id)
               LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
               WHERE pe.recording_id = coalesce(sr.successor_id, cta.recording_id)
                 AND pe.counts = 1 AND pe.excluded = 0

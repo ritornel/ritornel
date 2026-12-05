@@ -311,28 +311,6 @@ impl Destination {
             Self::Assigned(_) => None,
         }
     }
-
-    /// The text written to `sync_action.object_key` when frozen or issued,
-    /// before the device assigns a persistent key.
-    pub(super) fn storage_key(&self, action: Id) -> String {
-        match self {
-            Self::Key(key) => key.to_storage(),
-            Self::Assigned(_) => pending_object_key(action),
-        }
-    }
-}
-
-/// Placeholder stored in `sync_action.object_key` while a device-assigned write
-/// is planned or issued; never decodes as a valid [`ObjectKey::Persistent`],
-/// and overwritten with the assigned key when the action completes.
-pub(super) fn pending_object_key(action: Id) -> String {
-    format!("pending:{action}")
-}
-
-/// Whether `text` is a valid placeholder written by [`pending_object_key`].
-pub(super) fn is_pending_object_key(text: &str) -> bool {
-    text.strip_prefix("pending:")
-        .is_some_and(|rest| rest.parse::<Id>().is_ok())
 }
 
 /// One action of a plan.

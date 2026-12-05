@@ -1695,7 +1695,7 @@ mod tests {
         library
             .write(req("test.target"), move |write| {
                 write.connection().execute(
-                    "INSERT INTO sync_target
+                    "INSERT INTO device
                        (public_id, kind, family, removable, name, setup, format_json, id3v1,
                         layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
                         created_at_ms, rev)
@@ -1770,7 +1770,7 @@ mod tests {
         let copied_library = rusqlite::Connection::open(taken.path.join("library.db")).unwrap();
         let stamped: Option<i64> = copied_library
             .query_row(
-                "SELECT ejected_at_ms FROM sync_target WHERE public_id = ?1",
+                "SELECT ejected_at_ms FROM device WHERE public_id = ?1",
                 [target_id.as_bytes()],
                 |row| row.get(0),
             )

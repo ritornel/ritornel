@@ -143,16 +143,18 @@ impl LibraryStore {
         let limit_i64 = i64::from(limit);
         self.read(move |connection| {
             crate::sqlite::snapshot(connection, |connection| {
-                let current_rev: i64 =
-                    connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
-                        row.get(0)
-                    })?;
+                let current_rev: i64 = connection.query_row(
+                    "SELECT rev FROM library_meta WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
                 let total: i64 =
                     connection.query_row("SELECT COUNT(*) FROM library_revision", [], |row| {
                         row.get(0)
                     })?;
                 let mut stmt = connection.prepare(
-                    "SELECT rev, command_id, method, client_session_pid, client_kind, committed_at_ms
+                    "SELECT rev, command_uuid, method, actor_session_uuid, actor_kind,
+                      committed_at_ms
                          FROM library_revision
                          ORDER BY rev DESC
                          LIMIT ?1 OFFSET ?2",
@@ -198,7 +200,7 @@ impl LibraryStore {
                 )?;
                 let ingest_conflicts = {
                     let mut stmt = connection.prepare(
-                        "SELECT c.id, e.name, e.kind, c.source_key, c.existing_observation_id,
+                        "SELECT c.id, e.name, e.kind, c.external_key, c.existing_observation_id,
                                 c.payload_json, c.received_at_utc_ms, c.rev
                          FROM history_ingest_conflict c
                          JOIN history_endpoint e ON e.id = c.endpoint_id
@@ -321,9 +323,9 @@ impl LibraryStore {
                                     "SELECT ta.id, c.id, c.public_id,
                                             COALESCE(c.display_title, rec.display_title),
                                             ac.display_text
-                                     FROM track_appearance ta
+                                     FROM track ta
                                      LEFT JOIN entity_successor s ON s.entity_id = ta.id
-                                     JOIN track_appearance c
+                                     JOIN track c
                                        ON c.id = coalesce(s.successor_id, ta.id)
                                      LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
                                      JOIN recording rec
@@ -395,7 +397,7 @@ impl LibraryStore {
                         let mut stmt = connection.prepare(
                             "SELECT a.source_item_id
                              FROM placement a
-                             JOIN track_appearance ta ON ta.id = a.track_id
+                             JOIN track ta ON ta.id = a.track_id
                              LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
                              WHERE ta.release_id IS NOT NULL
                                AND coalesce(s.successor_id, ta.release_id) = ?1
@@ -512,7 +514,7 @@ impl LibraryStore {
                          JOIN listener l ON l.id = pe.listener_id
                          LEFT JOIN recording rec ON rec.id = pe.recording_id
                          LEFT JOIN artist_credit ac ON ac.id = rec.display_artist_credit_id
-                         LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+                         LEFT JOIN track ta ON ta.id = pe.track_id
                          LEFT JOIN source_item si ON si.id = pe.source_item_id
                          WHERE pe.public_id = ?1",
                         [play_id.as_bytes().as_slice()],
@@ -581,7 +583,7 @@ impl LibraryStore {
                 let observations = {
                     let mut stmt = connection.prepare(
                         "SELECT ho.id, e.name, e.kind, ho.kind, peo.role, peo.joined_by,
-                                ho.source_key, ho.captured_at_utc_ms, ho.received_at_utc_ms,
+                                ho.external_key, ho.captured_at_utc_ms, ho.received_at_utc_ms,
                                 ho.clock_skew_ms, ho.record
                          FROM play_event_observation peo
                          JOIN history_observation ho ON ho.id = peo.observation_id
@@ -643,7 +645,7 @@ impl LibraryStore {
                 let corrections = {
                     let mut stmt = connection.prepare(
                         "SELECT DISTINCT oc.observation_id, oc.verb, oc.note, ct.target_observation_id,
-                                rec.public_id, ho.received_at_utc_ms, oc.actor_session_pid
+                                rec.public_id, ho.received_at_utc_ms, oc.actor_session_uuid
                          FROM history_adjustment oc
                          JOIN history_observation ho ON ho.id = oc.observation_id
                          LEFT JOIN history_adjustment_target ct

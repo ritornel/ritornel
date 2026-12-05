@@ -148,7 +148,7 @@ fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
     }
 }
 
-fn no_library() -> RpcError {
+pub(super) fn no_library() -> RpcError {
     RpcError::new(
         ErrorCode::Unavailable,
         "this server holds no library: create one with library.create",

@@ -163,7 +163,7 @@ fn portraits_are_matched_by_id_and_by_name_and_drawn_in_place_of_covers() {
     assert_ne!(moss.art_id, cover);
     assert!(named(&after, "Various Artists").portrait);
     assert_eq!(
-        rig.rows("SELECT matched_by, path, source, chosen_by FROM artist_picture ORDER BY id"),
+        rig.rows("SELECT matched_by, path, source, chosen_by FROM artist_image ORDER BY id"),
         [
             format!("mbid|{MOSS_ARCADE}/portrait.jpg|owner|owner"),
             "name|by-name/Various Artists/me.jpg|owner|owner".to_owned(),
@@ -232,7 +232,7 @@ fn an_import_again_changes_nothing_and_a_portrait_no_longer_chosen_is_dropped() 
         &jpeg(30, 30, [200, 40, 40]),
     );
     import(&rig, folder.path(), 0xa1).unwrap();
-    let rows = "SELECT artist_id, picture_id, rev FROM artist_picture ORDER BY id";
+    let rows = "SELECT artist_id, image_id, rev FROM artist_image ORDER BY id";
     let first = rig.rows(rows);
     assert_eq!(first.len(), 1);
     let again = import(&rig, folder.path(), 0xa2).unwrap();
@@ -540,7 +540,7 @@ fn a_picture_disk_that_goes_away_mid_import_drops_no_portrait() {
         &jpeg(30, 30, [200, 40, 40]),
     );
     import(&rig, folder.path(), 0xa1).unwrap();
-    let rows = "SELECT artist_id, picture_id, path FROM artist_picture ORDER BY id";
+    let rows = "SELECT artist_id, image_id, path FROM artist_image ORDER BY id";
     let (held, revision) = (rig.rows(rows), rig.library.meta().unwrap().revision);
     assert_eq!(held.len(), 1);
     let refresh = |checked: &crate::artist_pictures::PictureFolder| {

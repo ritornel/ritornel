@@ -100,16 +100,16 @@ impl Rig {
     fn player(&self, row: i64, id: Id, serial: &str) {
         let pid: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
         self.sql(format!(
-            "INSERT INTO sync_target
+            "INSERT INTO device
                (id, public_id, kind, family, removable, name, setup, format_json, id3v1, layout,
                 music_root, when_full, on_connect, read_plays, scrobble_plays, created_at_ms, rev)
              VALUES ({row}, X'{pid}', 'player', 'rockbox', 1, 'Invented player', 'ready', '{{}}', 0,
                      'artist_album', 'Music', 'ask', 'nothing', 1, 1, 1, 1);
-             INSERT INTO sync_target_identity
-               (target_id, transport, volume_serial, volume_bytes, first_seen_at_ms,
+             INSERT INTO device_identity
+               (device_id, transport, volume_serial, volume_bytes, first_seen_at_ms,
                 last_seen_at_ms, rev)
              VALUES ({row}, 'mass_storage', '{serial}', 1000, 1, 1, 1);
-             INSERT INTO sync_target_epoch (id, target_id, number, root_pid, started_at_ms, rev)
+             INSERT INTO device_epoch (id, device_id, number, root_uuid, started_at_ms, rev)
              VALUES ({row}, {row}, 1, randomblob(16), 1, 1);"
         ));
     }
@@ -117,8 +117,8 @@ impl Rig {
     /// The player in `row` was sent the album's `file`, at `path`.
     fn write_file(&self, row: i64, file: i64, path: &str, at_ms: i64) {
         self.sql(format!(
-            "INSERT INTO sync_object
-               (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+            "INSERT INTO device_object
+               (device_id, epoch_id, track_id, source_item_id, source_revision_id,
                 object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms,
                 rev)
              SELECT {row}, {row}, a.track_id, a.source_item_id, si.current_revision_id,
@@ -130,14 +130,14 @@ impl Rig {
 
     fn end_file(&self, path: &str, at_ms: i64) {
         self.sql(format!(
-            "UPDATE sync_object SET ended_at_ms = {at_ms}, end_reason = 'replaced'
+            "UPDATE device_object SET ended_at_ms = {at_ms}, end_reason = 'replaced'
              WHERE object_key = '{path}' AND ended_at_ms IS NULL"
         ));
     }
 
     fn forget(&self, row: i64) {
         self.sql(format!(
-            "UPDATE sync_target SET setup = 'forgotten', forgotten_at_ms = 1 WHERE id = {row}"
+            "UPDATE device SET setup = 'forgotten', forgotten_at_ms = 1 WHERE id = {row}"
         ));
     }
 
@@ -368,7 +368,7 @@ fn a_line_is_of_the_file_that_held_its_path_then_and_an_undated_one_of_the_only_
     ));
     let matched = "SELECT json_extract(d.record, '$.order'), so.source_item_id,
                 json_extract(d.record, '$.possibleRepeat')
-         FROM history_observation d LEFT JOIN sync_object so ON so.id = d.sync_object_id
+         FROM history_observation d LEFT JOIN device_object so ON so.id = d.device_object_id
          WHERE d.kind = 'device_log' ORDER BY d.id";
     assert_eq!(
         at.rows(matched),
@@ -523,7 +523,7 @@ fn a_rotated_log_drops_a_dated_copy_even_if_the_file_has_changed() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT id FROM sync_object WHERE object_key = ?1",
+                "SELECT id FROM device_object WHERE object_key = ?1",
                 [KITES],
                 |row| row.get(0),
             )?)
@@ -606,8 +606,8 @@ fn a_play_at_the_moment_a_file_took_over_is_of_the_new_one_and_of_neither_where_
     at.write_file(1, 3, LANTERN.replace("02", "03").as_str(), T0 - DAY);
     at.end_file(&LANTERN.replace("02", "03"), turn);
     at.sql(format!(
-        "DROP TRIGGER sync_object_ends_once;
-         UPDATE sync_object SET object_key = '{LANTERN}' WHERE object_key = '{}'",
+        "DROP TRIGGER device_object_ends_once;
+         UPDATE device_object SET object_key = '{LANTERN}' WHERE object_key = '{}'",
         LANTERN.replace("02", "03")
     ));
     at.read(&format!(
@@ -620,7 +620,7 @@ fn a_play_at_the_moment_a_file_took_over_is_of_the_new_one_and_of_neither_where_
     assert_eq!(
         at.rows(
             "SELECT so.source_item_id FROM history_observation d
-             LEFT JOIN sync_object so ON so.id = d.sync_object_id
+             LEFT JOIN device_object so ON so.id = d.device_object_id
              WHERE d.kind = 'device_log' ORDER BY d.id"
         ),
         ["1", "4", "-", "2"]
@@ -694,7 +694,7 @@ fn an_undated_play_is_not_of_a_file_that_ended_as_it_began() {
         line(T0 - HOUR, 240_000, KITES)
     ));
     let matched = "SELECT so.source_item_id FROM history_observation d
-         LEFT JOIN sync_object so ON so.id = d.sync_object_id
+         LEFT JOIN device_object so ON so.id = d.device_object_id
          WHERE d.kind = 'device_log' ORDER BY d.id";
     assert_eq!(at.rows(matched), ["4", "4"]);
     // With nothing after it, it is of no file.
@@ -725,7 +725,7 @@ fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
     let written = "SELECT (SELECT count(*) FROM device_log_read)
          + (SELECT count(*) FROM history_endpoint WHERE kind = 'device_log')
          + (SELECT count(*) FROM history_observation)
-         + (SELECT count(*) FROM sync_target WHERE last_read_at_ms IS NOT NULL
+         + (SELECT count(*) FROM device WHERE last_read_at_ms IS NOT NULL
             OR endpoint_id IS NOT NULL)";
     let log = format!(
         "{}{}{}",
@@ -736,7 +736,7 @@ fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
     let driver = RockboxDriver::default();
     for unread in ["setup = 'new'", "setup = 'ignored'", "read_plays = 0"] {
         let at = rig();
-        at.sql(format!("UPDATE sync_target SET {unread}"));
+        at.sql(format!("UPDATE device SET {unread}"));
         let read = DeviceLogRead {
             target: at.target,
             log: "playback.log",
@@ -847,7 +847,7 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
     ] {
         let at = rig();
         at.read(&line(T0 - HOUR, 240_000, KITES));
-        at.sql(format!("UPDATE sync_target SET {off}"));
+        at.sql(format!("UPDATE device SET {off}"));
         assert_eq!(at.plan(), 0, "{off}");
         assert_eq!(at.deliveries(), not(SyncDeviceNotSent::ScrobblingOff));
         assert_eq!(
@@ -879,7 +879,9 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
     }
     // Thirteen days, to the millisecond (checked on the derived start instant).
     let at = rig();
-    at.sql("DROP TRIGGER sync_object_ends_once; UPDATE sync_object SET written_at_ms = 1".into());
+    at.sql(
+        "DROP TRIGGER device_object_ends_once; UPDATE device_object SET written_at_ms = 1".into(),
+    );
     let edge = T0 - SEND_WITHIN_MS + 240_000;
     at.read_by(
         at.target,
@@ -902,11 +904,11 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
 fn the_settings_and_the_window_are_asked_again_when_a_play_is_sent() {
     for (change, why) in [
         (
-            "UPDATE sync_target SET scrobble_plays = 0",
+            "UPDATE device SET scrobble_plays = 0",
             "its player's scrobbling is off, or its clock was wrong",
         ),
         (
-            "UPDATE sync_target SET setup = 'forgotten', forgotten_at_ms = 1",
+            "UPDATE device SET setup = 'forgotten', forgotten_at_ms = 1",
             "its player's scrobbling is off, or its clock was wrong",
         ),
         ("", "its play is too old for Last.fm to take"),
@@ -1028,7 +1030,8 @@ fn a_play_sent_once_is_not_sent_again_at_a_second_that_has_gone_out_of_bounds() 
     ] {
         let at = rig();
         at.sql(
-            "DROP TRIGGER sync_object_ends_once; UPDATE sync_object SET written_at_ms = 1".into(),
+            "DROP TRIGGER device_object_ends_once; UPDATE device_object SET written_at_ms = 1"
+                .into(),
         );
         let ended = T0 - 6 * HOUR;
         let played = ended - 240_000;
@@ -1124,11 +1127,11 @@ fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_s
     at.read(&line(T0 - HOUR, 240_000, KITES));
     let art = Id::from_bytes([0xc0; 16]);
     at.sql(format!(
-        "INSERT INTO picture (id, public_id, content_hash, mime_type, size_bytes, rev)
+        "INSERT INTO image (id, public_id, content_hash, mime_type, size_bytes, rev)
          VALUES (1, X'{}', randomblob(32), 'image/jpeg', 9, 1);
          INSERT INTO entity (id, kind, public_uuid, rev)
          VALUES (90, 'release', X'90909090909090909090909090909090', 1);
-         INSERT INTO release (id, public_id, release_group_id, display_picture_id, rev)
+         INSERT INTO release (id, public_id, release_group_id, display_image_id, rev)
          SELECT 90, X'90909090909090909090909090909090', release_group_id, 1, 1
          FROM release LIMIT 1;
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
@@ -1238,7 +1241,7 @@ fn a_zone_set_later_dates_the_plays_again_and_a_correction_moves_one_by_its_inst
             .library
             .read(|connection| {
                 Ok(connection.query_row(
-                    "SELECT e.public_id, o.source_key FROM history_observation o
+                    "SELECT e.public_id, o.external_key FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      WHERE o.kind = 'device_log' ORDER BY o.id LIMIT 1",
                     [],
@@ -1344,7 +1347,7 @@ fn a_moved_files_corroborating_line_leaves_a_play_a_correction_holds() {
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT e.public_id, o.source_key, r.public_id, m.catalog_revision
+                "SELECT e.public_id, o.external_key, r.public_id, m.catalog_revision
                  FROM play_event_observation x
                  JOIN history_observation o ON o.id = x.observation_id
                  JOIN history_endpoint e ON e.id = o.endpoint_id
@@ -1517,7 +1520,7 @@ fn a_utc_target_dates_directly_and_changing_log_clock_reevaluates_dates_and_cloc
     // Player in America/New_York (UTC-5 in November). Its clock actually shows
     // New York local wall time (T0 - 5h), but log_clock starts as 'utc'.
     let at = rig();
-    at.sql("UPDATE sync_target SET log_clock = 'utc' WHERE id = 1".into());
+    at.sql("UPDATE device SET log_clock = 'utc' WHERE id = 1".into());
     let local_end = T0 - 6 * HOUR;
     at.library
         .history()
@@ -1553,7 +1556,7 @@ fn a_utc_target_dates_directly_and_changing_log_clock_reevaluates_dates_and_cloc
 
     // Flipping log_clock to 'local' and rebuilding re-dates the play +5h and
     // makes the stored clock reading agree, unlocking delivery.
-    at.sql("UPDATE sync_target SET log_clock = 'local' WHERE id = 1".into());
+    at.sql("UPDATE device SET log_clock = 'local' WHERE id = 1".into());
     at.library
         .history()
         .rebuild_history(request(), false, |_| String::new())
@@ -1575,7 +1578,7 @@ fn a_utc_target_dates_directly_and_changing_log_clock_reevaluates_dates_and_cloc
 #[test]
 fn forgotten_target_keeps_its_utc_clock_and_readding_creates_a_fresh_endpoint() {
     let at = rig();
-    at.sql("UPDATE sync_target SET log_clock = 'utc' WHERE id = 1".into());
+    at.sql("UPDATE device SET log_clock = 'utc' WHERE id = 1".into());
     let wall_end = T0 - 6 * HOUR;
     let log = format!(
         "{}{}",
@@ -1730,9 +1733,9 @@ fn single_overlapping_lifetime_matches_even_with_wrong_clock_and_redates_on_cloc
         .write(request(), |write| {
             write
                 .connection()
-                .execute("UPDATE sync_target SET log_clock = 'utc' WHERE id = 1", [])?;
+                .execute("UPDATE device SET log_clock = 'utc' WHERE id = 1", [])?;
             let endpoint: i64 = write.connection().query_row(
-                "SELECT endpoint_id FROM sync_target WHERE id = 1",
+                "SELECT endpoint_id FROM device WHERE id = 1",
                 [],
                 |row| row.get(0),
             )?;
@@ -1751,13 +1754,14 @@ fn single_overlapping_lifetime_matches_even_with_wrong_clock_and_redates_on_cloc
 #[test]
 fn baseline_archives_raw_bytes_including_partial_line_even_with_read_plays_off() {
     let at = rig();
-    at.sql("UPDATE sync_target SET read_plays = 0 WHERE id = 1".into());
+    at.sql("UPDATE device SET read_plays = 0 WHERE id = 1".into());
     // End epoch 1 and open epoch 2, baselining a pre-existing foreign log that
     // ends with an unterminated partial line.
     at.sql(format!(
-        "UPDATE sync_object SET ended_at_ms = {T0}, end_reason = 'epoch_ended' WHERE target_id = 1 AND ended_at_ms IS NULL;
-         UPDATE sync_target_epoch SET ended_at_ms = {T0} WHERE id = 1;
-         INSERT INTO sync_target_epoch (id, target_id, number, root_pid, started_at_ms, rev)
+        "UPDATE device_object SET ended_at_ms = {T0}, end_reason = 'epoch_ended'
+          WHERE device_id = 1 AND ended_at_ms IS NULL;
+         UPDATE device_epoch SET ended_at_ms = {T0} WHERE id = 1;
+         INSERT INTO device_epoch (id, device_id, number, root_uuid, started_at_ms, rev)
          VALUES (2, 1, 2, randomblob(16), {T0}, 2);"
     ));
     let foreign_whole = line(T0 - 2 * HOUR, 240_000, KITES);
@@ -1778,15 +1782,15 @@ fn baseline_archives_raw_bytes_including_partial_line_even_with_read_plays_off()
     // while read_plays is off.
     assert_eq!(at.rows("SELECT count(*) FROM history_observation"), ["0"]);
     assert_eq!(
-        at.rows("SELECT last_read_at_ms FROM sync_target WHERE id = 1"),
+        at.rows("SELECT last_read_at_ms FROM device WHERE id = 1"),
         ["-"]
     );
 
     // Enable read_plays and write Track 2 at KITES in epoch 2.
-    at.sql("UPDATE sync_target SET read_plays = 1 WHERE id = 1".into());
+    at.sql("UPDATE device SET read_plays = 1 WHERE id = 1".into());
     at.sql(format!(
-        "INSERT INTO sync_object
-           (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+        "INSERT INTO device_object
+           (device_id, epoch_id, track_id, source_item_id, source_revision_id,
             object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
          SELECT 1, 2, a.track_id, a.source_item_id, si.current_revision_id,
                 '{KITES}', zeroblob(32), 9, zeroblob(32), zeroblob(32), {}, 2
@@ -1995,7 +1999,7 @@ fn every_log_of_a_read_is_new_since_the_read_before_it() {
     assert_eq!(
         at.rows(
             "SELECT count(*) FROM history_observation
-             WHERE kind = 'device_log' AND sync_object_id IS NOT NULL"
+             WHERE kind = 'device_log' AND device_object_id IS NOT NULL"
         ),
         ["4"]
     );
