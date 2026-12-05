@@ -330,8 +330,8 @@ fn spotify_rows(write: &Write<'_>) -> Result<(i64, i64), Error> {
         Some(instance) => instance,
         None => {
             connection.execute(
-                "INSERT INTO source (public_id, kind, name, created_at_ms, rev)
-                 VALUES (?1, 'spotify', ?2, ?3, ?4)",
+                "INSERT INTO source (role, public_id, kind, name, created_at_ms, rev)
+                 VALUES ('items', ?1, 'spotify', ?2, ?3, ?4)",
                 (
                     write.new_id()?.as_bytes(),
                     SPOTIFY,

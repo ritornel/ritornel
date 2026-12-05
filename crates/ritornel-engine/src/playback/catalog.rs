@@ -516,7 +516,7 @@ impl LibraryStore {
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                  JOIN source src ON src.id = si.source_instance_id
-                 JOIN source lr ON lr.root_key = src.root_id
+                 JOIN source lr ON lr.id = src.root_id
                  JOIN server s ON s.id = lr.server_id
                  WHERE si.retired_at_ms IS NULL
                    AND si.item_kind = 'file'
@@ -652,7 +652,7 @@ impl LibraryStore {
                         si.provider_key
                  FROM server s
                  JOIN source lr ON lr.server_id = s.id AND lr.name = ?1
-                 JOIN source src ON src.root_id = lr.root_key
+                 JOIN source src ON src.root_id = lr.id
                  JOIN source_item si ON si.source_instance_id = src.id
                                     AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL

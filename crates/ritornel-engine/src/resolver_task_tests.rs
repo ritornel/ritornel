@@ -388,10 +388,9 @@ fn seed_disc_replies_for_invented(store: &crate::LibraryStore, pairs: usize) {
                 conn.execute(
                     "INSERT INTO sidecar
                        (source_instance_id, rel_path, size_bytes, mtime_ms, first_seen_at_ms, rev,
-                        sidecar_id, current, content_hash, content_zstd, observed_at_ms,
+                        current, content_hash, content_zstd, observed_at_ms,
                         content_rev)
                      VALUES (?1, ?2, ?3, 1000, 1000, ?4,
-                             (SELECT coalesce(max(sidecar_id), 0) + 1 FROM sidecar),
                              1, ?5, zstd_compress(?6), 1000, ?4)",
                     (
                         src,
@@ -572,7 +571,7 @@ fn invented_library_rebuilds_facts_from_payload_and_projects_edits() {
         .unwrap();
     assert!(orig_facts > 100);
 
-    // Astra A8: drop ALL `source_item_facts` and rebuild cleanly from durable `payload_json`.
+    // Rebuild the facts from the durable scan payloads.
     store
         .write(req("test.dropFacts"), |write| {
             write
@@ -923,6 +922,110 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
         !rig.library.needs_resolving().unwrap(),
         "catch_up_catalog must wake worker when versions are stale even with equal watermarks"
     );
+}
+
+#[test]
+fn catch_up_restores_replay_gain_from_scan_payloads() {
+    use lofty::prelude::{ItemKey, TagExt};
+    use lofty::tag::{Tag, TagType};
+    use ritornel_audio::gain::{GainTag, GainTags};
+
+    let mut rig = Rig::new();
+    rig.put("tagged.flac", "rg.flac");
+    rig.put("tagged.opus", "gain.opus");
+    let mut tags = Tag::new(TagType::VorbisComments);
+    tags.insert_text(ItemKey::R128TrackGain, "-2688".into());
+    tags.insert_text(ItemKey::R128AlbumGain, "-2304".into());
+    tags.save_to_path(rig.root().join("tagged.opus"), Default::default())
+        .unwrap();
+    rig.scan();
+    rig.library
+        .write(req("test.dropFacts"), |write| {
+            write
+                .connection()
+                .execute("DELETE FROM source_item_facts", [])?;
+            write.advance_catalog_revision();
+            Ok(String::new())
+        })
+        .unwrap();
+    assert_eq!(rig.library.replay_gain_unread().unwrap(), 2);
+    assert!(rig.library.catch_up_catalog().unwrap().projected);
+    assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
+    for (file, track, album, peak, header) in [
+        ("tagged.flac", -6.02, 20.0, Some(0.125), None),
+        ("tagged.opus", -5.5, -4.0, None, Some(-1536)),
+    ] {
+        let (tags, output_gain) = rig
+            .library
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT f.track_gain_db, f.track_peak, f.album_gain_db, f.album_peak,
+                        sr.opus_output_gain_q8 FROM source_item si
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                 JOIN source_item_facts f ON f.revision_id = sr.id WHERE si.provider_key = ?1",
+                    [file],
+                    |row| {
+                        Ok((
+                            ritornel_catalog::replay_gain::columns(row, 0)?,
+                            row.get::<_, Option<i16>>(4)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            tags,
+            GainTags {
+                track: GainTag {
+                    gain_db: Some(track),
+                    peak
+                },
+                album: GainTag {
+                    gain_db: Some(album),
+                    peak
+                },
+            }
+        );
+        assert_eq!(output_gain, header);
+    }
+}
+
+#[test]
+fn replay_gain_backfill_keeps_resolver_resident() {
+    let (rig, release, _) = two_album_rig();
+    rig.library
+        .write(req("test.clearGain"), |write| {
+            write
+                .connection()
+                .execute("UPDATE source_item_facts SET gain_read = 0", [])?;
+            write.mark_non_catalog();
+            write.changes_nothing_shown();
+            Ok(String::new())
+        })
+        .unwrap();
+    let facts_revs = "SELECT revision_id, rev FROM source_item_facts ORDER BY revision_id";
+    let before = rig.rows(facts_revs);
+    let rehydrates = rig.library.resident_rehydrate_count();
+    let before_read = rig.revision();
+    assert_eq!(rig.library.read_replay_gain().unwrap(), 2);
+    assert_eq!(
+        rig.library.write_revs_since(before_read),
+        (false, false, false)
+    );
+    assert_eq!(rig.rows(facts_revs), before);
+    assert!(
+        rig.library
+            .set_metadata_edit(
+                req("edit.next"),
+                Kind::Release,
+                release,
+                "album",
+                "New title",
+            )
+            .unwrap()
+            .projected
+    );
+    assert_eq!(rig.library.resident_rehydrate_count(), rehydrates);
 }
 
 #[test]

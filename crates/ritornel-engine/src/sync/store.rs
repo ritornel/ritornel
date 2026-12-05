@@ -265,7 +265,7 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
          JOIN source src ON src.id = si.source_instance_id
-         JOIN source lr ON lr.root_key = src.root_id AND lr.kind = 'master'
+         JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
          JOIN server s ON s.id = lr.server_id
          LEFT JOIN source_item_facts rg ON rg.revision_id = sr.id
          WHERE si.retired_at_ms IS NULL
@@ -1122,7 +1122,7 @@ impl LibraryStore {
                  JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
                  JOIN source src ON src.id = si.source_instance_id
-                 JOIN source lr ON lr.root_key = src.root_id AND lr.kind = 'master'
+                 JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
                  JOIN server s ON s.id = lr.server_id
                  WHERE asked.public_id = ?1
                    AND coalesce(sa.successor_id, a.track_id)

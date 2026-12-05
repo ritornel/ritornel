@@ -132,28 +132,37 @@ fn rows(db: &Connection, schema: &Connection, folded: bool) -> BTreeMap<String, 
 fn legacy_rows(table: &str) -> Option<&'static str> {
     Some(match table {
         "library_root" => {
-            "SELECT root_key AS rowid, root_key AS id, * FROM source
-             WHERE role = 'root'"
+            "SELECT old.id AS rowid, old.id, f.* FROM source f
+             LEFT JOIN original.library_root old USING (public_id) WHERE f.role = 'root'"
         }
         "picture_folder" => {
-            "SELECT picture_key AS rowid, picture_key AS id, * FROM source
-               WHERE role = 'pictures'"
+            "SELECT old.id AS rowid, old.id, f.* FROM source f
+             LEFT JOIN original.picture_folder old USING (public_id) WHERE f.role = 'pictures'"
         }
-        "source_instance" => "SELECT id AS rowid, * FROM source WHERE role = 'items'",
+        "source_instance" => {
+            "SELECT i.id AS rowid, old.id AS root_id, i.* FROM source i
+             LEFT JOIN source r ON i.root_id = r.id AND r.role = 'root'
+             LEFT JOIN original.library_root old ON old.public_id = r.public_id
+             WHERE i.role = 'items'"
+        }
+        "artist_picture" => {
+            "SELECT p.id AS rowid, old.id AS folder_id, p.* FROM artist_picture p
+             LEFT JOIN source f ON f.id = p.folder_id AND f.role = 'pictures'
+             LEFT JOIN original.picture_folder old ON old.public_id = f.public_id"
+        }
         "source_item_revision" => {
             "SELECT id AS rowid, *,
                 CAST(zstd_decompress(payload_zstd) AS TEXT) AS payload_json
                 FROM source_item_revision"
         }
         "sidecar" => {
-            "SELECT sidecar_id AS rowid, sidecar_id AS id,
-                CASE WHEN content_zstd IS NOT NULL THEN id END AS current_revision_id, *
-                FROM sidecar WHERE current"
+            "SELECT old.id AS rowid, old.id, s.id AS current_revision_id, s.* FROM sidecar s
+             LEFT JOIN original.sidecar old USING (source_instance_id, rel_path) WHERE s.current"
         }
         "sidecar_revision" => {
-            "SELECT id AS rowid, content_rev AS rev,
-                zstd_decompress(content_zstd) AS content, * FROM sidecar
-                WHERE content_zstd IS NOT NULL"
+            "SELECT s.id AS rowid, old.id AS sidecar_id, s.content_rev AS rev,
+                    zstd_decompress(s.content_zstd) AS content, s.* FROM sidecar s
+             LEFT JOIN original.sidecar old USING (source_instance_id, rel_path)"
         }
         "lookup_response" => {
             "SELECT id AS rowid, *,
@@ -220,8 +229,7 @@ fn schema(db: &Connection) -> Vec<String> {
              WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement', 'source',
                'library_root', 'picture_folder', 'source_instance', 'sidecar', 'sidecar_revision',
                'lookup_response', 'source_item_revision', 'source_item_facts',
-               'revision_replay_gain', 'asset_location', 'source_item', 'service_account',
-               'artist_picture')
+               'revision_replay_gain', 'asset_location')
              ORDER BY rowid",
         )
         .unwrap()
@@ -236,11 +244,18 @@ fn schema(db: &Connection) -> Vec<String> {
         if COLLAPSED.contains(&table.as_str()) {
             continue;
         }
+        let sql = sql.map(|sql| {
+            sql.replace("REFERENCES source_instance(id)", "REFERENCES source(id)")
+                .replace("REFERENCES picture_folder(id)", "REFERENCES source(id)")
+        });
         said.push(format!("{kind} {name}: {sql:?}"));
         if kind == "table" {
             said.extend(described("SELECT * FROM pragma_table_xinfo(?1)", &name));
             said.extend(described(
-                "SELECT * FROM pragma_foreign_key_list(?1)",
+                "SELECT id, seq, CASE \"table\" WHEN 'source_instance' THEN 'source'
+                   WHEN 'picture_folder' THEN 'source' ELSE \"table\" END,
+                        \"from\", \"to\", on_update, on_delete, match
+                 FROM pragma_foreign_key_list(?1)",
                 &name,
             ));
             said.extend(described("SELECT * FROM pragma_index_list(?1)", &name));
@@ -545,15 +560,24 @@ fn matches_in_place(schema: usize) {
     v01_library(&source, schema);
     let db = Connection::open(&source).unwrap();
     db.execute_batch(
-        "INSERT INTO picture_folder VALUES (1, randomblob(16), 1, 'main', 101, 2);
+        "INSERT INTO library_root VALUES
+           (2, randomblob(16), 1, 'cache', 'cache', 0, 0, 101, 2),
+           (3, randomblob(16), 1, 'more', 'master', 0, 0, 101, 2);
+         INSERT INTO source_instance VALUES (3, randomblob(16), 'folder', 'more', 3, 101, 2);
+         INSERT INTO picture_folder VALUES
+           (1, randomblob(16), 1, 'main', 101, 2),
+           (2, randomblob(16), 1, 'other', 101, 2),
+           (3, randomblob(16), 1, 'more', 101, 2);
          INSERT INTO revision_replay_gain VALUES (1, -2.75, 0.5, NULL, NULL, 2);
          INSERT INTO picture VALUES (19, randomblob(16), x'1829', 'image/png', 2, 3, 32, 2);
+         INSERT INTO artist_picture (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
+           SELECT id, 'portrait', 19, row_number() OVER (ORDER BY id), 'portrait.png', 'name', 2
+           FROM artist ORDER BY id LIMIT 3;
          INSERT INTO revision_picture VALUES (72, 1, 19, 4, 'folder_image', 'cover.png', NULL, 2);
          INSERT INTO sidecar VALUES (7, 1, 'disc/rip.log', NULL, 3, 6, NULL, 101, 7);
          INSERT INTO sidecar_revision VALUES (71, 7, zeroblob(32), x'fffe00', 103, 5);
          INSERT INTO sidecar_revision VALUES (84, 7, randomblob(32), x'ff0020', 110, 7);
          UPDATE sidecar SET current_revision_id = 84 WHERE id = 7;
-         INSERT INTO sidecar VALUES (9, 1, 'disc/empty.log', NULL, 0, 8, 9, 102, 7);
          INSERT INTO lookup_response VALUES
            (76, 'musicbrainz', 'disc', 'disc-1', '', 200, '  {  }  ', zeroblob(32), 4, 1);
          INSERT INTO source_item_revision
@@ -584,6 +608,9 @@ fn matches_in_place(schema: usize) {
            (2, 18, 21, 'new', 0, 0, 0, 2),
            (3, 10, 13, 'scrobble_text', 0, 0, 0, 3);",
         )
+        .unwrap();
+    imported
+        .execute("ATTACH DATABASE ?1 AS original", [source.to_str().unwrap()])
         .unwrap();
     ritornel_store::cold::register(&imported).unwrap();
     let mut expected = rows(&answer, &answer, false);
@@ -635,6 +662,21 @@ fn matches_in_place(schema: usize) {
             .unwrap()
     };
     assert_eq!(triggers(&imported), triggers(&fresh));
+}
+
+#[test]
+fn sidecar_without_current_revision_refuses_import() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, IN_PLACE.len());
+    Connection::open(&source)
+        .unwrap()
+        .execute(
+            "INSERT INTO sidecar VALUES (9, 1, 'disc/empty.log', NULL, 0, 8, 9, 102, 7)",
+            [],
+        )
+        .unwrap();
+    assert!(refusal(dir.path(), &source).contains("sidecar 9 has no current revision"));
 }
 
 /// A frozen migration edited, even in a comment, no longer matches the

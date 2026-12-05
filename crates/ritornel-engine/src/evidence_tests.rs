@@ -446,11 +446,11 @@ fn a_kept_sidecar_revision_is_not_replaced_by_its_id_or_its_bytes() {
     for sql in [
         "INSERT OR REPLACE INTO sidecar SELECT * FROM sidecar WHERE current = 0",
         "INSERT OR REPLACE INTO sidecar
-           SELECT id + 100, source_instance_id, rel_path, sidecar_id, current, content_hash,
+           SELECT id + 100, source_instance_id, rel_path, current, content_hash,
                   x'00', observed_at_ms, content_rev, size_bytes, mtime_ms, missing_since_ms,
                   first_seen_at_ms, rev FROM sidecar WHERE current = 0",
         "INSERT OR REPLACE INTO sidecar
-           SELECT id + 100, source_instance_id, 'other.log', sidecar_id, current, content_hash,
+           SELECT id + 100, source_instance_id, rel_path, 1, randomblob(32),
                   x'00', observed_at_ms, content_rev, size_bytes, mtime_ms, missing_since_ms,
                   first_seen_at_ms, rev FROM sidecar WHERE current = 0",
     ] {

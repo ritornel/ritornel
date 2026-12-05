@@ -99,7 +99,7 @@ pub enum RecordOp {
 
 const SOURCE_COLUMNS: &str = "src.id, src.public_id, src.name, src.kind,
     (SELECT s.public_id FROM source r JOIN server s ON s.id = r.server_id
-     WHERE r.root_key = src.root_id)";
+     WHERE r.id = src.root_id)";
 
 fn source(row: &rusqlite::Row<'_>, hub: Id) -> rusqlite::Result<Source> {
     Ok(Source {
@@ -296,14 +296,11 @@ impl<'a> Recorder<'a> {
                 revision
             }
         };
-        let opus = payload
-            .audio
-            .as_ref()
-            .is_some_and(|audio| audio.codec == "opus");
         crate::replay_gain::keep(
-            self.write,
+            &mut *connection.prepare_cached(crate::replay_gain::KEEP)?,
             revision,
-            ritornel_audio::gain::of_tags(&payload.tags, opus),
+            crate::replay_gain::from_payload(payload),
+            rev,
         )?;
         let was_missing: bool = connection
             .prepare_cached("SELECT missing_since_ms IS NOT NULL FROM source_item WHERE id = ?1")?
@@ -377,7 +374,7 @@ impl Catalog {
                 .query_row(
                     "SELECT src.public_id FROM source r
                      JOIN server s ON s.id = r.server_id
-                     JOIN source src ON src.root_id = r.root_key
+                     JOIN source src ON src.root_id = r.id
                      WHERE s.public_id = ?1 AND r.name = ?2",
                     (hub.as_bytes(), &name),
                     |row| row.get(0),
@@ -389,17 +386,22 @@ impl Catalog {
                 });
             }
             let root: i64 = connection.query_row(
-                "INSERT INTO source (root_key, public_id, server_id, name, kind, created_at_ms, rev)
-                 SELECT coalesce(max(root_key), 0) + 1, ?1,
-                        (SELECT id FROM server WHERE public_id = ?2), ?3, 'master', ?4, ?5
-                 FROM source RETURNING root_key",
-                (write.new_id()?.as_bytes(), hub.as_bytes(), &name, now_ms, rev),
+                "INSERT INTO source (role, public_id, server_id, name, kind, created_at_ms, rev)
+                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_id = ?2),
+                         ?3, 'master', ?4, ?5) RETURNING id",
+                (
+                    write.new_id()?.as_bytes(),
+                    hub.as_bytes(),
+                    &name,
+                    now_ms,
+                    rev,
+                ),
                 |row| row.get(0),
             )?;
             let public_id = write.new_id()?;
             connection.execute(
-                "INSERT INTO source (public_id, kind, name, root_id, created_at_ms, rev)
-                 VALUES (?1, 'folder', ?2, ?3, ?4, ?5)",
+                "INSERT INTO source (role, public_id, kind, name, root_id, created_at_ms, rev)
+                 VALUES ('items', ?1, 'folder', ?2, ?3, ?4, ?5)",
                 (public_id.as_bytes(), &name, root, now_ms, rev),
             )?;
             let added = Source {
@@ -458,9 +460,7 @@ impl Catalog {
                         END,
                         aa.audio_hash IS NULL
                           AND sr.scan_error_kind IN ('io', 'unavailable'),
-                        CASE WHEN EXISTS (SELECT 1 FROM revision_picture p
-                          WHERE p.revision_id = sr.id AND p.source_kind = 'folder_image') THEN
-                          zstd_decompress(sr.payload_zstd) END
+                        zstd_decompress(sr.payload_zstd)
                  FROM source_item si
                  LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
@@ -693,11 +693,11 @@ impl Catalog {
                         // A returning version uses its original evidence ID.
                         connection
                             .prepare_cached(
-                                "UPDATE sidecar SET current = 0
+                                "UPDATE sidecar SET current = 0, rev = ?4
                              WHERE source_instance_id = ?1 AND rel_path = ?2 AND current = 1
-                               AND content_hash IS NOT ?3",
+                               AND content_hash <> ?3",
                             )?
-                            .execute((source, path, hash.as_bytes()))?;
+                            .execute((source, path, hash.as_bytes(), rev))?;
                         let seen = connection
                             .prepare_cached(
                                 "UPDATE sidecar SET current = 1, size_bytes = ?4, mtime_ms = ?5,
@@ -718,10 +718,8 @@ impl Catalog {
                                     "INSERT INTO sidecar
                                    (source_instance_id, rel_path, content_hash, content_zstd,
                                     size_bytes, mtime_ms, observed_at_ms, content_rev, rev, current,
-                                    sidecar_id, first_seen_at_ms)
+                                    first_seen_at_ms)
                                  SELECT ?1, ?2, ?3, zstd_compress(?4), ?5, ?6, ?7, ?8, ?8, 1,
-                                    coalesce(min(sidecar_id), (SELECT coalesce(max(sidecar_id), 0)
-                                                               + 1 FROM sidecar)),
                                     coalesce(min(first_seen_at_ms), ?7)
                                  FROM sidecar WHERE source_instance_id = ?1 AND rel_path = ?2",
                                 )?

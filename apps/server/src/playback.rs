@@ -671,8 +671,8 @@ mod tests {
             let lib = rusqlite::Connection::open(&library_path).unwrap();
             ritornel_store::cold::register(&lib).unwrap();
             lib.execute(
-                "INSERT INTO source (root_key, public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES (1, ?1, (SELECT id FROM server WHERE public_id = ?2),
+                "INSERT INTO source (role, public_id, server_id, name, kind, created_at_ms, rev)
+                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_id = ?2),
                          'music', 'master', 0, 1)",
                 (
                     Id::from_bytes([0x21; 16]).as_bytes(),
@@ -681,8 +681,8 @@ mod tests {
             )
             .unwrap();
             lib.execute(
-                "INSERT INTO source (public_id, kind, name, root_id, created_at_ms, rev)
-                 VALUES (?1, 'folder', 'music', 1, 0, 1)",
+                "INSERT INTO source (role, public_id, kind, name, root_id, created_at_ms, rev)
+                 VALUES ('items', ?1, 'folder', 'music', 1, 0, 1)",
                 [Id::from_bytes([0x22; 16]).as_bytes()],
             )
             .unwrap();

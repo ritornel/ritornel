@@ -594,7 +594,7 @@ impl Rows {
         // The root and its source are added by `seed` before any write
         // here, as `sources.add` adds them.
         let instance: i64 = connection.query_row(
-            "SELECT src.id FROM source src JOIN source lr ON lr.root_key = src.root_id
+            "SELECT src.id FROM source src JOIN source lr ON lr.id = src.root_id
              WHERE lr.name = ?1",
             [ROOT_NAME],
             |row| row.get(0),

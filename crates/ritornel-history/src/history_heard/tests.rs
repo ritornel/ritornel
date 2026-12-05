@@ -149,16 +149,16 @@ impl Rig {
                     Some(source) => source,
                     None => {
                         c.execute(
-                            "INSERT INTO source (root_key, public_id, server_id, name, kind,
+                            "INSERT INTO source (role, public_id, server_id, name, kind,
                                                  created_at_ms, rev)
-                             VALUES (1, ?1, (SELECT id FROM server LIMIT 1),
+                             VALUES ('root', ?1, (SELECT id FROM server LIMIT 1),
                                      'music', 'master', 0, ?2)",
                             (new()?, rev),
                         )?;
                         c.execute(
-                            "INSERT INTO source (public_id, kind, name, root_id,
+                            "INSERT INTO source (role, public_id, kind, name, root_id,
                                                     created_at_ms, rev)
-                             VALUES (?1, 'folder', 'music', 1, 0, ?2)",
+                             VALUES ('items', ?1, 'folder', 'music', 1, 0, ?2)",
                             (new()?, rev),
                         )?;
                         c.last_insert_rowid()

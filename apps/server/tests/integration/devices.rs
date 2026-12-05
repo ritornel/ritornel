@@ -5570,12 +5570,13 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
                 rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
                 "INSERT INTO source
-                   (picture_key, kind, public_id, server_id, name, created_at_ms, rev)
-                 VALUES (1, 'pictures', X'11111111111111111111111111111111',
+                   (role, kind, public_id, server_id, name, created_at_ms, rev)
+                 VALUES ('pictures', 'pictures', X'11111111111111111111111111111111',
                          (SELECT min(id) FROM server), 'artists', 1, 1)",
                 [],
             )
             .unwrap();
+            let folder = db.last_insert_rowid();
             db.execute(
                 "INSERT INTO picture (id, public_id, content_hash, mime_type, width, height, size_bytes, rev)
                  VALUES (900, ?1, randomblob(32), 'image/jpeg', 16, 16, 100, 1)",
@@ -5584,14 +5585,14 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             .unwrap();
             db.execute(
                 "INSERT INTO artist_picture (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
-                 SELECT id, 'portrait', 900, 1, 'moss/portrait.jpg', 'name', 1
+                 SELECT id, 'portrait', 900, ?1, 'moss/portrait.jpg', 'name', 1
                  FROM artist
                  WHERE display_name = 'Moss Arcade'
                    AND NOT EXISTS (
                      SELECT 1 FROM entity_successor s
                      WHERE s.entity_id = artist.id AND s.kind = 'artist'
                    )",
-                [],
+                [folder],
             )
             .unwrap();
             let raw: [u8; 16] = db

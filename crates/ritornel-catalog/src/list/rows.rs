@@ -512,7 +512,7 @@ fn for_each_formats(
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
          JOIN source src ON src.id = si.source_instance_id
-         JOIN source lr ON lr.root_key = src.root_id
+         JOIN source lr ON lr.id = src.root_id
          JOIN server srv ON srv.id = lr.server_id
          WHERE si.retired_at_ms IS NULL
            AND si.missing_since_ms IS NULL

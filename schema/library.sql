@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  ea0a03b064dc2eccb3277d2b6a038005d393861dcd491cfe9f39534ca328eb51
+--   0001_initial  e65411810d06c903805dc591a30884daca82597d46544e453c65698599061d3d
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -79,23 +79,17 @@ CREATE TABLE source (
   kind              TEXT NOT NULL,
   name              TEXT NOT NULL,
   server_id         INTEGER REFERENCES server(id),
-  root_id           INTEGER UNIQUE REFERENCES source(root_key),
+  root_id           INTEGER UNIQUE REFERENCES source(id),
   manage_tags       INTEGER NOT NULL DEFAULT 0 CHECK (manage_tags IN (0, 1)),
   manage_layout     INTEGER NOT NULL DEFAULT 0 CHECK (manage_layout IN (0, 1)),
   created_at_ms     INTEGER NOT NULL,
   rev               INTEGER NOT NULL,
-  -- Roots, picture folders and providers each have their own public and local IDs.
-  root_key          INTEGER UNIQUE,
-  picture_key       INTEGER UNIQUE,
-  role              TEXT AS (CASE WHEN root_key IS NOT NULL THEN 'root'
-                                  WHEN picture_key IS NOT NULL THEN 'pictures' ELSE 'items' END),
-  item_key          INTEGER AS (CASE WHEN role = 'items' THEN id END) UNIQUE,
+  role              TEXT NOT NULL,
   UNIQUE (role, public_id),
   UNIQUE (role, server_id, name),
-  CHECK (root_key IS NULL OR picture_key IS NULL),
+  CHECK (role = CASE WHEN kind IN ('master', 'cache') THEN 'root'
+                     WHEN kind = 'pictures' THEN 'pictures' ELSE 'items' END),
   CHECK ((role = 'items') = (server_id IS NULL)),
-  CHECK (role <> 'root' OR kind IN ('master', 'cache')),
-  CHECK (role <> 'pictures' OR kind = 'pictures'),
   CHECK ((role = 'items' AND kind = 'folder') = (root_id IS NOT NULL)),
   CHECK ((role = 'root' AND kind = 'master') OR (manage_tags = 0 AND manage_layout = 0))
 ) STRICT;
@@ -105,7 +99,7 @@ CREATE TABLE artist_picture (
   artist_id         INTEGER NOT NULL REFERENCES artist(id),
   kind              TEXT NOT NULL CHECK (kind IN ('portrait')),   -- the square picture for the circle and the banner
   picture_id        INTEGER NOT NULL REFERENCES picture(id),
-  folder_id         INTEGER NOT NULL REFERENCES source(picture_key),
+  folder_id         INTEGER NOT NULL REFERENCES source(id),
   path              TEXT NOT NULL,                                -- relative to the folder, such as '<mbid>/portrait.deezer.0a1b2c.jpg'
   matched_by        TEXT NOT NULL CHECK (matched_by IN ('mbid', 'name')),   -- the artist's MusicBrainz ID, or their name where they have none
   source            TEXT,                                         -- who supplied it, as the manifest says: 'theaudiodb', 'deezer', 'owner'
@@ -119,7 +113,7 @@ CREATE INDEX artist_picture_picture ON artist_picture (picture_id);
 CREATE TABLE source_item (
   id                    INTEGER PRIMARY KEY,
   public_id             BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  source_instance_id    INTEGER NOT NULL REFERENCES source(item_key),   -- for a file, the folder, which names the root
+  source_instance_id    INTEGER NOT NULL REFERENCES source(id),   -- for a file, the folder, which names the root
   item_kind             TEXT NOT NULL,                              -- 'file' and 'scrobble_subject' in M1; later 'device_object'
   provider_key          TEXT NOT NULL,                              -- for a file, the path relative to the root; re-keyed when the file moves
   current_revision_id   INTEGER,                                    -- one of this item's own revisions, by the composite key below
@@ -271,7 +265,7 @@ CREATE TABLE service_account (
   account_name        TEXT NOT NULL,                                          -- as the service spells it; untrusted display text
   listener_id         INTEGER NOT NULL REFERENCES listener(id),               -- whose plays and loves these are
   endpoint_id         INTEGER NOT NULL UNIQUE REFERENCES history_endpoint(id),   -- of kind 'service': the account's plays are its observations
-  source_instance_id  INTEGER NOT NULL UNIQUE REFERENCES source(item_key),    -- of the service's kind: what a play was of is one of its items
+  source_instance_id  INTEGER NOT NULL UNIQUE REFERENCES source(id),    -- of the service's kind: what a play was of is one of its items
   created_at_ms       INTEGER NOT NULL,
   rev                 INTEGER NOT NULL,
   UNIQUE (service, account_name COLLATE NOCASE)
@@ -706,30 +700,25 @@ CREATE INDEX play_event_album_listed ON play_event_album (listener_id, counted, 
 
 CREATE TABLE sidecar (
   id                 INTEGER PRIMARY KEY, -- the evidence revision ID
-  source_instance_id INTEGER NOT NULL REFERENCES source(item_key),
+  source_instance_id INTEGER NOT NULL REFERENCES source(id),
   rel_path           TEXT NOT NULL,
-  sidecar_id         INTEGER NOT NULL, -- stable across revisions of this path
   current            INTEGER NOT NULL CHECK (current IN (0, 1)),
-  content_hash       BLOB CHECK (length(content_hash) = 32),
-  content_zstd       BLOB,
-  observed_at_ms     INTEGER,
-  content_rev        INTEGER,
+  content_hash       BLOB NOT NULL CHECK (length(content_hash) = 32),
+  content_zstd       BLOB NOT NULL,
+  observed_at_ms     INTEGER NOT NULL,
+  content_rev        INTEGER NOT NULL,
   size_bytes         INTEGER NOT NULL,
   mtime_ms           INTEGER NOT NULL,
   missing_since_ms   INTEGER,
   first_seen_at_ms   INTEGER NOT NULL,
   rev                INTEGER NOT NULL,
-  UNIQUE (sidecar_id, content_hash),
-  UNIQUE (source_instance_id, rel_path, content_hash),
-  CHECK ((content_zstd IS NULL) = (content_hash IS NULL)
-     AND (content_zstd IS NULL) = (observed_at_ms IS NULL)
-     AND (content_zstd IS NULL) = (content_rev IS NULL))
+  UNIQUE (source_instance_id, rel_path, content_hash)
 ) STRICT;
 
 CREATE UNIQUE INDEX sidecar_current_path ON sidecar (source_instance_id, rel_path) WHERE current = 1;
 
 CREATE TRIGGER sidecar_content_no_update
-BEFORE UPDATE OF id, source_instance_id, rel_path, sidecar_id, content_hash, content_zstd,
+BEFORE UPDATE OF id, source_instance_id, rel_path, content_hash, content_zstd,
                  observed_at_ms, content_rev, first_seen_at_ms ON sidecar
 BEGIN
   SELECT RAISE(ABORT, 'sidecar evidence is immutable');
@@ -744,12 +733,9 @@ END;
 CREATE TRIGGER sidecar_no_replace
 BEFORE INSERT ON sidecar
 WHEN EXISTS (SELECT 1 FROM sidecar WHERE id = NEW.id)
-  OR EXISTS (SELECT 1 FROM sidecar WHERE sidecar_id = NEW.sidecar_id
-             AND (source_instance_id <> NEW.source_instance_id OR rel_path <> NEW.rel_path
-                  OR content_hash = NEW.content_hash))
   OR EXISTS (SELECT 1 FROM sidecar
              WHERE source_instance_id = NEW.source_instance_id AND rel_path = NEW.rel_path
-               AND (sidecar_id <> NEW.sidecar_id OR first_seen_at_ms <> NEW.first_seen_at_ms
+               AND (content_hash = NEW.content_hash OR first_seen_at_ms <> NEW.first_seen_at_ms
                     OR (current AND NEW.current)))
 BEGIN
   SELECT RAISE(ABORT, 'sidecar evidence is immutable');

@@ -547,12 +547,22 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         )?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_, _>>()?;
+    copy_sources(transaction)?;
     let mut copied = Vec::new();
     for (table, kind, without_rowid) in tables {
         match table.as_str() {
             table if library_history::TABLES.contains(&table) => {}
             "placement" => copy_placements(transaction)?,
-            "source" => copy_sources(transaction)?,
+            "source" => {} // Already copied so artist pictures can find their folders.
+            "artist_picture" => transaction.execute_batch(
+                "INSERT INTO main.artist_picture
+                   (id, artist_id, kind, picture_id, folder_id, path, matched_by,
+                    source, chosen_by, rev)
+                 SELECT p.id, p.artist_id, p.kind, p.picture_id, f.id, p.path, p.matched_by,
+                        p.source, p.chosen_by, p.rev
+                 FROM v01.artist_picture p JOIN v01.picture_folder old ON old.id = p.folder_id
+                 JOIN main.source f ON f.role = 'pictures' AND f.public_id = old.public_id",
+            )?,
             "sidecar" => copy_sidecars(transaction)?,
             "source_item_revision" => copy_revisions(transaction)?,
             "source_item_facts" => copy_facts(transaction)?,
@@ -605,64 +615,82 @@ fn copy_unchanged(
 
 fn copy_sources(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(
-        "INSERT INTO main.source (id, public_id, kind, name, root_id, created_at_ms, rev)
-         SELECT id, public_id, kind, name, root_id, created_at_ms, rev FROM v01.source_instance;
-         INSERT INTO main.source
-           (root_key, public_id, server_id, name, kind, manage_tags, manage_layout,
+        "INSERT INTO main.source
+           (id, role, public_id, server_id, name, kind, manage_tags, manage_layout,
             created_at_ms, rev)
-         SELECT id, public_id, server_id, name, kind, manage_tags, manage_layout, created_at_ms, rev
+         SELECT (SELECT coalesce(max(id), 0) FROM v01.source_instance)
+                  + row_number() OVER (ORDER BY id),
+                'root', public_id, server_id, name, kind, manage_tags, manage_layout,
+                created_at_ms, rev
          FROM v01.library_root;
-         INSERT INTO main.source (picture_key, public_id, server_id, name, kind, created_at_ms, rev)
-         SELECT id, public_id, server_id, name, 'pictures', created_at_ms, rev
-         FROM v01.picture_folder;",
+         INSERT INTO main.source (id, role, public_id, kind, name, root_id, created_at_ms, rev)
+         SELECT i.id, 'items', i.public_id, i.kind, i.name, r.id, i.created_at_ms, i.rev
+         FROM v01.source_instance i LEFT JOIN v01.library_root old ON old.id = i.root_id
+         LEFT JOIN main.source r ON r.role = 'root' AND r.public_id = old.public_id;
+         INSERT INTO main.source (role, public_id, server_id, name, kind, created_at_ms, rev)
+         SELECT 'pictures', public_id, server_id, name, 'pictures', created_at_ms, rev
+         FROM v01.picture_folder ORDER BY id;",
     )?;
     Ok(())
 }
 
 fn copy_sidecars(tx: &Transaction<'_>) -> Result<(), Error> {
-    // Keep past evidence IDs too: receipts can still name them. A path with
-    // no current revision gets a metadata-only row after all evidence IDs.
+    if let Some(id) = tx
+        .query_row(
+            "SELECT s.id FROM v01.sidecar s WHERE NOT EXISTS
+               (SELECT 1 FROM v01.sidecar_revision r
+                WHERE r.id = s.current_revision_id AND r.sidecar_id = s.id) LIMIT 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Err(refused(format!("sidecar {id} has no current revision")));
+    }
     tx.execute_batch(
         "INSERT INTO main.sidecar
-           (id, source_instance_id, rel_path, sidecar_id, current, content_hash, content_zstd,
+           (id, source_instance_id, rel_path, current, content_hash, content_zstd,
             observed_at_ms, content_rev, size_bytes, mtime_ms, missing_since_ms,
             first_seen_at_ms, rev)
-         SELECT r.id, s.source_instance_id, s.rel_path, s.id, r.id IS s.current_revision_id,
+         SELECT r.id, s.source_instance_id, s.rel_path, r.id IS s.current_revision_id,
                 r.content_hash, zstd_compress(r.content), r.observed_at_ms, r.rev,
                 s.size_bytes, s.mtime_ms, s.missing_since_ms, s.first_seen_at_ms, s.rev
-         FROM v01.sidecar_revision r JOIN v01.sidecar s ON s.id = r.sidecar_id;
-         INSERT INTO main.sidecar
-           (source_instance_id, rel_path, sidecar_id, current, size_bytes, mtime_ms,
-            missing_since_ms, first_seen_at_ms, rev)
-         SELECT source_instance_id, rel_path, id, 1, size_bytes, mtime_ms, missing_since_ms,
-                first_seen_at_ms, rev FROM v01.sidecar WHERE current_revision_id IS NULL;",
+         FROM v01.sidecar_revision r JOIN v01.sidecar s ON s.id = r.sidecar_id;",
     )?;
     Ok(())
 }
 
 fn copy_revisions(tx: &Transaction<'_>) -> Result<(), Error> {
-    let mut read = tx.prepare("SELECT id, payload_json FROM v01.source_item_revision")?;
+    let mut read = tx.prepare(
+        "SELECT id, source_item_id, revision_no, payload_hash, payload_json, audio_asset_id,
+                observed_at_ms, rev FROM v01.source_item_revision",
+    )?;
     let mut insert = tx.prepare(
         "INSERT INTO main.source_item_revision
            (id, source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
             observed_at_ms, rev, container, scan_error_kind, scan_error_message,
             opus_output_gain_q8)
-         SELECT id, source_item_id, revision_no, payload_hash, zstd_compress(payload_json),
-                audio_asset_id, observed_at_ms, rev, ?2, ?3, ?4, ?5
-         FROM v01.source_item_revision WHERE id = ?1",
+         VALUES (?1, ?2, ?3, ?4, zstd_compress(?5), ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
     let mut rows = read.query([])?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let json: serde_json::Value = serde_json::from_slice(
-            row.get_ref(1)?
-                .as_bytes()
-                .map_err(|_| refused("invalid source item payload type"))?,
-        )
-        .map_err(|err| refused(format!("invalid source item revision {id}: {err}")))?;
+        let payload = row
+            .get_ref(4)?
+            .as_str()
+            .map_err(|_| refused("invalid source item payload type"))?;
+        let json: serde_json::Value = serde_json::from_str(payload)
+            .map_err(|err| refused(format!("invalid source item revision {id}: {err}")))?;
         let text = |path| json.pointer(path).and_then(serde_json::Value::as_str);
         insert.execute((
             id,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+            payload,
+            row.get::<_, Option<i64>>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(7)?,
             text("/container"),
             text("/error/kind"),
             text("/error/message"),

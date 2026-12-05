@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use ritornel_audio::gain::GainTags;
 use ritornel_domain::key::{
     ArtistIdKey, AudioAssetKey, CreditKey, EntityKey, ImageKey, RecordingKey, ReleaseGroupKey,
     ReleaseKey, SourceItemKey, TrackKey,
@@ -55,6 +56,7 @@ type AppearanceShown = (
 pub struct FactsUpsert {
     pub revision_id: i64,
     pub claims_json: String,
+    pub(super) gain: Option<GainTags>,
     pub has_mbid: bool,
     pub has_original_date_year: bool,
 }
@@ -77,6 +79,7 @@ pub fn facts_upsert(revision_id: i64, claims: &[Claim]) -> Result<FactsUpsert, E
         .any(|c| !c.identifier && c.name == "original_date" && has_year_prefix(&c.value));
     Ok(FactsUpsert {
         revision_id,
+        gain: None,
         claims_json: serde_json::to_string(claims)?,
         has_mbid,
         has_original_date_year,
@@ -94,21 +97,21 @@ struct LegacyInventedPayload {
     tags: BTreeMap<String, String>,
 }
 
-fn extract_claims_from_payload(
+fn extract_from_payload(
     payload_json: &str,
     duration_ms: Option<i64>,
-) -> Result<Vec<Claim>, Error> {
-    if payload_json.trim() == "{}" {
-        return Ok(Vec::new());
-    }
+) -> Result<(Vec<Claim>, GainTags), Error> {
     match serde_json::from_str::<Payload>(payload_json) {
-        Ok(payload) => Ok(extract(&payload)),
+        Ok(payload) => Ok((
+            extract(&payload),
+            crate::replay_gain::from_payload(&payload),
+        )),
         Err(err) => {
             if let Ok(legacy) = serde_json::from_str::<LegacyInventedPayload>(payload_json)
                 && legacy.invented
             {
                 if legacy.path.is_empty() && legacy.tags.is_empty() {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), GainTags::default()));
                 }
                 let tags = legacy
                     .tags
@@ -145,7 +148,7 @@ fn extract_claims_from_payload(
                         source: Source::FileTags,
                     });
                 }
-                return Ok(claims);
+                return Ok((claims, crate::replay_gain::from_payload(&payload)));
             }
             Err(err.into())
         }
@@ -180,7 +183,7 @@ pub fn claims_for_revision(connection: &Connection, revision_id: i64) -> Result<
             Some((_, saved)) => Ok(serde_json::from_str(&saved)?),
             None => Ok(Vec::new()),
         },
-        Some((json, duration_ms)) => extract_claims_from_payload(&json, duration_ms),
+        Some((json, duration_ms)) => Ok(extract_from_payload(&json, duration_ms)?.0),
         None => Ok(Vec::new()),
     }
 }
@@ -378,15 +381,19 @@ fn load_items(
                     Facts::from_claims(&claims)
                 } else {
                     let json: String = payload_stmt.query_row([rev_id], |r| r.get(0))?;
-                    let claims = if json.trim() == "{}" {
-                        match &cached {
+                    let (claims, gain) = if json.trim() == "{}" {
+                        let claims = match &cached {
                             Some((_, saved)) => serde_json::from_str(saved)?,
                             None => Vec::new(),
-                        }
+                        };
+                        (claims, None)
                     } else {
-                        extract_claims_from_payload(&json, duration_ms)?
+                        let (claims, gain) = extract_from_payload(&json, duration_ms)?;
+                        (claims, Some(gain))
                     };
-                    pending_facts.push(facts_upsert(rev_id, &claims)?);
+                    let mut upsert = facts_upsert(rev_id, &claims)?;
+                    upsert.gain = gain;
+                    pending_facts.push(upsert);
                     Facts::from_claims(&claims)
                 }
             }

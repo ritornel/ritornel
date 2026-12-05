@@ -89,14 +89,14 @@ pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (
             let (connection, rev) = (write.connection(), write.rev());
             let new = || write.new_id().map(|id| id.as_bytes().to_vec());
             connection.execute(
-                "INSERT INTO source (root_key, public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES (1, ?1, (SELECT id FROM server WHERE public_id = ?2),
+                "INSERT INTO source (role, public_id, server_id, name, kind, created_at_ms, rev)
+                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_id = ?2),
                          'music', 'master', 0, ?3)",
                 (new()?, server.as_bytes(), rev),
             )?;
             connection.execute(
-                "INSERT INTO source (public_id, kind, name, root_id, created_at_ms, rev)
-                 VALUES (?1, 'folder', 'music', 1, 0, ?2)",
+                "INSERT INTO source (role, public_id, kind, name, root_id, created_at_ms, rev)
+                 VALUES ('items', ?1, 'folder', 'music', 1, 0, ?2)",
                 (new()?, rev),
             )?;
             let source = connection.last_insert_rowid();

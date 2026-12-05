@@ -410,7 +410,7 @@ fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, E
         connection,
         "SELECT s.source_instance_id, s.rel_path, s.id, zstd_decompress(s.content_zstd)
                  FROM sidecar s
-                 WHERE s.current = 1 AND s.missing_since_ms IS NULL AND s.content_zstd IS NOT NULL
+                 WHERE s.current = 1 AND s.missing_since_ms IS NULL
                  ORDER BY s.source_instance_id, s.rel_path",
         |r| {
             Ok((
