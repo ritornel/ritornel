@@ -2477,6 +2477,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-diff"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "ritornel-migrate",
+ "ritornel-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+ "url",
+]
+
+[[package]]
 name = "ritornel-domain"
 version = "0.1.0"
 dependencies = [
