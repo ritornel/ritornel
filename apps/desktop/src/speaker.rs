@@ -784,7 +784,6 @@ impl Speaker {
                         div()
                             .id("picker-rows")
                             .role(gpui::Role::ListBox)
-                            .aria_label("Playback outputs")
                             .flex()
                             .flex_col()
                             .gap(px(2.))

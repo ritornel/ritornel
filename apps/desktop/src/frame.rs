@@ -261,97 +261,92 @@ pub(crate) fn title_bar(
         .into_iter()
         .filter(|tab| offered || *tab != Tab::Devices || *tab == lit)
         .map(tab);
-    ritornel_ui::tab_group(
-        1,
-        div()
-            .id("title-bar")
-            .role(A11yRole::Navigation)
-            .aria_label("Main navigation")
-            // On Windows the area answers the system's hit test as the caption.
-            .window_control_area(WindowControlArea::Drag)
-            // On a Mac a press here moves the window, as a title bar's does.
-            .when(platform::CHROME.app_moves_window, |bar| {
-                bar.on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
-                    if event.click_count == 2 {
-                        window.titlebar_double_click();
-                    } else {
-                        window.start_window_move();
-                    }
-                })
+    div()
+        .id("title-bar")
+        .role(A11yRole::Navigation)
+        .aria_label("Main navigation")
+        // On Windows the area answers the system's hit test as the caption.
+        .window_control_area(WindowControlArea::Drag)
+        // On a Mac a press here moves the window, as a title bar's does.
+        .when(platform::CHROME.app_moves_window, |bar| {
+            bar.on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    window.titlebar_double_click();
+                } else {
+                    window.start_window_move();
+                }
             })
-            .h(px(TITLE_BAR))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .pl(px(platform::CHROME.padding.0))
-            .pr(px(platform::CHROME.padding.1))
-            .text_size(px(13.5))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(14.))
-                    // Room for the system's own window buttons.
-                    .when_some(platform::CHROME.system_buttons, |left, width| {
-                        left.child(div().w(px(width)).h(px(14.)).mr(px(4.)))
-                    })
-                    // With no menu bar, the app's menus are a button away.
-                    .when(!platform::CHROME.menu_bar, |left| left.child(menu_button()))
-                    .child(
-                        div()
-                            .id("back")
-                            .w(px(24.))
-                            .h(px(28.))
-                            .mx(px(-6.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme::dim())
-                            .role(A11yRole::Button)
-                            .aria_label("Back")
-                            .when(!can_go_back, |back| back.opacity(theme::DISABLED))
-                            .when(can_go_back, |back| {
-                                back.keyboard_focus(theme::focus_ring())
-                                    .hover(theme::hovered)
-                                    .active(theme::pressed)
-                            })
-                            // The press must not start a window drag.
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .on_click(on_back)
-                            .child(icon("back", 16., theme::dim())),
-                    )
-                    .child(
-                        div()
-                            .id("nav-tabs")
-                            .role(A11yRole::TabList)
-                            .flex()
-                            .gap(px(2.))
-                            .children(tabs),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.))
-                    .text_size(px(12.5))
-                    .text_color(theme::dim())
-                    .whitespace_nowrap()
-                    .child(connection(server, unconnected)),
-            )
-            .child(search)
-            .when(platform::CHROME.app_buttons, |bar| {
-                bar.child(caption_buttons())
-            }),
-    )
+        })
+        .h(px(TITLE_BAR))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .pl(px(platform::CHROME.padding.0))
+        .pr(px(platform::CHROME.padding.1))
+        .text_size(px(13.5))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(14.))
+                // Room for the system's own window buttons.
+                .when_some(platform::CHROME.system_buttons, |left, width| {
+                    left.child(div().w(px(width)).h(px(14.)).mr(px(4.)))
+                })
+                // With no menu bar, the app's menus are a button away.
+                .when(!platform::CHROME.menu_bar, |left| left.child(menu_button()))
+                .child(
+                    div()
+                        .id("back")
+                        .w(px(24.))
+                        .h(px(28.))
+                        .mx(px(-6.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme::dim())
+                        .role(A11yRole::Button)
+                        .aria_label("Back")
+                        .when(!can_go_back, |back| back.opacity(theme::DISABLED))
+                        .when(can_go_back, |back| {
+                            back.keyboard_focus(theme::focus_ring())
+                                .hover(theme::hovered)
+                                .active(theme::pressed)
+                        })
+                        // The press must not start a window drag.
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(on_back)
+                        .child(icon("back", 16., theme::dim())),
+                )
+                .child(
+                    div()
+                        .id("nav-tabs")
+                        .role(A11yRole::TabList)
+                        .flex()
+                        .gap(px(2.))
+                        .children(tabs),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(6.))
+                .text_size(px(12.5))
+                .text_color(theme::dim())
+                .whitespace_nowrap()
+                .child(connection(server, unconnected)),
+        )
+        .child(search)
+        .when(platform::CHROME.app_buttons, |bar| {
+            bar.child(caption_buttons())
+        })
 }
 
 /// The connection's mark: green while connected, an amber ring while the

@@ -278,11 +278,10 @@ impl Render for ScrubBar {
                 theme::focus_ring(),
                 move |change, _, cx| {
                     seek_player.update(cx, |p, cx| {
-                        let Some(state) = p.state.as_ref() else {
-                            return;
-                        };
-                        let (Some(entry), Some(dur)) =
-                            (state.entry_id, state.duration_ms.filter(|&d| d > 0))
+                        let Some((entry, dur)) = p
+                            .state
+                            .as_ref()
+                            .and_then(|s| Some((s.entry_id?, s.duration_ms.filter(|&d| d > 0)?)))
                         else {
                             return;
                         };

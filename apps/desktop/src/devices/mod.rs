@@ -1975,7 +1975,6 @@ impl Render for DevicesPage {
                     div()
                         .id("device-column")
                         .role(A11yRole::ListBox)
-                        .aria_label("Devices")
                         .debug_selector(|| "device-column".into())
                         .absolute()
                         .left(px(gutter - 10.))

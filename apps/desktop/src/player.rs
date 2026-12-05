@@ -1474,20 +1474,6 @@ impl Player {
         self.rated.version
     }
 
-    /// A click on star `star` of `recording`, whose stars the server last
-    /// said were `said`: that many, or none when it has exactly that many.
-    pub(crate) fn click_star(
-        &mut self,
-        recording: Id,
-        said: Option<u32>,
-        row_revision: Option<u64>,
-        star: u32,
-        cx: &mut Context<Self>,
-    ) {
-        let own = self.own(recording, said, row_revision);
-        self.rate(recording, clicked(star, own), cx);
-    }
-
     /// Handles a star interaction from [`crate::marks::stars`]. Pointer clicks
     /// toggle; keyboard/AccessKit slider changes resolve idempotently against
     /// the recording's live rating so repeated steps never toggle off.
@@ -1500,19 +1486,16 @@ impl Player {
         action: crate::marks::StarAction,
         cx: &mut Context<Self>,
     ) {
+        let own = self.own(recording, said, row_revision);
         match action {
             crate::marks::StarAction::Click(star) => {
-                self.click_star(recording, said, row_revision, star, cx);
+                self.rate(recording, clicked(star, own), cx);
             }
             crate::marks::StarAction::Adjust(change) => {
-                let own = self.own(recording, said, row_revision);
                 let shown = stars_of(own, loved);
                 let next = change.apply(f64::from(shown), 0.0..=5.).round() as u32;
-                if next == shown && !(next == 0 && own.is_some()) {
-                    return;
-                }
                 let target = (next > 0).then_some(next * 20);
-                if target != own {
+                if (next != shown || next == 0) && target != own {
                     self.rate(recording, target, cx);
                 }
             }

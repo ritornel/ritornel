@@ -643,14 +643,6 @@ impl UpNextCard {
                 let player = self.player.clone();
                 move |_, cx| player.update(cx, |p, cx| p.jump(id, cx))
             })
-            .on_key_down(cx.listener(move |card, event: &gpui::KeyDownEvent, _, cx| {
-                let keys = &event.keystroke;
-                if !keys.modifiers.modified() && matches!(keys.key.as_str(), "delete" | "backspace")
-                {
-                    card.player.update(cx, |p, cx| p.remove(id, cx));
-                    cx.stop_propagation();
-                }
-            }))
             .hover(theme::hovered)
             .when(menu > 0., |row| row.bg(crate::menu::fill(menu)))
             .when_some(line, |row, line| row.shadow(line))

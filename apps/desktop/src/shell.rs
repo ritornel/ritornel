@@ -341,50 +341,39 @@ impl Render for MainWindow {
         crate::covers::flush_dropped(window, cx);
         let full = gpui::StyleRefinement::default().size_full();
         let focus = self.shell.read(cx).focus.clone();
-        let (back, up_next, find, lean, click, key) = (
-            self.shell.clone(),
-            self.shell.clone(),
-            self.shell.clone(),
-            self.shell.clone(),
-            self.shell.clone(),
-            self.shell.clone(),
-        );
         div()
             .id("shell")
             .track_focus(&focus)
             .key_context("Ritornel")
-            .on_action(move |_: &Back, window, cx| {
-                back.update(cx, |s, cx| s.back(window, cx));
-            })
+            .on_action(window.listener_for(&self.shell, |s, _: &Back, w, cx| s.back(w, cx)))
             // Disabled while Lean back is open or closing.
-            .on_action(move |_: &crate::frame::ToggleUpNext, _, cx| {
-                up_next.update(cx, |s, cx| {
+            .on_action(window.listener_for(
+                &self.shell,
+                |s, _: &crate::frame::ToggleUpNext, _, cx| {
                     if s.lean.is_none() {
                         s.toggle_card(None, cx);
                     }
-                });
-            })
-            .on_action(move |_: &crate::frame::Find, window, cx| {
-                find.update(cx, |s, cx| {
+                },
+            ))
+            .on_action(
+                window.listener_for(&self.shell, |s, _: &crate::frame::Find, w, cx| {
                     s.places.update(cx, |p, cx| p.close_picker(cx));
                     s.close_lean(cx);
-                    s.search.update(cx, |search, cx| search.find(window, cx));
-                });
-            })
-            .on_action(move |_: &crate::frame::LeanBack, window, cx| {
-                lean.update(cx, |s, cx| {
+                    s.search.update(cx, |search, cx| search.find(w, cx));
+                }),
+            )
+            .on_action(
+                window.listener_for(&self.shell, |s, _: &crate::frame::LeanBack, w, cx| {
                     s.places.update(cx, |p, cx| p.close_picker(cx));
-                    s.toggle_lean(window, cx);
-                });
-            })
+                    s.toggle_lean(w, cx);
+                }),
+            )
             .relative()
             .size_full()
-            .capture_any_mouse_down(move |_, window, cx| {
-                click.update(cx, |s, cx| s.clear_button_focus(window, cx));
-            })
-            .on_key_down(move |event, window, cx| {
-                key.update(cx, |s, cx| s.window_key(event, window, cx));
-            })
+            .capture_any_mouse_down(
+                window.listener_for(&self.shell, |s, _, w, cx| s.clear_button_focus(w, cx)),
+            )
+            .on_key_down(window.listener_for(&self.shell, Shell::window_key))
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
     }
@@ -575,17 +564,17 @@ impl Shell {
         let root = self.root_focus(cx);
         let at_root = window.focused(cx).is_none_or(|f| f == root);
         if self.lean.is_none() {
+            let scroll = |s: &Entity<ritornel_ui::ScrollState>, cx: &mut Context<Self>| {
+                s.update(cx, |s, cx| s.scroll_key(keys, cx))
+            };
             let handled = match self.pages.current() {
                 Page::Devices(d) => d.update(cx, |d, cx| d.key(keys, cx)),
                 Page::Library if at_root => self.wall.update(cx, |w, cx| w.key(event, window, cx)),
-                _ if at_root => match self.pages.current() {
-                    Page::Album { album, .. } => Some(&album.read(cx).scroll),
-                    Page::Artist { artist, .. } => Some(&artist.read(cx).scroll),
-                    Page::History(history) => Some(&history.read(cx).scroll),
-                    _ => None,
+                Page::Album { album, .. } if at_root => scroll(&album.read(cx).scroll.clone(), cx),
+                Page::Artist { artist, .. } if at_root => {
+                    scroll(&artist.read(cx).scroll.clone(), cx)
                 }
-                .cloned()
-                .is_some_and(|s| s.update(cx, |s, cx| s.scroll_key(keys, cx))),
+                Page::History(history) if at_root => scroll(&history.read(cx).scroll.clone(), cx),
                 _ => false,
             };
             if handled {
@@ -2322,11 +2311,6 @@ impl Render for Shell {
             .read(cx)
             .shown()
             .map(|notice| crate::bar::toast(notice, width, still, window));
-        ritornel_ui::set_modal(
-            self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone()),
-            window,
-            cx,
-        );
 
         div()
             // A two-finger swipe to the right is Back (`swipe.rs`).
@@ -2371,10 +2355,7 @@ impl Render for Shell {
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
                         on_tab,
                     ))
-                    .child(ritornel_ui::tab_group(
-                        2,
-                        div().flex_1().min_h_0().child(content),
-                    ))
+                    .child(div().flex_1().min_h_0().child(content))
                     .child(self.bar.clone()),
             )
             // A picture on its way goes under Up next's card, as the banner's
