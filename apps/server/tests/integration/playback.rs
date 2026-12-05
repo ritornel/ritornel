@@ -889,6 +889,16 @@ async fn songs(client: &Client) -> Vec<SongRow> {
         .collect()
 }
 
+/// At normal speed this track stays playing past the test deadline.
+async fn scan_long_track(scratch: &Scratch, client: &mut Client) -> SongRow {
+    let folder = scratch.0.join("music");
+    std::fs::create_dir_all(&folder).unwrap();
+    let seconds = u32::try_from(WAIT.as_secs()).unwrap() + 1;
+    super::tone::write_aiff(&folder.join("tone.aiff"), "Tone", "1", 440.0, seconds);
+    scanned(client, &folder.canonicalize().unwrap()).await;
+    songs(client).await.remove(0)
+}
+
 async fn server_with_playback(scratch: &Scratch, playback: PlaybackRun) -> (Server, Client) {
     let run = Run {
         playback,
@@ -944,17 +954,15 @@ async fn stalled_audio_open_does_not_block_reads_or_library_writes_and_cancels_o
         let (server, mut client) = server_with_playback(
             &scratch,
             PlaybackRun {
-                output: Some(Output::Null { speed: 100 }),
+                output: Some(Output::Null { speed: 1 }),
                 opener: Some(opener),
                 ..PlaybackRun::default()
             },
         )
         .await;
-        let folder = album(&scratch);
-        scanned(&mut client, &folder).await;
-        let tracks = songs(&client).await;
-        let recording = tracks[0].recording_id;
-        let appearance = tracks[0].appearance_id;
+        let track = scan_long_track(&scratch, &mut client).await;
+        let recording = track.recording_id;
+        let appearance = track.appearance_id;
 
         // Open a second in-memory client so we can issue concurrent calls while
         // the first client's `playback.play` is stalled inside the audio opener.
@@ -1083,22 +1091,20 @@ async fn open_timeout_reports_unreachable_and_recovers_on_resume() {
         let (server, mut client) = server_with_playback(
             &scratch,
             PlaybackRun {
-                output: Some(Output::Null { speed: 100 }),
+                output: Some(Output::Null { speed: 1 }),
                 opener: Some(opener),
                 ..PlaybackRun::default()
             },
         )
         .await;
-        let folder = album(&scratch);
-        scanned(&mut client, &folder).await;
-        let tracks = songs(&client).await;
+        let track = scan_long_track(&scratch, &mut client).await;
 
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
                 player: None,
                 idempotency_key: key(),
                 source: PlaySource::Tracks {
-                    ids: vec![tracks[0].appearance_id],
+                    ids: vec![track.appearance_id],
                 },
                 start: None,
                 context: None,
@@ -1228,15 +1234,13 @@ async fn replayed_stop_does_not_cancel_newer_stalled_audio_open() {
         let (server, mut client) = server_with_playback(
             &scratch,
             PlaybackRun {
-                output: Some(Output::Null { speed: 100 }),
+                output: Some(Output::Null { speed: 1 }),
                 opener: Some(opener),
                 ..PlaybackRun::default()
             },
         )
         .await;
-        let folder = album(&scratch);
-        scanned(&mut client, &folder).await;
-        let tracks = songs(&client).await;
+        let track = scan_long_track(&scratch, &mut client).await;
 
         let (out2, in2) = server.connect_in_memory(TokenRole::Owner);
         let other = Client::over_memory(out2, in2);
@@ -1264,7 +1268,7 @@ async fn replayed_stop_does_not_cancel_newer_stalled_audio_open() {
 
         // Start playback whose audio open waits on `gate`.
         let arrived = entered.notified();
-        let appearance = tracks[0].appearance_id;
+        let appearance = track.appearance_id;
         let play_task = tokio::spawn(async move {
             client
                 .call::<PlaybackPlay>(&PlaybackPlayParams {
