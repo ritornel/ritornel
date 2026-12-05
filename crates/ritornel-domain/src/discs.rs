@@ -246,25 +246,6 @@ struct Folder {
     years: BTreeSet<i64>,
 }
 
-/// Sibling-folder grouping key `(parent_folder, norm_album, norm_album_artist)`
-/// shared between disc inference and Graph B dirty-cluster indexing.
-pub(crate) fn sibling_key(
-    folder: &str,
-    album: &str,
-    facts: &crate::Facts,
-) -> (String, String, String) {
-    let parent = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
-    (
-        parent.to_owned(),
-        normalize(album),
-        facts
-            .album_artist_text()
-            .as_deref()
-            .map(normalize)
-            .unwrap_or_default(),
-    )
-}
-
 fn folder_discs(library: &mut Library, policy: &Policy) {
     // Sibling folders of one album by one album artist.
     type Key = (String, String, String);
@@ -277,7 +258,19 @@ fn folder_discs(library: &mut Library, policy: &Policy) {
     {
         let facts = &item.facts;
         let Some(album) = &facts.album else { continue };
-        let key = sibling_key(&item.folder, album, facts);
+        let parent = item
+            .folder
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent);
+        let key = (
+            parent.to_owned(),
+            normalize(album),
+            facts
+                .album_artist_text()
+                .as_deref()
+                .map(normalize)
+                .unwrap_or_default(),
+        );
         let folder = albums
             .entry(key)
             .or_default()

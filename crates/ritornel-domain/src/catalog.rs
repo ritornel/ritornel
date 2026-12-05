@@ -48,7 +48,7 @@ pub(crate) const VARIOUS: &str = "Various Artists";
 pub(crate) const UNKNOWN: &str = "Unknown Artist";
 
 /// Sorted space-delimited words of a normalized name, shared between artist
-/// sort-name matching and Graph B artist closure.
+/// sort-name matching and dirty-cluster artist closure.
 pub(crate) fn sorted_words(key: &str) -> Vec<String> {
     let mut words: Vec<String> = key.split(' ').map(str::to_owned).collect();
     words.sort();
@@ -114,7 +114,7 @@ pub(crate) struct ArtistMention {
     pub(crate) on_track: bool,
 }
 
-/// Context supplied when resolving a Graph B dirty-cluster subset of a library.
+/// Context supplied when resolving a dirty-cluster subset of a library.
 #[derive(Debug)]
 pub(crate) struct SubsetContext<'a> {
     pub(crate) external_aliases: &'a [crate::resolve::TimedAlias],

@@ -251,7 +251,16 @@ fn row<T: Copy>(reference: Ref<T>, ids: &[T]) -> Ref<T> {
     }
 }
 
-// Every scoped row must match the reference exactly, including scores and evidence.
+fn placements(r: &Resolution) -> Vec<crate::library::ItemOut> {
+    let mut items = r.items.clone();
+    for d in items.iter_mut().filter_map(|i| i.decision.as_mut()) {
+        d.evidence.candidates.clear();
+        d.runner_up_gap = None;
+    }
+    items
+}
+
+// Every scoped row must match the reference exactly, including scores and placement evidence.
 // A full result may omit a row that was retired; its source must be in the dirty scope.
 // Every live row omitted from a scoped pass must already have its full value.
 fn assert_parity(base: &Resolution, full: &Resolution, scoped: &Resolution, scope: &DirtyScope) {
@@ -269,11 +278,15 @@ fn assert_parity(base: &Resolution, full: &Resolution, scoped: &Resolution, scop
             );
         }
     }
-    assert_eq!(
-        scope.items,
-        scoped.items.iter().map(|it| it.item).collect::<Vec<_>>()
-    );
-    rows(&base.items, &full.items, &scoped.items);
+    if scope.full {
+        assert!(scope.items.is_empty());
+    } else {
+        assert_eq!(
+            scope.items,
+            scoped.items.iter().map(|it| it.item).collect::<Vec<_>>()
+        );
+    }
+    rows(&placements(base), &placements(full), &placements(scoped));
     rows(&base.artists, &full.artists, &scoped.artists);
     rows(&base.credits, &full.credits, &scoped.credits);
     rows(&base.recordings, &full.recordings, &scoped.recordings);
@@ -295,9 +308,8 @@ fn assert_parity(base: &Resolution, full: &Resolution, scoped: &Resolution, scop
     }
 }
 
-#[test]
-fn dirty_cluster_isolates_compilations_and_matches_full_resolve_on_artists() {
-    let mut db = SimDb::new(vec![
+fn compilations() -> SimDb {
+    SimDb::new(vec![
         item(1, "r/a1", "Alpha", "Solen", "First", Some("Solen"), 1),
         item(2, "r/a1", "Beta", "Solen", "First", Some("Solen"), 2),
         item(3, "r/a2", "Gamma", "SOLEN", "Second", Some("SOLEN"), 1),
@@ -306,22 +318,21 @@ fn dirty_cluster_isolates_compilations_and_matches_full_resolve_on_artists() {
         item(6, "r/va1", "Two", "Artist Y", "Comp One", None, 2),
         item(7, "r/va2", "Three", "Artist Z", "Comp Two", None, 1),
         item(8, "r/va2", "Four", "Artist W", "Comp Two", None, 2),
-    ]);
+    ])
+}
+
+#[test]
+fn external_artist_spelling_matches_full_resolve() {
+    let mut db = compilations();
     let policy = Policy::current();
-    let (mut index, init_res) = ClusterIndex::build(&db.library, &policy);
-    db.apply(&init_res);
-    index.rebuild_coupling(&db.library, &policy);
+    let index = seeded(&mut db, &policy);
 
     db.library.items[0].facts.artist = vec!["SOLEN".to_owned()];
     db.library.items[0].facts.album_artist = vec!["SOLEN".to_owned()];
     db.library.items[1].facts.artist = vec!["SOLEN".to_owned()];
     db.library.items[1].facts.album_artist = vec!["SOLEN".to_owned()];
     let seeds = vec![SourceItemKey::from_raw(1), SourceItemKey::from_raw(2)];
-    let extra = index.reindex_items(&db.library, &policy, &seeds);
-    let mut all_seeds = seeds;
-    all_seeds.extend(extra);
-
-    let cluster = index.resolve_dirty(&db.library, &policy, &all_seeds, &[], false);
+    let cluster = index.resolve_dirty(&db.library, &policy, &seeds, &[], false);
     assert!(
         !cluster.scope.full,
         "must stay incremental, not full rebuild"
@@ -349,16 +360,13 @@ fn dirty_cluster_isolates_compilations_and_matches_full_resolve_on_artists() {
         "external artist spelling counts must match full rebuild"
     );
     assert_eq!(inc_solen.name, "SOLEN");
+}
 
-    db.apply(&cluster.resolution);
-    index.apply_committed(
-        &db.library,
-        &policy,
-        &cluster.scope,
-        cluster.commit_state,
-        &[],
-    );
-
+#[test]
+fn compilation_edit_stays_on_its_release() {
+    let mut db = compilations();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
     let comp1_rel = db
         .library
         .appearances
@@ -413,14 +421,11 @@ fn dirty_cluster_handles_album_move_without_dropping_old_neighbors() {
         item(6, "r/a5", "Zeta", "Fourth", "Alb5", Some("Fourth"), 1),
     ]);
     let policy = Policy::current();
-    let (mut index, init_res) = ClusterIndex::build(&db.library, &policy);
-    db.apply(&init_res);
-    index.rebuild_coupling(&db.library, &policy);
+    let index = seeded(&mut db, &policy);
 
     db.library.items[1].facts.album = Some("Alb2".to_owned());
     db.library.items[1].folder = "r/a2".to_owned();
-    let mut seeds = vec![SourceItemKey::from_raw(2)];
-    seeds.extend(index.reindex_items(&db.library, &policy, &seeds));
+    let seeds = [SourceItemKey::from_raw(2)];
 
     let cluster = index.resolve_dirty(&db.library, &policy, &seeds, &[], false);
     assert!(!cluster.scope.full);
@@ -507,7 +512,11 @@ fn dirty_cluster_preserves_external_learned_aliases() {
         binding.penalties.unwrap().artist.to_bits(),
         0.0f64.to_bits()
     );
-    let sim = index.slice_for_simulation(&db.library, &policy, &ids[..1], &[], &[], |_| {});
+    let (sim, ()) = index
+        .try_simulate(&db.library, &policy, &ids[..1], &[], &[], |_| {
+            Ok::<_, ()>(())
+        })
+        .unwrap();
     assert_eq!(sim.scope.items, ids);
     assert_eq!(sim.after.items, full.items[2..4]);
 }
@@ -559,7 +568,7 @@ fn title_candidates_score_the_album_after_disc_inference() {
 }
 
 #[test]
-fn reindex_retains_alias_and_core_neighbors_after_retag() {
+fn retag_retains_old_title_neighbors() {
     let mut db = padded(vec![
         item(1, "r/x", "Old Name", "Solo", "Solo A", Some("Solo"), 1),
         item(2, "r/y", "Alias Name", "Other", "Solo B", Some("Other"), 1),
@@ -577,18 +586,14 @@ fn reindex_retains_alias_and_core_neighbors_after_retag() {
         .aliases
         .push((Kind::Recording, "old name".into(), "alias name".into()));
     let policy = Policy::current();
-    let mut index = seeded(&mut db, &policy);
+    for item in &mut db.library.items[..3] {
+        item.facts.artist = vec!["Solo".into()];
+    }
+    let index = seeded(&mut db, &policy);
     let ids = [1, 2, 3].map(SourceItemKey::from_raw);
-    let recs: HashSet<_> = db.library.items[..3]
-        .iter()
-        .map(|i| i.current.unwrap().recording)
-        .collect();
-    assert_eq!(recs.len(), 3);
     db.library.items[0].facts.title = Some("Unrelated".to_owned());
-    assert_eq!(
-        index.reindex_items(&db.library, &policy, &ids[..1]),
-        ids[1..]
-    );
+    let out = index.resolve_dirty(&db.library, &policy, &ids[..1], &[], false);
+    assert_eq!(out.scope.items, ids);
 }
 
 fn padded(items: Vec<Item>) -> SimDb {
@@ -629,7 +634,12 @@ fn check_edit(
         .filter(|i| seeds.contains(&i.id))
         .cloned()
         .collect();
-    let sim = index.slice_for_simulation(&db.library, &policy, seeds, &probes, &[], &edit);
+    let (sim, ()) = index
+        .try_simulate(&db.library, &policy, seeds, &probes, &[], |l| {
+            edit(l);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
     let after = crate::resolve(&after_db.library, &policy);
     let after_rows = after_db.clone().apply(&after);
     assert_parity(
@@ -650,9 +660,7 @@ fn check_edit(
         crate::values::preview_between(&db.library, &after_db.library, &touched, &policy)
     );
     db.library = after_db.library;
-    let mut dirty = seeds.to_vec();
-    dirty.extend(index.reindex_items(&db.library, &policy, seeds));
-    let result = index.resolve_dirty(&db.library, &policy, &dirty, &[], false);
+    let result = index.resolve_dirty(&db.library, &policy, seeds, &[], false);
     assert_eq!(result.scope.full, sim.scope.full);
     let scoped_rows = db.apply(&result.resolution);
     assert_parity(&before_rows, &after_rows, &scoped_rows, &result.scope);
@@ -719,7 +727,7 @@ fn successive_curation_edits_match_every_projected_row_and_decision() {
 }
 
 #[test]
-fn diagnostic_only_title_peers_survive_a_single_file_retag() {
+fn distant_title_candidates_only_affect_full_diagnostics() {
     let mut db = padded(vec![
         item(1, "a", "Loop", "One", "Day", Some("One"), 1),
         item(2, "b", "Loop", "Unrelated", "Night", Some("Unrelated"), 1),
@@ -743,11 +751,10 @@ fn diagnostic_only_title_peers_survive_a_single_file_retag() {
             .facts
             .title = Some("Spiral".into());
     });
-    assert_eq!(scope.items, ids);
+    assert_eq!(scope.items, ids[..1]);
 }
 
-#[test]
-fn artist_credit_sort_and_merge_share_display_without_joining_album_scopes() {
+fn artist_credits() -> SimDb {
     let mut db = padded(vec![
         item(1, "a", "Silver", "Fern Vale", "A", Some("Fern Vale"), 1),
         item(2, "b", "Green", "Vale Fern", "B", Some("Vale Fern"), 1),
@@ -760,6 +767,12 @@ fn artist_credit_sort_and_merge_share_display_without_joining_album_scopes() {
     facts.artist_sort = Some("Vale Fern".into());
     // One track credits two artists; the album still credits the first artist.
     db.library.items[3].facts.artist = vec!["Pool".into(), "Fern Vale".into()];
+    db
+}
+
+#[test]
+fn artist_sort_shares_display_across_album_scopes() {
+    let mut db = artist_credits();
     let mut index = seeded(&mut db, &Policy::current());
     let ids = [1, 2, 3, 4].map(SourceItemKey::from_raw);
     let first = crate::resolve(&db.library, &Policy::current());
@@ -783,6 +796,13 @@ fn artist_credit_sort_and_merge_share_display_without_joining_album_scopes() {
         f.artist = vec!["Fern VALE".into()];
     });
     assert_eq!(scope.items, &ids[2..3]);
+}
+
+#[test]
+fn artist_merge_preserves_other_album_scopes() {
+    let mut db = artist_credits();
+    let mut index = seeded(&mut db, &Policy::current());
+    let ids = [1, 2, 3, 4].map(SourceItemKey::from_raw);
     let artist_row = |key: &str| {
         db.library
             .artist_keys
@@ -854,16 +874,13 @@ fn inserted_scan_fact_preserves_external_artist_order() {
         item(2, "b", "Twill", "SLATE", "Loft", Some("SLATE"), 1),
     ]);
     let policy = Policy::current();
-    let mut index = seeded(&mut db, &policy);
+    let index = seeded(&mut db, &policy);
     let before = db.clone().apply(&crate::resolve(&db.library, &policy));
     let mut new = item(3, "c", "Hem", "slate", "Weft", Some("slate"), 1);
     new.first_seen_ms = 0;
     let id = new.id;
     db.library.items.insert(0, new);
-    index.refresh_positions(&db.library);
-    let mut seeds = vec![id];
-    seeds.extend(index.reindex_items(&db.library, &policy, &[id]));
-    let scoped = index.resolve_dirty(&db.library, &policy, &seeds, &[], false);
+    let scoped = index.resolve_dirty(&db.library, &policy, &[id], &[], false);
     assert_eq!(scoped.scope.items, [id]);
     let full = crate::resolve(&db.library, &policy);
     let slate = scoped
@@ -909,4 +926,553 @@ fn renamed_mbid_credit_that_reassigns_an_external_artist_requires_a_full_pass() 
             .iter()
             .any(|k| k.kind == ArtistKeyKind::Name && k.value == "fern")
     );
+}
+
+fn pair() -> SimDb {
+    padded(vec![
+        item(1, "a", "Wake", "Moss", "Day", Some("Moss"), 1),
+        item(2, "b", "Glow", "Fern", "Night", Some("Fern"), 1),
+    ])
+}
+
+fn release_of(db: &SimDb, pos: usize) -> ReleaseKey {
+    let app = db.library.items[pos].current.unwrap().appearance.unwrap();
+    db.library.appearances[&app].1.unwrap()
+}
+
+#[test]
+fn common_intro_keeps_unrelated_albums_separate() {
+    let mut items = Vec::new();
+    for album in 0..200 {
+        let name = format!("Collection {album}");
+        let artist = char::from_u32(0x4e00 + album).unwrap().to_string();
+        for track in 1..=10 {
+            let id = i64::from(album) * 10 + track;
+            let title = if track == 1 {
+                "Intro".into()
+            } else {
+                format!("Song {id}")
+            };
+            items.push(item(
+                id,
+                "Music",
+                &title,
+                &artist,
+                &name,
+                Some(&artist),
+                track,
+            ));
+        }
+    }
+    let mut db = SimDb::new(items);
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    db.library.items[0].facts.title = Some("Prelude".into());
+    let pass = index.resolve_dirty(&db.library, &policy, &[db.library.items[0].id], &[], false);
+    assert_eq!(
+        pass.scope.items,
+        (1..=10).map(SourceItemKey::from_raw).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn held_disc_title_can_match_a_stripped_disc_title() {
+    let mut db = padded(vec![
+        item(1, "a", "Wave", "Moss", "Foo Disc 1 (CD 2)", Some("X"), 1),
+        item(2, "b", "Wave", "Moss", "Foo Disc 1", Some("Y"), 1),
+    ]);
+    db.library.items[1].held.push("album");
+    db.library.items[1].facts.duration_ms = Some(198_000);
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let ids = [1, 2].map(SourceItemKey::from_raw);
+    let pass = index.resolve_dirty(&db.library, &policy, &ids[..1], &[], false);
+    assert_eq!(pass.scope.items, ids);
+    let full = crate::resolve(&db.library, &policy);
+    assert_eq!(pass.resolution.items, full.items[..2]);
+    assert!(full.items[1].decision.as_ref().unwrap().needs_review);
+}
+
+#[test]
+fn shared_identifiers_keep_discounted_title_candidates() {
+    for acoustid in [false, true] {
+        let mut db = pair();
+        for item in &mut db.library.items[..2] {
+            item.facts.title = Some("Tide".into());
+            let ids = if acoustid {
+                &mut item.facts.acoustids
+            } else {
+                &mut item.facts.isrcs
+            };
+            ids.push("shared".into());
+        }
+        let policy = Policy::current();
+        let index = seeded(&mut db, &policy);
+        let ids = [1, 2].map(SourceItemKey::from_raw);
+        let pass = index.resolve_dirty(&db.library, &policy, &ids[..1], &[], false);
+        assert_eq!(pass.scope.items, ids);
+        let full = crate::resolve(&db.library, &policy);
+        assert_eq!(pass.resolution.items, full.items[..2]);
+        let candidate = &full.items[1].decision.as_ref().unwrap().evidence.candidates[0];
+        assert!(candidate.penalties.unwrap().shared_identifier);
+        assert!(candidate.distance < policy.review_below);
+        assert!(candidate.distance * 2.0 > policy.bind_max + policy.min_gap);
+    }
+}
+
+#[test]
+fn rolled_back_edit_keeps_committed_title_neighbors() {
+    let mut db = pair();
+    db.library.items[1].facts.title = Some("Wake".into());
+    db.library.items[1].facts.artist = vec!["Moss".into()];
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let ids = [1, 2].map(SourceItemKey::from_raw);
+    let old = db.library.items[0].facts.title.replace("Discarded".into());
+    let pending = index.resolve_dirty(&db.library, &policy, &ids[..1], &[], false);
+    assert_eq!(pending.scope.items, ids);
+    db.library.items[0].facts.title = old;
+    db.library.items[1].facts.duration_ms = Some(205_000);
+    let next = index.resolve_dirty(&db.library, &policy, &ids[1..], &[], false);
+    assert_eq!(next.scope.items, ids);
+    assert_eq!(
+        next.resolution.items,
+        crate::resolve(&db.library, &policy).items[..2]
+    );
+}
+
+#[test]
+fn joins_connect_through_empty_release_rows_and_shared_album_ids() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let left = release_of(&db, 0);
+    let right = release_of(&db, 1);
+    let mid = ReleaseKey::from_raw(90_000);
+    let ids = [1, 2].map(SourceItemKey::from_raw);
+    for release_sets in [vec![vec![left, mid, right]], vec![vec![left], vec![right]]] {
+        db.library.answer_joins = release_sets
+            .into_iter()
+            .map(|releases| crate::library::Join {
+                album: "group-id".into(),
+                releases,
+                groups: vec![],
+            })
+            .collect();
+        let pass = index.resolve_dirty(&db.library, &policy, &ids[..1], &[], false);
+        assert_eq!(pass.scope.items, ids);
+        assert_eq!(
+            pass.resolution.items,
+            crate::resolve(&db.library, &policy).items[..2]
+        );
+    }
+}
+
+#[test]
+fn recording_merge_crosses_an_empty_intermediate_row() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let left = db.library.items[0].current.unwrap().recording;
+    let right = db.library.items[1].current.unwrap().recording;
+    let mid = RecordingKey::from_raw(90_000);
+    db.library
+        .recording_merges
+        .extend([(left, mid), (mid, right)]);
+    let pass = index.resolve_dirty(
+        &db.library,
+        &policy,
+        &[],
+        &[(Kind::Recording, left.into())],
+        false,
+    );
+    assert_eq!(pass.scope.items, [1, 2].map(SourceItemKey::from_raw));
+    assert!(pass.scope.entities.contains(&(Kind::Recording, mid.into())));
+}
+
+#[test]
+fn release_merge_connects_both_groups_from_the_new_owner() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let source = release_of(&db, 0);
+    let target = ReleaseKey::from_raw(90_000);
+    let group = db.library.releases[&release_of(&db, 1)].group;
+    db.library.releases.insert(
+        target,
+        ExistingRelease {
+            group,
+            chosen_group: None,
+        },
+    );
+    db.library.release_merges.insert(source, target);
+    let pass = index.resolve_dirty(
+        &db.library,
+        &policy,
+        &[],
+        &[(Kind::ReleaseGroup, group.into())],
+        false,
+    );
+    assert_eq!(pass.scope.items, [1, 2].map(SourceItemKey::from_raw));
+    assert_eq!(
+        pass.resolution.items,
+        crate::resolve(&db.library, &policy).items[..2]
+    );
+}
+
+#[test]
+fn group_edit_reaches_remembered_members_of_an_empty_release() {
+    for emptied in [false, true] {
+        let mut db = pair();
+        let policy = Policy::current();
+        let index = seeded(&mut db, &policy);
+        let group = db.library.releases[&release_of(&db, 0)].group;
+        let rel = ReleaseKey::from_raw(90_000);
+        let key = (Kind::Release, rel.into());
+        let ids = [1, 2].map(SourceItemKey::from_raw);
+        db.library.releases.insert(
+            rel,
+            ExistingRelease {
+                group,
+                chosen_group: None,
+            },
+        );
+        if emptied {
+            db.library.emptied_memory.insert(key, (7, vec![ids[1]]));
+        } else {
+            db.library.origin_memory.insert(key, vec![ids[1]]);
+        }
+        let pass = index.resolve_dirty(
+            &db.library,
+            &policy,
+            &[],
+            &[(Kind::ReleaseGroup, group.into())],
+            false,
+        );
+        assert_eq!(pass.scope.items, ids);
+        assert!(pass.scope.entities.contains(&key));
+    }
+}
+
+#[test]
+fn committed_memory_connects_members_on_the_next_pass() {
+    for emptied in [false, true] {
+        let mut db = pair();
+        let policy = Policy::current();
+        let mut index = seeded(&mut db, &policy);
+        let ids = [1, 2].map(SourceItemKey::from_raw);
+        let owner = EntityKey::from_raw(90_000);
+        let key = (Kind::Recording, owner);
+        let pass = index.resolve_dirty(&db.library, &policy, &ids[..1], &[], false);
+        if emptied {
+            db.library.emptied_memory.insert(key, (9, ids.to_vec()));
+        } else {
+            db.library.origin_memory.insert(key, ids.to_vec());
+        }
+        let memory = ids.map(|id| (Kind::Recording, owner, id));
+        index.apply_committed(
+            &db.library,
+            &policy,
+            &pass.scope,
+            pass.commit_state,
+            &memory,
+        );
+        let next = index.resolve_dirty(&db.library, &policy, &ids[1..], &[], false);
+        assert_eq!(next.scope.items, ids);
+        assert!(next.scope.entities.contains(&key));
+    }
+}
+
+#[test]
+fn preview_join_follows_an_appearance_redirect() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let from = db.library.items[0].current.unwrap().appearance.unwrap();
+    let to = TrackKey::from_raw(90_000);
+    let second = db.library.items[1].current.unwrap().appearance.unwrap();
+    db.library
+        .appearances
+        .insert(to, db.library.appearances[&second]);
+    db.library.track_merges.insert(from, to);
+    let seeds = [db.library.items[1].id];
+    let join =
+        |lib: &Library| crate::values::join_of(lib, &[db.library.items[0].id], &[], "album-id");
+    let (sim, result) = index
+        .try_simulate(&db.library, &policy, &seeds, &[], &[], |l| {
+            Ok::<_, ()>(join(l))
+        })
+        .unwrap();
+    assert_eq!(sim.scope.items, [1, 2].map(SourceItemKey::from_raw));
+    assert_eq!(result, join(&db.library));
+    assert_eq!(result.releases, [release_of(&db, 1)]);
+}
+
+#[test]
+fn pinned_nameless_file_reuses_the_unknown_artist_row() {
+    let mut db = pair();
+    db.library.items[1].facts.artist = vec![UNKNOWN.into()];
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let row = db
+        .library
+        .artist_keys
+        .iter()
+        .find(|k| k.value == normalize(UNKNOWN))
+        .unwrap()
+        .artist;
+    let file = &mut db.library.items[0];
+    file.current.as_mut().unwrap().by_user = true;
+    file.facts.album = None;
+    file.facts.artist.clear();
+    file.facts.album_artist.clear();
+    let id = file.id;
+    let pass = index.resolve_dirty(&db.library, &policy, &[id], &[], false);
+    assert_eq!(pass.scope.items, [id]);
+    assert!(pass.scope.entities.contains(&(Kind::Artist, row.into())));
+    assert!(
+        pass.resolution
+            .artists
+            .iter()
+            .any(|a| a.r == Ref::Row(row) && a.name == UNKNOWN)
+    );
+}
+
+#[test]
+fn stale_position_forces_full_resolution() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let mut index = seeded(&mut db, &policy);
+    let id = db.library.items[1].id;
+    let pending = index.resolve_dirty(&db.library, &policy, &[id], &[], false);
+    db.library.items.swap(0, 1);
+    let pass = index.resolve_dirty(&db.library, &policy, &[id], &[], false);
+    assert!(pass.scope.full);
+    assert_eq!(pass.resolution, crate::resolve(&db.library, &policy));
+    index.apply_committed(
+        &db.library,
+        &policy,
+        &pending.scope,
+        pending.commit_state,
+        &[],
+    );
+    assert!(!index.seeded);
+}
+
+#[test]
+fn preview_replays_an_external_artist_merge_on_the_full_library() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let artist = |key: &str| {
+        db.library
+            .artist_keys
+            .iter()
+            .find(|e| e.value == key)
+            .unwrap()
+            .artist
+    };
+    let (moss, fern) = (artist("moss"), artist("fern"));
+    let edit = |lib: &mut Library| {
+        lib.artist_merges.insert(moss, fern);
+        Ok::<_, ()>(lib.items.len())
+    };
+    let (sim, n) = index
+        .try_simulate(
+            &db.library,
+            &policy,
+            &[db.library.items[0].id],
+            &[],
+            &[],
+            edit,
+        )
+        .unwrap();
+    let mut expected = db.library.clone();
+    edit(&mut expected).unwrap();
+    assert!(sim.scope.full);
+    assert_eq!(n, db.library.items.len());
+    assert_eq!(sim.after, crate::resolve(&expected, &policy));
+}
+
+#[test]
+fn preview_replays_structural_edits_on_the_full_library() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let ids = [1, 2].map(SourceItemKey::from_raw);
+    for change in 0..3 {
+        let edit = |lib: &mut Library| {
+            match change {
+                0 => lib
+                    .items
+                    .push(item(9000, "z", "Arc", "Elm", "Sky", None, 1)),
+                1 => {
+                    lib.items.remove(0);
+                }
+                _ => lib.items.swap(0, 1),
+            }
+            Ok::<_, ()>(lib.items.len())
+        };
+        let (sim, n) = index
+            .try_simulate(&db.library, &policy, &ids, &[], &[], edit)
+            .unwrap();
+        let mut expected = db.library.clone();
+        let full_n = edit(&mut expected).unwrap();
+        assert!(sim.scope.full);
+        assert_eq!(n, full_n);
+        assert_eq!(sim.after, crate::resolve(&expected, &policy));
+    }
+}
+
+#[test]
+fn failed_preview_propagates_the_first_error() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let mut calls = 0;
+    let result = index.try_simulate(
+        &db.library,
+        &policy,
+        &[db.library.items[0].id],
+        &[],
+        &[],
+        |lib| {
+            calls += 1;
+            Err::<(), _>(lib.items.len())
+        },
+    );
+    assert_eq!(result.unwrap_err(), 1);
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn retired_file_without_audio_preserves_placement() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let file = &mut db.library.items[0];
+    file.retired = true;
+    file.audio = None;
+    let id = file.id;
+    let pass = index.resolve_dirty(&db.library, &policy, &[id], &[], false);
+    assert_eq!(pass.scope.items, [id]);
+    assert_eq!(
+        pass.resolution.items,
+        crate::resolve(&db.library, &policy).items[..1]
+    );
+}
+
+#[test]
+fn tiny_libraries_use_full_resolution() {
+    let policy = Policy::current();
+    for items in [vec![], vec![item(1, "a", "Wave", "Moss", "Day", None, 1)]] {
+        let mut db = SimDb::new(items);
+        let index = seeded(&mut db, &policy);
+        let ids = db.library.items.iter().map(|i| i.id).collect::<Vec<_>>();
+        let pass = index.resolve_dirty(&db.library, &policy, &ids, &[], false);
+        assert!(pass.scope.full);
+        assert!(pass.scope.items.is_empty());
+        assert_eq!(pass.resolution, crate::resolve(&db.library, &policy));
+    }
+}
+
+#[test]
+fn folded_title_core_keeps_accented_fullwidth_peers() {
+    let mut db = pair();
+    db.library.items[0].facts.title = Some("Élan（Blue）".into());
+    db.library.items[1].facts.title = Some("Elan".into());
+    db.library.items[1].facts.artist = vec!["Moss".into()];
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let ids = [1, 2].map(SourceItemKey::from_raw);
+    let pass = index.resolve_dirty(&db.library, &policy, &ids[..1], &[], false);
+    assert_eq!(pass.scope.items, ids);
+    assert_eq!(
+        pass.resolution.items,
+        crate::resolve(&db.library, &policy).items[..2]
+    );
+}
+
+#[test]
+fn empty_alias_bucket_does_not_transmit_title_matches() {
+    let mut db = pair();
+    db.library.items[1].facts.artist = vec!["Moss".into()];
+    db.library.aliases.extend([
+        (Kind::Recording, "wake".into(), "middle".into()),
+        (Kind::Recording, "middle".into(), "glow".into()),
+    ]);
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let id = db.library.items[0].id;
+    let pass = index.resolve_dirty(&db.library, &policy, &[id], &[], false);
+    assert_eq!(pass.scope.items, [id]);
+}
+
+#[test]
+fn blank_album_artist_tags_keep_sibling_disc_evidence() {
+    let mut db = padded(vec![
+        item(1, "record/CD 1", "Wake", "Moss", "Record", None, 1),
+        item(2, "record/CD 2", "Glow", "Fern", "Record", Some("  "), 1),
+    ]);
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let ids = [1, 2].map(SourceItemKey::from_raw);
+    let pass = index.resolve_dirty(&db.library, &policy, &ids[..1], &[], false);
+    assert_eq!(pass.scope.items, ids);
+    assert_eq!(
+        pass.resolution.items,
+        crate::resolve(&db.library, &policy).items[..2]
+    );
+}
+
+#[test]
+fn runner_up_above_review_threshold_still_decides_binding() {
+    let mut db = padded(vec![
+        item(1, "a", "Wave", "Moss", "Day", Some("One"), 1),
+        item(2, "b", "Wave", "Moss", "Night", Some("Two"), 1),
+        item(3, "c", "Wave", "Moss", "Tide", Some("Three"), 1),
+    ]);
+    let policy = Policy {
+        tags_bind_across_albums: true,
+        ..Policy::current()
+    };
+    for (item, ms) in db.library.items.iter_mut().zip([200_000, 217_000, 200_000]) {
+        item.facts.duration_ms = Some(ms);
+    }
+    let index = seeded(&mut db, &policy);
+    let ids = [1, 2, 3].map(SourceItemKey::from_raw);
+    let pass = index.resolve_dirty(&db.library, &policy, &ids[2..], &[], false);
+    assert_eq!(pass.scope.items, ids);
+    let full = crate::resolve(&db.library, &policy);
+    let d = full.items[2].decision.as_ref().unwrap();
+    assert_eq!(d.method, Method::New);
+    assert!(d.evidence.candidates[1].distance > policy.review_below);
+    assert!(d.runner_up_gap.unwrap() < policy.min_gap);
+    assert_eq!(pass.resolution.items, full.items[..3]);
+}
+
+#[test]
+fn artist_edit_finds_the_item_behind_a_canonical_target() {
+    let mut db = pair();
+    let policy = Policy::current();
+    let index = seeded(&mut db, &policy);
+    let moss = db
+        .library
+        .artist_keys
+        .iter()
+        .find(|e| e.value == "moss")
+        .unwrap()
+        .artist;
+    let target = ArtistIdKey::from_raw(90_000);
+    db.library.artist_merges.insert(moss, target);
+    let pass = index.resolve_dirty(
+        &db.library,
+        &policy,
+        &[],
+        &[(Kind::Artist, target.into())],
+        false,
+    );
+    assert_eq!(pass.scope.items, [db.library.items[0].id]);
+    assert!(pass.scope.entities.contains(&(Kind::Artist, moss.into())));
+    assert!(pass.scope.entities.contains(&(Kind::Artist, target.into())));
 }

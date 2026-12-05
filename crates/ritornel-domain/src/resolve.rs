@@ -200,6 +200,18 @@ impl Policy {
         self.matching_key(self.title_core(title))
     }
 
+    pub(crate) fn duration_penalty(&self, apart_ms: Option<i64>) -> f64 {
+        apart_ms.map_or(1.0, |apart| {
+            let beyond = apart - self.duration_grace_ms;
+            (beyond as f64 / self.duration_span_ms as f64).clamp(0.0, 1.0)
+        })
+    }
+
+    pub(crate) fn distance(&self, title: f64, artist: f64, duration: f64, album: f64) -> f64 {
+        let [t, a, d, l] = self.weights;
+        (t * title + a * artist + d * duration + l * album) / (t + a + d + l)
+    }
+
     /// The named policy of this number, if there is one.
     pub fn of_version(version: i64) -> Option<Self> {
         match version {
@@ -258,7 +270,7 @@ impl Policy {
         }
     }
 
-    fn uses_eligible_runner_up(&self) -> bool {
+    pub(crate) fn uses_eligible_runner_up(&self) -> bool {
         self.version >= 3
     }
 
@@ -799,23 +811,15 @@ impl<'a> Fold<'a> {
             (Some(a), Some(b)) => difference(a, b),
             _ => 1.0,
         };
-        let duration = match (probe.duration, ev.duration) {
-            (Some(a), Some(b)) => {
-                let beyond = (a - b).abs() - policy.duration_grace_ms;
-                (beyond as f64 / policy.duration_span_ms as f64).clamp(0.0, 1.0)
-            }
-            _ => 1.0,
-        };
+        let duration =
+            policy.duration_penalty(probe.duration.zip(ev.duration).map(|(a, b)| (a - b).abs()));
         let album = match (&probe.album_full, &ev.album_full) {
             (None, None) => 0.0,
             (Some(a), Some(b)) if a == b || probe.album_core == ev.album_core => 0.0,
             (Some(_), Some(_)) => 1.0,
             _ => 0.5,
         };
-        let [w_title, w_artist, w_duration, w_album] = policy.weights;
-        let mut distance =
-            (w_title * title + w_artist * artist + w_duration * duration + w_album * album)
-                / (w_title + w_artist + w_duration + w_album);
+        let mut distance = policy.distance(title, artist, duration, album);
         // An ISRC or an AcoustID in common lowers the distance, and never
         // binds alone.
         let shared_identifier = probe.ids.iter().any(|id| ev.ids.contains(id));
@@ -870,7 +874,7 @@ impl<'a> Fold<'a> {
             if let (Some(fa), Some(fb)) = (folded_a, folded_b)
                 && fa != fb
             {
-                learned.push((kind, fa.to_owned(), fb.to_owned()));
+                learned.push((kind, fa.min(fb).to_owned(), fa.max(fb).to_owned()));
             }
             // Persisted alias observations store unfolded `normalize()` keys
             // alongside the raw spellings (earlier rows at v2 without spellings
