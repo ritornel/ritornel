@@ -1164,13 +1164,19 @@ async fn play_to_the_end(client: &mut Client, source: PlaySource) -> bool {
         })
         .await
         .unwrap();
-    let (mut played, mut buffered) = (false, false);
-    loop {
+    // A session keeps only the newest of the topic's unsent events, so a
+    // short track's `Playing` may never arrive. The play has begun by the
+    // time it is answered: it has ended once the player stops after that.
+    let mut state = client
+        .call::<PlaybackGet>(&PlaybackGetParams::default())
+        .await
+        .unwrap();
+    let mut buffered = state.status == PlaybackStatus::Buffering;
+    while state.status != PlaybackStatus::Stopped {
         if let Event::Playback(event) = client.next_event().await.unwrap().unwrap() {
             buffered |= event.state.status == PlaybackStatus::Buffering;
-            played |= event.state.status == PlaybackStatus::Playing;
-            if played && event.state.status == PlaybackStatus::Stopped {
-                break;
+            if event.state.revision > state.revision {
+                state = event.state;
             }
         }
     }
