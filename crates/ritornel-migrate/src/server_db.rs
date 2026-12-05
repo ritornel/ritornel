@@ -14,13 +14,38 @@ use std::path::Path;
 
 use ritornel_store::{SystemClock, migrate};
 use rusqlite::types::{FromSql, Value};
-use rusqlite::{Connection, OpenFlags, Transaction, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params_from_iter};
 
 use crate::{Error, Ledger, write_new};
 
-/// The schema version of the `v0.1` `server.db` this imports: the last of
-/// `v0.1`'s six migrations.
-pub const V01_SCHEMA_VERSION: i64 = 6;
+/// The migrations of `v0.1`'s `server.db`, as shipped: name and SHA-256.
+/// Only a database that has every one, and no other, is imported.
+const V01_MIGRATIONS: [(&str, &str); 6] = [
+    (
+        "0001_server",
+        "dcd8fce9c43a2974357d2bcb8f016bde876f16f86ec8437e2786de62803ae0c7",
+    ),
+    (
+        "0002_hub_link",
+        "dd4608c7904bfdcf0e97bd4fef1a83f0f77051bb90189b6a7e9dccd467984cdb",
+    ),
+    (
+        "0003_transcode_cache",
+        "6d3ebee8a3899432d24eb529c7e10fa14a0945e4a3259a65d030c64443a44dab",
+    ),
+    (
+        "0004_session_permissions",
+        "932cbd123e4d7bba619aa88c22613c5d6b3170ae62fdbdafe80cf253b7efc523",
+    ),
+    (
+        "0005_multi_player",
+        "5bacdc73b7ca8be387f8004234788156fc06d54475a67debad1e3f873a14afb5",
+    ),
+    (
+        "0006_portable_sync",
+        "2bda51e08b29521a249794dc486f4e057ad7bade0b392540e16d855ee258b1d1",
+    ),
+];
 
 /// Every table of a `v0.1` `server.db`, SQLite's own included, by name.
 const V01_TABLES: [&str; 25] = [
@@ -230,7 +255,17 @@ const COUNTED: &[(&str, Option<&str>, &str)] = &[
     (
         "server_setting",
         Some("session.is_local_owner"),
-        "SELECT count(*) FROM server_setting WHERE key = 'local_credential_session_id'",
+        "SELECT count(*) FROM server_setting
+         WHERE key = 'local_credential_session_id'
+           AND CAST(value_json AS INTEGER) IN (SELECT id FROM session)",
+    ),
+    // A pointer at no session, which `v0.1` read as no local credential.
+    (
+        "server_setting",
+        None,
+        "SELECT count(*) FROM server_setting
+         WHERE key = 'local_credential_session_id'
+           AND CAST(value_json AS INTEGER) NOT IN (SELECT id FROM session)",
     ),
     (
         "outbox",
@@ -327,13 +362,28 @@ pub struct V01Server {
 impl V01Server {
     /// Opens the `v0.1` `server.db` at `path` without writing to it.
     ///
-    /// It refuses a database that is damaged, is not `v0.1`'s at schema
-    /// version 6, has a job that has not ended or an eject that did not
-    /// finish, or has a closed listen and its delivery that do not pair up.
+    /// It refuses a database that is damaged, does not hold every `v0.1`
+    /// migration as shipped, has a job that has not ended or an eject that
+    /// did not finish, or has a closed listen and its delivery that do not
+    /// pair up.
+    ///
+    /// A server that stopped cleanly left no `-wal` file beside its
+    /// database. Then the file is read as it is, and nothing is made beside
+    /// it, so it may be on read-only media. Otherwise SQLite reads the
+    /// commits in the `-wal` file as well, which takes a folder it can
+    /// write to.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let connection = Connection::open_with_flags(path, flags)
-            .map_err(|error| Error::Refused(format!("{}: {error}", path.display())))?;
+        let opened = match path.to_str() {
+            Some(name) if Path::new(&wal).symlink_metadata().is_err() => {
+                Connection::open_with_flags(immutable(name), flags | OpenFlags::SQLITE_OPEN_URI)
+            }
+            _ => Connection::open_with_flags(path, flags),
+        };
+        let connection =
+            opened.map_err(|error| Error::Refused(format!("{}: {error}", path.display())))?;
         // Every read sees the one snapshot the first read takes.
         connection.execute_batch("BEGIN")?;
         let source = Self { connection };
@@ -346,19 +396,45 @@ impl V01Server {
         if integrity != "ok" {
             return Err(refused(format!("the database is damaged: {integrity}")));
         }
-        let version: Option<i64> = self
-            .scalar("SELECT max(version) FROM schema_migration")
-            .map_err(|_| refused("this is not a Ritornel server.db: it has no migration ledger"))?;
-        if version != Some(V01_SCHEMA_VERSION) {
-            return Err(refused(format!(
-                "this server.db is at schema version {}, and only v0.1's last, \
-                 {V01_SCHEMA_VERSION}, is imported",
-                version.unwrap_or(0)
-            )));
-        }
         let mut statement = self
             .connection
-            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
+            .prepare(
+                "SELECT version, name, lower(hex(checksum)) FROM schema_migration ORDER BY version",
+            )
+            .map_err(|_| refused("this is not a Ritornel server.db: it has no migration ledger"))?;
+        let migrations = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<(i64, String, String)>, _>>()?;
+        let shipped = (1..)
+            .zip(V01_MIGRATIONS)
+            .map(|(version, (name, checksum))| (version, name.to_owned(), checksum.to_owned()));
+        if !migrations.iter().cloned().eq(shipped) {
+            return Err(refused(format!(
+                "this server.db is at schema version {}, and only one with v0.1's {} \
+                 migrations as shipped is imported",
+                migrations.last().map_or(0, |(version, ..)| *version),
+                V01_MIGRATIONS.len()
+            )));
+        }
+        if let Some(table) = self
+            .connection
+            .query_row("PRAGMA foreign_key_check", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            return Err(refused(format!(
+                "the database is damaged: a row of {table} refers to a row that is gone"
+            )));
+        }
+        // SQLite's planner statistics, which ANALYZE makes, are not data.
+        let mut statement = self.connection.prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_stat%' ESCAPE '\\'
+             ORDER BY name",
+        )?;
         let tables = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -524,8 +600,8 @@ impl V01Server {
 /// A satellite has no `library.db`, so it refuses a `server.db` holding sync
 /// skip choices or device ejections, which only a hub's library keeps.
 pub fn import_satellite(source: &V01Server, destination: &Path) -> Result<Ledger, Error> {
-    let skips = source.skip_choices()?.len();
-    let ejections = source.ejections()?.len();
+    let skips: i64 = source.scalar("SELECT count(*) FROM sync_choice WHERE choice = 'skip'")?;
+    let ejections: i64 = source.scalar("SELECT count(*) FROM sync_eject")?;
     if skips + ejections > 0 {
         return Err(refused(format!(
             "this server.db holds {skips} sync skip choices and {ejections} device ejections, \
@@ -534,6 +610,28 @@ pub fn import_satellite(source: &V01Server, destination: &Path) -> Result<Ledger
         )));
     }
     source.import(destination)
+}
+
+/// The SQLite URI that opens the file at `path` as immutable: read as it is,
+/// with no lock taken and no file made beside it.
+fn immutable(path: &str) -> String {
+    // An absolute path takes an empty authority, so one that starts `//`
+    // is not read as a host.
+    let mut uri = String::from(if path.starts_with('/') {
+        "file://"
+    } else {
+        "file:"
+    });
+    for c in path.chars() {
+        match c {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3f"),
+            '#' => uri.push_str("%23"),
+            c => uri.push(c),
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 fn refused(why: impl Into<String>) -> Error {

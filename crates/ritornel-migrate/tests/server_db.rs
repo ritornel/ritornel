@@ -21,13 +21,33 @@ use tempfile::TempDir;
 
 const V01_SCHEMA: &str = include_str!("fixtures/v01_server.sql");
 
-const V01_MIGRATIONS: [&str; 6] = [
-    "0001_server",
-    "0002_hub_link",
-    "0003_transcode_cache",
-    "0004_session_permissions",
-    "0005_multi_player",
-    "0006_portable_sync",
+/// `v0.1`'s server migrations and their checksums, as its `schema/server.sql`
+/// lists them.
+const V01_MIGRATIONS: [(&str, &str); 6] = [
+    (
+        "0001_server",
+        "dcd8fce9c43a2974357d2bcb8f016bde876f16f86ec8437e2786de62803ae0c7",
+    ),
+    (
+        "0002_hub_link",
+        "dd4608c7904bfdcf0e97bd4fef1a83f0f77051bb90189b6a7e9dccd467984cdb",
+    ),
+    (
+        "0003_transcode_cache",
+        "6d3ebee8a3899432d24eb529c7e10fa14a0945e4a3259a65d030c64443a44dab",
+    ),
+    (
+        "0004_session_permissions",
+        "932cbd123e4d7bba619aa88c22613c5d6b3170ae62fdbdafe80cf253b7efc523",
+    ),
+    (
+        "0005_multi_player",
+        "5bacdc73b7ca8be387f8004234788156fc06d54475a67debad1e3f873a14afb5",
+    ),
+    (
+        "0006_portable_sync",
+        "2bda51e08b29521a249794dc486f4e057ad7bade0b392540e16d855ee258b1d1",
+    ),
 ];
 
 const OWNER_PERMISSIONS: &str = concat!(
@@ -61,11 +81,11 @@ fn satellite() -> (TempDir, PathBuf, Connection) {
     // As v0.1's server kept it.
     db.pragma_update(None, "journal_mode", "WAL").unwrap();
     db.execute_batch(V01_SCHEMA).unwrap();
-    for (version, name) in (1..).zip(V01_MIGRATIONS) {
+    for (version, (name, checksum)) in (1..).zip(V01_MIGRATIONS) {
         db.execute(
             "INSERT INTO schema_migration (version, name, checksum, applied_at_ms)
-             VALUES (?1, ?2, ?3, 1000)",
-            params![version, name, key(0)],
+             VALUES (?1, ?2, unhex(?3), 1000)",
+            params![version, name, checksum],
         )
         .unwrap();
     }
@@ -650,6 +670,13 @@ fn leaves_source_unchanged() {
     let before = std::fs::read(&source).unwrap();
     imported(dir.path(), &source);
     assert_eq!(std::fs::read(&source).unwrap(), before);
+    for sidecar in [
+        "v01-server.db-wal",
+        "v01-server.db-shm",
+        "v01-server.db-journal",
+    ] {
+        assert!(!dir.path().join(sidecar).exists(), "{sidecar} was made");
+    }
 }
 
 #[test]
@@ -711,6 +738,101 @@ fn refuses_existing_destination() {
     };
     assert!(why.contains("already exists"));
     assert_eq!(std::fs::read(&destination).unwrap(), b"kept");
+}
+
+#[test]
+fn refuses_changed_migration() {
+    let (dir, source, db) = satellite();
+    db.execute(
+        "UPDATE schema_migration SET checksum = zeroblob(32) WHERE version = 3",
+        [],
+    )
+    .unwrap();
+    assert!(refusal(dir.path(), &source).contains("migrations as shipped"));
+}
+
+#[test]
+fn refuses_missing_migration() {
+    let (dir, source, db) = satellite();
+    db.execute("DELETE FROM schema_migration WHERE version = 3", [])
+        .unwrap();
+    assert!(refusal(dir.path(), &source).contains("migrations as shipped"));
+}
+
+#[test]
+fn refuses_dangling_reference() {
+    let (dir, source, db) = satellite();
+    db.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         UPDATE transcode_pin SET entry_id = 99;",
+    )
+    .unwrap();
+    assert!(refusal(dir.path(), &source).contains("a row of transcode_pin refers"));
+}
+
+#[test]
+fn imports_analyzed_source() {
+    let (dir, source, db) = satellite();
+    db.execute_batch("ANALYZE").unwrap();
+    imported(dir.path(), &source);
+}
+
+#[test]
+fn drops_dangling_local_credential() {
+    let (dir, source, db) = satellite();
+    db.execute(
+        "UPDATE server_setting SET value_json = '71' WHERE key = 'local_credential_session_id'",
+        [],
+    )
+    .unwrap();
+    let (destination, ledger) = imported(dir.path(), &source);
+    let db = Connection::open(&destination).unwrap();
+    assert_eq!(
+        one::<i64>(&db, "SELECT count(*) FROM session WHERE is_local_owner = 1"),
+        0
+    );
+    assert_eq!(
+        ledger.rows("server_setting", Some("session.is_local_owner")),
+        0
+    );
+    assert_eq!(ledger.rows("server_setting", None), 1);
+}
+
+#[test]
+fn refuses_destination_journal() {
+    let (dir, source, _db) = satellite();
+    let journal = dir.path().join("server.db-journal");
+    std::fs::write(&journal, b"left by another database").unwrap();
+    let (destination, imported) = import(dir.path(), &source);
+    let Err(Error::Refused(why)) = imported else {
+        panic!("imported beside a journal: {imported:?}");
+    };
+    assert!(why.contains("server.db-journal already exists"), "{why}");
+    assert!(!destination.exists());
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        b"left by another database"
+    );
+}
+
+/// A cleanly stopped source on media this user cannot write to.
+#[cfg(unix)]
+#[test]
+fn imports_read_only_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, source, db) = satellite();
+    drop(db);
+    let read_only = |mode| {
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    read_only(0o500);
+    let out = tempfile::Builder::new()
+        .prefix("ritornel-migrate-")
+        .tempdir()
+        .unwrap();
+    let (_, imported) = import(out.path(), &source);
+    read_only(0o700);
+    imported.unwrap();
 }
 
 #[test]

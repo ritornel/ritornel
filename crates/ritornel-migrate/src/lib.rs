@@ -123,7 +123,8 @@ impl fmt::Display for Ledger {
 
 /// Makes a new database at `destination` with `fill`, all or nothing.
 ///
-/// It refuses if anything is at `destination`. The database is written to
+/// It refuses if anything is at `destination`, or at the journal and WAL
+/// paths beside it. The database is written to
 /// a file beside it, readable and writable by its owner only on Unix, and
 /// moved into place, never over a file, only once `fill` has returned and
 /// the file is on disk. If anything fails, the file beside it is removed and
@@ -132,11 +133,18 @@ pub fn write_new<T>(
     destination: &Path,
     fill: impl FnOnce(&mut Connection) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    if destination.symlink_metadata().is_ok() {
-        return Err(Error::Refused(format!(
-            "{} already exists; name a path where nothing is",
-            destination.display()
-        )));
+    // SQLite would take a journal or WAL file left there for the new
+    // database's own, and play it into it.
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut taken = destination.as_os_str().to_owned();
+        taken.push(suffix);
+        let taken = Path::new(&taken);
+        if taken.symlink_metadata().is_ok() {
+            return Err(Error::Refused(format!(
+                "{} already exists; name a path where nothing is",
+                taken.display()
+            )));
+        }
     }
     let folder = match destination.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
