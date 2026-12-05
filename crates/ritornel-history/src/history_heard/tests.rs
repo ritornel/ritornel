@@ -141,7 +141,7 @@ impl Rig {
                 let (c, rev) = (write.connection(), write.rev());
                 let new = || write.new_id().map(|id| id.as_bytes().to_vec());
                 let source: Option<i64> = rusqlite::OptionalExtension::optional(c.query_row(
-                    "SELECT id FROM source_instance WHERE kind = 'folder'",
+                    "SELECT id FROM source WHERE kind = 'folder'",
                     [],
                     |row| row.get(0),
                 ))?;
@@ -149,17 +149,17 @@ impl Rig {
                     Some(source) => source,
                     None => {
                         c.execute(
-                            "INSERT INTO library_root (public_id, server_id, name, kind,
-                                                       created_at_ms, rev)
-                             VALUES (?1, (SELECT id FROM server LIMIT 1), 'music', 'master', 0, ?2)",
+                            "INSERT INTO source (root_key, public_id, server_id, name, kind,
+                                                 created_at_ms, rev)
+                             VALUES (1, ?1, (SELECT id FROM server LIMIT 1),
+                                     'music', 'master', 0, ?2)",
                             (new()?, rev),
                         )?;
-                        let root = c.last_insert_rowid();
                         c.execute(
-                            "INSERT INTO source_instance (public_id, kind, name, root_id,
-                                                          created_at_ms, rev)
-                             VALUES (?1, 'folder', 'music', ?2, 0, ?3)",
-                            (new()?, root, rev),
+                            "INSERT INTO source (public_id, kind, name, root_id,
+                                                    created_at_ms, rev)
+                             VALUES (?1, 'folder', 'music', 1, 0, ?2)",
+                            (new()?, rev),
                         )?;
                         c.last_insert_rowid()
                     }
@@ -185,7 +185,13 @@ impl Rig {
                         "INSERT INTO artist_credit_name (artist_credit_id, position, artist_id,
                                                          credited_name, join_phrase, rev)
                          VALUES (?1, ?2, ?3, ?4, ' & ', ?5)",
-                        (credit, i64::try_from(position).unwrap_or(0), artist, name, rev),
+                        (
+                            credit,
+                            i64::try_from(position).unwrap_or(0),
+                            artist,
+                            name,
+                            rev,
+                        ),
                     )?;
                 }
                 let group_pid = new()?;
@@ -255,7 +261,13 @@ impl Rig {
                                                   provider_key, size_bytes, mtime_ms,
                                                   first_seen_at_ms, current_recording_id, rev)
                          VALUES (?1, ?2, 'file', ?3, 1000, 0, 0, ?4, ?5)",
-                        (new()?, source, format!("{title}/{song}.flac"), recording, rev),
+                        (
+                            new()?,
+                            source,
+                            format!("{title}/{song}.flac"),
+                            recording,
+                            rev,
+                        ),
                     )?;
                     let item = c.last_insert_rowid();
                     c.execute(

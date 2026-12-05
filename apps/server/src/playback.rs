@@ -669,17 +669,21 @@ mod tests {
         drop(library);
         {
             let lib = rusqlite::Connection::open(&library_path).unwrap();
+            ritornel_store::cold::register(&lib).unwrap();
             lib.execute(
-                "INSERT INTO library_root (public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES (?1, (SELECT id FROM server WHERE public_id = ?2), 'music', 'master', 0, 1)",
-                (Id::from_bytes([0x21; 16]).as_bytes(), identity.server_id.as_bytes()),
+                "INSERT INTO source (root_key, public_id, server_id, name, kind, created_at_ms, rev)
+                 VALUES (1, ?1, (SELECT id FROM server WHERE public_id = ?2),
+                         'music', 'master', 0, 1)",
+                (
+                    Id::from_bytes([0x21; 16]).as_bytes(),
+                    identity.server_id.as_bytes(),
+                ),
             )
             .unwrap();
-            let root = lib.last_insert_rowid();
             lib.execute(
-                "INSERT INTO source_instance (public_id, kind, name, root_id, created_at_ms, rev)
-                 VALUES (?1, 'folder', 'music', ?2, 0, 1)",
-                (Id::from_bytes([0x22; 16]).as_bytes(), root),
+                "INSERT INTO source (public_id, kind, name, root_id, created_at_ms, rev)
+                 VALUES (?1, 'folder', 'music', 1, 0, 1)",
+                [Id::from_bytes([0x22; 16]).as_bytes()],
             )
             .unwrap();
             let source = lib.last_insert_rowid();
@@ -762,9 +766,9 @@ mod tests {
             let item = lib.last_insert_rowid();
             lib.execute(
                 "INSERT INTO source_item_revision
-                   (source_item_id, revision_no, payload_hash, payload_json, audio_asset_id,
+                   (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
                     observed_at_ms, rev)
-                 VALUES (?1, 1, ?2, '{}', ?3, 0, 1)",
+                 VALUES (?1, 1, ?2, zstd_compress('{}'), ?3, 0, 1)",
                 (item, Id::from_bytes([0x27; 16]).as_bytes(), asset),
             )
             .unwrap();

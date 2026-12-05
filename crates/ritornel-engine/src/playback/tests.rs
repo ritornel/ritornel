@@ -89,15 +89,15 @@ pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (
             let (connection, rev) = (write.connection(), write.rev());
             let new = || write.new_id().map(|id| id.as_bytes().to_vec());
             connection.execute(
-                "INSERT INTO library_root (public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES (?1, (SELECT id FROM server WHERE public_id = ?2), 'music', 'master', 0, ?3)",
+                "INSERT INTO source (root_key, public_id, server_id, name, kind, created_at_ms, rev)
+                 VALUES (1, ?1, (SELECT id FROM server WHERE public_id = ?2),
+                         'music', 'master', 0, ?3)",
                 (new()?, server.as_bytes(), rev),
             )?;
-            let root = connection.last_insert_rowid();
             connection.execute(
-                "INSERT INTO source_instance (public_id, kind, name, root_id, created_at_ms, rev)
-                 VALUES (?1, 'folder', 'music', ?2, 0, ?3)",
-                (new()?, root, rev),
+                "INSERT INTO source (public_id, kind, name, root_id, created_at_ms, rev)
+                 VALUES (?1, 'folder', 'music', 1, 0, ?2)",
+                (new()?, rev),
             )?;
             let source = connection.last_insert_rowid();
             connection.execute(
@@ -173,9 +173,9 @@ pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (
                 let item = connection.last_insert_rowid();
                 connection.execute(
                     "INSERT INTO source_item_revision
-                       (source_item_id, revision_no, payload_hash, payload_json, audio_asset_id,
+                       (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
                         observed_at_ms, rev)
-                     VALUES (?1, 1, ?2, '{}', ?3, 0, ?4)",
+                     VALUES (?1, 1, ?2, zstd_compress('{}'), ?3, 0, ?4)",
                     (item, new()?, asset, rev),
                 )?;
                 let revision = connection.last_insert_rowid();

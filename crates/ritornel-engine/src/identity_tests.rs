@@ -2396,8 +2396,9 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                 // files share audio (same_audio learns the artist alias).
                 c.execute(
                     "INSERT INTO source_item_revision
-                       (source_item_id, revision_no, payload_hash, payload_json, audio_asset_id, observed_at_ms, rev)
-                     SELECT ?1, 2, randomblob(32), payload_json, ?2, 2, ?3
+                       (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                        observed_at_ms, rev)
+                     SELECT ?1, 2, randomblob(32), payload_zstd, ?2, 2, ?3
                      FROM source_item_revision WHERE id = ?4",
                     (copy, audio, write.rev(), copy_rev),
                 )?;
@@ -2429,10 +2430,7 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                 }
                 write.advance_catalog_revision();
                 // Force a fresh binding decision on COPY so same_audio runs now.
-                c.execute(
-                    "DELETE FROM placement WHERE source_item_id = ?1",
-                    [copy],
-                )?;
+                c.execute("DELETE FROM placement WHERE source_item_id = ?1", [copy])?;
                 c.execute(
                     "UPDATE source_item SET current_recording_id = NULL, rev = ?2 WHERE id = ?1",
                     (copy, write.rev()),
@@ -2516,8 +2514,9 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                     let asset = c.last_insert_rowid();
                     c.execute(
                         "INSERT INTO source_item_revision
-                           (source_item_id, revision_no, payload_hash, payload_json, audio_asset_id, observed_at_ms, rev)
-                         SELECT ?1, 2, randomblob(32), payload_json, ?2, 3, ?3
+                           (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                        observed_at_ms, rev)
+                         SELECT ?1, 2, randomblob(32), payload_zstd, ?2, 3, ?3
                          FROM source_item_revision WHERE id = ?4",
                         (item, asset, write.rev(), rev_id),
                     )?;

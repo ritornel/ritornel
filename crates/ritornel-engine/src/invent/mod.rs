@@ -593,7 +593,7 @@ impl Rows {
         // The root and its source are added by `seed` before any write
         // here, as `sources.add` adds them.
         let instance: i64 = connection.query_row(
-            "SELECT src.id FROM source_instance src JOIN library_root lr ON lr.id = src.root_id
+            "SELECT src.id FROM source src JOIN source lr ON lr.root_key = src.root_id
              WHERE lr.name = ?1",
             [ROOT_NAME],
             |row| row.get(0),
@@ -986,6 +986,7 @@ impl Rows {
             asset,
             track.added,
             rev,
+            &payload_obj.container,
         ))?;
         statements.current_revision.execute((revision, item))?;
         let claims = ritornel_domain::extract(&payload_obj);
@@ -1103,8 +1104,8 @@ impl<'a> Statements<'a> {
                                           mtime_ms, first_seen_at_ms, rev)
                  VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, ?7, ?8, ?8, ?9)")?,
             source_item_revision: connection.prepare("INSERT INTO source_item_revision (id, source_item_id, revision_no, payload_hash,
-                                                   payload_json, audio_asset_id, observed_at_ms, rev)
-                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)")?,
+                    payload_zstd, audio_asset_id, observed_at_ms, rev, container)
+                 VALUES (?1, ?2, 1, ?3, zstd_compress(?4), ?5, ?6, ?7, ?8)")?,
             source_item_facts: connection.prepare(
                 "INSERT INTO source_item_facts
                    (revision_id, extractor_version, claims_json, has_mbid,
@@ -1538,8 +1539,8 @@ impl Churn {
             )?;
             connection.execute(
                 "INSERT INTO source_item_revision (id, source_item_id, revision_no, payload_hash,
-                                                   payload_json, observed_at_ms, rev)
-                 VALUES (?1, ?2, 1, ?3, '{}', ?4, ?5)",
+                                                   payload_zstd, observed_at_ms, rev)
+                 VALUES (?1, ?2, 1, ?3, zstd_compress('{}'), ?4, ?5)",
                 (revision, item, painted.hash, now_ms, write.rev()),
             )?;
             connection.execute(

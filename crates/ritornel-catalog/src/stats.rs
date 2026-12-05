@@ -76,8 +76,8 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
         unreadable_reasons: counts(
             connection,
             &format!(
-                "SELECT json_extract(sr.payload_json, '$.error.kind') || ': '
-                        || json_extract(sr.payload_json, '$.error.message'), count(*)
+                "SELECT sr.scan_error_kind || ': '
+                        || sr.scan_error_message, count(*)
                  {READABLE} AND sr.audio_asset_id IS NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 8"
             ),
         )?,

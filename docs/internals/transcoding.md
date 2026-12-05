@@ -77,7 +77,7 @@ A device is sent a tagged copy, which `TranscodePool::prepare` makes for one tra
 
 ## ReplayGain
 
-The scan keeps each file's ReplayGain in `revision_replay_gain`, using `ritornel_audio::gain` to read the stored tags before the engine inserts the row. For Opus, a missing ReplayGain value falls back to the corresponding R128 gain in Vorbis comments (signed Q7.8 dB plus 5 dB). OpusHead output gain is applied by the decoder. For ReplayGain, a block of tags before the audio wins over one after it, and a gain and its peak come from one block. Every key and every tag can then be worked out from `library.db` with no master opened.
+The scan keeps each file's ReplayGain in `source_item_facts`, using `ritornel_audio::gain` to read the stored tags before the engine inserts the row. For Opus, a missing ReplayGain value falls back to the corresponding R128 gain in Vorbis comments (signed Q7.8 dB plus 5 dB). OpusHead output gain is applied by the decoder. For ReplayGain, a block of tags before the audio wins over one after it, and a gain and its peak come from one block. Every key and every tag can then be worked out from `library.db` with no master opened.
 
 A row of `NULL`s is a file that was read and has none. No row is a file that has not been read. Files scanned before the table existed are read once at startup, from their stored payloads, a few thousand to a write; no file is opened, so one whose folder is away is read too. `LibraryStore::replay_gain_unread` counts what is left.
 

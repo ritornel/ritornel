@@ -153,7 +153,7 @@ fn extract_claims_from_payload(
 }
 
 /// Reads extracted claims for `revision_id` from `source_item_facts`, falling
-/// back to extracting from `source_item_revision.payload_json` if stale/missing.
+/// back to extracting from `source_item_revision.payload_zstd` if stale/missing.
 pub fn claims_for_revision(connection: &Connection, revision_id: i64) -> Result<Vec<Claim>, Error> {
     let cached: Option<(i64, String)> = connection
         .prepare_cached(
@@ -168,7 +168,7 @@ pub fn claims_for_revision(connection: &Connection, revision_id: i64) -> Result<
     }
     let payload: Option<(String, Option<i64>)> = connection
         .prepare_cached(
-            "SELECT sr.payload_json, aa.duration_ms
+            "SELECT CAST(zstd_decompress(sr.payload_zstd) AS TEXT), aa.duration_ms
              FROM source_item_revision sr
              LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
              WHERE sr.id = ?1",
@@ -351,8 +351,10 @@ fn load_items(
     let mut facts_stmt = connection.prepare_cached(
         "SELECT extractor_version, claims_json FROM source_item_facts WHERE revision_id = ?1",
     )?;
-    let mut payload_stmt =
-        connection.prepare_cached("SELECT payload_json FROM source_item_revision WHERE id = ?1")?;
+    let mut payload_stmt = connection.prepare_cached(
+        "SELECT CAST(zstd_decompress(payload_zstd) AS TEXT)
+                     FROM source_item_revision WHERE id = ?1",
+    )?;
     let mut items = Vec::with_capacity(raw_items.len());
     for (id, source, path, rev_id, audio, lossless, duration_ms, retired, first_seen_ms) in
         raw_items

@@ -5569,8 +5569,10 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             let db =
                 rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
-                "INSERT INTO picture_folder (id, public_id, server_id, name, created_at_ms, rev)
-                 VALUES (1, X'11111111111111111111111111111111', (SELECT min(id) FROM server), 'artists', 1, 1)",
+                "INSERT INTO source
+                   (picture_key, kind, public_id, server_id, name, created_at_ms, rev)
+                 VALUES (1, 'pictures', X'11111111111111111111111111111111',
+                         (SELECT min(id) FROM server), 'artists', 1, 1)",
                 [],
             )
             .unwrap();
