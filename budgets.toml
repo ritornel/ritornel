@@ -15,14 +15,14 @@
 
 [workspace]
 # Shipped code lines across shipped crates. v0.1 measures 167,068.
-# Both caps give v0.2 buildout working room while per-slice issue bounds remain
-# the active size control; the final cutover ceiling will be set from measured
-# sizes once the storage epic finishes. Both caps are apples-to-apples against
-# v0.1's counted set: any PR moving `ritornel-invent` (2,416 lines) out of
-# shipped code lowers both `max_shipped_loc` and `cutover_max_shipped_loc` by
-# the same line count in the same PR.
-cutover_max_shipped_loc = 175000
-max_shipped_loc = 175000
+# Both caps provide working room for the projected v0.2 buildout peak while
+# per-slice issue bounds remain the active size control; the final cutover
+# ceiling will be set from measured sizes once the storage epic (#455) finishes
+# (see #459). Both caps are apples-to-apples against v0.1's counted set: any PR
+# moving `ritornel-invent` out of shipped code lowers both `max_shipped_loc`
+# and `cutover_max_shipped_loc` by the same line count in the same PR.
+cutover_max_shipped_loc = 183000
+max_shipped_loc = 183000
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57, and so does v0.2 at a2333053.
