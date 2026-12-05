@@ -707,9 +707,8 @@ fn read_logs(
     stopped: &dyn Fn() -> bool,
 ) -> Result<(Vec<NamedLog>, Logs), ReadFailed> {
     let (mut logs, mut read) = (Vec::new(), Logs::Read);
-    let Some(source) = session.play_log() else {
-        return Ok((logs, read));
-    };
+    // A driver that says it keeps logs and gives none is not read as empty.
+    let source = session.play_log().ok_or(DeviceError::Unsupported)?;
     for log in source.play_logs()? {
         if log.bytes > LOG_MAX {
             warn!(log = %log.name, bytes = log.bytes, "a log is too long to be read");
@@ -961,6 +960,27 @@ mod tests {
         let read = read_logs(&mut device, &stopped);
         assert!(matches!(read, Err(ReadFailed::Stopped)));
         assert_eq!(device.reads.get(), 2);
+    }
+
+    #[test]
+    fn no_log_source_is_unsupported_and_an_empty_one_is_read() {
+        let mut none = InMemory {
+            files: HashMap::new(),
+            whole_calls: Cell::new(0),
+        };
+        let read = read_logs(&mut none, &|| false);
+        assert!(matches!(
+            read,
+            Err(ReadFailed::Device(DeviceError::Unsupported))
+        ));
+        let mut empty = Holding {
+            said: Vec::new(),
+            bytes: 0,
+            reads: Cell::new(0),
+        };
+        let (logs, read) = read_logs(&mut empty, &|| false).unwrap();
+        assert!(logs.is_empty());
+        assert_eq!(read, Logs::Read);
     }
 
     struct InMemory {

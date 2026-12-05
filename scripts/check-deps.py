@@ -14,6 +14,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tomllib
 
 os.chdir(pathlib.Path(__file__).resolve().parent.parent)
 
@@ -109,6 +110,18 @@ forbid("ritornel-engine", "ritornel-device-zune")
 only("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-windows")
 forbid("ritornel-engine", "ritornel-sync")
 forbid("ritornel-server", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", direct=True)
+
+# Nor does it declare a family, or the traits, in any of its tables, even for
+# tests or builds, which the trees above do not count.
+server = tomllib.loads(pathlib.Path("apps/server/Cargo.toml").read_text(encoding="utf-8"))
+kinds = ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies")
+tables = [server, *server.get("target", {}).values()]
+for kind, deps in ((kind, table.get(kind, {})) for table in tables for kind in kinds):
+    for key, spec in deps.items():
+        package = spec.get("package", key) if isinstance(spec, dict) else key
+        if package == "ritornel-device" or package.startswith("ritornel-device-"):
+            print(f"error: apps/server/Cargo.toml declares {package} in {kind}", file=sys.stderr)
+            failed = True
 
 # What Windows asks for that takes unsafe code stands beside the core: it
 # builds on no crate of the workspace, and the engine, the server and the
