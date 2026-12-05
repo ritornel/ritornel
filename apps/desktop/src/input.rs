@@ -32,8 +32,9 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, InteractiveElement,
     IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine, SharedString, Style, Styled,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, px, relative, size,
+    PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine, SharedString,
+    StatefulInteractiveElement, Style, Styled, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -128,6 +129,7 @@ pub(crate) struct Field {
     focus: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    pub(crate) aria_label: SharedString,
     selected: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
@@ -146,10 +148,12 @@ impl Focusable for Field {
 
 impl Field {
     pub(crate) fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let placeholder = placeholder.into();
         Self {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
-            placeholder: placeholder.into(),
+            aria_label: placeholder.clone(),
+            placeholder,
             selected: 0..0,
             reversed: false,
             marked: None,
@@ -847,6 +851,11 @@ impl gpui::Element for Text {
 impl Render for Field {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("field")
+            .role(gpui::Role::TextInput)
+            .aria_label(self.aria_label.clone())
+            .aria_placeholder(self.placeholder.clone())
+            .aria_value(self.content.clone())
             .flex()
             .flex_1()
             .min_w_0()

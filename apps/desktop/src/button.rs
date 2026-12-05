@@ -11,9 +11,10 @@
 
 use gpui::{
     App, ClickEvent, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    RenderOnce, Rgba, Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder, px,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use crate::icons::icon;
 use crate::marks::Mark;
@@ -217,8 +218,14 @@ impl RenderOnce for Button {
             .when_some(ground, |button, ground| button.bg(ground))
             .when_some(edge, |button, edge| button.border_1().border_color(edge))
             .when(self.disabled, |button| button.opacity(theme::DISABLED))
+            .role(A11yRole::Button)
+            .aria_label(self.label.clone())
             .when(!busy && !self.disabled, |button| {
                 button
+                    .keyboard_focus(match role {
+                        Role::Primary => theme::on_accent(),
+                        _ => theme::focus_ring(),
+                    })
                     .hover(move |style| match role {
                         Role::Play => theme::hovered_solid(style),
                         // Darker in the light and lighter in the dark, away
@@ -243,10 +250,15 @@ impl RenderOnce for Button {
 
 /// A button that is an icon alone, by name (`icons.rs`): its icon turns to
 /// the ink under the pointer, and to the accent on its tint while lit.
-pub(crate) fn icon_button(id: impl Into<ElementId>, name: &'static str) -> IconButton {
+pub(crate) fn icon_button(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    label: impl Into<SharedString>,
+) -> IconButton {
     IconButton {
         id: id.into(),
         name,
+        aria_label: label.into(),
         size: 28.,
         lit: false,
         enabled: true,
@@ -258,6 +270,7 @@ pub(crate) fn icon_button(id: impl Into<ElementId>, name: &'static str) -> IconB
 pub(crate) struct IconButton {
     id: ElementId,
     name: &'static str,
+    aria_label: SharedString,
     size: f32,
     lit: bool,
     enabled: bool,
@@ -310,10 +323,13 @@ impl RenderOnce for IconButton {
             .flex()
             .items_center()
             .justify_center()
+            .role(A11yRole::Button)
+            .aria_label(self.aria_label)
             .when(self.lit, |button| button.bg(theme::lit()))
             .when(!self.enabled, |button| button.opacity(theme::DISABLED))
             .when(self.enabled, |button| {
                 button
+                    .keyboard_focus(theme::focus_ring())
                     .active(theme::pressed)
                     .when_some(self.on_click, |button, on_click| button.on_click(on_click))
             })
@@ -461,13 +477,16 @@ mod tests {
     impl gpui::Render for Icons {
         fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
             let click = cx.listener(|icons: &mut Self, _, _, _| icons.clicks += 1);
-            div().flex().child(icon_button("plain", "dots")).child(
-                icon_button("close", "close")
-                    .size(32.)
-                    .lit(self.lit)
-                    .enabled(self.enabled)
-                    .on_click(click),
-            )
+            div()
+                .flex()
+                .child(icon_button("plain", "dots", "More"))
+                .child(
+                    icon_button("close", "close", "Close")
+                        .size(32.)
+                        .lit(self.lit)
+                        .enabled(self.enabled)
+                        .on_click(click),
+                )
         }
     }
 

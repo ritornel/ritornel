@@ -26,6 +26,7 @@ use gpui::{
     Subscription, Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, QueueEntry, QueuePlace, Repeat, TrackSummary};
+use ritornel_ui::InteractiveExt as _;
 
 use crate::carry::{self, Carried};
 use crate::icons::icon;
@@ -193,6 +194,7 @@ pub(crate) struct UpNextCard {
     target: Option<Target>,
     drawn: Rc<Drawn>,
     scroll: ScrollHandle,
+    revealed: Rc<RefCell<Option<gpui::FocusHandle>>>,
     /// The star the pointer is on, and the row it is in.
     star: Option<(usize, u32)>,
     /// The row the pointer is on: its stars take the place of its time.
@@ -261,6 +263,7 @@ impl UpNextCard {
             target: None,
             drawn: Rc::default(),
             scroll: ScrollHandle::new(),
+            revealed: Rc::default(),
             star: None,
             hovered: None,
             over: false,
@@ -579,9 +582,10 @@ impl UpNextCard {
         let drawn = Rc::clone(&self.drawn);
         let recording = track.recording_id;
         let said = track.rating;
+        let loved = track.loved;
         let stars = crate::marks::stars(
-            format!("entry-{index}").into(),
-            stars_of(own, track.loved),
+            format!("entry-{id}").into(),
+            stars_of(own, loved),
             self.star
                 .filter(|(row, _)| *row == index)
                 .map(|(_, star)| star),
@@ -595,10 +599,10 @@ impl UpNextCard {
                     card.star = None;
                 }
             },
-            move |card: &mut Self, star, cx| {
+            move |card: &mut Self, action, cx| {
                 let Some(recording) = recording else { return };
                 card.player.update(cx, |player, cx| {
-                    player.click_star(recording, said, Some(ratings_revision), star, cx);
+                    player.star(recording, said, Some(ratings_revision), loved, action, cx);
                 });
             },
         );
@@ -606,7 +610,7 @@ impl UpNextCard {
         let summary = track.clone();
         let carried = Carried::Entries {
             ids: vec![id],
-            name: title,
+            name: title.clone(),
         };
         let hovered = self.hovered == Some(index);
         div()
@@ -634,6 +638,11 @@ impl UpNextCard {
             .items_center()
             .gap(px(10.))
             .rounded(px(9.))
+            .keyboard_button(title, theme::focus_ring())
+            .keyboard_activate({
+                let player = self.player.clone();
+                move |_, cx| player.update(cx, |p, cx| p.jump(id, cx))
+            })
             .hover(theme::hovered)
             .when(menu > 0., |row| row.bg(crate::menu::fill(menu)))
             .when_some(line, |row, line| row.shadow(line))
@@ -712,6 +721,8 @@ impl UpNextCard {
                     .justify_center()
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
+                    .keyboard_button("Remove from queue", theme::focus_ring())
+                    .focus_visible(|s| ritornel_ui::focus_ring(theme::focus_ring(), s).opacity(1.))
                     .hover(theme::hovered_on_fill)
                     .active(theme::pressed)
                     // Not a double-click on the row, nor a drag of it.
@@ -924,7 +935,7 @@ impl Render for UpNextCard {
                 };
                 let own = owns.get(index).copied().flatten();
                 let last = index + 1 == entries.len();
-                list = list.child(self.row(
+                list = list.child(ritornel_ui::reveal_focus(self.row(
                     index,
                     entry,
                     last,
@@ -934,7 +945,7 @@ impl Render for UpNextCard {
                     shown,
                     window,
                     cx,
-                ));
+                )));
             }
             body = body.child(list);
             if more > 0 {
@@ -1028,8 +1039,12 @@ impl Render for UpNextCard {
                 .left_0()
                 .size_full(),
             )
-            .child(
+            .child(ritornel_ui::tab_group(
+                3,
                 div()
+                    .id("up-next-card")
+                    .role(gpui::Role::Region)
+                    .aria_label("Up next")
                     .size_full()
                     .flex()
                     .flex_col()
@@ -1053,9 +1068,27 @@ impl Render for UpNextCard {
                         )
                         .child(self.now_row(&now, window, cx))
                     })
-                    .child(body)
+                    .child(ritornel_ui::autoscroll_on_focus(
+                        Rc::clone(&self.revealed),
+                        body,
+                        {
+                            let scroll = self.scroll.clone();
+                            move |viewport, target, window, _| {
+                                let delta = ritornel_ui::reveal_delta(viewport, target, 0., 8.);
+                                if delta != 0. {
+                                    let offset = scroll.offset();
+                                    let max_y = scroll.max_offset().y.max(px(0.));
+                                    let next_y = (offset.y - px(delta)).clamp(-max_y, px(0.));
+                                    if next_y != offset.y {
+                                        scroll.set_offset(gpui::point(offset.x, next_y));
+                                        window.request_animation_frame();
+                                    }
+                                }
+                            }
+                        },
+                    ))
                     .children(foot),
-            )
+            ))
     }
 }
 
@@ -1083,6 +1116,7 @@ impl UpNextCard {
                 div()
                     .id("up-next-close")
                     .group("up-next-close")
+                    .keyboard_button("Close Up next", theme::focus_ring())
                     .size(px(28.))
                     .rounded_full()
                     .flex()

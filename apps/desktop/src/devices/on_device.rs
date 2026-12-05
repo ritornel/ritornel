@@ -11,6 +11,7 @@ use ritornel_contract::{
     SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceMusicGroupRow, SyncDeviceMusicRow,
     SyncDeviceMusicTrackRow, SyncDevicePendingChange,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use super::changes::{GROUPS, group_noun, group_pop_up, no_group, rule_of, tracks_of};
 use super::model::{Music, Open};
@@ -171,6 +172,7 @@ impl DevicesPage {
             .as_ref()
             .and_then(|pending| words::pending(pending, group.tracks));
         let id = group.group_id.clone();
+        let label = title.clone();
         let row = Row::new(title)
             .lead(self.thumbs.of_group(by, group.art_id))
             .sub(Some(sub))
@@ -181,6 +183,7 @@ impl DevicesPage {
             .draw()
             .debug_selector(|| "music-group".into())
             .id(SharedString::from(format!("music-{id}")))
+            .keyboard_disclosure(label, expanded, theme::focus_ring())
             .hover(theme::hovered)
             .on_click(cx.listener(move |page, _, _, cx| {
                 page.devices

@@ -13,7 +13,7 @@
 //! docs/internals/contract.md). A rating set here shows at once wherever
 //! the song is; if the server refuses it, it goes back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -264,15 +264,20 @@ const FOLLOW_AGAIN: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct Ratings {
     pending: HashMap<Id, (Id, Option<u32>)>,
+    in_flight: HashSet<Id>,
     confirmed: HashMap<Id, (u64, Option<u32>)>,
     revision: u64,
     version: u64,
 }
 
 impl Ratings {
-    fn start(&mut self, recording: Id, key: Id, rating: Option<u32>) {
+    /// Records an optimistic edit. Returns `true` when no request is in flight
+    /// for `recording` and the caller should send now; `false` coalesces until
+    /// the active request finishes so rapid steps never race out of order.
+    fn start(&mut self, recording: Id, key: Id, rating: Option<u32>) -> bool {
         self.pending.insert(recording, (key, rating));
         self.version += 1;
+        self.in_flight.insert(recording)
     }
 
     fn own(&self, recording: Id, saved: Option<u32>, row_revision: Option<u64>) -> Option<u32> {
@@ -288,17 +293,20 @@ impl Ratings {
         saved
     }
 
-    fn finish(&mut self, recording: Id, key: Id) -> bool {
-        if self
-            .pending
-            .get(&recording)
-            .is_some_and(|(pending, _)| *pending == key)
-        {
-            self.pending.remove(&recording);
-            self.version += 1;
-            true
-        } else {
-            false
+    /// Completes an in-flight edit, returning `(was_current, queued_next)`.
+    fn finish(&mut self, recording: Id, key: Id) -> (bool, Option<(Id, Option<u32>)>) {
+        match self.pending.get(&recording).copied() {
+            Some((pending, _)) if pending == key => {
+                self.pending.remove(&recording);
+                self.in_flight.remove(&recording);
+                self.version += 1;
+                (true, None)
+            }
+            Some(next) => (false, Some(next)),
+            None => {
+                self.in_flight.remove(&recording);
+                (false, None)
+            }
         }
     }
 
@@ -1474,26 +1482,52 @@ impl Player {
         self.rated.version
     }
 
-    /// A click on star `star` of `recording`, whose stars the server last
-    /// said were `said`: that many, or none when it has exactly that many.
-    pub(crate) fn click_star(
+    /// Handles a star interaction from [`crate::marks::stars`]. Pointer clicks
+    /// toggle; keyboard/AccessKit slider changes resolve idempotently against
+    /// the recording's live rating so repeated steps never toggle off.
+    pub(crate) fn star(
         &mut self,
         recording: Id,
         said: Option<u32>,
         row_revision: Option<u64>,
-        star: u32,
+        loved: bool,
+        action: crate::marks::StarAction,
         cx: &mut Context<Self>,
     ) {
-        let to = clicked(star, self.own(recording, said, row_revision));
-        self.rate(recording, to, cx);
+        let own = self.own(recording, said, row_revision);
+        match action {
+            crate::marks::StarAction::Click(star) => {
+                self.rate(recording, clicked(star, own), cx);
+            }
+            crate::marks::StarAction::Adjust(change) => {
+                let shown = stars_of(own, loved);
+                let (min, is_home) = match change {
+                    ritornel_ui::SliderChange::Step(_) => {
+                        (if loved && shown > 0 { 1. } else { 0. }, false)
+                    }
+                    ritornel_ui::SliderChange::Set(v) => (0., v <= 0.),
+                };
+                let next = change.apply(f64::from(shown), min..=5.).round() as u32;
+                let target = (next > 0).then_some(next * 20);
+                if (next != shown || is_home) && target != own {
+                    self.rate(recording, target, cx);
+                }
+            }
+        }
     }
 
     /// Sets a recording's stars, or takes them away with `None`.
     pub(crate) fn rate(&mut self, recording: Id, rating: Option<u32>, cx: &mut Context<Self>) {
         let Some(key) = self.key(cx) else { return };
-        let session = self.net.clone();
-        self.rated.start(recording, key, rating);
+        let send_now = self.rated.start(recording, key, rating);
         cx.notify();
+        if send_now {
+            self.send_rating(recording, key, rating, cx);
+        }
+    }
+
+    fn send_rating(&mut self, recording: Id, key: Id, rating: Option<u32>, cx: &mut Context<Self>) {
+        let session = self.net.clone();
         let sent = self.send::<RatingsSet>(
             RatingSetParams {
                 idempotency_key: key,
@@ -1505,14 +1539,17 @@ impl Player {
         cx.spawn(async move |this, cx| {
             let answer = sent.await;
             this.update(cx, |player, cx| {
-                let current_edit = player.rated.finish(recording, key);
+                let same_session = match (&session, &player.net) {
+                    (Some(from), Some(current)) => from.same_session(current),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_session {
+                    return;
+                }
+                let (current_edit, next) = player.rated.finish(recording, key);
                 if let Some(set) = answer {
-                    if session
-                        .as_ref()
-                        .zip(player.net.as_ref())
-                        .is_some_and(|(from, current)| from.same_session(current))
-                        && let Some(revision) = set.receipt.revision
-                    {
+                    if let Some(revision) = set.receipt.revision {
                         player.rated.confirm(recording, set.rating, revision);
                         if set.recording_id != recording {
                             player.rated.confirm(set.recording_id, set.rating, revision);
@@ -1520,6 +1557,9 @@ impl Player {
                     }
                 } else if current_edit {
                     player.say_failed("The stars could not be saved", cx);
+                }
+                if let Some((next_key, next_rating)) = next {
+                    player.send_rating(recording, next_key, next_rating, cx);
                 }
                 cx.notify();
             })
@@ -2078,11 +2118,11 @@ mod tests {
     fn rating_replies_only_retire_their_own_edit() {
         let [song, first, second] = [1, 2, 3].map(|n| Id::from_bytes([n; 16]));
         let mut ratings = Ratings::default();
-        ratings.start(song, first, Some(80));
-        ratings.start(song, second, None);
-        assert!(!ratings.finish(song, first));
+        assert!(ratings.start(song, first, Some(80)));
+        assert!(!ratings.start(song, second, None));
+        assert_eq!(ratings.finish(song, first), (false, Some((second, None))));
         assert_eq!(ratings.own(song, Some(40), None), None);
-        assert!(ratings.finish(song, second));
+        assert_eq!(ratings.finish(song, second), (true, None));
         assert_eq!(ratings.own(song, Some(40), None), Some(40));
     }
 
@@ -2091,11 +2131,11 @@ mod tests {
         let [song, edit] = [1, 2].map(|n| Id::from_bytes([n; 16]));
         for event_first in [true, false] {
             let mut ratings = Ratings::default();
-            ratings.start(song, edit, Some(80));
+            assert!(ratings.start(song, edit, Some(80)));
             if event_first {
                 ratings.revision = 5;
             }
-            assert!(ratings.finish(song, edit));
+            assert_eq!(ratings.finish(song, edit), (true, None));
             ratings.confirm(song, Some(80), 5);
             ratings.revision = 5;
             assert_eq!(ratings.own(song, Some(20), None), Some(80));
@@ -2339,5 +2379,318 @@ mod tests {
             assert_eq!(call(code, None), Some(Mark::here(Status::Fail)));
         }
         assert_eq!(call(ErrorCode::Conflict, None), None);
+    }
+
+    #[gpui::test]
+    fn keyboard_rating_slider_clears_without_writing_loved_unrated_track(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
+            Keystroke, ParentElement, PlatformInput, Render, Styled, VisualContext, Window, div,
+            px, size,
+        };
+
+        cx.executor().allow_parking();
+        let _runtime = crate::net::rt().enter();
+        let (send, mut calls) = mpsc::channel::<String>(8);
+        let (answers, receive) = mpsc::channel::<String>(8);
+        let reply_on =
+            |tx: &mpsc::Sender<String>, rpc: &str, rec_id: Id, rating: Option<u32>, rev: u64| {
+                let v: serde_json::Value =
+                    serde_json::from_str(rpc).unwrap_or_else(|e| unreachable!("rpc json: {e}"));
+                let result = ritornel_contract::RatingSet {
+                    receipt: ritornel_contract::Receipt {
+                        command_id: Id::from_bytes([rev as u8; 16]),
+                        status: ritornel_contract::ReceiptStatus::Done,
+                        revision: Some(rev),
+                    },
+                    recording_id: rec_id,
+                    rating,
+                };
+                let msg = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": v.get("id"),
+                    "result": result,
+                })
+                .to_string();
+                let _ = tx.try_send(msg);
+            };
+        let reply = |rpc: &str, rec_id: Id, rating: Option<u32>, rev: u64| {
+            reply_on(&answers, rpc, rec_id, rating, rev);
+        };
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let net = Arc::new(Net::satellite(client, true));
+        let link = cx.update(crate::link::unlinked);
+        let notices = gpui::AppContext::new(cx, |_| Notices::default());
+        let player = gpui::AppContext::new(cx, |cx| Player::new(&link, notices, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(net)));
+
+        let rec = Id::from_bytes([42; 16]);
+        struct Host {
+            focus: FocusHandle,
+            player: Entity<Player>,
+            rec: Id,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let own = self.player.read(cx).own(self.rec, None, None);
+                let shown = stars_of(own, true); // loved with no explicit rating => 5
+                let rec = self.rec;
+                div()
+                    .id("rating-host")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(crate::marks::stars(
+                        "loved".into(),
+                        shown,
+                        None,
+                        true,
+                        14.,
+                        cx,
+                        |_, _, _, _| {},
+                        move |host: &mut Self, action, cx| {
+                            host.player
+                                .update(cx, |p, cx| p.star(rec, None, None, true, action, cx));
+                        },
+                    ))
+            }
+        }
+
+        let (_host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Host {
+                focus,
+                player: player.clone(),
+                rec,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(300.), px(100.)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+        };
+
+        let recv_rpc = |cx: &mut gpui::VisualTestContext, calls: &mut mpsc::Receiver<String>| {
+            let mut got = None;
+            crate::places::tests::until(cx, "RPC received", |_| {
+                got = calls.try_recv().ok();
+                got.is_some()
+            });
+            got.unwrap_or_else(|| unreachable!("RPC received"))
+        };
+
+        // Focus the Rating slider on a loved, unrated track (shown == 5).
+        press(cx, "tab");
+        // Pressing Home (0) must NOT write a 100 rating; no RPC should be sent.
+        press(cx, "home");
+        assert_eq!(
+            player.read_with(cx, |p, _| p.ratings_version()),
+            0,
+            "Home on loved unrated track must not write a rating"
+        );
+        assert!(calls.try_recv().is_err());
+
+        // Pressing Left drops from 5 -> 4, writing rating = 80.
+        press(cx, "left");
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec, None, None)),
+            Some(80)
+        );
+        let set_rpc = recv_rpc(cx, &mut calls);
+        assert!(set_rpc.contains("\"rating\":80"), "got {set_rpc}");
+        reply(&set_rpc, rec, Some(80), 1);
+        crate::places::tests::until(cx, "80 confirmed", |cx| {
+            player.read_with(cx, |p, _| {
+                p.rated.confirmed.get(&rec) == Some(&(1, Some(80)))
+            })
+        });
+
+        // Now that an explicit rating exists (80), Home clears it explicitly (null).
+        press(cx, "home");
+        assert_eq!(player.read_with(cx, |p, _| p.own(rec, None, None)), None);
+        let clear_rpc = recv_rpc(cx, &mut calls);
+        assert!(clear_rpc.contains("\"rating\":null"), "got {clear_rpc}");
+        reply(&clear_rpc, rec, None, 2);
+        crate::places::tests::until(cx, "clear confirmed", |cx| {
+            player.read_with(cx, |p, _| p.rated.confirmed.get(&rec) == Some(&(2, None)))
+        });
+
+        // Two rapid Increment steps on Some(70) (4 stars) before repaint must
+        // set 100 ONCE and never toggle/erase back to null.
+        let rec_b = Id::from_bytes([18; 16]);
+        player.update(cx, |p, cx| {
+            let inc = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(1.));
+            p.star(rec_b, Some(70), None, false, inc, cx);
+            p.star(rec_b, Some(70), None, false, inc, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_b, Some(70), None)),
+            Some(100)
+        );
+        let five_rpc = recv_rpc(cx, &mut calls);
+        assert!(five_rpc.contains("\"rating\":100"), "got {five_rpc}");
+        reply(&five_rpc, rec_b, Some(100), 3);
+        crate::places::tests::until(cx, "five confirmed", |cx| {
+            player.read_with(cx, |p, _| {
+                p.rated.confirmed.get(&rec_b) == Some(&(3, Some(100)))
+            })
+        });
+        assert!(
+            calls.try_recv().is_err(),
+            "second Increment at 5 stars must not erase rating"
+        );
+
+        // Three rapid Increment steps on Some(40) (2 stars) serialize and
+        // coalesce per recording: first sends 60, holds 80/100 until 60 replies,
+        // then sends the coalesced final 100 (strictly in order, never reversed).
+        let rec_c = Id::from_bytes([19; 16]);
+        player.update(cx, |p, cx| {
+            let inc = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(1.));
+            p.star(rec_c, Some(40), None, false, inc, cx);
+            p.star(rec_c, Some(40), None, false, inc, cx);
+            p.star(rec_c, Some(40), None, false, inc, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_c, Some(40), None)),
+            Some(100)
+        );
+        let first_c = recv_rpc(cx, &mut calls);
+        assert!(first_c.contains("\"rating\":60"), "got {first_c}");
+        assert!(
+            calls.try_recv().is_err(),
+            "follow-up writes must wait for in-flight RPC so they cannot race out of order"
+        );
+        reply(&first_c, rec_c, Some(60), 4);
+        let second_c = recv_rpc(cx, &mut calls);
+        assert!(second_c.contains("\"rating\":100"), "got {second_c}");
+        reply(&second_c, rec_c, Some(100), 5);
+        crate::places::tests::until(cx, "coalesced 100 confirmed", |cx| {
+            player.read_with(cx, |p, _| {
+                p.rated.confirmed.get(&rec_c) == Some(&(5, Some(100)))
+            })
+        });
+        assert!(calls.try_recv().is_err(), "intermediate 80 was coalesced");
+
+        // Loved track rated 5 (displays 0 stars): Decrement must NOT raise to 20.
+        let rec_loved_low = Id::from_bytes([22; 16]);
+        player.update(cx, |p, cx| {
+            let dec = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(-1.));
+            p.star(rec_loved_low, Some(5), None, true, dec, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_loved_low, Some(5), None)),
+            Some(5)
+        );
+        assert!(
+            calls.try_recv().is_err(),
+            "Left on loved track rated 5 must not raise to 20"
+        );
+
+        // Left/Decrement at 0 displayed stars on explicit rating 5 must NOT
+        // clear; explicit Home (Set(0)) DOES clear it to null.
+        let rec_d = Id::from_bytes([20; 16]);
+        player.update(cx, |p, cx| {
+            let dec = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(-1.));
+            p.star(rec_d, Some(5), None, false, dec, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_d, Some(5), None)),
+            Some(5)
+        );
+        assert!(calls.try_recv().is_err(), "Left on rating 5 must not clear");
+        player.update(cx, |p, cx| {
+            let home = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Set(0.));
+            p.star(rec_d, Some(5), None, false, home, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_d, Some(5), None)),
+            None
+        );
+        let cleared_low = recv_rpc(cx, &mut calls);
+        assert!(
+            cleared_low.contains("\"rating\":null"),
+            "Home must clear explicit 0..=9 rating, got {cleared_low}"
+        );
+
+        // Loved track rated 20 (1 star): two Decrement steps clamp at 1 star
+        // (never clearing to 5 and raising to 80); explicit Home clears to null.
+        let rec_e = Id::from_bytes([21; 16]);
+        player.update(cx, |p, cx| {
+            let dec = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(-1.));
+            p.star(rec_e, Some(20), None, true, dec, cx);
+            p.star(rec_e, Some(20), None, true, dec, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_e, Some(20), None)),
+            Some(20)
+        );
+        assert!(
+            calls.try_recv().is_err(),
+            "Left on loved 1-star track must stay at 20, not clear/jump to 80"
+        );
+        player.update(cx, |p, cx| {
+            let home = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Set(0.));
+            p.star(rec_e, Some(20), None, true, home, cx);
+        });
+        assert!(recv_rpc(cx, &mut calls).contains("\"rating\":null"));
+
+        // Stale reply from an old connection after reconnect must NOT drop a
+        // queued edit or in-flight state on the new connection.
+        let rec_reconn = Id::from_bytes([23; 16]);
+        player.update(cx, |p, cx| p.rate(rec_reconn, Some(40), cx));
+        let old_rpc = recv_rpc(cx, &mut calls);
+        let (send2, mut calls2) = mpsc::channel::<String>(8);
+        let (answers2, receive2) = mpsc::channel::<String>(8);
+        let net2 = Arc::new(Net::satellite(
+            Arc::new(ritornel_client::Client::over_memory(send2, receive2)),
+            true,
+        ));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(net2)));
+        // Drain the initial playback.get triggered by LinkEvent::Connected.
+        let init_rpc = recv_rpc(cx, &mut calls2);
+        assert!(init_rpc.contains("playback.get"), "got {init_rpc}");
+        player.update(cx, |p, cx| {
+            p.rate(rec_reconn, Some(60), cx);
+            p.rate(rec_reconn, Some(80), cx);
+        });
+        let new_first = recv_rpc(cx, &mut calls2);
+        assert!(new_first.contains("\"rating\":60"), "got {new_first}");
+        // Deliver the stale reply from the old connection while new_first is in flight.
+        reply(&old_rpc, rec_reconn, Some(40), 1);
+        cx.run_until_parked();
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_reconn, None, None)),
+            Some(80),
+            "stale old-session reply must not clear new session's queued edit"
+        );
+        assert!(
+            calls2.try_recv().is_err(),
+            "stale old-session reply must not release new session's in-flight lock"
+        );
+        reply_on(&answers2, &new_first, rec_reconn, Some(60), 1);
+        let new_second = recv_rpc(cx, &mut calls2);
+        assert!(new_second.contains("\"rating\":80"), "got {new_second}");
     }
 }

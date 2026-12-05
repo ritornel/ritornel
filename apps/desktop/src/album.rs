@@ -35,7 +35,7 @@ use ritornel_contract::{
     ListOpenParams, PlayContext, PlaySource, Predicate, Quality, Query, Row, Sort, SortKey,
     ViewParams,
 };
-use ritornel_ui::{ScrollState, ScrollView};
+use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
 use crate::banner::{self, Actions, Banner, Hung};
 use crate::link::{Link, LinkEvent};
@@ -886,9 +886,11 @@ impl Album {
                 quality: version.quality.clone(),
             };
             let row = Arc::new(TileRow::of_album(tile));
-            line = line.child(
+            line = line.child(ritornel_ui::reveal_focus(
                 div()
                     .id(("version", at))
+                    .rounded(px(4.))
+                    .keyboard_button(name.clone(), theme::focus_ring())
                     .text_color(theme::ink())
                     .font_weight(FontWeight(550.))
                     .hover(|style| style.underline())
@@ -897,7 +899,7 @@ impl Album {
                         cx.emit(AlbumEvent::Open(Arc::clone(&row), None));
                     }))
                     .child(name),
-            );
+            ));
         }
         Some(line)
     }
@@ -969,7 +971,9 @@ impl Album {
                 cx.emit(AlbumEvent::Open(Arc::clone(&opened), lift));
             }));
             let card = crate::carry::record(card, tile, cover_of_record);
-            row = row.child(crate::menu::on_record(card, tile));
+            row = row.child(ritornel_ui::reveal_focus(crate::menu::on_record(
+                card, tile,
+            )));
         }
         Some(
             div()
@@ -977,9 +981,11 @@ impl Album {
                 .pt(px(26.))
                 .border_t_1()
                 .border_color(theme::line())
-                .child(
+                .child(ritornel_ui::reveal_focus(
                     div()
                         .id("more-by")
+                        .rounded(px(6.))
+                        .keyboard_button(format!("More by {artist}"), theme::focus_ring())
                         .mb(px(14.))
                         .flex()
                         .items_baseline()
@@ -992,7 +998,7 @@ impl Album {
                         .on_click(cx.listener(|page, _, _, cx| page.up_to_artist(cx)))
                         .child(format!("More by {artist}"))
                         .child(div().text_color(theme::faint()).child("›")),
-                )
+                ))
                 .child(row),
         )
     }
@@ -1335,6 +1341,8 @@ impl Render for Album {
             page_content,
         )
         .wheel_reader(crate::elastic::wheel)
+        .aria_label("Album")
+        .top_inset(crate::banner::STRIP)
         .transition(self.look.hop, body_opacity)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
         .wrap_content(move |area| crate::frost::faded(body_opacity, area).into_any_element())

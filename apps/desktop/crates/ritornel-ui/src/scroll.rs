@@ -2,17 +2,19 @@
 //! overscroll physics ([`crate::elastic`]), thumb dragging, track click-to-jump,
 //! hover wake, and reduced-motion-aware auto-fade.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Corners, ElementId, Entity, Hitbox, HitboxBehavior,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, RenderOnce, Rgba, ScrollEvent, Styled, Task, WeakEntity, Window, canvas,
-    div, fill, point, px, size,
+    AnyElement, App, Bounds, Context, Corners, ElementId, Entity, FocusHandle, Hitbox,
+    HitboxBehavior, InteractiveElement, IntoElement, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, RenderOnce, Rgba, Role, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, canvas, div, fill,
+    point, prelude::FluentBuilder as _, px, size,
 };
 
+use crate::a11y::{autoscroll_on_focus, reveal_delta};
 use crate::elastic::{Elastic, Wheel};
 
 /// Hit-target width of the right-edge scrollbar rail, in points.
@@ -122,6 +124,7 @@ struct LayoutMetrics {
 pub struct ScrollState {
     top: f32,
     metrics: Rc<LayoutMetrics>,
+    revealed: Rc<RefCell<Option<FocusHandle>>>,
     elastic: Elastic,
     hovered: bool,
     drag_grab: Option<f32>,
@@ -210,6 +213,28 @@ impl ScrollState {
     pub fn shift(&mut self, dy: f32) {
         self.elastic.reset();
         self.top = (self.top + dy).clamp(0., self.max());
+    }
+
+    /// Handles unmodified keyboard scroll keys (`PageUp`, `PageDown`, `Home`,
+    /// `End`, `Up`, `Down`). Returns `true` when the key was consumed.
+    pub fn scroll_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let vp = self.metrics.viewport.get();
+        let max = (self.metrics.height.get() - vp).max(0.);
+        if keystroke.modifiers.modified() || vp <= 0. || max <= OVERFLOW_EPSILON {
+            return false;
+        }
+        let page = (vp * 0.85).max(64.);
+        let dy = match keystroke.key.as_str() {
+            "pageup" => -page,
+            "pagedown" => page,
+            "home" => -self.top,
+            "end" => max - self.top,
+            "up" => -64.,
+            "down" => 64.,
+            _ => return false,
+        };
+        self.jump(dy, vp, cx);
+        true
     }
 
     /// Computes scrollbar opacity (`0.0..=1.0`) and whether fade-out is in flight.
@@ -434,9 +459,11 @@ pub struct ScrollView {
     hop: f32,
     body_opacity: f32,
     scrollbar_inset: f32,
+    top_inset: f32,
     content: AnyElement,
     wrap_content: Option<Box<dyn FnOnce(AnyElement) -> AnyElement>>,
     overlay: Option<AnyElement>,
+    aria_label: Option<SharedString>,
 }
 
 impl std::fmt::Debug for ScrollView {
@@ -465,10 +492,18 @@ impl ScrollView {
             hop: 0.,
             body_opacity: 1.,
             scrollbar_inset: 0.,
+            top_inset: 0.,
             content: content.into_any_element(),
             wrap_content: None,
             overlay: None,
+            aria_label: None,
         }
+    }
+
+    /// Accessible region label exposed to assistive technology.
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
     }
 
     /// Sets the platform wheel reader (e.g. AppKit rubber-band scroll details).
@@ -491,6 +526,13 @@ impl ScrollView {
         self
     }
 
+    /// Top inset kept clear when auto-scrolling focused descendants into view
+    /// (e.g. a collapsing sticky banner).
+    pub fn top_inset(mut self, inset: f32) -> Self {
+        self.top_inset = inset;
+        self
+    }
+
     /// Wraps the translated content column (e.g. for frost/backdrop pass hooks).
     pub fn wrap_content(mut self, wrap: impl FnOnce(AnyElement) -> AnyElement + 'static) -> Self {
         self.wrap_content = Some(Box::new(wrap));
@@ -510,6 +552,7 @@ impl RenderOnce for ScrollView {
         let state_read = self.state.read(cx);
         let shown = state_read.shown();
         let metrics = Rc::clone(&state_read.metrics);
+        let revealed = Rc::clone(&state_read.revealed);
         let page_metrics = Rc::clone(&metrics);
 
         let mut page_area = div()
@@ -569,18 +612,35 @@ impl RenderOnce for ScrollView {
                 .size_full(),
             );
 
-        div()
-            .id(self.id)
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .on_scroll(move |event, _, cx| {
-                let wheel = wheel_reader(event);
-                wheel_state.update(cx, |s, cx| s.wheel(wheel, cx));
-            })
-            .child(page_area)
-            .children(self.overlay)
-            .child(scrollbar)
+        let reveal_state = self.state.clone();
+        let top_inset = self.top_inset;
+        autoscroll_on_focus(
+            revealed,
+            div()
+                .id(self.id)
+                .when_some(self.aria_label, |root, label| {
+                    root.role(Role::Region).aria_label(label)
+                })
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .on_scroll(move |event, _, cx| {
+                    let wheel = wheel_reader(event);
+                    wheel_state.update(cx, |s, cx| s.wheel(wheel, cx));
+                })
+                .child(page_area)
+                .children(self.overlay)
+                .child(scrollbar),
+            move |viewport, target, window, cx| {
+                let delta = reveal_delta(viewport, target, top_inset, 8.);
+                if delta != 0. {
+                    reveal_state.update(cx, |s, cx| {
+                        s.jump(delta, f32::from(viewport.size.height), cx);
+                    });
+                    window.request_animation_frame();
+                }
+            },
+        )
     }
 }
 
@@ -893,5 +953,159 @@ mod tests {
         cx.run_until_parked();
         assert!(!scroll.read_with(cx, |s, _| s.hovered));
         assert!(scroll.read_with(cx, |s, _| s.drag_grab.is_none()));
+    }
+
+    #[gpui::test]
+    fn keyboard_scroll_keys_scroll_and_clamp_when_overflowing(cx: &mut TestAppContext) {
+        let (_host, scroll, cx) = mount(1600., false, cx);
+        let key = |k: &str| Keystroke {
+            modifiers: Modifiers::none(),
+            key: k.to_owned(),
+            key_char: None,
+        };
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("pagedown"), cx)));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 340.).abs() < 1e-3);
+
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("down"), cx)));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 404.).abs() < 1e-3);
+
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("end"), cx)));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 1200.).abs() < 1e-3);
+
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("up"), cx)));
+        assert!((scroll.read_with(cx, |s, _| s.top()) - 1136.).abs() < 1e-3);
+
+        assert!(scroll.update(cx, |s, cx| s.scroll_key(&key("home"), cx)));
+        assert_eq!(scroll.read_with(cx, |s, _| s.top()), 0.);
+
+        assert!(!scroll.update(cx, |s, cx| s.scroll_key(&key("a"), cx)));
+    }
+
+    #[gpui::test]
+    fn tabbing_to_offscreen_reveal_focus_scrolls_into_view_and_respects_manual_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::a11y::{InteractiveExt as _, handle_tab_navigation, reveal_focus};
+        use gpui::{KeyDownEvent, KeyUpEvent, PlatformInput};
+
+        struct ListHost {
+            focus: FocusHandle,
+            scroll: Entity<ScrollState>,
+        }
+        impl Render for ListHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let vp = f32::from(window.viewport_size().height);
+                let _ = self.scroll.update(cx, |s, cx| s.frame(vp, window, cx));
+                let mut rows = div().flex().flex_col();
+                for i in 0..10usize {
+                    rows = rows.child(reveal_focus(
+                        div()
+                            .id(("row", i))
+                            .debug_selector(move || format!("row-{i}"))
+                            .h(px(40.))
+                            .w_full()
+                            .keyboard_button(format!("Row {i}"), rgba(0x5588ffff)),
+                    ));
+                }
+                div()
+                    .id("scroll-focus-root")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        ScrollView::new("list", self.scroll.clone(), 300., test_style(), rows)
+                            .top_inset(20.),
+                    )
+            }
+        }
+
+        let scroll = cx.new(|_| ScrollState::new());
+        let scroll_ref = scroll.clone();
+        let (_host, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            ListHost {
+                focus,
+                scroll: scroll_ref,
+            }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(300.), px(120.)));
+        assert!(cx.refresh().is_ok());
+        assert_eq!(scroll.read_with(cx, |s, _| s.top()), 0.);
+
+        let press = |cx: &mut VisualTestContext, spec: &'static str| -> usize {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            // Drive scheduled frames (including request_animation_frame) without
+            // forcing an extra refresh, verifying rendered bounds actually move.
+            cx.run_until_parked();
+            let scheduled = cx.update(|w, cx| w.simulate_next_frame(cx));
+            cx.run_until_parked();
+            scheduled
+        };
+
+        // Tab past the 3 visible rows (120px viewport / 40px rows) down to row 6.
+        let mut scheduled = 0;
+        for _ in 0..7 {
+            scheduled += press(cx, "tab");
+        }
+        assert!(
+            scheduled > 0,
+            "ScrollView autoscroll must schedule a real next frame via request_animation_frame"
+        );
+        let scrolled = scroll.read_with(cx, |s, _| s.top());
+        assert!(
+            scrolled >= 160.,
+            "tabbing into offscreen row 6 must scroll viewport down (got top={scrolled})"
+        );
+        let row6 = cx
+            .debug_bounds("row-6")
+            .unwrap_or_else(|| unreachable!("row-6 rendered"));
+        assert!(
+            f32::from(row6.top()) >= 0. && f32::from(row6.bottom()) <= 120.,
+            "row-6 rendered bounds must be inside viewport without forced refresh (got {row6:?})"
+        );
+
+        // Manual scroll back to top while focus stays on row 6 must NOT snap back.
+        scroll.update(cx, |s, cx| s.jump(-scrolled, 120., cx));
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
+        assert_eq!(
+            scroll.read_with(cx, |s, _| s.top()),
+            0.,
+            "manual scroll must not snap back while focus stays on the same handle"
+        );
+
+        // Tabbing to row 7 (new focus handle) reveals row 7 again.
+        press(cx, "tab");
+        assert!(
+            scroll.read_with(cx, |s, _| s.top()) >= 200.,
+            "tabbing to next offscreen row reveals it again"
+        );
+
+        // Shift+Tab back up to row 0 scrolls back to the top.
+        for _ in 0..7 {
+            press(cx, "shift-tab");
+        }
+        assert_eq!(
+            scroll.read_with(cx, |s, _| s.top()),
+            0.,
+            "Shift+Tab back to first row scrolls back to top"
+        );
     }
 }

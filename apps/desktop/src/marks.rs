@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Bounds, ContentMask, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, canvas, div, point, prelude::FluentBuilder,
-    px, size,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, canvas, div, point,
+    prelude::FluentBuilder, px, size,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use crate::theme::{self, Status};
 
@@ -116,13 +117,22 @@ fn said_after(mark: gpui::AnyElement, words: impl Into<SharedString>) -> Div {
         .child(div().min_w_0().truncate().child(words.into()))
 }
 
+/// Interaction emitted by [`stars`]: pointer clicks toggle a clicked star,
+/// while keyboard/AccessKit slider adjustments resolve idempotently against
+/// live rating state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StarAction {
+    Click(u32),
+    Adjust(ritornel_ui::SliderChange),
+}
+
 /// Five stars: in the accent when set, and while the pointer is on them,
 /// filled up to the one it is on. `hovered` is the star the pointer is on,
 /// which the view holding them keeps since a star's colour depends on its
-/// neighbour's hover. A click sets that many; whether it takes them away is
-/// the caller's to decide. The pointer coming onto a star and leaving it are
-/// told apart, since leaving one star for the next may be heard after coming
-/// onto it.
+/// neighbour's hover. Pointer clicks emit [`StarAction::Click`]; keyboard and
+/// AccessKit slider adjustments emit [`StarAction::Adjust`]. The pointer coming
+/// onto a star and leaving it are told apart, since leaving one star for the
+/// next may be heard after coming onto it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stars<V: 'static>(
     key: SharedString,
@@ -132,18 +142,36 @@ pub(crate) fn stars<V: 'static>(
     size: f32,
     cx: &mut Context<V>,
     on_hover: impl Fn(&mut V, u32, bool, &mut Context<V>) + Clone + 'static,
-    on_click: impl Fn(&mut V, u32, &mut Context<V>) + Clone + 'static,
-) -> Div {
+    on_action: impl Fn(&mut V, StarAction, &mut Context<V>) + Clone + 'static,
+) -> Stateful<Div> {
     let off = gpui::Rgba {
         a: 0.2,
         ..theme::ink()
     };
+    let entity = cx.entity().downgrade();
+    let adjust = on_action.clone();
     let mut row = div()
+        .id(SharedString::from(format!("{key}-stars")))
+        .rounded(px(4.))
         .flex()
         .flex_none()
         .items_center()
         .text_size(px(size))
-        .line_height(px(size));
+        .line_height(px(size))
+        .keyboard_slider(
+            "Rating",
+            ritornel_ui::Slider {
+                value: f64::from(shown),
+                range: 0.0..=5.,
+                step: 1.,
+                big_step: 1.,
+                enabled,
+            },
+            theme::focus_ring(),
+            move |change, _, cx| {
+                let _ = entity.update(cx, |view, cx| adjust(view, StarAction::Adjust(change), cx));
+            },
+        );
     for star in 1..=5u32 {
         let color = match hovered.filter(|_| enabled) {
             Some(at) if star <= at => theme::ink(),
@@ -159,7 +187,7 @@ pub(crate) fn stars<V: 'static>(
             .child("★");
         if enabled {
             let hover = on_hover.clone();
-            let click = on_click.clone();
+            let click = on_action.clone();
             cell = cell
                 .cursor_pointer()
                 .on_hover(cx.listener(move |view, over: &bool, _, cx| {
@@ -171,7 +199,7 @@ pub(crate) fn stars<V: 'static>(
                     cx.listener(move |view, _, _, cx| {
                         // Not a double-click on the row it is in.
                         cx.stop_propagation();
-                        click(view, star, cx);
+                        click(view, StarAction::Click(star), cx);
                     }),
                 );
         }

@@ -10,6 +10,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px, relative,
 };
 use ritornel_contract::{SyncDeviceActionKind, SyncDeviceActionReason};
+use ritornel_ui::InteractiveExt as _;
 
 use super::{chevron, words};
 use crate::theme;
@@ -300,6 +301,8 @@ pub(super) fn chip(label: &'static str, count: Option<u64>, on: bool) -> gpui::S
         .h(px(28.))
         .px(px(11.))
         .rounded_full()
+        .keyboard_button(label, theme::focus_ring())
+        .aria_toggled(on.into())
         .text_size(px(13.))
         .whitespace_nowrap()
         .when(on, |chip| chip.bg(theme::fill2()).text_color(theme::ink()))

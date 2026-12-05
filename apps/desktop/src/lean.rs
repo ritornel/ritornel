@@ -60,6 +60,7 @@ use ritornel_contract::{
     Event, Fact, FactKind, Id, Phrase, QueueEntry, QueueOrder, QueueWindowParams, SkipDirection,
     TrackHistoryParams, TrackSummary,
 };
+use ritornel_ui::InteractiveExt as _;
 
 use crate::bar::{clock, tabular};
 use crate::icons::icon;
@@ -433,6 +434,7 @@ pub(crate) enum LeanEvent {
 impl EventEmitter<LeanEvent> for LeanBack {}
 
 pub(crate) struct LeanBack {
+    pub(crate) focus: gpui::FocusHandle,
     player: Entity<Player>,
     net: Option<Arc<Net>>,
     stage: Stage,
@@ -541,6 +543,7 @@ impl LeanBack {
             Stage::Waiting { asked: now }
         };
         let mut lean = Self {
+            focus: cx.focus_handle(),
             player,
             net,
             stage,
@@ -613,6 +616,14 @@ impl LeanBack {
     /// Whether it is on its way out.
     pub(crate) fn leaving(&self) -> bool {
         matches!(self.stage, Stage::Leaving { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_leaving(&mut self) {
+        self.stage = Stage::Leaving {
+            start: Instant::now() + Duration::from_secs(60),
+            from: self.cover_at.unwrap_or_default(),
+        };
     }
 
     /// Whether it covers the window whole, so that nothing under it need be drawn.
@@ -1584,6 +1595,7 @@ impl Render for LeanBack {
         let lean = cx.entity().downgrade();
         let closer = div()
             .id("lean-close")
+            .keyboard_button("Close Lean back", theme::focus_ring())
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1803,9 +1815,10 @@ impl Render for LeanBack {
                     player.update(cx, doing);
                 }
             };
-            let skip = |id: &'static str, name: &'static str| {
+            let skip = |id: &'static str, name: &'static str, label: &'static str| {
                 div()
                     .id(id)
+                    .keyboard_button(label, theme::focus_ring())
                     .size(px(36.))
                     .flex_none()
                     .rounded_full()
@@ -1820,27 +1833,30 @@ impl Render for LeanBack {
             let foot_width = width - 2. * edge;
             let recording = track.recording_id;
             let said = track.rating;
-            let stars = crate::marks::stars(
-                "lean".into(),
-                stars_of(own, track.loved),
-                self.star,
-                recording.is_some(),
-                16.,
-                cx,
-                |lean: &mut Self, star, over, _| {
-                    if over {
-                        lean.star = Some(star);
-                    } else if lean.star == Some(star) {
-                        lean.star = None;
-                    }
-                },
-                move |lean: &mut Self, star, cx| {
-                    let Some(recording) = recording else { return };
-                    lean.player.update(cx, |player, cx| {
-                        player.click_star(recording, said, None, star, cx);
-                    });
-                },
-            );
+            let loved = track.loved;
+            let stars = ritornel_ui::within_modal(&self.focus, || {
+                crate::marks::stars(
+                    "lean".into(),
+                    stars_of(own, loved),
+                    self.star,
+                    recording.is_some(),
+                    16.,
+                    cx,
+                    |lean: &mut Self, star, over, _| {
+                        if over {
+                            lean.star = Some(star);
+                        } else if lean.star == Some(star) {
+                            lean.star = None;
+                        }
+                    },
+                    move |lean: &mut Self, action, cx| {
+                        let Some(recording) = recording else { return };
+                        lean.player.update(cx, |player, cx| {
+                            player.star(recording, said, None, loved, action, cx);
+                        });
+                    },
+                )
+            });
             let artist = track.artist.as_deref().unwrap_or("Unknown artist");
             let mut said = format!("{artist} · {}", clock(position));
             if duration > 0 {
@@ -1871,13 +1887,16 @@ impl Render for LeanBack {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    skip("lean-previous", "previous").on_click(act(|player, cx| {
-                        player.skip(SkipDirection::Previous, cx);
-                    })),
+                    skip("lean-previous", "previous", "Previous track")
+                        .on_click(act(|p, cx| p.skip(SkipDirection::Previous, cx))),
                 )
                 .child(
                     div()
                         .id("lean-play")
+                        .keyboard_button(
+                            if playing { "Pause" } else { "Play" },
+                            theme::focus_ring(),
+                        )
                         .size(px(46.))
                         .flex_none()
                         .rounded_full()
@@ -1890,9 +1909,10 @@ impl Render for LeanBack {
                         .active(theme::pressed)
                         .on_click(act(|player, cx| player.toggle(cx))),
                 )
-                .child(skip("lean-next", "next").on_click(act(|player, cx| {
-                    player.skip(SkipDirection::Next, cx);
-                })))
+                .child(
+                    skip("lean-next", "next", "Next track")
+                        .on_click(act(|p, cx| p.skip(SkipDirection::Next, cx))),
+                )
                 .child(
                     div()
                         .flex_shrink(1.)
@@ -1969,21 +1989,29 @@ impl Render for LeanBack {
             self.drift_tick = None;
         }
 
-        div()
-            .absolute()
-            .size_full()
-            .child(
-                div()
-                    .id("lean")
-                    .absolute()
-                    .size_full()
-                    .occlude()
-                    .overflow_hidden()
-                    .bg(bg)
-                    .opacity(opacity)
-                    .children(layers),
-            )
-            .children(flying)
+        // Deferred above priority-1 popovers (Search, picker, Devices cards, menus).
+        gpui::deferred(
+            div()
+                .absolute()
+                .size_full()
+                .child(ritornel_ui::tab_group(
+                    5,
+                    div()
+                        .id("lean")
+                        .track_focus(&self.focus)
+                        .role(gpui::Role::Dialog)
+                        .aria_label("Lean back")
+                        .absolute()
+                        .size_full()
+                        .occlude()
+                        .overflow_hidden()
+                        .bg(bg)
+                        .opacity(opacity)
+                        .children(layers),
+                ))
+                .children(flying),
+        )
+        .with_priority(2)
     }
 }
 

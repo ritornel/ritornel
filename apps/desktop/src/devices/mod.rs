@@ -30,15 +30,16 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred,
-    div, px, relative,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render,
+    Role as A11yRole, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, canvas, deferred, div, px, relative,
 };
 use ritornel_contract::{
     Id, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState, SyncDeviceActivity,
     SyncDeviceAttentionCode, SyncDeviceDetail, SyncDeviceKind, SyncDeviceOnConnect,
     SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceSetup, SyncDeviceUnit,
 };
+use ritornel_ui::{InteractiveExt as _, step_focus};
 
 pub(crate) use model::Devices;
 use model::{Doing, MainButton, Open, Primary, Shown, View};
@@ -251,6 +252,13 @@ impl DevicesPage {
         self.found = rules::Found::default();
         let text = text.into();
         self.field.update(cx, |field, cx| {
+            field.aria_label = match typing {
+                Typing::Name => "Device name",
+                Typing::Reserve => "Reserved space",
+                Typing::Limit => "Space limit",
+                Typing::Find(_) => "Find artist, album, or track",
+            }
+            .into();
             field.fill(text, cx);
             field.focus_all(window, cx);
         });
@@ -319,7 +327,10 @@ impl DevicesPage {
                 .border_1()
                 .border_color(theme::acc())
                 .text_size(px(13.))
-                .on_mouse_down_out(cx.listener(move |page, _, _, cx| {
+                .on_mouse_down_out(cx.listener(move |page, _, window, cx| {
+                    if !ritornel_ui::modal_allows(&None, window, cx) {
+                        return;
+                    }
                     // A name is kept as the Finder keeps one, by clicking
                     // elsewhere; anything else is put away.
                     if typing == Typing::Name {
@@ -554,9 +565,10 @@ impl DevicesPage {
         let mixed = ordered
             .first()
             .is_some_and(|first| ordered.iter().any(|one| group(one) != group(first)));
+        let ids: Rc<[Id]> = ordered.iter().map(|d| d.device_id).collect();
         let mut column = div().flex().flex_col().gap(px(3.));
         let mut last = None;
-        for device in ordered {
+        for (at, device) in ordered.into_iter().enumerate() {
             let of = group(device);
             if mixed && last != Some(of) {
                 column = column.child(
@@ -572,12 +584,12 @@ impl DevicesPage {
             }
             last = Some(of);
             let here = chosen == Some(device.device_id);
-            column = column.child(self.tab(device, here, clock, cx));
+            column = column.child(self.tab(device, here, at, Rc::clone(&ids), clock, cx));
         }
         let may_add = self.devices.read(cx).may_add();
         column.when(may_add, |column| {
             column.child(div().mt(px(8.)).pl(px(6.)).child(
-                icon_button("add-device", "plus").on_click(cx.listener(
+                icon_button("add-device", "plus", "Add device").on_click(cx.listener(
                     |page, event: &ClickEvent, window, cx| {
                         let entries = page.add_entries(cx);
                         crate::menu::popup(
@@ -599,6 +611,8 @@ impl DevicesPage {
         &self,
         device: &SyncDevice,
         chosen: bool,
+        at: usize,
+        ids: Rc<[Id]>,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -639,6 +653,18 @@ impl DevicesPage {
                     .active(theme::pressed)
             })
             .when(quiet, |tab| tab.text_color(theme::dim()))
+            .keyboard_focus(theme::focus_ring())
+            .role(A11yRole::ListBoxOption)
+            .aria_label(name.clone())
+            .aria_selected(chosen)
+            .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
+                if let Some(next) = step_focus(&event.keystroke, at, ids.len(), false, window, cx)
+                    && let Some(&target) = ids.get(next)
+                {
+                    page.open(target, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_click(cx.listener(move |page, _, _, cx| page.open(id, cx)))
             .child(
                 div()
@@ -734,7 +760,7 @@ impl DevicesPage {
                     page.devices.update(cx, |devices, cx| devices.eject(cx));
                 }))
         });
-        let more = icon_button("device-more", "dots")
+        let more = icon_button("device-more", "dots", "Device actions")
             .size(36.)
             .on_click(cx.listener(|page, event: &ClickEvent, window, cx| {
                 let entries = page.device_entries(cx);
@@ -761,7 +787,7 @@ impl DevicesPage {
             other => other,
         };
         let aside = words::away(device, &state, clock);
-        let about = icon_button("device-about", "info")
+        let about = icon_button("device-about", "info", "Device details")
             .size(24.)
             .lit(card == Some(Card::About))
             .on_click(cx.listener(|page, _, _, cx| page.toggle_card(Card::About, cx)));
@@ -982,7 +1008,8 @@ impl DevicesPage {
             .child(state_mark(state, words))
             .child(state.words.clone())
             .when(opens, |pill| {
-                pill.child(icon("chevron", 12., words))
+                pill.keyboard_disclosure(state.words.clone(), open, theme::focus_ring())
+                    .child(icon("chevron", 12., words))
                     .active(theme::pressed)
                     .on_click(cx.listener(|page, _, _, cx| page.toggle_card(Card::State, cx)))
             })
@@ -1030,8 +1057,9 @@ impl DevicesPage {
         if mods.platform || mods.control || mods.alt || mods.function || mods.shift {
             return false;
         }
-        if self.card.is_some() && keystroke.key == "escape" {
+        if keystroke.key == "escape" && (self.card.is_some() || self.forgetting.is_some()) {
             self.close_card();
+            self.forgetting = None;
             cx.notify();
             return true;
         }
@@ -1104,6 +1132,10 @@ impl DevicesPage {
                     .rounded(px(8.))
                     .border_1()
                     .cursor_pointer()
+                    .role(A11yRole::ListBoxOption)
+                    .aria_label(said)
+                    .aria_selected(on)
+                    .when(marked == Some(key), |cell| cell.aria_active_descendant())
                     .when(on, |cell| cell.bg(theme::lit()).border_color(lit_edge()))
                     .when(!on, |cell| {
                         cell.border_color(gpui::transparent_black())
@@ -1178,6 +1210,8 @@ impl DevicesPage {
         deferred(
             theme::card(14.)
                 .id(name)
+                .role(A11yRole::Dialog)
+                .aria_label(name)
                 .debug_selector(move || name.into())
                 // What is under the card takes no pointer while it is open.
                 .occlude()
@@ -1476,15 +1510,20 @@ impl DevicesPage {
     /// rest on `fill`, and under the pointer take `fill2` and an edge. A part
     /// with something waiting to be done has an amber dot beside its name,
     /// whichever is shown.
-    fn tiles(&self, tiles: Vec<tiles::Tile>, shown: View, cx: &Context<Self>) -> Div {
+    fn tiles(&self, tiles: Vec<tiles::Tile>, shown: View, cx: &Context<Self>) -> Stateful<Div> {
+        let views: Vec<View> = tiles.iter().map(|tile| tile.view).collect();
         div()
+            .id("device-tiles")
+            .role(A11yRole::TabList)
+            .aria_label("Device sections")
             .debug_selector(|| "tiles".into())
             .flex()
             .gap(px(10.))
-            .children(tiles.into_iter().map(|tile| {
+            .children(tiles.into_iter().enumerate().map(|(at, tile)| {
                 let (view, label) = (tile.view, tile.label);
                 let on = view == shown;
                 let quiet = tile.quiet();
+                let views = views.clone();
                 let sub = match tile.status {
                     Some(status) => said(status.into(), tile.sub),
                     None => div().truncate().child(tile.sub),
@@ -1512,6 +1551,16 @@ impl DevicesPage {
                     .rounded(px(10.))
                     .border_1()
                     .cursor_pointer()
+                    .keyboard_tab(label, on, theme::focus_ring())
+                    .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
+                        if let Some(next) =
+                            step_focus(&event.keystroke, at, views.len(), true, window, cx)
+                            && let Some(&target) = views.get(next)
+                        {
+                            page.show(target, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .when(on, |tile| tile.bg(theme::lit()).border_color(lit_edge()))
                     .when(!on, |tile| {
                         tile.bg(theme::fill())
@@ -1885,52 +1934,61 @@ impl Render for DevicesPage {
                         ),
                 )
         });
-        let page = div()
-            .absolute()
-            .left(px(gutter + aside))
-            .top_0()
-            .w(px(content))
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .debug_selector(|| "device-head".into())
-                    .flex_none()
-                    .pt(px(TOP))
-                    .pb(px(HEAD_BOTTOM))
-                    .children(problem.map(|problem| div().mb(px(16.)).child(problem)))
-                    .child(head),
-            )
-            // A hairline under the header once anything is scrolled under it.
-            .child(
-                div()
-                    .debug_selector(|| "device-head-line".into())
-                    .flex_none()
-                    .h(px(1.))
-                    .when(top > 0.5, |line| line.bg(theme::line())),
-            )
-            .children(list);
+        let page = ritornel_ui::tab_group(
+            2,
+            div()
+                .absolute()
+                .left(px(gutter + aside))
+                .top_0()
+                .w(px(content))
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .debug_selector(|| "device-head".into())
+                        .flex_none()
+                        .pt(px(TOP))
+                        .pb(px(HEAD_BOTTOM))
+                        .children(problem.map(|problem| div().mb(px(16.)).child(problem)))
+                        .child(head),
+                )
+                // A hairline under the header once anything is scrolled under it.
+                .child(
+                    div()
+                        .debug_selector(|| "device-head-line".into())
+                        .flex_none()
+                        .h(px(1.))
+                        .when(top > 0.5, |line| line.bg(theme::line())),
+                )
+                .children(list),
+        );
         div()
             .id("devices")
+            .role(A11yRole::Main)
+            .aria_label("Devices")
             .relative()
             .size_full()
             .overflow_hidden()
             .on_scroll(cx.listener(Self::on_scroll))
             .child(page)
             .children(column.map(|column| {
-                div()
-                    .id("device-column")
-                    .debug_selector(|| "device-column".into())
-                    .absolute()
-                    .left(px(gutter - 10.))
-                    .top_0()
-                    .w(px(COLUMN + 10.))
-                    .h_full()
-                    .overflow_y_scroll()
-                    .pt(px(TOP - 6.))
-                    .pb(px(24.))
-                    .child(column)
+                ritornel_ui::tab_group(
+                    1,
+                    div()
+                        .id("device-column")
+                        .role(A11yRole::ListBox)
+                        .debug_selector(|| "device-column".into())
+                        .absolute()
+                        .left(px(gutter - 10.))
+                        .top_0()
+                        .w(px(COLUMN + 10.))
+                        .h_full()
+                        .overflow_y_scroll()
+                        .pt(px(TOP - 6.))
+                        .pb(px(24.))
+                        .child(column),
+                )
             }))
     }
 }

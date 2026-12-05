@@ -2196,6 +2196,27 @@ fn a_device_is_renamed_where_its_name_is(cx: &mut TestAppContext) {
     open.settle();
     assert!(open.drawn("device-field"));
     open.cx.simulate_input("Pocket");
+    // A click outside while a modal dialog (e.g. Lean back) is active must not
+    // commit the rename RPC behind the modal.
+    let modal = open.cx.update(|window, cx| {
+        let h = cx.focus_handle();
+        ritornel_ui::set_modal(Some(h.clone()), window, cx);
+        h
+    });
+    open.cx.simulate_mouse_down(
+        gpui::point(px(2.), px(2.)),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    open.settle();
+    assert!(
+        open.fake.asked("devices.set").is_empty(),
+        "outside click while modal is active must not send rename RPC"
+    );
+    assert!(open.drawn("device-field"));
+    drop(modal);
+    open.cx
+        .update(|window, cx| ritornel_ui::set_modal(None, window, cx));
     page.update(open.cx, DevicesPage::entered);
     open.settle();
     assert_eq!(open.fake.last("devices.set")["name"], json!("Pocket"));
@@ -6019,4 +6040,187 @@ fn a_zune_hides_unsupported_controls_omits_retag_sizes_and_keeps_counter_history
     open.heard(1, &[SyncDeviceChange::Plays], None);
     open.settle();
     assert!(open.drawn("play-counts"));
+}
+
+#[gpui::test]
+fn devices_tab_traversal_arrow_keys_activation_and_escape_work_without_mouse(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{
+        Context, FocusHandle, InteractiveElement as _, KeyDownEvent, KeyUpEvent, Keystroke,
+        PlatformInput, Render, Window, div,
+    };
+
+    struct DevicesHost {
+        focus: FocusHandle,
+        page: Entity<DevicesPage>,
+    }
+
+    impl Render for DevicesHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            let page = self.page.clone();
+            div()
+                .id("devices-host")
+                .track_focus(&self.focus)
+                .size_full()
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if page.update(cx, |p, cx| p.key(&event.keystroke, cx)) {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(self.page.clone())
+        }
+    }
+
+    let press = |cx: &mut VisualTestContext, spec: &'static str| {
+        let keystroke =
+            Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+        cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        });
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
+    };
+
+    cx.executor().allow_parking();
+    let fake = Fake::with(vec![player(1, "Alpha Player"), player(2, "Beta Player")]);
+    let mut net = hub(&fake);
+    let Some(client) = Arc::get_mut(&mut net.client) else {
+        unreachable!("test net owns the only client handle");
+    };
+    let events = client.take_events();
+    let net = Arc::new(net);
+    let link = cx.update(crate::link::unlinked);
+    let notices = cx.new(|_| Notices::default());
+    let devices = cx.new(|cx| Devices::new(&link, notices, cx));
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let focus = cx.focus_handle();
+        let page = cx.new(|cx| DevicesPage::new(devices.clone(), focus.clone(), cx));
+        window.focus(&focus, cx);
+        DevicesHost { focus, page }
+    });
+    cx.simulate_window_resize(cx.window_handle(), size(px(1400.), px(1000.)));
+    link.update(cx, |link, cx| link.connect(net, events, cx));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while devices.read_with(cx, |d, _| {
+        d.open.as_ref().and_then(|o| o.detail.as_ref()).is_none()
+    }) {
+        assert!(Instant::now() < deadline, "device detail loaded");
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(cx.refresh().is_ok());
+    let page = host.read_with(cx, |h, _| h.page.clone());
+
+    // Tab enters the sidebar device column first (tab_group 1 -> Alpha Player),
+    // and Down switches to Beta Player; Up switches back to Alpha Player.
+    press(cx, "tab");
+    assert_eq!(
+        devices.read_with(cx, |d, _| d.open.as_ref().map(|o| o.id)),
+        Some(id(1))
+    );
+    press(cx, "down");
+    assert_eq!(
+        devices.read_with(cx, |d, _| d.open.as_ref().map(|o| o.id)),
+        Some(id(2))
+    );
+    press(cx, "up");
+    assert_eq!(
+        devices.read_with(cx, |d, _| d.open.as_ref().map(|o| o.id)),
+        Some(id(1))
+    );
+
+    // Tab advances past both sidebar devices into the main pane (tab_group 2)
+    // and Shift+Tab reverses back to the previous tab stop.
+    let mut unique = Vec::new();
+    for _ in 0..8 {
+        if let Some(focused) = cx.update(|window, cx| window.focused(cx))
+            && !unique.contains(&focused)
+        {
+            unique.push(focused);
+        }
+        press(cx, "tab");
+    }
+    assert!(
+        unique.len() >= 6,
+        "Tab traverses sidebar, header, tiles, and controls (got {})",
+        unique.len()
+    );
+    let before_back = cx.update(|window, cx| window.focused(cx));
+    press(cx, "shift-tab");
+    assert_ne!(cx.update(|window, cx| window.focused(cx)), before_back);
+
+    // Tab until we reach the device-about disclosure or tiles; verify Enter
+    // activates About card and Escape closes it.
+    let root = host.read_with(cx, |h, _| h.focus.clone());
+    cx.update(|window, cx| window.focus(&root, cx));
+    let mut opened_about = false;
+    for _ in 0..12 {
+        press(cx, "tab");
+        if cx.debug_bounds("about-card").is_none() {
+            let before_card = page.read_with(cx, |p, _| p.card);
+            press(cx, "enter");
+            if matches!(
+                page.read_with(cx, |p, _| p.card),
+                Some((_, super::Card::About))
+            ) && before_card.is_none()
+            {
+                opened_about = true;
+                break;
+            }
+            if page.read_with(cx, |p, _| p.card).is_some() {
+                press(cx, "escape");
+            }
+        }
+    }
+    assert!(opened_about, "keyboard Tab+Enter opened About card");
+    press(cx, "escape");
+    assert_eq!(
+        page.read_with(cx, |p, _| p.card),
+        None,
+        "Escape dismissed About card"
+    );
+
+    // Arrow right on a focused section tile switches from Changes to Rules.
+    assert_eq!(
+        devices.read_with(cx, |d, _| d.open.as_ref().map(super::model::Open::view)),
+        Some(View::Changes)
+    );
+    let mut stepped_tile = false;
+    cx.update(|window, cx| window.focus(&root, cx));
+    for _ in 0..14 {
+        press(cx, "tab");
+        press(cx, "right");
+        if devices.read_with(cx, |d, _| d.open.as_ref().map(super::model::Open::view))
+            == Some(View::Rules)
+        {
+            stepped_tile = true;
+            break;
+        }
+    }
+    assert!(
+        stepped_tile,
+        "Right arrow on focused tile switched to Rules"
+    );
+
+    // Escape dismisses the Forget confirmation notice.
+    page.update(cx, |p, cx| {
+        p.forgetting = Some(id(1));
+        cx.notify();
+    });
+    assert!(cx.refresh().is_ok());
+    press(cx, "escape");
+    assert_eq!(page.read_with(cx, |p, _| p.forgetting), None);
 }
