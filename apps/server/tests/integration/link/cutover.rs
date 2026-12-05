@@ -5,41 +5,13 @@
 //! v0.1's schema first: what its link and its outbox hold, which is what
 //! the cutover must keep.
 
-use ritornel_migrate::server_db::{V01Server, import_satellite};
+use ritornel_migrate::server_db::{V01_MIGRATIONS, V01Server, import_satellite};
 
 use super::*;
 
 /// v0.1's `server.db` schema after its six migrations.
 const V01_SCHEMA: &str =
     include_str!("../../../../../crates/ritornel-migrate/tests/fixtures/v01_server.sql");
-
-/// v0.1's server migrations and their checksums, as its ledger keeps them.
-const V01_MIGRATIONS: [(&str, &str); 6] = [
-    (
-        "0001_server",
-        "dcd8fce9c43a2974357d2bcb8f016bde876f16f86ec8437e2786de62803ae0c7",
-    ),
-    (
-        "0002_hub_link",
-        "dd4608c7904bfdcf0e97bd4fef1a83f0f77051bb90189b6a7e9dccd467984cdb",
-    ),
-    (
-        "0003_transcode_cache",
-        "6d3ebee8a3899432d24eb529c7e10fa14a0945e4a3259a65d030c64443a44dab",
-    ),
-    (
-        "0004_session_permissions",
-        "932cbd123e4d7bba619aa88c22613c5d6b3170ae62fdbdafe80cf253b7efc523",
-    ),
-    (
-        "0005_multi_player",
-        "5bacdc73b7ca8be387f8004234788156fc06d54475a67debad1e3f873a14afb5",
-    ),
-    (
-        "0006_portable_sync",
-        "2bda51e08b29521a249794dc486f4e057ad7bade0b392540e16d855ee258b1d1",
-    ),
-];
 
 /// Keeps a copy of every listen the satellite's outbox lets go, in a table
 /// of its own beside it.

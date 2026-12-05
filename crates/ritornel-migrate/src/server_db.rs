@@ -20,7 +20,7 @@ use crate::{Error, Ledger, write_new};
 
 /// The migrations of `v0.1`'s `server.db`, as shipped: name and SHA-256.
 /// Only a database that has every one, and no other, is imported.
-const V01_MIGRATIONS: [(&str, &str); 6] = [
+pub const V01_MIGRATIONS: [(&str, &str); 6] = [
     (
         "0001_server",
         "dcd8fce9c43a2974357d2bcb8f016bde876f16f86ec8437e2786de62803ae0c7",
@@ -367,23 +367,37 @@ impl V01Server {
     /// did not finish, or has a closed listen and its delivery that do not
     /// pair up.
     ///
-    /// A server that stopped cleanly left no `-wal` file beside its
-    /// database. Then the file is read as it is, and nothing is made beside
-    /// it, so it may be on read-only media. Otherwise SQLite reads the
-    /// commits in the `-wal` file as well, which takes a folder it can
-    /// write to.
+    /// A server that stopped cleanly left no `-wal` or `-journal` file
+    /// beside its database. Then the file is read as it is, and nothing is
+    /// made beside it, so it may be on read-only media. Otherwise SQLite
+    /// reads the commits in the `-wal` file as well, which takes a folder it
+    /// can write to, and refuses a journal of a write that never finished.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
+        let cannot = |error: String| refused(format!("{}: {error}", path.display()));
+        // SQLite looks for these beside the file a link leads to, or, on
+        // some systems, beside the link.
+        let real = std::fs::canonicalize(path).map_err(|error| cannot(error.to_string()))?;
+        let settled = [path, real.as_path()].into_iter().all(|file| {
+            ["-wal", "-journal"].into_iter().all(|suffix| {
+                let mut sidecar = file.as_os_str().to_owned();
+                sidecar.push(suffix);
+                Path::new(&sidecar).symlink_metadata().is_err()
+            })
+        });
+        // SQLite reads a name that starts `file:` as a URI.
+        let path = if path.is_relative() {
+            Path::new(".").join(path)
+        } else {
+            path.to_owned()
+        };
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let opened = match path.to_str() {
-            Some(name) if Path::new(&wal).symlink_metadata().is_err() => {
+            Some(name) if settled => {
                 Connection::open_with_flags(immutable(name), flags | OpenFlags::SQLITE_OPEN_URI)
             }
-            _ => Connection::open_with_flags(path, flags),
+            _ => Connection::open_with_flags(&path, flags),
         };
-        let connection =
-            opened.map_err(|error| Error::Refused(format!("{}: {error}", path.display())))?;
+        let connection = opened.map_err(|error| cannot(error.to_string()))?;
         // Every read sees the one snapshot the first read takes.
         connection.execute_batch("BEGIN")?;
         let source = Self { connection };
@@ -407,10 +421,13 @@ impl V01Server {
                 Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<Result<Vec<(i64, String, String)>, _>>()?;
+        let found = migrations
+            .iter()
+            .map(|(version, name, checksum)| (*version, name.as_str(), checksum.as_str()));
         let shipped = (1..)
             .zip(V01_MIGRATIONS)
-            .map(|(version, (name, checksum))| (version, name.to_owned(), checksum.to_owned()));
-        if !migrations.iter().cloned().eq(shipped) {
+            .map(|(version, (name, checksum))| (version, name, checksum));
+        if !found.eq(shipped) {
             return Err(refused(format!(
                 "this server.db is at schema version {}, and only one with v0.1's {} \
                  migrations as shipped is imported",
@@ -564,12 +581,6 @@ impl V01Server {
         };
         let mut read = self.connection.prepare(copy.select)?;
         let columns = read.column_count();
-        if copy.columns.split(',').count() != columns {
-            return Err(refused(format!(
-                "the copy of {} into {} selects {columns} values for other columns",
-                copy.from, copy.into
-            )));
-        }
         let insert = format!(
             "INSERT INTO {} ({}) VALUES ({})",
             copy.into,
@@ -597,9 +608,19 @@ impl V01Server {
 /// Imports a satellite's `v0.1` `server.db` into a new `v0.2` one at
 /// `destination`.
 ///
-/// A satellite has no `library.db`, so it refuses a `server.db` holding sync
-/// skip choices or device ejections, which only a hub's library keeps.
+/// A satellite has no `library.db`, so it refuses a hub's `server.db`, and
+/// one holding sync skip choices or device ejections, which only a hub's
+/// library keeps.
 pub fn import_satellite(source: &V01Server, destination: &Path) -> Result<Ledger, Error> {
+    let role: Option<String> = source
+        .connection
+        .query_row("SELECT role FROM server_identity", [], |row| row.get(0))
+        .optional()?;
+    if role.as_deref() == Some("hub") {
+        return Err(refused(
+            "this is a hub's server.db: import it with the hub's library.db",
+        ));
+    }
     let skips: i64 = source.scalar("SELECT count(*) FROM sync_choice WHERE choice = 'skip'")?;
     let ejections: i64 = source.scalar("SELECT count(*) FROM sync_eject")?;
     if skips + ejections > 0 {

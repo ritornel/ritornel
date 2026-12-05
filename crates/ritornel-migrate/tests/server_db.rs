@@ -13,42 +13,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use ritornel_migrate::server_db::{Ejection, SkipChoice, V01Server, import_satellite};
+use ritornel_migrate::server_db::{
+    Ejection, SkipChoice, V01_MIGRATIONS, V01Server, import_satellite,
+};
 use ritornel_migrate::{Error, Ledger};
 use ritornel_store::{Id, OsEntropy, ServerStore, SystemClock};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use tempfile::TempDir;
 
 const V01_SCHEMA: &str = include_str!("fixtures/v01_server.sql");
-
-/// `v0.1`'s server migrations and their checksums, as its `schema/server.sql`
-/// lists them.
-const V01_MIGRATIONS: [(&str, &str); 6] = [
-    (
-        "0001_server",
-        "dcd8fce9c43a2974357d2bcb8f016bde876f16f86ec8437e2786de62803ae0c7",
-    ),
-    (
-        "0002_hub_link",
-        "dd4608c7904bfdcf0e97bd4fef1a83f0f77051bb90189b6a7e9dccd467984cdb",
-    ),
-    (
-        "0003_transcode_cache",
-        "6d3ebee8a3899432d24eb529c7e10fa14a0945e4a3259a65d030c64443a44dab",
-    ),
-    (
-        "0004_session_permissions",
-        "932cbd123e4d7bba619aa88c22613c5d6b3170ae62fdbdafe80cf253b7efc523",
-    ),
-    (
-        "0005_multi_player",
-        "5bacdc73b7ca8be387f8004234788156fc06d54475a67debad1e3f873a14afb5",
-    ),
-    (
-        "0006_portable_sync",
-        "2bda51e08b29521a249794dc486f4e057ad7bade0b392540e16d855ee258b1d1",
-    ),
-];
 
 const OWNER_PERMISSIONS: &str = concat!(
     r#"["library:read","library:write","playback:control","status:read","#,
@@ -98,9 +71,10 @@ fn satellite() -> (TempDir, PathBuf, Connection) {
     .unwrap();
     db.execute_batch(
         "INSERT INTO server_setting (key, value_json) VALUES
-           ('watching', 'true'),
+           ('library.watch', 'true'),
            ('local_credential_session_id', '1'),
-           ('handoff.load.player', '\"command\"');",
+           ('handoff.load.01010101-0101-0101-0101-010101010101',
+            '\"1e1e1e1e-1e1e-1e1e-1e1e-1e1e1e1e1e1e\"');",
     )
     .unwrap();
     let sessions = [
@@ -382,6 +356,8 @@ fn store_opens_import() {
     let store =
         ServerStore::open(&destination, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
     assert_eq!(store.migrations_applied(), 0);
+    // Startup reads every handoff marker it keeps.
+    store.prune_receipts().unwrap();
     assert_eq!(
         store.local_session().unwrap(),
         Some(Id::from_bytes(uuid(11)))
@@ -462,8 +438,8 @@ fn drops_local_credential_setting() {
     assert_eq!(
         keys,
         [
-            ("watching".to_owned(),),
-            ("handoff.load.player".to_owned(),)
+            ("library.watch".to_owned(),),
+            ("handoff.load.01010101-0101-0101-0101-010101010101".to_owned(),)
         ]
     );
     assert_eq!(
@@ -833,6 +809,104 @@ fn imports_read_only_source() {
     let (_, imported) = import(out.path(), &source);
     read_only(0o700);
     imported.unwrap();
+}
+
+#[test]
+fn refuses_hub() {
+    let (dir, source, db) = satellite();
+    db.execute("UPDATE server_identity SET role = 'hub'", [])
+        .unwrap();
+    assert!(refusal(dir.path(), &source).starts_with("this is a hub's server.db"));
+}
+
+#[test]
+fn refuses_hub_ejection() {
+    let (dir, source, db) = satellite();
+    db.execute(
+        "INSERT INTO sync_eject (target_pid, ejected_at_ms) VALUES (?1, 4500)",
+        [uuid(80)],
+    )
+    .unwrap();
+    assert!(refusal(dir.path(), &source).contains("1 device ejections"));
+}
+
+/// What a hub keeps for its `library.db` is counted toward it, for the
+/// library import to write.
+#[test]
+fn import_counts_rows_for_library() {
+    let (dir, source, db) = satellite();
+    db.execute_batch(
+        "UPDATE server_identity SET role = 'hub'; UPDATE sync_choice SET choice = 'skip';",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO sync_eject (target_pid, ejected_at_ms) VALUES (?1, 4500)",
+        [uuid(80)],
+    )
+    .unwrap();
+    let ledger = V01Server::open(&source)
+        .unwrap()
+        .import(&dir.path().join("server.db"))
+        .unwrap();
+    assert_eq!(
+        ledger.rows("sync_choice", Some("library.db device_skip_choice")),
+        1
+    );
+    assert_eq!(
+        ledger.rows("sync_eject", Some("library.db device.ejected_at_ms")),
+        1
+    );
+}
+
+/// SQLite finds the WAL beside the file a link leads to, and so does the
+/// import.
+#[cfg(unix)]
+#[test]
+fn reads_wal_through_link() {
+    let (dir, source, _db) = satellite();
+    let elsewhere = tempfile::Builder::new()
+        .prefix("ritornel-migrate-")
+        .tempdir()
+        .unwrap();
+    let link = elsewhere.path().join("server.db");
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    let destination = dir.path().join("server.db");
+    let ledger = import_satellite(&V01Server::open(&link).unwrap(), &destination).unwrap();
+    assert_eq!(ledger.rows("listen_staging", Some("observation_outbox")), 3);
+}
+
+/// A copy taken in the middle of a write, journal and all: the journal
+/// would undo what the write began, and the import refuses rather than read
+/// the file without it.
+#[test]
+fn refuses_unfinished_write() {
+    let (_dir, source, db) = satellite();
+    drop(db);
+    let db = Connection::open(&source).unwrap();
+    db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    db.pragma_update(None, "cache_size", 1).unwrap();
+    db.execute_batch("BEGIN; UPDATE server_identity SET name = 'Half written';")
+        .unwrap();
+    for n in 0..200 {
+        db.execute(
+            "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+            params![format!("filler.{n}"), format!("\"{}\"", "x".repeat(2000))],
+        )
+        .unwrap();
+    }
+    let copy = tempfile::Builder::new()
+        .prefix("ritornel-migrate-")
+        .tempdir()
+        .unwrap();
+    let copied = copy.path().join("v01-server.db");
+    std::fs::copy(&source, &copied).unwrap();
+    let mut journal = source.clone().into_os_string();
+    journal.push("-journal");
+    let mut copied_journal = copied.clone().into_os_string();
+    copied_journal.push("-journal");
+    std::fs::copy(&journal, &copied_journal).unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(V01Server::open(&copied).is_err());
 }
 
 #[test]

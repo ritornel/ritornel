@@ -1,5 +1,5 @@
 //! `ritornel-migrate`: imports a stopped `v0.1` install's databases into new
-//! `v0.2` ones, leaving the old files as they were.
+//! `v0.2` ones, leaving the old databases as they were.
 //!
 //! ```text
 //! ritornel-migrate satellite --src <v0.1 server.db> --dst <new v0.2 server.db>

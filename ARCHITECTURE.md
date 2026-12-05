@@ -36,7 +36,7 @@ The main Cargo workspace (`Cargo.toml`) holds the library crates, two binaries, 
 | `crates/ritornel-device-zune` | Microsoft Zune players over MTPZ as a device family, implementing `ritornel-device`. |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
 | `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue` behind the server's `musicbrainz` feature. |
-| `crates/ritornel-migrate` | `ritornel-migrate`, a tool that is not shipped: imports a stopped v0.1 install's databases into new v0.2 ones without writing the old files, refusing what it cannot carry over whole and accounting for every row it reads. |
+| `crates/ritornel-migrate` | `ritornel-migrate`, a tool that is not shipped: imports a stopped v0.1 install's databases into new v0.2 ones without changing the old ones, refusing what it cannot carry over whole and accounting for every row it reads. |
 | `crates/ritornel-windows` | Safe wrappers around the few Win32 calls the standard library cannot make (byte-range locks, file identity, interrupt clock, hidden shutdown window, and, with its `media` feature, the system media transport controls). Empty on non-Windows. |
 | `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer fixture (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
 | `apps/server` | `ritornel-server`: socket listener, auth/sessions, job runner, file watcher, media keys/Now Playing, and platform service integration. |
