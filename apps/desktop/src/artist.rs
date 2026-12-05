@@ -1251,7 +1251,7 @@ impl Artist {
         fetch: bool,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> impl IntoElement {
         let scale = window.scale_factor();
         let title = tile.title.clone().unwrap_or_else(|| "Untitled".to_owned());
         let credit = tile
@@ -1317,7 +1317,10 @@ impl Artist {
             let lift = record::Lift::of(&landings, row.id, lifted.clone());
             cx.emit(ArtistEvent::Open(Arc::clone(&row), lift));
         }));
-        crate::menu::on_record(crate::carry::record(card, tile, carried), tile)
+        ritornel_ui::reveal_focus(crate::menu::on_record(
+            crate::carry::record(card, tile, carried),
+            tile,
+        ))
     }
 
     /// Their records, each kind taking only the room it needs, as many
@@ -1535,7 +1538,7 @@ impl Artist {
             let shown =
                 crate::menu::strength(self.menued.as_ref(), &format!("played:{}", tile.album.id()));
             let (album, named, credit) = (tile.album, title.clone(), tile.artist_credit.clone());
-            list = list.child(
+            list = list.child(ritornel_ui::reveal_focus(
                 div()
                     .id(("played", at))
                     .h(px(42.))
@@ -1591,7 +1594,7 @@ impl Artist {
                             .font_features(crate::bar::tabular())
                             .child(format!("most in {year}"))
                     })),
-            );
+            ));
         }
         list
     }
@@ -1808,6 +1811,7 @@ impl Render for Artist {
         )
         .wheel_reader(crate::elastic::wheel)
         .aria_label("Artist")
+        .top_inset(crate::banner::STRIP)
         .transition(self.look.hop, body_opacity)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
         .wrap_content(move |area| crate::frost::faded(body_opacity, area).into_any_element())

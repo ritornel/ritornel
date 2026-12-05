@@ -500,6 +500,7 @@ impl Speaker {
         let this = cx.entity().downgrade();
         let holding = self.holding;
         let places = self.places.clone();
+        let player = self.player.clone();
         div()
             .id("volume")
             .group("volume")
@@ -521,7 +522,14 @@ impl Speaker {
                     enabled: answers,
                 },
                 theme::focus_ring(),
-                move |next, _, cx| places.update(cx, |p, cx| p.nudge(next / 100. - volume, cx)),
+                move |change, _, cx| match change {
+                    ritornel_ui::SliderChange::Step(delta) => {
+                        places.update(cx, |p, cx| p.nudge(delta / 100., cx));
+                    }
+                    ritornel_ui::SliderChange::Set(target) => {
+                        player.update(cx, |p, cx| p.set_volume(target / 100., cx));
+                    }
+                },
             )
             .when(dimmed, |slider| slider.opacity(theme::DISABLED))
             .child(

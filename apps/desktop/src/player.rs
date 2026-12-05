@@ -1476,8 +1476,6 @@ impl Player {
 
     /// A click on star `star` of `recording`, whose stars the server last
     /// said were `said`: that many, or none when it has exactly that many.
-    /// Passing `0` (from the keyboard rating slider) clears an existing rating
-    /// without writing when none is set.
     pub(crate) fn click_star(
         &mut self,
         recording: Id,
@@ -1487,13 +1485,38 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         let own = self.own(recording, said, row_revision);
-        if star == 0 {
-            if own.is_some() {
-                self.rate(recording, None, cx);
-            }
-            return;
-        }
         self.rate(recording, clicked(star, own), cx);
+    }
+
+    /// Handles a star interaction from [`crate::marks::stars`]. Pointer clicks
+    /// toggle; keyboard/AccessKit slider changes resolve idempotently against
+    /// the recording's live rating so repeated steps never toggle off.
+    pub(crate) fn star(
+        &mut self,
+        recording: Id,
+        said: Option<u32>,
+        row_revision: Option<u64>,
+        loved: bool,
+        action: crate::marks::StarAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            crate::marks::StarAction::Click(star) => {
+                self.click_star(recording, said, row_revision, star, cx);
+            }
+            crate::marks::StarAction::Adjust(change) => {
+                let own = self.own(recording, said, row_revision);
+                let shown = stars_of(own, loved);
+                let next = change.apply(f64::from(shown), 0.0..=5.).round() as u32;
+                if next == shown && !(next == 0 && own.is_some()) {
+                    return;
+                }
+                let target = (next > 0).then_some(next * 20);
+                if target != own {
+                    self.rate(recording, target, cx);
+                }
+            }
+        }
     }
 
     /// Sets a recording's stars, or takes them away with `None`.
@@ -2398,9 +2421,9 @@ mod tests {
                         14.,
                         cx,
                         |_, _, _, _| {},
-                        move |host: &mut Self, star, cx| {
+                        move |host: &mut Self, action, cx| {
                             host.player
-                                .update(cx, |p, cx| p.click_star(rec, None, None, star, cx));
+                                .update(cx, |p, cx| p.star(rec, None, None, true, action, cx));
                         },
                     ))
             }
@@ -2468,5 +2491,55 @@ mod tests {
         assert_eq!(player.read_with(cx, |p, _| p.own(rec, None, None)), None);
         let clear_rpc = recv_rpc(&mut calls);
         assert!(clear_rpc.contains("\"rating\":null"), "got {clear_rpc}");
+
+        // Two rapid Increment steps on Some(70) (4 stars) before repaint must
+        // set 100 ONCE and never toggle/erase back to null.
+        let rec_b = Id::from_bytes([18; 16]);
+        player.update(cx, |p, cx| {
+            let inc = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(1.));
+            p.star(rec_b, Some(70), None, false, inc, cx);
+            p.star(rec_b, Some(70), None, false, inc, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_b, Some(70), None)),
+            Some(100)
+        );
+        let five_rpc = recv_rpc(&mut calls);
+        assert!(five_rpc.contains("\"rating\":100"), "got {five_rpc}");
+        assert!(
+            calls.try_recv().is_err(),
+            "second Increment at 5 stars must not erase rating"
+        );
+
+        // Two rapid Increment steps on Some(40) (2 stars) resolve against live
+        // state, advancing 2 -> 3 (60) -> 4 (80).
+        let rec_c = Id::from_bytes([19; 16]);
+        player.update(cx, |p, cx| {
+            let inc = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(1.));
+            p.star(rec_c, Some(40), None, false, inc, cx);
+            p.star(rec_c, Some(40), None, false, inc, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_c, Some(40), None)),
+            Some(80)
+        );
+        assert!(recv_rpc(&mut calls).contains("\"rating\":60"));
+        assert!(recv_rpc(&mut calls).contains("\"rating\":80"));
+
+        // Home clears an explicit low rating (0..=9, displayed as 0 stars) to null.
+        let rec_d = Id::from_bytes([20; 16]);
+        player.update(cx, |p, cx| {
+            let home = crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Set(0.));
+            p.star(rec_d, Some(5), None, false, home, cx);
+        });
+        assert_eq!(
+            player.read_with(cx, |p, _| p.own(rec_d, Some(5), None)),
+            None
+        );
+        let cleared_low = recv_rpc(&mut calls);
+        assert!(
+            cleared_low.contains("\"rating\":null"),
+            "Home must clear explicit 0..=9 rating, got {cleared_low}"
+        );
     }
 }

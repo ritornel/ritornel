@@ -7,5 +7,9 @@ pub mod a11y;
 pub mod elastic;
 pub mod scroll;
 
-pub use a11y::*;
+pub use a11y::{
+    InteractiveExt, Slider, SliderChange, autoscroll_on_focus, focus_ring, handle_tab_navigation,
+    restore_focus_on_loss, reveal_delta, reveal_focus, set_modal, step_focus, step_index,
+    tab_group, within_modal,
+};
 pub use scroll::{ScrollFrame, ScrollState, ScrollView, ScrollbarStyle};

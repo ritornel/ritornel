@@ -1931,34 +1931,35 @@ impl Render for DevicesPage {
                         ),
                 )
         });
-        let page = div()
-            .id("device-page")
-            .tab_section(2)
-            .absolute()
-            .left(px(gutter + aside))
-            .top_0()
-            .w(px(content))
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .debug_selector(|| "device-head".into())
-                    .flex_none()
-                    .pt(px(TOP))
-                    .pb(px(HEAD_BOTTOM))
-                    .children(problem.map(|problem| div().mb(px(16.)).child(problem)))
-                    .child(head),
-            )
-            // A hairline under the header once anything is scrolled under it.
-            .child(
-                div()
-                    .debug_selector(|| "device-head-line".into())
-                    .flex_none()
-                    .h(px(1.))
-                    .when(top > 0.5, |line| line.bg(theme::line())),
-            )
-            .children(list);
+        let page = ritornel_ui::tab_group(
+            2,
+            div()
+                .absolute()
+                .left(px(gutter + aside))
+                .top_0()
+                .w(px(content))
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .debug_selector(|| "device-head".into())
+                        .flex_none()
+                        .pt(px(TOP))
+                        .pb(px(HEAD_BOTTOM))
+                        .children(problem.map(|problem| div().mb(px(16.)).child(problem)))
+                        .child(head),
+                )
+                // A hairline under the header once anything is scrolled under it.
+                .child(
+                    div()
+                        .debug_selector(|| "device-head-line".into())
+                        .flex_none()
+                        .h(px(1.))
+                        .when(top > 0.5, |line| line.bg(theme::line())),
+                )
+                .children(list),
+        );
         div()
             .id("devices")
             .role(A11yRole::Main)
@@ -1969,21 +1970,23 @@ impl Render for DevicesPage {
             .on_scroll(cx.listener(Self::on_scroll))
             .child(page)
             .children(column.map(|column| {
-                div()
-                    .id("device-column")
-                    .role(A11yRole::ListBox)
-                    .aria_label("Devices")
-                    .tab_section(1)
-                    .debug_selector(|| "device-column".into())
-                    .absolute()
-                    .left(px(gutter - 10.))
-                    .top_0()
-                    .w(px(COLUMN + 10.))
-                    .h_full()
-                    .overflow_y_scroll()
-                    .pt(px(TOP - 6.))
-                    .pb(px(24.))
-                    .child(column)
+                ritornel_ui::tab_group(
+                    1,
+                    div()
+                        .id("device-column")
+                        .role(A11yRole::ListBox)
+                        .aria_label("Devices")
+                        .debug_selector(|| "device-column".into())
+                        .absolute()
+                        .left(px(gutter - 10.))
+                        .top_0()
+                        .w(px(COLUMN + 10.))
+                        .h_full()
+                        .overflow_y_scroll()
+                        .pt(px(TOP - 6.))
+                        .pb(px(24.))
+                        .child(column),
+                )
             }))
     }
 }

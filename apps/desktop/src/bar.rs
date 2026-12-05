@@ -107,26 +107,26 @@ pub(crate) fn scrub_overlay(scrub: Entity<ScrubBar>, slot: ScrubSlot) -> impl In
                 window.viewport_size().height - px(PLAYER_BAR),
             );
             let size = gpui::size(bounds.size.width, px(PLAYER_BAR));
-            let mut element = div()
-                .id("scrub-bar")
-                .tab_section(4)
-                .w(bounds.size.width)
-                .h(px(PLAYER_BAR))
-                .border_t_1()
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .id("scrub-slot")
-                        .tab_section(2)
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(div().h(px(34.)))
-                        .child(scrub.clone()),
-                )
-                .into_any_element();
+            let mut element = ritornel_ui::tab_group(
+                4,
+                div()
+                    .w(bounds.size.width)
+                    .h(px(PLAYER_BAR))
+                    .border_t_1()
+                    .flex()
+                    .items_center()
+                    .child(ritornel_ui::tab_group(
+                        2,
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(div().h(px(34.)))
+                            .child(scrub.clone()),
+                    )),
+            )
+            .into_any_element();
             element.prepaint_as_root(origin, size.into(), window, cx);
             Some(element)
         },
@@ -276,10 +276,19 @@ impl Render for ScrubBar {
                     enabled: live && entry.is_some(),
                 },
                 theme::focus_ring(),
-                move |target, _, cx| {
-                    if let Some(entry) = entry {
-                        seek_player.update(cx, |p, cx| p.seek(entry, target.round() as u64, cx));
-                    }
+                move |change, _, cx| {
+                    seek_player.update(cx, |p, cx| {
+                        let Some(state) = p.state.as_ref() else {
+                            return;
+                        };
+                        let (Some(entry), Some(dur)) =
+                            (state.entry_id, state.duration_ms.filter(|&d| d > 0))
+                        else {
+                            return;
+                        };
+                        let target = change.apply(p.position() as f64, 0.0..=dur as f64);
+                        p.seek(entry, target.round() as u64, cx);
+                    });
                 },
             )
             .child(
@@ -804,9 +813,10 @@ impl Render for PlayerBar {
                 }
                 let recording = track.recording_id;
                 let said = track.rating;
+                let loved = track.loved;
                 let stars = crate::marks::stars(
                     "bar".into(),
-                    stars_of(own.flatten(), track.loved),
+                    stars_of(own.flatten(), loved),
                     self.star,
                     recording.is_some(),
                     14.,
@@ -818,10 +828,10 @@ impl Render for PlayerBar {
                             bar.star = None;
                         }
                     },
-                    move |bar: &mut Self, star, cx| {
+                    move |bar: &mut Self, action, cx| {
                         let Some(recording) = recording else { return };
                         bar.player.update(cx, |player, cx| {
-                            player.click_star(recording, said, None, star, cx);
+                            player.star(recording, said, None, loved, action, cx);
                         });
                     },
                 );
@@ -1093,74 +1103,74 @@ impl Render for PlayerBar {
         if animating {
             window.request_animation_frame();
         }
-        div()
-            .id("player-bar")
-            .role(gpui::Role::Toolbar)
-            .aria_label("Playback controls")
-            .tab_section(4)
-            .h(px(PLAYER_BAR))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(24.))
-            .pl(px(14.))
-            .pr(px(22.))
-            // Over a colour the page borrows, the colour runs on behind the bar.
-            // Nothing scrolls under the bar: the wash and its veil, already
-            // blurred, are all there is, so no extra backdrop blur is needed.
-            .bg(if self.washed {
-                gpui::Rgba {
-                    a: 0.72,
-                    ..theme::bar_bg()
-                }
-            } else {
-                theme::bar_bg()
-            })
-            .border_t_1()
-            .border_color(theme::line())
-            .child(now_playing)
-            // The transport gives way first as the window narrows, down to
-            // what its buttons need, so the sides keep their room and it
-            // stays in the middle.
-            .child(
-                div()
-                    .id("bar-transport")
-                    .tab_section(1)
-                    .debug_selector(|| "bar-transport".into())
-                    .w(px(TRANSPORT))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(22.))
-                            .when(!on, |controls| controls.opacity(theme::DISABLED))
-                            .child(shuffle_button)
-                            .child(previous)
-                            .child(play)
-                            .child(next)
-                            .child(repeat_button),
-                    )
-                    .child(scrub_row),
-            )
-            .child(
-                div()
-                    .id("bar-side")
-                    .tab_section(3)
-                    .debug_selector(|| "bar-side".into())
-                    .flex_1()
-                    .min_w(px(SIDE))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.))
-                    .child(self.speaker.clone())
-                    .child(self.up_next_button(cx))
-                    .child(lean_back),
-            )
+        ritornel_ui::tab_group(
+            4,
+            div()
+                .id("player-bar")
+                .role(gpui::Role::Toolbar)
+                .aria_label("Playback controls")
+                .h(px(PLAYER_BAR))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(24.))
+                .pl(px(14.))
+                .pr(px(22.))
+                // Over a colour the page borrows, the colour runs on behind the bar.
+                // Nothing scrolls under the bar: the wash and its veil, already
+                // blurred, are all there is, so no extra backdrop blur is needed.
+                .bg(if self.washed {
+                    gpui::Rgba {
+                        a: 0.72,
+                        ..theme::bar_bg()
+                    }
+                } else {
+                    theme::bar_bg()
+                })
+                .border_t_1()
+                .border_color(theme::line())
+                .child(now_playing)
+                // The transport gives way first as the window narrows, down to
+                // what its buttons need, so the sides keep their room and it
+                // stays in the middle.
+                .child(ritornel_ui::tab_group(
+                    1,
+                    div()
+                        .debug_selector(|| "bar-transport".into())
+                        .w(px(TRANSPORT))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(22.))
+                                .when(!on, |controls| controls.opacity(theme::DISABLED))
+                                .child(shuffle_button)
+                                .child(previous)
+                                .child(play)
+                                .child(next)
+                                .child(repeat_button),
+                        )
+                        .child(scrub_row),
+                ))
+                .child(ritornel_ui::tab_group(
+                    3,
+                    div()
+                        .debug_selector(|| "bar-side".into())
+                        .flex_1()
+                        .min_w(px(SIDE))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(self.speaker.clone())
+                        .child(self.up_next_button(cx))
+                        .child(lean_back),
+                )),
+        )
     }
 }
 

@@ -156,17 +156,39 @@ impl Tracks {
         self.added.insert(id, shown);
     }
 
-    /// A click on star `star` of the song at `at` (or `0` to clear).
-    pub(crate) fn rate(&mut self, at: usize, star: u32, cx: &mut Context<Self>) {
-        let Some((recording, said)) = self
+    /// Plays from the song matching `appearance`, ignoring stale closures after refresh.
+    pub(crate) fn play_appearance(&mut self, appearance: Id, cx: &mut Context<Self>) {
+        if let Some(at) = self
             .songs
-            .get(at)
-            .map(|song| (song.recording_id, song.rating))
-        else {
+            .iter()
+            .position(|s| s.appearance_id == appearance)
+        {
+            self.play_from(at, cx);
+        }
+    }
+
+    /// Scripted click on star `star` of the song at `at`.
+    #[cfg(feature = "dev-tools")]
+    pub(crate) fn rate(&mut self, at: usize, star: u32, cx: &mut Context<Self>) {
+        if let Some(appearance) = self.songs.get(at).map(|s| s.appearance_id) {
+            self.rate_song(appearance, crate::marks::StarAction::Click(star), cx);
+        }
+    }
+
+    /// Applies a star click or keyboard/AccessKit adjustment to the song
+    /// matching `appearance`, ignoring stale closures if the list refreshed.
+    pub(crate) fn rate_song(
+        &mut self,
+        appearance: Id,
+        action: crate::marks::StarAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(song) = self.songs.iter().find(|s| s.appearance_id == appearance) else {
             return;
         };
+        let (recording, said, loved) = (song.recording_id, song.rating, song.loved);
         self.player.update(cx, |player, cx| {
-            player.click_star(recording, said, Some(self.revision), star, cx)
+            player.star(recording, said, Some(self.revision), loved, action, cx);
         });
     }
 
@@ -271,8 +293,9 @@ impl Tracks {
                         .child(icon("play", 13., theme::ink())),
                 )
         };
+        let appearance = song.appearance_id;
         let star_row = crate::marks::stars(
-            format!("track-{at}").into(),
+            format!("track-{appearance}").into(),
             stars,
             self.star
                 .filter(|(row, _)| *row == at)
@@ -287,7 +310,7 @@ impl Tracks {
                     list.star = None;
                 }
             },
-            move |list: &mut Self, star, cx| list.rate(at, star, cx),
+            move |list: &mut Self, action, cx| list.rate_song(appearance, action, cx),
         );
         let stars_cell = div()
             .w(px(80.))
@@ -316,12 +339,11 @@ impl Tracks {
             .items_center()
             .justify_center()
             .when(!added, |plus| {
+                let plus_bg = if current { theme::fill() } else { theme::bg() };
                 plus.opacity(0.)
                     .group_hover(group.clone(), |style| style.opacity(1.))
-                    .focus_visible(|s| {
-                        focus_ring(theme::focus_ring(), s)
-                            .opacity(1.)
-                            .bg(theme::bg())
+                    .focus_visible(move |s| {
+                        focus_ring(theme::focus_ring(), s).opacity(1.).bg(plus_bg)
                     })
                     .hover(theme::hovered_on_fill)
             })
@@ -344,19 +366,18 @@ impl Tracks {
                     .unwrap_or_default(),
             );
         let title = song.title.clone().unwrap_or_else(|| "Untitled".to_owned());
+        let activate_list = cx.entity().downgrade();
         let mut row = div()
-            .id(("track", at))
+            .id(SharedString::from(format!("track-row-{appearance}")))
             .keyboard_button(title.clone(), theme::focus_ring())
             .focus_visible(|s| {
                 focus_ring(theme::focus_ring(), s)
                     .rounded(px(9.))
                     .border_color(gpui::rgba(0xffffff00))
             })
-            .on_click(cx.listener(move |list, event: &gpui::ClickEvent, _, cx| {
-                if matches!(event, gpui::ClickEvent::Keyboard(_)) {
-                    list.play_from(at, cx);
-                }
-            }))
+            .keyboard_activate(move |_, cx| {
+                let _ = activate_list.update(cx, |list, cx| list.play_appearance(appearance, cx));
+            })
             .px(px(14.))
             .flex()
             .items_center()
@@ -468,7 +489,7 @@ impl Tracks {
                     .child(time)
                     .child(plus),
             );
-        div().child(row)
+        div().child(ritornel_ui::reveal_focus(row))
     }
 }
 
@@ -640,6 +661,7 @@ mod tests {
                     .child(self.tracks.clone())
             }
         }
+        let tracks_ref = tracks.clone();
         let (_host, cx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
@@ -702,5 +724,31 @@ mod tests {
         press(cx, "enter");
         let play_rpc = recv_rpc(&mut calls);
         assert!(play_rpc.contains("playback.play"), "got {play_rpc}");
+
+        // Stale rating after track refresh replacing Song A with Song B at index 0
+        // must NOT write Song B's rating.
+        let song_b = Id::from_bytes([8; 16]);
+        let row_b = serde_json::from_value(serde_json::json!({
+            "appearanceId": song_b, "recordingId": song_b, "title": "Song B",
+            "playCount": 0, "copies": [], "loved": false
+        }))
+        .unwrap_or_else(|e| unreachable!("row B parses: {e}"));
+        tracks_ref.update(cx, |t, cx| {
+            let ctx = PlayContext {
+                kind: ContextKind::Album,
+                reference: None,
+            };
+            t.set(vec![row_b], 2, None, ctx, cx);
+            t.rate_song(
+                song,
+                crate::marks::StarAction::Adjust(ritornel_ui::SliderChange::Step(1.)),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            calls.try_recv().is_err(),
+            "stale appearance rating must not write to replacement song at index 0"
+        );
     }
 }

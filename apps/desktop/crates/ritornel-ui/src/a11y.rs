@@ -1,13 +1,64 @@
 //! Shared keyboard navigation, `focus_visible` ring styling, and native GPUI
 //! AccessKit accessibility helpers.
 
+use std::cell::RefCell;
 use std::ops::RangeInclusive;
+use std::rc::Rc;
 
 use gpui::{
-    AccessibleAction, App, BoxShadow, Div, FocusHandle, InteractiveElement, KeyDownEvent,
-    Keystroke, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement,
-    Window, px,
+    AccessibleAction, AnyElement, App, Bounds, BoxShadow, ClickEvent, Div, Element, ElementId,
+    FocusHandle, Global, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
+    KeyDownEvent, Keystroke, LayoutId, Pixels, Rgba, Role, SharedString, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Window, WindowId, px,
 };
+
+#[derive(Default)]
+struct ModalState {
+    active: Vec<(WindowId, FocusHandle)>,
+}
+impl Global for ModalState {}
+
+thread_local! {
+    static MODAL_BUILD: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
+}
+
+/// Records or clears the active modal root handle for `window`. While set,
+/// AccessKit actions registered outside [`within_modal`] for that handle are
+/// ignored so assistive technology cannot operate behind a modal dialog.
+pub fn set_modal(scope: Option<FocusHandle>, window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let state = cx.default_global::<ModalState>();
+    state.active.retain(|(w, _)| *w != id);
+    if let Some(scope) = scope {
+        state.active.push((id, scope));
+    }
+}
+
+/// Tags interactive controls built inside `f` as belonging to the modal rooted
+/// at `scope` so their AccessKit actions stay active while that modal is open.
+pub fn within_modal<R>(scope: &FocusHandle, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<FocusHandle>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MODAL_BUILD.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = MODAL_BUILD.with(|cell| cell.borrow_mut().replace(scope.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn modal_tag() -> Option<FocusHandle> {
+    MODAL_BUILD.with(|cell| cell.borrow().clone())
+}
+
+fn modal_allows(tag: &Option<FocusHandle>, window: &Window, cx: &App) -> bool {
+    let id = window.window_handle().window_id();
+    let active = cx
+        .try_global::<ModalState>()
+        .and_then(|m| m.active.iter().find(|(w, _)| *w == id).map(|(_, f)| f));
+    active == tag.as_ref()
+}
 
 /// Restores window focus to the nearest rendered ancestor whenever a focused
 /// child control unmounts, preventing keyboard input from dropping to the root.
@@ -98,6 +149,175 @@ pub fn step_focus(
     Some(next)
 }
 
+/// Adjustment emitted by [`InteractiveExt::keyboard_slider`]. Relative steps
+/// resolve against live state so repeated actions before repaint never reuse
+/// stale values; `Set` jumps to a bound (`Home`/`End`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SliderChange {
+    Step(f64),
+    Set(f64),
+}
+
+impl SliderChange {
+    /// Applies this adjustment to `current` and clamps within `range`.
+    pub fn apply(self, current: f64, range: RangeInclusive<f64>) -> f64 {
+        let next = match self {
+            Self::Step(delta) => current + delta,
+            Self::Set(value) => value,
+        };
+        next.clamp(*range.start(), *range.end())
+    }
+}
+
+/// Groups descendant tab stops under `index` in GPUI's tab order without making
+/// the container itself focusable or mouse-clickable.
+pub fn tab_group(index: isize, child: impl IntoElement) -> impl IntoElement {
+    Wrap {
+        child: child.into_any_element(),
+        kind: WrapKind::TabGroup(index),
+    }
+}
+
+/// Requests autoscroll to `child`'s bounds whenever `child` or any descendant
+/// owns window focus. Pair with [`autoscroll_on_focus`] on the scroll viewport.
+pub fn reveal_focus(child: impl IntoElement) -> impl IntoElement {
+    Wrap {
+        child: child.into_any_element(),
+        kind: WrapKind::RevealFocus,
+    }
+}
+
+/// Computes the vertical scroll delta needed to bring `target` inside
+/// `viewport`, keeping `top_inset` (e.g. a sticky banner) and `margin` clear.
+pub fn reveal_delta(
+    viewport: Bounds<Pixels>,
+    target: Bounds<Pixels>,
+    top_inset: f32,
+    margin: f32,
+) -> f32 {
+    let min_y = f32::from(viewport.top()) + top_inset + margin;
+    let max_y = f32::from(viewport.bottom()) - margin;
+    let (top, bottom) = (f32::from(target.top()), f32::from(target.bottom()));
+    if top < min_y {
+        top - min_y
+    } else if bottom > max_y {
+        bottom - max_y
+    } else {
+        0.
+    }
+}
+
+/// Consumes [`reveal_focus`] autoscroll requests from descendants of `child`
+/// whenever focus moves to a new handle, invoking `on_reveal` with viewport and
+/// focused target bounds. Manual scrolling never snaps back while focus stays
+/// on the same handle.
+pub fn autoscroll_on_focus(
+    last: Rc<RefCell<Option<FocusHandle>>>,
+    child: impl IntoElement,
+    on_reveal: impl FnMut(Bounds<Pixels>, Bounds<Pixels>, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    Wrap {
+        child: child.into_any_element(),
+        kind: WrapKind::Autoscroll {
+            last,
+            on_reveal: Box::new(on_reveal),
+        },
+    }
+}
+
+type RevealFn = Box<dyn FnMut(Bounds<Pixels>, Bounds<Pixels>, &mut Window, &mut App)>;
+
+enum WrapKind {
+    TabGroup(isize),
+    RevealFocus,
+    Autoscroll {
+        last: Rc<RefCell<Option<FocusHandle>>>,
+        on_reveal: RevealFn,
+    },
+}
+
+struct Wrap {
+    child: AnyElement,
+    kind: WrapKind,
+}
+
+impl Element for Wrap {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match &mut self.kind {
+            WrapKind::TabGroup(_) => {
+                self.child.prepaint(window, cx);
+            }
+            WrapKind::RevealFocus => {
+                if self.child.prepaint(window, cx).is_some() {
+                    window.request_autoscroll(bounds);
+                }
+            }
+            WrapKind::Autoscroll { last, on_reveal } => {
+                window.take_autoscroll();
+                self.child.prepaint(window, cx);
+                let focused = window.focused(cx);
+                if let Some(target) = window.take_autoscroll() {
+                    if focused != *last.borrow() {
+                        *last.borrow_mut() = focused;
+                        on_reveal(bounds, target, window, cx);
+                    }
+                } else if focused != *last.borrow() {
+                    *last.borrow_mut() = None;
+                }
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self.kind {
+            WrapKind::TabGroup(index) => {
+                window.with_tab_group(Some(index), |window| self.child.paint(window, cx));
+            }
+            WrapKind::RevealFocus | WrapKind::Autoscroll { .. } => {
+                self.child.paint(window, cx);
+            }
+        }
+    }
+}
+
 /// Range and step settings for [`InteractiveExt::keyboard_slider`].
 #[derive(Clone, Debug)]
 pub struct Slider {
@@ -111,9 +331,12 @@ pub struct Slider {
 /// Fluent focus-ring, tab-stop, and AccessKit metadata helpers for stateful
 /// interactive elements.
 pub trait InteractiveExt: Sized {
-    fn tab_section(self, index: isize) -> Self;
     fn keyboard_focus(self, ring: Rgba) -> Self;
     fn keyboard_button(self, label: impl Into<SharedString>, ring: Rgba) -> Self;
+    fn keyboard_activate(
+        self,
+        on_activate: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    ) -> Self;
     fn keyboard_tab(self, label: impl Into<SharedString>, selected: bool, ring: Rgba) -> Self;
     fn keyboard_disclosure(self, label: impl Into<SharedString>, open: bool, ring: Rgba) -> Self;
     fn keyboard_slider(
@@ -121,15 +344,11 @@ pub trait InteractiveExt: Sized {
         label: impl Into<SharedString>,
         slider: Slider,
         ring: Rgba,
-        on_set: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
+        on_change: impl Fn(SliderChange, &mut Window, &mut App) + Clone + 'static,
     ) -> Self;
 }
 
 impl InteractiveExt for Stateful<Div> {
-    fn tab_section(self, index: isize) -> Self {
-        self.tab_group().tab_index(index).tab_stop(false)
-    }
-
     fn keyboard_focus(self, ring: Rgba) -> Self {
         self.focusable()
             .tab_stop(true)
@@ -141,6 +360,24 @@ impl InteractiveExt for Stateful<Div> {
         self.keyboard_focus(ring)
             .role(Role::Button)
             .aria_label(label)
+    }
+
+    fn keyboard_activate(
+        self,
+        on_activate: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    ) -> Self {
+        let tag = modal_tag();
+        let a11y = on_activate.clone();
+        self.on_click(move |event: &ClickEvent, window, cx| {
+            if matches!(event, ClickEvent::Keyboard(_)) {
+                on_activate(window, cx);
+            }
+        })
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            if modal_allows(&tag, window, cx) {
+                a11y(window, cx);
+            }
+        })
     }
 
     fn keyboard_tab(self, label: impl Into<SharedString>, selected: bool, ring: Rgba) -> Self {
@@ -159,20 +396,22 @@ impl InteractiveExt for Stateful<Div> {
         label: impl Into<SharedString>,
         slider: Slider,
         ring: Rgba,
-        on_set: impl Fn(f64, &mut Window, &mut App) + Clone + 'static,
+        on_change: impl Fn(SliderChange, &mut Window, &mut App) + Clone + 'static,
     ) -> Self {
         let (min, max) = (*slider.range.start(), *slider.range.end());
-        let (step, val) = (slider.step, slider.value);
+        let step = slider.step;
         let base = self
             .role(Role::Slider)
             .aria_label(label)
             .aria_min_numeric_value(min)
             .aria_max_numeric_value(max)
-            .aria_numeric_value(val);
+            .aria_numeric_value(slider.value);
         if !slider.enabled {
             return base;
         }
-        let (inc, dec) = (on_set.clone(), on_set.clone());
+        let tag = modal_tag();
+        let (inc_tag, dec_tag) = (tag.clone(), tag);
+        let (inc, dec) = (on_change.clone(), on_change.clone());
         base.keyboard_focus(ring)
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let mods = event.keystroke.modifiers;
@@ -180,23 +419,27 @@ impl InteractiveExt for Stateful<Div> {
                     return;
                 }
                 let delta = if mods.shift { slider.big_step } else { step };
-                let next = match event.keystroke.key.as_str() {
-                    "left" | "down" => Some(val - delta),
-                    "right" | "up" => Some(val + delta),
-                    "home" => Some(min),
-                    "end" => Some(max),
+                let change = match event.keystroke.key.as_str() {
+                    "left" | "down" => Some(SliderChange::Step(-delta)),
+                    "right" | "up" => Some(SliderChange::Step(delta)),
+                    "home" => Some(SliderChange::Set(min)),
+                    "end" => Some(SliderChange::Set(max)),
                     _ => None,
                 };
-                if let Some(next) = next {
-                    on_set(next.clamp(min, max), window, cx);
+                if let Some(change) = change {
+                    on_change(change, window, cx);
                     cx.stop_propagation();
                 }
             })
             .on_a11y_action(AccessibleAction::Increment, move |_, window, cx| {
-                inc((val + step).clamp(min, max), window, cx);
+                if modal_allows(&inc_tag, window, cx) {
+                    inc(SliderChange::Step(step), window, cx);
+                }
             })
             .on_a11y_action(AccessibleAction::Decrement, move |_, window, cx| {
-                dec((val - step).clamp(min, max), window, cx);
+                if modal_allows(&dec_tag, window, cx) {
+                    dec(SliderChange::Step(-step), window, cx);
+                }
             })
     }
 }
@@ -345,5 +588,64 @@ mod tests {
         press_key(cx, "shift-tab");
         press_key(cx, "space");
         assert_eq!((a.get(), b.get()), (2, 1));
+    }
+
+    #[gpui::test]
+    fn modal_scope_blocks_background_and_allows_modal_controls(cx: &mut TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| gpui::Empty);
+        let modal = cx.update(|_, cx| cx.focus_handle());
+        let bg_tag = modal_tag();
+        let modal_tag_in = within_modal(&modal, modal_tag);
+
+        assert!(bg_tag.is_none());
+        assert_eq!(modal_tag_in, Some(modal.clone()));
+        assert!(cx.update(|w, cx| modal_allows(&bg_tag, w, cx)));
+
+        cx.update(|w, cx| set_modal(Some(modal.clone()), w, cx));
+        assert!(!cx.update(|w, cx| modal_allows(&bg_tag, w, cx)));
+        assert!(cx.update(|w, cx| modal_allows(&modal_tag_in, w, cx)));
+
+        cx.update(|w, cx| set_modal(None, w, cx));
+        assert!(cx.update(|w, cx| modal_allows(&bg_tag, w, cx)));
+    }
+
+    #[gpui::test]
+    fn tab_group_orders_controls_without_focusing_container_on_click(cx: &mut TestAppContext) {
+        struct GroupHost {
+            focus: FocusHandle,
+        }
+        impl Render for GroupHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let ring = rgba(0x5588ffff);
+                div()
+                    .id("group-root")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .child(tab_group(
+                        2,
+                        div()
+                            .id("inert-section")
+                            .size_full()
+                            .child(div().id("btn").size(px(30.)).keyboard_button("Go", ring)),
+                    ))
+            }
+        }
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            GroupHost { focus }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(300.), px(200.)));
+        assert!(cx.refresh().is_ok());
+
+        let root = host.read_with(cx, |h, _| h.focus.clone());
+        // Click empty space inside tab_group(2, ...) well away from the button.
+        cx.simulate_click(gpui::point(px(200.), px(150.)), Modifiers::none());
+        assert!(cx.refresh().is_ok());
+        assert_eq!(
+            cx.update(|w, cx| w.focused(cx)),
+            Some(root),
+            "clicking empty space inside tab_group must not focus the container"
+        );
     }
 }

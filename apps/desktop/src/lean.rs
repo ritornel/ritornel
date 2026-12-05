@@ -1825,27 +1825,30 @@ impl Render for LeanBack {
             let foot_width = width - 2. * edge;
             let recording = track.recording_id;
             let said = track.rating;
-            let stars = crate::marks::stars(
-                "lean".into(),
-                stars_of(own, track.loved),
-                self.star,
-                recording.is_some(),
-                16.,
-                cx,
-                |lean: &mut Self, star, over, _| {
-                    if over {
-                        lean.star = Some(star);
-                    } else if lean.star == Some(star) {
-                        lean.star = None;
-                    }
-                },
-                move |lean: &mut Self, star, cx| {
-                    let Some(recording) = recording else { return };
-                    lean.player.update(cx, |player, cx| {
-                        player.click_star(recording, said, None, star, cx);
-                    });
-                },
-            );
+            let loved = track.loved;
+            let stars = ritornel_ui::within_modal(&self.focus, || {
+                crate::marks::stars(
+                    "lean".into(),
+                    stars_of(own, loved),
+                    self.star,
+                    recording.is_some(),
+                    16.,
+                    cx,
+                    |lean: &mut Self, star, over, _| {
+                        if over {
+                            lean.star = Some(star);
+                        } else if lean.star == Some(star) {
+                            lean.star = None;
+                        }
+                    },
+                    move |lean: &mut Self, action, cx| {
+                        let Some(recording) = recording else { return };
+                        lean.player.update(cx, |player, cx| {
+                            player.star(recording, said, None, loved, action, cx);
+                        });
+                    },
+                )
+            });
             let artist = track.artist.as_deref().unwrap_or("Unknown artist");
             let mut said = format!("{artist} · {}", clock(position));
             if duration > 0 {
@@ -1981,13 +1984,13 @@ impl Render for LeanBack {
         div()
             .absolute()
             .size_full()
-            .child(
+            .child(ritornel_ui::tab_group(
+                5,
                 div()
                     .id("lean")
                     .track_focus(&self.focus)
                     .role(gpui::Role::Dialog)
                     .aria_label("Lean back")
-                    .tab_section(5)
                     .absolute()
                     .size_full()
                     .occlude()
@@ -1995,7 +1998,7 @@ impl Render for LeanBack {
                     .bg(bg)
                     .opacity(opacity)
                     .children(layers),
-            )
+            ))
             .children(flying)
     }
 }

@@ -472,14 +472,16 @@ impl Render for Settings {
                 settings.update(cx, |settings, cx| settings.go(section, cx));
             }),
         );
-        let section = div()
-            .id("settings-content")
-            .role(gpui::Role::Main)
-            .tab_section(2)
-            .pt(px(20.))
-            .px(px(24.))
-            .pb(px(24.))
-            .child(self.section(window, cx));
+        let section = ritornel_ui::tab_group(
+            2,
+            div()
+                .id("settings-content")
+                .role(gpui::Role::Main)
+                .pt(px(20.))
+                .px(px(24.))
+                .pb(px(24.))
+                .child(self.section(window, cx)),
+        );
         div()
             .id("settings")
             .key_context("Settings")
@@ -614,17 +616,19 @@ fn toolbar(current: Section, tabs: &[FocusHandle; 4], on_select: OnSection) -> i
                     .child(section.title()),
             )
     });
-    div()
-        .id("settings-tabs")
-        .role(gpui::Role::TabList)
-        .aria_label("Settings sections")
-        .tab_section(1)
-        .flex()
-        .justify_center()
-        .gap(px(4.))
-        .pt(px(2.))
-        .pb(px(7.))
-        .children(tabs)
+    ritornel_ui::tab_group(
+        1,
+        div()
+            .id("settings-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label("Settings sections")
+            .flex()
+            .justify_center()
+            .gap(px(4.))
+            .pt(px(2.))
+            .pb(px(7.))
+            .children(tabs),
+    )
 }
 
 #[cfg(test)]

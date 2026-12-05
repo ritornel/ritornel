@@ -18,7 +18,6 @@ use gpui::{
     IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString, Styled,
     StyledImage, Subscription, Window, div, img, linear_color_stop, linear_gradient, px,
 };
-use ritornel_ui::InteractiveExt as _;
 
 use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
@@ -290,8 +289,8 @@ pub(crate) struct Shell {
     /// When each frame of the change of page now under way was drawn, for
     /// the trace.
     move_frames: Vec<Instant>,
-    /// Lean back, while it is open, and what it says.
-    lean: Option<(Entity<crate::lean::LeanBack>, Subscription)>,
+    /// Lean back, while it is open, its events, and its modal focus guard.
+    lean: Option<(Entity<crate::lean::LeanBack>, [Subscription; 2])>,
     /// The window's width as last drawn.
     width: f32,
     /// A devices page just left, whose field may have the keys still: it is
@@ -341,15 +340,50 @@ impl Render for MainWindow {
         crate::script::frame();
         crate::covers::flush_dropped(window, cx);
         let full = gpui::StyleRefinement::default().size_full();
-        let (shell, click_shell) = (self.shell.clone(), self.shell.clone());
+        let focus = self.shell.read(cx).focus.clone();
+        let (back, up_next, find, lean, click, key) = (
+            self.shell.clone(),
+            self.shell.clone(),
+            self.shell.clone(),
+            self.shell.clone(),
+            self.shell.clone(),
+            self.shell.clone(),
+        );
         div()
+            .id("shell")
+            .track_focus(&focus)
+            .key_context("Ritornel")
+            .on_action(move |_: &Back, window, cx| {
+                back.update(cx, |s, cx| s.back(window, cx));
+            })
+            // Disabled while Lean back is open or closing.
+            .on_action(move |_: &crate::frame::ToggleUpNext, _, cx| {
+                up_next.update(cx, |s, cx| {
+                    if s.lean.is_none() {
+                        s.toggle_card(None, cx);
+                    }
+                });
+            })
+            .on_action(move |_: &crate::frame::Find, window, cx| {
+                find.update(cx, |s, cx| {
+                    s.places.update(cx, |p, cx| p.close_picker(cx));
+                    s.close_lean(cx);
+                    s.search.update(cx, |search, cx| search.find(window, cx));
+                });
+            })
+            .on_action(move |_: &crate::frame::LeanBack, window, cx| {
+                lean.update(cx, |s, cx| {
+                    s.places.update(cx, |p, cx| p.close_picker(cx));
+                    s.toggle_lean(window, cx);
+                });
+            })
             .relative()
             .size_full()
             .capture_any_mouse_down(move |_, window, cx| {
-                click_shell.update(cx, |s, cx| s.clear_button_focus(window, cx));
+                click.update(cx, |s, cx| s.clear_button_focus(window, cx));
             })
             .on_key_down(move |event, window, cx| {
-                shell.update(cx, |s, cx| s.window_key(event, window, cx));
+                key.update(cx, |s, cx| s.window_key(event, window, cx));
             })
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
@@ -475,26 +509,109 @@ impl Shell {
             || matches!(self.pages.current(), Page::Devices(d) if d.read(cx).typing(window, cx))
     }
 
-    fn window_key(&self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn window_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let scope = self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone());
         if ritornel_ui::handle_tab_navigation(event, scope.as_ref(), window, cx) {
             cx.stop_propagation();
             return;
         }
+        // Typing in Search or a Devices field belongs to the field; an
+        // unconsumed Escape leaves the field and returns focus to root.
+        if self.in_text_field(window, cx) {
+            if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
+                window.focus(&self.root_focus(cx), cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // The picker's keys while it is open, and ⌥↑ and ⌥↓ while a volume slider is shown.
+        if self
+            .places
+            .update(cx, |places, cx| places.key(&event.keystroke, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         let keys = &event.keystroke;
-        if !keys.modifiers.modified() && keys.key == "escape" {
-            let root = self.root_focus(cx);
+        let mods = keys.modifiers;
+        if mods == crate::platform::KEYS.skip {
+            let dir = match keys.key.as_str() {
+                "left" => Some(SkipDirection::Previous),
+                "right" => Some(SkipDirection::Next),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                self.player.update(cx, |p, cx| p.skip(dir, cx));
+                cx.stop_propagation();
+                return;
+            }
+        }
+        let bare = !mods.platform && !mods.control && !mods.function;
+        // With Lean back open there is no wall: Esc puts it away, and ←/→ turn its facts.
+        if let Some((lean, _)) = &self.lean {
+            if keys.key == "escape" && bare && !mods.alt && !mods.shift {
+                lean.update(cx, |lean, cx| lean.close(cx));
+                cx.stop_propagation();
+                return;
+            }
+            if bare && !mods.alt {
+                let by = match keys.key.as_str() {
+                    "left" => Some(-1),
+                    "right" => Some(1),
+                    _ => None,
+                };
+                if let Some(by) = by {
+                    lean.update(cx, |lean, cx| lean.key_step(by, cx));
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+        let root = self.root_focus(cx);
+        let at_root = window.focused(cx).is_none_or(|f| f == root);
+        if self.lean.is_none() {
+            let handled = match self.pages.current() {
+                Page::Devices(d) => d.update(cx, |d, cx| d.key(keys, cx)),
+                Page::Library if at_root => self.wall.update(cx, |w, cx| w.key(event, window, cx)),
+                _ if at_root => match self.pages.current() {
+                    Page::Album { album, .. } => Some(&album.read(cx).scroll),
+                    Page::Artist { artist, .. } => Some(&artist.read(cx).scroll),
+                    Page::History(history) => Some(&history.read(cx).scroll),
+                    _ => None,
+                }
+                .cloned()
+                .is_some_and(|s| s.update(cx, |s, cx| s.scroll_key(keys, cx))),
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        // Esc puts the letter index or Up next away, or returns focus to root.
+        if keys.key == "escape" && bare && !mods.alt && !mods.shift {
+            let closed = self.wall.update(cx, |w, cx| w.close_index(cx))
+                || (self.player.read(cx).open && {
+                    self.toggle_card(Some(false), cx);
+                    true
+                });
+            if closed {
+                cx.stop_propagation();
+                return;
+            }
             if window.focused(cx).is_some_and(|f| f != root) {
                 window.focus(&root, cx);
                 cx.stop_propagation();
             }
-        } else if keys.modifiers == crate::platform::KEYS.skip && !self.in_text_field(window, cx) {
-            let dir = match keys.key.as_str() {
-                "left" => SkipDirection::Previous,
-                "right" => SkipDirection::Next,
-                _ => return,
-            };
-            self.player.update(cx, |p, cx| p.skip(dir, cx));
+            return;
+        }
+        if keys.key == "space" && at_root && bare && !mods.alt && !mods.shift {
+            self.player.update(cx, Player::toggle);
             cx.stop_propagation();
         }
     }
@@ -522,27 +639,45 @@ impl Shell {
         }
         let lean =
             cx.new(|cx| crate::lean::LeanBack::new(self.link.clone(), self.player.clone(), cx));
-        // Move keyboard focus into the Lean back dialog root so Tab stays
-        // trapped inside it while Space still plays and pauses.
-        window.focus(&lean.read(cx).focus.clone(), cx);
-        let heard = cx.subscribe(&lean, |shell: &mut Self, _, event, cx| match event {
-            crate::lean::LeanEvent::BarCover(away) => {
-                let away = *away;
-                shell.bar.update(cx, |bar, cx| {
-                    bar.cover_away = away;
-                    cx.notify();
-                });
-            }
-            crate::lean::LeanEvent::Gone => {
-                shell.lean = None;
-                shell.bar.update(cx, |bar, cx| {
-                    bar.cover_away = false;
-                    cx.notify();
-                });
-                cx.notify();
+        let lean_focus = lean.read(cx).focus.clone();
+        // Move keyboard focus into the Lean back dialog root and mark it active
+        // so Tab and AccessKit cannot reach background controls behind the modal.
+        window.focus(&lean_focus, cx);
+        ritornel_ui::set_modal(Some(lean_focus.clone()), window, cx);
+        let focus_guard = cx.on_focus_out(&lean_focus, window, |shell, _, window, cx| {
+            if let Some((lean, _)) = &shell.lean
+                && !shell.search.read(cx).focused(window, cx)
+            {
+                let target = lean.read(cx).focus.clone();
+                if !target.contains_focused(window, cx) {
+                    window.focus(&target, cx);
+                }
             }
         });
-        self.lean = Some((lean, heard));
+        let heard =
+            cx.subscribe_in(
+                &lean,
+                window,
+                |shell: &mut Self, _, event, window, cx| match event {
+                    crate::lean::LeanEvent::BarCover(away) => {
+                        let away = *away;
+                        shell.bar.update(cx, |bar, cx| {
+                            bar.cover_away = away;
+                            cx.notify();
+                        });
+                    }
+                    crate::lean::LeanEvent::Gone => {
+                        shell.lean = None;
+                        ritornel_ui::set_modal(None, window, cx);
+                        shell.bar.update(cx, |bar, cx| {
+                            bar.cover_away = false;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }
+                },
+            );
+        self.lean = Some((lean, [heard, focus_guard]));
         cx.notify();
     }
 
@@ -2187,120 +2322,13 @@ impl Render for Shell {
             .read(cx)
             .shown()
             .map(|notice| crate::bar::toast(notice, width, still, window));
+        ritornel_ui::set_modal(
+            self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone()),
+            window,
+            cx,
+        );
 
         div()
-            .id("shell")
-            .track_focus(&self.focus)
-            .key_context("Ritornel")
-            .on_action(cx.listener(|shell, _: &Back, window, cx| shell.back(window, cx)))
-            // Disabled while Lean back is open or closing.
-            .on_action(cx.listener(|shell, _: &crate::frame::ToggleUpNext, _, cx| {
-                if shell.lean.is_none() {
-                    shell.toggle_card(None, cx);
-                }
-            }))
-            .on_action(cx.listener(|shell, _: &crate::frame::Find, window, cx| {
-                // Search is in the title bar, under Lean back. It takes the
-                // keys, so the picker of places, which needs them, closes.
-                shell
-                    .places
-                    .update(cx, |places, cx| places.close_picker(cx));
-                shell.close_lean(cx);
-                shell
-                    .search
-                    .update(cx, |search, cx| search.find(window, cx));
-            }))
-            .on_action(
-                cx.listener(|shell, _: &crate::frame::LeanBack, window, cx| {
-                    shell
-                        .places
-                        .update(cx, |places, cx| places.close_picker(cx));
-                    shell.toggle_lean(window, cx);
-                }),
-            )
-            // Keys for the page on screen: the Library's wall takes letters,
-            // the arrows, Return and Esc.
-            .on_key_down(
-                cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
-                    // Typing in Search or a Devices field belongs to the field.
-                    if shell.in_text_field(window, cx) {
-                        return;
-                    }
-                    // The picker's keys while it is open, and ⌥↑ and ⌥↓
-                    // while a volume slider is shown.
-                    if shell
-                        .places
-                        .update(cx, |places, cx| places.key(&event.keystroke, cx))
-                    {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    let keys = &event.keystroke;
-                    let mods = keys.modifiers;
-                    // With Lean back open there is no wall: Esc puts it
-                    // away, and ← and → turn its facts.
-                    if let Some((lean, _)) = &shell.lean {
-                        let bare = !mods.platform && !mods.control && !mods.alt;
-                        let by = match keys.key.as_str() {
-                            "left" if bare => Some(-1),
-                            "right" if bare => Some(1),
-                            _ => None,
-                        };
-                        if keys.key == "escape" && bare && !mods.shift {
-                            lean.update(cx, |lean, cx| lean.close(cx));
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if let Some(by) = by {
-                            lean.update(cx, |lean, cx| lean.key_step(by, cx));
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                    let at_root = window.focused(cx).is_none_or(|f| f == shell.root_focus(cx));
-                    if shell.lean.is_none() {
-                        let handled = match shell.pages.current() {
-                            Page::Devices(d) => d.update(cx, |d, cx| d.key(keys, cx)),
-                            Page::Library if at_root => {
-                                shell.wall.update(cx, |w, cx| w.key(event, window, cx))
-                            }
-                            _ if at_root || !shell.player.read(cx).open => {
-                                match shell.pages.current() {
-                                    Page::Album { album, .. } => Some(&album.read(cx).scroll),
-                                    Page::Artist { artist, .. } => Some(&artist.read(cx).scroll),
-                                    Page::History(history) => Some(&history.read(cx).scroll),
-                                    _ => None,
-                                }
-                                .cloned()
-                                .is_some_and(|s| s.update(cx, |s, cx| s.scroll_key(keys, cx)))
-                            }
-                            _ => false,
-                        };
-                        if handled {
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                    // Space plays or pauses (only when no child control owns
-                    // focus); Esc puts the letter index or Up next away.
-                    let bare = !mods.platform && !mods.control && !mods.function;
-                    if keys.key == "escape" && bare && !mods.alt {
-                        let closed = shell.wall.update(cx, |w, cx| w.close_index(cx))
-                            || (shell.player.read(cx).open && {
-                                shell.toggle_card(Some(false), cx);
-                                true
-                            });
-                        if closed {
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                    if keys.key == "space" && at_root && bare && !mods.alt && !mods.shift {
-                        shell.player.update(cx, Player::toggle);
-                        cx.stop_propagation();
-                    }
-                }),
-            )
             // A two-finger swipe to the right is Back (`swipe.rs`).
             .on_scroll(cx.listener(|shell, _: &gpui::ScrollEvent, window, cx| {
                 if crate::platform::swiped_back() {
@@ -2343,14 +2371,10 @@ impl Render for Shell {
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
                         on_tab,
                     ))
-                    .child(
-                        div()
-                            .id("page-content")
-                            .tab_section(2)
-                            .flex_1()
-                            .min_h_0()
-                            .child(content),
-                    )
+                    .child(ritornel_ui::tab_group(
+                        2,
+                        div().flex_1().min_h_0().child(content),
+                    ))
                     .child(self.bar.clone()),
             )
             // A picture on its way goes under Up next's card, as the banner's
@@ -2603,13 +2627,14 @@ mod notice_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         for still in [false, true] {
-            let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (root, cx) = cx.add_window_view(|window, cx| {
                 let link = crate::link::unlinked(cx);
                 let notices = cx.new(|_| Notices::default());
                 let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
                 let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
-                Shell::new(link, wall, player, notices, window, cx)
+                MainWindow::new(link, wall, player, notices, window, cx)
             });
+            let shell = root.read_with(cx, |root, _| root.shell.clone());
             shell.update(cx, |shell, cx| shell.go(Tab::Devices, cx));
             cx.run_until_parked();
             let devices = shell.read_with(cx, |shell, _| match shell.pages.current() {
@@ -2640,13 +2665,14 @@ mod notice_tests {
 
     #[gpui::test]
     fn the_window_says_what_the_player_could_not_do(cx: &mut gpui::TestAppContext) {
-        let (shell, cx) = cx.add_window_view(|window, cx| {
+        let (root, cx) = cx.add_window_view(|window, cx| {
             let link = crate::link::unlinked(cx);
             let notices = cx.new(|_| Notices::default());
             let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
             let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
-            Shell::new(link, wall, player, notices, window, cx)
+            MainWindow::new(link, wall, player, notices, window, cx)
         });
+        let shell = root.read_with(cx, |root, _| root.shell.clone());
         cx.run_until_parked();
         assert!(cx.debug_bounds("toast").is_none());
         // Nothing is connected, so the call fails.
@@ -3370,7 +3396,10 @@ mod scrub_isolation_tests {
         };
 
         let root = shell.read_with(cx, |s, _| s.focus.clone());
-        cx.update(|window, cx| window.focus(&root, cx));
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&root, cx);
+        });
         assert!(cx.refresh().is_ok());
 
         // Tab moves focus across distinct title-bar, search, and player-bar stops,
@@ -3470,6 +3499,83 @@ mod scrub_isolation_tests {
             "pointer click on button must keep focus at shell root"
         );
 
+        // Clicking empty page space inside tab_group(2, ...) must NOT steal
+        // focus from shell.focus, and Space must still toggle playback.
+        cx.simulate_click(point(px(300.), px(260.)), gpui::Modifiers::none());
+        assert!(cx.refresh().is_ok());
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone()),
+            "clicking empty page space must keep focus at shell root"
+        );
+
+        // Focusing Playback position (ScrubBar, 4 Shift+Tabs from root past
+        // lean-back, up-next, and speaker) stays inside Shell's shortcut and
+        // focus-recovery path: Find opens Search, and losing seekability
+        // recovers focus directly to shell.focus.
+        for _ in 0..4 {
+            press(cx, "shift-tab");
+        }
+        assert_ne!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone()),
+            "Shift+Tab reached Playback position in scrub_overlay"
+        );
+        cx.dispatch_action(crate::frame::Find);
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| shell.read(cx).search.read(cx).focused(window, cx)),
+            "Find must work while Playback position (ScrubBar) is focused"
+        );
+        press(cx, "escape");
+        for _ in 0..4 {
+            press(cx, "shift-tab");
+        }
+        let scrub_focus = cx.update(|window, cx| window.focused(cx));
+        assert_ne!(scrub_focus, Some(root.clone()));
+        let mut empty_state = playback_state(2, "stopped", entry, 0);
+        empty_state.entry_id = None;
+        empty_state.duration_ms = None;
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: empty_state,
+                },
+            ))));
+        });
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone()),
+            "stopping playback while Playback position is focused recovers to shell.focus"
+        );
+        // Restore playing state (with a track so Lean back renders its full foot controls).
+        let mut with_track = playback_state(3, "playing", entry, 30_000);
+        with_track.track = Some(
+            serde_json::from_value(serde_json::json!({
+                "appearanceId": entry,
+                "recordingId": entry,
+                "title": "Track",
+                "artist": "Artist",
+                "loved": false
+            }))
+            .unwrap_or_else(|err| unreachable!("track summary parses: {err}")),
+        );
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: with_track,
+                },
+            ))));
+        });
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus(&root, cx));
+
         // B2: Opening Up next, tabbing to Close Up next and activating it with
         // Enter unmounts the focused control; on_focus_lost restores shell.focus
         // so keyboard traversal keeps working immediately.
@@ -3523,13 +3629,38 @@ mod scrub_isolation_tests {
             Some(lean_focus.clone()),
             "opening Lean back moves focus into the dialog"
         );
+        let mut lean_stops = Vec::new();
         for _ in 0..8 {
             press(cx, "tab");
-            assert!(
-                cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
-                "Tab must stay trapped inside Lean back while open"
-            );
+            let focused = cx.update(|window, cx| {
+                assert!(
+                    lean_focus.contains_focused(window, cx),
+                    "Tab must stay trapped inside Lean back while open"
+                );
+                window.focused(cx)
+            });
+            if let Some(f) = focused
+                && f != lean_focus
+                && !lean_stops.contains(&f)
+            {
+                lean_stops.push(f);
+            }
         }
+        assert!(
+            lean_stops.len() >= 2,
+            "Tab inside Lean back must visit multiple dialog controls (got {})",
+            lean_stops.len()
+        );
+        // Attempting to pull focus outside Lean back while it is open (e.g. via
+        // AccessKit Action::Focus on a background node) snaps back into Lean back.
+        cx.update(|window, cx| window.focus(&root, cx));
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
+        assert!(cx.refresh().is_ok());
+        assert!(
+            cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
+            "focus must not escape Lean back while modal is open"
+        );
         press(cx, "escape");
         assert!(cx.refresh().is_ok());
     }

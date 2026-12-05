@@ -463,7 +463,7 @@ mod tests {
                             enabled: true,
                         },
                         theme::focus_ring(),
-                        move |next, _, _| slider.set(next),
+                        move |change, _, _| slider.set(change.apply(slider.get(), 0.0..=100.)),
                     ))
             }
         }
