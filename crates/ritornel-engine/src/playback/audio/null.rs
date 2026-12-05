@@ -135,3 +135,92 @@ pub(super) fn start(
         thread: Some(thread),
     })
 }
+
+#[cfg(any(test, feature = "test-support"))]
+mod stepped {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::{Callback, Running};
+
+    type RenderScope = fn(&mut dyn FnMut());
+    type SharedCb = Arc<Mutex<(Callback, Option<RenderScope>)>>;
+
+    fn run_render(cb: &mut Callback, scope: Option<RenderScope>, out: &mut [f32]) -> usize {
+        let mut rendered = 0;
+        match scope {
+            Some(wrap) => wrap(&mut || rendered = cb.render(out)),
+            None => rendered = cb.render(out),
+        }
+        rendered
+    }
+
+    /// Deterministic stepped null output available outside `audio-output`.
+    /// Steady-state audio advances only via [`StepDriver`], while control
+    /// messages (and any short replacement fade-out needed to install a new
+    /// span) are drained immediately on send so paused commands never stall.
+    pub(in crate::playback::audio) struct SteppedOutput(SharedCb);
+
+    impl std::fmt::Debug for SteppedOutput {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SteppedOutput")
+        }
+    }
+
+    impl Running for SteppedOutput {
+        fn notify_control(&self) {
+            let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let (cb, scope) = &mut *inner;
+            run_render(cb, *scope, &mut []);
+            let mut fade = [0.0_f32; 64];
+            let step = (fade.len() / cb.channels().clamp(1, fade.len())) * cb.channels().max(1);
+            let Some(slice) = fade.get_mut(..step) else {
+                return;
+            };
+            for _ in 0..4096 {
+                if !cb.has_pending_control() {
+                    break;
+                }
+                run_render(cb, *scope, slice);
+            }
+        }
+    }
+
+    /// Test driver for the stepped null output: renders frames directly on the
+    /// calling thread while keeping actor control commands responsive.
+    #[derive(Clone)]
+    pub struct StepDriver(SharedCb);
+
+    impl std::fmt::Debug for StepDriver {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("StepDriver")
+        }
+    }
+
+    impl StepDriver {
+        /// Installs an optional scope wrapper invoked around every
+        /// `Callback::render` call, including control-driven renders.
+        pub fn set_render_scope(&self, scope: Option<RenderScope>) {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).1 = scope;
+        }
+
+        /// Runs the real audio callback directly on the calling thread into
+        /// `out` (interleaved channels), returning frames read from the ring.
+        pub fn render_into(&self, out: &mut [f32]) -> usize {
+            let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let (cb, scope) = &mut *inner;
+            run_render(cb, *scope, out)
+        }
+    }
+
+    pub(in crate::playback::audio) fn start_stepped(
+        callback: Callback,
+    ) -> (SteppedOutput, StepDriver) {
+        let shared = Arc::new(Mutex::new((callback, None)));
+        (SteppedOutput(Arc::clone(&shared)), StepDriver(shared))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub use self::stepped::StepDriver;
+#[cfg(any(test, feature = "test-support"))]
+pub(super) use self::stepped::start_stepped;

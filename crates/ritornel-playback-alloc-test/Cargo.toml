@@ -1,0 +1,31 @@
+[package]
+name = "ritornel-playback-alloc-test"
+description = "Test-only crate verifying zero heap allocations in the real-time audio callback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+ritornel-engine = { workspace = true, features = ["test-support"] }
+
+# Mirrors [workspace.lints] except `unsafe_code = "deny"` so the integration
+# test binary can install a `#[global_allocator]` counting allocator while
+# every shipped workspace crate keeps `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"

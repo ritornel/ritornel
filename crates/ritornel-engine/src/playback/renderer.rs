@@ -25,6 +25,92 @@ use ritornel_contract::{Id, OutputMode, OutputProblemReason};
 
 use crate::playback::arriving::Arriving;
 
+/// Audio rendered for a span: exact PCM frames at the output's sample rate
+/// for a local audio backend, or elapsed milliseconds for a remote renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Played {
+    /// Exact frames handed to a local audio output and its sample rate in Hz.
+    Frames {
+        /// Number of PCM frames rendered.
+        count: u64,
+        /// Sample rate in Hz.
+        rate_hz: u32,
+    },
+    /// Elapsed milliseconds observed on a remote renderer.
+    Millis(u64),
+}
+
+impl Default for Played {
+    fn default() -> Self {
+        Self::Millis(0)
+    }
+}
+
+impl Played {
+    /// Frame-counted audio at `rate_hz`.
+    pub(crate) fn frames(count: u64, rate_hz: u32) -> Self {
+        Self::Frames {
+            count,
+            rate_hz: rate_hz.max(1),
+        }
+    }
+
+    /// Rendered duration in whole milliseconds.
+    pub(crate) fn to_ms(self) -> i64 {
+        let ms = match self {
+            Self::Frames { count, rate_hz } => {
+                count.saturating_mul(1000) / u64::from(rate_hz.max(1))
+            }
+            Self::Millis(ms) => ms,
+        };
+        i64::try_from(ms).unwrap_or(i64::MAX)
+    }
+
+    /// Raw count (frames or milliseconds) for delta tracking within one span.
+    pub(crate) fn count(self) -> u64 {
+        match self {
+            Self::Frames { count, .. } | Self::Millis(count) => count,
+        }
+    }
+
+    /// Whether any audio has been rendered.
+    pub(crate) fn is_nonzero(self) -> bool {
+        self.count() > 0
+    }
+
+    /// Subtracts `earlier` raw units within the same span, keeping the unit.
+    pub(crate) fn saturating_sub(self, earlier: u64) -> Self {
+        match self {
+            Self::Frames { count, rate_hz } => Self::Frames {
+                count: count.saturating_sub(earlier),
+                rate_hz,
+            },
+            Self::Millis(ms) => Self::Millis(ms.saturating_sub(earlier)),
+        }
+    }
+
+    /// Combines two rendered spans, accumulating raw units when compatible.
+    pub(crate) fn combine(self, added: Self) -> (i64, Self) {
+        if !added.is_nonzero() {
+            return (0, self);
+        }
+        match (self, added) {
+            (
+                Self::Frames {
+                    count: a,
+                    rate_hz: hz,
+                },
+                Self::Frames {
+                    count: b,
+                    rate_hz: r,
+                },
+            ) if hz.max(1) == r.max(1) => (0, Self::frames(a.saturating_add(b), hz)),
+            (Self::Millis(a), Self::Millis(b)) => (0, Self::Millis(a.saturating_add(b))),
+            (prev, next) => (prev.to_ms(), next),
+        }
+    }
+}
+
 /// What a loaded track is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Format {
@@ -144,25 +230,25 @@ pub enum Event {
         /// When.
         at: u64,
     },
-    /// The span ended, having handed `frames` frames to the output, at the
-    /// output's rate.
+    /// The span ended, having rendered `played` of audio.
     Ended {
         /// The span.
         span: u64,
-        /// Every frame of it handed over.
-        frames: u64,
+        /// Audio of it rendered before ending.
+        played: Played,
         /// When its last frame was done, or when it was replaced.
         at: u64,
         /// How.
         end: End,
     },
-    /// A control point moved the playhead during this span. Frames count only
-    /// audio heard through the old position; playback continues from position_ms.
+    /// A control point moved the playhead during this span. `played` counts
+    /// only audio heard through the old position; playback continues from
+    /// `position_ms`.
     RemoteSeek {
         /// The span whose playhead moved.
         span: u64,
-        /// Cumulative frames heard in this span before the jump.
-        frames: u64,
+        /// Cumulative audio heard in this span before the jump.
+        played: Played,
         /// The new playhead in milliseconds from the start of the track.
         position_ms: u64,
     },
@@ -236,8 +322,8 @@ pub struct PendingAudioGlitches {
 pub struct Progress {
     /// The span the output is playing; 0 for none.
     pub span: u64,
-    /// Frames of it handed over so far.
-    pub frames: u64,
+    /// Audio of it rendered so far.
+    pub played: Played,
     /// Whether the output is waiting to begin or settle (for example, an
     /// external player loading a stream or completing a seek) so the playhead
     /// is not yet advancing.
@@ -532,8 +618,8 @@ pub(crate) mod fake {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        End, Event, FileFacts, Format, OutputMode, OutputProblemReason, Progress, RenderError,
-        Renderer, ReplayGain, TrackMeta, VolumeAsked, ran_on,
+        End, Event, FileFacts, Format, OutputMode, OutputProblemReason, Played, Progress,
+        RenderError, Renderer, ReplayGain, TrackMeta, VolumeAsked, ran_on,
     };
     use crate::timekeeping::Timekeeper;
 
@@ -724,7 +810,7 @@ pub(crate) mod fake {
             if let Some(span) = self.loaded.take().filter(|span| !span.ended) {
                 self.say(Event::Ended {
                     span: span.span,
-                    frames: span.frames,
+                    played: Played::frames(span.frames, RATE),
                     at,
                     end: End::Replaced,
                 });
@@ -732,7 +818,7 @@ pub(crate) mod fake {
             if let Some((span, _)) = self.next.take() {
                 self.say(Event::Ended {
                     span,
-                    frames: 0,
+                    played: Played::frames(0, RATE),
                     at,
                     end: End::Replaced,
                 });
@@ -771,7 +857,7 @@ pub(crate) mod fake {
                     if let Some((next, _)) = next {
                         self.say(Event::Ended {
                             span: next,
-                            frames: 0,
+                            played: Played::frames(0, RATE),
                             at,
                             end: End::Replaced,
                         });
@@ -787,7 +873,7 @@ pub(crate) mod fake {
             };
             self.say(Event::Ended {
                 span: span.span,
-                frames: span.frames,
+                played: Played::frames(span.frames, RATE),
                 at,
                 end,
             });
@@ -1183,7 +1269,7 @@ pub(crate) mod fake {
             let now = stamp(state.now_ms());
             state.let_go(now);
             state.playing = false;
-            // A lost output is let go, as `OnDemand` lets it go.
+            // A lost output is let go, as `LocalAudioBackend` lets it go.
             state.gone |= state.lost;
         }
 
@@ -1258,7 +1344,7 @@ pub(crate) mod fake {
             let stalled = state.silent_for() >= Some(5_000) && state.playing;
             Progress {
                 span,
-                frames,
+                played: Played::frames(frames, RATE),
                 waiting: span != 0 && (state.waiting || state.starved()),
                 starved: state.starved(),
                 lost: if state.lost && state.taken_over.is_some() {
@@ -1318,7 +1404,7 @@ pub(crate) mod fake {
                 let at = stamp(state.now_ms());
                 state.say(Event::Ended {
                     span,
-                    frames: 0,
+                    played: Played::frames(0, RATE),
                     at,
                     end: End::Replaced,
                 });

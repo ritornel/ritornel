@@ -7,6 +7,7 @@ members = [
     "crates/ritornel-domain",
     "crates/ritornel-store",
     "crates/ritornel-engine",
+    "crates/ritornel-playback-alloc-test",
     "crates/ritornel-client",
     "crates/ritornel-source",
     "crates/ritornel-device",

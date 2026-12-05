@@ -108,6 +108,8 @@ portable-sync = ["dep:ritornel-device"]
 # (macOS, iOS, Linux and Windows). Without it, a server can still play into the null
 # output, which discards what it is given.
 audio-output = ["dep:cpal"]
+# Exposes the deterministic stepped null output driver for external test crates.
+test-support = []
 
 [dev-dependencies]
 ritornel-store = { workspace = true, features = ["test-helpers"] }

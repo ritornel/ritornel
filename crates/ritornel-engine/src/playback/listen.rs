@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use ritornel_domain::history::EndReason;
 
 use crate::Id;
-use crate::playback::renderer::{End, Event, Progress};
+use crate::playback::renderer::{End, Event, Played, Progress};
 use crate::playback::store::{Ended, Heard, Saved, Started};
 
 /// More ranges than this and neighbours are joined, and the record says it
@@ -110,8 +110,6 @@ pub(crate) struct Span {
     pub(crate) continues: Option<Id>,
     /// Where in the track it starts.
     pub(crate) from_ms: i64,
-    /// The output's rate, which its frames are counted at.
-    pub(crate) rate: u32,
     /// Why its listen ends if the span is replaced: noted by the command
     /// that replaces it.
     pub(crate) end: Option<EndReason>,
@@ -122,12 +120,9 @@ pub(crate) struct Span {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Listen {
     pub(crate) started: Started,
-    /// The output's rate, which frames are counted at.
-    rate: u32,
-    /// Frames of its spans that have ended, at that rate.
-    frames: u64,
-    /// The time its spans played at another rate, before the output was
-    /// opened again at this one.
+    /// Audio counted for closed spans at the current unit (frames or ms).
+    counted: Played,
+    /// Time its spans played at an earlier rate/unit before a reopen.
     before_ms: i64,
     /// The ranges closed so far.
     ranges: Ranges,
@@ -139,19 +134,18 @@ pub(crate) struct Listen {
     pause_count: i64,
     /// The span playing it now.
     live: Option<u64>,
-    /// Frames already folded at a remote seek within the live span.
-    folded_frames: u64,
+    /// Raw count already folded at a remote seek within the live span.
+    folded_count: u64,
     pub(crate) ended: Option<Ended>,
 }
 
 impl Listen {
     /// A listen whose first frame has just been heard.
-    pub(crate) fn new(started: Started, rate: u32) -> Self {
+    pub(crate) fn new(started: Started) -> Self {
         let from = started.start_position_ms;
         Self {
             started,
-            rate: rate.max(1),
-            frames: 0,
+            counted: Played::default(),
             before_ms: 0,
             ranges: Ranges::default(),
             range_from: from,
@@ -160,25 +154,23 @@ impl Listen {
             seek_count: 0,
             pause_count: 0,
             live: None,
-            folded_frames: 0,
+            folded_count: 0,
             ended: None,
         }
     }
 
-    fn ms(&self, frames: u64) -> i64 {
-        i64::try_from(frames.saturating_mul(1000) / u64::from(self.rate)).unwrap_or(i64::MAX)
-    }
-
-    /// Where the track is after `frames` more of the range being heard.
-    fn reached(&self, frames: u64) -> i64 {
+    /// Where the track is after `played` more of the range being heard.
+    fn reached(&self, played: Played) -> i64 {
         let end = self.started.track_duration_ms.max(self.range_from);
-        self.range_from.saturating_add(self.ms(frames)).min(end)
+        self.range_from.saturating_add(played.to_ms()).min(end)
     }
 
-    /// The range being heard ends, `frames` into it.
-    pub(crate) fn heard(&mut self, frames: u64) {
-        self.frames += frames;
-        self.position_ms = self.reached(frames);
+    /// The range being heard ends, `played` into it.
+    pub(crate) fn heard(&mut self, played: Played) {
+        let (folded_before, next) = self.counted.combine(played);
+        self.before_ms = self.before_ms.saturating_add(folded_before);
+        self.counted = next;
+        self.position_ms = self.reached(played);
         self.max_position_ms = self.max_position_ms.max(self.position_ms);
         self.ranges.add(self.range_from, self.position_ms);
         self.range_from = self.position_ms;
@@ -190,23 +182,16 @@ impl Listen {
         self.seek_count += 1;
     }
 
-    /// The played time, with `live` frames of the span playing it.
-    pub(crate) fn ms_played(&self, live: u64) -> i64 {
-        self.before_ms.saturating_add(self.ms(self.frames + live))
+    /// The played time, with `live` audio of the span playing it.
+    pub(crate) fn ms_played(&self, live: Played) -> i64 {
+        let (folded, combined) = self.counted.combine(live);
+        self.before_ms
+            .saturating_add(folded)
+            .saturating_add(combined.to_ms())
     }
 
-    /// Its frames are counted at `rate` from now on: the output was opened
-    /// again at another.
-    fn counted_at(&mut self, rate: u32) {
-        let rate = rate.max(1);
-        if rate != self.rate {
-            self.before_ms = self.ms_played(0);
-            (self.frames, self.rate) = (0, rate);
-        }
-    }
-
-    /// Where the track is, with `live` frames of the span playing it.
-    pub(crate) fn position_ms(&self, live: u64) -> i64 {
+    /// Where the track is, with `live` audio of the span playing it.
+    pub(crate) fn position_ms(&self, live: Played) -> i64 {
         if self.live.is_some() {
             self.reached(live)
         } else {
@@ -214,8 +199,8 @@ impl Listen {
         }
     }
 
-    /// What a save writes, with `live` frames of the span playing it.
-    pub(crate) fn snapshot(&self, live: u64) -> Heard {
+    /// What a save writes, with `live` audio of the span playing it.
+    pub(crate) fn snapshot(&self, live: Played) -> Heard {
         let position = self.position_ms(live);
         let ranges = self.ranges.with(self.range_from, position);
         Heard {
@@ -292,13 +277,13 @@ impl Recorder {
         self.last
     }
 
-    /// The frames of `progress` that the open listen has not been told of.
-    pub(crate) fn live(&self, progress: Progress) -> u64 {
+    /// The audio of `progress` that the open listen has not been told of.
+    pub(crate) fn live(&self, progress: Progress) -> Played {
         self.open
             .as_ref()
             .filter(|listen| listen.live == Some(progress.span))
-            .map_or(0, |listen| {
-                progress.frames.saturating_sub(listen.folded_frames)
+            .map_or_else(Played::default, |listen| {
+                progress.played.saturating_sub(listen.folded_count)
             })
     }
 
@@ -352,18 +337,18 @@ impl Recorder {
             Event::Began { span, at } => self.began(span, time(at)),
             Event::Ended {
                 span,
-                frames,
+                played,
                 at,
                 ref end,
-            } => self.ended(span, frames, end, time(at)),
+            } => self.ended(span, played, end, time(at)),
             Event::RemoteSeek {
                 span,
-                frames,
+                played,
                 position_ms,
             } => {
                 if let Some(open) = self.open.as_mut().filter(|l| l.live == Some(span)) {
-                    open.heard(frames.saturating_sub(open.folded_frames));
-                    open.folded_frames = frames;
+                    open.heard(played.saturating_sub(open.folded_count));
+                    open.folded_count = played.count();
                     open.seek(i64::try_from(position_ms).unwrap_or(i64::MAX));
                     self.changed = true;
                 }
@@ -379,9 +364,8 @@ impl Recorder {
         };
         if let Some(open) = &mut self.open {
             if open.live.is_none() && spec.continues == Some(open.started.listen_id) {
-                open.counted_at(spec.rate);
                 open.live = Some(span);
-                open.folded_frames = 0;
+                open.folded_count = 0;
                 self.held = None;
                 return;
             }
@@ -395,13 +379,13 @@ impl Recorder {
             start_position_ms: spec.from_ms,
             ..spec.listen.clone()
         };
-        let mut listen = Listen::new(started, spec.rate);
+        let mut listen = Listen::new(started);
         listen.live = Some(span);
         self.open = Some(listen);
         (self.changed, self.fresh, self.saved_ms) = (true, true, 0);
     }
 
-    fn ended(&mut self, span: u64, frames: u64, end: &End, at: (i64, i64)) {
+    fn ended(&mut self, span: u64, played: Played, end: &End, at: (i64, i64)) {
         let Some(spec) = self.spans.remove(&span) else {
             return;
         };
@@ -410,8 +394,8 @@ impl Recorder {
         };
         let id = open.started.listen_id;
         if open.live == Some(span) {
-            open.heard(frames.saturating_sub(open.folded_frames));
-            open.folded_frames = 0;
+            open.heard(played.saturating_sub(open.folded_count));
+            open.folded_count = 0;
             open.live = None;
         } else if open.live.is_some() || spec.continues != Some(id) {
             // Not its listen's: a span that was never heard.
@@ -467,7 +451,7 @@ impl Recorder {
 
     /// Whether a save is due: a listen opened or closed, the open one was
     /// sought or paused, or it has played `every_ms` since it was saved.
-    pub(crate) fn due(&self, live: u64, every_ms: i64) -> bool {
+    pub(crate) fn due(&self, live: Played, every_ms: i64) -> bool {
         !self.closed.is_empty()
             || self.changed
             || self
@@ -477,11 +461,11 @@ impl Recorder {
     }
 
     /// What a save writes: each listen closed since the last, oldest first,
-    /// then the open one, with `live` frames of the span playing it.
-    pub(crate) fn unsaved(&self, live: u64) -> Vec<Saved> {
+    /// then the open one, with `live` audio of the span playing it.
+    pub(crate) fn unsaved(&self, live: Played) -> Vec<Saved> {
         let closed = self.closed.iter().map(|listen| Saved {
             started: listen.started.clone(),
-            heard: listen.snapshot(0),
+            heard: listen.snapshot(Played::default()),
             position_ms: listen.position_ms,
             ended: listen.ended.clone(),
         });
@@ -496,7 +480,7 @@ impl Recorder {
 
     /// The save of [`unsaved`](Self::unsaved) committed. Whether it closed
     /// any listen.
-    pub(crate) fn saved(&mut self, live: u64) -> bool {
+    pub(crate) fn saved(&mut self, live: Played) -> bool {
         if let Some(open) = self.open.as_ref().filter(|_| !self.fresh) {
             self.saved_ms = open.ms_played(live);
         }
@@ -586,7 +570,6 @@ mod tests {
                     listen,
                     continues: None,
                     from_ms: 0,
-                    rate: 1000,
                     end: None,
                 },
             );
@@ -594,7 +577,7 @@ mod tests {
             recorder.fold(
                 &Event::Ended {
                     span: 1,
-                    frames,
+                    played: Played::Millis(frames),
                     at: frames,
                     end,
                 },
@@ -604,7 +587,7 @@ mod tests {
                 panic!("expected a completed listen")
             };
             assert_eq!(closed.ended.as_ref().unwrap().end_reason, reason);
-            assert_eq!(closed.ms_played(0), frames as i64);
+            assert_eq!(closed.ms_played(Played::default()), frames as i64);
         }
     }
 
@@ -635,7 +618,6 @@ mod tests {
                             listen: started(*listens),
                             continues,
                             from_ms: i64::try_from(draws.below(100_000)).unwrap(),
-                            rate: 1000,
                             end: None,
                         },
                     );
@@ -654,7 +636,7 @@ mod tests {
                                 &mut recorder,
                                 Event::Ended {
                                     span,
-                                    frames,
+                                    played: Played::frames(frames, 1000),
                                     at: clock,
                                     end: End::Replaced,
                                 },
@@ -690,7 +672,7 @@ mod tests {
                                 &mut recorder,
                                 Event::Ended {
                                     span,
-                                    frames,
+                                    played: Played::frames(frames, 1000),
                                     at: clock,
                                     end,
                                 },
@@ -711,7 +693,7 @@ mod tests {
                                 &mut recorder,
                                 Event::Ended {
                                     span,
-                                    frames,
+                                    played: Played::frames(frames, 1000),
                                     at: clock,
                                     end,
                                 },
@@ -725,7 +707,7 @@ mod tests {
                             &mut recorder,
                             Event::Ended {
                                 span: next,
-                                frames: 0,
+                                played: Played::frames(0, 1000),
                                 at: clock,
                                 end: End::Replaced,
                             },
@@ -737,11 +719,11 @@ mod tests {
                 if draws.below(4) == 0 {
                     closed.extend(
                         recorder
-                            .unsaved(0)
+                            .unsaved(Played::default())
                             .into_iter()
                             .filter(|saved| saved.ended.is_some()),
                     );
-                    recorder.saved(0);
+                    recorder.saved(Played::default());
                 }
             }
             if let Some((span, frames, _)) = in_hand.take() {
@@ -750,13 +732,13 @@ mod tests {
                     &mut recorder,
                     Event::Ended {
                         span,
-                        frames,
+                        played: Played::frames(frames, 1000),
                         at: clock + 1,
                         end: End::Replaced,
                     },
                 );
             }
-            closed.extend(recorder.unsaved(0));
+            closed.extend(recorder.unsaved(Played::default()));
             assert!(
                 recorder.open().is_none(),
                 "seed {seed}: a listen was left open"
@@ -798,28 +780,27 @@ mod tests {
     fn a_listen_held_across_a_closed_output_carries_on_at_the_rate_it_is_opened_again_at() {
         let mut recorder = Recorder::default();
         let time = |at: u64| (i64::try_from(at).unwrap(), i64::try_from(at).unwrap());
-        let span = |from_ms, rate, continues| Span {
+        let span = |from_ms, continues| Span {
             listen: started(1),
             continues,
             from_ms,
-            rate,
             end: None,
         };
         // A second heard at 48 kHz, then paused, and the output closed.
-        recorder.register(1, span(0, 48_000, None));
+        recorder.register(1, span(0, None));
         recorder.fold(&Event::Began { span: 1, at: 0 }, &time);
         recorder.paused();
         recorder.hold();
-        let replaced = |span, frames, at| Event::Ended {
+        let replaced = |span, frames, rate, at| Event::Ended {
             span,
-            frames,
+            played: Played::frames(frames, rate),
             at,
             end: End::Replaced,
         };
-        recorder.fold(&replaced(1, 48_000, 1_000), &time);
+        recorder.fold(&replaced(1, 48_000, 48_000, 1_000), &time);
         let id = recorder.open().unwrap().started.listen_id;
         // Opened again at 44.1 kHz from where it was: half a second more.
-        recorder.register(2, span(1_000, 44_100, Some(id)));
+        recorder.register(2, span(1_000, Some(id)));
         recorder.fold(
             &Event::Began {
                 span: 2,
@@ -827,10 +808,16 @@ mod tests {
             },
             &time,
         );
-        assert_eq!(recorder.open().unwrap().position_ms(22_050), 1_500);
+        assert_eq!(
+            recorder
+                .open()
+                .unwrap()
+                .position_ms(Played::frames(22_050, 44_100)),
+            1_500
+        );
         recorder.note(EndReason::Stopped);
-        recorder.fold(&replaced(2, 22_050, 60_500), &time);
-        let [saved] = recorder.unsaved(0).try_into().unwrap();
+        recorder.fold(&replaced(2, 22_050, 44_100, 60_500), &time);
+        let [saved] = recorder.unsaved(Played::default()).try_into().unwrap();
         assert_eq!(saved.started.listen_id, id);
         assert_eq!(
             (
@@ -853,7 +840,6 @@ mod tests {
                 listen: started(1),
                 continues: None,
                 from_ms: 0,
-                rate: 1000,
                 end: None,
             },
         );
@@ -862,7 +848,7 @@ mod tests {
         recorder.note(EndReason::Next);
         let ended = Event::Ended {
             span: 1,
-            frames: 2_000,
+            played: Played::Millis(2_000),
             at: 2_000,
             end: End::Replaced,
         };
@@ -870,7 +856,7 @@ mod tests {
         recorder.seek_held(5_000);
         assert!(recorder.open().is_some());
         recorder.close_held(EndReason::Next, (9_000, 9_000));
-        let [saved] = recorder.unsaved(0).try_into().unwrap();
+        let [saved] = recorder.unsaved(Played::default()).try_into().unwrap();
         let ended = saved.ended.unwrap();
         assert_eq!(
             (ended.end_reason, ended.end_position_ms, ended.ended_at_ms),

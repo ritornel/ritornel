@@ -18,7 +18,7 @@ use std::time::Instant;
 use rtrb::{Consumer, Producer};
 
 use crate::playback::arriving::Starving;
-use crate::playback::renderer::{End, Event};
+use crate::playback::renderer::{End, Event, Played};
 
 /// How long a fade in or out lasts.
 const RAMP_MS: u32 = 20;
@@ -296,7 +296,7 @@ pub(crate) struct Callback {
     /// What times are read from: [`now`], but for a test.
     clock: fn() -> u64,
     channels: usize,
-    rate: u64,
+    rate: u32,
     feed: Option<Feed>,
     /// Compare deadlines only across continuous playback.
     check_gap: bool,
@@ -361,7 +361,7 @@ impl Callback {
             shared,
             clock: now,
             channels: channels.max(1),
-            rate: u64::from(rate.max(1)),
+            rate: rate.max(1),
             feed: None,
             check_gap: false,
             read: 0,
@@ -390,6 +390,13 @@ impl Callback {
         self.feed.as_ref().map_or(0, |feed| feed.ring.slots())
     }
 
+    /// Whether unread control messages or an in-progress replacement fade wait
+    /// to be processed by the callback.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn has_pending_control(&self) -> bool {
+        self.outgoing > 0 || !self.inbox.is_empty()
+    }
+
     fn say(&mut self, event: Event) {
         if self.events.push(event).is_err() {
             self.shared.dropped_events.fetch_add(1, Ordering::Relaxed);
@@ -401,9 +408,10 @@ impl Callback {
         if self.span != 0 && !self.ended {
             self.ended = true;
             let (span, frames) = (self.span, self.consumed);
+            let played = Played::frames(frames, self.rate);
             self.say(Event::Ended {
                 span,
-                frames,
+                played,
                 at,
                 end,
             });
@@ -430,7 +438,7 @@ impl Callback {
             }
             self.say(Event::Ended {
                 span: marker.span,
-                frames: 0,
+                played: Played::frames(0, self.rate),
                 at,
                 end: End::Replaced,
             });
@@ -560,7 +568,12 @@ impl Callback {
     /// When the frame `frame` of this buffer is handed over, in
     /// nanoseconds on the output's clock.
     fn time_of(&self, now: u64, frame: usize) -> u64 {
-        now.saturating_add(frame as u64 * 1_000_000_000 / self.rate)
+        now.saturating_add(frame as u64 * 1_000_000_000 / u64::from(self.rate))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn channels(&self) -> usize {
+        self.channels
     }
 
     /// Fills `out`, interleaved in the output's channels, and returns how
@@ -1113,8 +1126,8 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 Event::Ended {
-                    span, frames, end, ..
-                } => Some((*span, *frames, end.clone())),
+                    span, played, end, ..
+                } => Some((*span, played.count(), end.clone())),
                 _ => None,
             })
             .collect()
@@ -1695,7 +1708,8 @@ mod tests {
                         assert!(!*began, "seed {seed}: span {span} began twice");
                         *began = true;
                     }
-                    Event::Ended { frames, end, .. } => {
+                    Event::Ended { played, end, .. } => {
+                        let frames = played.count();
                         *ended = true;
                         counted += frames;
                         let whole = lengths[&span];

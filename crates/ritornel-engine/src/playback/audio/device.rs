@@ -7,12 +7,12 @@
 //! that changes, is not followed while the stream is open; the player
 //! closes an idle or stale output, and play opens the default again.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ritornel_contract::OutputProblemReason;
 
 use super::decode::OutputSpec;
 use super::output::{Callback, Shared};
@@ -111,97 +111,115 @@ type Queues = (Ends, Callback);
 /// The device running, what it takes, and the control side's queues.
 type Started = (DeviceOutput, OutputSpec, Ends);
 
-/// Opens the default output device and starts its stream. `queues` makes
-/// the callback for the device's rate and channels once they are known.
+/// Guards against piling up wedged OS audio open threads when repeated play
+/// attempts hit a hung driver.
+static OPEN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct OpenGuard;
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        OPEN_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+/// Opens the default output device and starts its stream within
+/// [`super::OPEN_TIMEOUT`]. On timeout, a wedged OS audio thread is detached
+/// so callers never block, any late stream is dropped immediately, and new
+/// open attempts are refused until that wedged open finishes.
 pub(super) fn start(
     shared: &Arc<Shared>,
     queues: fn(OutputSpec, &Arc<Shared>) -> Queues,
 ) -> Result<Started, RenderError> {
-    let (found_tx, found) = mpsc::channel::<Result<(OutputSpec, String), RenderError>>();
-    let (callback_tx, callback_rx) = mpsc::channel::<Callback>();
-    let (started_tx, started) = mpsc::channel::<Result<(), RenderError>>();
+    if OPEN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return Err(RenderError::output(
+            OutputProblemReason::Unreachable,
+            None,
+            "a previous audio output open is still waiting on the system driver",
+        ));
+    }
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(OutputSpec, String, Ends), RenderError>>();
     let (stop, stopped) = mpsc::channel::<()>();
     let errors = Arc::clone(shared);
-    let (mut samples, received) = rtrb::RingBuffer::new(1);
     let thread = std::thread::Builder::new()
         .name("ritornel-output".to_owned())
         .spawn(move || {
-            let host = cpal::default_host();
-            let Some(device) = host.default_output_device() else {
-                let _ = found_tx.send(Err(output_error("there is no default output device")));
-                return;
-            };
-            let config = match float_config(&device) {
-                Ok(config) => config,
-                Err(error) => {
-                    let _ = found_tx.send(Err(error));
-                    return;
-                }
-            };
-            let spec = OutputSpec {
-                rate: config.sample_rate(),
-                channels: usize::from(config.channels()),
-            };
-            let name = device.description().map_or_else(
-                |_| "default".to_owned(),
-                |description| description.name().to_owned(),
-            );
-            if found_tx.send(Ok((spec, name))).is_err() {
-                return;
-            }
-            let Ok(mut callback) = callback_rx.recv() else {
-                return;
-            };
-            let stream_config = cpal::StreamConfig {
-                channels: config.channels(),
-                sample_rate: config.sample_rate(),
-                buffer_size: cpal::BufferSize::Default,
-            };
-            let stream = device.build_output_stream::<f32, _, _>(
-                stream_config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    callback.render(data);
-                },
+            let guard = OpenGuard;
+            let open = || -> Result<(cpal::Stream, OutputSpec, String, Ends), RenderError> {
+                let device = cpal::default_host()
+                    .default_output_device()
+                    .ok_or_else(|| output_error("there is no default output device"))?;
+                let config = float_config(&device)?;
+                let spec = OutputSpec {
+                    rate: config.sample_rate(),
+                    channels: usize::from(config.channels()),
+                };
+                let name = device
+                    .description()
+                    .map_or_else(|_| "default".to_owned(), |d| d.name().to_owned());
+                let (mut samples, received) = rtrb::RingBuffer::new(1);
+                let (mut ends, mut callback) = queues(spec, &errors);
+                ends.stream_errors = Some(Box::new(ErrorSample {
+                    received,
+                    latest: None,
+                }));
+                let stream_config = cpal::StreamConfig {
+                    channels: config.channels(),
+                    sample_rate: config.sample_rate(),
+                    buffer_size: cpal::BufferSize::Default,
+                };
                 // Only an error that ends the stream loses the output. On
                 // Windows, cpal also says so here when its thread could not
                 // be given audio scheduling or a time-critical priority,
                 // and plays on at normal priority.
-                move |error| record_error(error, &errors, &mut samples),
-                None,
-            );
-            let stream = match stream.and_then(|stream| stream.play().map(|()| stream)) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    let _ = started_tx.send(Err(output_error(error)));
-                    return;
-                }
+                let stream = device
+                    .build_output_stream::<f32, _, _>(
+                        stream_config,
+                        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                            callback.render(data);
+                        },
+                        move |error| record_error(error, &errors, &mut samples),
+                        None,
+                    )
+                    .and_then(|stream| stream.play().map(|()| stream))
+                    .map_err(output_error)?;
+                Ok((stream, spec, name, ends))
             };
-            let _ = started_tx.send(Ok(()));
-            // Held until the output is dropped.
-            let _ = stopped.recv();
-            drop(stream);
+            let opened = open();
+            drop(guard);
+            match opened {
+                Ok((stream, spec, name, ends)) => {
+                    if ready_tx.send(Ok((spec, name, ends))).is_ok() {
+                        let _ = stopped.recv();
+                    }
+                    drop(stream);
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                }
+            }
         })
-        .map_err(output_error)?;
-    let output = |name: String| DeviceOutput {
+        .map_err(|error| {
+            OPEN_IN_FLIGHT.store(false, Ordering::Release);
+            output_error(error)
+        })?;
+    let (spec, name, ends) = match ready_rx.recv_timeout(super::OPEN_TIMEOUT) {
+        Ok(result) => result?,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return Err(RenderError::output(
+                OutputProblemReason::Unreachable,
+                None,
+                "opening the audio output timed out",
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(output_error("the output thread stopped"));
+        }
+    };
+    let output = DeviceOutput {
         name,
         stop: Some(stop),
         thread: Some(thread),
     };
-    let (spec, name) = found
-        .recv()
-        .map_err(|_| output_error("the output thread stopped"))??;
-    let (mut ends, callback) = queues(spec, shared);
-    ends.stream_errors = Some(Box::new(ErrorSample {
-        received,
-        latest: None,
-    }));
-    let output = output(name);
-    callback_tx
-        .send(callback)
-        .map_err(|_| output_error("the output thread stopped"))?;
-    started
-        .recv()
-        .map_err(|_| output_error("the output thread stopped"))??;
     Ok((output, spec, ends))
 }
 

@@ -35,13 +35,23 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 pub(crate) use self::decode::NOT_ARRIVED;
 use self::decode::{Opened, OutputSpec, Source};
+#[cfg(any(test, feature = "test-support"))]
+pub use self::null::StepDriver;
 pub use self::output::VolumeCurve;
 use self::output::{Callback, EVENTS, Feed, Gate, Marker, Message, Shared};
 use crate::playback::arriving::{Arriving, GaveUp, Starving, Wait};
 use crate::playback::renderer::{
-    End, Event, FileFacts, Format, OutputRuntime, PendingAudioGlitches, Progress, RenderError,
-    Renderer, ReplayGain, TrackMeta, ran_on,
+    End, Event, FileFacts, Format, OutputRuntime, PendingAudioGlitches, Played, Progress,
+    RenderError, Renderer, ReplayGain, TrackMeta, ran_on,
 };
+
+/// Default timeout for opening an OS audio output device before declaring it
+/// unreachable and isolating the stalled device thread.
+#[cfg(all(
+    feature = "audio-output",
+    any(target_os = "macos", target_os = "ios", target_os = "linux", windows)
+))]
+pub(super) const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How much audio the ring between the decode thread and the output holds.
 const RING_MS: u32 = 500;
@@ -99,7 +109,12 @@ impl Output {
 }
 
 /// What keeps an output running. Dropping it stops the output.
-trait Running: Send + std::fmt::Debug {}
+trait Running: Send + std::fmt::Debug {
+    /// Wakes a stepped output's control responder when a control message is
+    /// queued. Real-time device and paced null outputs ignore this.
+    #[cfg(any(test, feature = "test-support"))]
+    fn notify_control(&self) {}
+}
 
 /// A local diagnostic collected on the renderer's control thread.
 #[derive(Debug)]
@@ -659,7 +674,13 @@ impl AudioRenderer {
         let deadline = Instant::now() + OUTPUT_WAIT;
         loop {
             match self.ends.control.push(message) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(running) = &self.running {
+                        running.notify_control();
+                    }
+                    return true;
+                }
                 Err(rtrb::PushError::Full(back)) if Instant::now() < deadline => {
                     message = back;
                     std::thread::sleep(Duration::from_millis(1));
@@ -770,7 +791,7 @@ impl AudioRenderer {
             let event = match event {
                 Event::Ended {
                     span,
-                    frames,
+                    played,
                     at,
                     end,
                 } => {
@@ -785,7 +806,7 @@ impl AudioRenderer {
                     };
                     Event::Ended {
                         span,
-                        frames,
+                        played,
                         at,
                         end,
                     }
@@ -842,7 +863,7 @@ impl AudioRenderer {
         self.given.retain(|given| *given != span);
         self.said.push(Event::Ended {
             span,
-            frames,
+            played: Played::frames(frames, self.spec.rate),
             at,
             end: End::Replaced,
         });
@@ -1166,7 +1187,7 @@ impl Renderer for AudioRenderer {
         let starved = span != 0 && self.starved().is_some();
         Progress {
             span,
-            frames,
+            played: Played::frames(frames, self.spec.rate),
             waiting: starved,
             starved,
             lost: self.lost(),
@@ -1407,12 +1428,12 @@ pub fn ready(
     }
 }
 
-/// An output that is opened the first time a track is loaded, so that a
-/// server restored paused, or one that is never asked to play, never opens
-/// a device. One that goes away, or that the player closes while nothing
-/// plays, is let go, and the next load opens the system's output again.
+/// Local audio backend: opens the system device (or null output) on first
+/// track load, so a server restored paused or never asked to play never opens
+/// a device. One that goes away or is closed while idle is released, and the
+/// next load opens a fresh output with a bounded open timeout.
 #[derive(Debug)]
-pub struct OnDemand {
+pub struct LocalAudioBackend {
     report: Report,
     output: Output,
     volume_curve: VolumeCurve,
@@ -1426,8 +1447,8 @@ pub struct OnDemand {
     closed: Option<(String, u32, u32)>,
 }
 
-impl OnDemand {
-    /// The output, not yet open.
+impl LocalAudioBackend {
+    /// The local backend, not yet open.
     pub fn new(output: Output) -> Self {
         Self {
             output,
@@ -1439,6 +1460,29 @@ impl OnDemand {
             said: Vec::new(),
             closed: None,
         }
+    }
+
+    /// Creates a local backend already bound to a deterministic stepped null
+    /// output, outside `audio-output`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stepped(rate: u32, channels: usize) -> (Self, StepDriver) {
+        let spec = OutputSpec {
+            rate: rate.max(1),
+            channels: channels.max(1),
+        };
+        let shared = Arc::new(Shared::default());
+        let (ends, callback) = queues(spec, &shared);
+        let (running, driver) = null::start_stepped(callback);
+        let mut backend = Self::new(Output::Null { speed: 1 });
+        backend.opened = Some(AudioRenderer::new(
+            "null".to_owned(),
+            spec,
+            ends,
+            shared,
+            VolumeCurve::default(),
+            Box::new(running),
+        ));
+        (backend, driver)
     }
 
     /// Receives local diagnostics on the control thread when the output is polled or closed.
@@ -1468,9 +1512,7 @@ impl OnDemand {
             self.closed = None;
         }
     }
-}
 
-impl OnDemand {
     /// The output, opened if it is not open, to load a track on.
     fn open(&mut self) -> Result<&mut AudioRenderer, RenderError> {
         self.let_go_if_lost();
@@ -1489,7 +1531,7 @@ impl OnDemand {
     }
 }
 
-impl Renderer for OnDemand {
+impl Renderer for LocalAudioBackend {
     fn rate(&self) -> u32 {
         match (&self.opened, &self.closed) {
             (Some(opened), _) => opened.rate(),

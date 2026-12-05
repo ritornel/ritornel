@@ -3731,7 +3731,7 @@ mod tests {
     /// Gives the core a player on the null output, which opens nothing
     /// until a track is played.
     fn with_player(core: &Core) {
-        use ritornel_engine::playback::{OnDemand, Output, Player, PlayerSetup};
+        use ritornel_engine::playback::{LocalAudioBackend, Output, Player, PlayerSetup};
         let player = core
             .with_stores(|stores| {
                 let setup = PlayerSetup {
@@ -3747,7 +3747,7 @@ mod tests {
                     fail_at_position_ms: None,
                     fail_saves_after_ms: None,
                 };
-                let renderer = Box::new(OnDemand::new(Output::Null { speed: 1 }));
+                let renderer = Box::new(LocalAudioBackend::new(Output::Null { speed: 1 }));
                 Player::restore(setup, renderer, stores.server(), None)
             })
             .unwrap()

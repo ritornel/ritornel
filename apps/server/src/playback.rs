@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use ritornel_contract::{ActiveOutputRuntime, AudioRuntime, OutputProblem, RuntimeCounter};
 use ritornel_engine::playback::{
-    AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches, OnDemand,
-    Output, PendingAudioGlitches, Player, PlayerSetup, VolumeCurve, deliver_listens,
-    forget_superseded_resumes,
+    AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches,
+    LocalAudioBackend, Output, PendingAudioGlitches, Player, PlayerSetup, VolumeCurve,
+    deliver_listens, forget_superseded_resumes,
 };
 use ritornel_engine::{
     Clock, Entropy, Error as EngineError, Id, LibraryStore, SendStamps, ServerStore,
@@ -291,7 +291,7 @@ pub(crate) fn restore(
     // The output is opened when the first track is, so a server restored
     // paused opens no device until it is asked to play.
     let diag_clock = Arc::clone(clock);
-    let renderer = OnDemand::new(output)
+    let renderer = LocalAudioBackend::new(output)
         .with_volume_curve(run.volume_curve)
         .with_diagnostics(move |report| {
             telemetry.record(&report, diag_clock.now_ms());
