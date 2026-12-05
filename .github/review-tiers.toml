@@ -4,9 +4,15 @@
 
 label = "review:two-vendor"
 
-# Documentation-only edits do not trigger code-write review tiers.
+# Documentation-only edits and read-only/launcher desktop files that happen to
+# share names with server write paths do not trigger two-vendor review.
+# Desktop controls that toggle scrobbling or play import
+# (`apps/desktop/src/settings/lastfm.rs`, `apps/desktop/src/devices/history.rs`)
+# stay covered by the patterns below.
 exclude_patterns = [
     "docs/**",
+    "apps/desktop/src/history.rs",
+    "apps/desktop/src/link.rs",
 ]
 
 # Glob patterns matched against repository-relative POSIX paths (supports **).

@@ -141,11 +141,28 @@ must_match = [
     "crates/ritornel-engine/src/playback/listen.rs",
     "crates/ritornel-engine/src/playback/outbox.rs",
     "apps/server/src/listener/writes.rs",
+    "apps/desktop/src/settings/lastfm.rs",
+    "apps/desktop/src/devices/history.rs",
 ]
 _, matched = pr_summary.match_review_tiers(REPO_ROOT, [f for f in must_match if f in tracked])
 missing = [f for f in must_match if f in tracked and f not in matched]
 if missing:
     print(f"error: .github/review-tiers.toml missed critical files: {missing}", file=sys.stderr)
+    failed = True
+
+# Read-only desktop history view and local desktop server launcher must not
+# trip two-vendor labeling via filename globs. Test fixed sample paths directly
+# (without filtering by `tracked`) so renames cannot make the check vacuous.
+must_not_match = [
+    "apps/desktop/src/history.rs",
+    "apps/desktop/src/link.rs",
+]
+_, unexpected = pr_summary.match_review_tiers(REPO_ROOT, must_not_match)
+if unexpected:
+    print(
+        f"error: .github/review-tiers.toml falsely matched excluded desktop files: {unexpected}",
+        file=sys.stderr,
+    )
     failed = True
 
 sys.exit(1 if failed else 0)
