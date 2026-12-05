@@ -18,6 +18,7 @@ mod coverage;
 mod database;
 mod library;
 mod protection;
+mod records;
 mod server;
 
 use std::collections::BTreeMap;

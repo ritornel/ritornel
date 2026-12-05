@@ -37,7 +37,7 @@ impl Protection {
                     SELECT id,key,value_json FROM server_setting;
                     INSERT INTO protected_server_setting(key,value_json)
                     SELECT service || '.scrobbling_place','null' FROM service_session
-                    WHERE scrobble_from_ms IS NOT NULL ORDER BY id
+                    WHERE scrobble_from_ms IS NOT NULL
                     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;",
                 )?;
                 None

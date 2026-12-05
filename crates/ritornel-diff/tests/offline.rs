@@ -53,10 +53,19 @@ impl Hub {
             in_place(&mut library, version).unwrap();
             library.execute_batch(sql).unwrap();
         }
+        library
+            .execute_batch(include_str!("fixtures/folded.sql"))
+            .unwrap();
         if schema >= 13 {
             in_place(&mut library, 13).unwrap();
+            library.execute_batch(fixture!("library/0013.sql")).unwrap();
             library
-                .execute_batch("INSERT INTO device_counter_observed VALUES(1,42,8)")
+                .execute_batch(
+                    "INSERT INTO device_counter_observed VALUES(1,42,8);
+                    INSERT INTO import_run SELECT 2,randomblob(16),endpoint_id,applied_by_server_id,
+                        session_pid,reader,records_hash,1,0,created_at_ms,rev FROM import_run;
+                    INSERT INTO import_run_stream VALUES(2,910,8);",
+                )
                 .unwrap();
         }
         in_place(&mut library, schema).unwrap();
@@ -284,10 +293,13 @@ impl Restore {
                     INSERT INTO listener VALUES(1,zeroblob(16),'Listener',7,0);
                     INSERT INTO history_endpoint(id,public_id,kind,name,rev)
                     VALUES(2,zeroblob(16),'service','Last.fm',7);
-                    INSERT INTO source_instance VALUES(3,zeroblob(16),'lastfm','Account',NULL,10,7);
+                    INSERT INTO source(id,public_id,role,kind,name,created_at_ms,rev)
+                    VALUES(3,zeroblob(16),'items','lastfm','Account',10,7);
                     INSERT INTO history_observation (id,endpoint_id,source_key,kind,listener_id,
-                        captured_at_utc_ms,received_at_utc_ms,zone_basis,payload_json,rev)
-                    VALUES(4,2,zeroblob(16),'import',1,10,11,'none','{}',7);
+                        captured_at_utc_ms,received_at_utc_ms,zone_basis,played_at_ms,
+                        record_version,record,rev)
+                    VALUES(4,2,zeroblob(16),'import',1,10,11,'none',10,1,
+                           '{"playedAtMs":10,"artist":"Artist","title":"Title"}',7);
                     INSERT INTO history_delivery (id,observation_id,endpoint_id,state,
                         sent_timestamp_s,artist,title,detail,next_attempt_at_ms,created_at_ms,
                         updated_at_ms,rev)
@@ -630,4 +642,188 @@ fn backup_requires_only_durable_fk_parents() {
         )
         .unwrap();
     assert!(output(r.check(None), false).contains("backup library foreign_key_check: failed"));
+}
+
+// Simulate drift in immutable rows without changing the schema under verification.
+fn change_evidence(dir: &Path, sql: &str) {
+    let db = Connection::open(dir.join("library.db")).unwrap();
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+        false,
+    )
+    .unwrap();
+    ritornel_store::cold::register(&db).unwrap();
+    db.execute_batch(sql).unwrap();
+}
+
+fn mismatches(out: &str, table: &str) {
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with(&format!("{table}:")) && line.contains("mismatched keys")),
+        "{table}"
+    );
+}
+
+#[test]
+fn cold_evidence_compares_decompressed_bytes() {
+    let hub = Hub::new();
+    // A single raw zstd block containing {}, with the optional frame content size omitted.
+    change_evidence(
+        &hub.new,
+        "UPDATE history_observation_raw SET raw_zstd=x'28b52ffd00001100007b7d'",
+    );
+    output(hub.run(&[]), true);
+    change_evidence(
+        &hub.new,
+        "UPDATE history_observation_raw SET raw_zstd=zstd_compress('{ }');
+        UPDATE source_item_revision SET payload_zstd=zstd_compress(
+            json(CAST(zstd_decompress(payload_zstd) AS TEXT))) WHERE id=99;
+        UPDATE sidecar SET content_zstd=zstd_compress(x'fffe') WHERE id=71;
+        UPDATE lookup_response SET body_zstd=zstd_compress('{}');",
+    );
+    let out = output(hub.run(&[]), false);
+    for table in [
+        "history_observation_raw",
+        "source_item_revision",
+        "sidecar",
+        "lookup_response",
+    ] {
+        mismatches(&out, &format!("library.{table}"));
+    }
+    change_evidence(
+        &hub.new,
+        "UPDATE sidecar SET content_zstd=x'00' WHERE id=71",
+    );
+    assert!(output(hub.run(&[]), false).contains("unable to compare library.sidecar"));
+}
+
+#[test]
+fn folded_sources_preserve_references_and_revision_facts() {
+    let hub = Hub::new();
+    change_evidence(
+        &hub.new,
+        "UPDATE artist_picture SET folder_id=(SELECT id FROM source WHERE name='First');
+        UPDATE source SET id=105 WHERE role='pictures' AND name='Second';
+        UPDATE source_item_revision SET scan_error_message=NULL WHERE id=99;
+        UPDATE sidecar SET current=0 WHERE id=71;
+        UPDATE source_item_facts SET gain_read=0 WHERE revision_id=99;",
+    );
+    let out = output(hub.run(&[]), false);
+    for table in [
+        "source",
+        "artist_picture",
+        "source_item_revision",
+        "sidecar",
+        "source_item_facts",
+    ] {
+        mismatches(&out, &format!("library.{table}"));
+    }
+}
+
+#[test]
+fn listen_payload_must_agree_with_typed_detail() {
+    let hub = Hub::new();
+    change_evidence(
+        &hub.old,
+        "UPDATE observation_listen SET seek_count=1 WHERE observation_id=4",
+    );
+    assert!(output(hub.run(&[]), false).contains("listen detail agrees with payload: failed"));
+}
+
+#[test]
+fn stream_payload_must_agree_with_typed_fields() {
+    let hub = Hub::new();
+    for change in [
+        "UPDATE history_observation SET payload_json=json_set(payload_json,'$.artist','Other')",
+        "UPDATE history_observation SET payload_json=json_set(payload_json,'$.offline',0)",
+    ] {
+        change_evidence(&hub.old, &format!("{change} WHERE id=910"));
+        assert!(output(hub.run(&[]), false).contains("stream detail agrees with payload: failed"));
+        change_evidence(
+            &hub.old,
+            "UPDATE history_observation SET payload_json=
+            json_remove(json_set(payload_json,'$.artist','Moss Arcade'),'$.offline') WHERE id=910",
+        );
+    }
+}
+
+#[test]
+fn stream_records_exclude_untyped_keys() {
+    let hub = Hub::new();
+    for key in [
+        "ip_addr",
+        "conn_country",
+        "username",
+        "user_agent",
+        "userAgent",
+        "unknown",
+    ] {
+        change_evidence(
+            &hub.new,
+            &format!(
+                "UPDATE history_observation SET record=
+            json_set(record,'$.{key}','fixture') WHERE id=910"
+            ),
+        );
+        mismatches(&output(hub.run(&[]), false), "library.history_observation");
+        change_evidence(
+            &hub.new,
+            &format!(
+                "UPDATE history_observation SET record=
+            json_remove(record,'$.{key}') WHERE id=910"
+            ),
+        );
+    }
+}
+
+#[test]
+fn history_records_preserve_lookup_columns_and_adjustments() {
+    let hub = Hub::new();
+    change_evidence(
+        &hub.new,
+        "UPDATE history_observation SET record=json_set(record,'$.readId',2) WHERE id=920;
+        UPDATE history_observation SET played_at_ms=played_at_ms+1 WHERE id=4;
+        UPDATE history_observation SET record=json_set(record,'$.reasonEnd','changed') WHERE id=910;
+        UPDATE history_adjustment SET appearance_id=NULL WHERE observation_id=611;
+        UPDATE history_adjustment_target SET target_observation_id=1;
+        UPDATE import_run_stream SET platform='ios' WHERE run_id=2;",
+    );
+    let out = output(hub.run(&["--format", "json"]), false);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let changes = report["comparisons"].as_array().unwrap();
+    for (table, keys) in [
+        (
+            "history_observation",
+            serde_json::json!([[4], [910], [920]]),
+        ),
+        ("history_adjustment", serde_json::json!([[611]])),
+        ("history_adjustment_target", serde_json::json!([[1]])),
+        ("import_run_stream", serde_json::json!([[2, 910]])),
+    ] {
+        let diff = changes
+            .iter()
+            .find(|d| d["table"] == format!("library.{table}"))
+            .unwrap();
+        assert_eq!(diff["mismatched_keys"], keys);
+    }
+}
+
+#[test]
+fn restore_detects_changed_raw_reply_on_both_legs() {
+    let r = Restore::new();
+    for dir in [&r.source, &r.backup, &r.restored] {
+        change_evidence(
+            dir,
+            "INSERT INTO history_observation_raw VALUES(4,zstd_compress('{}'),7)",
+        );
+    }
+    output(r.check(None), true);
+    change_evidence(
+        &r.backup,
+        "UPDATE history_observation_raw SET raw_zstd=zstd_compress('{ }')",
+    );
+    let out = output(r.check(None), false);
+    for leg in ["source/backup", "backup/restored"] {
+        mismatches(&out, &format!("{leg} library.history_observation_raw"));
+    }
 }

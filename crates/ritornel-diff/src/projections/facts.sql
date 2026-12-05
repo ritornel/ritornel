@@ -1,4 +1,4 @@
-CREATE TEMP VIEW expected_source_item_facts AS
+CREATE TEMP VIEW legacy_claim_facts AS
 WITH claims AS (
     SELECT revision_id,extractor_version,mc.rev,scope,field AS name,value,ordinal,kind,0 AS ident
     FROM metadata_claim mc JOIN metadata_source ms ON ms.id=mc.metadata_source_id

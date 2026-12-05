@@ -50,11 +50,10 @@ const REMAPS: &[(&str, &str, i64, bool)] = &[
     ("artist_picture", "artist_id", 1, false),
     ("placement", "recording_id", 2, false),
     ("placement", "track_id", 5, false),
-    ("observation_listen", "queued_appearance_id", 5, false),
     ("play_event", "recording_id", 2, false),
     ("play_event", "appearance_id", 5, false),
-    ("correction_recording", "recording_id", 2, false),
-    ("correction_recording", "appearance_id", 5, false),
+    ("history_adjustment", "recording_id", 2, false),
+    ("history_adjustment", "appearance_id", 5, false),
     ("heard_artist", "artist_id", 1, true),
     ("heard_artist", "library_artist_id", 1, false),
     ("heard_album", "release_group_id", 3, true),
@@ -67,6 +66,14 @@ const REMAPS: &[(&str, &str, i64, bool)] = &[
 
 const DISCARDS: &[(&str, &str)] = &[
     ("schema_migration", "version name checksum applied_at_ms"),
+    // Detail revisions retired with their rows; the envelope/run owns the surviving revision.
+    ("observation_listen", "rev"),
+    ("observation_import", "rev"),
+    ("observation_import_stream", "rev"),
+    ("observation_device_log", "rev"),
+    ("observation_device_counter", "rev"),
+    ("correction_recording", "rev"),
+    ("stream_device", "rev"),
     ("source_item", "current_recording_id"),
     ("artist_key", "decision_id"),
     ("artist_credit_name", "id"),
@@ -196,12 +203,16 @@ fn skips(has_choices: bool, hub: bool) -> String {
     )
 }
 
-/// A claim collection has no ordering. Keep each member's type, content and multiplicity.
-pub(super) fn register_claim_order(db: &Connection) -> rusqlite::Result<()> {
-    let flags = FunctionFlags::SQLITE_UTF8
+fn function_flags() -> FunctionFlags {
+    FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
-        | FunctionFlags::SQLITE_DIRECTONLY;
-    db.create_scalar_function("ordered_claims", 1, flags, |ctx| {
+        | FunctionFlags::SQLITE_DIRECTONLY
+}
+
+/// A claim collection has no ordering. Keep each member's type, content and multiplicity.
+pub(super) fn register_comparison_functions(db: &Connection) -> rusqlite::Result<()> {
+    crate::records::register_reader(db, function_flags())?;
+    db.create_scalar_function("ordered_claims", 1, function_flags(), |ctx| {
         let json = ctx.get_raw(0).as_str()?;
         let mut claims: Vec<&serde_json::value::RawValue> = serde_json::from_str(json)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
@@ -233,6 +244,41 @@ pub(super) fn projection(
     let mut columns = Vec::new();
     for (i, col) in layout.columns.iter().enumerate() {
         let expression = match (table, col.as_str()) {
+            ("history_observation", "record") if version.is_some() => {
+                "legacy_record(t.kind,t.payload_json,t.fields)".into()
+            }
+            ("history_observation", "record") => {
+                "CASE WHEN t.kind IN ('listen','correction') THEN t.record
+                 ELSE canonical_record(t.record) END"
+                    .into()
+            }
+            ("history_observation", "host_zone") if version.is_some() => {
+                "CASE WHEN t.kind='device_log' THEN log_host_zone(t.payload_json) END".into()
+            }
+            (_, "content_zstd" | "raw_zstd" | "body_zstd" | "payload_zstd")
+                if version.is_none() =>
+            {
+                format!("zstd_decompress(t.{col})")
+            }
+            ("lookup_response", "body_zstd") if version.is_some() => "CAST(t.body AS BLOB)".into(),
+            ("source_item_revision", "payload_zstd") if version.is_some() => {
+                "CAST(t.payload_json AS BLOB)".into()
+            }
+            (
+                "source_item_revision",
+                "container" | "scan_error_kind" | "scan_error_message" | "opus_output_gain_q8",
+            ) if version.is_some() => {
+                let path = match col.as_str() {
+                    "container" => "/container",
+                    "scan_error_kind" => "/error/kind",
+                    "scan_error_message" => "/error/message",
+                    _ => "/audio/opus_output_gain_q8",
+                };
+                format!("revision_scalar(t.payload_json,'{path}')")
+            }
+            ("artist_picture", "folder_id") if version.is_some() => {
+                "(SELECT id FROM folder_ids WHERE role='pictures' AND old_id=t.folder_id)".into()
+            }
             ("source_item_facts", "claims_json") => "ordered_claims(t.claims_json)".into(),
             ("artist_credit", "id") | ("artist_credit_name", "artist_credit_id") => credit(col),
             ("artist_credit_name", "id") => {
@@ -272,6 +318,7 @@ pub(super) fn projection(
                     (SELECT rev FROM library_meta),t.rev)"
                 )
             }
+            ("library_meta", "history_rebuild_pending") if version.is_some() => "0".into(),
             ("library_meta", "history_input_revision") if legacy => "t.rev".into(),
             ("library_meta" | "library_command", "catalog_revision") if before(16) => {
                 "t.rev".into()
@@ -296,7 +343,18 @@ pub(super) fn projection(
     let from = match table {
         "placement" if version.is_some() => PLACEMENT.into(),
         "device_skip_choice" if version.is_some() => skips(!before(14), hub),
-        "source_item_facts" if before(16) => "expected_source_item_facts".into(),
+        "source"
+        | "sidecar"
+        | "source_item_facts"
+        | "history_observation"
+        | "history_observation_raw"
+        | "history_adjustment"
+        | "history_adjustment_target"
+        | "import_run_stream"
+            if version.is_some() =>
+        {
+            format!("expected_{table}")
+        }
         "entity"
         | "entity_successor"
         | "entity_origin_memory"
@@ -361,12 +419,13 @@ pub(super) fn compare(
         server.attach(&old, "hub")?;
     }
     let coverage = Coverage::start(&mut old, schema)?;
-    old.create_scalar_function("across_albums", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    crate::records::register_legacy(&old, function_flags())?;
+    old.create_scalar_function("across_albums", 1, function_flags(), |ctx| {
         let value: Value = serde_json::from_str(&ctx.get::<String>(0)?)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
         Ok(value.get("across_albums").is_some_and(|v| !v.is_null()))
     })?;
-    old.create_scalar_function("uuid_text", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    old.create_scalar_function("uuid_text", 1, function_flags(), |ctx| {
         Ok(ctx
             .get::<Option<[u8; 16]>>(0)?
             .map(|id| Id::from_bytes(id).to_string()))
@@ -383,8 +442,44 @@ pub(super) fn compare(
                 &format!("library_setting WHERE key='{key}'"),
             )?;
         }
+    } else {
+        old.execute_batch(
+            "CREATE TEMP VIEW legacy_claim_facts AS SELECT revision_id,
+            extractor_version,claims_json,has_mbid,has_original_date_year,rev
+            FROM source_item_facts",
+        )?;
     }
+    old.execute_batch(include_str!("projections/sources.sql"))?;
+    old.execute_batch(include_str!("projections/history.sql"))?;
     old.execute_batch("PRAGMA query_only=ON")?;
+    report.checks.insert(
+        "library.listen detail agrees with payload".into(),
+        crate::records::listens_agree(&old)?,
+    );
+    for (name, sql) in [
+        (
+            "stream detail agrees with payload",
+            "SELECT NOT EXISTS (SELECT 1 FROM stream_fields s JOIN history_observation o
+              ON o.id=s.observation_id WHERE NOT stream_agrees(o.payload_json,s.fields))",
+        ),
+        (
+            "stream devices belong to their import run",
+            "SELECT NOT EXISTS (SELECT 1 FROM stream_device d WHERE NOT EXISTS
+             (SELECT 1 FROM import_run_stream r WHERE (r.run_id,r.observation_id)
+                = (d.run_id,d.observation_id)))",
+        ),
+        (
+            "sidecars have current evidence",
+            "SELECT NOT EXISTS (
+            SELECT 1 FROM sidecar s WHERE NOT EXISTS (SELECT 1 FROM sidecar_revision r
+            WHERE r.sidecar_id=s.id AND r.id=s.current_revision_id))",
+        ),
+    ] {
+        report.checks.insert(
+            format!("library.{name}"),
+            old.query_row(sql, [], |r| r.get(0))?,
+        );
+    }
     if server.is_some() {
         let conflict = if version >= 14 {
             " OR t.ejected_at_ms<>e.ejected_at_ms"
