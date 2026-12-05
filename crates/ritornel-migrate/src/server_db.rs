@@ -13,6 +13,7 @@
 use std::path::Path;
 
 use ritornel_store::{Id, SystemClock, migrate};
+use rusqlite::ErrorCode;
 use rusqlite::types::{FromSql, Value};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params_from_iter};
 
@@ -385,7 +386,9 @@ impl V01Server {
             ["-wal", "-journal"].into_iter().all(|suffix| {
                 let mut sidecar = file.as_os_str().to_owned();
                 sidecar.push(suffix);
-                Path::new(&sidecar).symlink_metadata().is_err()
+                // Only a sidecar known to be absent lets the file be read as it is.
+                matches!(Path::new(&sidecar).symlink_metadata(),
+                         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
             })
         });
         // SQLite reads a name that starts `file:` as a URI.
@@ -405,7 +408,19 @@ impl V01Server {
         // Every read sees the one snapshot the first read takes.
         connection.execute_batch("BEGIN")?;
         let source = Self { connection };
-        source.check()?;
+        // SQLite says these at the first read, in its own words.
+        source.check().map_err(|error| match error {
+            Error::Sqlite(sqlite) => match sqlite.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => cannot("this is not a SQLite database".into()),
+                Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen) => cannot(
+                    "a write that never finished, or a WAL file SQLite cannot read here, lies \
+                     beside it. Start the v0.1 server and stop it, then import again"
+                        .into(),
+                ),
+                _ => Error::Sqlite(sqlite),
+            },
+            other => other,
+        })?;
         Ok(source)
     }
 
@@ -473,10 +488,10 @@ impl V01Server {
         let mut markers = statement.query([])?;
         while let Some(row) = markers.next()? {
             let key: String = row.get(0)?;
-            let Value::Text(json) = row.get(1)? else {
+            let Ok(json) = row.get_ref(1)?.as_str() else {
                 return Err(unnamed(&key));
             };
-            if serde_json::from_str::<String>(&json)
+            if serde_json::from_str::<String>(json)
                 .ok()
                 .and_then(|id| id.parse::<Id>().ok())
                 .is_none()

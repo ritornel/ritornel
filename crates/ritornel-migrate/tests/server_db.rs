@@ -723,7 +723,7 @@ fn refuses_sidecar_destination() {
     let (_dir, source, db) = satellite();
     db.close().unwrap();
     let v01 = V01Server::open(&source).unwrap();
-    for suffix in ["-journal", "-wal", "-shm"] {
+    for suffix in ["-journal", "-wal", "-shm", "-WAL"] {
         let mut destination = source.clone().into_os_string();
         destination.push(suffix);
         let destination = PathBuf::from(destination);
@@ -955,7 +955,38 @@ fn refuses_unfinished_write() {
     copied_journal.push("-journal");
     std::fs::copy(&journal, &copied_journal).unwrap();
     db.execute_batch("ROLLBACK").unwrap();
-    assert!(V01Server::open(&copied).is_err());
+    let Err(Error::Refused(why)) = V01Server::open(&copied) else {
+        panic!("opened a file a write left half done");
+    };
+    assert!(why.contains("a write that never finished"), "{why}");
+}
+
+#[test]
+fn refuses_other_file() {
+    let (dir, _source, _db) = satellite();
+    let other = dir.path().join("notes.txt");
+    std::fs::write(
+        &other,
+        "not a database, but long enough to be read as one's header",
+    )
+    .unwrap();
+    let Err(Error::Refused(why)) = V01Server::open(&other) else {
+        panic!("opened a text file");
+    };
+    assert!(why.ends_with("this is not a SQLite database"), "{why}");
+}
+
+/// A marker that is not even UTF-8, which `v0.2` takes for damage too.
+#[test]
+fn refuses_garbled_handoff() {
+    let (dir, source, db) = satellite();
+    db.execute(
+        "UPDATE server_setting SET value_json = CAST(x'ff' AS TEXT)
+         WHERE key GLOB 'handoff.load.*'",
+        [],
+    )
+    .unwrap();
+    assert!(refusal(dir.path(), &source).contains("names no command"));
 }
 
 #[test]

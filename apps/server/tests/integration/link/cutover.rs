@@ -133,11 +133,9 @@ async fn imported_satellite_delivers_its_outbox_once() {
         drop(desk_client);
         desk.stop().await.unwrap();
 
-        let cutover = tempfile::Builder::new()
-            .prefix("ritornel-cutover-")
-            .tempdir()
-            .unwrap();
-        let (v01, v02) = (cutover.path().join("v01.db"), cutover.path().join("v02.db"));
+        let cutover = scratch.data_dir("cutover");
+        std::fs::create_dir(&cutover).unwrap();
+        let (v01, v02) = (cutover.join("v01.db"), cutover.join("v02.db"));
         as_v01(&scratch, &v01);
         let ledger = import_satellite(&V01Server::open(&v01).unwrap(), &v02).unwrap();
         assert_eq!(ledger.rows("outbox", Some("observation_outbox")), 2);

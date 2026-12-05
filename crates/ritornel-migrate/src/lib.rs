@@ -135,10 +135,12 @@ pub fn write_new<T>(
 ) -> Result<T, Error> {
     // A database there would take this one for its journal or WAL, and
     // delete or play it in when next opened.
+    // Folders may not tell `-WAL` from `-wal`.
     let name = destination
         .file_name()
         .unwrap_or_default()
-        .to_string_lossy();
+        .to_string_lossy()
+        .to_ascii_lowercase();
     if ["-journal", "-wal", "-shm"]
         .iter()
         .any(|suffix| name.ends_with(suffix))
