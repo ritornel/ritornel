@@ -5,7 +5,7 @@
 use ritornel_contract::{AlbumPage, AlbumRef, AlbumVersion, ArtistRow, Id, Row};
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{discography, for_each_in, rows};
+use super::{discography, for_each_in, reached, reached_release, rows};
 use crate::Error;
 
 fn revision(connection: &Connection) -> Result<u64, Error> {

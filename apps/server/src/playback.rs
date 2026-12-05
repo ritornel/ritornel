@@ -682,8 +682,9 @@ mod tests {
             entropy.clone(),
         )
         .unwrap();
-        let listener = library.default_listener().unwrap().unwrap();
+        let listener = library.history().default_listener().unwrap().unwrap();
         let account = library
+            .history()
             .ensure_service_account("lastfm", "someone", None)
             .unwrap();
 
@@ -860,14 +861,20 @@ mod tests {
         let server = ServerStore::open(&server_path, clock.clone(), entropy.clone()).unwrap();
         let library =
             LibraryStore::open(&library_path, identity.server_id, clock.clone(), entropy).unwrap();
-        assert!(library.opened_restored(Some(account)).unwrap().is_some());
+        assert!(
+            library
+                .history()
+                .opened_restored(Some(account))
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(server.close_crashed_listens().unwrap(), [listen_id]);
         assert_eq!(server.undelivered_listens().unwrap(), 1);
 
         deliver_startup_outbox(&server, &library, &*clock, Id::from_bytes([0x99; 16]));
 
         assert_eq!(server.undelivered_listens().unwrap(), 0);
-        let recent = library.recent_plays(listener, 10, None).unwrap();
+        let recent = library.history().recent_plays(listener, 10, None).unwrap();
         assert_eq!(recent.len(), 1);
     }
 

@@ -2485,6 +2485,7 @@ dependencies = [
  "ritornel-device",
  "ritornel-device-rockbox",
  "ritornel-domain",
+ "ritornel-history",
  "ritornel-source",
  "ritornel-store",
  "ritornel-windows",
@@ -2499,6 +2500,25 @@ dependencies = [
  "sysctl",
  "tempfile",
  "tokio",
+ "tracing",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "ritornel-history"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "jiff",
+ "ritornel-contract",
+ "ritornel-device",
+ "ritornel-domain",
+ "ritornel-source",
+ "ritornel-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
  "tracing",
  "unicode-normalization",
 ]

@@ -826,7 +826,7 @@ impl ScanRun {
             Phase::Match => {
                 // A write of its own, which writes nothing when no binding
                 // moves, and so is safe to repeat.
-                library.match_library_with(self.cancel.clone())?;
+                library.history().match_library_with(self.cancel.clone())?;
                 self.dirty = false;
                 self.phase = Phase::Done;
                 self.label = None;

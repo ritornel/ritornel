@@ -567,7 +567,10 @@ impl LibraryStore {
             if ops
                 .iter()
                 .any(|op| matches!(op, RecordOp::Displace(_) | RecordOp::Retire { .. }))
-                && crate::history_heard::find_names_again(write.connection(), write.rev())?
+                && ritornel_history::history_heard::find_names_again(
+                    write.connection(),
+                    write.rev(),
+                )?
             {
                 touched |= InvalidationSet::STATS;
             }

@@ -1,0 +1,6303 @@
+//! History in `library.db`: ingest, derivation in the same transaction,
+//! and the rebuild, which must give exactly what incremental ingest gave,
+//! on every fixture and after the rule changes. See "Incremental updates and
+//! rebuilds" in docs/internals/history.md.
+//!
+//! The fixtures are listens made up for the purpose, sent as the player
+//! would send them, against the invented album of the player's tests.
+
+mod external;
+
+use std::sync::Arc;
+
+use ritornel_domain::history::PlayRule;
+use ritornel_history::history_store::{exclude, rebind, rederive_delivery};
+
+use crate::Clock;
+use crate::playback::tests::{ALBUM, catalog};
+use crate::testing::{CountingEntropy, FixedClock};
+use crate::{
+    CorrectionTargets, Error, Id, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LibraryStore,
+    ListenRecord, Observations, PlayRow, Rebuilt, SendStamps, ServerIdentity, ServerStore,
+    WriteRequest, ZonePeriodRow,
+};
+
+/// 2026-11-15 21:00:00 UTC.
+const T0: i64 = 1_794_776_400_000;
+const MINUTE: i64 = 60_000;
+const BOOT: Id = Id::from_bytes([0xb0; 16]);
+
+/// The hub's clock, as the test sets it. The library's writer can be made
+/// to read it later than everyone else, as if a write had waited that long
+/// for the writer.
+#[derive(Debug)]
+struct HubClock {
+    now: FixedClock,
+    writer_lag_ms: std::sync::atomic::AtomicI64,
+}
+
+impl HubClock {
+    fn set(&self, now_ms: i64) {
+        self.now.set(now_ms);
+    }
+}
+
+impl crate::Clock for HubClock {
+    fn now_ms(&self) -> i64 {
+        let lag = if std::thread::current().name() == Some("library.db writer") {
+            self.writer_lag_ms.load(std::sync::atomic::Ordering::SeqCst)
+        } else {
+            0
+        };
+        self.now.now_ms() + lag
+    }
+}
+
+/// A library with the invented album, and what a listen names of it.
+struct Library {
+    library: LibraryStore,
+    clock: Arc<HubClock>,
+    server: ServerIdentity,
+    listener: Id,
+    /// Each track's appearance, source item and asset.
+    tracks: Vec<(Id, Id, Id)>,
+    /// A file with no binding: its source item and asset.
+    loose: (Id, Id),
+}
+
+fn library() -> Library {
+    let clock = Arc::new(HubClock {
+        now: FixedClock::at(T0),
+        writer_lag_ms: std::sync::atomic::AtomicI64::new(0),
+    });
+    let entropy = Arc::new(CountingEntropy::default());
+    let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let (server, _) = servers.ensure_identity("desk").unwrap();
+    let (library, _) = LibraryStore::create_in_memory(
+        &server,
+        WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        },
+        |_| String::new(),
+        clock.clone(),
+        entropy,
+    )
+    .unwrap();
+    let (appearances, items) = catalog(&library, server.server_id, &ALBUM);
+    let ids = |item: i64| -> (Id, Id) {
+        library
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT si.public_id, aa.public_id FROM source_item si
+                     JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                     JOIN audio_asset aa ON aa.id = sr.audio_asset_id WHERE si.id = ?1",
+                    [item],
+                    |row| Ok((Id::from_bytes(row.get(0)?), Id::from_bytes(row.get(1)?))),
+                )?)
+            })
+            .unwrap()
+    };
+    let tracks = appearances
+        .iter()
+        .zip(&items)
+        .map(|(appearance, item)| {
+            let (source_item, asset) = ids(*item);
+            (*appearance, source_item, asset)
+        })
+        .collect();
+    // A file the resolver has not bound: its binding is taken away.
+    let loose_item = *items.last().unwrap();
+    library
+        .write(
+            WriteRequest {
+                method: "test.unbind",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute_batch(&format!(
+                    "DROP TRIGGER assignment_no_delete;
+                     DELETE FROM assignment WHERE source_item_id = {loose_item};"
+                ))?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let loose = ids(loose_item);
+    let listener = library.history().default_listener().unwrap().unwrap();
+    Library {
+        library,
+        clock,
+        server,
+        listener,
+        tracks,
+        loose,
+    }
+}
+
+impl Library {
+    /// A listen of track `track` (0 to 2), sent in the boot it was heard
+    /// in, a minute after it ended.
+    fn listen(&self, key: u8, track: usize, start: i64, ms_played: i64) -> ListenRecord {
+        let (appearance, source_item, asset) = self.tracks[track];
+        ListenRecord {
+            v: LISTEN_RECORD_VERSION,
+            listen_id: Id::from_bytes([key; 16]),
+            listener: self.listener,
+            actor_session: None,
+            played_on_server: self.server.server_id,
+            appearance,
+            asset,
+            copy_kind: "master".to_owned(),
+            player: None,
+            device_kind: None,
+            via: None,
+            source_item,
+            source_revision: 1,
+            started_at_ms: start,
+            zone: Some("America/New_York".to_owned()),
+            started_mono_ms: start - T0 + 1_000_000,
+            boot: BOOT,
+            start_reason: "user_pick".to_owned(),
+            continues: None,
+            start_position_ms: 0,
+            track_duration_ms: ALBUM[track].length_ms,
+            ms_played,
+            heard_ranges: vec![[0, ms_played]],
+            heard_ranges_approximate: false,
+            max_position_ms: ms_played,
+            seek_count: 0,
+            pause_count: 0,
+            end_position_ms: ms_played,
+            end_reason: "finished".to_owned(),
+            ended_at_ms: start + ms_played,
+            handoff_mono_ms: None,
+            ended_mono_ms: Some(start - T0 + 1_000_000 + ms_played),
+            context_kind: "album".to_owned(),
+            context_ref: None,
+            shuffle: false,
+        }
+    }
+
+    fn send(&self, record: &ListenRecord, rule: PlayRule) -> Ingested {
+        let sent_at = record.ended_at_ms + MINUTE;
+        self.clock.set(sent_at);
+        self.library
+            .history()
+            .ingest_listen_by(
+                record,
+                SendStamps {
+                    sent_at_ms: sent_at,
+                    sent_mono_ms: record.started_mono_ms + (sent_at - record.started_at_ms),
+                    sent_boot: BOOT,
+                },
+                rule,
+            )
+            .unwrap()
+    }
+
+    fn rebuild(&self, rule: PlayRule, dry_run: bool) -> Rebuilt {
+        let mut found = None;
+        let answer = self
+            .library
+            .history()
+            .rebuild_history_by(
+                WriteRequest {
+                    method: "history.rebuild",
+                    command: None,
+                    client: None,
+                },
+                dry_run,
+                rule,
+                |rebuilt| format!("{} {} {}", rebuilt.before, rebuilt.after, rebuilt.changed),
+            )
+            .unwrap();
+        let numbers: Vec<i64> = answer.split(' ').map(|n| n.parse().unwrap()).collect();
+        found.get_or_insert(Rebuilt {
+            before: numbers[0],
+            after: numbers[1],
+            changed: numbers[2],
+            revision: None,
+        });
+        found.unwrap()
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.library
+            .read(|connection| Ok(connection.query_row(sql, [], |row| row.get(0))?))
+            .unwrap()
+    }
+}
+
+/// The fixtures: each is the listens a run of the player could send.
+fn fixtures(at: &Library) -> Vec<(&'static str, Vec<ListenRecord>)> {
+    let mut forty = at.listen(1, 0, T0, 96_000);
+    forty.end_reason = "next".to_owned();
+    let sixty = at.listen(2, 1, T0 + 5 * MINUTE, 180_000);
+
+    let mut crashed = at.listen(3, 1, T0 + 10 * MINUTE, 155_000);
+    crashed.end_reason = "crash".to_owned();
+    let mut resumed = at.listen(4, 1, T0 + 14 * MINUTE, 145_000);
+    resumed.continues = Some(crashed.listen_id);
+    resumed.start_reason = "resume".to_owned();
+    resumed.start_position_ms = 155_000;
+    resumed.boot = Id::from_bytes([0xb1; 16]);
+    resumed.started_mono_ms = 50;
+
+    let repeats: Vec<ListenRecord> = (0..3)
+        .map(|pass| {
+            at.listen(
+                5 + pass,
+                0,
+                T0 + (20 + 5 * i64::from(pass)) * MINUTE,
+                240_000,
+            )
+        })
+        .collect();
+
+    let short = at.listen(8, 2, T0 + 40 * MINUTE, 25_000);
+
+    let mut loose = at.listen(9, 0, T0 + 45 * MINUTE, 200_000);
+    loose.source_item = at.loose.0;
+    loose.asset = at.loose.1;
+
+    let mut fast = at.listen(10, 0, T0 + 50 * MINUTE + 60 * MINUTE, 200_000);
+    fast.started_mono_ms = 2_000_000;
+
+    let mut sets = vec![
+        ("40 and 60 percent", vec![forty, sixty]),
+        (
+            "a crash and its resume",
+            vec![crashed.clone(), resumed.clone()],
+        ),
+        ("the resume first", vec![resumed, crashed]),
+        ("three repeats", repeats),
+        ("a short track", vec![short]),
+        ("a file with no binding", vec![loose]),
+        ("a clock an hour fast", vec![fast]),
+    ];
+    let everything: Vec<ListenRecord> = sets
+        .iter()
+        .filter(|(name, _)| *name != "the resume first")
+        .flat_map(|(_, listens)| listens.clone())
+        .collect();
+    sets.push(("everything", everything));
+    sets
+}
+
+#[test]
+fn a_full_rebuild_equals_what_ingest_derived_on_every_fixture() {
+    let names: Vec<&str> = fixtures(&library()).iter().map(|(name, _)| *name).collect();
+    for name in names {
+        let at = library();
+        let listens = fixtures(&at)
+            .into_iter()
+            .find(|(fixture, _)| *fixture == name)
+            .unwrap()
+            .1;
+        for listen in &listens {
+            assert!(
+                matches!(at.send(listen, PlayRule::CURRENT), Ingested::Stored(_)),
+                "{name}"
+            );
+        }
+        let incremental = at.library.history().derived_history().unwrap();
+        assert!(!incremental.is_empty(), "{name}");
+        // A dry run finds nothing to change, and writes nothing.
+        let revision = at.library.meta().unwrap().revision;
+        let dry = at.rebuild(PlayRule::CURRENT, true);
+        assert_eq!(
+            (dry.changed, dry.before, dry.after),
+            (0, incremental.len() as i64, incremental.len() as i64),
+            "{name}"
+        );
+        assert_eq!(at.library.meta().unwrap().revision, revision, "{name}");
+        let rebuilt = at.rebuild(PlayRule::CURRENT, false);
+        assert_eq!(rebuilt.changed, 0, "{name}");
+        assert_eq!(
+            at.library.history().derived_history().unwrap(),
+            incremental,
+            "{name}"
+        );
+        assert!(!at.library.history().history_needs_rebuild().unwrap());
+    }
+}
+
+#[test]
+fn an_old_derived_zone_is_rebuilt_from_the_original_observation() {
+    let at = library();
+    let mut listen = at.listen(1, 0, T0, 60_000);
+    listen.zone = Some("Invented/Harbour".into());
+    at.send(&listen, PlayRule::CURRENT);
+    at.library.write(WriteRequest { method: "test.previous_derivation", command: None, client: None }, |write| {
+        write.connection().execute("UPDATE play_event SET grouper_version = 1, zone_name = 'Invented/Harbour', zone_basis = 'captured'", [])?;
+        Ok(String::new())
+    }).unwrap();
+    assert!(at.library.history().history_needs_rebuild().unwrap());
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE zone_basis = 'none' AND zone_name IS NULL"),
+        1
+    );
+    assert!(!at.library.history().history_needs_rebuild().unwrap());
+}
+
+#[test]
+fn after_the_rule_is_bumped_a_rebuild_equals_ingest_under_the_new_rule() {
+    // A stricter rule, for the test: three quarters of the track.
+    let v2 = PlayRule {
+        version: PlayRule::CURRENT.version + 1,
+        share_numerator: 3,
+        share_denominator: 4,
+        ..PlayRule::CURRENT
+    };
+    let everything = |at: &Library| fixtures(at).pop().unwrap().1;
+
+    let bumped = library();
+    for listen in everything(&bumped) {
+        bumped.send(&listen, PlayRule::CURRENT);
+    }
+    let before = bumped.library.history().derived_history().unwrap();
+    let dry = bumped.rebuild(v2, true);
+    assert!(dry.changed > 0);
+    let rebuilt = bumped.rebuild(v2, false);
+    assert_eq!(rebuilt.changed, before.len() as i64);
+    // The 60% listen counted under the rule in force and does not under
+    // the stricter one.
+    assert_eq!(
+        bumped.count(&format!(
+            "SELECT count(*) FROM play_event WHERE play_rule_version = {}",
+            v2.version
+        )),
+        before.len() as i64
+    );
+    assert!(bumped.library.history().history_needs_rebuild().unwrap());
+
+    let fresh = library();
+    for listen in everything(&fresh) {
+        fresh.send(&listen, v2);
+    }
+    assert_eq!(
+        bumped.library.history().derived_history().unwrap(),
+        fresh.library.history().derived_history().unwrap()
+    );
+}
+
+#[test]
+fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_counts() {
+    let at = library();
+    let (_, listens) = fixtures(&at).into_iter().next().unwrap();
+    for listen in &listens {
+        at.send(listen, PlayRule::CURRENT);
+    }
+    let plays = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    let judged: Vec<(i64, bool, &str)> = plays
+        .iter()
+        .map(|play| (play.ms_played.unwrap(), play.counts, play.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        judged,
+        [(180_000, true, "listened"), (96_000, false, "skipped")]
+    );
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 2);
+    assert_eq!(at.count("SELECT count(*) FROM observation_listen"), 2);
+}
+
+#[test]
+fn a_listen_sent_again_writes_once_and_one_with_another_payload_is_kept_as_a_conflict() {
+    let at = library();
+    let listen = at.listen(1, 0, T0, 200_000);
+    assert!(matches!(
+        at.send(&listen, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+    let revision = at.library.meta().unwrap().revision;
+    // Stamped afresh, the same listen is the same listen.
+    assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+    let mut other = listen.clone();
+    other.ms_played = 1;
+    assert_eq!(at.send(&other, PlayRule::CURRENT), Ingested::Conflict);
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 1);
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 1);
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+}
+
+#[test]
+fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds_later() {
+    let at = library();
+    let mut loose = at.listen(1, 0, T0, 200_000);
+    loose.source_item = at.loose.0;
+    loose.asset = at.loose.1;
+    at.send(&loose, PlayRule::CURRENT);
+    let [play] = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!((play.recording, play.appearance), (None, None));
+    assert!(play.counts);
+    // It shows the track that was queued.
+    assert_eq!(play.title.as_deref(), Some("Paper Kites"));
+    // Once the item is bound, the play follows it.
+    let (appearance, item) = (at.tracks[3].0, at.loose.0);
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.bind",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO assignment (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
+                     SELECT si.id, ta.recording_id, ta.id, (SELECT max(id) FROM identity_decision), 0, ?3
+                     FROM source_item si, track_appearance ta WHERE si.public_id = ?1 AND ta.public_id = ?2",
+                    (item.as_bytes(), appearance.as_bytes(), write.rev()),
+                )?;
+                rebind(write)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let [play] = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(play.appearance, Some(appearance));
+    assert_eq!(play.title.as_deref(), Some("Salt Road"));
+    // And a rebuild agrees.
+    let incremental = at.library.history().derived_history().unwrap();
+    assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
+    let at = library();
+    let listen = at.listen(1, 0, T0, 200_000);
+    at.send(&listen, PlayRule::CURRENT);
+    // An exclude correction, written as the correction call will write it.
+    let (server, key) = (at.server.server_id, listen.listen_id);
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.exclude",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let connection = write.connection();
+                connection.execute(
+                    "INSERT INTO history_observation
+                       (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
+                        received_at_utc_ms, zone_basis, payload_json, rev)
+                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), x'0c', 'correction',
+                             1, 0, 0, 'none', '{}', ?1)",
+                    [write.rev()],
+                )?;
+                let correction = connection.last_insert_rowid();
+                connection.execute(
+                    "INSERT INTO observation_correction (observation_id, verb, rev) VALUES (?1, 'exclude', ?2)",
+                    (correction, write.rev()),
+                )?;
+                connection.execute(
+                    "INSERT INTO correction_target (correction_id, target_observation_id, rev)
+                     SELECT ?1, o.id, ?3 FROM history_observation o
+                     JOIN history_endpoint e ON e.id = o.endpoint_id
+                     JOIN server s ON s.id = e.server_id
+                     WHERE s.public_id = ?2 AND o.source_key = ?4",
+                    (correction, server.as_bytes(), write.rev(), key.as_bytes()),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // A correction triggers a derive; here the rebuild is that derive.
+    assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 1);
+    let [play] = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(play.excluded && play.counts);
+    assert_eq!(at.count("SELECT count(*) FROM play_effective"), 0);
+    assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
+}
+
+#[test]
+fn on_this_day_reads_the_plays_that_count_on_that_month_and_day_of_any_year() {
+    let at = library();
+    let last_year = at.listen(1, 0, T0 - 365 * 24 * 60 * MINUTE, 200_000);
+    let today = at.listen(2, 1, T0, 200_000);
+    let mut skipped = at.listen(3, 0, T0 + MINUTE * 10, 10_000);
+    skipped.end_reason = "next".to_owned();
+    let tomorrow = at.listen(4, 0, T0 + 24 * 60 * MINUTE, 200_000);
+    for listen in [&last_year, &today, &skipped, &tomorrow] {
+        at.send(listen, PlayRule::CURRENT);
+    }
+    let plays = at
+        .library
+        .history()
+        .plays_on_this_day(at.listener, 1115)
+        .unwrap();
+    let dates: Vec<Option<i64>> = plays.iter().map(|play| play.local_date).collect();
+    assert_eq!(dates, [Some(20_261_115), Some(20_251_115)]);
+    assert_eq!(plays[0].listens.len(), 1);
+    assert_eq!(plays[0].listens[0].listen_id, today.listen_id);
+}
+
+#[test]
+fn a_listen_that_names_what_the_library_does_not_hold_is_refused_and_nothing_is_written() {
+    let at = library();
+    let mut wrong = at.listen(1, 0, T0, 200_000);
+    wrong.source_revision = 7;
+    let refused = at.library.history().ingest_listen(
+        &wrong,
+        SendStamps {
+            sent_at_ms: T0,
+            sent_mono_ms: 1,
+            sent_boot: BOOT,
+        },
+        None,
+    );
+    assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
+    wrong.source_revision = 1;
+    wrong.end_reason = "fell asleep".to_owned();
+    let refused = at.library.history().ingest_listen(
+        &wrong,
+        SendStamps {
+            sent_at_ms: T0,
+            sent_mono_ms: 1,
+            sent_boot: BOOT,
+        },
+        None,
+    );
+    assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 0);
+}
+
+#[test]
+fn what_the_sender_knew_of_its_own_date_is_kept_on_the_observation() {
+    let at = library();
+    let mut fast = at.listen(1, 0, T0 + 4 * 60 * MINUTE, 200_000);
+    fast.started_mono_ms = 77;
+    at.send(&fast, PlayRule::CURRENT);
+    let row: (String, Option<String>, i64, i64, i64, i64) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT zone_basis, zone_name, utc_offset_minutes, local_date, local_hour,
+                        clock_skew_ms
+                 FROM history_observation",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    // 01:00 UTC on the 16th is 20:00 on the 15th in New York.
+    assert_eq!(
+        row,
+        (
+            "captured".to_owned(),
+            Some("America/New_York".to_owned()),
+            -300,
+            20_261_115,
+            20,
+            0
+        )
+    );
+}
+
+/// A file scanned, listened to, then retagged and scanned again: the
+/// resolver gives it a new appearance, and the play moves with it in the
+/// resolver's own transaction, as a rebuild would put it.
+#[test]
+fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
+    let mut rig = crate::scan_tests::Rig::new();
+    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
+    rig.scan();
+    let library = &rig.library;
+    let (source_item, asset, appearance, hub): (Id, Id, Id, Id) = library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT si.public_id, aa.public_id, ta.public_id,
+                        (SELECT s.public_id FROM server s JOIN library_meta m ON m.hub_server_id = s.id)
+                 FROM source_item si
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                 JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+                 JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+                 JOIN track_appearance ta ON ta.id = a.appearance_id",
+                [],
+                |row| {
+                    Ok((
+                        Id::from_bytes(row.get(0)?),
+                        Id::from_bytes(row.get(1)?),
+                        Id::from_bytes(row.get(2)?),
+                        Id::from_bytes(row.get(3)?),
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    let listener = library.history().default_listener().unwrap().unwrap();
+    let record = ListenRecord {
+        v: LISTEN_RECORD_VERSION,
+        listen_id: Id::from_bytes([0x71; 16]),
+        listener,
+        actor_session: None,
+        played_on_server: hub,
+        appearance,
+        asset,
+        copy_kind: "master".to_owned(),
+        player: None,
+        device_kind: None,
+        via: None,
+        source_item,
+        source_revision: 1,
+        started_at_ms: T0,
+        zone: Some("America/New_York".to_owned()),
+        started_mono_ms: 1_000,
+        boot: BOOT,
+        start_reason: "user_pick".to_owned(),
+        continues: None,
+        start_position_ms: 0,
+        track_duration_ms: 500,
+        ms_played: 500,
+        heard_ranges: vec![[0, 500]],
+        heard_ranges_approximate: false,
+        max_position_ms: 500,
+        seek_count: 0,
+        pause_count: 0,
+        end_position_ms: 500,
+        end_reason: "finished".to_owned(),
+        ended_at_ms: T0 + 500,
+        handoff_mono_ms: None,
+        ended_mono_ms: Some(1_500),
+        context_kind: "album".to_owned(),
+        context_ref: None,
+        shuffle: false,
+    };
+    let stamps = SendStamps {
+        sent_at_ms: T0 + 1_000,
+        sent_mono_ms: 2_000,
+        sent_boot: BOOT,
+    };
+    assert!(matches!(
+        rig.library
+            .history()
+            .ingest_listen(&record, stamps, None)
+            .unwrap(),
+        Ingested::Stored(_)
+    ));
+    let shown = |rig: &crate::scan_tests::Rig| {
+        let [play] = rig
+            .library
+            .history()
+            .recent_plays(listener, 10, None)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        (play.appearance, play.title)
+    };
+    assert_eq!(
+        shown(&rig),
+        (Some(appearance), Some("Paper Kites".to_owned()))
+    );
+
+    rig.put(
+        "Moss Arcade/Tin Weather/02 Paper Kites.flac",
+        "a.retagged.flac",
+    );
+    rig.scan();
+    let (moved_to, title) = shown(&rig);
+    assert_ne!(moved_to, Some(appearance));
+    assert!(moved_to.is_some());
+    assert_eq!(title.as_deref(), Some("Another Name Entirely"));
+    // What the resolver's transaction left is what a rebuild derives.
+    let incremental = rig.library.history().derived_history().unwrap();
+    rig.library
+        .history()
+        .rebuild_history(
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            false,
+            |rebuilt| rebuilt.changed.to_string(),
+        )
+        .map(|changed| assert_eq!(changed, "0"))
+        .unwrap();
+    assert_eq!(
+        rig.library.history().derived_history().unwrap(),
+        incremental
+    );
+}
+
+#[test]
+fn a_wait_for_the_writer_is_added_neither_to_a_plays_date_nor_to_the_senders_skew() {
+    let at = library();
+    let record = at.listen(1, 0, T0, 200_000);
+    // The ingest waits a minute for the library's writer.
+    at.clock
+        .writer_lag_ms
+        .store(MINUTE, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        at.send(&record, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+    let sent_at = record.ended_at_ms + MINUTE;
+    let (received, skew): (i64, i64) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT received_at_utc_ms, clock_skew_ms FROM history_observation",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((received, skew), (sent_at, 0));
+    let plays = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert_eq!(
+        (plays[0].at_ms, plays[0].clock_basis.as_str()),
+        (Some(T0), "hub_age")
+    );
+}
+
+#[test]
+fn recent_history_pages_through_plays_that_share_an_instant() {
+    let at = library();
+    // Two plays that began in the same millisecond, and one before them.
+    at.send(&at.listen(1, 0, T0, 200_000), PlayRule::CURRENT);
+    at.send(&at.listen(2, 1, T0, 200_000), PlayRule::CURRENT);
+    at.send(
+        &at.listen(3, 2, T0 - 10 * MINUTE, 20_000),
+        PlayRule::CURRENT,
+    );
+    let all = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    // A page at a time, each from where the last one ended.
+    let mut paged = Vec::new();
+    let mut before = None;
+    loop {
+        let page = at
+            .library
+            .history()
+            .recent_plays(at.listener, 1, before)
+            .unwrap();
+        let Some(last) = page.last() else {
+            break;
+        };
+        before = Some(last.cursor());
+        paged.extend(page);
+        assert!(paged.len() <= 3, "a page came round again");
+    }
+    let ids = |plays: &[crate::PlayRow]| plays.iter().map(|play| play.play_id).collect::<Vec<_>>();
+    assert_eq!(ids(&paged), ids(&all));
+}
+
+/// Listens a build that kept no monotonic clock at a checkpoint or an end
+/// staged, as a database from then still holds them: a crash it left open,
+/// with no clock reading at its last checkpoint, its resume in the next
+/// boot and a listen of its own, both closed and waiting for the hub with
+/// no end clock. The next run closes the open one as a crash, and all three
+/// are delivered. They reach the library with no end clock, as every listen
+/// it took from such a build has, and make the plays they made then.
+#[test]
+fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays_they_did() {
+    let at = library();
+    let servers =
+        ServerStore::open_in_memory(at.clock.clone(), Arc::new(CountingEntropy::default()))
+            .unwrap();
+    let (crash, resume, whole) = (
+        Id::from_bytes([0xe3; 16]),
+        Id::from_bytes([0xe4; 16]),
+        Id::from_bytes([0xe5; 16]),
+    );
+    let (second, first) = (at.tracks[1], at.tracks[0]);
+    let (listener, server) = (at.listener, at.server.server_id);
+    let (boot, next_boot) = (BOOT, Id::from_bytes([0xb1; 16]));
+    struct Old {
+        listen: Id,
+        track: (Id, Id, Id),
+        length: i64,
+        boot: Id,
+        continues: Option<Id>,
+        start: i64,
+        mono: i64,
+        from: i64,
+        heard: i64,
+        /// None for the one left open.
+        end_reason: Option<&'static str>,
+    }
+    let listens = [
+        Old {
+            listen: crash,
+            track: second,
+            length: 300_000,
+            boot,
+            continues: None,
+            start: T0,
+            mono: 1_600_000,
+            from: 0,
+            heard: 155_000,
+            end_reason: None,
+        },
+        Old {
+            listen: resume,
+            track: second,
+            length: 300_000,
+            boot: next_boot,
+            continues: Some(crash),
+            start: T0 + 240_000,
+            mono: 50,
+            from: 155_000,
+            heard: 145_000,
+            end_reason: Some("finished"),
+        },
+        Old {
+            listen: whole,
+            track: first,
+            length: 240_000,
+            boot,
+            continues: None,
+            start: T0 + 600_000,
+            mono: 2_200_000,
+            from: 0,
+            heard: 240_000,
+            end_reason: Some("finished"),
+        },
+    ];
+    servers
+        .transact(move |transaction, _, _| {
+            for old in listens {
+                let (appearance, item, asset) = old.track;
+                let (to, last) = (old.from + old.heard, old.start + old.heard);
+                // Closed: its last checkpoint its end. Open: its last
+                // checkpoint where it was when the run died.
+                let ended = old.end_reason.map(|_| (to, last));
+                transaction.execute(
+                    "INSERT INTO observation_outbox (
+                       listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_no, started_at_ms, zone_name, started_mono_ms,
+                       boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
+                       track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
+                       context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                       checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
+                       ended_mono_ms, next_attempt_at_ms, queued_at_ms)
+                     VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
+                       ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'album', 0, ?16, ?17, NULL,
+                       ?18, ?19, ?20, NULL, ?21, ?21)",
+                    rusqlite::params![
+                        old.listen.as_bytes(),
+                        listener.as_bytes(),
+                        server.as_bytes(),
+                        appearance.as_bytes(),
+                        asset.as_bytes(),
+                        item.as_bytes(),
+                        old.start,
+                        old.mono,
+                        old.boot.as_bytes(),
+                        if old.continues.is_some() {
+                            "resume"
+                        } else {
+                            "user_pick"
+                        },
+                        old.continues.map(|id| id.as_bytes().to_vec()),
+                        old.from,
+                        old.length,
+                        old.heard,
+                        format!("[[{},{to}]]", old.from),
+                        to,
+                        last,
+                        ended.map(|(position, _)| position),
+                        old.end_reason,
+                        ended.map(|(_, at)| at),
+                        ended.map(|_| last),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // The next run closes the open one as a crash, where and when its last
+    // checkpoint was, with no clock reading to give.
+    at.clock.set(T0 + 800_000);
+    assert_eq!(servers.close_crashed_listens().unwrap(), [crash]);
+    let closed = servers.staged_listen(crash).unwrap().unwrap();
+    let ended = closed.ended.unwrap();
+    assert_eq!(
+        (
+            ended.end_reason,
+            ended.end_position_ms,
+            ended.ended_at_ms,
+            ended.ended_mono_ms
+        ),
+        (
+            ritornel_domain::history::EndReason::Crash,
+            155_000,
+            T0 + 155_000,
+            None
+        )
+    );
+    assert_eq!(
+        (closed.heard.ms_played, closed.checkpoint_mono_ms),
+        (155_000, None)
+    );
+    assert_eq!(servers.undelivered_listens().unwrap(), 3);
+
+    let sent_at = T0 + 900_000;
+    at.clock.set(sent_at);
+    let delivered = crate::playback::deliver_listens(
+        &servers,
+        &at.library,
+        &*at.clock,
+        &|| SendStamps {
+            sent_at_ms: sent_at,
+            sent_mono_ms: 50 + (sent_at - (T0 + 240_000)),
+            sent_boot: next_boot,
+        },
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        (delivered.delivered.len(), delivered.failed),
+        (3, Vec::new())
+    );
+    assert_eq!(servers.undelivered_listens().unwrap(), 0);
+
+    // Stored as such a build's listens were: no end clock, nothing
+    // approximate, and records that say neither.
+    let stored: (i64, i64, i64) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT (SELECT count(*) FROM observation_listen
+                         WHERE ended_mono_ms IS NULL AND heard_ranges_approximate = 0),
+                        (SELECT count(*) FROM history_observation
+                         WHERE payload_json LIKE '%endedMonoMs%'
+                            OR payload_json LIKE '%heardRangesApproximate%'),
+                        (SELECT count(*) FROM play_event)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(stored, (3, 0, 2));
+
+    // The crash and its resume, in two boots with no end clock between
+    // them, are one play, joined by their dates; the other is its own.
+    let plays = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    let shape: Vec<(Option<i64>, usize)> = plays
+        .iter()
+        .map(|play| (play.ms_played, play.listens.len()))
+        .collect();
+    assert_eq!(shape, [(Some(240_000), 1), (Some(300_000), 2)]);
+
+    // And a rebuild derives exactly what ingest did.
+    let incremental = at.library.history().derived_history().unwrap();
+    at.library
+        .history()
+        .rebuild_history(
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            false,
+            |rebuilt| rebuilt.changed.to_string(),
+        )
+        .map(|changed| assert_eq!(changed, "0"))
+        .unwrap();
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn a_listen_begun_from_an_artists_page_that_lost_its_output_is_taken() {
+    let at = library();
+    let mut record = at.listen(1, 0, T0, 200_000);
+    record.context_kind = "artist".to_owned();
+    record.end_reason = "output_lost".to_owned();
+    assert!(matches!(
+        at.send(&record, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+}
+
+/// A Last.fm account on the rig's library, and an import of one scrobble of
+/// it.
+fn scrobble_of(at: &Library, account: Id, at_s: i64, artist: &str, title: &str) {
+    let mut key = b"echo".to_vec();
+    key.extend_from_slice(&at_s.to_be_bytes());
+    let batch = ritornel_source::Batch {
+        records: vec![ritornel_source::ImportRecord {
+            source_key: key,
+            played_at_ms: at_s * 1000,
+            track: ritornel_source::TrackText {
+                artist: artist.to_owned(),
+                album: Some("Tin Weather".to_owned()),
+                title: title.to_owned(),
+            },
+            ids: ritornel_source::Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        }],
+        span: ritornel_source::Span {
+            from_ms: at_s * 1000,
+            to_ms: at_s * 1000 + 1000,
+        },
+        cursor: "{}".to_owned(),
+    };
+    at.library
+        .history()
+        .ingest(Observations::Imports {
+            account,
+            batch: &batch,
+            full: false,
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_counted_listen_is_recorded_before_it_is_sent_once_and_its_echo_joins_its_play() {
+    use crate::Settled;
+
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    // A 60% play counts; a 40% skip does not; a play from before scrobbling
+    // was turned on is not sent.
+    let counted = at.listen(1, 0, start, 144_000);
+    let skipped = at.listen(2, 1, start + 5 * MINUTE, 120_000);
+    let before = at.listen(3, 0, start - 5 * MINUTE, 200_000);
+    for listen in [&counted, &skipped, &before] {
+        at.send(listen, PlayRule::CURRENT);
+    }
+    let from = start - MINUTE;
+    assert_eq!(
+        at.library.history().plan_deliveries(account, from).unwrap(),
+        1
+    );
+    let revision = at.library.meta().unwrap().revision;
+    assert_eq!(
+        at.library.history().plan_deliveries(account, from).unwrap(),
+        0
+    );
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    let sent = &due[0];
+    assert_eq!(
+        (
+            sent.artist.as_str(),
+            sent.title.as_str(),
+            sent.album.as_deref()
+        ),
+        ("Moss Arcade", "Paper Kites", Some("Tin Weather"))
+    );
+    assert_eq!(sent.timestamp_s, start / 1000);
+    assert_eq!(sent.duration_ms, Some(240_000));
+    // The row says who sent it: this server, the hub.
+    assert_eq!(
+        at.count(
+            "SELECT count(*) FROM history_delivery d JOIN library_meta m ON m.hub_server_id = d.sent_by_server_id"
+        ),
+        1
+    );
+    // Taken once, it is not taken again.
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            sent.delivery,
+            Settled::Accepted {
+                artist: "Moss Arcade".to_owned(),
+                title: "Paper Kites".to_owned(),
+            },
+        )])
+        .unwrap();
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1)]
+    );
+
+    // The echo comes back through the import, as Last.fm spells it.
+    let plays_before = at.count("SELECT count(*) FROM play_event");
+    scrobble_of(&at, account, start / 1000, "moss arcade", "Paper Kites");
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), plays_before);
+    assert_eq!(
+        at.count(
+            "SELECT count(*) FROM play_event_observation WHERE role = 'corroborating'
+             AND observation_id IN (SELECT id FROM history_observation WHERE kind = 'import')"
+        ),
+        1
+    );
+    // A play with the account's own observation is never sent there again.
+    assert_eq!(
+        at.library.history().plan_deliveries(account, from).unwrap(),
+        0
+    );
+    // A scrobble of the same second naming another track is not the echo.
+    scrobble_of(&at, account, start / 1000 + 1, "Moss Arcade", "Lanternfish");
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event"),
+        plays_before + 1
+    );
+
+    let incremental = at.library.history().derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+
+    // A Spotify stream at the same moment is never joined to the echo of a
+    // listen of this library's own: the two are two players. The other
+    // scrobble is offered, and joins its stream.
+    let streams = vec![
+        crate::history_tests::import_store_tests::stream(start, 144_000, "Paper Kites"),
+        crate::history_tests::import_store_tests::stream(start + 1000, 144_000, "Lanternfish"),
+    ];
+    let report = at
+        .library
+        .history()
+        .stream_dry_run(streams.clone())
+        .unwrap();
+    assert_eq!((report.scrobbles, report.scrobbles_echoes), (1, 1));
+    assert_eq!(report.tiers[0].joined, 1);
+
+    // A second copy of the echo, as a read that shifted could store, stands
+    // as a play of its own, and is still never offered to a stream.
+    let again = ritornel_source::Batch {
+        records: vec![ritornel_source::ImportRecord {
+            source_key: b"again".to_vec(),
+            played_at_ms: start,
+            track: ritornel_source::TrackText {
+                artist: "moss arcade".to_owned(),
+                album: Some("Tin Weather".to_owned()),
+                title: "Paper Kites".to_owned(),
+            },
+            ids: ritornel_source::Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        }],
+        span: ritornel_source::Span {
+            from_ms: start,
+            to_ms: start + 1000,
+        },
+        cursor: "{}".to_owned(),
+    };
+    at.library
+        .history()
+        .ingest(Observations::Imports {
+            account,
+            batch: &again,
+            full: false,
+        })
+        .unwrap();
+    let report = at.library.history().stream_dry_run(streams).unwrap();
+    assert_eq!((report.scrobbles, report.scrobbles_echoes), (1, 2));
+    assert_eq!(report.tiers[0].joined, 1);
+}
+
+#[test]
+fn a_delivery_a_run_left_sending_is_unknown_and_never_sent_again() {
+    use crate::Settled;
+
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    at.send(
+        &at.listen(2, 1, start + 5 * MINUTE, 300_000),
+        PlayRule::CURRENT,
+    );
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 2);
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 1)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(at.library.history().abandon_sending().unwrap(), 1);
+    // The other is sent, refused for now, and due again later.
+    let later = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(later.len(), 1);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            later[0].delivery,
+            Settled::Later {
+                detail: "offline".to_owned(),
+                at_ms: start + 60 * MINUTE,
+            },
+        )])
+        .unwrap();
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    at.clock.set(start + 61 * MINUTE);
+    assert_eq!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("sending".to_owned(), 1), ("unknown".to_owned(), 1)]
+    );
+    // A play older than the service takes is not eligible.
+    at.clock.set(start + crate::SEND_WITHIN_MS + 30 * MINUTE);
+    at.send(
+        &at.listen(3, 2, start + 30 * MINUTE, 25_000),
+        PlayRule::CURRENT,
+    );
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 0);
+}
+
+/// Excludes the play of the listen with this key, as the correction call
+/// will, and derives again.
+fn exclude_listen(at: &Library, key: Id) {
+    let server = at.server.server_id;
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.exclude",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let connection = write.connection();
+                connection.execute(
+                    "INSERT INTO history_observation
+                       (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
+                        received_at_utc_ms, zone_basis, payload_json, rev)
+                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), ?2,
+                             'correction', 1, 0, 0, 'none', '{}', ?1)",
+                    (write.rev(), key.as_bytes()),
+                )?;
+                let correction = connection.last_insert_rowid();
+                connection.execute(
+                    "INSERT INTO observation_correction (observation_id, verb, rev)
+                     VALUES (?1, 'exclude', ?2)",
+                    (correction, write.rev()),
+                )?;
+                connection.execute(
+                    "INSERT INTO correction_target (correction_id, target_observation_id, rev)
+                     SELECT ?1, o.id, ?3 FROM history_observation o
+                     JOIN history_endpoint e ON e.id = o.endpoint_id
+                     JOIN server s ON s.id = e.server_id
+                     WHERE s.public_id = ?2 AND o.source_key = ?4",
+                    (correction, server.as_bytes(), write.rev(), key.as_bytes()),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+}
+
+#[test]
+fn a_queued_play_that_is_no_longer_eligible_is_withdrawn_and_never_sent() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    let excluded = at.listen(1, 0, start, 200_000);
+    let aged = at.listen(2, 1, start + 5 * MINUTE, 300_000);
+    for listen in [&excluded, &aged] {
+        at.send(listen, PlayRule::CURRENT);
+    }
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 2);
+    // Excluded after it was queued: it is not sent.
+    exclude_listen(&at, excluded.listen_id);
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(
+        due.iter().map(|due| due.title.as_str()).collect::<Vec<_>>(),
+        ["Lanternfish"]
+    );
+    assert_eq!(
+        at.count("SELECT count(*) FROM history_delivery WHERE state = 'withdrawn'"),
+        1
+    );
+    // Too old by the time it is due: not sent.
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            crate::Settled::Later {
+                detail: "offline".to_owned(),
+                at_ms: start + 30 * 24 * 60 * MINUTE,
+            },
+        )])
+        .unwrap();
+    at.clock.set(start + 30 * 24 * 60 * MINUTE);
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        at.count("SELECT count(*) FROM history_delivery WHERE state = 'withdrawn'"),
+        2
+    );
+    assert_eq!(
+        at.count("SELECT count(*) FROM history_delivery WHERE state = 'sending'"),
+        0
+    );
+}
+
+#[test]
+fn a_queued_play_from_before_scrobbling_was_turned_on_again_is_withdrawn() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    // Scrobbling turned off and on again after the play: from then on.
+    let cutoff = start + 20 * MINUTE;
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, cutoff, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        at.count("SELECT count(*) FROM history_delivery WHERE state = 'withdrawn'"),
+        1
+    );
+}
+
+#[test]
+fn an_echo_imported_while_its_scrobble_was_sending_joins_its_play_once_the_answer_is_recorded() {
+    use crate::Settled;
+
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    at.library.history().plan_deliveries(account, 0).unwrap();
+    let [sent] = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // Last.fm takes it under a corrected title, and a sync running at the
+    // same time brings that echo back before the answer is recorded.
+    scrobble_of(
+        &at,
+        account,
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kites (Remastered)",
+    );
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), 2);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            sent.delivery,
+            Settled::Accepted {
+                artist: "Moss Arcade".to_owned(),
+                title: "Paper Kites (Remastered)".to_owned(),
+            },
+        )])
+        .unwrap();
+    // The answer names the echo: it joins the play, and counts once.
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+    let incremental = at.library.history().derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn a_play_another_scrobbler_already_sent_to_the_account_is_not_sent_again() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    let first = at.listen(1, 0, start, 200_000);
+    let second = at.listen(2, 1, start + 10 * MINUTE, 300_000);
+    at.send(&first, PlayRule::CURRENT);
+    // Another player scrobbled the first play itself, a second later.
+    scrobble_of(&at, account, start / 1000 + 1, "moss arcade", "PAPER KITES");
+    // Before it is queued: it is not.
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 0);
+    // After it is queued: it is not sent.
+    at.send(&second, PlayRule::CURRENT);
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    scrobble_of(
+        &at,
+        account,
+        (start + 10 * MINUTE) / 1000,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        at.count(
+            "SELECT count(*) FROM history_delivery WHERE state = 'withdrawn'
+             AND detail LIKE '%already%'"
+        ),
+        2
+    );
+    // A play of another track in the same second is not that play.
+    let third = at.listen(3, 2, start + 30 * MINUTE, 25_000);
+    let fourth = at.listen(4, 0, start + 40 * MINUTE, 200_000);
+    at.send(&third, PlayRule::CURRENT);
+    at.send(&fourth, PlayRule::CURRENT);
+    scrobble_of(
+        &at,
+        account,
+        (start + 40 * MINUTE) / 1000,
+        "Moss Arcade",
+        "Salt Road",
+    );
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+}
+
+#[test]
+fn one_scrobble_another_player_sent_keeps_back_one_play_of_ours_and_no_more() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    // Two plays of one track in one second, as from two players at once,
+    // and the other player scrobbled one of them itself.
+    let start = T0 + 10 * MINUTE;
+    let first = at.listen(1, 0, start, 200_000);
+    let second = at.listen(2, 0, start + 500, 200_000);
+    at.send(&first, PlayRule::CURRENT);
+    at.send(&second, PlayRule::CURRENT);
+    scrobble_of(&at, account, start / 1000 + 1, "moss arcade", "PAPER KITES");
+    let withdrawn = || {
+        at.count(
+            "SELECT count(*) FROM history_delivery WHERE state = 'withdrawn'
+             AND detail LIKE '%already%'",
+        )
+    };
+    // Before they are queued: one is kept back, the other is sent.
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    assert_eq!(withdrawn(), 1);
+    assert_eq!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // After they are queued, the same: the scrobble is checked against
+    // each as its turn comes, and it stands for one.
+    let later = start + 20 * MINUTE;
+    let third = at.listen(3, 1, later, 300_000);
+    let fourth = at.listen(4, 1, later + 300, 300_000);
+    at.send(&third, PlayRule::CURRENT);
+    at.send(&fourth, PlayRule::CURRENT);
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 2);
+    scrobble_of(&at, account, later / 1000, "Moss Arcade", "Lanternfish");
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(withdrawn(), 2);
+
+    // A second scrobble of that second stands for the other.
+    let fifth = at.listen(5, 0, start + 40 * MINUTE, 200_000);
+    let sixth = at.listen(6, 0, start + 40 * MINUTE + 200, 200_000);
+    at.send(&fifth, PlayRule::CURRENT);
+    at.send(&sixth, PlayRule::CURRENT);
+    for at_s in [
+        (start + 40 * MINUTE) / 1000,
+        (start + 40 * MINUTE) / 1000 - 1,
+    ] {
+        scrobble_of(&at, account, at_s, "Moss Arcade", "Paper Kites");
+    }
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 0);
+    assert_eq!(withdrawn(), 4);
+}
+
+#[test]
+fn scrobbles_another_player_sent_a_second_apart_each_keep_back_one_play_however_they_chain() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    // Plays of one track at 0, 2 and 4 seconds, and the other player's
+    // scrobbles at 1 and 3: two scrobbles keep back two plays, never three,
+    // whichever is looked at last.
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    for (key, after) in [(1, 0), (2, 2_000), (3, 4_000)] {
+        at.send(
+            &at.listen(key, 0, start + after, 200_000),
+            PlayRule::CURRENT,
+        );
+    }
+    for after_s in [1, 3] {
+        scrobble_of(
+            &at,
+            account,
+            start / 1000 + after_s,
+            "Moss Arcade",
+            "Paper Kites",
+        );
+    }
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    assert_eq!(
+        at.count(
+            "SELECT count(*) FROM history_delivery WHERE state = 'withdrawn'
+             AND detail LIKE '%already%'"
+        ),
+        2
+    );
+}
+
+#[test]
+fn a_play_withdrawn_under_names_edited_since_it_was_queued_claims_its_scrobble_under_them() {
+    use ritornel_domain::library::Kind;
+    let at = library();
+    seed_metadata_claims(&at);
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    // Its title is edited before it is sent, and the other player's
+    // scrobble names the track as it is now.
+    at.library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            },
+            Kind::TrackAppearance,
+            at.tracks[0].0,
+            "title",
+            "Paper Kites (Edited)",
+        )
+        .unwrap();
+    scrobble_of(
+        &at,
+        account,
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kites (Edited)",
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        at.count(
+            "SELECT count(*) FROM history_delivery WHERE state = 'withdrawn'
+             AND title = 'Paper Kites (Edited)'"
+        ),
+        1,
+        "withdrawn under the names it was checked by"
+    );
+    // So the one scrobble is claimed, and another play of it beside the
+    // first is sent.
+    at.send(&at.listen(2, 0, start + 1_000, 200_000), PlayRule::CURRENT);
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    assert_eq!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// What a program that knows nothing of Ritornel would do with an export:
+/// read each line as JSON, and the table as CSV, with nothing of this
+/// crate's but the folder's name.
+mod reading_an_export {
+    use serde_json::Value;
+
+    pub(super) fn lines(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// RFC 4180, as far as a quoted cell with a comma, a quote or a line
+    /// break.
+    pub(super) fn table(path: &std::path::Path) -> Vec<std::collections::HashMap<String, String>> {
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut rows = Vec::new();
+        let (mut row, mut cell, mut quoted, mut chars) =
+            (Vec::new(), String::new(), false, text.chars().peekable());
+        while let Some(c) = chars.next() {
+            match (quoted, c) {
+                (true, '"') if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    cell.push('"');
+                }
+                (true, '"') => quoted = false,
+                (true, c) => cell.push(c),
+                (false, '"') => quoted = true,
+                (false, ',') => row.push(std::mem::take(&mut cell)),
+                (false, '\r') => {}
+                (false, '\n') => {
+                    row.push(std::mem::take(&mut cell));
+                    rows.push(std::mem::take(&mut row));
+                }
+                (false, c) => cell.push(c),
+            }
+        }
+        let mut rows = rows.into_iter();
+        let header = rows.next().unwrap();
+        rows.map(|row| header.iter().cloned().zip(row).collect())
+            .collect()
+    }
+}
+
+#[test]
+fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_play_and_a_cleared_rating()
+ {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let (release, release_title): ([u8; 16], String) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT public_id, display_title FROM release ORDER BY id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+
+    // A listen skipped twenty seconds into the second track, begun from
+    // the album's page, and one that finished.
+    let start = T0 + 10 * MINUTE;
+    let mut skipped = at.listen(7, 1, start, 20_000);
+    skipped.end_reason = "next".to_owned();
+    skipped.context_ref = Some(Id::from_bytes(release));
+    at.send(&skipped, PlayRule::CURRENT);
+    let finished = at.listen(8, 0, start + 5 * MINUTE, ALBUM[0].length_ms);
+    at.send(&finished, PlayRule::CURRENT);
+    // One taken out of history again.
+    exclude_listen(&at, Id::from_bytes([8; 16]));
+    // A scrobble from years before, imported.
+    scrobble_of(
+        &at,
+        account,
+        1_500_000_000,
+        "Ada Example, \"Quoted\"",
+        "Tin Roof",
+    );
+    // Four stars, then none.
+    let recording: [u8; 16] = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT rec.public_id FROM source_item si
+                 JOIN recording rec ON rec.id = si.current_recording_id
+                 WHERE si.public_id = ?1",
+                [at.tracks[0].1.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    for (key, value) in [(0x51, Some(80)), (0x52, None)] {
+        at.library
+            .history()
+            .set_rating(
+                WriteRequest {
+                    method: "ratings.set",
+                    command: Some(crate::Command {
+                        id: Id::from_bytes([key; 16]),
+                        fingerprint: crate::Fingerprint::of("ratings.set", &[key]),
+                    }),
+                    client: None,
+                },
+                Id::from_bytes(recording),
+                value,
+                |_, _| String::new(),
+            )
+            .unwrap();
+    }
+
+    // Where the listener said they were, and a recording rated and then
+    // merged into another.
+    let second: [u8; 16] = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT rec.public_id FROM source_item si
+                 JOIN recording rec ON rec.id = si.current_recording_id
+                 WHERE si.public_id = ?1",
+                [at.tracks[1].1.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.zone_and_merge",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let connection = write.connection();
+                connection.execute(
+                    "INSERT INTO listener_zone_period (listener_id, zone_name, valid_from_ms,
+                                                       valid_to_ms, rev)
+                     VALUES (1, 'Europe/London', 1483228800000, 1704067200000, ?1)",
+                    [write.rev()],
+                )?;
+                connection.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT a.id, 'recording', b.id, ?3
+                     FROM recording a, recording b
+                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                    (recording.as_slice(), second.as_slice(), write.rev()),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let scratch = crate::testing::Scratch::new();
+    let exported = at
+        .library
+        .history()
+        .export_record(scratch.path(), T0 + 99 * MINUTE)
+        .unwrap();
+    assert_eq!(
+        (exported.observations, exported.ratings),
+        (4, 2),
+        "two listens, an import and a correction"
+    );
+
+    // From here on, only what is in the folder.
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(scratch.path().join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        (&manifest["format"], &manifest["version"]),
+        (
+            &serde_json::json!("ritornel-record"),
+            &serde_json::json!(crate::EXPORT_VERSION)
+        )
+    );
+    assert_eq!(
+        manifest["zonePeriods"],
+        serde_json::json!([{
+            "listener": at.listener.to_string(),
+            "zone": "Europe/London",
+            "from": "2017-01-01T00:00:00Z",
+            "until": "2024-01-01T00:00:00Z",
+        }])
+    );
+    assert_eq!(
+        manifest["files"]["plays.csv"]["playRuleVersions"],
+        serde_json::json!([PlayRule::CURRENT.version])
+    );
+    let observations = reading_an_export::lines(&scratch.path().join("observations.jsonl"));
+    let endpoint_kind = |id: &serde_json::Value| {
+        manifest["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|endpoint| endpoint["id"] == *id)
+            .unwrap()["kind"]
+            .clone()
+    };
+
+    // The skipped listen, with what it was played from.
+    let listen = observations
+        .iter()
+        .find(|line| line["kind"] == "listen" && line["listen"]["endReason"] == "next")
+        .unwrap();
+    assert_eq!(endpoint_kind(&listen["endpoint"]), "player");
+    // The server it played on is named.
+    assert!(
+        manifest["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|server| server["id"] == listen["listen"]["playedOn"]),
+        "{manifest}"
+    );
+    assert_eq!(listen["listen"]["msPlayed"], 20_000);
+    assert_eq!(listen["listen"]["playedFrom"]["kind"], "album");
+    assert_eq!(
+        listen["listen"]["playedFrom"]["id"],
+        Id::from_bytes(release).to_string()
+    );
+    assert_eq!(
+        listen["listen"]["playedFrom"]["title"],
+        release_title.as_str()
+    );
+    assert_eq!(listen["sourceKey"], "07".repeat(16));
+    assert_eq!(listen["record"]["endReason"], "next");
+    // What its time is worked out from, beside the record.
+    assert_eq!(listen["sentBoot"], BOOT.to_string());
+    assert!(listen["sentMonoMs"].is_i64(), "{listen}");
+
+    // The imported play, as the service gave it.
+    let import = observations
+        .iter()
+        .find(|line| line["kind"] == "import")
+        .unwrap();
+    assert_eq!(endpoint_kind(&import["endpoint"]), "service");
+    assert_eq!(import["import"]["artist"], "Ada Example, \"Quoted\"");
+    assert_eq!(import["import"]["title"], "Tin Roof");
+    assert_eq!(import["import"]["playedAt"], "2017-07-14T02:40:00Z");
+    assert_eq!(import["item"]["subject"]["title"], "Tin Roof");
+
+    // The correction names what it excludes by endpoint and source key.
+    let correction = observations
+        .iter()
+        .find(|line| line["kind"] == "correction")
+        .unwrap();
+    assert_eq!(correction["correction"]["verb"], "exclude");
+    assert_eq!(
+        correction["correction"]["targets"][0]["sourceKey"],
+        "08".repeat(16)
+    );
+
+    // The rating, then its clearing.
+    let ratings = reading_an_export::lines(&scratch.path().join("ratings.jsonl"));
+    let of_it: Vec<_> = ratings
+        .iter()
+        .filter(|line| line["recording"]["id"] == Id::from_bytes(recording).to_string())
+        .collect();
+    assert_eq!(of_it.len(), 2);
+    // Said of the recording since merged away, and what that is now.
+    for line in &of_it {
+        assert_eq!(line["now"]["recording"], Id::from_bytes(second).to_string());
+    }
+    assert_eq!(
+        (&of_it[0]["value"], &of_it[0]["cleared"]),
+        (&80.into(), &false.into())
+    );
+    assert_eq!(
+        (&of_it[1]["value"], &of_it[1]["cleared"]),
+        (&serde_json::Value::Null, &true.into())
+    );
+
+    // The plays as a table: the import's, the skip's and the excluded one.
+    let plays = reading_an_export::table(&scratch.path().join("plays.csv"));
+    assert_eq!(plays.len() as u64, exported.plays);
+    let imported = plays
+        .iter()
+        .find(|play| play["source"] == "service")
+        .unwrap();
+    assert_eq!(imported["artist"], "Ada Example, \"Quoted\"");
+    assert_eq!(imported["played_at_utc"], "2017-07-14T02:40:00Z");
+    let skip = plays
+        .iter()
+        .find(|play| play["source_key"] == "07".repeat(16))
+        .unwrap();
+    assert_eq!(
+        (
+            skip["outcome"].as_str(),
+            skip["counts"].as_str(),
+            skip["played_from"].as_str()
+        ),
+        ("skipped", "0", "album")
+    );
+    let excluded = plays
+        .iter()
+        .find(|play| play["source_key"] == "08".repeat(16))
+        .unwrap();
+    assert_eq!(excluded["excluded"], "1");
+
+    // A play that has lost its primary observation is still a row of the
+    // table, with no source.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.orphan",
+                command: None,
+                client: None,
+            },
+            |write| {
+                write.connection().execute(
+                    "DELETE FROM play_event_observation WHERE role = 'primary'",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let again = crate::testing::Scratch::new();
+    let exported_again = at
+        .library
+        .history()
+        .export_record(again.path(), T0)
+        .unwrap();
+    assert_eq!(exported_again.plays, exported.plays);
+    let plays = reading_an_export::table(&again.path().join("plays.csv"));
+    assert!(plays.iter().all(|play| play["source"].is_empty()));
+}
+
+#[test]
+fn scrobbles_that_ended_unknown_or_withdrawn_are_counted_from_when_they_ended_until_set_aside() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    let sent = at.listen(1, 0, start, 200_000);
+    let excluded = at.listen(2, 1, start + 5 * MINUTE, 300_000);
+    for listen in [&sent, &excluded] {
+        at.send(listen, PlayRule::CURRENT);
+    }
+    assert_eq!(
+        at.library
+            .history()
+            .lost_scrobbles(i64::MIN, Some("someone"), true)
+            .unwrap(),
+        crate::LostScrobbles::default()
+    );
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 2);
+    // One is being sent when the run ends; the other is excluded first.
+    at.clock.set(start + 20 * MINUTE);
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 1)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(at.library.history().abandon_sending().unwrap(), 1);
+    let after_unknown = at.library.meta().unwrap().revision;
+    at.clock.set(start + 30 * MINUTE);
+    exclude_listen(&at, excluded.listen_id);
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    let lost = at
+        .library
+        .history()
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
+        .unwrap();
+    let unknown = lost.unknown.unwrap();
+    assert_eq!((unknown.count, unknown.since_ms), (1, start + 20 * MINUTE));
+    assert_eq!(
+        unknown.detail.as_deref(),
+        Some("the server stopped while it was being sent")
+    );
+    let withdrawn = lost.withdrawn.unwrap();
+    assert_eq!(withdrawn.count, 1);
+    assert_eq!(withdrawn.detail.as_deref(), Some("its play is excluded"));
+
+    // The first's echo comes back with the next import: it arrived after
+    // all, and is not lost.
+    let echoed = at
+        .library
+        .history()
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
+        .unwrap();
+    assert!(echoed.unknown.is_some());
+    scrobble_of(
+        &at,
+        account,
+        due[0].timestamp_s,
+        &due[0].artist,
+        &due[0].title,
+    );
+    let echoed = at
+        .library
+        .history()
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
+        .unwrap();
+    assert_eq!(echoed.unknown, None);
+    assert_eq!(echoed.withdrawn.unwrap().count, 1);
+
+    // Set aside by the revision after the first: only the second is
+    // left, whatever the clock says.
+    at.clock.set(T0);
+    let lost = at
+        .library
+        .history()
+        .lost_scrobbles(after_unknown, Some("someone"), true)
+        .unwrap();
+    assert_eq!(lost.withdrawn.unwrap().count, 1);
+    // And by the revision now, nothing.
+    assert_eq!(
+        at.library
+            .history()
+            .lost_scrobbles(at.library.meta().unwrap().revision, Some("someone"), true)
+            .unwrap(),
+        crate::LostScrobbles::default()
+    );
+}
+
+#[test]
+fn scrobbles_refused_with_their_request_count_until_the_account_takes_one_again() {
+    use crate::Settled;
+
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    at.send(
+        &at.listen(2, 1, start + 5 * MINUTE, 300_000),
+        PlayRule::CURRENT,
+    );
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 2);
+    // The key is refused: the request and the play in it.
+    let first = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 1)
+        .unwrap();
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            first[0].delivery,
+            Settled::Refused("Invalid API key".to_owned()),
+        )])
+        .unwrap();
+    let refused = at
+        .library
+        .history()
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
+        .unwrap()
+        .refused
+        .unwrap();
+    assert_eq!(
+        (refused.count, refused.detail.as_deref()),
+        (1, Some("Invalid API key"))
+    );
+    // Dismissed: set aside.
+    assert_eq!(
+        at.library
+            .history()
+            .lost_scrobbles(at.library.meta().unwrap().revision, Some("someone"), true)
+            .unwrap()
+            .refused,
+        None
+    );
+    // Not the signed-in account's, or none signed in: nothing to put right.
+    for signed_in in [Some("someone else"), None] {
+        assert_eq!(
+            at.library
+                .history()
+                .lost_scrobbles(i64::MIN, signed_in, true)
+                .unwrap()
+                .refused,
+            None
+        );
+    }
+    // Put right: the next is taken, and the refusal is over.
+    let second = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 1)
+        .unwrap();
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            second[0].delivery,
+            Settled::Accepted {
+                artist: second[0].artist.clone(),
+                title: second[0].title.clone(),
+            },
+        )])
+        .unwrap();
+    assert_eq!(
+        at.library
+            .history()
+            .lost_scrobbles(i64::MIN, Some("someone"), true)
+            .unwrap()
+            .refused,
+        None
+    );
+}
+
+fn recording_of_track(at: &Library, index: usize) -> Id {
+    let item = at.tracks[index].1;
+    at.library
+        .read(move |connection| {
+            Ok(connection.query_row(
+                "SELECT r.public_id FROM source_item si
+                 JOIN recording r ON r.id = si.current_recording_id
+                 WHERE si.public_id = ?1",
+                [item.as_bytes()],
+                |row| Ok(Id::from_bytes(row.get(0)?)),
+            )?)
+        })
+        .unwrap()
+}
+
+fn import_keys_oldest_first(at: &Library, endpoint: Id) -> Vec<Vec<u8>> {
+    at.library
+        .read(move |connection| {
+            let mut stmt = connection.prepare(
+                "SELECT o.source_key FROM history_observation o
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 JOIN observation_import i ON i.observation_id = o.id
+                 WHERE e.public_id = ?1
+                 ORDER BY i.played_at_utc_ms, o.id",
+            )?;
+            let rows = stmt.query_map([endpoint.as_bytes()], |row| row.get::<_, Vec<u8>>(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_survives_rebuild() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let endpoint = at
+        .library
+        .history()
+        .service_account(account)
+        .unwrap()
+        .unwrap()
+        .endpoint;
+    let rec_a = recording_of_track(&at, 0);
+    let rec_b = recording_of_track(&at, 1);
+    let rec_c = recording_of_track(&at, 2);
+    let app_b = at.tracks[1].0;
+
+    // Two imported plays share one scrobbled text, matching track 0 (rec_a).
+    scrobble_of(&at, account, 1_500_000_000, "Moss Arcade", ALBUM[0].title);
+    scrobble_of(&at, account, 1_500_003_600, "Moss Arcade", ALBUM[0].title);
+    let keys = import_keys_oldest_first(&at, endpoint);
+    assert_eq!(keys.len(), 2);
+
+    let before = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|play| play.recording == Some(rec_a)));
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+
+    // Move ONLY the first observation to rec_b (with app_b).
+    let (_, corr_id) = at
+        .library
+        .history()
+        .set_observation_recording(
+            WriteRequest {
+                method: "history.setRecording",
+                command: None,
+                client: None,
+            },
+            CorrectionTargets::Observations(vec![(endpoint, keys[0].clone())]),
+            Some(rec_b),
+            Some(app_b),
+            Some("live cut".to_owned()),
+        )
+        .unwrap();
+
+    // Incremental derive moved the older play and left the newer one on rec_a.
+    let after = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .map(|play| (play.recording, play.appearance))
+            .collect::<Vec<_>>(),
+        [
+            (Some(rec_a), Some(at.tracks[0].0)),
+            (Some(rec_b), Some(app_b))
+        ]
+    );
+
+    // history rebuild --dry-run agrees with incremental derive, and a full
+    // rebuild keeps the first play on rec_b.
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+    assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
+
+    // Running rebind (as after a rescan) leaves the overridden play alone.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.rebind",
+                command: None,
+                client: None,
+            },
+            |write| {
+                rebind(write)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+
+    // Merging rec_b into rec_c moves the corrected play through the redirect
+    // while keeping rec_b stored on correction_recording, so undoing the merge
+    // returns it to rec_b.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.merge",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let conn = write.connection();
+                conn.execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT a.id, 'recording', b.id, ?3
+                     FROM recording a, recording b
+                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                    (rec_b.as_bytes(), rec_c.as_bytes(), write.rev()),
+                )?;
+                rebind(write)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let merged = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert_eq!(merged[1].recording, Some(rec_c));
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+
+    // Export records the set_recording correction with its named recording and
+    // current canonical recording.
+    let scratch = crate::testing::Scratch::new();
+    at.library
+        .history()
+        .export_record(scratch.path(), T0 + 10 * MINUTE)
+        .unwrap();
+    let exported_obs = reading_an_export::lines(&scratch.path().join("observations.jsonl"));
+    let exported_corr = exported_obs
+        .iter()
+        .find(|line| line["kind"] == "correction")
+        .unwrap();
+    assert_eq!(exported_corr["correction"]["verb"], "set_recording");
+    assert_eq!(
+        exported_corr["correction"]["setRecording"]["recording"],
+        rec_b.to_string()
+    );
+    assert_eq!(
+        exported_corr["correction"]["setRecording"]["now"]["recording"],
+        rec_c.to_string()
+    );
+
+    // Undo the merge: play returns to rec_b.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.unmerge",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let conn = write.connection();
+                conn.execute(
+                    "DELETE FROM entity_successor
+                     WHERE kind = 'recording'
+                       AND entity_id = (SELECT id FROM recording WHERE public_id = ?1)",
+                    [rec_b.as_bytes()],
+                )?;
+                rebind(write)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let unmerged = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert_eq!(unmerged[1].recording, Some(rec_b));
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+
+    // Revoking the correction returns the first play to rec_a immediately and
+    // after a rebuild.
+    at.library
+        .history()
+        .revoke_correction(
+            WriteRequest {
+                method: "history.revoke",
+                command: None,
+                client: None,
+            },
+            corr_id,
+            Some("actually studio".to_owned()),
+        )
+        .unwrap();
+    let revoked = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert!(revoked.iter().all(|play| play.recording == Some(rec_a)));
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+}
+
+#[test]
+fn a_recording_correction_by_date_range_or_to_unbound_survives_rebuild() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let endpoint = at
+        .library
+        .history()
+        .service_account(account)
+        .unwrap()
+        .unwrap()
+        .endpoint;
+    let rec_a = recording_of_track(&at, 0);
+    let rec_b = recording_of_track(&at, 1);
+    let rec_c = recording_of_track(&at, 2);
+
+    // Three plays of track 0 at t=1000s, t=2000s, t=3000s, plus one play of
+    // track 1 inside the middle window at t=2500s.
+    scrobble_of(&at, account, 1_500_001_000, "Moss Arcade", ALBUM[0].title);
+    scrobble_of(&at, account, 1_500_002_000, "Moss Arcade", ALBUM[0].title);
+    scrobble_of(&at, account, 1_500_002_500, "Moss Arcade", ALBUM[1].title);
+    scrobble_of(&at, account, 1_500_003_000, "Moss Arcade", ALBUM[0].title);
+
+    let subject_a: Id = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT public_id FROM source_item
+                 WHERE item_kind = 'scrobble_subject' AND provider_key LIKE '%\"' || ?1 || '\"%'",
+                [ALBUM[0].title],
+                |row| Ok(Id::from_bytes(row.get(0)?)),
+            )?)
+        })
+        .unwrap();
+
+    // Move plays of subject_a in [1_500_001_500_000, 1_500_002_800_000) to rec_c.
+    at.library
+        .history()
+        .set_observation_recording(
+            WriteRequest {
+                method: "history.setRecording",
+                command: None,
+                client: None,
+            },
+            CorrectionTargets::Window {
+                endpoint,
+                from_ms: Some(1_500_001_500_000),
+                to_ms: Some(1_500_002_800_000),
+                source_item: Some(subject_a),
+            },
+            Some(rec_c),
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Unbind the newest play (at t=3000s) explicitly.
+    let keys = import_keys_oldest_first(&at, endpoint);
+    at.library
+        .history()
+        .set_observation_recording(
+            WriteRequest {
+                method: "history.setRecording",
+                command: None,
+                client: None,
+            },
+            CorrectionTargets::Observations(vec![(endpoint, keys[3].clone())]),
+            None,
+            None,
+            Some("not owned".to_owned()),
+        )
+        .unwrap();
+
+    let plays = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    // Newest first: t=3000 (unbound), t=2500 (track 1 untouched: rec_b),
+    // t=2000 (window override: rec_c), t=1000 (track 0 untouched: rec_a).
+    assert_eq!(
+        plays.iter().map(|play| play.recording).collect::<Vec<_>>(),
+        [None, Some(rec_b), Some(rec_c), Some(rec_a)]
+    );
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+    assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
+}
+
+#[test]
+fn invalid_recording_correction_inputs_are_refused() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let endpoint = at
+        .library
+        .history()
+        .service_account(account)
+        .unwrap()
+        .unwrap()
+        .endpoint;
+    scrobble_of(&at, account, 1_500_000_000, "Moss Arcade", ALBUM[0].title);
+    let keys = import_keys_oldest_first(&at, endpoint);
+    let rec_a = recording_of_track(&at, 0);
+    let app_b = at.tracks[1].0;
+    let req = || WriteRequest {
+        method: "history.setRecording",
+        command: None,
+        client: None,
+    };
+
+    // Empty observation list.
+    assert!(matches!(
+        at.library.history().set_observation_recording(
+            req(),
+            CorrectionTargets::Observations(Vec::new()),
+            Some(rec_a),
+            None,
+            None,
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // Appearance without recording.
+    assert!(matches!(
+        at.library.history().set_observation_recording(
+            req(),
+            CorrectionTargets::Observations(vec![(endpoint, keys[0].clone())]),
+            None,
+            Some(app_b),
+            None,
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // Appearance belonging to another recording.
+    assert!(matches!(
+        at.library.history().set_observation_recording(
+            req(),
+            CorrectionTargets::Observations(vec![(endpoint, keys[0].clone())]),
+            Some(rec_a),
+            Some(app_b),
+            None,
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // Window ending before it begins.
+    assert!(matches!(
+        at.library.history().set_observation_recording(
+            req(),
+            CorrectionTargets::Window {
+                endpoint,
+                from_ms: Some(2000),
+                to_ms: Some(1000),
+                source_item: None,
+            },
+            Some(rec_a),
+            None,
+            None,
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // Out-of-range window timestamps that cannot be exported as ISO-8601.
+    assert!(matches!(
+        at.library.history().set_observation_recording(
+            req(),
+            CorrectionTargets::Window {
+                endpoint,
+                from_ms: Some(i64::MAX),
+                to_ms: None,
+                source_item: None,
+            },
+            Some(rec_a),
+            None,
+            None,
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        at.library.history().set_observation_recording(
+            req(),
+            CorrectionTargets::Window {
+                endpoint,
+                from_ms: None,
+                to_ms: Some(i64::MIN),
+                source_item: None,
+            },
+            Some(rec_a),
+            None,
+            None,
+        ),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn recording_only_correction_on_a_listen_shows_and_exports_the_new_recording() {
+    let at = library();
+    let listen = at.listen(0x31, 0, T0 - 5 * MINUTE, 180_000);
+    at.send(&listen, PlayRule::CURRENT);
+
+    // Find the listen's observation endpoint and key.
+    let (endpoint, source_key): (Id, Vec<u8>) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT e.public_id, o.source_key FROM history_observation o
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 WHERE o.kind = 'listen'",
+                [],
+                |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+
+    let rec_b = recording_of_track(&at, 1);
+    at.library
+        .history()
+        .set_observation_recording(
+            WriteRequest {
+                method: "history.setRecording",
+                command: None,
+                client: None,
+            },
+            CorrectionTargets::Observations(vec![(endpoint, source_key)]),
+            Some(rec_b),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let plays = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert_eq!(plays.len(), 1);
+    assert_eq!(plays[0].recording, Some(rec_b));
+    assert_eq!(plays[0].title.as_deref(), Some(ALBUM[1].title));
+    assert_eq!(plays[0].album, None);
+
+    let out = crate::testing::Scratch::new();
+    at.library.history().export_record(out.path(), T0).unwrap();
+    let csv = std::fs::read_to_string(out.path().join("plays.csv")).unwrap();
+    assert!(csv.contains(ALBUM[1].title), "plays.csv was:\n{csv}");
+    assert!(!csv.contains(ALBUM[0].title), "plays.csv was:\n{csv}");
+}
+
+#[test]
+fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appearance() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let endpoint = at
+        .library
+        .history()
+        .service_account(account)
+        .unwrap()
+        .unwrap()
+        .endpoint;
+    scrobble_of(&at, account, 1_500_000_000, "Moss Arcade", ALBUM[0].title);
+    let keys = import_keys_oldest_first(&at, endpoint);
+
+    // Redirect recording 1 into recording 2; track 1's appearance still has
+    // recording_id = rec_1 while its recording's canonical_id is rec_2.
+    let rec_1 = recording_of_track(&at, 1);
+    let rec_2 = recording_of_track(&at, 2);
+    let app_1 = at.tracks[1].0;
+    let app_2 = at.tracks[2].0;
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.merge",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT a.id, 'recording', b.id, ?3
+                     FROM recording a, recording b
+                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                    (
+                        rec_1.as_bytes().as_slice(),
+                        rec_2.as_bytes().as_slice(),
+                        write.rev(),
+                    ),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Naming canonical rec_2 with app_1 (whose row belongs to merged rec_1)
+    // succeeds, and exporting includes now.appearance.
+    at.library
+        .history()
+        .set_observation_recording(
+            WriteRequest {
+                method: "history.setRecording",
+                command: None,
+                client: None,
+            },
+            CorrectionTargets::Observations(vec![(endpoint, keys[0].clone())]),
+            Some(rec_2),
+            Some(app_1),
+            None,
+        )
+        .unwrap();
+
+    let plays = at
+        .library
+        .history()
+        .recent_plays(at.listener, 10, None)
+        .unwrap();
+    assert_eq!(plays[0].recording, Some(rec_2));
+
+    // Also redirect app_1 -> app_2 and check export's now.appearance follows it.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.mergeApp",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT a.id, 'track', b.id, ?3
+                     FROM track_appearance a, track_appearance b
+                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                    (
+                        app_1.as_bytes().as_slice(),
+                        app_2.as_bytes().as_slice(),
+                        write.rev(),
+                    ),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let out = crate::testing::Scratch::new();
+    at.library.history().export_record(out.path(), T0).unwrap();
+    let jsonl = std::fs::read_to_string(out.path().join("observations.jsonl")).unwrap();
+    let corr_line = jsonl
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["kind"] == "correction")
+        .unwrap();
+    assert_eq!(
+        corr_line["correction"]["setRecording"]["now"]["recording"],
+        serde_json::Value::String(rec_2.to_string())
+    );
+    assert_eq!(
+        corr_line["correction"]["setRecording"]["now"]["appearance"],
+        serde_json::Value::String(app_2.to_string())
+    );
+}
+
+#[test]
+fn pending_delivery_is_withdrawn_when_its_listen_is_corrected_or_unbound() {
+    use crate::Settled;
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 - 5 * MINUTE;
+    let listen1 = at.listen(0x41, 0, start, 180_000);
+    let listen2 = at.listen(0x42, 0, start + 10_000, 180_000);
+    let listen3 = at.listen(0x43, 0, start + 20_000, 180_000);
+    at.send(&listen1, PlayRule::CURRENT);
+    at.send(&listen2, PlayRule::CURRENT);
+    at.send(&listen3, PlayRule::CURRENT);
+    let queued = at
+        .library
+        .history()
+        .plan_deliveries(account, start - MINUTE)
+        .unwrap();
+    assert_eq!(queued, 3);
+
+    // Put listen3 through one transient attempt (attempts == 1, back to pending).
+    let attempt = at
+        .library
+        .history()
+        .take_due_deliveries(account, start - MINUTE, 3)
+        .unwrap();
+    assert_eq!(attempt.len(), 3);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            attempt[2].delivery,
+            Settled::Later {
+                detail: "temporary error".to_owned(),
+                at_ms: at.clock.now_ms(),
+            },
+        )])
+        .unwrap();
+    // Reset listen1 and listen2 back to never-attempted pending for this check.
+    let (d0, d1) = (attempt[0].delivery, attempt[1].delivery);
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.reset",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "UPDATE history_delivery
+                     SET state = 'pending', attempts = 0, sent_by_server_id = NULL
+                     WHERE id IN (?1, ?2)",
+                    (d0, d1),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let listen_obs: Vec<(Id, Vec<u8>)> = at
+        .library
+        .read(|connection| {
+            let mut stmt = connection.prepare(
+                "SELECT e.public_id, o.source_key FROM history_observation o
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 WHERE o.kind = 'listen'
+                 ORDER BY o.id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+
+    // Unbind listen1, and move both listen2 (never attempted) and listen3
+    // (already attempted once) to track 1's recording.
+    let rec_b = recording_of_track(&at, 1);
+    at.library
+        .history()
+        .set_observation_recording(
+            WriteRequest {
+                method: "history.setRecording",
+                command: None,
+                client: None,
+            },
+            CorrectionTargets::Observations(vec![listen_obs[0].clone()]),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    for target in [&listen_obs[1], &listen_obs[2]] {
+        at.library
+            .history()
+            .set_observation_recording(
+                WriteRequest {
+                    method: "history.setRecording",
+                    command: None,
+                    client: None,
+                },
+                CorrectionTargets::Observations(vec![target.clone()]),
+                Some(rec_b),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    // Unbound listen1 and already-attempted listen3 are withdrawn; never-attempted
+    // listen2 refreshes to track 1's names and is taken to send.
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, start - MINUTE, 10)
+        .unwrap();
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(due[0].delivery, attempt[1].delivery);
+    assert_eq!(due[0].title, ALBUM[1].title);
+    assert_eq!(due[0].artist, "Moss Arcade");
+    let states: Vec<String> = at
+        .library
+        .read(|connection| {
+            let mut stmt = connection.prepare("SELECT state FROM history_delivery ORDER BY id")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(states, ["withdrawn", "sending", "withdrawn"]);
+    // Withdrawn listen3 is never re-planned.
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederive() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    // Two listens starting in the same second, for track 0 (listen A, earlier
+    // observation_id, and listen B, later observation_id).
+    let start_s = (T0 - 5 * MINUTE) / 1000;
+    let start_ms = start_s * 1000;
+    let listen_a = at.listen(0x51, 0, start_ms, 180_000);
+    let listen_b = at.listen(0x52, 0, start_ms + 200, 180_000);
+    at.send(&listen_a, PlayRule::CURRENT);
+    at.send(&listen_b, PlayRule::CURRENT);
+
+    let (obs_a, obs_b): (i64, i64) = at
+        .library
+        .read(|connection| {
+            let a: i64 = connection.query_row(
+                "SELECT o.id FROM history_observation o
+                 JOIN observation_listen l ON l.observation_id = o.id
+                 WHERE l.started_at_utc_ms = ?1",
+                [start_ms],
+                |row| row.get(0),
+            )?;
+            let b: i64 = connection.query_row(
+                "SELECT o.id FROM history_observation o
+                 JOIN observation_listen l ON l.observation_id = o.id
+                 WHERE l.started_at_utc_ms = ?1",
+                [start_ms + 200],
+                |row| row.get(0),
+            )?;
+            Ok((a, b))
+        })
+        .unwrap();
+    let endpoint_row: i64 = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT endpoint_id FROM service_account WHERE public_id = ?1",
+                [account.as_bytes().as_slice()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+
+    // First, an accepted delivery on listen B matches the imported scrobble so
+    // the import corroborates listen B's play.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.acceptedB",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO history_delivery
+                       (observation_id, endpoint_id, state, sent_timestamp_s, artist, title,
+                        accepted_artist, accepted_title, created_at_ms, updated_at_ms, rev)
+                     VALUES (?1, ?2, 'accepted', ?3, 'Moss Arcade', ?4, 'Moss Arcade', ?4, ?5, ?5, ?6)",
+                    rusqlite::params![
+                        obs_b,
+                        endpoint_row,
+                        start_s,
+                        ALBUM[0].title,
+                        write.now_ms(),
+                        write.rev(),
+                    ],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    scrobble_of(&at, account, start_s, "Moss Arcade", ALBUM[0].title);
+    assert_eq!(
+        at.library
+            .history()
+            .recent_plays(at.listener, 10, None)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Now an accepted delivery for listen A (earlier observation_id) settles at
+    // the same second, moving the echo's preferred owner from listen B to A.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.acceptedA",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO history_delivery
+                       (observation_id, endpoint_id, state, sent_timestamp_s, artist, title,
+                        accepted_artist, accepted_title, created_at_ms, updated_at_ms, rev)
+                     VALUES (?1, ?2, 'accepted', ?3, 'Moss Arcade', ?4, 'Moss Arcade', ?4, ?5, ?5, ?6)",
+                    rusqlite::params![
+                        obs_a,
+                        endpoint_row,
+                        start_s,
+                        ALBUM[0].title,
+                        write.now_ms(),
+                        write.rev(),
+                    ],
+                )?;
+                let delivery_id = write.connection().last_insert_rowid();
+                rederive_delivery(write, delivery_id)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Both listens must still have plays, matching a full rebuild.
+    assert_eq!(
+        at.library
+            .history()
+            .recent_plays(at.listener, 10, None)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+}
+
+#[test]
+fn migrating_a_saved_schema_1_library_preserves_rows_and_enables_recording_corrections() {
+    let scratch = crate::testing::Scratch::new();
+    let path = scratch.path().join("library.db");
+    {
+        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        crate::migrate::run(
+            &mut connection,
+            &crate::migrate::LIBRARY[..2],
+            &FixedClock::at(T0),
+        )
+        .unwrap();
+        connection
+            .execute_batch(include_str!("../../saved/library/0002.sql"))
+            .unwrap();
+    }
+    let clock = Arc::new(FixedClock::at(T0 + 60 * MINUTE));
+    let entropy = Arc::new(CountingEntropy::default());
+    let store = LibraryStore::open(&path, Id::from_bytes([0x01; 16]), clock, entropy).unwrap();
+
+    // Schema migrated cleanly, pre-existing exclude correction and rating kept.
+    let (version, excludes, ratings): (i64, i64, i64) = store
+        .read(|connection| {
+            Ok((
+                connection.query_row("SELECT max(version) FROM schema_migration", [], |row| {
+                    row.get(0)
+                })?,
+                connection.query_row(
+                    "SELECT count(*) FROM observation_correction WHERE verb = 'exclude'",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection
+                    .query_row("SELECT count(*) FROM listener_rating", [], |row| row.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(version, crate::migrate::LIBRARY.len() as i64);
+    assert_eq!((excludes, ratings), (1, 1));
+
+    // Derive the migrated plays, then move observation 1 to recording 2 and
+    // check rebuild agrees.
+    store
+        .history()
+        .rebuild_history(
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            false,
+            |_| String::new(),
+        )
+        .unwrap();
+    let endpoint = Id::from_bytes([0xb3; 16]);
+    let rec2 = Id::from_bytes([0x42; 16]);
+    store
+        .history()
+        .set_observation_recording(
+            WriteRequest {
+                method: "history.setRecording",
+                command: None,
+                client: None,
+            },
+            CorrectionTargets::Observations(vec![(endpoint, vec![0xd1; 8])]),
+            Some(rec2),
+            None,
+            None,
+        )
+        .unwrap();
+    let listener = Id::from_bytes([0xa1; 16]);
+    let plays = store.history().recent_plays(listener, 10, None).unwrap();
+    assert_eq!(plays.len(), 2);
+    // Observation 2 (newer) is excluded and on recording 1; observation 1 is
+    // moved to recording 2.
+    assert!(plays[0].excluded);
+    assert_eq!(plays[1].recording, Some(rec2));
+    let dry: i64 = store
+        .history()
+        .rebuild_history(
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            true,
+            |rebuilt| rebuilt.changed.to_string(),
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(dry, 0);
+}
+
+/// Both a local recovery and a move can deliver the second half first.
+fn continued_listens(at: &Library, start: i64, moved: bool) -> (ListenRecord, ListenRecord) {
+    let mut previous = at.listen(3, 1, start, 155_000);
+    previous.end_reason = if moved { "stopped" } else { "crash" }.to_owned();
+    let mut resumed = at.listen(4, 1, start + 4 * MINUTE, 200_000);
+    if moved {
+        resumed.played_on_server = Id::from_bytes([0xab; 16]);
+        at.library
+            .register_server(resumed.played_on_server, "Room", None)
+            .unwrap();
+    }
+    resumed.start_reason = "resume".to_owned();
+    resumed.continues = Some(previous.listen_id);
+    resumed.start_position_ms = 155_000;
+    (previous, resumed)
+}
+
+#[test]
+fn a_predecessor_arriving_late_does_not_schedule_its_play_again() {
+    for moved in [false, true] {
+        use crate::Settled;
+        let at = library();
+        let account = at
+            .library
+            .history()
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
+        let start = T0 + 10 * MINUTE;
+        let (previous, resumed) = continued_listens(&at, start, moved);
+        // The resumed listen arrives first, counts and is sent.
+        at.send(&resumed, PlayRule::CURRENT);
+        assert_eq!(
+            at.library
+                .history()
+                .plan_deliveries(account, start - MINUTE)
+                .unwrap(),
+            1
+        );
+        for due in at
+            .library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+        {
+            at.library
+                .history()
+                .settle_deliveries(vec![(
+                    due.delivery,
+                    Settled::Accepted {
+                        artist: due.artist.clone(),
+                        title: due.title.clone(),
+                    },
+                )])
+                .unwrap();
+        }
+        // Its predecessor arrives and leads the play from then on: the play was
+        // sent, and is not sent again.
+        at.send(&previous, PlayRule::CURRENT);
+        assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+        assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+        assert_eq!(
+            at.library
+                .history()
+                .plan_deliveries(account, start - MINUTE)
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn a_play_waiting_to_be_sent_when_its_predecessor_arrives_is_sent_once_from_it() {
+    for moved in [false, true] {
+        let at = library();
+        let account = at
+            .library
+            .history()
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
+        let start = T0 + 10 * MINUTE;
+        let (previous, resumed) = continued_listens(&at, start, moved);
+        at.send(&resumed, PlayRule::CURRENT);
+        assert_eq!(
+            at.library
+                .history()
+                .plan_deliveries(account, start - MINUTE)
+                .unwrap(),
+            1
+        );
+        // Not yet sent when the predecessor arrives: the waiting one is
+        // withdrawn at its turn, and the play goes once, at its true start.
+        at.send(&previous, PlayRule::CURRENT);
+        assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+        assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+        assert_eq!(
+            at.library
+                .history()
+                .plan_deliveries(account, start - MINUTE)
+                .unwrap(),
+            1
+        );
+        let due = at
+            .library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap();
+        assert_eq!(
+            due.iter().map(|d| d.timestamp_s).collect::<Vec<_>>(),
+            [start / 1000]
+        );
+        assert_eq!(
+            at.count("SELECT count(*) FROM history_delivery WHERE state = 'withdrawn'"),
+            1
+        );
+    }
+}
+
+#[test]
+fn an_echo_of_one_play_does_not_withdraw_another_play_of_the_same_track() {
+    use crate::Settled;
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    // Two plays of one track a second apart, as two players could make.
+    let first = at.listen(1, 0, start, 200_000);
+    let second = at.listen(2, 0, start + 1_000, 200_000);
+    at.send(&first, PlayRule::CURRENT);
+    at.send(&second, PlayRule::CURRENT);
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        2
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        2
+    );
+    // The first is sent and its echo comes back.
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 1)
+        .unwrap();
+    assert_eq!(due[0].timestamp_s, start / 1000);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Accepted {
+                artist: due[0].artist.clone(),
+                title: due[0].title.clone(),
+            },
+        )])
+        .unwrap();
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    // The echo is the first play's: the second is still sent.
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(
+        due.iter().map(|d| d.timestamp_s).collect::<Vec<_>>(),
+        [start / 1000 + 1]
+    );
+}
+
+#[test]
+fn after_a_restore_the_import_finds_the_plays_the_service_took_and_only_those() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    // Two plays of one track a second apart, and one of another track, all
+    // waiting to be sent when the backup was taken.
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    at.send(&at.listen(2, 0, start + 1_000, 200_000), PlayRule::CURRENT);
+    at.send(
+        &at.listen(3, 1, start + 10 * MINUTE, 250_000),
+        PlayRule::CURRENT,
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        3
+    );
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.restore",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                ritornel_history::delivery_store::hold_sending(write.connection(), start)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // The server the backup was taken from sent the first before it went;
+    // the import brings it back.
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    let counted = || at.count("SELECT count(*) FROM play_event WHERE counts = 1");
+    assert_eq!(
+        counted(),
+        4,
+        "until it is recognised, the echo is a play of its own"
+    );
+    assert!(at.library.history().release_hold(account).unwrap());
+    // It is the first play's echo now, and the first is not sent again.
+    assert_eq!(counted(), 3);
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("pending".to_owned(), 2)]
+    );
+    // The two the service did not take are sent, the near twin included.
+    let mut sent = Vec::new();
+    for _ in 0..2 {
+        sent.extend(
+            at.library
+                .history()
+                .take_due_deliveries(account, 0, 50)
+                .unwrap()
+                .into_iter()
+                .map(|due| due.timestamp_s),
+        );
+    }
+    assert_eq!(sent, [start / 1000 + 1, (start + 10 * MINUTE) / 1000]);
+    let incremental = at.library.history().derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    // Three plays waiting to be sent when the backup was taken.
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    at.send(
+        &at.listen(2, 1, start + 10 * MINUTE, 250_000),
+        PlayRule::CURRENT,
+    );
+    at.send(
+        &at.listen(3, 0, start + 20 * MINUTE, 200_000),
+        PlayRule::CURRENT,
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        3
+    );
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.restore",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                ritornel_history::delivery_store::hold_sending(write.connection(), start)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    // The server the backup was taken from sent the first, and Last.fm
+    // corrected its title as it took it.
+    scrobble_keyed(
+        &at,
+        account,
+        b"first",
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kite",
+    );
+    // Another player scrobbled another track in the second play's second.
+    scrobble_keyed(
+        &at,
+        account,
+        b"other",
+        (start + 10 * MINUTE) / 1000,
+        "Someone Else",
+        "Elsewhere",
+    );
+    // The third's second holds two near scrobbles: neither can be told to
+    // be its own.
+    for (key, title) in [(&b"third-a"[..], "Paper Kite"), (b"third-b", "Paper Kits")] {
+        scrobble_keyed(
+            &at,
+            account,
+            key,
+            (start + 20 * MINUTE) / 1000,
+            "Moss Arcade",
+            title,
+        );
+    }
+    assert!(at.library.history().release_hold(account).unwrap());
+    // The first is its echo's, and is not sent again; the others are sent.
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("pending".to_owned(), 2)]
+    );
+    let sent: Vec<i64> = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap()
+        .into_iter()
+        .map(|due| due.timestamp_s)
+        .collect();
+    assert_eq!(
+        sent,
+        [(start + 10 * MINUTE) / 1000, (start + 20 * MINUTE) / 1000]
+    );
+    let played = |key: &[u8]| {
+        at.library
+            .read({
+                let key = key.to_vec();
+                move |connection| {
+                    Ok(connection.query_row(
+                        "SELECT count(*) FROM play_event_observation x
+                         JOIN history_observation o ON o.id = x.observation_id
+                         JOIN play_event_observation y ON y.play_event_id = x.play_event_id
+                         JOIN history_observation l ON l.id = y.observation_id
+                         WHERE o.source_key = ?1 AND l.kind = 'listen'",
+                        [key],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                }
+            })
+            .unwrap()
+    };
+    assert_eq!(played(b"first"), 1, "the echo joins its play");
+
+    // A listen that reaches the hub after the import, as from a satellite,
+    // whose scrobble Last.fm took with its artist corrected, is its echo's
+    // too, and is never sent.
+    let late = start + 5 * MINUTE;
+    scrobble_keyed(
+        &at,
+        account,
+        b"late",
+        late / 1000,
+        "Moss Arcades",
+        "Lanternfish",
+    );
+    at.send(&at.listen(4, 1, late, 250_000), PlayRule::CURRENT);
+    assert_eq!(played(b"late"), 1, "the late listen joins its echo");
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 0);
+    let incremental = at.library.history().derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn a_play_joined_by_a_late_middle_listen_is_not_sent_again_from_its_first() {
+    use crate::Settled;
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    // One hearing in three parts, each after a crash, the first and the
+    // last long enough to count alone: the last arrives first and is sent,
+    // then the first, and the middle one last.
+    let mut first = at.listen(3, 1, start, 160_000);
+    first.end_reason = "crash".to_owned();
+    let mut middle = at.listen(4, 1, start + 4 * MINUTE, 20_000);
+    middle.end_reason = "crash".to_owned();
+    middle.continues = Some(first.listen_id);
+    middle.start_position_ms = 160_000;
+    let mut last = at.listen(5, 1, start + 6 * MINUTE, 160_000);
+    last.continues = Some(middle.listen_id);
+    last.start_position_ms = 140_000;
+    at.send(&last, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        1
+    );
+    for due in at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap()
+    {
+        at.library
+            .history()
+            .settle_deliveries(vec![(
+                due.delivery,
+                Settled::Accepted {
+                    artist: due.artist.clone(),
+                    title: due.title.clone(),
+                },
+            )])
+            .unwrap();
+    }
+    at.send(&first, PlayRule::CURRENT);
+    // Not yet one play with the last: the first part is planned alone.
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        1
+    );
+    at.send(&middle, PlayRule::CURRENT);
+    // Whatever was planned for the first part before the three were one
+    // play is not sent: the play went from its last part.
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert!(due.is_empty(), "{due:?}");
+}
+
+#[test]
+fn a_full_read_never_sets_aside_an_echo_that_joined_a_listens_play() {
+    use crate::Settled;
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    at.library
+        .history()
+        .plan_deliveries(account, start - MINUTE)
+        .unwrap();
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Accepted {
+                artist: "Moss Arcade".to_owned(),
+                title: "Paper Kites".to_owned(),
+            },
+        )])
+        .unwrap();
+    // The echo joins the listen's play. A full read that holds the same
+    // scrobble under another key finds the echo gone, with a record of the
+    // same track and time held: it is still not set aside, as the play it
+    // is in is the listen's.
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    let held = ritornel_source::Batch {
+        records: vec![ritornel_source::ImportRecord {
+            source_key: b"again".to_vec(),
+            played_at_ms: start,
+            track: ritornel_source::TrackText {
+                artist: "Moss Arcade".to_owned(),
+                album: Some("Tin Weather".to_owned()),
+                title: "Paper Kites".to_owned(),
+            },
+            ids: ritornel_source::Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        }],
+        span: ritornel_source::Span {
+            from_ms: start,
+            to_ms: start + 1000,
+        },
+        cursor: "{}".to_owned(),
+    };
+    let outcome = at
+        .library
+        .history()
+        .ingest(Observations::Imports {
+            account,
+            batch: &held,
+            full: true,
+        })
+        .unwrap();
+    let IngestOutcome::Imports(stored) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!((stored.new, stored.gone, stored.set_aside), (1, 1, 0));
+    let excluded: i64 = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM play_event WHERE excluded = 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(excluded, 0);
+}
+
+#[test]
+fn an_outside_reader_joins_an_echo_under_corrected_names_to_its_play_from_the_export_alone() {
+    use crate::Settled;
+    use serde_json::Value;
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        1
+    );
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    // Last.fm took it under another title, and the import brings it back so.
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Accepted {
+                artist: "Moss Arcade".to_owned(),
+                title: "Paper Kites (Live)".to_owned(),
+            },
+        )])
+        .unwrap();
+    scrobble_of(
+        &at,
+        account,
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kites (Live)",
+    );
+    // The same scrobble again at Last.fm, as a repeat there makes: a play
+    // of its own, as only one import echoes a listen.
+    let repeat = ritornel_source::Batch {
+        records: vec![ritornel_source::ImportRecord {
+            source_key: b"repeat".to_vec(),
+            played_at_ms: start,
+            track: ritornel_source::TrackText {
+                artist: "Moss Arcade".to_owned(),
+                album: Some("Tin Weather".to_owned()),
+                title: "Paper Kites (Live)".to_owned(),
+            },
+            ids: ritornel_source::Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        }],
+        span: ritornel_source::Span {
+            from_ms: start,
+            to_ms: start + 1000,
+        },
+        cursor: "{}".to_owned(),
+    };
+    at.library
+        .history()
+        .ingest(Observations::Imports {
+            account,
+            batch: &repeat,
+            full: false,
+        })
+        .unwrap();
+
+    let scratch = crate::testing::Scratch::new();
+    let exported = at
+        .library
+        .history()
+        .export_record(scratch.path(), T0 + 99 * MINUTE)
+        .unwrap();
+    assert_eq!(exported.deliveries, 1);
+
+    // From here on, only what is in the folder, read as a program that
+    // knows nothing of Ritornel would: an import is the echo of the
+    // delivery to its own endpoint that may have arrived, sent at its
+    // second, naming its track as sent or as the service took it.
+    let observations = reading_an_export::lines(&scratch.path().join("observations.jsonl"));
+    let deliveries = reading_an_export::lines(&scratch.path().join("deliveries.jsonl"));
+    // The imports in the order of the file: of two that echo one listen,
+    // the first joins its play.
+    let imports: Vec<&Value> = observations
+        .iter()
+        .filter(|line| line["kind"] == "import")
+        .collect();
+    assert_eq!(imports.len(), 2);
+    let import = imports[0];
+    let names = |artist: &Value, title: &Value| {
+        (
+            artist.as_str().unwrap_or_default().to_lowercase(),
+            title.as_str().unwrap_or_default().to_lowercase(),
+        )
+    };
+    let theirs = names(&import["import"]["artist"], &import["import"]["title"]);
+    let echoed: Vec<&Value> = deliveries
+        .iter()
+        .filter(|delivery| {
+            delivery["destination"] == import["endpoint"]
+                && ["sending", "accepted", "unknown"].contains(&delivery["state"].as_str().unwrap())
+                && delivery["sentTimestamp"] == import["import"]["playedAt"]
+                && (names(&delivery["sent"]["artist"], &delivery["sent"]["title"]) == theirs
+                    || names(
+                        &delivery["accepted"]["artist"],
+                        &delivery["accepted"]["title"],
+                    ) == theirs)
+        })
+        .collect();
+    assert_eq!(echoed.len(), 1);
+    // Only the names Last.fm took say so: the names sent do not.
+    assert_ne!(
+        names(&echoed[0]["sent"]["artist"], &echoed[0]["sent"]["title"]),
+        theirs
+    );
+    let listen = &echoed[0]["observation"];
+    assert!(observations.iter().any(|line| line["kind"] == "listen"
+        && line["endpoint"] == listen["endpoint"]
+        && line["sourceKey"] == listen["sourceKey"]));
+
+    // What the reader derived is what the table says: the listen's play,
+    // with the first import beside it, and the repeat as a play of its own.
+    let plays = reading_an_export::table(&scratch.path().join("plays.csv"));
+    assert_eq!(plays.len(), 2, "{plays:?}");
+    let of = |source_key: &Value| {
+        plays
+            .iter()
+            .find(|play| play["source_key"] == source_key.as_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        of(&listen["sourceKey"])["corroborated_by"],
+        format!(
+            "{}:{}",
+            import["endpoint"].as_str().unwrap(),
+            import["sourceKey"].as_str().unwrap()
+        )
+    );
+    assert_eq!(of(&imports[1]["sourceKey"])["corroborated_by"], "");
+}
+
+fn scrobble_keyed(
+    at: &Library,
+    account: Id,
+    source_key: &[u8],
+    at_s: i64,
+    artist: &str,
+    title: &str,
+) {
+    let batch = ritornel_source::Batch {
+        records: vec![ritornel_source::ImportRecord {
+            source_key: source_key.to_vec(),
+            played_at_ms: at_s * 1000,
+            track: ritornel_source::TrackText {
+                artist: artist.to_owned(),
+                album: Some("Tin Weather".to_owned()),
+                title: title.to_owned(),
+            },
+            ids: ritornel_source::Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        }],
+        span: ritornel_source::Span {
+            from_ms: at_s * 1000,
+            to_ms: at_s * 1000 + 1000,
+        },
+        cursor: "{}".to_owned(),
+    };
+    at.library
+        .history()
+        .ingest(Observations::Imports {
+            account,
+            batch: &batch,
+            full: false,
+        })
+        .unwrap();
+}
+
+fn seed_metadata_claims(at: &Library) {
+    use ritornel_domain::extract::{Claim, EXTRACTOR_VERSION, Scope, Source};
+
+    let tracks: Vec<(Id, &'static str)> = at
+        .tracks
+        .iter()
+        .zip(ALBUM.iter())
+        .map(|((_, source_item, _), track)| (*source_item, track.title))
+        .collect();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.claims",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let c = write.connection();
+                for (source_item, title) in &tracks {
+                    let rev_id: i64 = c.query_row(
+                        "SELECT current_revision_id FROM source_item WHERE public_id = ?1",
+                        [source_item.as_bytes().as_slice()],
+                        |row| row.get(0),
+                    )?;
+                    let claims = vec![
+                        Claim {
+                            identifier: false,
+                            scope: Scope::Recording,
+                            name: "artist".to_owned(),
+                            value: "Moss Arcade".to_owned(),
+                            ordinal: 0,
+                            source: Source::FileTags,
+                        },
+                        Claim {
+                            identifier: false,
+                            scope: Scope::Recording,
+                            name: "title".to_owned(),
+                            value: (*title).to_owned(),
+                            ordinal: 0,
+                            source: Source::FileTags,
+                        },
+                        Claim {
+                            identifier: false,
+                            scope: Scope::Release,
+                            name: "album".to_owned(),
+                            value: "Tin Weather".to_owned(),
+                            ordinal: 0,
+                            source: Source::FileTags,
+                        },
+                    ];
+                    c.execute(
+                        "INSERT INTO source_item_facts
+                           (revision_id, extractor_version, claims_json, has_mbid,
+                            has_original_date_year, rev)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4)
+                         ON CONFLICT(revision_id) DO UPDATE SET
+                           extractor_version = excluded.extractor_version,
+                           claims_json = excluded.claims_json,
+                           rev = excluded.rev",
+                        (
+                            rev_id,
+                            EXTRACTOR_VERSION,
+                            serde_json::to_string(&claims)?,
+                            write.rev(),
+                        ),
+                    )?;
+                }
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn metadata_edit_refreshes_never_attempted_delivery_but_withdraws_attempted_delivery() {
+    use crate::Settled;
+    use ritornel_domain::library::Kind;
+
+    let at = library();
+    seed_metadata_claims(&at);
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    let first = at.listen(0x61, 0, start, 200_000);
+    let second = at.listen(0x62, 0, start + 5_000, 200_000);
+    at.send(&first, PlayRule::CURRENT);
+    at.send(&second, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        2
+    );
+
+    // Attempt only the first play and return it to pending via transient failure;
+    // the second remains pending with attempts == 0.
+    let attempted = at
+        .library
+        .history()
+        .take_due_deliveries(account, start - MINUTE, 1)
+        .unwrap();
+    assert_eq!(attempted.len(), 1);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            attempted[0].delivery,
+            Settled::Later {
+                detail: "service busy".to_owned(),
+                at_ms: at.clock.now_ms(),
+            },
+        )])
+        .unwrap();
+
+    // Edit both the track appearance title and the release album.
+    let appearance = at.tracks[0].0;
+    let rel: Id = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT rel.public_id FROM track_appearance ta
+                 JOIN release rel ON rel.id = ta.release_id
+                 WHERE ta.public_id = ?1",
+                [appearance.as_bytes().as_slice()],
+                |row| Ok(Id::from_bytes(row.get(0)?)),
+            )?)
+        })
+        .unwrap();
+    at.library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            },
+            Kind::TrackAppearance,
+            appearance,
+            "title",
+            "Paper Kites (Edited)",
+        )
+        .unwrap();
+    at.library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            },
+            Kind::Release,
+            rel,
+            "album",
+            "Tin Weather (Deluxe)",
+        )
+        .unwrap();
+
+    // The already-attempted delivery is withdrawn (prior attempt may have
+    // reached Last.fm); the never-attempted delivery refreshes in place and
+    // is sent under the edited names.
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, start - MINUTE, 10)
+        .unwrap();
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(due[0].timestamp_s, (start + 5_000) / 1000);
+    assert_eq!(due[0].title, "Paper Kites (Edited)");
+    assert_eq!(due[0].album.as_deref(), Some("Tin Weather (Deluxe)"));
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("sending".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+    );
+    // Withdrawn play is never re-planned.
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        0
+    );
+
+    // Settling the refreshed delivery and importing its echo joins cleanly.
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Accepted {
+                artist: due[0].artist.clone(),
+                title: due[0].title.clone(),
+            },
+        )])
+        .unwrap();
+    scrobble_of(
+        &at,
+        account,
+        due[0].timestamp_s,
+        "Moss Arcade",
+        "Paper Kites (Edited)",
+    );
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        2
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    let dry = at.rebuild(PlayRule::CURRENT, true);
+    assert_eq!(dry.changed, 0);
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn restore_reconciliation_covers_unplanned_listens_outbox_arrivals_interrupted_sends_and_plan_while_held()
+ {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+
+    // Listen E was mid-send (`sending`) when the backup was taken.
+    let listen_e = at.listen(0x75, 0, start, 200_000);
+    at.send(&listen_e, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        1
+    );
+    let in_flight = at
+        .library
+        .history()
+        .take_due_deliveries(account, start - MINUTE, 1)
+        .unwrap();
+    assert_eq!(in_flight.len(), 1);
+
+    // Listens A, B, D are already in library.db BEFORE the backup, unplanned
+    // (zero pending `history_delivery` rows at backup time).
+    let listen_a = at.listen(0x71, 0, start + 10_000, 200_000);
+    let listen_b = at.listen(0x72, 1, start + 20_000, 250_000);
+    let listen_d = at.listen(0x74, 1, start + 40_000, 250_000);
+    at.send(&listen_a, PlayRule::CURRENT);
+    at.send(&listen_b, PlayRule::CURRENT);
+    at.send(&listen_d, PlayRule::CURRENT);
+
+    // Simulate backup hold creation: succeeds even with zero pending rows.
+    let backup_at = at.clock.now_ms();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.backup",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                assert!(ritornel_history::delivery_store::hold_sending(
+                    write.connection(),
+                    backup_at
+                )?);
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Startup on the restored library abandons in-flight sends and stamps holds.
+    assert_eq!(at.library.history().abandon_sending().unwrap(), 1);
+    assert!(
+        at.library
+            .history()
+            .opened_restored(Some(account))
+            .unwrap()
+            .is_some()
+    );
+
+    // Listen C arrives from a local staged listen or satellite outbox while
+    // the hold is active (before `release_hold`).
+    let listen_c = at.listen(0x73, 0, start + 30_000, 200_000);
+    at.send(&listen_c, PlayRule::CURRENT);
+
+    // While held, nothing may be taken to send.
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, start - MINUTE, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Last.fm import returns A, B, C, and interrupted E (but NOT D).
+    scrobble_keyed(
+        &at,
+        account,
+        b"imp-e",
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"imp-a",
+        (start + 10_000) / 1000,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"imp-b",
+        (start + 20_000) / 1000,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"imp-c",
+        (start + 30_000) / 1000,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+
+    // If the scrobbler calls `plan_deliveries` after an import batch commits
+    // while the hold is still active, plays must stay pending (NOT withdrawn
+    // as `ALREADY_SCROBBLED`) so `release_hold` reconciles them as accepted.
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        4
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, start - MINUTE, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Releasing the hold reconciles A, B, C to `accepted`; E's echo already
+    // joined via `unknown`; D stays pending to be sent.
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        5
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .lost_scrobbles(0, Some("someone"), true)
+            .unwrap(),
+        crate::LostScrobbles::default()
+    );
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, start - MINUTE, 50)
+        .unwrap();
+    assert_eq!(
+        due.iter().map(|d| d.timestamp_s).collect::<Vec<_>>(),
+        [(start + 40_000) / 1000]
+    );
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [
+            ("accepted".to_owned(), 3),
+            ("sending".to_owned(), 1),
+            ("unknown".to_owned(), 1),
+        ]
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn restore_reconciliation_matches_unplanned_without_prior_plan_and_edited_never_attempted_pending()
+{
+    use ritornel_domain::library::Kind;
+
+    let at = library();
+    seed_metadata_claims(&at);
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+
+    // Listen 1: planned pending (`attempts == 0`), then title edited before backup.
+    let listen1 = at.listen(0x81, 0, start, 200_000);
+    at.send(&listen1, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        1
+    );
+    at.library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            },
+            Kind::TrackAppearance,
+            at.tracks[0].0,
+            "title",
+            "Paper Kites (Edited)",
+        )
+        .unwrap();
+
+    // Listen 2: unplanned listen (never planned before `release_hold`).
+    let listen2 = at.listen(0x82, 1, start + 10_000, 250_000);
+    at.send(&listen2, PlayRule::CURRENT);
+
+    let backup_at = at.clock.now_ms();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.backup",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Pre-restore server refreshed Listen 1 to "Paper Kites (Edited)" and sent
+    // both Listen 1 and Listen 2 before the restore.
+    scrobble_keyed(
+        &at,
+        account,
+        b"imp-1",
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kites (Edited)",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"imp-2",
+        (start + 10_000) / 1000,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+
+    // Without calling `plan_deliveries` first, `release_hold` reconciles both.
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        2
+    );
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 2)]
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        0
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, start - MINUTE, 50)
+            .unwrap()
+            .is_empty()
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
+    use crate::Settled;
+
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start_s = (T0 + 10 * MINUTE) / 1000;
+    let start = start_s * 1000;
+
+    // Part 1: Two distinct listens in the exact same second, both sent and
+    // settled (one with an asymmetric service-corrected title), plus a third
+    // pair in the next second where one is `unknown` after an interrupted send.
+    let listen_a = at.listen(0x91, 0, start, 200_000);
+    let listen_b = at.listen(0x92, 0, start + 250, 200_000);
+    let listen_c = at.listen(0x93, 0, start + 5_000, 200_000);
+    let listen_d = at.listen(0x94, 0, start + 5_300, 200_000);
+    at.send(&listen_a, PlayRule::CURRENT);
+    at.send(&listen_b, PlayRule::CURRENT);
+    at.send(&listen_c, PlayRule::CURRENT);
+    at.send(&listen_d, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        4
+    );
+
+    // Same-second plays go out in separate batches.
+    let batch1 = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(batch1.len(), 2);
+    at.library
+        .history()
+        .settle_deliveries(vec![
+            (
+                batch1[0].delivery,
+                Settled::Accepted {
+                    artist: "Moss Arcade".to_owned(),
+                    title: "Paper Kites".to_owned(),
+                },
+            ),
+            (batch1[1].delivery, Settled::Unknown("timed out".to_owned())),
+        ])
+        .unwrap();
+    let batch2 = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(batch2.len(), 2);
+    at.library
+        .history()
+        .settle_deliveries(vec![
+            (
+                batch2[0].delivery,
+                Settled::Accepted {
+                    artist: "Moss Arcade".to_owned(),
+                    title: "Paper Kites (Remastered)".to_owned(),
+                },
+            ),
+            (
+                batch2[1].delivery,
+                Settled::Accepted {
+                    artist: "Moss Arcade".to_owned(),
+                    title: "Paper Kites".to_owned(),
+                },
+            ),
+        ])
+        .unwrap();
+
+    // All four echoes return from Last.fm (asymmetric corrected title arrives
+    // second on `start_s`, forcing augmenting-path pairing).
+    scrobble_keyed(&at, account, b"eq-1", start_s, "Moss Arcade", "Paper Kites");
+    scrobble_keyed(
+        &at,
+        account,
+        b"eq-2",
+        start_s,
+        "Moss Arcade",
+        "Paper Kites (Remastered)",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"eq-3",
+        start_s + 5,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"eq-4",
+        start_s + 5,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+
+    // Exactly 4 plays total, all 4 imports counted as echoes, and the `unknown`
+    // delivery is cleared from `lost_scrobbles`.
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        4
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .import_report(account, 10)
+            .unwrap()
+            .echoes,
+        4
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .lost_scrobbles(0, Some("someone"), true)
+            .unwrap(),
+        crate::LostScrobbles::default()
+    );
+
+    // Part 2: Restore reconciliation of two equal-second listens where Last.fm
+    // accepted both after the backup.
+    let restore_s = start_s + 20;
+    let listen_e = at.listen(0x95, 1, restore_s * 1000, 250_000);
+    let listen_f = at.listen(0x96, 1, restore_s * 1000 + 400, 250_000);
+    at.send(&listen_e, PlayRule::CURRENT);
+    at.send(&listen_f, PlayRule::CURRENT);
+    let backup_at = at.clock.now_ms();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.backup",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    scrobble_keyed(
+        &at,
+        account,
+        b"eq-5",
+        restore_s,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"eq-6",
+        restore_s,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    assert!(at.library.history().release_hold(account).unwrap());
+
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        6
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .import_report(account, 10)
+            .unwrap()
+            .echoes,
+        6
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    let dry = at.rebuild(PlayRule::CURRENT, true);
+    assert_eq!(dry.changed, 0);
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn restore_holds_are_isolated_per_account_and_expand_legacy_global_hold() {
+    let at = library();
+    let first = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "first", None)
+        .unwrap();
+    let second = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "second", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    let listen1 = at.listen(0xa1, 0, start, 200_000);
+    let listen2 = at.listen(0xa2, 1, start + 10_000, 250_000);
+    at.send(&listen1, PlayRule::CURRENT);
+    at.send(&listen2, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(first, start - MINUTE)
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(second, start - MINUTE)
+            .unwrap(),
+        2
+    );
+
+    // Seed a legacy global hold row from an older backup.
+    let backup_at = at.clock.now_ms();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.legacy_hold",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO library_setting (key, value_json, rev)
+                     VALUES ('scrobbling.held_until_import', json_object('takenAtMs', ?1), ?2)",
+                    (backup_at, write.rev()),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    assert!(
+        at.library
+            .history()
+            .held_for_import(first)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        at.library
+            .history()
+            .held_for_import(second)
+            .unwrap()
+            .is_some()
+    );
+
+    // Opening the restored library expands the legacy key into per-account holds.
+    let opened = at
+        .library
+        .history()
+        .opened_restored(Some(first))
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.taken_at_ms, backup_at);
+    assert!(opened.since_ms.is_some());
+    assert_eq!(
+        at.count("SELECT count(*) FROM library_setting WHERE key = 'scrobbling.held_until_import'"),
+        0
+    );
+
+    // Both accounts are held back initially.
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(first, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(second, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Account 1 imports listen1 and releases its hold: only Account 1 unlocks.
+    scrobble_keyed(
+        &at,
+        first,
+        b"first-1",
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    assert!(at.library.history().release_hold(first).unwrap());
+    assert_eq!(at.library.history().held_for_import(first).unwrap(), None);
+    assert!(
+        at.library
+            .history()
+            .held_for_import(second)
+            .unwrap()
+            .is_some()
+    );
+
+    // Account 1 now sends its remaining unsent play (listen2), while Account 2
+    // remains held and sends nothing.
+    let due_first = at
+        .library
+        .history()
+        .take_due_deliveries(first, 0, 50)
+        .unwrap();
+    assert_eq!(
+        due_first.iter().map(|d| d.timestamp_s).collect::<Vec<_>>(),
+        [(start + 10_000) / 1000]
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(second, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Account 2 imports listen2 and releases its hold: listen2 reconciles and
+    // only listen1 remains to send for Account 2.
+    scrobble_keyed(
+        &at,
+        second,
+        b"second-2",
+        (start + 10_000) / 1000,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    assert!(at.library.history().release_hold(second).unwrap());
+    assert_eq!(at.library.history().held_for_import(second).unwrap(), None);
+    let due_second = at
+        .library
+        .history()
+        .take_due_deliveries(second, 0, 50)
+        .unwrap();
+    assert_eq!(
+        due_second.iter().map(|d| d.timestamp_s).collect::<Vec<_>>(),
+        [start / 1000]
+    );
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        2
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reboot() {
+    let at = library();
+    let servers =
+        ServerStore::open_in_memory(at.clock.clone(), Arc::new(CountingEntropy::default()))
+            .unwrap();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start_s = (T0 + 10 * MINUTE) / 1000;
+    let start = start_s * 1000;
+    let open_id = Id::from_bytes([0xb1; 16]);
+    let outbox_id = Id::from_bytes([0xb2; 16]);
+    let (app0, item0, asset0) = at.tracks[0];
+    let (app1, item1, asset1) = at.tracks[1];
+    let (listener, server) = (at.listener, at.server.server_id);
+    let old_boot = Id::from_bytes([0xb0; 16]);
+    let new_boot = Id::from_bytes([0xb9; 16]);
+
+    // Backup snapshot: one listen still open in `listen_staging` (heard long
+    // enough to count), one finished listen sitting in `outbox`, and zero
+    // rows in `library.db` (`history_observation` / `history_delivery`).
+    servers
+        .transact(move |tx, _, _| {
+            tx.execute(
+                "INSERT INTO observation_outbox (
+                   listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_no, started_at_ms, zone_name, started_mono_ms,
+                   boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
+                   track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
+                   context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                   checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
+                   ended_mono_ms)
+                 VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
+                   1000, ?8, 'user_pick', NULL, 0, ?9, 180000, '[[0,180000]]', 180000,
+                   'album', 0, 180000, ?10, NULL, NULL, NULL, NULL, NULL)",
+                rusqlite::params![
+                    open_id.as_bytes(),
+                    listener.as_bytes(),
+                    server.as_bytes(),
+                    app0.as_bytes(),
+                    asset0.as_bytes(),
+                    item0.as_bytes(),
+                    start,
+                    old_boot.as_bytes(),
+                    ALBUM[0].length_ms,
+                    start + 180_000,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO observation_outbox (
+                   listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_no, started_at_ms, zone_name, started_mono_ms,
+                   boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
+                   track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
+                   context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                   checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
+                   ended_mono_ms, next_attempt_at_ms, queued_at_ms)
+                 VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
+                   20000, ?8, 'user_pick', NULL, 0, ?9, 200000, '[[0,200000]]', 200000,
+                   'album', 0, 200000, ?10, NULL, 200000, 'finished', ?10, NULL, ?10, ?10)",
+                rusqlite::params![
+                    outbox_id.as_bytes(),
+                    listener.as_bytes(),
+                    server.as_bytes(),
+                    app1.as_bytes(),
+                    asset1.as_bytes(),
+                    item1.as_bytes(),
+                    start + 20_000,
+                    old_boot.as_bytes(),
+                    ALBUM[1].length_ms,
+                    start + 220_000,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Backup creates per-account hold even with zero library observations.
+    let backup_at = start + 230_000;
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.backup",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                assert!(ritornel_history::delivery_store::hold_sending(
+                    write.connection(),
+                    backup_at
+                )?);
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Restore after a reboot (`new_boot != old_boot`) with a +3s sender wall
+    // clock skew (within `SKEW_TOLERANCE_MS`): close crashed listens and drain
+    // outbox before Last.fm import runs. Both listens land as `server_wall`,
+    // with `open_id` shifted 3 seconds off Last.fm's original `hub_age` second.
+    let restored_at = start + 300_000;
+    at.clock.set(restored_at);
+    assert!(
+        at.library
+            .history()
+            .opened_restored(Some(account))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(servers.close_crashed_listens().unwrap(), [open_id]);
+    let delivered = crate::playback::deliver_listens(
+        &servers,
+        &at.library,
+        &*at.clock,
+        &|| SendStamps {
+            sent_at_ms: restored_at + 3_000,
+            sent_mono_ms: 5_000,
+            sent_boot: new_boot,
+        },
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(delivered.delivered.len(), 2);
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE clock_basis = 'server_wall'"),
+        2
+    );
+
+    // Pre-restore server (still on `old_boot`, dated by `hub_age`) had
+    // scrobbled `open_id` at `start_s - 3` (3 seconds earlier than the skewed
+    // wall clock) and `outbox_id` at `start_s + 20`. `release_hold` reconciles
+    // both `server_wall` plays within their `time_precision_ms` window instead
+    // of leaving duplicates.
+    scrobble_keyed(
+        &at,
+        account,
+        b"rb-1",
+        start_s - 3,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"rb-2",
+        start_s + 20,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        2
+    );
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 2)]
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    let dry = at.rebuild(PlayRule::CURRENT, true);
+    assert_eq!(dry.changed, 0);
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn attempted_pending_delivery_is_still_sent_when_only_duration_changes() {
+    use crate::Settled;
+
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    let listen = at.listen(0xc1, 0, start, 200_000);
+    at.send(&listen, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        1
+    );
+    let first_try = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 10)
+        .unwrap();
+    assert_eq!(first_try.len(), 1);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            first_try[0].delivery,
+            Settled::Later {
+                detail: "daily limit".to_owned(),
+                at_ms: at.clock.now_ms(),
+            },
+        )])
+        .unwrap();
+
+    // Simulate a duration-only change on the derived play while track names
+    // stay identical: the retried delivery must still be sent, not withdrawn.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.duration",
+                command: None,
+                client: None,
+            },
+            |write| {
+                write.connection().execute(
+                    "UPDATE play_event SET track_duration_ms = track_duration_ms + 1000",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let retry = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 10)
+        .unwrap();
+    assert_eq!(retry.len(), 1, "{retry:?}");
+    assert_eq!(retry[0].delivery, first_try[0].delivery);
+}
+
+#[test]
+fn restore_matching_maximizes_equal_second_pairs_when_one_pending_delivery_was_edited() {
+    use ritornel_domain::library::Kind;
+
+    let at = library();
+    seed_metadata_claims(&at);
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start_s = (T0 + 10 * MINUTE) / 1000;
+    let start = start_s * 1000;
+
+    // Two pending deliveries at the exact same second:
+    // D1 queued as "Paper Kites" (track 0), then track 0's title is edited to
+    // "Lanternfish"; D2 queued as "Lanternfish" (track 1).
+    let d1_listen = at.listen(0xc2, 0, start, 200_000);
+    let d2_listen = at.listen(0xc3, 1, start + 200, 250_000);
+    at.send(&d1_listen, PlayRule::CURRENT);
+    at.send(&d2_listen, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        2
+    );
+    at.library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            },
+            Kind::TrackAppearance,
+            at.tracks[0].0,
+            "title",
+            "Lanternfish",
+        )
+        .unwrap();
+
+    let backup_at = at.clock.now_ms();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.backup",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Last.fm returns both "Paper Kites" (D1 sent before edit) and
+    // "Lanternfish" (D2). Unified matching must pair D1 -> "Paper Kites" and
+    // D2 -> "Lanternfish" so neither is resent or duplicated.
+    scrobble_keyed(
+        &at,
+        account,
+        b"max-1",
+        start_s,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"max-2",
+        start_s,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        2
+    );
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 2)]
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    let dry = at.rebuild(PlayRule::CURRENT, true);
+    assert_eq!(dry.changed, 0);
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn satellite_listen_arriving_after_release_hold_reconciles_without_duplicates() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start_s = (T0 + 10 * MINUTE) / 1000;
+    let start = start_s * 1000;
+
+    // Backup taken while offline satellite holds listens in its outbox.
+    let backup_at = start + 60_000;
+    at.clock.set(backup_at);
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.backup",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                assert!(ritornel_history::delivery_store::hold_sending(
+                    write.connection(),
+                    backup_at
+                )?);
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Hub starts, syncs from Last.fm, and releases its hold BEFORE the
+    // satellite reconnects. Last.fm already has two scrobbles that the
+    // pre-restore hub sent from that satellite.
+    let reconciled_at = start + 120_000;
+    at.clock.set(reconciled_at);
+    assert!(
+        at.library
+            .history()
+            .opened_restored(Some(account))
+            .unwrap()
+            .is_some()
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"sat-1",
+        start_s,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    scrobble_keyed(
+        &at,
+        account,
+        b"sat-2",
+        start_s + 20,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert_eq!(at.library.history().held_for_import(account).unwrap(), None);
+
+    // Satellite reconnects later and delivers:
+    // 1. `sat_exact` (hub_age, exact second match with `sat-1`)
+    // 2. `sat_skewed` (rebooted satellite -> server_wall +3s skew matching `sat-2`)
+    // 3. `sat_unsent` (before backup, never reached Last.fm -> must still scrobble)
+    // 4. `sat_new` (played AFTER `reconciled_at` -> outside restore window)
+    let sat_exact = at.listen(0xd1, 0, start, 200_000);
+    at.clock.set(reconciled_at + 5 * MINUTE);
+    at.library
+        .history()
+        .ingest_listen_by(
+            &sat_exact,
+            SendStamps {
+                sent_at_ms: reconciled_at + 5 * MINUTE,
+                sent_mono_ms: sat_exact.started_mono_ms + (reconciled_at + 5 * MINUTE - start),
+                sent_boot: BOOT,
+            },
+            PlayRule::CURRENT,
+        )
+        .unwrap();
+
+    let sat_skewed = at.listen(0xd2, 1, (start_s + 23) * 1000, 250_000);
+    at.library
+        .history()
+        .ingest_listen_by(
+            &sat_skewed,
+            SendStamps {
+                sent_at_ms: reconciled_at + 5 * MINUTE + 3_000,
+                sent_mono_ms: 10_000,
+                sent_boot: Id::from_bytes([0xde; 16]),
+            },
+            PlayRule::CURRENT,
+        )
+        .unwrap();
+
+    let sat_unsent = at.listen(0xd3, 0, start + 40_000, 200_000);
+    at.library
+        .history()
+        .ingest_listen_by(
+            &sat_unsent,
+            SendStamps {
+                sent_at_ms: reconciled_at + 5 * MINUTE,
+                sent_mono_ms: sat_unsent.started_mono_ms
+                    + (reconciled_at + 5 * MINUTE - (start + 40_000)),
+                sent_boot: BOOT,
+            },
+            PlayRule::CURRENT,
+        )
+        .unwrap();
+
+    let sat_new = at.listen(0xd4, 1, reconciled_at + 60_000, 250_000);
+    at.clock.set(reconciled_at + 6 * MINUTE);
+    at.library
+        .history()
+        .ingest_listen_by(
+            &sat_new,
+            SendStamps {
+                sent_at_ms: reconciled_at + 6 * MINUTE,
+                sent_mono_ms: sat_new.started_mono_ms + 5 * MINUTE,
+                sent_boot: BOOT,
+            },
+            PlayRule::CURRENT,
+        )
+        .unwrap();
+
+    // `sat_exact` and `sat_skewed` reconciled immediately on ingest -> 4 plays
+    // total (not 6!), and only `sat_unsent` and `sat_new` are planned/sent.
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        4
+    );
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 2)]
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        2
+    );
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, start - MINUTE, 50)
+        .unwrap();
+    assert_eq!(
+        due.iter().map(|d| d.timestamp_s).collect::<Vec<_>>(),
+        [(start + 40_000) / 1000, (reconciled_at + 60_000) / 1000]
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    let dry = at.rebuild(PlayRule::CURRENT, true);
+    assert_eq!(dry.changed, 0);
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start_s = (T0 + 10 * MINUTE) / 1000;
+    let start = start_s * 1000;
+
+    // A scrobble previously set aside as a `shifted_read` duplicate sits at `start_s`.
+    scrobble_keyed(
+        &at,
+        account,
+        b"dup-1",
+        start_s,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    let dup_obs: i64 = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT id FROM history_observation WHERE kind = 'import'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.exclude_dup",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                exclude(
+                    write,
+                    &[dup_obs],
+                    "shifted duplicate",
+                    Some("shifted_read"),
+                    PlayRule::CURRENT,
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // A real local listen at the same second is backed up and restored.
+    let listen = at.listen(0xe1, 0, start, 200_000);
+    at.send(&listen, PlayRule::CURRENT);
+    let backup_at = at.clock.now_ms();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.backup",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // Releasing the hold must NOT match the excluded duplicate (which would
+    // falsely mark the delivery accepted and propagate `excluded = 1` onto
+    // the local listen).
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1 AND excluded = 0"),
+        1
+    );
+    assert!(
+        at.library
+            .history()
+            .delivery_counts(account)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Planning and taking deliveries must NOT suppress the listen via
+    // `already_scrobbled` against the excluded duplicate either.
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        1
+    );
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, start - MINUTE, 10)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].timestamp_s, start_s);
+
+    // Transitioning the delivery to `sending` (and later `accepted`) triggers
+    // `rederive_delivery`: the `shifted_read` duplicate must NOT pair as its
+    // echo or propagate `excluded = 1` onto the genuine local listen.
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1 AND excluded = 0"),
+        1
+    );
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE excluded = 1"),
+        1
+    );
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            crate::Settled::Accepted {
+                artist: "Moss Arcade".to_owned(),
+                title: "Paper Kites".to_owned(),
+            },
+        )])
+        .unwrap();
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1 AND excluded = 0"),
+        1
+    );
+    let incremental = at.library.history().derived_history().unwrap();
+    let dry = at.rebuild(PlayRule::CURRENT, true);
+    assert_eq!(dry.changed, 0);
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn zone_periods_that_cannot_be_told_apart_or_end_as_they_begin_are_refused_and_nothing_changes() {
+    let at = library();
+    let period = |zone: &str, from_ms: Option<i64>, to_ms: Option<i64>| ZonePeriodRow {
+        zone: zone.to_owned(),
+        from_ms,
+        to_ms,
+    };
+    let set = |periods: Vec<ZonePeriodRow>| {
+        at.library.history().set_zone_periods(
+            WriteRequest {
+                method: "history.setZones",
+                command: None,
+                client: None,
+            },
+            at.listener,
+            None,
+            periods,
+            |changed| changed.to_string(),
+        )
+    };
+    // Periods that overlap are what a person sets: one from a day on, and
+    // a trip inside it. The one that began last holds.
+    let kept = vec![
+        period("Europe/London", None, None),
+        period("America/New_York", Some(T0), None),
+        period("Asia/Tokyo", Some(T0 + MINUTE), Some(T0 + 60 * MINUTE)),
+    ];
+    set(kept.clone()).unwrap();
+    let refused = [
+        vec![period("Europe/London", Some(T0), Some(T0 - 1))],
+        vec![period("Europe/London", Some(T0), Some(T0))],
+        vec![
+            period("Europe/London", Some(T0), None),
+            period("Europe/Paris", Some(T0), None),
+        ],
+        vec![
+            period("Europe/London", None, None),
+            period("Europe/Paris", None, None),
+        ],
+        vec![
+            period("Europe/London", Some(T0), Some(T0 + MINUTE)),
+            period("Europe/London", Some(T0), Some(T0 + MINUTE)),
+        ],
+        vec![period("Invented/Harbour", None, None)],
+    ];
+    let rows = || {
+        at.library
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT group_concat(id || ':' || rev) FROM listener_zone_period",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let before = rows();
+    for periods in refused {
+        let error = set(periods.clone()).unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)), "{periods:?}: {error}");
+    }
+    // Nothing of a refused set was written.
+    assert_eq!(rows(), before);
+    let mut read = at
+        .library
+        .history()
+        .zone_periods_of(at.listener)
+        .unwrap()
+        .periods;
+    let mut expected = kept;
+    read.sort_by(|a, b| a.zone.cmp(&b.zone));
+    expected.sort_by(|a, b| a.zone.cmp(&b.zone));
+    assert_eq!(read, expected);
+}
+
+/// An `INSERT OR REPLACE`, or an `UPDATE OR REPLACE`, removes the row it
+/// replaces without its delete trigger, which SQLite does not fire for it: on a table whose rows are
+/// kept, with a `_no_delete` trigger and no `_no_replace` one, it would
+/// silently rewrite what is meant never to change. No statement of the
+/// engine's or the server's does. A table with a `_no_replace` trigger
+/// refuses it itself, which its own tests show.
+#[test]
+fn no_statement_replaces_a_row_of_a_table_that_keeps_its_rows() {
+    let at = library();
+    let kept: std::collections::BTreeSet<String> = at
+        .library
+        .read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger'
+                 GROUP BY tbl_name
+                 HAVING sum(name LIKE '%\\_no\\_delete' ESCAPE '\\') > 0
+                    AND sum(name LIKE '%\\_no\\_replace' ESCAPE '\\') = 0",
+            )?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    for table in [
+        "history_observation",
+        "observation_listen",
+        "source_item_revision",
+    ] {
+        assert!(kept.contains(table), "{table} keeps its rows: {kept:?}");
+    }
+    let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    for top in [engine.join("src"), engine.join("../../apps/server/src")] {
+        let mut todo = vec![top];
+        while let Some(dir) = todo.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|extension| extension != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap().to_ascii_lowercase();
+                let words: Vec<&str> = text
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                let replaced = (words.windows(3))
+                    .filter_map(|at| match at {
+                        ["replace", "into", table] => Some(*table),
+                        _ => None,
+                    })
+                    .chain(words.windows(4).filter_map(|at| match at {
+                        ["update", "or", "replace", table] => Some(*table),
+                        _ => None,
+                    }));
+                for table in replaced.filter(|table| kept.contains(*table)) {
+                    found.push(format!("{}: {table}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
+    let at = library();
+    let request = || WriteRequest {
+        method: "history.setZones",
+        command: Some(crate::Command {
+            id: Id::from_bytes([0x5a; 16]),
+            fingerprint: crate::Fingerprint::of("history.setZones", b"two alike"),
+        }),
+        client: None,
+    };
+    // An older build took two periods of the same span.
+    at.library.write(request(), |_| Ok("3".to_owned())).unwrap();
+    let alike = |zone: &str| ZonePeriodRow {
+        zone: zone.to_owned(),
+        from_ms: Some(T0),
+        to_ms: None,
+    };
+    let set = |request| {
+        let periods = vec![alike("Europe/London"), alike("Europe/Paris")];
+        at.library
+            .history()
+            .set_zone_periods(request, at.listener, None, periods, |changed| {
+                changed.to_string()
+            })
+    };
+    assert_eq!(set(request()).unwrap(), "3");
+    // The same periods in a command of its own are refused, and leave no
+    // receipt: the command, put right, is taken.
+    let fresh = || WriteRequest {
+        command: Some(crate::Command {
+            id: Id::from_bytes([0x5b; 16]),
+            fingerprint: crate::Fingerprint::of("history.setZones", b"two alike"),
+        }),
+        ..request()
+    };
+    assert!(matches!(set(fresh()), Err(Error::Invalid(_))));
+    assert_eq!(
+        at.library.history().zone_periods_of(at.listener).unwrap(),
+        crate::ListenerZones::default()
+    );
+    at.library
+        .history()
+        .set_zone_periods(
+            fresh(),
+            at.listener,
+            None,
+            vec![alike("Europe/Paris")],
+            |changed| changed.to_string(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_set_decided_on_zones_that_have_changed_since_is_refused_and_a_replay_is_not() {
+    let at = library();
+    let zone = |zone: &str| {
+        vec![ZonePeriodRow {
+            zone: zone.to_owned(),
+            from_ms: None,
+            to_ms: None,
+        }]
+    };
+    let set = |key: u8, expected: Option<i64>, periods: Vec<ZonePeriodRow>| {
+        at.library.history().set_zone_periods(
+            WriteRequest {
+                method: "history.setZones",
+                command: Some(crate::Command {
+                    id: Id::from_bytes([key; 16]),
+                    fingerprint: crate::Fingerprint::of("history.setZones", &[key]),
+                }),
+                client: None,
+            },
+            at.listener,
+            expected,
+            periods,
+            |changed| changed.to_string(),
+        )
+    };
+    let now = || at.library.history().zone_periods_of(at.listener).unwrap();
+    let library_revision = || at.library.meta().unwrap().revision;
+
+    // With no zones set, the revision is 0.
+    assert_eq!(now().revision, 0);
+    set(1, Some(0), zone("Europe/London")).unwrap();
+    let first = now();
+    assert_eq!(first.periods, zone("Europe/London"));
+    assert_eq!(first.revision, library_revision());
+
+    // Another client moves them on.
+    set(2, Some(first.revision), zone("Europe/Paris")).unwrap();
+    let second = now();
+    assert!(second.revision > first.revision);
+
+    // A set decided on what the first read is refused, says where they are
+    // now, and takes no revision and no receipt.
+    let before = library_revision();
+    for stale in [0, first.revision, second.revision + 1] {
+        let refused = set(3, Some(stale), zone("Asia/Tokyo"));
+        assert!(
+            matches!(refused, Err(Error::StaleZones { current }) if current == second.revision),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(now(), second);
+    assert_eq!(library_revision(), before);
+
+    // A command carried out before is answered from its receipt, though the
+    // revision it named is long past.
+    set(1, Some(0), zone("Europe/London")).unwrap();
+    assert_eq!(now(), second);
+    assert_eq!(library_revision(), before);
+
+    // The refused command, decided again, is taken; and one that names no
+    // revision replaces whatever is there.
+    set(3, Some(second.revision), zone("Asia/Tokyo")).unwrap();
+    assert_eq!(now().periods, zone("Asia/Tokyo"));
+    // The same zones set again are a change of their own.
+    let again = now().revision;
+    set(4, Some(again), zone("Asia/Tokyo")).unwrap();
+    assert!(now().revision > again);
+}
+
+#[test]
+fn clearing_the_zones_moves_their_revision_on_so_none_read_before_is_not_none_read_after() {
+    let at = library();
+    let set = |key: u8, expected: Option<i64>, zones: &[&str]| {
+        at.library.history().set_zone_periods(
+            WriteRequest {
+                method: "history.setZones",
+                command: Some(crate::Command {
+                    id: Id::from_bytes([key; 16]),
+                    fingerprint: crate::Fingerprint::of("history.setZones", &[key]),
+                }),
+                client: None,
+            },
+            at.listener,
+            expected,
+            zones
+                .iter()
+                .map(|zone| ZonePeriodRow {
+                    zone: (*zone).to_owned(),
+                    from_ms: None,
+                    to_ms: None,
+                })
+                .collect(),
+            |changed| changed.to_string(),
+        )
+    };
+    let now = || at.library.history().zone_periods_of(at.listener).unwrap();
+
+    // One client reads none.
+    assert_eq!(now(), crate::ListenerZones::default());
+    // Another adds one, and clears them.
+    set(1, Some(0), &["Europe/London"]).unwrap();
+    let added = now().revision;
+    set(2, Some(added), &[]).unwrap();
+    let cleared = now();
+    assert!(cleared.periods.is_empty());
+    assert!(cleared.revision > added);
+    assert_eq!(cleared.revision, at.library.meta().unwrap().revision);
+
+    // The first, whose none is not this none, is told where they are.
+    let refused = set(3, Some(0), &["Asia/Tokyo"]);
+    assert!(
+        matches!(refused, Err(Error::StaleZones { current }) if current == cleared.revision),
+        "{refused:?}"
+    );
+    // A set that was taken before is still answered from its receipt.
+    set(1, Some(0), &["Europe/London"]).unwrap();
+    assert_eq!(now(), cleared);
+    // Decided on the zones as they are, it is taken.
+    set(4, Some(cleared.revision), &["Asia/Tokyo"]).unwrap();
+    assert!(now().revision > cleared.revision);
+
+    // The listener's row is stamped with the write that changed it.
+    let stamped: bool = at
+        .library
+        .read(|connection| {
+            Ok(connection
+                .query_row("SELECT rev = zones_rev FROM listener", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert!(stamped);
+}
+
+const HOUR: i64 = 60 * MINUTE;
+
+/// What an import that began at `began_ms` and read a fortnight whole shows.
+fn fortnight(began_ms: i64) -> Option<ritornel_source::Span> {
+    Some(ritornel_source::Span {
+        from_ms: began_ms - 14 * 24 * HOUR,
+        to_ms: began_ms,
+    })
+}
+
+/// A library whose plays at these seconds after `start` were sent and never
+/// answered, all of one track, with the account and `start`.
+fn unanswered(after_s: &[i64]) -> (Library, Id, i64) {
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    for (key, after_s) in after_s.iter().enumerate() {
+        at.send(
+            &at.listen(
+                u8::try_from(key).unwrap() + 1,
+                0,
+                start + after_s * 1000,
+                200_000,
+            ),
+            PlayRule::CURRENT,
+        );
+    }
+    let planned = at.library.history().plan_deliveries(account, 0).unwrap();
+    assert_eq!(planned, after_s.len());
+    at.clock.set(start + HOUR);
+    let mut taken = 0;
+    while taken < planned {
+        let due = at
+            .library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap();
+        assert!(!due.is_empty());
+        taken += due.len();
+        at.library
+            .history()
+            .settle_deliveries(
+                due.iter()
+                    .map(|due| {
+                        (
+                            due.delivery,
+                            crate::Settled::Unknown("no answer".to_owned()),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+    }
+    (at, account, start)
+}
+
+/// Runs the recheck as after an import that began now.
+fn recheck_now(at: &Library, account: Id, from_ms: Option<i64>) -> usize {
+    let now = crate::Clock::now_ms(&*at.clock);
+    at.library
+        .history()
+        .recheck_unknown_deliveries(account, fortnight(now), from_ms, None)
+        .unwrap()
+}
+
+fn due_seconds(at: &Library, account: Id) -> Vec<i64> {
+    at.library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap()
+        .into_iter()
+        .map(|due| due.timestamp_s)
+        .collect()
+}
+
+fn unknown_lost(at: &Library) -> u64 {
+    at.library
+        .history()
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
+        .unwrap()
+        .unknown
+        .map_or(0, |failing| failing.count)
+}
+
+#[test]
+fn a_scrobble_never_answered_is_sent_again_once_an_import_shows_the_service_does_not_have_it() {
+    use crate::Settled;
+
+    let (at, account, start) = unanswered(&[0]);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(unknown_lost(&at), 1);
+    // An import that began too soon after, one that did not read its
+    // second, one that showed nothing and one with scrobbling off.
+    at.clock.set(start + 2 * HOUR - 1);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    at.clock.set(start + 2 * HOUR);
+    let now = start + 2 * HOUR;
+    for read in [
+        None,
+        Some(ritornel_source::Span {
+            from_ms: start + 1000,
+            to_ms: now,
+        }),
+        Some(ritornel_source::Span {
+            from_ms: start - 14 * 24 * HOUR,
+            to_ms: start,
+        }),
+    ] {
+        let revision = at.library.meta().unwrap().revision;
+        assert_eq!(
+            at.library
+                .history()
+                .recheck_unknown_deliveries(account, read, Some(0), None)
+                .unwrap(),
+            0
+        );
+        assert_eq!(at.library.meta().unwrap().revision, revision);
+    }
+    assert_eq!(recheck_now(&at, account, None), 0);
+    // Nor one played before scrobbling was turned on.
+    assert_eq!(recheck_now(&at, account, Some(start + 1)), 0);
+    assert!(due_seconds(&at, account).is_empty());
+
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(unknown_lost(&at), 0, "it waits to be sent");
+    // The next import changes nothing while it waits.
+    let revision = at.library.meta().unwrap().revision;
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+
+    // Told to try later, it goes on waiting as it was.
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].timestamp_s, start / 1000);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Later {
+                detail: "offline".to_owned(),
+                at_ms: now + 5 * MINUTE,
+            },
+        )])
+        .unwrap();
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("unknown".to_owned(), 1)]
+    );
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert!(due_seconds(&at, account).is_empty());
+    at.clock.set(now + 5 * MINUTE);
+
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Accepted {
+                artist: due[0].artist.clone(),
+                title: due[0].title.clone(),
+            },
+        )])
+        .unwrap();
+    scrobble_of(
+        &at,
+        account,
+        due[0].timestamp_s,
+        &due[0].artist,
+        &due[0].title,
+    );
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+    at.clock.set(now + 12 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert!(due_seconds(&at, account).is_empty());
+}
+
+#[test]
+fn a_scrobble_never_answered_whose_echo_comes_back_is_accepted_and_never_sent_again() {
+    let (at, account, start) = unanswered(&[0]);
+    at.clock.set(start + 8 * HOUR);
+    // It was to be sent again, and its echo came back first.
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event"),
+        1,
+        "the echo joins its play while it waits"
+    );
+    assert!(due_seconds(&at, account).is_empty());
+    // Whether or not scrobbling is on.
+    assert_eq!(recheck_now(&at, account, None), 0);
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1)]
+    );
+    assert_eq!(unknown_lost(&at), 0);
+    let incremental = at.library.history().derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn one_echo_stands_for_one_scrobble_never_answered() {
+    // Two plays of one track in one second, as from two players: the
+    // service took one.
+    let (at, account, start) = unanswered(&[0, 0]);
+    at.clock.set(start + 8 * HOUR);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("unknown".to_owned(), 1)]
+    );
+    assert_eq!(due_seconds(&at, account), [start / 1000]);
+    assert!(due_seconds(&at, account).is_empty());
+}
+
+#[test]
+fn a_scrobble_never_answered_that_an_import_may_be_is_not_sent_again() {
+    let (at, account, start) = unanswered(&[0, 600, 1200, 1800]);
+    let second = start / 1000;
+    at.clock.set(start + 8 * HOUR);
+    // Its own second holds a scrobble under names that may be corrected.
+    scrobble_keyed(&at, account, b"a", second, "Moss Arcade", "Paper Kite");
+    // Its own second holds another track's scrobble.
+    scrobble_keyed(
+        &at,
+        account,
+        b"b",
+        second + 600,
+        "Someone Else",
+        "Elsewhere",
+    );
+    // Its track is scrobbled a second away.
+    scrobble_keyed(
+        &at,
+        account,
+        b"c",
+        second + 1201,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    // Nothing is near the last.
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(unknown_lost(&at), 3);
+    assert_eq!(due_seconds(&at, account), [second + 1800]);
+}
+
+#[test]
+fn a_scrobble_to_be_sent_again_stays_unknown_when_it_may_no_longer_be_sent() {
+    let (at, account, start) = unanswered(&[0, 600]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 2);
+    // A scrobble that may be the first arrives before its turn, and the
+    // second is excluded.
+    scrobble_keyed(
+        &at,
+        account,
+        b"a",
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kite",
+    );
+    exclude_listen(&at, Id::from_bytes([2; 16]));
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("unknown".to_owned(), 2)]
+    );
+    assert_eq!(unknown_lost(&at), 2);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+}
+
+#[test]
+fn a_scrobble_never_answered_is_not_sent_again_past_the_window_or_while_held() {
+    let (at, account, start) = unanswered(&[0]);
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.restore",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                ritornel_history::delivery_store::hold_sending(
+                    write.connection(),
+                    start + 2 * HOUR,
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert!(at.library.history().release_hold(account).unwrap());
+    // The server restored from may have sent it until it went.
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    at.clock.set(start + 9 * HOUR - 1);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    at.clock.set(start + 9 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    // Its turn comes after the service takes it no longer.
+    at.clock.set(start + crate::SEND_WITHIN_MS + 1);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(unknown_lost(&at), 1);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+}
+
+#[test]
+fn a_run_that_ends_while_sending_again_waits_for_another_import() {
+    let (at, account, start) = unanswered(&[0]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(due_seconds(&at, account), [start / 1000]);
+    assert_eq!(at.library.history().abandon_sending().unwrap(), 1);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(recheck_now(&at, account, Some(0)), 0, "it began too soon");
+    at.clock.set(start + 9 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+}
+
+#[test]
+fn an_unknown_delivery_with_a_time_to_try_again_is_not_sent_for_that() {
+    use crate::Settled;
+
+    let (at, account, start) = {
+        let at = library();
+        let account = at
+            .library
+            .history()
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
+        let start = T0 + 10 * MINUTE;
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        at.library.history().plan_deliveries(account, 0).unwrap();
+        (at, account, start)
+    };
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Later {
+                detail: "offline".to_owned(),
+                at_ms: start + HOUR,
+            },
+        )])
+        .unwrap();
+    at.clock.set(start + HOUR);
+    assert_eq!(due_seconds(&at, account), [start / 1000]);
+    assert_eq!(at.library.history().abandon_sending().unwrap(), 1);
+    assert_eq!(
+        at.count("SELECT count(*) FROM history_delivery WHERE next_attempt_at_ms IS NOT NULL"),
+        1
+    );
+    at.clock.set(start + 2 * HOUR);
+    assert!(due_seconds(&at, account).is_empty());
+}
+
+#[test]
+fn a_scrobble_an_import_brings_back_is_no_answer_since_a_refusal() {
+    use crate::Settled;
+
+    let (at, account, start) = unanswered(&[0]);
+    at.send(
+        &at.listen(9, 1, start + 2 * HOUR, 250_000),
+        PlayRule::CURRENT,
+    );
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Refused("Invalid API key".to_owned()),
+        )])
+        .unwrap();
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("refused".to_owned(), 1)]
+    );
+    let lost = at
+        .library
+        .history()
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
+        .unwrap();
+    assert_eq!(lost.refused.map(|failing| failing.count), Some(1));
+}
+
+/// Holds sending as a backup's copy of the library taken now is held.
+fn hold(at: &Library, taken_at_ms: i64) {
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.restore",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                ritornel_history::delivery_store::hold_sending(write.connection(), taken_at_ms)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_library_restored() {
+    for marked_after_hold in [false, true] {
+        let (at, account, start) = unanswered(&[0]);
+        at.clock.set(start + 8 * HOUR);
+        assert_eq!(recheck_now(&at, account, Some(0)), 1);
+        hold(&at, start + 8 * HOUR);
+        if marked_after_hold {
+            // A backup from a build that left the mark in its copy.
+            at.library
+                .write(
+                    WriteRequest {
+                        method: "test.mark",
+                        command: None,
+                        client: None,
+                    },
+                    |write| {
+                        write.connection().execute(
+                            "UPDATE history_delivery SET detail = ?1",
+                            [ritornel_history::delivery_store::SEND_AGAIN],
+                        )?;
+                        Ok(String::new())
+                    },
+                )
+                .unwrap();
+        }
+        // The server it was taken from may send it now. The library restored
+        // sends nothing while it is held, and nothing once it is not.
+        assert!(due_seconds(&at, account).is_empty());
+        let released = start + 10 * HOUR;
+        at.clock.set(released);
+        assert!(at.library.history().release_hold(account).unwrap());
+        assert!(due_seconds(&at, account).is_empty());
+        assert_eq!(unknown_lost(&at), 1);
+        // Whatever the import that released it showed, or if it showed
+        // nothing, or if the next began too soon.
+        assert_eq!(recheck_now(&at, account, Some(0)), 0);
+        assert_eq!(
+            at.library
+                .history()
+                .recheck_unknown_deliveries(account, None, Some(0), None)
+                .unwrap(),
+            0
+        );
+        at.clock.set(released + HOUR - 1);
+        assert_eq!(recheck_now(&at, account, Some(0)), 0);
+        assert!(due_seconds(&at, account).is_empty());
+        // One that began an hour after shows that it was not sent.
+        at.clock.set(released + HOUR);
+        assert_eq!(recheck_now(&at, account, Some(0)), 1);
+        assert_eq!(due_seconds(&at, account), [start / 1000]);
+    }
+}
+
+#[test]
+fn a_scrobble_the_server_restored_from_sent_again_is_accepted_by_its_echo() {
+    let (at, account, start) = unanswered(&[0]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    hold(&at, start + 8 * HOUR);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    at.clock.set(start + 10 * HOUR);
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1)]
+    );
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+}
+
+#[test]
+fn a_scrobble_to_be_sent_again_is_said_again_once_scrobbling_is_off() {
+    let (at, account, start) = unanswered(&[0, 600]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 2);
+    let lost = |signed_in: Option<&str>, scrobbling: bool| {
+        at.library
+            .history()
+            .lost_scrobbles(i64::MIN, signed_in, scrobbling)
+            .unwrap()
+            .unknown
+            .map_or(0, |failing| failing.count)
+    };
+    // It is left out only while it waits to be sent: not with scrobbling off,
+    // signed out or signed in to another account.
+    assert_eq!(lost(Some("someone"), true), 0);
+    assert_eq!(lost(Some("someone"), false), 2);
+    assert_eq!(lost(Some("another"), true), 2);
+    assert_eq!(lost(None, false), 2);
+    // An import with scrobbling off takes an echo first, and the mark off the
+    // others: turned on again, nothing is sent for it.
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    assert_eq!(recheck_now(&at, account, None), 0);
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("unknown".to_owned(), 1)]
+    );
+    assert_eq!(lost(Some("someone"), true), 1);
+    assert!(due_seconds(&at, account).is_empty());
+    let revision = at.library.meta().unwrap().revision;
+    assert_eq!(recheck_now(&at, account, None), 0);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+}
+
+#[test]
+fn a_play_begun_in_the_second_scrobbling_was_turned_on_is_sent_again_after_a_try() {
+    use crate::Settled;
+
+    let play = |ms: i64| {
+        let at = library();
+        let account = at
+            .library
+            .history()
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
+        let start = T0 + 10 * MINUTE + ms;
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        (at, account)
+    };
+    let from = T0 + 10 * MINUTE + 500;
+    let take = |at: &Library, account| {
+        at.library
+            .history()
+            .take_due_deliveries(account, from, 50)
+            .unwrap()
+    };
+    let settle = |at: &Library, due: &[crate::Due], settled: Settled| {
+        at.library
+            .history()
+            .settle_deliveries(vec![(due[0].delivery, settled)])
+            .unwrap();
+    };
+    let later = || Settled::Later {
+        detail: "offline".to_owned(),
+        at_ms: T0,
+    };
+    let (at, account) = play(800);
+    assert_eq!(
+        at.library.history().plan_deliveries(account, from).unwrap(),
+        1
+    );
+    let due = take(&at, account);
+    assert_eq!(due[0].timestamp_s, (T0 + 10 * MINUTE) / 1000);
+    // Tried, and tried again.
+    settle(&at, &due, later());
+    let due = take(&at, account);
+    assert_eq!(due.len(), 1);
+    // Unanswered, and sent again.
+    settle(&at, &due, Settled::Unknown("no answer".to_owned()));
+    at.clock.set(T0 + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(from)), 1);
+    let due = take(&at, account);
+    assert_eq!(due.len(), 1);
+    settle(&at, &due, later());
+    assert_eq!(take(&at, account).len(), 1);
+
+    // One begun before it, in its second, is sent neither time.
+    let (at, account) = play(200);
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    settle(&at, &due, Settled::Unknown("no answer".to_owned()));
+    at.clock.set(T0 + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(from)), 0);
+    let (at, account) = play(200);
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    let due = at
+        .library
+        .history()
+        .take_due_deliveries(account, 0, 50)
+        .unwrap();
+    settle(&at, &due, later());
+    assert!(take(&at, account).is_empty());
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("withdrawn".to_owned(), 1)]
+    );
+}

@@ -46,7 +46,7 @@ fn a_files_claims_and_an_accounts_loves_are_found_without_reading_every_row() {
     // loves reads the newest of each.
     for sql in [
         "SELECT claims_json FROM source_item_facts WHERE revision_id = ?1",
-        crate::import_store::LOVED_NOW,
+        ritornel_history::import_store::LOVED_NOW,
     ] {
         let plan = plan(&connection, sql);
         assert!(

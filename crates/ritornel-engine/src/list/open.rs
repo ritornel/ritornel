@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use ritornel_contract::{FILTER_VERSION, Id, ListKind, Predicate, Query, Section, Shelf, SortKey};
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{ListError, View, discography, fold, narrow};
+use super::{ListError, View, discography, fold, narrow, reached, reached_release};
 use crate::Error;
 
 /// A query, checked against what its kind of list takes.

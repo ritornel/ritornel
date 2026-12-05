@@ -703,6 +703,7 @@ impl Shown<'_> {
         let attention = self.attention(now, target, plan, last);
         let connect_by_ms = self
             .library
+            .history()
             .device_connect_by(target.id)
             .map_err(in_library)?;
         let attached = now.attached;
@@ -919,6 +920,7 @@ impl Shown<'_> {
         let plays = if description.reads_plays() {
             Some(
                 self.library
+                    .history()
                     .device_play_counts(target.id, sending)
                     .map_err(in_library)?,
             )
@@ -1539,6 +1541,7 @@ impl Core {
         let sending = crate::devices::sending(at.server).map_err(stored)?;
         let (total, plays) = at
             .library
+            .history()
             .device_plays(target.id, sending, params.offset, params.limit)
             .map_err(in_library)?;
         Ok(SyncDevicePlays {

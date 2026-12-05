@@ -28,6 +28,7 @@ impl Core {
         let rating = params.rating;
         let written = Self::library(stores, |library| {
             library
+                .history()
                 .set_rating(
                     request,
                     params.recording_id,

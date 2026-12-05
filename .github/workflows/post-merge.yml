@@ -75,8 +75,8 @@ jobs:
           packages: pkg-config libasound2-dev
           rust-cache: crates
       - run: cargo clippy --locked --package ritornel-server --no-default-features --features audio-output --all-targets -- -D warnings
-      - run: cargo nextest run --locked --package ritornel-engine --package ritornel-server --no-default-features --features ritornel-server/audio-output
-      - run: cargo test --locked --package ritornel-engine --package ritornel-server --no-default-features --features ritornel-server/audio-output --doc
+      - run: cargo nextest run --locked --package ritornel-history --package ritornel-engine --package ritornel-server --no-default-features --features ritornel-server/audio-output
+      - run: cargo test --locked --package ritornel-history --package ritornel-engine --package ritornel-server --no-default-features --features ritornel-server/audio-output --doc
       - run: cargo build --locked --release --package ritornel-server --no-default-features --features audio-output
       - run: cargo build --locked --release --package ritornelctl
       - run: scripts/player-footprint.sh target/release

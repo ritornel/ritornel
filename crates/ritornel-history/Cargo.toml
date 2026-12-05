@@ -1,0 +1,31 @@
+[package]
+name = "ritornel-history"
+description = "Listening history, imports, scrobble delivery, device logs and counters, ratings, export, and record health over ritornel-store."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ritornel-contract.workspace = true
+ritornel-domain.workspace = true
+ritornel-store.workspace = true
+ritornel-source.workspace = true
+ritornel-device = { workspace = true, optional = true }
+blake3.workspace = true
+jiff = { version = "=0.2.43", default-features = false, features = ["std"] }
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "cache", "functions"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+unicode-normalization = "=0.1.25"
+
+[features]
+default = []
+portable-sync = ["dep:ritornel-device"]
+# Internal test hooks used by downstream cross-subsystem tests.
+test-helpers = []
+
+[lints]
+workspace = true

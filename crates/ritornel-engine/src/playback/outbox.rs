@@ -10,12 +10,12 @@
 //! so a crash between the two sends it again, and the hub, keyed on the
 //! listen's ID, writes nothing the second time.
 
-use crate::history_store::{Ingested, LISTEN_RECORD_VERSION, ListenRecord};
 use crate::playback::listen::Ranges;
 use crate::playback::store::Staged;
 use crate::{Clock, Error, LibraryStore, ServerStore};
+use ritornel_history::history_store::{Ingested, LISTEN_RECORD_VERSION, ListenRecord};
 
-pub use crate::history_store::SendStamps;
+pub use ritornel_history::history_store::SendStamps;
 
 /// The most deliveries one pass makes.
 const PER_PASS: u32 = 100;
@@ -135,7 +135,10 @@ pub fn forget_superseded_resumes(
 ) -> Result<Vec<crate::Id>, Error> {
     let mut forgotten = Vec::new();
     for staged in server.staged_resumes()? {
-        if library.holds_another_record(&record_of(server, &staged)?)? {
+        if library
+            .history()
+            .holds_another_record(&record_of(server, &staged)?)?
+        {
             server.forget_resume(staged.started.listen_id)?;
             forgotten.push(staged.started.listen_id);
         }
@@ -163,7 +166,7 @@ pub fn deliver_listens(
         server,
         &Destination {
             library: library.library_id(),
-            ingest: &|record, stamps| library.ingest_listen(record, stamps, None),
+            ingest: &|record, stamps| library.history().ingest_listen(record, stamps, None),
         },
         clock,
         stamps,

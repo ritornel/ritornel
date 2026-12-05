@@ -727,7 +727,10 @@ mod enabled {
         }
 
         async fn held_for_import(&self, account: Id) -> bool {
-            match self.library(move |lib| lib.held_for_import(account)).await {
+            match self
+                .library(move |lib| lib.history().held_for_import(account))
+                .await
+            {
                 Some(Ok(held)) => held.is_some(),
                 Some(Err(error)) => {
                     error!(%error, "whether scrobbling waits for an import could not be read");
@@ -739,7 +742,7 @@ mod enabled {
 
         async fn plan_deliveries(&self, account: Id, from_ms: i64) -> bool {
             match self
-                .library(move |lib| lib.plan_deliveries(account, from_ms))
+                .library(move |lib| lib.history().plan_deliveries(account, from_ms))
                 .await
             {
                 Some(Ok(0)) => true,
@@ -757,7 +760,7 @@ mod enabled {
 
         async fn take_due(&self, account: Id, from_ms: i64, limit: usize) -> Option<Vec<Due>> {
             match self
-                .library(move |lib| lib.take_due_deliveries(account, from_ms, limit))
+                .library(move |lib| lib.history().take_due_deliveries(account, from_ms, limit))
                 .await
             {
                 Some(Ok(due)) => Some(due),
@@ -771,7 +774,7 @@ mod enabled {
 
         async fn settle(&self, settled: Vec<(i64, Settled)>) -> bool {
             match self
-                .library(move |lib| lib.settle_deliveries(settled))
+                .library(move |lib| lib.history().settle_deliveries(settled))
                 .await
             {
                 Some(Ok(())) => true,
@@ -801,7 +804,10 @@ mod enabled {
         }
 
         async fn playing(&self, appearance: Id) -> Option<(Id, Playing)> {
-            let names = match self.library(move |lib| lib.playing(appearance)).await {
+            let names = match self
+                .library(move |lib| lib.history().playing(appearance))
+                .await
+            {
                 Some(Ok(Some(names))) => names,
                 // Not the library's hub, which alone scrobbles.
                 None => return None,
@@ -1171,14 +1177,14 @@ mod enabled {
     impl Sink for JobSink<'_> {
         fn cursor(&mut self) -> Result<Option<String>, SourceError> {
             let account = self.account;
-            self.library(|library| library.history_cursor(account))
+            self.library(|library| library.history().history_cursor(account))
         }
 
         fn commit(&mut self, batch: Batch) -> Result<Stored, SourceError> {
             let (account, full, cancel) = (self.account, self.full, self.cancel.clone());
             let client = self.client;
             let outcome = self.library(|library| {
-                library.ingest_guarded(
+                library.history().ingest_guarded(
                     Observations::Imports {
                         account,
                         batch: &batch,
@@ -1217,7 +1223,9 @@ mod enabled {
         fn loves(&mut self, loves: Vec<Love>) -> Result<LovesStored, SourceError> {
             let (account, client, cancel) = (self.account, self.client, self.cancel.clone());
             let stored = self.library(|library| {
-                library.replace_loves_guarded(account, &loves, client, cancel)
+                library
+                    .history()
+                    .replace_loves_guarded(account, &loves, client, cancel)
             })?;
             self.summary.loved = Some(stored.loved);
             Ok(stored)
@@ -1368,8 +1376,13 @@ mod enabled {
                     summary.source_total = synced.source_total;
                     let account = session.account;
                     let after = core.with_library(|_, library| {
-                        let matched = library.match_library_for_guarded(account, cancel.clone())?;
-                        Ok::<_, ritornel_engine::Error>((matched, library.imported_count(account)?))
+                        let matched = library
+                            .history()
+                            .match_library_for_guarded(account, cancel.clone())?;
+                        Ok::<_, ritornel_engine::Error>((
+                            matched,
+                            library.history().imported_count(account)?,
+                        ))
                     });
                     match after {
                         Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
@@ -1381,7 +1394,9 @@ mod enabled {
                             // library had waiting that it took are not sent.
                             let mut wake = false;
                             match core.with_library(|_, library| {
-                                library.release_hold_guarded(account, cancel.clone())
+                                library
+                                    .history()
+                                    .release_hold_guarded(account, cancel.clone())
                             }) {
                                 Some(Err(ritornel_engine::Error::JobStopped(
                                     JobStop::Cancelled,
@@ -1520,7 +1535,12 @@ mod enabled {
             .filter(|session| session.account == account && !session.sign_in_again)
             .and_then(|session| session.scrobble_from_ms);
         core.with_library(|_, library| {
-            library.recheck_unknown_deliveries(account, read, from_ms, Some(cancel.clone()))
+            library.history().recheck_unknown_deliveries(
+                account,
+                read,
+                from_ms,
+                Some(cancel.clone()),
+            )
         })
     }
 
@@ -1846,7 +1866,9 @@ mod enabled {
         account: &ritornel_lastfm::Account,
         client: Option<ritornel_engine::Client>,
     ) -> Result<Id, ritornel_engine::Error> {
-        let id = library.ensure_service_account(SERVICE, &account.name, client)?;
+        let id = library
+            .history()
+            .ensure_service_account(SERVICE, &account.name, client)?;
         server.save_service_session(
             SERVICE,
             id,

@@ -126,7 +126,7 @@ impl Catalog for LibraryStore {
     }
 
     fn first_listener(&self) -> Result<Option<Id>, Error> {
-        LibraryStore::first_listener(self)
+        ritornel_store::LibraryStore::first_listener(self)
     }
 
     fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, Error> {
@@ -371,7 +371,7 @@ fn with_said<'a>(
         .iter()
         .filter_map(|track| track.recording_key)
         .collect();
-    let said = crate::ratings::said(connection, &keys)?;
+    let said = ritornel_history::ratings::said(connection, &keys)?;
     for track in tracks {
         if let Some(found) = track.recording_key.and_then(|key| said.get(&key)) {
             track.rating = found.rating;
@@ -488,20 +488,6 @@ impl LibraryStore {
     /// Reads again what is said of a track: after a rating is set.
     pub fn said_again(&self, track: &mut TrackDisplay) -> Result<(), Error> {
         self.read(|connection| with_said(connection, std::iter::once(track)))
-    }
-
-    /// The listener a new player plays for: the library's first.
-    pub(crate) fn first_listener(&self) -> Result<Option<Id>, Error> {
-        self.read(|connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT public_id FROM listener ORDER BY id LIMIT 1",
-                    [],
-                    |row| row.get::<_, [u8; 16]>(0),
-                )
-                .optional()?
-                .map(Id::from_bytes))
-        })
     }
 
     /// The copies of an appearance on the server `server`, best first:

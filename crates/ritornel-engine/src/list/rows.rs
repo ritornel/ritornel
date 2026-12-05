@@ -12,8 +12,7 @@ use ritornel_contract::{
 };
 use rusqlite::Connection;
 
-use super::fold;
-use super::for_each_in;
+use super::{fold, for_each_in, reached, reached_release};
 use crate::Error;
 
 /// The rows with these keys, in order.
@@ -622,7 +621,7 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
         }
     }
 
-    let said = crate::ratings::said(connection, &recordings)?;
+    let said = ritornel_history::ratings::said(connection, &recordings)?;
 
     let live: Vec<i64> = keys
         .iter()

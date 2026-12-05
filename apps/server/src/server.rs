@@ -290,7 +290,7 @@ impl Server {
             }
             // A scrobble a dead run was sending may have arrived: only an
             // import can say.
-            let abandoned = library.abandon_sending()?;
+            let abandoned = library.history().abandon_sending()?;
             if abandoned > 0 {
                 warn!(
                     abandoned,
@@ -302,7 +302,7 @@ impl Server {
             let active_account = store
                 .service_session("lastfm")?
                 .map(|session| session.account);
-            if let Some(held) = library.opened_restored(active_account)? {
+            if let Some(held) = library.history().opened_restored(active_account)? {
                 info!(
                     backup_taken_at = %crate::logs::utc(held.taken_at_ms),
                     "the library was restored from a backup: nothing is scrobbled until an \
@@ -694,7 +694,11 @@ async fn run_blocking<T: Send + 'static>(
 /// one this program has: the rule changes by rebuilding ("Incremental
 /// updates and rebuilds" in docs/internals/history.md).
 fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Result<(), Error> {
-    if !library.history_needs_rebuild().map_err(Error::Library)? {
+    if !library
+        .history()
+        .history_needs_rebuild()
+        .map_err(Error::Library)?
+    {
         return Ok(());
     }
     steps.say(Preparing::History);
@@ -704,6 +708,7 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
         client: None,
     };
     library
+        .history()
         .rebuild_history(request, false, |rebuilt| {
             format!("{} plays, {} changed", rebuilt.after, rebuilt.changed)
         })

@@ -1018,7 +1018,8 @@ impl LibraryStore {
                 if let Some(endpoint) = endpoint
                     && prev_clock.as_deref() != Some(next_clock.as_str())
                 {
-                    rederived = crate::history_store::rederive_endpoint_plays(write, endpoint)?;
+                    rederived =
+                        ritornel_history::history_store::rederive_endpoint_plays(write, endpoint)?;
                 }
             }
             if let Some(days) = &changes.remind_after_days {
@@ -1159,7 +1160,7 @@ impl LibraryStore {
             let Some(listener) = listener else {
                 return Ok(None);
             };
-            let periods = crate::history_store::zone_periods(connection)?;
+            let periods = ritornel_history::history_store::zone_periods(connection)?;
             Ok(ritornel_domain::history::device_clock_skew_ms(
                 ritornel_domain::ListenerKey::from_raw(listener),
                 clock,

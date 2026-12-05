@@ -172,14 +172,17 @@ mod enabled {
 
     /// Whether the listener has a zone for any date, which a sync needs.
     fn zones_set(library: &LibraryStore) -> Result<bool, RpcError> {
-        Ok(match library.default_listener().map_err(refused)? {
-            Some(listener) => !library
-                .zone_periods_of(listener)
-                .map_err(refused)?
-                .periods
-                .is_empty(),
-            None => false,
-        })
+        Ok(
+            match library.history().default_listener().map_err(refused)? {
+                Some(listener) => !library
+                    .history()
+                    .zone_periods_of(listener)
+                    .map_err(refused)?
+                    .periods
+                    .is_empty(),
+                None => false,
+            },
+        )
     }
 
     /// One account has one sync at a time, by this key.
@@ -222,6 +225,7 @@ mod enabled {
                 };
                 Ok((
                     library
+                        .history()
                         .delivery_counts(session.account)
                         .map_err(refused)?
                         .into_iter()
@@ -230,9 +234,17 @@ mod enabled {
                             count: unsigned(count),
                         })
                         .collect(),
-                    unsigned(library.imported_count(session.account).map_err(refused)?),
+                    unsigned(
+                        library
+                            .history()
+                            .imported_count(session.account)
+                            .map_err(refused)?,
+                    ),
                     zones_set,
-                    library.held_for_import(session.account).map_err(refused)?,
+                    library
+                        .history()
+                        .held_for_import(session.account)
+                        .map_err(refused)?,
                 ))
             })
             .unwrap_or_default();
@@ -292,7 +304,7 @@ mod enabled {
             last_ended_ms: Option<i64>,
         ) -> bool {
             let Ok(Some(held)) = Self::library(stores, |library| {
-                library.held_for_import(account).map_err(refused)
+                library.history().held_for_import(account).map_err(refused)
             }) else {
                 return false;
             };
@@ -657,6 +669,7 @@ mod enabled {
             let limit = params.limit.unwrap_or(50).min(MAX_DOUBTFUL);
             let report = Self::library(stores, |library| {
                 library
+                    .history()
                     .import_report(session.account, usize::try_from(limit).unwrap_or(50))
                     .map_err(refused)
             })?;
@@ -827,6 +840,7 @@ mod tests {
     fn sign_in(core: &Core) {
         core.with_library(|server, library| {
             let account = library
+                .history()
                 .ensure_service_account(SERVICE, "someone", None)
                 .unwrap();
             server
@@ -1201,7 +1215,7 @@ mod tests {
         let stored = core
             .with_library(|server, library| {
                 let account = server.service_session(SERVICE).unwrap().unwrap().account;
-                library.imported_count(account).unwrap()
+                library.history().imported_count(account).unwrap()
             })
             .unwrap();
         assert_eq!(stored, 2, "the full read found the old scrobble");
@@ -1478,7 +1492,10 @@ mod tests {
         let (core, scratch, cli) = hub(&clock);
         let sign_in_as = |name: &str, key_str: &str| {
             core.with_library(|server, library| {
-                let account = library.ensure_service_account(SERVICE, name, None).unwrap();
+                let account = library
+                    .history()
+                    .ensure_service_account(SERVICE, name, None)
+                    .unwrap();
                 server
                     .save_service_session(SERVICE, account, name, &ServiceKey::new(key_str), false)
                     .unwrap();
@@ -1523,14 +1540,14 @@ mod tests {
             )
             .unwrap()
         );
-        core.with_library(|_, library| library.opened_restored(Some(first)).unwrap())
+        core.with_library(|_, library| library.history().opened_restored(Some(first)).unwrap())
             .unwrap();
 
         // Account A is held; releasing Account A clears only Account A.
         let status_a_held = call(&core, &cli, "lastfm.status", json!({})).unwrap();
         assert_eq!(status_a_held["waitingForImportSince"], json!(restored_at));
         assert!(
-            core.with_library(|_, library| library.release_hold(first).unwrap())
+            core.with_library(|_, library| library.history().release_hold(first).unwrap())
                 .unwrap()
         );
         let status_a_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
@@ -1556,7 +1573,7 @@ mod tests {
 
         // Once B reconciles and releases its hold, B is no longer waiting.
         assert!(
-            core.with_library(|_, library| library.release_hold(second).unwrap())
+            core.with_library(|_, library| library.history().release_hold(second).unwrap())
                 .unwrap()
         );
         let status_b_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
@@ -1639,7 +1656,7 @@ mod tests {
                     let record = ritornel_engine::ListenRecord {
                         v: ritornel_engine::LISTEN_RECORD_VERSION,
                         listen_id: ritornel_contract::Id::from_bytes([0x72; 16]),
-                        listener: library.default_listener().unwrap().unwrap(),
+                        listener: library.history().default_listener().unwrap().unwrap(),
                         actor_session: None,
                         played_on_server: h.core.server_id(),
                         appearance,
@@ -1674,6 +1691,7 @@ mod tests {
                         shuffle: false,
                     };
                     library
+                        .history()
                         .ingest(ritornel_engine::Observations::Listen {
                             record: &record,
                             stamps: ritornel_engine::SendStamps {
@@ -1685,6 +1703,7 @@ mod tests {
                         .unwrap();
                     let session = server.service_session(SERVICE).unwrap().unwrap();
                     library
+                        .history()
                         .plan_deliveries(session.account, session.scrobble_from_ms.unwrap())
                         .unwrap();
                 })

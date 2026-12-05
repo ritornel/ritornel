@@ -586,8 +586,12 @@ impl Rig {
     }
 
     fn plays(&self) -> Vec<crate::PlayRow> {
-        let listener = self.library.default_listener().unwrap().unwrap();
-        let mut plays = self.library.recent_plays(listener, 100, None).unwrap();
+        let listener = self.library.history().default_listener().unwrap().unwrap();
+        let mut plays = self
+            .library
+            .history()
+            .recent_plays(listener, 100, None)
+            .unwrap();
         plays.reverse();
         plays
     }
@@ -1265,7 +1269,7 @@ fn a_pass_told_to_stop_leaves_the_listens_it_has_not_sent_staged_and_due() {
     let stamps = rig.stamps();
     let ingest = |record: &_, stamps| {
         sent.set(sent.get() + 1);
-        rig.library.ingest_listen(record, stamps, None)
+        rig.library.history().ingest_listen(record, stamps, None)
     };
     let pass = |stop: &dyn Fn() -> bool| {
         deliver_listens_to(
@@ -1316,7 +1320,7 @@ fn a_send_the_stop_cuts_short_is_left_as_it_was_and_taken_once_by_the_next_run()
     let stopping = std::cell::Cell::new(false);
     // The hub takes it, and the stop cuts the wait for its answer short.
     let cut = |record: &_, stamps| {
-        rig.library.ingest_listen(record, stamps, None)?;
+        rig.library.history().ingest_listen(record, stamps, None)?;
         stopping.set(true);
         Err(crate::Error::Playback("the server is stopping".to_owned()))
     };
@@ -1340,7 +1344,11 @@ fn a_send_the_stop_cuts_short_is_left_as_it_was_and_taken_once_by_the_next_run()
         .unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].attempts, 0);
-    assert!(rig.server.failing_deliveries().unwrap().is_none());
+    assert!(
+        ritornel_history::failing_deliveries(&rig.server)
+            .unwrap()
+            .is_none()
+    );
 
     let next = rig.deliver();
     assert_eq!((next.delivered.len(), next.duplicates), (1, 1));

@@ -52,6 +52,7 @@ impl Core {
             // A listening history is its owner's alone, as a backup is, and
             // stays so when its files are copied out of the folder.
             let exported = library
+                .history()
                 .export_record(&partial, at_ms)
                 .map_err(|error| format!("cannot export the record: {error}"))
                 .and_then(|exported| {

@@ -1757,6 +1757,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         )
         .unwrap();
     rig.library
+        .history()
         .set_rating(
             WriteRequest {
                 method: "ratings.set",
@@ -1768,7 +1769,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
             |rev, _| rev.to_string(),
         )
         .unwrap();
-    let listener = rig.library.default_listener().unwrap().unwrap();
+    let listener = rig.library.history().default_listener().unwrap().unwrap();
     let (copy_item, copy_item_pid, copy_asset_pid, copy_app_pid): (
         i64,
         crate::Id,
@@ -1800,6 +1801,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
     // Source-item love on COPY (from an external endpoint).
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     rig.library
@@ -1882,6 +1884,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
             shuffle: false,
         };
         rig.library
+            .history()
             .ingest_listen_by(
                 &record,
                 crate::SendStamps {
@@ -1907,6 +1910,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         })
         .unwrap();
     rig.library
+        .history()
         .set_observation_recording(
             WriteRequest {
                 method: "history.setRecording",
@@ -1961,13 +1965,18 @@ fn where_edit_rating_and_play_land_after_recording_split() {
 
     // 3. Plays: the unpinned listen followed COPY to R2; the pinned listen
     //    stayed on R1, and history rebuild agrees.
-    let plays = rig.library.recent_plays(listener, 10, None).unwrap();
+    let plays = rig
+        .library
+        .history()
+        .recent_plays(listener, 10, None)
+        .unwrap();
     assert_eq!(plays.len(), 2);
     // Newest first: second listen (unpinned -> R2), first listen (pinned -> R1).
     assert_eq!(plays[0].recording, Some(r2_pid));
     assert_eq!(plays[1].recording, Some(r1_pid));
     let dry: i64 = rig
         .library
+        .history()
         .rebuild_history(
             WriteRequest {
                 method: "history.rebuild",
@@ -2138,6 +2147,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         )
         .unwrap();
     rig.library
+        .history()
         .set_rating(
             WriteRequest {
                 method: "ratings.set",
@@ -2149,7 +2159,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
             |rev, _| rev.to_string(),
         )
         .unwrap();
-    let listener = rig.library.default_listener().unwrap().unwrap();
+    let listener = rig.library.history().default_listener().unwrap().unwrap();
     let server_id: crate::Id = rig
         .library
         .read(|connection| {
@@ -2200,6 +2210,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         shuffle: false,
     };
     rig.library
+        .history()
         .ingest_listen_by(
             &listen,
             crate::SendStamps {
@@ -2290,12 +2301,17 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         rig.library.said_of(vec![rec2]).unwrap()[&rec2].rating,
         Some(100)
     );
-    let plays = rig.library.recent_plays(listener, 10, None).unwrap();
+    let plays = rig
+        .library
+        .history()
+        .recent_plays(listener, 10, None)
+        .unwrap();
     assert_eq!(plays.len(), 1);
     assert_eq!(plays[0].recording, Some(rec2_pid));
     assert_eq!(plays[0].appearance, Some(new_app2_pid));
     let dry: i64 = rig
         .library
+        .history()
         .rebuild_history(
             WriteRequest {
                 method: "history.rebuild",
@@ -2386,7 +2402,11 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         rig.library.said_of(vec![rec2]).unwrap()[&rec2].rating,
         Some(100)
     );
-    let plays_after = rig.library.recent_plays(listener, 10, None).unwrap();
+    let plays_after = rig
+        .library
+        .history()
+        .recent_plays(listener, 10, None)
+        .unwrap();
     assert_eq!(plays_after.len(), 1);
     assert_eq!(plays_after[0].recording, Some(rec2_pid));
     assert_eq!(plays_after[0].appearance, Some(new_app2_pid));
@@ -3379,6 +3399,7 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
 
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -3402,13 +3423,14 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
     // Ingesting and binding the imported subject advances `history_input_revision`.
     let before_ingest = history_rev(&rig);
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,
             full: false,
         })
         .unwrap();
-    rig.library.match_library_for(account).unwrap();
+    rig.library.history().match_library_for(account).unwrap();
     assert!(history_rev(&rig) > before_ingest);
     let subject_id: i64 = rig
         .one("SELECT id FROM source_item WHERE item_kind = 'scrobble_subject'")
@@ -3494,7 +3516,7 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
         .parse()
         .unwrap();
     let before_unbind = history_rev(&rig);
-    assert_eq!(rig.library.match_library_for(account).unwrap(), 1);
+    assert_eq!(rig.library.history().match_library_for(account).unwrap(), 1);
     assert!(history_rev(&rig) > before_unbind);
     assert_eq!(
         rig.one(&format!(
@@ -3528,7 +3550,7 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
         )
         .unwrap();
     let before_rebind = history_rev(&rig);
-    assert_eq!(rig.library.match_library_for(account).unwrap(), 1);
+    assert_eq!(rig.library.history().match_library_for(account).unwrap(), 1);
     assert!(history_rev(&rig) > before_rebind);
     assert_eq!(
         rig.one(&format!(

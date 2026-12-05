@@ -55,8 +55,8 @@ pub use jobs::{Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command
 pub use library_store::{
     AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection,
     CatalogProjectionCommit, Client, Command, CommitHook, Committed, Fingerprint, HistoryInputHook,
-    LibraryMeta, LibraryStore, OWN_PLAYER, SubjectKind, Write, WriteRequest, Written,
-    add_player_endpoint,
+    LibraryMeta, LibraryStore, OWN_PLAYER, REACHED_RELEASE_R, REACHED_TA, SubjectKind, Write,
+    WriteRequest, Written, add_player_endpoint,
 };
 pub use link_store::{HubLink, LinkSession};
 pub use ops::{

@@ -195,7 +195,10 @@ impl Core {
         }
         // An applied run keeps the report it was applied with.
         let applied = Self::library(stores, |library| {
-            library.stored_run(params.run_id).map_err(internal)
+            library
+                .history()
+                .stored_run(params.run_id)
+                .map_err(internal)
         })?;
         if applied.is_some() {
             return Err(RpcError::new(
@@ -222,7 +225,10 @@ impl Core {
         let run = self.whole_run(params)?;
         // An applied run needs no dry run: its job ends as done.
         let applied = Self::library(stores, |library| {
-            library.stored_run(params.run_id).map_err(internal)
+            library
+                .history()
+                .stored_run(params.run_id)
+                .map_err(internal)
         })?;
         if applied.is_none()
             && let Some(why) = stale(run.report.as_ref())
@@ -244,7 +250,10 @@ impl Core {
             return Ok(replayed);
         }
         let stored = Self::library(stores, |library| {
-            library.stored_run(params.run_id).map_err(internal)
+            library
+                .history()
+                .stored_run(params.run_id)
+                .map_err(internal)
         })?;
         if stored.is_none() {
             return Err(RpcError::new(
@@ -267,7 +276,10 @@ impl Core {
             .map_err(internal)?
             .ok_or_else(no_run)?;
         run.applied = Self::library(stores, |library| {
-            library.stored_run(params.run_id).map_err(internal)
+            library
+                .history()
+                .stored_run(params.run_id)
+                .map_err(internal)
         })?
         .map(applied);
         // An applied run shows what its apply did, or nothing: never its
@@ -280,7 +292,9 @@ impl Core {
 
     pub(super) fn imports_list(&self, stores: &Stores) -> Result<ImportRuns, RpcError> {
         no_library(stores)?;
-        let runs = Self::library(stores, |library| library.stored_runs().map_err(internal))?;
+        let runs = Self::library(stores, |library| {
+            library.history().stored_runs().map_err(internal)
+        })?;
         Ok(ImportRuns {
             runs: runs.into_iter().map(applied).collect(),
         })
@@ -436,7 +450,7 @@ mod tests {
         let run = Id::from_bytes([9; 16]);
         let streams = core.staging().streams(run, T0).unwrap().unwrap().0;
         core.with_library(|_, library| {
-            library.apply_streams(
+            library.history().apply_streams(
                 ritornel_engine::WriteRequest {
                     method: ritornel_engine::APPLY_METHOD,
                     command: None,
@@ -475,7 +489,7 @@ mod tests {
         let run = Id::from_bytes([9; 16]);
         let streams = core.staging().streams(run, T0).unwrap().unwrap().0;
         core.with_library(|_, library| {
-            library.apply_streams(
+            library.history().apply_streams(
                 ritornel_engine::WriteRequest {
                     method: ritornel_engine::APPLY_METHOD,
                     command: None,
@@ -579,7 +593,10 @@ mod tests {
             before_revision
         );
         assert!(
-            core.with_library(|_, library| library.stored_run(Id::from_bytes([9; 16])).unwrap())
+            core.with_library(|_, library| library
+                .history()
+                .stored_run(Id::from_bytes([9; 16]))
+                .unwrap())
                 .unwrap()
                 .is_none()
         );
@@ -635,7 +652,10 @@ mod tests {
             1
         );
         assert!(
-            core.with_library(|_, library| library.stored_run(Id::from_bytes([9; 16])).unwrap())
+            core.with_library(|_, library| library
+                .history()
+                .stored_run(Id::from_bytes([9; 16]))
+                .unwrap())
                 .unwrap()
                 .is_some_and(|run| run.in_force)
         );
@@ -714,7 +734,7 @@ mod tests {
         let run = Id::from_bytes([9; 16]);
         let streams = core.staging().streams(run, T0).unwrap().unwrap().0;
         core.with_library(|_, library| {
-            library.apply_streams(
+            library.history().apply_streams(
                 ritornel_engine::WriteRequest {
                     method: ritornel_engine::APPLY_METHOD,
                     command: None,
@@ -760,7 +780,7 @@ mod tests {
             before_revision
         );
         assert!(
-            core.with_library(|_, library| library.stored_run(run).unwrap())
+            core.with_library(|_, library| library.history().stored_run(run).unwrap())
                 .unwrap()
                 .is_some_and(|stored| stored.in_force)
         );

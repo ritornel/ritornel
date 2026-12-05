@@ -34,7 +34,7 @@ fn listen(hub: &Hub, start: i64) {
             let record = ListenRecord {
                 v: LISTEN_RECORD_VERSION,
                 listen_id: Id::from_bytes([0x71; 16]),
-                listener: library.default_listener().unwrap().unwrap(),
+                listener: library.history().default_listener().unwrap().unwrap(),
                 actor_session: None,
                 played_on_server: hub.core.server_id(),
                 appearance: id(&appearance),
@@ -69,6 +69,7 @@ fn listen(hub: &Hub, start: i64) {
                 shuffle: false,
             };
             library
+                .history()
                 .ingest(Observations::Listen {
                     record: &record,
                     stamps: SendStamps {
@@ -106,7 +107,7 @@ fn counts(hub: &Hub) -> Vec<(String, i64)> {
         .unwrap()
         .account;
     hub.core
-        .with_library(|_, library| library.delivery_counts(account).unwrap())
+        .with_library(|_, library| library.history().delivery_counts(account).unwrap())
         .unwrap()
 }
 
@@ -129,12 +130,19 @@ async fn lost() -> (Hub, i64) {
         .with_library(|server, library| {
             let session = server.service_session(SERVICE).unwrap().unwrap();
             let from = session.scrobble_from_ms.unwrap();
-            assert_eq!(library.plan_deliveries(session.account, from).unwrap(), 1);
+            assert_eq!(
+                library
+                    .history()
+                    .plan_deliveries(session.account, from)
+                    .unwrap(),
+                1
+            );
             let due = library
+                .history()
                 .take_due_deliveries(session.account, from, 50)
                 .unwrap();
             assert_eq!(due.len(), 1);
-            assert_eq!(library.abandon_sending().unwrap(), 1);
+            assert_eq!(library.history().abandon_sending().unwrap(), 1);
         })
         .unwrap();
     (hub, start)

@@ -1424,6 +1424,7 @@ fn two_releases_of_a_group_chosen_for_both_are_not_kept_apart() {
 fn scrobble_the_bonus_disc(rig: &Rig) {
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -1445,21 +1446,24 @@ fn scrobble_the_bonus_disc(rig: &Rig) {
         cursor: "{}".to_owned(),
     };
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,
             full: false,
         })
         .unwrap();
-    rig.library.match_library_for(account).unwrap();
+    rig.library.history().match_library_for(account).unwrap();
 }
 
 #[test]
 fn a_spotify_stream_of_the_bonus_disc_follows_a_yes_and_its_undo() {
     let rig = album();
-    let mut stream = crate::import_store::tests::stream(1_000_000, 2_000, "Glass Harbour");
+    let mut stream =
+        crate::history_tests::import_store_tests::stream(1_000_000, 2_000, "Glass Harbour");
     stream.album = Some("Tin Weather (Bonus Disc)".to_owned());
     rig.library
+        .history()
         .apply_streams(
             WriteRequest {
                 method: crate::APPLY_METHOD,
@@ -2129,6 +2133,7 @@ fn a_play_never_counts_for_one_song_heard_as_another_after_a_yes_parts_their_fil
     // A scrobble of the main disc's song.
     let account = rig
         .library
+        .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
@@ -2150,13 +2155,14 @@ fn a_play_never_counts_for_one_song_heard_as_another_after_a_yes_parts_their_fil
         cursor: "{}".to_owned(),
     };
     rig.library
+        .history()
         .ingest(crate::Observations::Imports {
             account,
             batch: &batch,
             full: false,
         })
         .unwrap();
-    rig.library.match_library_for(account).unwrap();
+    rig.library.history().match_library_for(account).unwrap();
     // Every bound play's song is the song of the appearance it was heard
     // from, or it was heard from none.
     let mismatched = |rig: &Rig| {

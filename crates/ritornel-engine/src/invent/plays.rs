@@ -347,12 +347,20 @@ pub fn invent_plays(
     }
     plays.sort_unstable_by_key(|play| play.0);
 
-    let account = library.ensure_service_account("lastfm", ACCOUNT, None)?;
+    let account = library
+        .history()
+        .ensure_service_account("lastfm", ACCOUNT, None)?;
     let listener = library
+        .history()
         .default_listener()?
         .ok_or_else(|| InventError("the library has no listener".to_owned()))?;
-    if library.zone_periods_of(listener)?.periods.is_empty() {
-        library.set_zone_periods(
+    if library
+        .history()
+        .zone_periods_of(listener)?
+        .periods
+        .is_empty()
+    {
+        library.history().set_zone_periods(
             WriteRequest {
                 method: "invent.zones",
                 command: None,
@@ -400,7 +408,7 @@ pub fn invent_plays(
             to_ms: last.played_at_ms + 1_000,
         };
         let cursor = format!("{{\"readBefore\":{}}}", span.to_ms / 1_000);
-        let outcome = library.ingest(Observations::Imports {
+        let outcome = library.history().ingest(Observations::Imports {
             account,
             batch: &Batch {
                 records,

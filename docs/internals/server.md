@@ -265,7 +265,7 @@ Ritornel uses ordinary SQLite tables with idempotent command receipts, an outbox
 
 ## Record health
 
-`crates/ritornel-engine/src/record_health.rs` reports whether listening history ingestion or scrobbling is failing, surfaced through `ritornelctl status` and Settings:
+`crates/ritornel-history/src/record_health.rs` reports whether listening history ingestion or scrobbling is failing, surfaced through `ritornelctl status` and Settings:
 
 - **Failing deliveries (`failing_deliveries`):** Queued `observation_outbox` rows that have failed at least once (earliest timestamp, count, latest error).
 - **Failing import jobs (`failing_jobs`):** Failed `lastfm.sync` jobs for an account since its last succeeded job (cleared as soon as a subsequent import succeeds).
