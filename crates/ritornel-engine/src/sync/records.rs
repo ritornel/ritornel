@@ -4,13 +4,12 @@
 
 use std::collections::HashMap;
 
-use ritornel_contract::SyncDeviceUnmanagedFile;
+use ritornel_contract::DeviceUnmanagedFile;
 use ritornel_contract::{
-    SyncDeviceActionErrorCode, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason,
-    SyncDeviceChoice, SyncDeviceFormat, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogClock,
-    SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
-    SyncDevicePurpose, SyncDeviceRuleSpec, SyncDeviceRunError, SyncDeviceRunErrorCode,
-    SyncDeviceSettings, SyncDeviceSetup, SyncDeviceStepName, SyncDeviceWhenFull,
+    DeviceChoice, DeviceFormat, DeviceKind, DeviceLastSync, DeviceLogClock, DeviceLogging,
+    DeviceOnConnect, DeviceOnLibraryChange, DeviceOutcome, DevicePurpose, DeviceSettings,
+    DeviceSetup, DeviceWhenFull, SyncActionErrorCode, SyncActionKind as Kind,
+    SyncActionReason as Reason, SyncRuleSpec, SyncRunError, SyncRunErrorCode, SyncStepName,
 };
 use ritornel_device::{
     Expected, Object, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token, VolumeIdentity,
@@ -40,6 +39,24 @@ pub(super) fn word<T: Serialize>(value: &T) -> Result<String, Error> {
 /// A stored word, read back.
 pub(super) fn of_word<T: DeserializeOwned>(word: String) -> Result<T, Error> {
     Ok(serde_json::from_value(serde_json::Value::String(word))?)
+}
+
+/// A device's kind as `sync_target.kind` stores it: a portable player is
+/// still `player` there, as it was before the wire called it `portable`.
+fn kind_word(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Portable => "player",
+        DeviceKind::Folder => "folder",
+    }
+}
+
+/// A stored `sync_target.kind`, read back.
+fn of_kind_word(word: &str) -> Result<DeviceKind, Error> {
+    match word {
+        "player" => Ok(DeviceKind::Portable),
+        "folder" => Ok(DeviceKind::Folder),
+        _ => Err(Error::Corrupt("a stored device kind is not one")),
+    }
 }
 
 fn unsigned(number: Option<i64>) -> Option<u64> {
@@ -93,14 +110,14 @@ pub struct StoredProbe {
     /// How it was connected, as a word.
     pub mode: Option<String>,
     /// Whether it logs what it plays.
-    pub logging: SyncDeviceLogging,
+    pub logging: DeviceLogging,
     /// Its clock, where it showed one.
     pub device_ms: Option<i64>,
     /// Its host's, at the same moment.
     pub host_ms: Option<i64>,
     /// Which clock the device reported its play log uses, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_clock: Option<SyncDeviceLogClock>,
+    pub log_clock: Option<DeviceLogClock>,
     /// The host's IANA time zone when the probe was read, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_zone: Option<String>,
@@ -118,19 +135,19 @@ pub struct StoredProbe {
 
 /// A run, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncRun {
+pub struct SyncRunRecord {
     /// The run.
     pub id: Id,
     /// Its job.
     pub job: Id,
     /// How it ended. `None` while it is open.
-    pub outcome: Option<SyncDeviceOutcome>,
+    pub outcome: Option<DeviceOutcome>,
     /// Why, where it failed, was cut off, or did not start.
-    pub error: Option<SyncDeviceRunError>,
+    pub error: Option<SyncRunError>,
     /// Whether it began a new epoch.
     pub begin_again: bool,
     /// The last step the run reached.
-    pub last_step: Option<SyncDeviceStepName>,
+    pub last_step: Option<SyncStepName>,
     /// How many actions it has.
     pub actions_total: u64,
     /// How many are done.
@@ -153,7 +170,7 @@ pub struct SyncTarget {
     /// The target.
     pub id: Id,
     /// What sort it is.
-    pub kind: SyncDeviceKind,
+    pub kind: DeviceKind,
     /// Its family.
     pub family: String,
     /// Whether its storage can be taken away.
@@ -163,9 +180,9 @@ pub struct SyncTarget {
     /// Its picture, where one was chosen.
     pub icon_key: Option<String>,
     /// Whether it is Ritornel's yet.
-    pub setup: SyncDeviceSetup,
+    pub setup: DeviceSetup,
     /// Its settings.
-    pub settings: SyncDeviceSettings,
+    pub settings: DeviceSettings,
     /// How its files are laid out.
     pub layout: String,
     /// The folder they are under.
@@ -183,7 +200,7 @@ pub struct SyncTarget {
     /// Its open epoch: the number and the root.
     pub epoch: Option<(u64, Token)>,
     /// What it holds, in order.
-    pub rules: Vec<SyncDeviceRuleSpec>,
+    pub rules: Vec<SyncRuleSpec>,
     /// Incremented each time `rules` is saved.
     pub rules_revision: u64,
     /// How many tracks Ritornel wrote are on it.
@@ -191,7 +208,7 @@ pub struct SyncTarget {
     /// How many albums those are of.
     pub albums: u64,
     /// The run under way, or the last.
-    pub last_run: Option<SyncRun>,
+    pub last_run: Option<SyncRunRecord>,
     /// When it was first seen.
     pub created_at_ms: i64,
 }
@@ -200,7 +217,7 @@ pub struct SyncTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTarget {
     /// What sort it is.
-    pub kind: SyncDeviceKind,
+    pub kind: DeviceKind,
     /// Its family.
     pub family: String,
     /// Whether its storage can be taken away.
@@ -208,9 +225,9 @@ pub struct NewTarget {
     /// Its name.
     pub name: String,
     /// Its format.
-    pub format: SyncDeviceFormat,
+    pub format: DeviceFormat,
     /// What a folder is for.
-    pub purpose: Option<SyncDevicePurpose>,
+    pub purpose: Option<DevicePurpose>,
     /// The longest side of an embedded picture.
     pub cover_px: Option<u32>,
     /// Non-empty layout word recorded for the target (`"artist_album"` for
@@ -230,16 +247,16 @@ pub struct TargetChanges {
     /// Its picture.
     pub icon_key: Option<Option<String>>,
     /// Whether it is set up, ignored or neither.
-    pub setup: Option<SyncDeviceSetup>,
+    pub setup: Option<DeviceSetup>,
     /// What it holds.
-    pub rules: Option<Vec<SyncDeviceRuleSpec>>,
+    pub rules: Option<Vec<SyncRuleSpec>>,
     /// When given, `rules` is only replaced if the target's `rules_revision`
     /// matches; otherwise [`Error::StaleSyncRules`] is returned.
     pub expected_rules_revision: Option<u64>,
     /// Its format.
-    pub format: Option<SyncDeviceFormat>,
+    pub format: Option<DeviceFormat>,
     /// What a folder is for.
-    pub purpose: Option<SyncDevicePurpose>,
+    pub purpose: Option<DevicePurpose>,
     /// The longest side of an embedded picture.
     pub cover_px: Option<Option<u32>>,
     /// Whether an MP3 also ends in an ID3v1 tag.
@@ -249,17 +266,17 @@ pub struct TargetChanges {
     /// The most an always-present folder may hold.
     pub limit_bytes: Option<Option<u64>>,
     /// What happens when what is wanted does not fit.
-    pub when_full: Option<SyncDeviceWhenFull>,
+    pub when_full: Option<DeviceWhenFull>,
     /// What happens when it is attached.
-    pub on_connect: Option<SyncDeviceOnConnect>,
+    pub on_connect: Option<DeviceOnConnect>,
     /// What happens when the library changes.
-    pub on_library_change: Option<SyncDeviceOnLibraryChange>,
+    pub on_library_change: Option<DeviceOnLibraryChange>,
     /// Whether its plays are read.
     pub read_plays: Option<bool>,
     /// Whether they are sent.
     pub scrobble_plays: Option<bool>,
     /// Which clock its play log is written in.
-    pub log_clock: Option<SyncDeviceLogClock>,
+    pub log_clock: Option<DeviceLogClock>,
     /// After how many days away it is asked for.
     pub remind_after_days: Option<Option<u32>>,
 }
@@ -335,7 +352,7 @@ pub struct FrozenAction {
     pub expect_old: Option<Signature>,
     /// Whether the run does it. One it does not is left out, for this
     /// reason.
-    pub left_out: Option<SyncDeviceActionErrorCode>,
+    pub left_out: Option<SyncActionErrorCode>,
 }
 
 /// An action to mark issued, by its place in the run.
@@ -367,7 +384,7 @@ pub struct WindowResult {
     pub written_key: Option<ObjectKey>,
     /// Why, where it was not done: the state it ends in, its error code, and
     /// what the system said.
-    pub failed: Option<(&'static str, SyncDeviceActionErrorCode, Option<String>)>,
+    pub failed: Option<(&'static str, SyncActionErrorCode, Option<String>)>,
 }
 
 /// What a track is shown by in a row of a plan or a run.
@@ -443,7 +460,7 @@ const RUN: &str = "SELECT r.public_id, r.job_uuid, r.outcome, r.error_code, r.er
      FROM sync_run r";
 
 type RawRun = (
-    SyncRun,
+    SyncRunRecord,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -453,7 +470,7 @@ type RawRun = (
 fn run(row: &Row<'_>) -> rusqlite::Result<RawRun> {
     let count = |at: usize| Ok::<_, rusqlite::Error>(unsigned(row.get(at)?).unwrap_or(0));
     Ok((
-        SyncRun {
+        SyncRunRecord {
             id: Id::from_bytes(row.get(0)?),
             job: Id::from_bytes(row.get(1)?),
             outcome: None,
@@ -477,12 +494,12 @@ fn run(row: &Row<'_>) -> rusqlite::Result<RawRun> {
 
 fn with_outcome(
     (mut run, outcome, error_code, error_detail, last_step): RawRun,
-) -> Result<SyncRun, Error> {
+) -> Result<SyncRunRecord, Error> {
     run.outcome = outcome.map(of_word).transpose()?;
     run.error = error_code
-        .map(|code| -> Result<SyncDeviceRunError, Error> {
-            Ok(SyncDeviceRunError {
-                code: of_word::<SyncDeviceRunErrorCode>(code)?,
+        .map(|code| -> Result<SyncRunError, Error> {
+            Ok(SyncRunError {
+                code: of_word::<SyncRunErrorCode>(code)?,
                 detail: error_detail,
             })
         })
@@ -512,7 +529,7 @@ struct Words {
 }
 
 fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
-    use ritornel_contract::SyncDeviceHiRes;
+    use ritornel_contract::DeviceHiRes;
     let px = |at: usize| -> rusqlite::Result<Option<u32>> {
         Ok(row
             .get::<_, Option<i64>>(at)?
@@ -522,22 +539,22 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
         row: row.get(0)?,
         target: SyncTarget {
             id: Id::from_bytes(row.get(1)?),
-            kind: SyncDeviceKind::Folder,
+            kind: DeviceKind::Folder,
             family: row.get(3)?,
             removable: row.get(4)?,
             name: row.get(5)?,
             icon_key: row.get(6)?,
-            setup: SyncDeviceSetup::New,
-            settings: SyncDeviceSettings {
-                format: SyncDeviceFormat::Lossless {
-                    hi_res: SyncDeviceHiRes::AsIs,
+            setup: DeviceSetup::New,
+            settings: DeviceSettings {
+                format: DeviceFormat::Lossless {
+                    hi_res: DeviceHiRes::AsIs,
                 },
                 folder_purpose: None,
                 cover_px: px(10)?,
                 id3v1: row.get(11)?,
                 reserve_bytes: unsigned(row.get(12)?),
                 limit_bytes: unsigned(row.get(13)?),
-                when_full: SyncDeviceWhenFull::Ask,
+                when_full: DeviceWhenFull::Ask,
                 on_connect: None,
                 on_library_change: None,
                 read_plays: row.get(17)?,
@@ -581,7 +598,7 @@ impl Bare {
             mut target,
             words,
         } = self;
-        target.kind = of_word(words.kind)?;
+        target.kind = of_kind_word(&words.kind)?;
         target.setup = of_word(words.setup)?;
         target.settings.format = serde_json::from_str(&words.format)?;
         target.settings.folder_purpose = words.purpose.and_then(|word| match of_word(word.clone()) {
@@ -669,7 +686,7 @@ fn identities(connection: &Connection, target: i64) -> Result<Vec<TargetIdentity
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncDeviceRuleSpec>, Error> {
+fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncRuleSpec>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT public_id, role, unit, query_json, row_limit FROM sync_rule
          WHERE device_id = ?1 ORDER BY position",
@@ -687,8 +704,8 @@ fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncDeviceRuleSpec>
     for row in rows {
         let (rule_id, role, unit, query, limit) = row?;
         let saved: SavedQuery = serde_json::from_str(&query)?;
-        found.push(SyncDeviceRuleSpec {
-            rule_id,
+        found.push(SyncRuleSpec {
+            sync_rule_id: rule_id.into(),
             role: of_word(role)?,
             list: saved.list,
             query: saved.query,
@@ -699,13 +716,13 @@ fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncDeviceRuleSpec>
     Ok(found)
 }
 
-fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncDeviceRuleSpec]) -> Result<(), Error> {
+fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncRuleSpec]) -> Result<(), Error> {
     let connection = write.connection();
     connection.execute("DELETE FROM sync_rule WHERE device_id = ?1", [target])?;
     for (position, rule) in rules.iter().enumerate() {
         let taken: bool = connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM sync_rule WHERE public_id = ?1)",
-            [rule.rule_id.as_bytes()],
+            [rule.sync_rule_id.as_bytes()],
             |row| row.get(0),
         )?;
         if taken {
@@ -716,7 +733,7 @@ fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncDeviceRuleSpec]) -> Re
                (public_id, device_id, role, position, query_json, unit, row_limit, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                rule.rule_id.as_bytes(),
+                rule.sync_rule_id.as_bytes(),
                 target,
                 word(&rule.role)?,
                 i64::try_from(position).unwrap_or(i64::MAX),
@@ -819,14 +836,14 @@ fn used_row(connection: &Connection, target: Id) -> Result<i64, Error> {
 fn close_run(
     write: &Write<'_>,
     run: i64,
-    outcome: SyncDeviceOutcome,
-    error: Option<&SyncDeviceRunError>,
-    last_step: Option<SyncDeviceStepName>,
+    outcome: DeviceOutcome,
+    error: Option<&SyncRunError>,
+    last_step: Option<SyncStepName>,
 ) -> Result<(), Error> {
     let connection = write.connection();
     let skipped_code = match outcome {
-        SyncDeviceOutcome::Stopped => SyncDeviceActionErrorCode::Stopped,
-        _ => SyncDeviceActionErrorCode::CutOff,
+        DeviceOutcome::Stopped => SyncActionErrorCode::Stopped,
+        _ => SyncActionErrorCode::CutOff,
     };
     let outcome = word(&outcome)?;
     let error_code = error.map(|err| word(&err.code)).transpose()?;
@@ -903,7 +920,7 @@ impl LibraryStore {
         }
         self.write(asked, move |write| {
             let id = write.new_id()?;
-            let player = new.kind == SyncDeviceKind::Player;
+            let player = new.kind == DeviceKind::Portable;
             let layout = new.layout.trim();
             write.connection().execute(
                 "INSERT INTO device
@@ -914,7 +931,7 @@ impl LibraryStore {
                          ?9, ?10, 'ask', ?11, ?12, ?13, 0, ?14, ?15)",
                 params![
                     id.as_bytes(),
-                    word(&new.kind)?,
+                    kind_word(new.kind),
                     new.family,
                     new.removable,
                     new.name,
@@ -1088,7 +1105,7 @@ impl LibraryStore {
     /// The first reported `log_clock` seeds this target's endpoint when it is set up.
     pub fn record_sync_read(&self, target: Id, read: ReadRecord) -> Result<(), Error> {
         self.write(request(), move |write| {
-            let prev_log_clock: Option<SyncDeviceLogClock> = write
+            let prev_log_clock: Option<DeviceLogClock> = write
                 .connection()
                 .query_row(
                     "SELECT json_extract(probe_json, '$.logClock')
@@ -1139,15 +1156,15 @@ impl LibraryStore {
     pub fn device_clock_skew_ms(
         &self,
         target: Id,
-        clock: SyncDeviceLogClock,
+        clock: DeviceLogClock,
         device_ms: i64,
         host_ms: i64,
         host_zone: Option<&str>,
     ) -> Result<Option<i64>, Error> {
         let host_zone = host_zone.map(str::to_owned);
         let clock = match clock {
-            SyncDeviceLogClock::Local => ritornel_domain::history::LogClock::Local,
-            SyncDeviceLogClock::Utc => ritornel_domain::history::LogClock::Utc,
+            DeviceLogClock::Local => ritornel_domain::history::LogClock::Local,
+            DeviceLogClock::Utc => ritornel_domain::history::LogClock::Utc,
         };
         self.read_snapshot(move |connection| {
             let listener: Option<i64> = connection
@@ -1239,7 +1256,7 @@ impl LibraryStore {
         target: Id,
         offset: u64,
         limit: u64,
-    ) -> Result<(u64, Vec<SyncDeviceUnmanagedFile>), Error> {
+    ) -> Result<(u64, Vec<DeviceUnmanagedFile>), Error> {
         self.read_snapshot(move |connection| {
             let row = target_row(connection, target)?;
             let total: i64 = connection.query_row(
@@ -1252,7 +1269,7 @@ impl LibraryStore {
                  WHERE device_id = ?1 ORDER BY display_path, object_key LIMIT ?2 OFFSET ?3",
             )?;
             let files = statement.query_map((row, sql_bytes(limit), sql_bytes(offset)), |row| {
-                Ok(SyncDeviceUnmanagedFile {
+                Ok(DeviceUnmanagedFile {
                     path: row.get(0)?,
                     bytes: unsigned(row.get(1)?).unwrap_or(0),
                     modified_ms: row.get(2)?,
@@ -1689,9 +1706,9 @@ impl LibraryStore {
     pub fn close_sync_run(
         &self,
         run: Id,
-        outcome: SyncDeviceOutcome,
-        error: Option<SyncDeviceRunError>,
-        last_step: Option<SyncDeviceStepName>,
+        outcome: DeviceOutcome,
+        error: Option<SyncRunError>,
+        last_step: Option<SyncStepName>,
         write_bps: Option<u64>,
     ) -> Result<(), Error> {
         self.write(request(), move |write| {
@@ -1706,7 +1723,7 @@ impl LibraryStore {
             }
             if matches!(
                 outcome,
-                SyncDeviceOutcome::Complete | SyncDeviceOutcome::FailedInPart
+                DeviceOutcome::Complete | DeviceOutcome::FailedInPart
             ) {
                 connection.execute(
                     "DELETE FROM sync_action AS earlier
@@ -1784,13 +1801,13 @@ impl LibraryStore {
         if open.is_empty() {
             return Ok(Vec::new());
         }
-        let ended: Vec<(i64, SyncDeviceOutcome, Id, Id)> = open
+        let ended: Vec<(i64, DeviceOutcome, Id, Id)> = open
             .into_iter()
             .map(|(row, job, target, run)| {
                 let outcome = if stopped(job) {
-                    SyncDeviceOutcome::Stopped
+                    DeviceOutcome::Stopped
                 } else {
-                    SyncDeviceOutcome::CutOff
+                    DeviceOutcome::CutOff
                 };
                 (row, outcome, target, run)
             })
@@ -1801,8 +1818,8 @@ impl LibraryStore {
             .collect();
         self.write(request(), move |write| {
             for (row, outcome, _, _) in &ended {
-                let err = (*outcome == SyncDeviceOutcome::CutOff).then_some(SyncDeviceRunError {
-                    code: SyncDeviceRunErrorCode::CutOff,
+                let err = (*outcome == DeviceOutcome::CutOff).then_some(SyncRunError {
+                    code: SyncRunErrorCode::CutOff,
                     detail: None,
                 });
                 close_run(write, *row, *outcome, err.as_ref(), None)?;
@@ -1813,7 +1830,7 @@ impl LibraryStore {
     }
 
     /// A run of a target.
-    pub fn sync_run(&self, target: Id, run_id: Id) -> Result<Option<SyncRun>, Error> {
+    pub fn sync_run(&self, target: Id, run_id: Id) -> Result<Option<SyncRunRecord>, Error> {
         self.read(move |connection| {
             connection
                 .query_row(
@@ -1832,7 +1849,7 @@ impl LibraryStore {
 
     /// How the last run of a target that actually started did, and when.
     /// Preflight refusals (`not_started`) do not overwrite `last_sync`.
-    pub fn last_sync(&self, target: Id) -> Result<Option<SyncDeviceLastSync>, Error> {
+    pub fn last_sync(&self, target: Id) -> Result<Option<DeviceLastSync>, Error> {
         self.read(move |connection| {
             let found = connection
                 .query_row(
@@ -1849,7 +1866,7 @@ impl LibraryStore {
                 .map(with_outcome)
                 .transpose()?;
             Ok(found.and_then(|run| {
-                Some(SyncDeviceLastSync {
+                Some(DeviceLastSync {
                     at_ms: run.ended_at_ms?,
                     outcome: run.outcome?,
                     actions_done: run.actions_done,
@@ -2020,7 +2037,7 @@ impl LibraryStore {
                     found.push(super::plan::Choice {
                         action,
                         signature,
-                        choice: SyncDeviceChoice::Skip,
+                        choice: DeviceChoice::Skip,
                     });
                 }
             }
@@ -2215,7 +2232,7 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
         one.reason = of_word(reason)?;
         one.detail = serde_json::from_str(&detail)?;
         if let Some(choice) = choice {
-            let choice: SyncDeviceChoice = of_word(choice)?;
+            let choice: DeviceChoice = of_word(choice)?;
             if let Some(conflict) = &mut one.detail.conflict {
                 conflict.choice = Some(choice);
             }

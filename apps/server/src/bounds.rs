@@ -62,7 +62,7 @@ pub const HUB_CALL_WAIT: Duration = Duration::from_secs(8);
 pub(crate) const PLAYER_CALL_WAIT: Duration = Duration::from_secs(4);
 
 /// The longest a satellite waits for its hub to look an album's discs up
-/// (`corrections.lookup`): the hub asks MusicBrainz about each disc in
+/// (`curation.lookup`): the hub asks MusicBrainz about each disc in
 /// turn, a second apart, each request with a timeout of its own, so a
 /// lookup can take far longer than any other call.
 pub(crate) const HUB_LOOKUP_WAIT: Duration = Duration::from_secs(600);
@@ -73,7 +73,7 @@ pub(crate) const HUB_LOOKUP_WAIT: Duration = Duration::from_secs(600);
 pub(crate) const HUB_DEVICE_WAIT: Duration = Duration::from_secs(90);
 
 /// The longest a satellite waits for its hub to rewrite listening-history time
-/// zones and rebuild derived date indexes (`history.setZones`).
+/// zones and rebuild derived date indexes (`history.setTimeZones`).
 pub(crate) const HUB_REBUILD_WAIT: Duration = Duration::from_secs(120);
 
 /// The bounds one server runs with. [`Default`] is what a server uses. A

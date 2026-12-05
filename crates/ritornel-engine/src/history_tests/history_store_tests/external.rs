@@ -1,7 +1,7 @@
 //! External players in history: the endpoint each has beside its server's
 //! own, what a listen there records, and that a chain runs across them.
 
-use ritornel_contract::{DeviceKind, PlayedVia};
+use ritornel_contract::{HardwareKind, PlayedVia};
 
 use super::*;
 
@@ -12,7 +12,7 @@ fn on_device(at: &Library, key: u8, track: usize, start: i64, ms_played: i64) ->
     ListenRecord {
         player: Some(KITCHEN),
         copy_kind: "stream_master".to_owned(),
-        device_kind: Some(DeviceKind::Speaker),
+        device_kind: Some(HardwareKind::Speaker),
         via: Some(PlayedVia::Upnp),
         ..at.listen(key, track, start, ms_played)
     }
@@ -442,7 +442,7 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         appearance: Id::from_bytes([0x71; 16]),
         asset: Id::from_bytes([0x81; 16]),
         copy_kind: "stream_master".to_owned(),
-        device_kind: Some(DeviceKind::Speaker),
+        device_kind: Some(HardwareKind::Speaker),
         via: Some(PlayedVia::Upnp),
         source_item: Id::from_bytes([0x91; 16]),
         source_revision: 1,

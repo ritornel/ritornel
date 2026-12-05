@@ -8,7 +8,7 @@
 //! more than one, with the other versions of the record under them. Last,
 //! under a rule, one quiet row of the artist's other records.
 //!
-//! What it reads: `album.get` and `history.album`, and the artist's records
+//! What it reads: `albums.get` and `history.album`, and the artist's records
 //! for the row at the foot, read through a view that is closed at once. When
 //! the library changes it is read again; after a change of plays alone, only
 //! the album and your history with it.
@@ -27,7 +27,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, size,
 };
-use ritornel_contract::methods::{AlbumGet, HistoryAlbum, ListClose, ListOpen};
+use ritornel_contract::methods::{AlbumsGet, HistoryAlbum, ListClose, ListOpen};
 use ritornel_contract::{
     AlbumGetParams, AlbumPage, AlbumRef, AlbumTile, AlbumVersion, ContextKind, Event,
     FILTER_VERSION, Filter, HistoryAlbumParams, HistoryOf, Id, LibraryChange, ListKind,
@@ -338,7 +338,7 @@ impl Album {
                 ..HistoryAlbumParams::default()
             };
             let (page, history) = tokio::join!(
-                client.call::<AlbumGet>(&params),
+                client.call::<AlbumsGet>(&params),
                 client.call::<HistoryAlbum>(&of),
             );
             let page = page?;
@@ -377,7 +377,7 @@ impl Album {
                                 view: opened.view.clone(),
                             })
                             .await;
-                        let mine = [page.release_group_id, page.release_id];
+                        let mine = [Id::from(page.release_group_id), Id::from(page.release_id)];
                         Some(
                             opened
                                 .rows
@@ -450,15 +450,12 @@ impl Album {
             .artist_credit
             .as_ref()
             .map(|credit| credit.text.clone());
-        let context = PlayContext {
-            kind: ContextKind::Album,
-            reference: Some(read.page.release_id),
-        };
+        let context = PlayContext::of(ContextKind::Album, Some(read.page.release_id.into()));
         let songs = read.page.tracks.clone();
         self.tracks.update(cx, |tracks, cx| {
             tracks.set(songs, read.page.library_revision, credit, context, cx)
         });
-        if self.row.art != read.page.tile.art_id {
+        if self.row.art != read.page.tile.image_id.map(Into::into) {
             self.reset_picture_reads();
             self.release_cover(cx);
             self.small = None;
@@ -477,7 +474,7 @@ impl Album {
             .more
             .iter()
             .take(columns)
-            .filter_map(|tile| tile.art_id)
+            .filter_map(|tile| tile.image_id.map(Id::from))
             .collect();
         for art in arts {
             self.more_covers
@@ -671,7 +668,9 @@ impl Album {
     pub(crate) fn open_record(&mut self, n: usize, cx: &mut Context<Self>) {
         let Some(tile) = self.more.get(n) else { return };
         let row = Arc::new(TileRow::of_album(tile.clone()));
-        let image = tile.art_id.and_then(|art| self.more_covers.get_any(art));
+        let image = tile
+            .image_id
+            .and_then(|art| self.more_covers.get_any(art.into()));
         let lift = record::Lift::of(&self.landings, row.id, image);
         cx.emit(AlbumEvent::Open(row, lift));
     }
@@ -687,20 +686,20 @@ impl Album {
     /// Why its songs play: as this album.
     fn context(&self) -> Option<PlayContext> {
         let page = self.page.as_ref()?;
-        Some(PlayContext {
-            kind: ContextKind::Album,
-            reference: Some(page.release_id),
-        })
+        Some(PlayContext::of(
+            ContextKind::Album,
+            Some(page.release_id.into()),
+        ))
     }
 
     /// Every track in the order shown: what a double-click plays.
     fn shown(&self) -> Vec<Id> {
-        self.page.as_ref().map_or_else(Vec::new, |page| {
-            page.tracks
-                .iter()
-                .map(|track| track.appearance_id)
-                .collect()
-        })
+        (self.page.as_ref().map_or_else(Vec::new, |page| {
+            page.tracks.iter().map(|track| track.track_id).collect()
+        }))
+        .into_iter()
+        .map(Into::into)
+        .collect::<Vec<_>>()
     }
 
     /// Plays the album from its first track, or shuffled.
@@ -712,7 +711,15 @@ impl Album {
         let context = self.context();
         self.player.update(cx, |player, cx| {
             player
-                .play(PlaySource::Tracks { ids }, None, context, shuffle, cx)
+                .play(
+                    PlaySource::Tracks {
+                        track_ids: ids.into_iter().map(Into::into).collect::<Vec<_>>(),
+                    },
+                    None,
+                    context,
+                    shuffle,
+                    cx,
+                )
                 .detach();
         });
     }
@@ -747,7 +754,10 @@ impl Album {
         if let Some(credit) = credit
             && let Some(artist) = credit.artist_ids.first()
         {
-            cx.emit(AlbumEvent::Artist(*artist, credit.text.clone().into()));
+            cx.emit(AlbumEvent::Artist(
+                (*artist).into(),
+                credit.text.clone().into(),
+            ));
         }
     }
 
@@ -858,7 +868,7 @@ impl Album {
                 track_count: version.track_count,
                 duration_ms: 0,
                 version_count: 0,
-                art_id: page.tile.art_id,
+                image_id: page.tile.image_id,
                 quality: version.quality.clone(),
             };
             let row = Arc::new(TileRow::of_album(tile));
@@ -915,8 +925,8 @@ impl Album {
                     .map_or("", |credit| credit.text.as_str())
             );
             let opened = Arc::new(TileRow::of_album(tile.clone()));
-            let picture = match tile.art_id {
-                Some(art) => self.more_covers.get_any(art),
+            let picture = match tile.image_id {
+                Some(art) => self.more_covers.get_any(art.into()),
                 None => Some(theme::soft_cached(&name, (MORE_CARD * scale).ceil() as u32)),
             };
             let landings = Rc::clone(&self.landings);
@@ -1496,7 +1506,7 @@ mod tests {
         // Every answer is a receipt, which is no album.
         let (net, asked) = hub(Vec::new(), Answers::default());
         let row = TileRow {
-            subject: crate::wall::Subject::Album(AlbumRef::ReleaseGroup { id }),
+            subject: crate::wall::Subject::Album(AlbumRef::ReleaseGroup { id: id.into() }),
             id,
             title: "Invented Album".into(),
             artist: "Invented Artist".into(),
@@ -1510,7 +1520,7 @@ mod tests {
         };
         let (page, cx) = cx.add_window_view(|window, cx| {
             let player = cx.new(|cx| Player::unheard(&link, cx));
-            let album = AlbumRef::ReleaseGroup { id };
+            let album = AlbumRef::ReleaseGroup { id: id.into() };
             let row = Arc::new(row);
             Album::new(Arc::new(net), &link, player, album, row, None, window, cx)
         });
@@ -1532,7 +1542,7 @@ mod tests {
         assert!(button.is_some_and(|button| button.bottom() < window.height));
         cx.simulate_click(button.unwrap_or_default().center(), gpui::Modifiers::none());
         until(cx, "read it again and failed", |cx| {
-            asked.of("album.get").len() == 2 && page.read_with(cx, |page, _| failed(page))
+            asked.of("albums.get").len() == 2 && page.read_with(cx, |page, _| failed(page))
         });
         let during = page.update(cx, |page, cx| {
             page.read(false, cx);

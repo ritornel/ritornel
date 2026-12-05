@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Capability, Id, ListSupport, LogLevel, Method, OnSatellite, Permission, PermissionSet,
+    Capability, ListSupport, LogLevel, Method, OnSatellite, Permission, PermissionSet,
     ServersEvent, TokenRole,
 };
+use crate::{CommandId, JobId, LibraryId, PlayerId, ServerId};
 
 /// A server's own record of its role. The library's hub pointer decides
 /// which server is the hub ("Server identity and hub role" in
@@ -155,13 +156,13 @@ pub enum PlayerKind {
 #[serde(rename_all = "camelCase")]
 pub struct PlayerInfo {
     /// Stable ID for this place. Clients use the ID returned by the list.
-    pub player_id: Id,
+    pub player_id: PlayerId,
     /// Name of the place as shown to the listener.
     pub name: String,
     /// What drives it.
     pub kind: PlayerKind,
     /// The server driving this output.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// Whether this is the player on the server the client called.
     pub is_local: bool,
     /// Whether the player can be reached.
@@ -213,7 +214,7 @@ pub const MAX_CLIENT_TEXT: usize = 100;
 #[serde(rename_all = "camelCase")]
 pub struct PublicDescriptor {
     /// The server's ID: made on first start and never changed.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// The server's display name. Text from another machine: display only.
     pub name: String,
     /// The server's role.
@@ -263,7 +264,7 @@ pub const NONCE_PARAM: &str = "nonce";
 /// advertised contract version and compatibility floor, and the caller's nonce,
 /// so a signature made for one question or contract range answers no other.
 pub fn descriptor_proof(
-    server_id: Id,
+    server_id: ServerId,
     contract_version: u32,
     min_contract_version: u32,
     nonce: &[u8],
@@ -475,7 +476,7 @@ pub struct ServerStatus {
     #[cfg_attr(test, ts(optional))]
     pub transcode: Option<crate::transcode::TranscodeStatus>,
     /// The server's ID.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// The server's display name.
     pub name: String,
     /// The server's role.
@@ -508,7 +509,7 @@ pub struct ServerStatus {
     /// if not. Left out by a server that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub record: Option<RecordStatus>,
+    pub record: Option<HealthReport>,
     /// On a satellite, its hub and whether it answers. Its `library` is
     /// then the hub's. Left out on any other server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -534,14 +535,14 @@ pub struct ServerStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct RecordStatus {
+pub struct HealthReport {
     /// The warnings: what is wrong now and can be put right, oldest first.
     /// Empty when the record advances.
-    pub problems: Vec<RecordProblem>,
+    pub problems: Vec<HealthProblem>,
     /// The notes: what the person should know and can do nothing about,
     /// oldest first. They do not stop the record.
     #[serde(default)]
-    pub notes: Vec<RecordProblem>,
+    pub notes: Vec<HealthProblem>,
 }
 
 /// A warning, one thing that has stopped the record advancing, or a note,
@@ -549,8 +550,8 @@ pub struct RecordStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct RecordProblem {
-    pub kind: RecordProblemKind,
+pub struct HealthProblem {
+    pub kind: HealthProblemKind,
     /// When it began, as Unix milliseconds.
     pub since: i64,
     /// How many listens, scrobbles or imports.
@@ -560,7 +561,7 @@ pub struct RecordProblem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub detail: Option<String>,
-    /// Whether it lasts until `record.dismiss` sets it aside. The others
+    /// Whether it lasts until `health.dismiss` sets it aside. The others
     /// end when what is wrong is put right.
     pub dismissable: bool,
 }
@@ -569,7 +570,7 @@ pub struct RecordProblem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum RecordProblemKind {
+pub enum HealthProblemKind {
     /// The player cannot save the listen it is recording.
     ListenUnsaved,
     /// Listens saved on this server have failed to reach history. They are
@@ -586,7 +587,7 @@ pub enum RecordProblemKind {
     /// The service refuses the requests that carry scrobbles, so none is
     /// taken: a key it no longer accepts, or a request it cannot read.
     /// Those refused are not sent again. It ends when one is taken again,
-    /// or on `record.dismiss`. A play the service declines alone, in a
+    /// or on `health.dismiss`. A play the service declines alone, in a
     /// request it took, is not this: no one can do anything about that.
     ScrobblesRefused,
     /// The service no longer accepts this server's sign-in, so nothing is
@@ -599,7 +600,7 @@ pub enum RecordProblemKind {
     Unreadable,
 }
 
-impl RecordProblemKind {
+impl HealthProblemKind {
     /// The kind as it is written on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -615,16 +616,16 @@ impl RecordProblemKind {
     }
 }
 
-/// The params of `record.dismiss`.
+/// The params of `health.dismiss`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DismissParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
 }
 
-/// The result of `record.dismiss`: the receipt, and the record as the
+/// The result of `health.dismiss`: the receipt, and the record as the
 /// status now says it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -633,7 +634,7 @@ pub struct Dismissed {
     /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
-    pub record: RecordStatus,
+    pub record: HealthReport,
 }
 
 /// Where a server writes its backups, and the last it wrote. A backup is a
@@ -729,7 +730,7 @@ pub struct BackupFailure {
 #[serde(rename_all = "camelCase")]
 pub struct BackupParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
 }
 
 /// The result of `server.backup`: the receipt, and the backup.
@@ -754,7 +755,7 @@ pub struct WatchStatus {
     /// Whether this server is noticing changes on its own now.
     pub on: bool,
     /// Whether watching is turned on for this machine, by
-    /// `library.setWatching`. It is on until turned off. Watching also
+    /// `sources.setWatching`. It is on until turned off. Watching also
     /// needs this server to be the hub, and a run that watches.
     pub enabled: bool,
     /// Why it is not, when it is not.
@@ -765,18 +766,18 @@ pub struct WatchStatus {
     pub folders: Vec<WatchedFolder>,
 }
 
-/// The params of `library.setWatching`.
+/// The params of `sources.setWatching`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WatchingParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// Watch the folders for changes, or stop.
     pub on: bool,
 }
 
-/// The result of `library.setWatching`: the receipt, and watching as the
+/// The result of `sources.setWatching`: the receipt, and watching as the
 /// status now says it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -879,7 +880,7 @@ pub struct AutoRun {
     /// The rescan's job. An import is no job, and has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub job_id: Option<Id>,
+    pub job_id: Option<JobId>,
 }
 
 /// What starts a rescan or an import on its own.
@@ -919,7 +920,7 @@ impl AutoTrigger {
 pub struct LibraryStatus {
     /// The library's ID: made when the library was created and never
     /// changed.
-    pub library_id: Id,
+    pub library_id: LibraryId,
     /// The library revision: it counts the writes to the library, and a
     /// client that holds what it read at this revision may keep it. On a
     /// satellite it is 0: the library is its hub's, and a status answers
@@ -975,7 +976,7 @@ pub struct ServersList {
 #[serde(rename_all = "camelCase")]
 pub struct ServerInfo {
     /// The server's ID.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// The server's display name.
     pub name: String,
     /// The server's role.
@@ -992,22 +993,22 @@ pub struct ServerInfo {
     pub revision: u64,
 }
 
-/// Default number of log entries returned by `server.logs`.
+/// Default number of log entries returned by `ops.logs`.
 pub const DEFAULT_LOG_LIMIT: u32 = 100;
 
-/// Maximum number of log entries returned by `server.logs`.
+/// Maximum number of log entries returned by `ops.logs`.
 pub const MAX_LOG_LIMIT: u32 = 500;
 
-/// The params of `server.logs`: bounded tail of structured server logs.
+/// The params of `ops.logs`: bounded tail of structured server logs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ServerLogsParams {
+pub struct OpsLogsParams {
     /// Target satellite server ID when asking a hub for a linked satellite's
     /// logs. Omitting it (or naming this server) reads this server's logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub server_id: Option<Id>,
+    pub server_id: Option<ServerId>,
     /// Maximum entries to return (1..=[`MAX_LOG_LIMIT`], defaults to
     /// [`DEFAULT_LOG_LIMIT`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1025,7 +1026,7 @@ pub struct ServerLogsParams {
     pub since_ms: Option<i64>,
 }
 
-/// One structured JSONL log entry returned by `server.logs`.
+/// One structured JSONL log entry returned by `ops.logs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -1051,14 +1052,14 @@ pub struct LogEntry {
     pub fields: BTreeMap<String, Value>,
 }
 
-/// The result of `server.logs`: bounded tail of structured log entries in
+/// The result of `ops.logs`: bounded tail of structured log entries in
 /// chronological order (oldest first, ending with the most recent match).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ServerLogs {
+pub struct OpsLogs {
     /// Server ID of the server whose logs were read.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// Display name of the server whose logs were read.
     pub name: String,
     /// Matching log entries in chronological order (oldest to newest).
@@ -1073,22 +1074,23 @@ pub struct ServerLogs {
 mod tests {
     #[test]
     fn a_record_from_a_server_that_gives_no_notes_has_none() {
-        let record: super::RecordStatus = serde_json::from_str(r#"{"problems":[]}"#).unwrap();
+        let record: super::HealthReport = serde_json::from_str(r#"{"problems":[]}"#).unwrap();
         assert!(record.notes.is_empty());
     }
 
     use serde_json::json;
 
     use super::*;
+    use crate::Id;
     use crate::capability;
 
     #[test]
     fn a_player_says_what_drives_it_and_leaves_out_what_is_not_so() {
         let mut player = PlayerInfo {
-            player_id: Id::from_bytes([0xe5; 16]),
+            player_id: (Id::from_bytes([0xe5; 16])).into(),
             name: "Kitchen".to_owned(),
             kind: PlayerKind::External,
-            server_id: Id::from_bytes([0x11; 16]),
+            server_id: (Id::from_bytes([0x11; 16])).into(),
             is_local: false,
             reachable: true,
             since_ms: 1,
@@ -1099,10 +1101,10 @@ mod tests {
             external_source: None,
         };
         let mut wire = json!({
-            "playerId": "e5e5e5e5-e5e5-e5e5-e5e5-e5e5e5e5e5e5",
+            "playerId": "player_e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
             "name": "Kitchen",
             "kind": "external",
-            "serverId": "11111111-1111-1111-1111-111111111111",
+            "serverId": "server_11111111111111111111111111111111",
             "isLocal": false,
             "reachable": true,
             "sinceMs": 1,
@@ -1126,7 +1128,7 @@ mod tests {
 
     fn public() -> PublicDescriptor {
         PublicDescriptor {
-            server_id: Id::from_bytes([0x11; 16]),
+            server_id: (Id::from_bytes([0x11; 16])).into(),
             name: "desk".to_owned(),
             role: ServerRole::Unassigned,
             revision: 1,
@@ -1196,7 +1198,7 @@ mod tests {
             hub_capabilities: None,
         };
         let wire = json!({
-            "serverId": "11111111-1111-1111-1111-111111111111",
+            "serverId": "server_11111111111111111111111111111111",
             "name": "desk",
             "role": "unassigned",
             "revision": 1,
@@ -1240,7 +1242,7 @@ mod tests {
     #[test]
     fn a_field_this_program_does_not_know_is_ignored() {
         let newer = json!({
-            "serverId": "11111111-1111-1111-1111-111111111111",
+            "serverId": "server_11111111111111111111111111111111",
             "name": "desk",
             "role": "unassigned",
             "contractVersion": 14,
@@ -1266,22 +1268,25 @@ mod tests {
     fn descriptor_proof_v2_binds_contract_version_and_floor() {
         let server_id = Id::from_bytes([0x11; 16]);
         let nonce = [0x22; 16];
-        let base = descriptor_proof(server_id, 14, 14, &nonce);
+        let base = descriptor_proof(server_id.into(), 14, 14, &nonce);
         assert!(base.starts_with(b"ritornel descriptor proof v2\0"));
-        assert_ne!(base, descriptor_proof(server_id, 15, 14, &nonce));
-        assert_ne!(base, descriptor_proof(server_id, 14, 13, &nonce));
+        assert_ne!(base, descriptor_proof(server_id.into(), 15, 14, &nonce));
+        assert_ne!(base, descriptor_proof(server_id.into(), 14, 13, &nonce));
         assert_ne!(
             base,
-            descriptor_proof(Id::from_bytes([0x12; 16]), 14, 14, &nonce)
+            descriptor_proof((Id::from_bytes([0x12; 16])).into(), 14, 14, &nonce)
         );
-        assert_ne!(base, descriptor_proof(server_id, 14, 14, &[0x23; 16]));
+        assert_ne!(
+            base,
+            descriptor_proof(server_id.into(), 14, 14, &[0x23; 16])
+        );
     }
 
     #[test]
     fn descriptor_can_and_can_feature_gate_hub_and_satellite_calls() {
         use crate::methods::{
-            CorrectionsLookup, LastfmReportCall, LastfmSignInStart, LastfmStatusCall, LibraryStats,
-            LinkHandoff, LinkInvite, LinkTracksCall, ListOpen, PlaybackGet, ServerStatus,
+            CurationLookup, LastfmReportCall, LastfmSignInStart, LastfmStatusCall, LibraryStats,
+            LinkHandoff, LinkInvite, LinkSnapshotCall, ListOpen, PlaybackGet, ServerStatus,
             SourcesAdd,
         };
 
@@ -1307,7 +1312,7 @@ mod tests {
             hub_min_contract_version: Some(crate::MIN_CONTRACT_VERSION),
             hub_capabilities: Some(vec![
                 capability::LISTS.to_owned(),
-                capability::CORRECTIONS_LOOKUP.to_owned(),
+                capability::CURATION_LOOKUP.to_owned(),
             ]),
         };
 
@@ -1315,14 +1320,14 @@ mod tests {
         assert!(sat.can::<LibraryStats>());
         assert!(sat.can::<ListOpen>());
         assert!(sat.can_feature(Capability::Lists));
-        assert!(sat.can::<CorrectionsLookup>());
+        assert!(sat.can::<CurationLookup>());
         assert!(sat.can::<PlaybackGet>());
         assert!(sat.can::<LastfmStatusCall>());
         assert!(!sat.can::<LastfmReportCall>()); // hub lacks LASTFM capability.
         assert!(!sat.can::<SourcesAdd>()); // Refused on satellite.
         assert!(!sat.can::<LinkInvite>()); // requires_hub.
-        assert!(!sat.can::<LinkTracksCall>()); // link_only.
-        assert!(!sat.can_for_session::<LinkTracksCall>(true)); // satellite-to-hub only.
+        assert!(!sat.can::<LinkSnapshotCall>()); // link_only.
+        assert!(!sat.can_for_session::<LinkSnapshotCall>(true)); // satellite-to-hub only.
         assert!(!sat.can::<LinkHandoff>()); // link_only + HubToSatellite.
         assert!(sat.can_for_session::<LinkHandoff>(true));
         let mut headless_sat = sat.clone();
@@ -1334,7 +1339,7 @@ mod tests {
         // Local capability on satellite.
         assert!(sat.can_feature(Capability::Playback));
         // Forwarded capability present only on hub, not locally compiled into satellite.
-        assert!(sat.can_feature(Capability::CorrectionsLookup));
+        assert!(sat.can_feature(Capability::CurationLookup));
         assert!(!sat.can_feature(Capability::Lastfm));
 
         // On a hub, link_access, requires_hub, and capability gates match dispatch.
@@ -1357,7 +1362,7 @@ mod tests {
         assert!(!hub.can::<PlaybackGet>()); // headless hub has no local playback.
         assert!(hub.can_for_session::<PlaybackGet>(true)); // Play On link routing uses `players`.
         assert!(!hub.can_for_session::<ServerStatus>(true)); // not in hub link allowlist.
-        assert!(hub.can_for_session::<LinkTracksCall>(true));
+        assert!(hub.can_for_session::<LinkSnapshotCall>(true));
         assert!(!hub.can_for_session::<LinkHandoff>(true));
         assert!(hub.can::<LastfmStatusCall>());
         assert!(!hub.can::<LastfmSignInStart>());
@@ -1376,7 +1381,7 @@ mod tests {
         };
         assert!(!unassigned.can::<LinkInvite>());
         assert!(!unassigned.can::<PlaybackGet>());
-        assert!(!unassigned.can_for_session::<LinkTracksCall>(true));
+        assert!(!unassigned.can_for_session::<LinkSnapshotCall>(true));
 
         // Unknown/disconnected hub blocks forwarded calls and forwarded features
         // (including `lists`, even when the satellite advertises `lists` locally).
@@ -1384,7 +1389,7 @@ mod tests {
         assert!(!sat.can::<LibraryStats>());
         assert!(!sat.can::<ListOpen>());
         assert!(!sat.can_feature(Capability::Lists));
-        assert!(!sat.can_feature(Capability::CorrectionsLookup));
+        assert!(!sat.can_feature(Capability::CurationLookup));
 
         // Monotonic revision check: older `servers` events cannot clobber newer state.
         sat.server.revision = 5;
@@ -1421,7 +1426,7 @@ mod tests {
     fn a_status_leaves_out_what_the_system_would_not_say() {
         let mut status = ServerStatus {
             transcode: None,
-            server_id: Id::from_bytes([0x11; 16]),
+            server_id: (Id::from_bytes([0x11; 16])).into(),
             name: "desk".to_owned(),
             role: ServerRole::Hub,
             versions: Versions {
@@ -1432,7 +1437,7 @@ mod tests {
                 library_schema: Some(1),
             },
             library: Some(LibraryStatus {
-                library_id: Id::from_bytes([0x1b; 16]),
+                library_id: (Id::from_bytes([0x1b; 16])).into(),
                 revision: 58,
             }),
             free_disk: FreeDisk {
@@ -1447,7 +1452,7 @@ mod tests {
             audio_problem: None,
         };
         let mut wire = json!({
-            "serverId": "11111111-1111-1111-1111-111111111111",
+            "serverId": "server_11111111111111111111111111111111",
             "name": "desk",
             "role": "hub",
             "versions": {
@@ -1457,7 +1462,7 @@ mod tests {
                 "serverSchema": 2,
                 "librarySchema": 1,
             },
-            "library": { "libraryId": "1b1b1b1b-1b1b-1b1b-1b1b-1b1b1b1b1b1b", "revision": 58 },
+            "library": { "libraryId": "library_1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b", "revision": 58 },
             "freeDisk": { "dataBytes": 1_000 },
             "logPath": "/srv/ritornel/logs",
         });

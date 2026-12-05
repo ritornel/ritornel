@@ -187,7 +187,7 @@ async fn a_ticket_opens_one_socket_of_the_kind_the_credential_holds() {
         assert_eq!(descriptor["result"]["tokenRole"], "owner");
         assert_eq!(
             descriptor["result"]["serverId"],
-            running.server.server_id().to_string()
+            ritornel_client::contract::ServerId::from(running.server.server_id()).to_string()
         );
         // The local credential holds a full session, so its ticket opens
         // one: the status needs it.

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 14,
+  "contractVersion": 15,
   "name": "reconnect_refresh",
   "description": "Two real ritornel-server sessions proving missed mutations during disconnect are recovered via snapshot refresh on reconnect.",
   "sessions": [
@@ -13,9 +13,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 14,
+              "contractVersion": 15,
               "kind": "cli",
-              "minContractVersion": 14,
+              "minContractVersion": 15,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -47,10 +47,10 @@
                 "players",
                 "devices",
                 "playback",
-                "corrections.lookup",
+                "curation.lookup",
                 "lastfm"
               ],
-              "contractVersion": 14,
+              "contractVersion": 15,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxViews": 16,
@@ -108,7 +108,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 14,
+              "minContractVersion": 15,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",
@@ -123,7 +123,7 @@
               "publicKey": "0000000000000000000000000000000000000000000000000000000000000000",
               "revision": 2,
               "role": "hub",
-              "serverId": "00000000-0000-7000-8000-000000000001",
+              "serverId": "server_00000000000070008000000000000001",
               "tokenRole": "owner"
             }
           }
@@ -158,7 +158,7 @@
                   "players",
                   "devices",
                   "playback",
-                  "corrections.lookup",
+                  "curation.lookup",
                   "lastfm"
                 ],
                 "server": {
@@ -167,7 +167,7 @@
                   "reachable": true,
                   "revision": 2,
                   "role": "hub",
-                  "serverId": "00000000-0000-7000-8000-000000000001"
+                  "serverId": "server_00000000000070008000000000000001"
                 }
               },
               "topics": [
@@ -249,9 +249,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 14,
+              "contractVersion": 15,
               "kind": "cli",
-              "minContractVersion": 14,
+              "minContractVersion": 15,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -283,10 +283,10 @@
                 "players",
                 "devices",
                 "playback",
-                "corrections.lookup",
+                "curation.lookup",
                 "lastfm"
               ],
-              "contractVersion": 14,
+              "contractVersion": 15,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxViews": 16,
@@ -344,7 +344,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 14,
+              "minContractVersion": 15,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",
@@ -359,7 +359,7 @@
               "publicKey": "0000000000000000000000000000000000000000000000000000000000000000",
               "revision": 2,
               "role": "hub",
-              "serverId": "00000000-0000-7000-8000-000000000001",
+              "serverId": "server_00000000000070008000000000000001",
               "tokenRole": "owner"
             }
           }
@@ -394,7 +394,7 @@
                   "players",
                   "devices",
                   "playback",
-                  "corrections.lookup",
+                  "curation.lookup",
                   "lastfm"
                 ],
                 "server": {
@@ -403,7 +403,7 @@
                   "reachable": true,
                   "revision": 2,
                   "role": "hub",
-                  "serverId": "00000000-0000-7000-8000-000000000001"
+                  "serverId": "server_00000000000070008000000000000001"
                 }
               },
               "topics": [

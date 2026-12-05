@@ -398,11 +398,11 @@ fn fetch_cover(core: &Arc<Core>, art: Id, runtime: &Handle, covers: Sender<Messa
 fn player_state(state: PlaybackState) -> PlayerState {
     let signed = |ms: u64| i64::try_from(ms).unwrap_or(i64::MAX);
     let track = state.track.map(|track| {
-        let mut shown = TrackDisplay::new(track.appearance_id);
+        let mut shown = TrackDisplay::new(track.track_id.into());
         shown.title = track.title;
         shown.artist = track.artist;
         shown.album = track.album;
-        shown.art = track.art_id;
+        shown.art = track.image_id.map(Into::into);
         shown
     });
     PlayerState {
@@ -414,7 +414,7 @@ fn player_state(state: PlaybackState) -> PlayerState {
             PlaybackStatus::Buffering => Status::Buffering,
         },
         current: state.entry_id.map(|entry_id| NowPlaying {
-            entry_id,
+            entry_id: entry_id.into(),
             index: state.index.map_or(0, |index| index as usize),
             track,
             format: None,

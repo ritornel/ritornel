@@ -600,7 +600,12 @@ async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, 
             if let Some(shell) = shell_of(root, cx) {
                 shell.update(cx, |shell, cx| match row {
                     Row::Artist(artist) => {
-                        shell.open_artist(artist.artist_id, wanted.to_owned().into(), window, cx);
+                        shell.open_artist(
+                            artist.artist_id.into(),
+                            wanted.to_owned().into(),
+                            window,
+                            cx,
+                        );
                     }
                     Row::Album(tile) => {
                         let row = Arc::new(crate::wall::TileRow::of_album(tile));

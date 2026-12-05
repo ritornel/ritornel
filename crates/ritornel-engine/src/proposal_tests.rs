@@ -170,7 +170,7 @@ pub(crate) fn album_with(main: &[(&str, &str)]) -> Rig {
         },
     ];
     let request = WriteRequest {
-        method: "corrections.lookup",
+        method: "curation.lookup",
         command: Some(Command {
             id: Id::from_bytes([0xe1; 16]),
             fingerprint: Fingerprint::of("keep", &[1]),
@@ -191,12 +191,12 @@ pub(crate) fn album_with(main: &[(&str, &str)]) -> Rig {
 #[test]
 fn the_bonus_disc_filed_apart_is_proposed_as_the_album_and_says_what_it_rests_on() {
     let rig = album();
-    let summary = rig.library.corrections_summary().unwrap();
+    let summary = rig.library.curation_list().unwrap().summary;
     // Each disc as the album, and the two as one release of it.
     assert_eq!((summary.open, summary.groups, summary.moves), (3, 1, 3));
     let list: Vec<_> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
@@ -208,7 +208,7 @@ fn the_bonus_disc_filed_apart_is_proposed_as_the_album_and_says_what_it_rests_on
         .iter()
         .find(|proposal| proposal.folder.ends_with("Bonus"))
         .unwrap();
-    let (_, whole) = rig.library.proposal(bonus.proposal_id).unwrap();
+    let (_, whole) = rig.library.proposal(bonus.proposal_id.into()).unwrap();
     assert_eq!(whole.files.len(), 2);
     // Its own disc, and the main disc its join was worked out with.
     let rests_on: Vec<(&str, u32)> = whole
@@ -238,7 +238,7 @@ fn the_bonus_disc_filed_apart_is_proposed_as_the_album_and_says_what_it_rests_on
 #[test]
 fn the_preview_is_one_album_of_two_discs_and_writes_nothing() {
     let rig = album();
-    let list = rig.library.proposals().unwrap().proposals;
+    let list = rig.library.curation_list().unwrap().proposals;
     let (revision, before) = (rig.revision(), rig.dump());
     let choices: Vec<Choice> = list
         .iter()
@@ -301,11 +301,11 @@ fn proposals_derived_again_keep_their_ids_and_write_nothing_new() {
     let mut rig = album();
     let ids: Vec<Id> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .iter()
-        .map(|p| p.proposal_id)
+        .map(|p| p.proposal_id.into())
         .collect();
     let revisions_before =
         rig.one("SELECT count(*) FROM library_revision WHERE method LIKE 'corrections.%'");
@@ -319,11 +319,11 @@ fn proposals_derived_again_keep_their_ids_and_write_nothing_new() {
     rig.scan();
     let again: Vec<Id> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .iter()
-        .map(|p| p.proposal_id)
+        .map(|p| p.proposal_id.into())
         .collect();
     assert_eq!(again, ids);
     assert_eq!(
@@ -337,21 +337,21 @@ fn proposals_are_derived_deterministically_in_ram_after_cache_invalidation() {
     let rig = album();
     let before: Vec<(Id, String)> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
-        .map(|p| (p.proposal_id, p.fingerprint))
+        .map(|p| (p.proposal_id.into(), p.fingerprint))
         .collect();
     assert!(!before.is_empty());
     rig.library.clear_evidence_cache();
     let after: Vec<(Id, String)> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
-        .map(|p| (p.proposal_id, p.fingerprint))
+        .map(|p| (p.proposal_id.into(), p.fingerprint))
         .collect();
     assert_eq!(after, before);
 }
@@ -361,11 +361,11 @@ fn a_missing_file_keeps_its_place_and_its_proposal() {
     let mut rig = album();
     let ids: Vec<Id> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .iter()
-        .map(|p| p.proposal_id)
+        .map(|p| p.proposal_id.into())
         .collect();
     let gone = rig
         .root()
@@ -375,23 +375,23 @@ fn a_missing_file_keeps_its_place_and_its_proposal() {
     rig.scan();
     let again: Vec<Id> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .iter()
-        .map(|p| p.proposal_id)
+        .map(|p| p.proposal_id.into())
         .collect();
     assert_eq!(again, ids);
     std::fs::write(&gone, kept).unwrap();
     rig.stamp(&gone);
     rig.scan();
-    assert_eq!(rig.library.proposals().unwrap().proposals.len(), 3);
+    assert_eq!(rig.library.curation_list().unwrap().proposals.len(), 3);
 }
 
 #[test]
 fn a_preview_refuses_a_proposal_twice_or_choices_that_disagree() {
     let rig = album();
-    let list = rig.library.proposals().unwrap().proposals;
+    let list = rig.library.curation_list().unwrap().proposals;
     let twice = [
         Choice {
             proposal_id: list[0].proposal_id,

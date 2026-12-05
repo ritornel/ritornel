@@ -423,8 +423,9 @@ mod tests {
     }
 
     fn server_json(pid: u32, endpoint: &str) -> String {
+        let id = format!("server_{}", "1".repeat(32));
         format!(
-            r#"{{"pid":{pid},"endpoint":"{endpoint}","serverId":"11111111-1111-1111-1111-111111111111","contractVersion":{CONTRACT_VERSION},"minContractVersion":{MIN_CONTRACT_VERSION}}}"#
+            r#"{{"pid":{pid},"endpoint":"{endpoint}","serverId":"{id}","contractVersion":{CONTRACT_VERSION},"minContractVersion":{MIN_CONTRACT_VERSION}}}"#
         )
     }
 

@@ -603,7 +603,7 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
             .history()
             .set_zone_periods(
                 WriteRequest {
-                    method: "history.setZones",
+                    method: "history.setTimeZones",
                     command: None,
                     client: None,
                 },
@@ -653,7 +653,7 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
     assert_eq!(rig.library.history().derived_history().unwrap(), derived);
     let refused = rig.library.history().set_zone_periods(
         WriteRequest {
-            method: "history.setZones",
+            method: "history.setTimeZones",
             command: None,
             client: None,
         },
@@ -1458,7 +1458,7 @@ pub(crate) fn stream(
         offline_timestamp: None,
         incognito: Some(false),
         platform: Some(ritornel_contract::Platform::Mac),
-        device_kind: Some(ritornel_contract::DeviceKind::Computer),
+        device_kind: Some(ritornel_contract::HardwareKind::Computer),
         via: Some(ritornel_contract::PlayedVia::App),
     }
 }
@@ -1804,7 +1804,7 @@ fn a_row_a_later_archive_spells_otherwise_keeps_the_record_it_was_stored_with() 
 
 #[test]
 fn a_later_reader_says_again_what_a_stream_played_on_and_stores_no_row() {
-    use ritornel_contract::{DeviceKind, PlayedVia};
+    use ritornel_contract::{HardwareKind, PlayedVia};
     let rig = rig();
     let first = stream(T0 - 3 * HOUR, 200_000, "Paper Kites");
     apply(&rig, 1, vec![first.clone()]);
@@ -1822,7 +1822,7 @@ fn a_later_reader_says_again_what_a_stream_played_on_and_stores_no_row() {
     // later run says.
     let mut later = first;
     later.platform = None;
-    later.device_kind = Some(DeviceKind::Speaker);
+    later.device_kind = Some(HardwareKind::Speaker);
     later.via = Some(PlayedVia::Cast);
     later.skipped = Some(true);
     let again = apply(&rig, 2, vec![later.clone()]);

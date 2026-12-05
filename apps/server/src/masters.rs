@@ -462,7 +462,7 @@ async fn fetch(master: &Master) -> Result<(), CutOff> {
     let path = format!(
         "{}/{}/{}/{}",
         route::AUDIO,
-        master.appearance,
+        ritornel_contract::TrackId::from(master.appearance),
         copy.source_item_id,
         copy.revision
     );
@@ -685,9 +685,9 @@ mod tests {
     /// whole but for its name, and held by `masters` as one that comes.
     fn coming(masters: &Masters, scratch: &Scratch, through: &Arc<Uplink>) -> Arc<Master> {
         let copy = HubCopy {
-            source_item_id: Id::from_bytes([1; 16]),
+            source_item_id: (Id::from_bytes([1; 16])).into(),
             revision: 1,
-            asset_id: Id::from_bytes([2; 16]),
+            audio_asset_id: (Id::from_bytes([2; 16])).into(),
             duration_ms: 1_000,
             size_bytes: 64,
             extension: "flac".to_owned(),
@@ -816,9 +816,9 @@ mod tests {
             let scratch = Scratch::new();
             let through = Arc::new(uplink());
             let copy = HubCopy {
-                source_item_id: Id::from_bytes([1; 16]),
+                source_item_id: (Id::from_bytes([1; 16])).into(),
                 revision: 1,
-                asset_id: Id::from_bytes([2; 16]),
+                audio_asset_id: (Id::from_bytes([2; 16])).into(),
                 duration_ms: 1_000,
                 size_bytes: 4,
                 extension: "flac".to_owned(),

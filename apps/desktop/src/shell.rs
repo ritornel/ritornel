@@ -1042,11 +1042,13 @@ impl Shell {
                 }
             }
             SearchEvent::Play(song) => {
-                let source = ritornel_contract::PlaySource::Tracks { ids: vec![*song] };
-                let context = Some(ritornel_contract::PlayContext {
-                    kind: ritornel_contract::ContextKind::Manual,
-                    reference: None,
-                });
+                let source = ritornel_contract::PlaySource::Tracks {
+                    track_ids: vec![(*song).into()],
+                };
+                let context = Some(ritornel_contract::PlayContext::of(
+                    ritornel_contract::ContextKind::Manual,
+                    None,
+                ));
                 self.player
                     .update(cx, |player, cx| {
                         player.play(source, None, context, false, cx)
@@ -2692,6 +2694,7 @@ mod notice_tests {
 
 #[cfg(test)]
 mod scrub_isolation_tests {
+    use ritornel_contract::{QueueEntryId, RecordingId, TrackId};
     use std::time::Duration;
 
     use gpui::{
@@ -2715,7 +2718,7 @@ mod scrub_isolation_tests {
             "repeat": "off",
             "queueRevision": 1,
             "queueLength": 2,
-            "entryId": entry,
+            "entryId": QueueEntryId::from(entry),
             "output": {"name": "null", "mode": "shared", "sampleRateHz": 44100, "channels": 2}
         }))
         .unwrap_or_else(|err| unreachable!("invented playback state parses: {err}"))
@@ -2769,7 +2772,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: playback_state(1, "playing", entry, 10_000),
                 },
             ))));
@@ -2789,8 +2792,8 @@ mod scrub_isolation_tests {
         for position_ms in [15_000, 16_000] {
             link.update(cx, |_, cx| {
                 cx.emit(LinkEvent::Server(Event::Progress(ProgressEvent {
-                    player: None,
-                    entry_id: entry,
+                    player_id: None,
+                    entry_id: entry.into(),
                     position_ms,
                     playing: true,
                 })));
@@ -2824,7 +2827,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: playback_state(2, "paused", entry, 16_000),
                 },
             ))));
@@ -2860,7 +2863,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: playback_state(1, "playing", entry, 10_000),
                 },
             ))));
@@ -2975,7 +2978,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: playback_state(1, "playing", entry, 10_000),
                 },
             ))));
@@ -3019,7 +3022,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: playback_state(1, "playing", entry, 10_000),
                 },
             ))));
@@ -3085,7 +3088,7 @@ mod scrub_isolation_tests {
             link.update(cx, |_, cx| {
                 cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                     PlaybackEvent {
-                        player: None,
+                        player_id: None,
                         state: playback_state(1, "playing", entry, 30_000),
                     },
                 ))));
@@ -3223,7 +3226,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: playback_state(1, "buffering", entry, 0),
                 },
             ))));
@@ -3277,7 +3280,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: playback_state(1, "playing", entry, 30_000),
                 },
             ))));
@@ -3368,7 +3371,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: playback_state(1, "playing", entry, 30_000),
                 },
             ))));
@@ -3541,7 +3544,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: empty_state,
                 },
             ))));
@@ -3558,8 +3561,8 @@ mod scrub_isolation_tests {
         let mut with_track = playback_state(3, "playing", entry, 30_000);
         with_track.track = Some(
             serde_json::from_value(serde_json::json!({
-                "appearanceId": entry,
-                "recordingId": entry,
+                "trackId": TrackId::from(entry),
+                "recordingId": RecordingId::from(entry),
                 "title": "Track",
                 "artist": "Artist",
                 "loved": false
@@ -3569,7 +3572,7 @@ mod scrub_isolation_tests {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: with_track,
                 },
             ))));

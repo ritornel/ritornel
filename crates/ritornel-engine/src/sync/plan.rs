@@ -3,10 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{
-    Format, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceAmount,
-    SyncDeviceAttentionCode, SyncDeviceBasis, SyncDeviceByRule, SyncDeviceChoice, SyncDeviceCount,
-    SyncDeviceCounts, SyncDeviceFigures, SyncDeviceHow, SyncDeviceRoom, SyncDeviceSpace,
-    SyncDeviceWhenFull,
+    DeviceAmount, DeviceAttentionCode, DeviceBasis, DeviceByRule, DeviceChoice, DeviceCount,
+    DeviceCounts, DeviceFigures, DeviceHow, DeviceRoom, DeviceSpace, DeviceWhenFull, Format,
+    SyncActionKind as Kind, SyncActionReason as Reason,
 };
 use ritornel_device::mounted::folded;
 use ritornel_device::{
@@ -52,7 +51,7 @@ pub struct Made {
     /// The codec of its audio.
     pub codec: Codec,
     /// How its audio is made.
-    pub how: SyncDeviceHow,
+    pub how: DeviceHow,
     /// What it comes to.
     pub size: FileSize,
     /// How much audio there is to encode first: none where it is sent as it
@@ -201,7 +200,7 @@ pub struct Choice {
     /// What the device's file was told by.
     pub signature: String,
     /// The choice.
-    pub choice: SyncDeviceChoice,
+    pub choice: DeviceChoice,
 }
 
 /// The settings a plan is made by.
@@ -212,7 +211,7 @@ pub struct Settings {
     /// The most an always-present folder may hold.
     pub limit_bytes: Option<u64>,
     /// What happens when what is wanted does not fit.
-    pub when_full: SyncDeviceWhenFull,
+    pub when_full: DeviceWhenFull,
 }
 
 const RESERVE_BYTES: u64 = 256_000_000;
@@ -245,7 +244,7 @@ pub struct Inputs<'a> {
     /// What was seen.
     pub seen: &'a Seen,
     /// Whether that was in this session.
-    pub basis: SyncDeviceBasis,
+    pub basis: DeviceBasis,
     /// The room there is.
     pub storage: Storage,
     /// The settings.
@@ -280,7 +279,7 @@ pub struct Conflict {
     /// choice can be made.
     pub signature: Option<Signature>,
     /// The choice made, where it is of this file.
-    pub choice: Option<SyncDeviceChoice>,
+    pub choice: Option<DeviceChoice>,
 }
 
 /// Where an action's file goes or lives on the device.
@@ -379,7 +378,7 @@ pub struct Closing {
 }
 
 /// A plan's figures, as the contract has them.
-pub type Figures = SyncDeviceFigures;
+pub type Figures = DeviceFigures;
 
 /// What a sync would do.
 #[derive(Debug, Clone, PartialEq)]
@@ -392,22 +391,22 @@ pub struct Plan {
     /// Whether all that is wanted fits.
     pub fits: bool,
     /// What of it does not.
-    pub cut: SyncDeviceAmount,
+    pub cut: DeviceAmount,
     /// What it does, counted.
-    pub counts: SyncDeviceCounts,
+    pub counts: DeviceCounts,
     /// The room there is, and after it.
-    pub room: SyncDeviceRoom,
+    pub room: DeviceRoom,
     /// Its figures.
     pub figures: Figures,
     /// Its figures without replaces for tags or a picture alone.
     pub figures_skipping_retags: Figures,
     /// What it copies and cuts for each rule.
-    pub by_rule: Vec<SyncDeviceByRule>,
+    pub by_rule: Vec<DeviceByRule>,
     /// What each rule comes to, cut or not.
-    pub wanted: Vec<(Id, SyncDeviceAmount)>,
+    pub wanted: Vec<(Id, DeviceAmount)>,
     /// What all rules want together before any space cut, each album and
     /// track counted once.
-    pub wanted_total: SyncDeviceAmount,
+    pub wanted_total: DeviceAmount,
     /// How many tracks are to be encoded.
     pub encodes_needed: u64,
     /// How many that are to be sent are encoded already.
@@ -670,7 +669,7 @@ impl<'a> Making<'a> {
     }
 
     /// The choice on a conflict, where it is of the file there is now.
-    fn choice(&self, path: &str, signature: Option<Signature>) -> Option<SyncDeviceChoice> {
+    fn choice(&self, path: &str, signature: Option<Signature>) -> Option<DeviceChoice> {
         let id = self.action_id(Kind::Conflict, path);
         let signature = signature_text(&signature?);
         self.inputs
@@ -718,8 +717,8 @@ impl<'a> Making<'a> {
                     let key_text = key.to_storage();
                     match (self.choice(&key_text, signature), signature) {
                         _ if same => Standing::Same,
-                        (Some(SyncDeviceChoice::KeepDevice), _) => Standing::Dropped,
-                        (Some(SyncDeviceChoice::KeepLibrary), Some(found)) => {
+                        (Some(DeviceChoice::KeepDevice), _) => Standing::Dropped,
+                        (Some(DeviceChoice::KeepLibrary), Some(found)) => {
                             Standing::Overruled(found)
                         }
                         (choice, _) => Standing::Changed(Conflict {
@@ -1005,8 +1004,8 @@ impl<'a> Making<'a> {
             // Only a person says that the last copy goes.
             Master::Gone => {
                 match self.choice(&baseline.object_key.to_storage(), Some(baseline.signature)) {
-                    Some(SyncDeviceChoice::KeepLibrary) => Unwanted::Remove,
-                    Some(SyncDeviceChoice::KeepDevice) => Unwanted::Drop,
+                    Some(DeviceChoice::KeepLibrary) => Unwanted::Remove,
+                    Some(DeviceChoice::KeepDevice) => Unwanted::Drop,
                     choice => Unwanted::Conflict(choice),
                 }
             }
@@ -1018,7 +1017,7 @@ enum Unwanted {
     Remove,
     Keep,
     Drop,
-    Conflict(Option<SyncDeviceChoice>),
+    Conflict(Option<DeviceChoice>),
 }
 
 impl Plan {
@@ -1370,9 +1369,9 @@ impl Making<'_> {
     ) -> Plan {
         let cluster = self.cluster();
         let storage = &self.inputs.storage;
-        let mut counts = SyncDeviceCounts::default();
+        let mut counts = DeviceCounts::default();
         for action in &actions {
-            let count: &mut SyncDeviceCount = match (action.kind, action.reason) {
+            let count: &mut DeviceCount = match (action.kind, action.reason) {
                 (Kind::Add, _) => &mut counts.add,
                 (Kind::Replace, Reason::Tags) => &mut counts.replace.tags,
                 (Kind::Replace, Reason::Cover) => &mut counts.replace.cover,
@@ -1455,7 +1454,7 @@ impl Making<'_> {
             }
         };
         let encodes = |made: bool| {
-            let encoded = |file: &Made| file.how != SyncDeviceHow::AsIs;
+            let encoded = |file: &Made| file.how != DeviceHow::AsIs;
             actions
                 .iter()
                 .filter(writes)
@@ -1469,7 +1468,7 @@ impl Making<'_> {
             .iter()
             .map(|object| takes(object.bytes, cluster))
             .sum();
-        let now = SyncDeviceSpace {
+        let now = DeviceSpace {
             managed_bytes: cut.managed,
             unmanaged_bytes,
             free_bytes: storage.free_bytes,
@@ -1480,12 +1479,12 @@ impl Making<'_> {
             fits,
             cut: cut_amount,
             counts,
-            room: SyncDeviceRoom {
+            room: DeviceRoom {
                 capacity_bytes: storage.total_bytes,
                 limit_bytes: self.inputs.settings.limit_bytes,
                 reserve_bytes: cut.reserve,
                 now,
-                after: Some(SyncDeviceSpace {
+                after: Some(DeviceSpace {
                     managed_bytes: cut
                         .managed
                         .saturating_sub(gained + given_up)
@@ -1538,10 +1537,10 @@ impl Making<'_> {
         actions: &[Action],
         cut: &Cut,
     ) -> (
-        Vec<SyncDeviceByRule>,
-        Vec<(Id, SyncDeviceAmount)>,
-        SyncDeviceAmount,
-        SyncDeviceAmount,
+        Vec<DeviceByRule>,
+        Vec<(Id, DeviceAmount)>,
+        DeviceAmount,
+        DeviceAmount,
     ) {
         #[derive(Default)]
         struct Amount {
@@ -1555,8 +1554,8 @@ impl Making<'_> {
                 self.tracks += 1;
                 self.bytes += bytes;
             }
-            fn amount(&self) -> SyncDeviceAmount {
-                SyncDeviceAmount {
+            fn amount(&self) -> DeviceAmount {
+                DeviceAmount {
                     albums: self.albums.len() as u64,
                     tracks: self.tracks,
                     bytes: self.bytes,
@@ -1604,8 +1603,8 @@ impl Making<'_> {
         (
             order
                 .iter()
-                .map(|rule| SyncDeviceByRule {
-                    rule_id: *rule,
+                .map(|rule| DeviceByRule {
+                    sync_rule_id: (*rule).into(),
                     copy: amount(&copied, rule),
                     cut: amount(&left, rule),
                 })
@@ -1644,11 +1643,11 @@ pub enum Breaker {
 
 impl Breaker {
     /// The typed contract attention code for this breaker.
-    pub const fn as_code(self) -> SyncDeviceAttentionCode {
+    pub const fn as_code(self) -> DeviceAttentionCode {
         match self {
-            Self::DoesNotFit => SyncDeviceAttentionCode::DoesNotFit,
-            Self::Conflict => SyncDeviceAttentionCode::Conflict,
-            Self::ManyChanges => SyncDeviceAttentionCode::ManyChanges,
+            Self::DoesNotFit => DeviceAttentionCode::DoesNotFit,
+            Self::Conflict => DeviceAttentionCode::Conflict,
+            Self::ManyChanges => DeviceAttentionCode::ManyChanges,
         }
     }
 }
@@ -1661,7 +1660,7 @@ const ONE_IN: u64 = 50;
 /// What keeps a plan from starting by itself.
 pub fn breakers(plan: &Plan, settings: &Settings) -> Vec<Breaker> {
     let mut found = Vec::new();
-    if !plan.fits && settings.when_full == SyncDeviceWhenFull::Ask {
+    if !plan.fits && settings.when_full == DeviceWhenFull::Ask {
         found.push(Breaker::DoesNotFit);
     }
     let undecided = plan.actions.iter().any(|action| {

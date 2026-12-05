@@ -3,7 +3,7 @@
 
 use ritornel_contract::{
     BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason, BackupStatus, ErrorCode,
-    Receipt, ReceiptStatus, RpcError,
+    Receipt, RpcError,
 };
 use ritornel_engine::{BackupFailed, BackupTaken, ServerStore};
 use tracing::{info, warn};
@@ -102,11 +102,7 @@ impl Core {
                 info!(path = %taken.path.display(), "backed up");
                 record_backup(stores.server(), at_ms, Some(&taken), None);
                 Ok(BackedUp {
-                    receipt: Receipt {
-                        command_id: params.idempotency_key,
-                        status: ReceiptStatus::Done,
-                        revision: None,
-                    },
+                    receipt: Receipt::done(params.command_id, None),
                     backup: BackupMade {
                         at: taken.at_ms,
                         path: show_paths.then(|| taken.path.to_string_lossy().into_owned()),

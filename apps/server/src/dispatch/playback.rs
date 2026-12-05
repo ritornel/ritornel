@@ -1,4 +1,4 @@
-//! The player's calls: `playback.*`, `queue.*` and `sources.tracks`, and
+//! The player's calls: `playback.*`, `queue.*` and `sources.items`, and
 //! the events the player sends. See "Commands, playback, and jobs" in
 //! docs/internals/contract.md and docs/internals/playback.md.
 //!
@@ -11,16 +11,16 @@ use std::sync::atomic::Ordering;
 
 use ritornel_contract::methods::{
     Method, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
-    PlaybackSkip, PlaybackStop, QueueAdd, QueueClear, QueueMove, QueueRemove,
+    PlaybackSkip, PlaybackStop, QueueEdit,
 };
 use ritornel_contract::{
     ContextKind, CopyInUse, ErrorCode, Id, LinkPlayerEvent, ListKind, OutputInfo, OutputMode,
     OutputProblem, PlayContext, PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent,
     PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
     PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent, QueueAddParams,
-    QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
-    QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, ReceiptStatus, Repeat, RpcError,
-    SkipDirection, Source, SourceTracks, SourcesTracksParams, TrackSummary,
+    QueueClearParams, QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder,
+    QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, Repeat, RpcError,
+    SkipDirection, Source, SourceItems, SourcesItemsParams, TrackSummary,
 };
 use ritornel_engine::playback::{
     self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
@@ -151,16 +151,16 @@ pub(super) fn no_player() -> RpcError {
 pub(super) fn track(display: &TrackDisplay) -> TrackSummary {
     let number = |value: Option<i64>| value.and_then(|value| u32::try_from(value).ok());
     TrackSummary {
-        appearance_id: display.appearance,
-        recording_id: display.recording,
-        release_id: display.release,
+        track_id: display.appearance.into(),
+        recording_id: display.recording.map(Into::into),
+        release_id: display.release.map(Into::into),
         title: display.title.clone(),
         artist: display.artist.clone(),
         album: display.album.clone(),
         disc_number: number(display.disc),
         track_number: number(display.track),
         duration_ms: display.duration_ms.and_then(|ms| u64::try_from(ms).ok()),
-        art_id: display.art,
+        image_id: display.art.map(Into::into),
         rating: display.rating.and_then(|value| u32::try_from(value).ok()),
         loved: display.loved,
     }
@@ -169,7 +169,7 @@ pub(super) fn track(display: &TrackDisplay) -> TrackSummary {
 /// An appearance the library no longer shows: its ID and nothing else.
 fn bare(appearance: Id) -> TrackSummary {
     TrackSummary {
-        appearance_id: appearance,
+        track_id: appearance.into(),
         recording_id: None,
         release_id: None,
         title: None,
@@ -178,7 +178,7 @@ fn bare(appearance: Id) -> TrackSummary {
         disc_number: None,
         track_number: None,
         duration_ms: None,
-        art_id: None,
+        image_id: None,
         rating: None,
         loved: false,
     }
@@ -316,11 +316,11 @@ impl Core {
                 Status::Paused => PlaybackStatus::Paused,
                 Status::Buffering => PlaybackStatus::Buffering,
             },
-            entry_id: current.map(|now| now.entry_id),
+            entry_id: (current.map(|now| now.entry_id)).map(Into::into),
             index: current.and_then(|now| u32::try_from(now.index).ok()),
             track: current.and_then(|now| now.track.as_ref().map(track)),
             copy: format.map(|format| CopyInUse {
-                server_id: self.server_id,
+                server_id: self.server_id.into(),
                 role: "master".to_owned(),
                 codec: format.codec.clone(),
                 sample_rate_hz: format.sample_rate_hz,
@@ -378,7 +378,7 @@ impl Core {
                             self.player_state_changed(&playback);
                         }
                         report(LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
-                            player: None,
+                            player_id: None,
                             state: playback,
                         })));
                         #[cfg(feature = "media-session")]
@@ -392,7 +392,7 @@ impl Core {
                     duration_ms,
                 } => {
                     report(LinkPlayerEvent::Began {
-                        appearance_id: appearance,
+                        track_id: appearance.into(),
                         duration_ms: unsigned(duration_ms),
                     });
                 }
@@ -401,13 +401,13 @@ impl Core {
                     position_ms,
                     playing,
                 } => report(LinkPlayerEvent::Progress(ProgressEvent {
-                    player: None,
-                    entry_id: entry,
+                    player_id: None,
+                    entry_id: entry.into(),
                     position_ms: unsigned(position_ms),
                     playing,
                 })),
                 PlayerEvent::Queue(revision) => report(LinkPlayerEvent::Queue(QueueEvent {
-                    player: None,
+                    player_id: None,
                     queue_revision: unsigned(revision),
                 })),
                 PlayerEvent::ListenClosed => self.deliveries.wake(),
@@ -773,7 +773,7 @@ impl Core {
     }
 
     /// Ensures a satellite has a listener recorded before taking the player
-    /// lock, so player commands never issue a `link.tracks` RPC while holding
+    /// lock, so player commands never issue a `link.snapshot` RPC while holding
     /// `self.player`.
     pub(super) fn ensure_satellite_listener(&self, handles: &StoreHandles) -> Result<(), RpcError> {
         if handles.library.is_some() {
@@ -959,7 +959,7 @@ impl Core {
             offset += got;
             for row in window.rows {
                 match row {
-                    ritornel_contract::Row::Song(song) => ids.push(Some(song.appearance_id)),
+                    ritornel_contract::Row::Song(song) => ids.push(Some(song.track_id.into())),
                     // Preserve gone slots so start checks match songs_from_view.
                     ritornel_contract::Row::Gone(_) => ids.push(None),
                     _ => {
@@ -1015,13 +1015,9 @@ impl Core {
             method: M::NAME,
             answer: Box::new(move |summary| {
                 let changed = PlaybackChanged {
-                    receipt: Receipt {
-                        command_id: key,
-                        status: ReceiptStatus::Done,
-                        revision: None,
-                    },
+                    receipt: Receipt::done(key.into(), None),
                     queue_revision: unsigned(summary.queue_revision),
-                    entry_id: summary.entry,
+                    entry_id: summary.entry.map(Into::into),
                 };
                 // These few fields always write.
                 serde_json::to_string(&changed).unwrap_or_default()
@@ -1078,18 +1074,18 @@ impl Core {
         };
         let queue_revision = state.queue_revision;
         let progress = state.entry_id.map(|entry_id| ProgressEvent {
-            player: None,
+            player_id: None,
             entry_id,
             position_ms: state.position_ms,
             playing,
         });
         let mut events = vec![
             LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
-                player: None,
+                player_id: None,
                 state,
             })),
             LinkPlayerEvent::Queue(QueueEvent {
-                player: None,
+                player_id: None,
                 queue_revision,
             }),
         ];
@@ -1146,24 +1142,29 @@ impl Core {
     ) -> Result<Resolved, RpcError> {
         let start = start.map(|start| usize::try_from(start).unwrap_or(usize::MAX));
         match source {
-            PlaySource::Tracks { ids } => Ok((ids.clone(), (ContextKind::Manual, None), start)),
-            PlaySource::Release { id } => {
+            PlaySource::Tracks { track_ids } => Ok((
+                track_ids.iter().map(|&id| id.into()).collect(),
+                (ContextKind::Manual, None),
+                start,
+            )),
+            PlaySource::Release { release_id } => {
+                let id = Id::from(*release_id);
                 let local = handles
                     .library
                     .as_deref()
-                    .map(|library| library.release_tracks(*id).map_err(refused));
+                    .map(|library| library.release_tracks(id).map_err(refused));
                 let tracks = match local {
                     Some(result) => result?,
                     None => self
                         .hub_catalog()
                         .ok_or_else(|| refused(ritornel_engine::Error::NoLibrary))?
-                        .release_tracks(*id)
+                        .release_tracks(id)
                         .map_err(refused)?,
                 }
                 .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "no such release"))?;
                 Ok((
                     tracks.iter().map(|track| track.appearance).collect(),
-                    (ContextKind::Album, Some(*id)),
+                    (ContextKind::Album, Some(id)),
                     start,
                 ))
             }
@@ -1222,7 +1223,7 @@ impl Core {
     }
 
     /// Resolves tracks, context, start index, and satellite validation before
-    /// acquiring the player lock for `playback.play` and `queue.add`.
+    /// acquiring the player lock for `playback.play` and a `queue.edit` that adds.
     fn resolve_tracks(
         &self,
         handles: &StoreHandles,
@@ -1240,7 +1241,7 @@ impl Core {
         if !tracks.is_empty() {
             self.ensure_satellite_listener(handles)?;
         }
-        let context = context.map_or(default_context, |c| (c.kind, c.reference));
+        let context = context.map_or(default_context, |c| (c.kind(), c.reference()));
         Ok(((tracks, context, start), already_known || validated))
     }
 
@@ -1266,7 +1267,7 @@ impl Core {
         tracks_known: bool,
     ) -> Result<PlaybackChanged, RpcError> {
         if let Some(answer) =
-            self.precheck_player::<PlaybackPlay>(handles, on, params.idempotency_key, params)?
+            self.precheck_player::<PlaybackPlay>(handles, on, params.command_id.into(), params)?
         {
             return Ok(answer);
         }
@@ -1289,7 +1290,7 @@ impl Core {
         self.command::<PlaybackPlay>(
             handles,
             on,
-            params.idempotency_key,
+            params.command_id.into(),
             params,
             |player, request, server, library| player.play(request, what, server, library),
         )
@@ -1304,7 +1305,7 @@ impl Core {
         self.cancel_command::<PlaybackPause>(
             handles,
             on,
-            params.idempotency_key,
+            params.command_id.into(),
             params,
             None,
             |player, request, server, _| player.pause(request, server),
@@ -1318,7 +1319,7 @@ impl Core {
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
         if let Some(answer) =
-            self.precheck_player::<PlaybackResume>(handles, on, params.idempotency_key, params)?
+            self.precheck_player::<PlaybackResume>(handles, on, params.command_id.into(), params)?
         {
             return Ok(answer);
         }
@@ -1326,7 +1327,7 @@ impl Core {
         self.command::<PlaybackResume>(
             handles,
             on,
-            params.idempotency_key,
+            params.command_id.into(),
             params,
             |player, request, server, library| player.resume(request, server, library),
         )
@@ -1341,7 +1342,7 @@ impl Core {
         self.cancel_command::<PlaybackStop>(
             handles,
             on,
-            params.idempotency_key,
+            params.command_id.into(),
             params,
             None,
             |player, request, server, _| player.stop(request, server),
@@ -1359,10 +1360,10 @@ impl Core {
         self.command::<PlaybackSeek>(
             handles,
             on,
-            params.idempotency_key,
+            params.command_id.into(),
             params,
             |player, request, server, library| {
-                player.seek(request, entry, position, server, library)
+                player.seek(request, entry.into(), position, server, library)
             },
         )
     }
@@ -1381,10 +1382,10 @@ impl Core {
         self.command::<PlaybackSkip>(
             handles,
             on,
-            params.idempotency_key,
+            params.command_id.into(),
             params,
             |player, request, server, library| {
-                player.skip(request, from, direction, server, library)
+                player.skip(request, from.into(), direction, server, library)
             },
         )
     }
@@ -1437,7 +1438,7 @@ impl Core {
             .into_iter()
             .enumerate()
             .map(|(at, (entry_id, appearance, failed))| QueueEntry {
-                entry_id,
+                entry_id: entry_id.into(),
                 track: shown
                     .get(at)
                     .and_then(Option::as_ref)
@@ -1544,7 +1545,8 @@ impl Core {
         if params.volume.is_none() || !external.is_some_and(|id| self.has_fixed_volume(id)) {
             return Ok(None);
         }
-        let answer = Self::answered_before::<PlaybackSet>(handles, params.idempotency_key, params)?;
+        let answer =
+            Self::answered_before::<PlaybackSet>(handles, params.command_id.into(), params)?;
         answer.map(Some).ok_or_else(|| {
             RpcError::new(ErrorCode::Invalid, "this player has fixed volume output")
                 .with_detail("reason", "fixed_volume")
@@ -1566,7 +1568,7 @@ impl Core {
         self.command::<PlaybackSet>(
             handles,
             on,
-            params.idempotency_key,
+            params.command_id.into(),
             params,
             |player, request, server, _| player.set(request, settings, server),
         )
@@ -1582,9 +1584,9 @@ impl Core {
         self.command::<PlaybackJump>(
             handles,
             on,
-            params.idempotency_key,
+            params.command_id.into(),
             params,
-            |player, request, server, library| player.jump(request, entry, server, library),
+            |player, request, server, library| player.jump(request, entry.into(), server, library),
         )
     }
 
@@ -1593,11 +1595,12 @@ impl Core {
         handles: &StoreHandles,
         on: &Slot,
         session: &Session,
+        edit: &QueueEditParams,
         params: &QueueAddParams,
         tracks_known: bool,
     ) -> Result<PlaybackChanged, RpcError> {
         if let Some(answer) =
-            self.precheck_player::<QueueAdd>(handles, on, params.idempotency_key, params)?
+            self.precheck_player::<QueueEdit>(handles, on, params.command_id.into(), edit)?
         {
             return Ok(answer);
         }
@@ -1615,18 +1618,18 @@ impl Core {
             place: match params.place {
                 QueuePlace::Next => Place::Next,
                 QueuePlace::End => Place::End,
-                QueuePlace::After { entry_id } => Place::After(entry_id),
+                QueuePlace::After { entry_id } => Place::After(entry_id.into()),
             },
             context: (context_kind(context.0), context.1),
             actor: session.public_id(),
             play_if_empty: params.play_if_empty.unwrap_or(false),
         };
         let expected = params.expected_revision.map(signed);
-        self.command::<QueueAdd>(
+        self.command::<QueueEdit>(
             handles,
             on,
-            params.idempotency_key,
-            params,
+            params.command_id.into(),
+            edit,
             |player, request, server, library| player.add(request, expected, what, server, library),
         )
     }
@@ -1635,15 +1638,16 @@ impl Core {
         &self,
         handles: &StoreHandles,
         on: &Slot,
+        edit: &QueueEditParams,
         params: &QueueRemoveParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
-        let entries = params.entry_ids.clone();
-        self.command::<QueueRemove>(
+        let entries: Vec<Id> = params.entry_ids.iter().map(|&id| id.into()).collect();
+        self.command::<QueueEdit>(
             handles,
             on,
-            params.idempotency_key,
-            params,
+            params.command_id.into(),
+            edit,
             |player, request, server, library| {
                 player.remove(request, expected, &entries, server, library)
             },
@@ -1654,20 +1658,21 @@ impl Core {
         &self,
         handles: &StoreHandles,
         on: &Slot,
+        edit: &QueueEditParams,
         params: &QueueMoveParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
-        let entries = params.entry_ids.clone();
+        let entries: Vec<Id> = params.entry_ids.iter().map(|&id| id.into()).collect();
         let place = match params.place {
             QueuePlace::Next => Place::Next,
             QueuePlace::End => Place::End,
-            QueuePlace::After { entry_id } => Place::After(entry_id),
+            QueuePlace::After { entry_id } => Place::After(entry_id.into()),
         };
-        self.command::<QueueMove>(
+        self.command::<QueueEdit>(
             handles,
             on,
-            params.idempotency_key,
-            params,
+            params.command_id.into(),
+            edit,
             |player, request, server, _| {
                 player.move_entries(request, expected, &entries, place, server)
             },
@@ -1678,14 +1683,15 @@ impl Core {
         &self,
         handles: &StoreHandles,
         on: &Slot,
+        edit: &QueueEditParams,
         params: &QueueClearParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
-        self.cancel_command::<QueueClear>(
+        self.cancel_command::<QueueEdit>(
             handles,
             on,
-            params.idempotency_key,
-            params,
+            params.command_id.into(),
+            edit,
             expected,
             |player, request, server, _| player.clear(request, expected, server),
         )
@@ -1712,13 +1718,13 @@ impl Core {
         }
     }
 
-    /// `sources.tracks`: the tracks of the files under a path in one of
+    /// `sources.items`: the tracks of the files under a path in one of
     /// this server's roots.
     pub(super) fn sources_tracks(
         &self,
         stores: &Stores,
-        params: &SourcesTracksParams,
-    ) -> Result<SourceTracks, RpcError> {
+        params: &SourcesItemsParams,
+    ) -> Result<SourceItems, RpcError> {
         let path = Path::new(&params.path);
         if !path.is_absolute() {
             return Err(RpcError::new(ErrorCode::Invalid, "the path is absolute")
@@ -1742,7 +1748,7 @@ impl Core {
                 .folder_tracks(root, &rel, server_id)
                 .map_err(refused)
         })?;
-        Ok(SourceTracks {
+        Ok(SourceItems {
             tracks: tracks.iter().map(track).collect(),
         })
     }
@@ -1792,7 +1798,7 @@ mod tests {
 
     fn source(name: &str, path: &Path) -> Source {
         Source {
-            source_id: Id::from_bytes([1; 16]),
+            source_id: (Id::from_bytes([1; 16])).into(),
             name: name.to_owned(),
             kind: ritornel_contract::SourceKind::Folder,
             path: Some(path.to_str().unwrap().to_owned()),

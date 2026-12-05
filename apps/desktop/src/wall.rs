@@ -236,7 +236,7 @@ impl TileRow {
             .map_or_else(|| "Unknown artist".to_owned(), |credit| credit.text);
         let name = format!("{title}{artist}");
         let soft = theme::soft(&name);
-        let no_cover = tile.art_id.is_none().then(|| name.clone());
+        let no_cover = tile.image_id.is_none().then(|| name.clone());
         Self {
             subject: Subject::Album(tile.album),
             id: tile.album.id(),
@@ -245,10 +245,10 @@ impl TileRow {
             round: false,
             title: title.into(),
             artist: artist.into(),
-            art: tile.art_id,
+            art: tile.image_id.map(Into::into),
             soft,
             no_cover,
-            artist_id,
+            artist_id: artist_id.map(Into::into),
         }
     }
 }
@@ -2028,17 +2028,17 @@ fn rows_of(rows: Vec<Row>) -> Vec<Option<Arc<TileRow>>> {
                     .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
                 let soft_name = format!("{name}{sub}");
                 Some(Arc::new(TileRow {
-                    subject: Subject::Artist(artist.artist_id),
-                    id: artist.artist_id,
+                    subject: Subject::Artist(artist.artist_id.into()),
+                    id: artist.artist_id.into(),
                     title: name.clone().into(),
                     artist: sub.into(),
                     names: (artist.name, artist.sort_name),
                     initial: initial.into(),
                     round: true,
-                    art: artist.art_id,
+                    art: artist.image_id.map(Into::into),
                     soft: theme::soft(&soft_name),
-                    no_cover: artist.art_id.is_none().then_some(soft_name),
-                    artist_id: Some(artist.artist_id),
+                    no_cover: artist.image_id.is_none().then_some(soft_name),
+                    artist_id: Some(artist.artist_id.into()),
                 }))
             }
             Row::Album(tile) => Some(Arc::new(TileRow::of_album(tile))),
@@ -3151,12 +3151,12 @@ mod tests {
                 let mut id = [0; 16];
                 id[..8].copy_from_slice(&index.to_be_bytes());
                 Row::Artist(ritornel_contract::ArtistRow {
-                    artist_id: Id::from_bytes(id),
+                    artist_id: Id::from_bytes(id).into(),
                     name: Some(format!("Invented Artist {index:04}")),
                     sort_name: None,
                     album_count: 1,
                     track_count: 1,
-                    art_id: None,
+                    image_id: None,
                     portrait: false,
                 })
             })

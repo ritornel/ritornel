@@ -102,7 +102,7 @@ impl Tracks {
 
     /// Every song in the order shown: what a double-click plays.
     fn ids(&self) -> Vec<Id> {
-        self.songs.iter().map(|song| song.appearance_id).collect()
+        self.songs.iter().map(|song| song.track_id.into()).collect()
     }
 
     /// Plays from the song at `at`, and the rest of the list follows.
@@ -112,7 +112,9 @@ impl Tracks {
         self.player.update(cx, |player, cx| {
             player
                 .play(
-                    PlaySource::Tracks { ids },
+                    PlaySource::Tracks {
+                        track_ids: ids.into_iter().map(Into::into).collect::<Vec<_>>(),
+                    },
                     u32::try_from(at).ok(),
                     context,
                     false,
@@ -127,12 +129,14 @@ impl Tracks {
         let Some(song) = self.songs.get(at) else {
             return;
         };
-        let id = song.appearance_id;
+        let id = song.track_id;
         let name = format!("“{}”", song.title.as_deref().unwrap_or("Untitled"));
         let context = self.context;
         let added = self.player.update(cx, |player, cx| {
             player.add(
-                PlaySource::Tracks { ids: vec![id] },
+                PlaySource::Tracks {
+                    track_ids: vec![id],
+                },
                 QueuePlace::Next,
                 name,
                 context,
@@ -148,12 +152,12 @@ impl Tracks {
                     .await;
             }
             this.update(cx, |list, cx| {
-                list.added.remove(&id);
+                list.added.remove(&Id::from(id));
                 cx.notify();
             })
             .ok();
         });
-        self.added.insert(id, shown);
+        self.added.insert(id.into(), shown);
     }
 
     /// Plays from the song matching `appearance`, ignoring stale closures after refresh.
@@ -161,7 +165,7 @@ impl Tracks {
         if let Some(at) = self
             .songs
             .iter()
-            .position(|s| s.appearance_id == appearance)
+            .position(|s| s.track_id == appearance.into())
         {
             self.play_from(at, cx);
         }
@@ -170,8 +174,8 @@ impl Tracks {
     /// Scripted click on star `star` of the song at `at`.
     #[cfg(feature = "dev-tools")]
     pub(crate) fn rate(&mut self, at: usize, star: u32, cx: &mut Context<Self>) {
-        if let Some(appearance) = self.songs.get(at).map(|s| s.appearance_id) {
-            self.rate_song(appearance, crate::marks::StarAction::Click(star), cx);
+        if let Some(appearance) = self.songs.get(at).map(|s| s.track_id) {
+            self.rate_song(appearance.into(), crate::marks::StarAction::Click(star), cx);
         }
     }
 
@@ -183,12 +187,19 @@ impl Tracks {
         action: crate::marks::StarAction,
         cx: &mut Context<Self>,
     ) {
-        let Some(song) = self.songs.iter().find(|s| s.appearance_id == appearance) else {
+        let Some(song) = self.songs.iter().find(|s| s.track_id == appearance.into()) else {
             return;
         };
         let (recording, said, loved) = (song.recording_id, song.rating, song.loved);
         self.player.update(cx, |player, cx| {
-            player.star(recording, said, Some(self.revision), loved, action, cx);
+            player.star(
+                recording.into(),
+                said,
+                Some(self.revision),
+                loved,
+                action,
+                cx,
+            );
         });
     }
 
@@ -206,9 +217,9 @@ impl Tracks {
         let list = cx.entity().downgrade();
         let entries = crate::menu::song_menu(
             crate::menu::Song {
-                appearance: song.appearance_id,
+                appearance: song.track_id.into(),
                 title: song.title.clone(),
-                release: song.release_id,
+                release: song.release_id.map(Into::into),
                 album_title: song.album_title.clone(),
                 credit: song.artist_credit.clone(),
                 art: None,
@@ -218,7 +229,7 @@ impl Tracks {
                 let _ = list.update(cx, |list, cx| list.play_from(index, cx));
             }),
         );
-        let key = format!("song:{}", song.appearance_id);
+        let key = format!("song:{}", song.track_id);
         crate::menu::popup(key, entries, at, window, cx);
     }
 
@@ -240,8 +251,8 @@ impl Tracks {
             (Some(_), Some(number)) => number.to_string(),
             _ => "·".to_owned(),
         };
-        let current = playing_id == Some(song.appearance_id);
-        let added = self.added.contains_key(&song.appearance_id);
+        let current = playing_id == Some(song.track_id.into());
+        let added = self.added.contains_key(&Id::from(song.track_id));
         let group: SharedString = format!("track-{at}").into();
         // The song playing is marked where its number was; on the pointer,
         // Play takes the number's place, its target running from the row's
@@ -293,7 +304,7 @@ impl Tracks {
                         .child(icon("play", 13., theme::ink())),
                 )
         };
-        let appearance = song.appearance_id;
+        let appearance = song.track_id;
         let star_row = crate::marks::stars(
             format!("track-{appearance}").into(),
             stars,
@@ -310,7 +321,7 @@ impl Tracks {
                     list.star = None;
                 }
             },
-            move |list: &mut Self, action, cx| list.rate_song(appearance, action, cx),
+            move |list: &mut Self, action, cx| list.rate_song(appearance.into(), action, cx),
         );
         let stars_cell = div()
             .w(px(80.))
@@ -376,7 +387,8 @@ impl Tracks {
                     .border_color(gpui::rgba(0xffffff00))
             })
             .keyboard_activate(move |_, cx| {
-                let _ = activate_list.update(cx, |list, cx| list.play_appearance(appearance, cx));
+                let _ = activate_list
+                    .update(cx, |list, cx| list.play_appearance(appearance.into(), cx));
             })
             .px(px(14.))
             .flex()
@@ -418,21 +430,21 @@ impl Tracks {
         // The row can be carried to Up next.
         row = row.on_drag(
             crate::carry::Carried::Songs {
-                ids: vec![song.appearance_id],
+                ids: vec![song.track_id.into()],
                 name: song.title.clone().unwrap_or_else(|| "Untitled".to_owned()),
                 context: self.context,
                 art: self.art.clone(),
             },
             crate::carry::lift,
         );
-        let key = format!("song:{}", song.appearance_id);
+        let key = format!("song:{}", song.track_id);
         if let Some((_, shown)) = self.menued.as_ref().filter(|(menued, _)| *menued == key) {
             row = row
                 .bg(crate::menu::fill(*shown))
                 .rounded(px(9.))
                 .border_color(gpui::rgba(0xffffff00));
         }
-        if self.mark == Some(song.appearance_id) {
+        if self.mark == Some(song.track_id.into()) {
             let marked = std::rc::Rc::clone(&self.marked);
             row = row
                 .relative()
@@ -502,7 +514,7 @@ impl Render for Tracks {
             .iter()
             .map(|song| {
                 stars_of(
-                    player.own(song.recording_id, song.rating, Some(self.revision)),
+                    player.own(song.recording_id.into(), song.rating, Some(self.revision)),
                     song.loved,
                 )
             })
@@ -598,6 +610,7 @@ impl Render for Tracks {
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::{RecordingId, TrackId};
     use std::sync::Arc;
 
     use gpui::{
@@ -629,17 +642,14 @@ mod tests {
 
         let song = Id::from_bytes([7; 16]);
         let row = serde_json::from_value(serde_json::json!({
-            "appearanceId": song, "recordingId": song, "title": "Song",
+            "trackId": TrackId::from(song), "recordingId": RecordingId::from(song), "title": "Song",
             "playCount": 0, "copies": [], "loved": false
         }))
         .unwrap_or_else(|e| unreachable!("row parses: {e}"));
         let tracks = AppContext::new(cx, |cx| Tracks::new(player, false, cx));
         tracks.update(cx, |t, cx| {
             t.width = 500.;
-            let ctx = PlayContext {
-                kind: ContextKind::Album,
-                reference: None,
-            };
+            let ctx = PlayContext::of(ContextKind::Album, None);
             t.set(vec![row], 1, None, ctx, cx);
         });
 
@@ -712,7 +722,10 @@ mod tests {
         press(cx, "tab");
         press(cx, "enter");
         let first = recv_rpc(&mut calls);
-        assert!(first.contains("queue.add"), "got {first}");
+        assert!(
+            first.contains("queue.edit") && first.contains(r#""type":"add""#),
+            "got {first}"
+        );
         assert!(
             calls.try_recv().is_err(),
             "Enter on Play next must not also trigger row playback"
@@ -729,15 +742,13 @@ mod tests {
         // must NOT write Song B's rating.
         let song_b = Id::from_bytes([8; 16]);
         let row_b = serde_json::from_value(serde_json::json!({
-            "appearanceId": song_b, "recordingId": song_b, "title": "Song B",
+            "trackId": TrackId::from(song_b), "recordingId": RecordingId::from(song_b),
+            "title": "Song B",
             "playCount": 0, "copies": [], "loved": false
         }))
         .unwrap_or_else(|e| unreachable!("row B parses: {e}"));
         tracks_ref.update(cx, |t, cx| {
-            let ctx = PlayContext {
-                kind: ContextKind::Album,
-                reference: None,
-            };
+            let ctx = PlayContext::of(ContextKind::Album, None);
             t.set(vec![row_b], 2, None, ctx, cx);
             t.rate_song(
                 song,

@@ -12,15 +12,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use ritornel_contract::methods::{
-    self, CorrectionsLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport,
-    ImportsStage, InspectRuntime, LibraryCreate, Method, MethodId, ServerBackup, ServerLogsCall,
+    self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport, ImportsStage,
+    LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, ServerBackup,
 };
 use ritornel_contract::{
     ART_SIZES, CONTRACT_VERSION, ContractRange, Descriptor, ErrorCode, Event, Frame, FreeDisk,
     HelloParams, Id, LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport,
-    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission, PublicDescriptor, Receipt,
-    ReceiptStatus, Request, Response, RpcError, ServerInfo, ServerRole, ServersEvent, Topic,
-    Versions, capability, descriptor_proof, hex, legacy_contract_version,
+    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission, PublicDescriptor,
+    QueueEditParams, Receipt, Request, Response, RpcError, ServerInfo, ServerRole, ServersEvent,
+    Topic, Versions, capability, descriptor_proof, hex, legacy_contract_version,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, Role, SQLITE_VERSION, ServerIdentity,
@@ -91,6 +91,7 @@ mod record;
 pub(crate) mod routed_source;
 mod settings;
 mod transcode;
+pub(crate) use transcode::{ENCODE_JOB, PRUNE_JOB};
 mod watch;
 pub(crate) use transcode::Transcodes;
 
@@ -154,11 +155,11 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
         DevicesEject::NAME
             | DevicesForget::NAME
             | DevicesFormats::NAME
-            | CorrectionsLookup::NAME
+            | CurationLookup::NAME
             | ServerBackup::NAME
             | HistoryExport::NAME
-            | InspectRuntime::NAME
-            | ServerLogsCall::NAME
+            | OpsRuntime::NAME
+            | OpsLogsCall::NAME
     )
 }
 
@@ -979,7 +980,7 @@ impl Core {
             capabilities.push(capability::PLAYBACK.to_owned());
         }
         if self.services.catalogue.is_some() {
-            capabilities.push(capability::CORRECTIONS_LOOKUP.to_owned());
+            capabilities.push(capability::CURATION_LOOKUP.to_owned());
         }
         if cfg!(feature = "lastfm") && matches!(this.role, ServerRole::Hub) {
             capabilities.push(capability::LASTFM.to_owned());
@@ -990,7 +991,7 @@ impl Core {
     fn public_descriptor_for(&self, this: &This, nonce: Option<&[u8]>) -> PublicDescriptor {
         let capabilities = self.capabilities_for(this);
         PublicDescriptor {
-            server_id: self.server_id,
+            server_id: self.server_id.into(),
             name: this.name.clone(),
             role: this.role,
             revision: this.revision,
@@ -1008,7 +1009,7 @@ impl Core {
             public_key: Some(self.public_key()),
             proof: nonce.map(|nonce| {
                 hex::encode(&self.signer.sign(&descriptor_proof(
-                    self.server_id,
+                    self.server_id.into(),
                     CONTRACT_VERSION,
                     MIN_CONTRACT_VERSION,
                     nonce,
@@ -1049,7 +1050,7 @@ impl Core {
 
     fn info(&self, this: &This) -> ServerInfo {
         ServerInfo {
-            server_id: self.server_id,
+            server_id: self.server_id.into(),
             name: this.name.clone(),
             role: this.role,
             is_this_server: true,
@@ -1371,7 +1372,7 @@ impl Core {
     /// async in [`Core::dispatch_request_async`].
     fn async_method(method: MethodId) -> Option<AsyncMethod> {
         match method {
-            MethodId::CorrectionsLookup => Some(AsyncMethod::CorrectionsLookup),
+            MethodId::CurationLookup => Some(AsyncMethod::CurationLookup),
             MethodId::LastfmSignInStart => Some(AsyncMethod::LastfmSignInStart),
             MethodId::LastfmSignInFinish => Some(AsyncMethod::LastfmSignInFinish),
             MethodId::LastfmSignOut => Some(AsyncMethod::LastfmSignOut),
@@ -1383,7 +1384,7 @@ impl Core {
     /// Answers one decoded request asynchronously.
     ///
     /// Local hub execution of outbound HTTP and session-turn methods
-    /// (`corrections.lookup` and the session-mutating Last.fm calls) runs
+    /// (`curation.lookup` and the session-mutating Last.fm calls) runs
     /// natively async so network I/O, DNS resolution, and the scrobbler's turn
     /// lock do not occupy a blocking pool thread; satellite `Forward` routes
     /// and every other method run on Tokio's blocking pool.
@@ -1488,8 +1489,8 @@ impl Core {
             }
         }
         match async_method {
-            AsyncMethod::CorrectionsLookup => {
-                run_async::<methods::CorrectionsLookup, _>(params, |params| {
+            AsyncMethod::CurationLookup => {
+                run_async::<methods::CurationLookup, _>(params, |params| {
                     self.corrections_lookup_async(session, params)
                 })
                 .await
@@ -1632,14 +1633,13 @@ impl Core {
             self.note_peer_call(peer, row.name);
         }
         // Route diagnostic calls targeting a linked satellite before taking the stores.
-        if matches!(
-            method_id,
-            MethodId::InspectRuntime | MethodId::ServerLogsCall
-        ) && let Some(target) = params.as_ref().and_then(|p| p.get("serverId"))
+        if matches!(method_id, MethodId::OpsRuntime | MethodId::OpsLogsCall)
+            && let Some(target) = params.as_ref().and_then(|p| p.get("serverId"))
             && !target.is_null()
         {
-            let target: Id = serde_json::from_value(target.clone())
-                .map_err(|_| RpcError::new(ErrorCode::Invalid, "serverId must be a server ID"))?;
+            let target: Id = serde_json::from_value::<ritornel_contract::ServerId>(target.clone())
+                .map_err(|_| RpcError::new(ErrorCode::Invalid, "serverId must be a server ID"))?
+                .into();
             if let Some(Value::Object(fields)) = &mut params {
                 fields.remove("serverId");
             }
@@ -1661,11 +1661,12 @@ impl Core {
         // a library call before it can answer the controller.
         let mut external = None;
         if row.player_routed
-            && let Some(target) = params.as_ref().and_then(|p| p.get("player"))
+            && let Some(target) = params.as_ref().and_then(|p| p.get("playerId"))
             && !target.is_null()
         {
-            let target: Id = serde_json::from_value(target.clone())
-                .map_err(|_| RpcError::new(ErrorCode::Invalid, "player must be a player ID"))?;
+            let target: Id = serde_json::from_value::<ritornel_contract::PlayerId>(target.clone())
+                .map_err(|_| RpcError::new(ErrorCode::Invalid, "playerId must be a player ID"))?
+                .into();
             if target != self.server_id
                 && let Some(uplink) = self.uplink()
             {
@@ -1676,7 +1677,7 @@ impl Core {
             if target != self.server_id && self.is_external(target) {
                 external = Some(target);
             } else if let Some(Value::Object(fields)) = &mut params {
-                fields.remove("player");
+                fields.remove("playerId");
             }
             if target != self.server_id && external.is_none() {
                 let rt = self.runtime.as_ref().ok_or_else(|| {
@@ -1691,7 +1692,7 @@ impl Core {
                 OnSatellite::Local => {}
                 OnSatellite::Forward => {
                     let out = self.forward_session(&uplink, session, method, params)?;
-                    if method_id == MethodId::RatingsSet {
+                    if method_id == MethodId::LibrarySetRating {
                         self.own
                             .rating_dirty
                             .store(true, std::sync::atomic::Ordering::Release);
@@ -1710,7 +1711,7 @@ impl Core {
         let show_paths = session.has(Permission::FoldersManage);
         match method_id {
             // Calls handled natively async in `dispatch_request_async`.
-            MethodId::CorrectionsLookup
+            MethodId::CurationLookup
             | MethodId::LastfmSignInStart
             | MethodId::LastfmSignInFinish
             | MethodId::LastfmSignOut
@@ -1736,11 +1737,9 @@ impl Core {
             MethodId::EventsUnsubscribe => run::<methods::EventsUnsubscribe>(params, |p| {
                 self.change_subscription(session, p, false)
             }),
-            MethodId::InspectRuntime => {
-                run::<methods::InspectRuntime>(params, |_| self.inspect_runtime())
-            }
-            MethodId::ServerLogsCall => {
-                run::<methods::ServerLogsCall>(params, |params| self.server_logs(&params))
+            MethodId::OpsRuntime => run::<methods::OpsRuntime>(params, |_| self.inspect_runtime()),
+            MethodId::OpsLogsCall => {
+                run::<methods::OpsLogsCall>(params, |params| self.server_logs(&params))
             }
             MethodId::ServerHello => self.run_hello(session, params),
             MethodId::ServerStatus => {
@@ -1783,21 +1782,9 @@ impl Core {
                     added
                 })
             }
-            MethodId::TranscodeStart => {
-                self.run_stored::<methods::TranscodeStart>(external, params, |stores, p| {
-                    self.start_transcode(stores, session, p, show_paths)
-                })
-            }
-            MethodId::TranscodePrune => {
-                self.run_stored::<methods::TranscodePrune>(external, params, |stores, p| {
-                    self.enqueue_transcode::<methods::TranscodePrune>(
-                        stores,
-                        session,
-                        &p,
-                        p.idempotency_key,
-                        show_paths,
-                        || Ok("{}".into()),
-                    )
+            MethodId::TranscodeRun => {
+                self.run_stored::<methods::TranscodeRun>(external, params, |stores, p| {
+                    self.transcode_run(stores, session, &p, show_paths)
                 })
             }
             MethodId::DevicesList => self.run_device(session, DeviceMethod::List, params),
@@ -1813,12 +1800,12 @@ impl Core {
             MethodId::DevicesSync => self.run_device(session, DeviceMethod::Sync, params),
             MethodId::DevicesEject => self.run_device(session, DeviceMethod::Eject, params),
             MethodId::DevicesForget => self.run_device(session, DeviceMethod::Forget, params),
-            MethodId::ScanStart => {
-                self.run_stored::<methods::ScanStart>(external, params, |stores, params| {
+            MethodId::LibraryScan => {
+                self.run_stored::<methods::LibraryScan>(external, params, |stores, params| {
                     self.scan_start(stores, session, &params, show_paths)
                 })
             }
-            MethodId::LibrarySetWatching => self.run_stored::<methods::LibrarySetWatching>(
+            MethodId::SourcesSetWatching => self.run_stored::<methods::SourcesSetWatching>(
                 external,
                 params,
                 |stores, params| self.library_set_watching(stores, &params),
@@ -1828,20 +1815,18 @@ impl Core {
                     self.server_backup(stores, &params, show_paths)
                 })
             }
-            MethodId::ArtistsPictureFolders => {
-                self.run_stored::<methods::ArtistsPictureFolders>(external, params, |stores, _| {
+            MethodId::ImagesFolders => {
+                self.run_stored::<methods::ImagesFolders>(external, params, |stores, _| {
                     self.artists_picture_folders(stores)
                 })
             }
-            MethodId::ArtistsImportPictures => self.run_stored::<methods::ArtistsImportPictures>(
-                external,
-                params,
-                |stores, params| {
+            MethodId::ImagesImport => {
+                self.run_stored::<methods::ImagesImport>(external, params, |stores, params| {
                     let imported = self.artists_import_pictures(stores, session, &params);
                     self.wake_watch();
                     imported
-                },
-            ),
+                })
+            }
             MethodId::JobsList => {
                 self.run_stored::<methods::JobsList>(external, params, |stores, _| {
                     self.jobs_list(stores, show_paths)
@@ -1862,18 +1847,13 @@ impl Core {
                     self.library_stats(stores)
                 })
             }
-            MethodId::IdentityDryRun => {
-                self.run_stored::<methods::IdentityDryRun>(external, params, |stores, params| {
-                    self.identity_dry_run(stores, &params)
-                })
-            }
-            MethodId::IdentityReview => {
-                self.run_stored::<methods::IdentityReview>(external, params, |stores, _| {
+            MethodId::OpsIdentityReview => {
+                self.run_stored::<methods::OpsIdentityReview>(external, params, |stores, _| {
                     self.identity_review(stores)
                 })
             }
-            MethodId::CorrectionsDiscs => {
-                self.run_stored::<methods::CorrectionsDiscs>(external, params, |stores, params| {
+            MethodId::CurationDiscs => {
+                self.run_stored::<methods::CurationDiscs>(external, params, |stores, params| {
                     self.corrections_discs(stores, &params)
                 })
             }
@@ -1882,58 +1862,43 @@ impl Core {
                     self.library_settings(stores)
                 })
             }
+            MethodId::LibraryEditMetadata => self.run_stored::<methods::LibraryEditMetadata>(
+                external,
+                params,
+                |stores, params| self.library_edit_metadata(stores, session, &params),
+            ),
             MethodId::LibrarySetSettings => self.run_stored::<methods::LibrarySetSettings>(
                 external,
                 params,
                 |stores, params| self.library_set_settings(stores, session, &params),
             ),
-            MethodId::CorrectionsSummaryCall => {
-                self.run_stored::<methods::CorrectionsSummaryCall>(external, params, |stores, _| {
-                    self.corrections_summary(stores)
+            MethodId::CurationListCall => {
+                self.run_stored::<methods::CurationListCall>(external, params, |stores, _| {
+                    self.curation_list(stores)
                 })
             }
-            MethodId::CorrectionsList => {
-                self.run_stored::<methods::CorrectionsList>(external, params, |stores, _| {
-                    self.corrections_list(stores)
-                })
-            }
-            MethodId::CorrectionsGet => {
-                self.run_stored::<methods::CorrectionsGet>(external, params, |stores, params| {
+            MethodId::CurationGet => {
+                self.run_stored::<methods::CurationGet>(external, params, |stores, params| {
                     self.corrections_get(stores, &params)
                 })
             }
-            MethodId::CorrectionsPreview => self.run_stored::<methods::CorrectionsPreview>(
-                external,
-                params,
-                |stores, params| self.corrections_preview(stores, &params),
-            ),
-            MethodId::CorrectionsConfirm => self.run_stored::<methods::CorrectionsConfirm>(
-                external,
-                params,
-                |stores, params| self.corrections_confirm(stores, session, &params),
-            ),
-            MethodId::CorrectionsUndo => {
-                self.run_stored::<methods::CorrectionsUndo>(external, params, |stores, params| {
-                    self.corrections_undo(stores, session, &params)
+            MethodId::CurationPreview => {
+                self.run_stored::<methods::CurationPreview>(external, params, |stores, params| {
+                    self.corrections_preview(stores, &params)
                 })
             }
-            MethodId::CorrectionsDecline => self.run_stored::<methods::CorrectionsDecline>(
-                external,
-                params,
-                |stores, params| self.corrections_decline(stores, session, &params),
-            ),
-            MethodId::CorrectionsKeepApart => self.run_stored::<methods::CorrectionsKeepApart>(
-                external,
-                params,
-                |stores, params| self.corrections_keep_apart(stores, session, &params),
-            ),
-            MethodId::CorrectionsAnswers => self.run_stored::<methods::CorrectionsAnswers>(
-                external,
-                params,
-                |stores, params| self.corrections_answers(stores, params),
-            ),
-            MethodId::CorrectionsAnswer => {
-                self.run_stored::<methods::CorrectionsAnswer>(external, params, |stores, params| {
+            MethodId::CurationApply => {
+                self.run_stored::<methods::CurationApply>(external, params, |stores, params| {
+                    self.curation_apply(stores, session, &params)
+                })
+            }
+            MethodId::CurationAnswers => {
+                self.run_stored::<methods::CurationAnswers>(external, params, |stores, params| {
+                    self.corrections_answers(stores, params)
+                })
+            }
+            MethodId::CurationAnswer => {
+                self.run_stored::<methods::CurationAnswer>(external, params, |stores, params| {
                     self.corrections_answer(stores, &params)
                 })
             }
@@ -1967,13 +1932,13 @@ impl Core {
                     Self::library_search(stores, &params)
                 })
             }
-            MethodId::AlbumGet => {
-                self.run_stored::<methods::AlbumGet>(external, params, |stores, params| {
+            MethodId::AlbumsGet => {
+                self.run_stored::<methods::AlbumsGet>(external, params, |stores, params| {
                     self.album_get(stores, &params)
                 })
             }
-            MethodId::ArtistGet => {
-                self.run_stored::<methods::ArtistGet>(external, params, |stores, params| {
+            MethodId::ArtistsGet => {
+                self.run_stored::<methods::ArtistsGet>(external, params, |stores, params| {
                     self.artist_get(stores, &params)
                 })
             }
@@ -2027,29 +1992,27 @@ impl Core {
             MethodId::QueueWindow => {
                 self.run_player::<methods::QueueWindow>(external, params, Self::queue_window)
             }
-            MethodId::QueueAdd => self.run_player::<methods::QueueAdd>(
+            MethodId::QueueEdit => self.run_player::<methods::QueueEdit>(
                 external,
                 params,
-                |core, handles, slot, params| {
-                    core.queue_add(handles, slot, session, params, tracks_known)
+                |core, handles, slot, edit| match edit {
+                    QueueEditParams::Add(add) => {
+                        core.queue_add(handles, slot, session, edit, add, tracks_known)
+                    }
+                    QueueEditParams::Remove(remove) => {
+                        core.queue_remove(handles, slot, edit, remove)
+                    }
+                    QueueEditParams::Move(entries) => core.queue_move(handles, slot, edit, entries),
+                    QueueEditParams::Clear(clear) => core.queue_clear(handles, slot, edit, clear),
                 },
             ),
-            MethodId::QueueRemove => {
-                self.run_player::<methods::QueueRemove>(external, params, Self::queue_remove)
-            }
-            MethodId::QueueMove => {
-                self.run_player::<methods::QueueMove>(external, params, Self::queue_move)
-            }
-            MethodId::QueueClear => {
-                self.run_player::<methods::QueueClear>(external, params, Self::queue_clear)
-            }
-            MethodId::RatingsSet => {
-                self.run_stored::<methods::RatingsSet>(external, params, |stores, params| {
+            MethodId::LibrarySetRating => {
+                self.run_stored::<methods::LibrarySetRating>(external, params, |stores, params| {
                     self.ratings_set(stores, session, &params)
                 })
             }
-            MethodId::SourcesTracks => {
-                self.run_stored::<methods::SourcesTracks>(external, params, |stores, params| {
+            MethodId::SourcesItems => {
+                self.run_stored::<methods::SourcesItems>(external, params, |stores, params| {
                     self.sources_tracks(stores, &params)
                 })
             }
@@ -2083,8 +2046,8 @@ impl Core {
                     self.history_albums(stores, &params)
                 })
             }
-            MethodId::HistoryTrack => {
-                self.run_stored::<methods::HistoryTrack>(external, params, |stores, params| {
+            MethodId::HistoryRecording => {
+                self.run_stored::<methods::HistoryRecording>(external, params, |stores, params| {
                     self.history_track(stores, &params)
                 })
             }
@@ -2103,8 +2066,8 @@ impl Core {
                     self.history_export(stores, &params)
                 })
             }
-            MethodId::RecordDismiss => {
-                self.run_stored::<methods::RecordDismiss>(external, params, |stores, params| {
+            MethodId::HealthDismiss => {
+                self.run_stored::<methods::HealthDismiss>(external, params, |stores, params| {
                     self.record_dismiss(stores, &params)
                 })
             }
@@ -2123,8 +2086,8 @@ impl Core {
                     self.link_status(stores)
                 })
             }
-            MethodId::LinkTracksCall => {
-                self.run_stored::<methods::LinkTracksCall>(external, params, |stores, params| {
+            MethodId::LinkSnapshotCall => {
+                self.run_stored::<methods::LinkSnapshotCall>(external, params, |stores, params| {
                     self.link_tracks(stores, &params)
                 })
             }
@@ -2133,8 +2096,8 @@ impl Core {
                     self.link_copies(stores, &params)
                 })
             }
-            MethodId::LinkListen => {
-                self.run_stored::<methods::LinkListen>(external, params, |stores, params| {
+            MethodId::LinkObservation => {
+                self.run_stored::<methods::LinkObservation>(external, params, |stores, params| {
                     self.link_listen(stores, session, params)
                 })
             }
@@ -2169,16 +2132,16 @@ impl Core {
                     self.server_set_settings(stores, &params, show_paths)
                 })
             }
-            MethodId::HistoryZones => {
-                self.run_stored::<methods::HistoryZones>(external, params, |stores, _| {
+            MethodId::HistoryTimeZones => {
+                self.run_stored::<methods::HistoryTimeZones>(external, params, |stores, _| {
                     self.history_zones(stores)
                 })
             }
-            MethodId::HistorySetZones => {
-                self.run_stored::<methods::HistorySetZones>(external, params, |stores, params| {
-                    self.history_set_zones(stores, session, &params)
-                })
-            }
+            MethodId::HistorySetTimeZones => self.run_stored::<methods::HistorySetTimeZones>(
+                external,
+                params,
+                |stores, params| self.history_set_zones(stores, session, &params),
+            ),
             MethodId::TracksGet => {
                 self.run_stored::<methods::TracksGet>(external, params, |stores, params| {
                     self.tracks_get(stores, &params)
@@ -2199,19 +2162,9 @@ impl Core {
                     self.imports_stage(stores, &params)
                 })
             }
-            MethodId::ImportsDryRun => {
-                self.run_stored::<methods::ImportsDryRun>(external, params, |stores, params| {
-                    self.imports_dry_run(stores, session, &params, show_paths)
-                })
-            }
-            MethodId::ImportsApply => {
-                self.run_stored::<methods::ImportsApply>(external, params, |stores, params| {
-                    self.imports_apply(stores, session, &params, show_paths)
-                })
-            }
-            MethodId::ImportsUndo => {
-                self.run_stored::<methods::ImportsUndo>(external, params, |stores, params| {
-                    self.imports_undo(stores, session, &params, show_paths)
+            MethodId::ImportsRun => {
+                self.run_stored::<methods::ImportsRun>(external, params, |stores, params| {
+                    self.imports_run(stores, session, &params, show_paths)
                 })
             }
             MethodId::ImportsGet => {
@@ -2229,33 +2182,33 @@ impl Core {
                     self.lastfm_report(stores, &params)
                 })
             }
-            MethodId::InspectDbCall => {
-                self.run_stored::<methods::InspectDbCall>(external, params, |stores, _| {
+            MethodId::OpsDbCall => {
+                self.run_stored::<methods::OpsDbCall>(external, params, |stores, _| {
                     self.inspect_db(stores)
                 })
             }
-            MethodId::InspectTable => {
-                self.run_stored::<methods::InspectTable>(external, params, |stores, params| {
+            MethodId::OpsTable => {
+                self.run_stored::<methods::OpsTable>(external, params, |stores, params| {
                     self.inspect_table(stores, &params, show_paths)
                 })
             }
-            MethodId::InspectEntity => {
-                self.run_stored::<methods::InspectEntity>(external, params, |stores, params| {
+            MethodId::OpsEntity => {
+                self.run_stored::<methods::OpsEntity>(external, params, |stores, params| {
                     self.inspect_entity(stores, &params, show_paths)
                 })
             }
-            MethodId::InspectPlay => {
-                self.run_stored::<methods::InspectPlay>(external, params, |stores, params| {
+            MethodId::OpsPlay => {
+                self.run_stored::<methods::OpsPlay>(external, params, |stores, params| {
                     self.inspect_play(stores, &params)
                 })
             }
-            MethodId::InspectConflicts => {
-                self.run_stored::<methods::InspectConflicts>(external, params, |stores, params| {
+            MethodId::OpsConflicts => {
+                self.run_stored::<methods::OpsConflicts>(external, params, |stores, params| {
                     self.inspect_conflicts(stores, &params, show_paths)
                 })
             }
-            MethodId::LibraryRevisions => {
-                self.run_stored::<methods::LibraryRevisions>(external, params, |stores, params| {
+            MethodId::OpsRevisions => {
+                self.run_stored::<methods::OpsRevisions>(external, params, |stores, params| {
                     self.library_revisions(stores, &params)
                 })
             }
@@ -2365,7 +2318,7 @@ impl Core {
         params: ritornel_contract::TopicsParams,
         add: bool,
     ) -> Result<ritornel_contract::Subscriptions, RpcError> {
-        if params.player.is_some() && params.topics.iter().any(|t| !t.is_per_player()) {
+        if params.player_id.is_some() && params.topics.iter().any(|t| !t.is_per_player()) {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "a player can be named only for playback, progress and queue topics",
@@ -2384,8 +2337,8 @@ impl Core {
                 }
             }
         }
-        let player = params.player.filter(|p| *p != self.server_id);
-        let topics = session.change_topics(player, &params.topics, add)?;
+        let player = params.player_id.filter(|p| *p != self.server_id.into());
+        let topics = session.change_topics(player.map(Into::into), &params.topics, add)?;
         if let Some(uplink) = self.uplink()
             && let Some(shared) = self.shared(session)
         {
@@ -2396,10 +2349,10 @@ impl Core {
                         .iter()
                         .any(|t| crate::uplink::HUB_TOPICS.contains(t))
                 {
-                    uplink.subscribe(&shared, player);
+                    uplink.subscribe(&shared, player.map(Into::into));
                 }
             } else {
-                uplink.unsubscribe(&shared, player, &params.topics);
+                uplink.unsubscribe(&shared, player.map(Into::into), &params.topics);
             }
         }
         let server = (add && player.is_none() && topics.contains(&Topic::Servers)).then(|| {
@@ -2408,7 +2361,7 @@ impl Core {
             self.servers_event_for(&this)
         });
         Ok(ritornel_contract::Subscriptions {
-            player: params.player,
+            player_id: params.player_id,
             topics,
             server,
         })
@@ -2521,7 +2474,7 @@ impl Core {
             Some(library) => {
                 let meta = library.meta().map_err(Error::Library).map_err(failed)?;
                 let status = LibraryStatus {
-                    library_id: meta.library_id,
+                    library_id: meta.library_id.into(),
                     revision: revision(meta.revision),
                 };
                 (Some(library.schema_version()), Some(status))
@@ -2532,7 +2485,7 @@ impl Core {
             None => (
                 None,
                 self.uplink().map(|uplink| LibraryStatus {
-                    library_id: uplink.library_id(),
+                    library_id: uplink.library_id().into(),
                     revision: 0,
                 }),
             ),
@@ -2553,7 +2506,7 @@ impl Core {
         };
         Ok(ritornel_contract::ServerStatus {
             transcode: self.transcode_status(stores)?,
-            server_id: self.server_id,
+            server_id: self.server_id.into(),
             name,
             role,
             versions: Versions {
@@ -2596,7 +2549,7 @@ impl Core {
         let request = WriteRequest {
             method: LibraryCreate::NAME,
             command: Some(Command {
-                id: params.idempotency_key,
+                id: params.command_id.into(),
                 fingerprint: fingerprint::<LibraryCreate>(params)?,
             }),
             client: session.client(),
@@ -2612,7 +2565,10 @@ impl Core {
             Some(existing) => existing.created_by(request).map_err(|error| {
                 let refused = failed(Error::Library(error));
                 if refused.kind() == ErrorCode::Conflict {
-                    refused.with_detail("libraryId", existing.library_id().to_string())
+                    refused.with_detail(
+                        "libraryId",
+                        ritornel_contract::LibraryId::from(existing.library_id()).to_string(),
+                    )
                 } else {
                     refused
                 }
@@ -2624,7 +2580,7 @@ impl Core {
                 // records `Hub`.
                 let changing = self.lock_own_link();
                 let (created, written) = self
-                    .new_library(stores, request, params.idempotency_key)
+                    .new_library(stores, request, params.command_id.into())
                     .map_err(failed)?;
                 info!(library_id = %created.library_id(), "created a library: this server is its hub");
                 lists::hook(&created, &self.fanout);
@@ -2663,12 +2619,8 @@ impl Core {
         let path = self.dir.private_library_db()?;
         let receipt = move |library: &ritornel_engine::LibraryMeta| {
             let created = LibraryCreated {
-                receipt: Receipt {
-                    command_id,
-                    status: ReceiptStatus::Done,
-                    revision: Some(revision(library.revision)),
-                },
-                library_id: library.library_id,
+                receipt: Receipt::done(command_id.into(), Some(revision(library.revision))),
+                library_id: library.library_id.into(),
             };
             // Writing these few fields cannot fail. If it did, the result
             // would not read back, and the call would say so.
@@ -2725,7 +2677,10 @@ fn failed(error: Error) -> RpcError {
             ErrorCode::Conflict,
             "the library has a source of that name on this server already",
         )
-        .with_detail("sourceId", source.to_string()),
+        .with_detail(
+            "sourceId",
+            ritornel_contract::SourceId::from(*source).to_string(),
+        ),
         Error::Store(Engine::RootTaken { .. }) => RpcError::new(
             ErrorCode::Conflict,
             "this server has a root of that name at another path",
@@ -2754,7 +2709,7 @@ fn run<M: Method>(
 
 #[derive(Clone, Copy)]
 enum AsyncMethod {
-    CorrectionsLookup,
+    CurationLookup,
     LastfmSignInStart,
     LastfmSignInFinish,
     LastfmSignOut,
@@ -2805,6 +2760,7 @@ fn read_params<M: Method>(params: Option<Value>) -> Result<M::Params, RpcError> 
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::{CommandId, DeviceId, ImportRunId, ServerId, TrackId};
     use std::path::Path;
     use std::time::Instant;
 
@@ -2860,7 +2816,7 @@ mod tests {
             ..Default::default()
         });
         let session = greeted(&core, SessionGrant::OWNER);
-        let create = json!({ "idempotencyKey": Id::from_bytes([9; 16]) });
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
         call(&core, &session, "library.create", Some(create)).unwrap();
         // Two ways to register one, one that writes both files, what takes
         // the library to itself, and a backup, which takes both files: each
@@ -2892,10 +2848,16 @@ mod tests {
                         _ => format!("{path}/gone"),
                     };
                     let params = match kind {
-                        1 => json!({ "idempotencyKey": key }),
-                        4 => json!({ "idempotencyKey": key, "deviceId": key }),
+                        1 => json!({ "commandId": CommandId::from(key) }),
+                        4 => {
+                            json!({
+                                "commandId": CommandId::from(key),
+                                "deviceId": DeviceId::from(key),
+                            })
+                        }
                         _ => json!({
-                            "idempotencyKey": key, "path": path, "name": format!("invented {at}"),
+                            "commandId": CommandId::from(key), "path": path,
+                            "name": format!("invented {at}"),
                         }),
                     };
                     let answer = call(&core, &session, method, Some(params));
@@ -2923,7 +2885,7 @@ mod tests {
             ..Default::default()
         });
         let session = greeted(&core, SessionGrant::OWNER);
-        let create = |key: u8| json!({ "idempotencyKey": Id::from_bytes([key; 16]) });
+        let create = |key: u8| json!({ "commandId": CommandId::from(Id::from_bytes([key; 16])) });
         call(&core, &session, "library.create", Some(create(9))).unwrap();
         for (at, method) in [(1, "devices.addFolder"), (2, "devices.forget")] {
             let backup = core.backups().unwrap().alone();
@@ -2933,8 +2895,19 @@ mod tests {
                 std::thread::spawn(move || {
                     let key = Id::from_bytes([at; 16]);
                     let params = match method {
-                        "devices.forget" => json!({ "idempotencyKey": key, "deviceId": key }),
-                        _ => json!({ "idempotencyKey": key, "path": gone, "name": "invented" }),
+                        "devices.forget" => {
+                            json!({
+                                "commandId": CommandId::from(key),
+                                "deviceId": DeviceId::from(key),
+                            })
+                        }
+                        _ => {
+                            json!({
+                                "commandId": CommandId::from(key),
+                                "path": gone,
+                                "name": "invented",
+                            })
+                        }
                     };
                     assert!(call(&core, &session, method, Some(params)).is_err());
                 })
@@ -2998,26 +2971,29 @@ mod tests {
             &core,
             &session,
             "library.create",
-            Some(json!({"idempotencyKey": Id::from_bytes([9;16])})),
+            Some(json!({"commandId": CommandId::from(Id::from_bytes([9;16]))})),
         )
         .unwrap();
-        let mut params = json!({"idempotencyKey": Id::from_bytes([8;16]), "profile":"passthrough-flac","appearances":[Id::from_bytes([7;16])]});
-        let started = call(&core, &session, "transcode.start", Some(params.clone())).unwrap();
+        let mut params = json!({
+            "type": "encode", "commandId": CommandId::from(Id::from_bytes([8; 16])),
+            "profile": "passthrough-flac", "trackIds": [TrackId::from(Id::from_bytes([7; 16]))],
+        });
+        let started = call(&core, &session, "transcode.run", Some(params.clone())).unwrap();
         let id = &started["job"]["jobId"];
         call(
             &core,
             &session,
             "jobs.cancel",
-            Some(json!({"idempotencyKey":Id::from_bytes([4;16]),"jobId":id})),
+            Some(json!({"commandId":CommandId::from(Id::from_bytes([4;16])),"jobId":id})),
         )
         .unwrap();
         drop(service);
-        let replay = call(&core, &session, "transcode.start", Some(params.clone())).unwrap();
+        let replay = call(&core, &session, "transcode.run", Some(params.clone())).unwrap();
         assert_eq!(&replay["job"]["jobId"], id);
         assert_eq!(replay["job"]["state"], "cancelled");
         params["profile"] = json!("missing");
         assert_eq!(
-            call(&core, &session, "transcode.start", Some(params))
+            call(&core, &session, "transcode.run", Some(params))
                 .unwrap_err()
                 .0,
             ErrorCode::IdempotencyMismatch
@@ -3052,7 +3028,7 @@ mod tests {
         assert_eq!(
             descriptor,
             json!({
-                "serverId": core.server_id().to_string(),
+                "serverId": ServerId::from(core.server_id()),
                 "name": "desk",
                 "role": "unassigned",
                 "revision": 1,
@@ -3185,8 +3161,8 @@ mod tests {
             ("events.unsubscribe", Some(json!({}))),
             ("library.create", None),
             ("library.create", Some(json!({}))),
-            ("library.create", Some(json!({ "idempotencyKey": "again" }))),
-            ("library.create", Some(json!({ "idempotencyKey": 7 }))),
+            ("library.create", Some(json!({ "commandId": "again" }))),
+            ("library.create", Some(json!({ "commandId": 7 }))),
         ] {
             let refused = call(&core, &session, method, params.clone());
             assert!(
@@ -3310,9 +3286,9 @@ mod tests {
         // Link-only methods are refused to non-peer sessions, even an owner.
         let owner = greeted(&core, SessionGrant::OWNER);
         for method in [
-            "link.tracks",
+            "link.snapshot",
             "link.copies",
-            "link.listen",
+            "link.observation",
             "link.event",
             "link.handoff",
             "link.ping",
@@ -3335,7 +3311,7 @@ mod tests {
         assert_eq!(
             status,
             json!({
-                "serverId": core.server_id().to_string(),
+                "serverId": ServerId::from(core.server_id()),
                 "name": "desk",
                 "role": "unassigned",
                 "versions": {
@@ -3461,7 +3437,7 @@ mod tests {
         let session = greeted(&core, SessionGrant::OWNER);
         call(&core, &session, "library.create", Some(key(0xc1))).unwrap();
         for _ in 0..2 {
-            let dismissed = call(&core, &session, "record.dismiss", Some(key(0xd2))).unwrap();
+            let dismissed = call(&core, &session, "health.dismiss", Some(key(0xd2))).unwrap();
             assert_eq!(dismissed["record"], json!({ "problems": [], "notes": [] }));
         }
     }
@@ -3470,13 +3446,13 @@ mod tests {
     fn dismissing_with_no_library_changes_nothing_and_answers_the_record() {
         let (core, _scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
-        let dismissed = call(&core, &session, "record.dismiss", Some(key(0xd1))).unwrap();
+        let dismissed = call(&core, &session, "health.dismiss", Some(key(0xd1))).unwrap();
         assert_eq!(dismissed["record"], json!({ "problems": [], "notes": [] }));
     }
 
     /// The params of a command with this byte for every byte of its key.
     fn key(byte: u8) -> Value {
-        json!({ "idempotencyKey": Id::from_bytes([byte; 16]).to_string() })
+        json!({ "commandId": CommandId::from(Id::from_bytes([byte; 16])) })
     }
 
     #[test]
@@ -3488,13 +3464,13 @@ mod tests {
         assert_eq!(
             created,
             json!({
-                "commandId": "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0",
+                "commandId": "command_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
                 "status": "done",
-                "revision": 1,
+                "libraryRevision": 1,
                 "libraryId": library_id,
             })
         );
-        assert_eq!(library_id.len(), 36);
+        assert_eq!(library_id.len(), "library_".len() + 32);
 
         // The status says what now exists, and the descriptor and the list
         // of servers say the role.
@@ -3801,7 +3777,7 @@ mod tests {
         assert_eq!(
             call(&core, &session, "servers.list", None).unwrap(),
             json!({ "servers": [{
-                "serverId": core.server_id().to_string(),
+                "serverId": ServerId::from(core.server_id()),
                 "name": "desk",
                 "role": "unassigned",
                 "isThisServer": true,
@@ -3866,7 +3842,7 @@ mod tests {
                         core.publish_player_event(
                             None,
                             LinkPlayerEvent::Began {
-                                appearance_id: Id::from_bytes([5; 16]),
+                                track_id: (Id::from_bytes([5; 16])).into(),
                                 duration_ms: 1000,
                             },
                         );
@@ -3914,7 +3890,7 @@ mod tests {
             (&json!("stopped"), &json!("null"))
         );
         let paused = call(&core, &session, "playback.pause", Some(key(0xc5))).unwrap();
-        assert_eq!(paused["commandId"], key(0xc5)["idempotencyKey"]);
+        assert_eq!(paused["commandId"], key(0xc5)["commandId"]);
     }
 
     /// Gives the core a library of these fixtures, scanned, and a player
@@ -3937,7 +3913,7 @@ mod tests {
             session,
             "sources.add",
             Some(json!({
-                "idempotencyKey": Id::from_bytes([0xd1; 16]).to_string(),
+                "commandId": CommandId::from(Id::from_bytes([0xd1; 16])),
                 "name": "Music",
                 "path": music.display().to_string(),
             })),
@@ -3945,10 +3921,10 @@ mod tests {
         .unwrap();
         let source = added["source"]["sourceId"].as_str().unwrap();
         let scan = json!({
-            "idempotencyKey": Id::from_bytes([0xd2; 16]).to_string(),
+            "commandId": CommandId::from(Id::from_bytes([0xd2; 16])),
             "sourceId": source,
         });
-        call(core, session, "scan.start", Some(scan)).unwrap();
+        call(core, session, "library.scan", Some(scan)).unwrap();
         core.with_library(|server, library| {
             let job = server
                 .claim_job(Id::from_bytes([0xd3; 16]))
@@ -3968,17 +3944,17 @@ mod tests {
         });
         with_player(core);
         let path = json!({ "path": music.display().to_string() });
-        let found = call(core, session, "sources.tracks", Some(path)).unwrap();
+        let found = call(core, session, "sources.items", Some(path)).unwrap();
         let ids: Vec<Value> = found["tracks"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|track| track["appearanceId"].clone())
+            .map(|track| track["trackId"].clone())
             .collect();
         assert_eq!(ids.len(), files.len(), "{found}");
         let play = json!({
-            "idempotencyKey": Id::from_bytes([0xd4; 16]).to_string(),
-            "source": { "type": "tracks", "ids": ids },
+            "commandId": CommandId::from(Id::from_bytes([0xd4; 16])),
+            "source": { "type": "tracks", "trackIds": ids },
         });
         call(core, session, "playback.play", Some(play)).unwrap();
         let window = json!({ "limit": 10 });
@@ -3987,7 +3963,13 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|entry| entry["entryId"].as_str().unwrap().parse().unwrap())
+            .map(|entry| {
+                let entry = entry["entryId"].as_str().unwrap();
+                entry
+                    .parse::<ritornel_contract::QueueEntryId>()
+                    .unwrap()
+                    .into()
+            })
             .collect()
     }
 
@@ -4002,7 +3984,11 @@ mod tests {
         let entries = playing(&core, &session, scratch.path(), &files);
         let on = || {
             let state = call(&core, &session, "playback.get", None).unwrap();
-            let entry = state["entryId"].as_str().unwrap().parse::<Id>().unwrap();
+            let entry = state["entryId"].as_str().unwrap();
+            let entry: Id = entry
+                .parse::<ritornel_contract::QueueEntryId>()
+                .unwrap()
+                .into();
             (entry, state["status"].clone())
         };
         assert_eq!(on(), (entries[0], json!("playing")));
@@ -4024,17 +4010,20 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|entry| entry["track"]["appearanceId"].clone())
+            .map(|entry| entry["track"]["trackId"].clone())
             .collect();
-        call(&core, &session, "queue.clear", Some(key(0xe0))).unwrap();
+        let mut clear = key(0xe0);
+        clear["type"] = json!("clear");
+        call(&core, &session, "queue.edit", Some(clear)).unwrap();
         let add = |byte: u8, track: &Value| {
             let params = json!({
-                "idempotencyKey": Id::from_bytes([byte; 16]).to_string(),
-                "source": { "type": "tracks", "ids": [track] },
+                "type": "add",
+                "commandId": CommandId::from(Id::from_bytes([byte; 16])),
+                "source": { "type": "tracks", "trackIds": [track] },
                 "place": { "type": "next" },
                 "playIfEmpty": true,
             });
-            call(&core, &session, "queue.add", Some(params)).unwrap();
+            call(&core, &session, "queue.edit", Some(params)).unwrap();
             call(&core, &session, "playback.get", None).unwrap()
         };
         let first = add(0xe1, &tracks[0]);
@@ -4151,22 +4140,30 @@ mod tests {
         let no_devices = Err((ErrorCode::Unsupported, json!({ "reason": "no_devices" })));
         for (method, params) in [
             ("devices.list", json!({})),
-            ("devices.get", json!({ "deviceId": device })),
+            ("devices.get", json!({ "deviceId": DeviceId::from(device) })),
             (
                 "devices.music",
-                json!({ "deviceId": device, "offset": 0, "limit": 50 }),
+                json!({ "deviceId": DeviceId::from(device), "offset": 0, "limit": 50 }),
             ),
             (
                 "devices.set",
-                json!({ "idempotencyKey": key, "deviceId": device, "coverPx": null }),
+                json!({
+                    "commandId": CommandId::from(key),
+                    "deviceId": DeviceId::from(device),
+                    "coverPx": null,
+                }),
             ),
             (
                 "devices.addFolder",
-                json!({ "idempotencyKey": key, "path": "/music", "name": "Car" }),
+                json!({ "commandId": CommandId::from(key), "path": "/music", "name": "Car" }),
             ),
             (
                 "devices.sync",
-                json!({ "idempotencyKey": key, "deviceId": device, "planRevision": 3 }),
+                json!({
+                    "commandId": CommandId::from(key),
+                    "deviceId": DeviceId::from(device),
+                    "planRevision": 3,
+                }),
             ),
         ] {
             let answer = call(&core, &session, method, Some(params));
@@ -4205,7 +4202,7 @@ mod tests {
                 params: Some(json!({
                     "topic": "servers",
                     "server": {
-                        "serverId": core.server_id().to_string(),
+                        "serverId": ServerId::from(core.server_id()),
                         "name": "attic",
                         "role": "unassigned",
                         "isThisServer": true,
@@ -4395,7 +4392,7 @@ mod tests {
             reading.send(()).unwrap();
             gone.recv().unwrap();
             let params = ritornel_contract::WatchingParams {
-                idempotency_key: Id::from_bytes([0xd0; 16]),
+                command_id: (Id::from_bytes([0xd0; 16])).into(),
                 on: false,
             };
             let set = core.library_set_watching(stores.as_ref().unwrap(), &params);
@@ -4483,8 +4480,8 @@ mod tests {
     #[test]
     fn a_staged_stream_of_the_wrong_kind_is_refused_without_its_value() {
         let params = json!({
-            "idempotencyKey": Id::from_bytes([1; 16]),
-            "runId": Id::from_bytes([2; 16]),
+            "commandId": CommandId::from(Id::from_bytes([1; 16])),
+            "importRunId": ImportRunId::from(Id::from_bytes([2; 16])),
             "piece": 0,
             "pieces": 1,
             "streams": [{
@@ -4611,7 +4608,7 @@ mod tests {
                 "link.manage",
                 Some(
                     serde_json::to_value(ritornel_contract::LinkManageParams::Unlink {
-                        idempotency_key: Id::from_bytes([0xbb; 16]),
+                        command_id: (Id::from_bytes([0xbb; 16])).into(),
                         server_id: None,
                     })
                     .unwrap(),
@@ -4643,7 +4640,7 @@ mod tests {
                 &create_core,
                 &create_session,
                 "library.create",
-                Some(json!({ "idempotencyKey": Id::from_bytes([0xcc; 16]) })),
+                Some(json!({ "commandId": CommandId::from(Id::from_bytes([0xcc; 16])) })),
             )
             .unwrap();
             let _ = create_done_tx.send(());

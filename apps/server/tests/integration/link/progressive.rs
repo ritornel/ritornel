@@ -44,7 +44,7 @@ async fn hub_of_one_track(
     let mut hub_client = client(scratch, "hub", &hub).await;
     hub_client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -56,14 +56,14 @@ async fn hub_of_one_track(
 
 /// The one track there is.
 async fn track(client: &Client) -> ritornel_client::contract::Id {
-    song_ids(&client.call::<ListOpen>(&songs()).await.unwrap().rows)[0]
+    (song_ids(&client.call::<ListOpen>(&songs()).await.unwrap().rows)[0]).into()
 }
 
 async fn stop(client: &Client) {
     client
         .call::<PlaybackStop>(&PlaybackCommandParams {
-            player: None,
-            idempotency_key: key(),
+            player_id: None,
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -73,8 +73,8 @@ async fn seek(client: &Client, position_ms: u64) {
     let entry_id = state(client).await.entry_id.unwrap();
     client
         .call::<PlaybackSeek>(&PlaybackSeekParams {
-            player: None,
-            idempotency_key: key(),
+            player_id: None,
+            command_id: key().into(),
             entry_id,
             position_ms,
         })
@@ -96,7 +96,7 @@ async fn whole(scratch: &Scratch) {
 async fn failed_reason(client: &Client) -> Option<String> {
     let window = client
         .call::<QueueWindow>(&QueueWindowParams {
-            player: None,
+            player_id: None,
             offset: 0,
             limit: None,
             order: None,
@@ -118,8 +118,8 @@ async fn a_track_begins_and_is_sought_in_before_its_master_is_whole() {
             .await
             .unwrap();
         let id = track(&desk_client).await;
-        play(&desk_client, &[id]).await;
-        heard(&desk_client, id).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
         assert_eq!(partial(&scratch).len(), 1);
         assert_eq!(kept(&scratch), []);
 
@@ -148,8 +148,8 @@ async fn a_master_pulled_out_of_order_is_kept_whole() {
             .await
             .unwrap();
         let id = track(&desk_client).await;
-        play(&desk_client, &[id]).await;
-        heard(&desk_client, id).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
         seek(&desk_client, 400_000).await;
         until(&desk_client, |state| state.position_ms > 400_000).await;
         seek(&desk_client, 200_000).await;
@@ -161,8 +161,8 @@ async fn a_master_pulled_out_of_order_is_kept_whole() {
         whole(&scratch).await;
         // Played again, it is the one kept.
         stop(&desk_client).await;
-        play(&desk_client, &[id]).await;
-        heard(&desk_client, id).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
         whole(&scratch).await;
     })
     .await;
@@ -183,8 +183,8 @@ async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
             .await
             .unwrap();
         let id = track(&desk_client).await;
-        play(&desk_client, &[id]).await;
-        heard(&desk_client, id).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
         // It waits for more, and says so.
         let waits = until(&desk_client, |state| {
             state.status == PlaybackStatus::Buffering && state.position_ms > 0
@@ -197,7 +197,10 @@ async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
         let paused = until(&desk_client, |state| state.status == PlaybackStatus::Paused).await;
         assert!(paused.position_ms >= waits.position_ms, "{paused:?}");
         assert!(paused.position_ms < u64::from(SHORT) * 1000);
-        assert_eq!(paused.track.map(|track| track.appearance_id), Some(id));
+        assert_eq!(
+            paused.track.map(|track| track.track_id),
+            Some(Into::into(id))
+        );
         assert_eq!(failed_reason(&desk_client).await, None);
         assert_eq!(kept(&scratch), []);
 
@@ -258,14 +261,20 @@ async fn a_track_left_as_it_comes_is_not_pulled_any_further() {
                 .iter()
                 .find_map(|row| match row {
                     Row::Song(song) if song.duration_ms == Some(i64::from(wanted) * 1000) => {
-                        Some(song.appearance_id)
+                        Some(song.track_id)
                     }
                     _ => None,
                 })
                 .unwrap()
         };
         let (long, short) = (of_seconds(LONG), of_seconds(2));
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![short] }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: vec![short],
+            },
+        )
+        .await;
         let none_comes = async || {
             while !partial(&scratch).is_empty() || kept(&scratch).len() != 1 {
                 // sleep: between looks; the test's WAIT bounds them.
@@ -315,8 +324,8 @@ async fn what_came_of_a_master_goes_with_the_link_it_came_through() {
             .await
             .unwrap();
         let id = track(&desk_client).await;
-        play(&desk_client, &[id]).await;
-        heard(&desk_client, id).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
         assert_eq!(partial(&scratch).len(), 1);
         drop(hub_client);
         hub.stop().await.unwrap();
@@ -350,7 +359,13 @@ async fn a_hub_that_takes_no_ranges_sends_a_master_whole_and_it_plays() {
             .link;
         join(&desk_client, link.expose()).await.unwrap();
         let id = track(&desk_client).await;
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![id] }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: vec![id.into()],
+            },
+        )
+        .await;
         assert_eq!(failed_reason(&desk_client).await, None);
         whole(&scratch).await;
         // Asked for once, and not again for what came out of order.
@@ -370,8 +385,8 @@ async fn a_master_is_sent_whole_or_in_ranges_to_a_link_session() {
             .await
             .unwrap();
         let id = track(&desk_client).await;
-        play(&desk_client, &[id]).await;
-        heard(&desk_client, id).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
         whole(&scratch).await;
         let name = kept(&scratch)[0]
             .0
@@ -381,7 +396,8 @@ async fn a_master_is_sent_whole_or_in_ranges_to_a_link_session() {
             .unwrap()
             .to_owned();
         let (item, revision) = name.rsplit_once('-').unwrap();
-        let path = format!("{}/{id}/{item}/{revision}", route::AUDIO);
+        let item = ritornel_client::contract::SourceItemId::from(item.parse::<Id>().unwrap());
+        let path = format!("{}/{}/{item}/{revision}", route::AUDIO, TrackId::from(id));
         let sent = std::fs::read(scratch.data_dir("music").join("a.wav")).unwrap();
         let token: String = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
             .unwrap()

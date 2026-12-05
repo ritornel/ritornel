@@ -30,7 +30,7 @@
 
 //! Lean back: the whole window for what is playing, over a blur of its
 //! cover, and one thing about it at a time ("History tab and Lean back" in
-//! docs/internals/desktop.md). The facts are the server's (`history.track`),
+//! docs/internals/desktop.md). The facts are the server's (`history.recording`),
 //! and turn every fourteen seconds, or by ← and →.
 //!
 //! It opens from the player bar's button or View › Lean Back (⇧⌘F), and
@@ -55,10 +55,10 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window,
     WindowControlArea, div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
 };
-use ritornel_contract::methods::{HistoryTrack, QueueWindow as ReadQueue};
+use ritornel_contract::methods::{HistoryRecording, QueueWindow as ReadQueue};
 use ritornel_contract::{
-    Event, Fact, FactKind, Id, Phrase, QueueEntry, QueueOrder, QueueWindowParams, SkipDirection,
-    TrackHistoryParams, TrackSummary,
+    Event, Fact, FactKind, Id, Phrase, QueueEntry, QueueOrder, QueueWindowParams,
+    RecordingHistoryParams, SkipDirection, TrackSummary,
 };
 use ritornel_ui::InteractiveExt as _;
 
@@ -399,7 +399,7 @@ struct Read {
 
 impl Read {
     fn for_track(&self, track: &TrackSummary) -> Option<Vec<Fact>> {
-        (self.appearance == track.appearance_id).then(|| facts_for(track, self.facts.as_deref()))
+        (self.appearance == track.track_id.into()).then(|| facts_for(track, self.facts.as_deref()))
     }
 }
 
@@ -642,24 +642,28 @@ impl LeanBack {
             self.close(cx);
             return;
         }
-        let watched = (state.entry_id, state.queue_revision, state.shuffle);
+        let watched = (
+            state.entry_id.map(Id::from),
+            state.queue_revision,
+            state.shuffle,
+        );
         if watched != self.watched {
             self.watched = watched;
             self.read_next(cx);
         }
         if let Some(track) = &state.track
-            && self.appearance != Some(track.appearance_id)
+            && self.appearance != Some(track.track_id.into())
         {
-            self.appearance = Some(track.appearance_id);
+            self.appearance = Some(track.track_id.into());
             self.read = None;
-            let of = track.release_id.unwrap_or(track.appearance_id);
+            let of = track.release_id.map_or(Id::from(track.track_id), Id::from);
             if self.record != Some(of) {
                 self.record = Some(of);
                 self.read_count += 1;
                 self.at = 0;
                 self.stepping = None;
             }
-            self.read_facts(track.appearance_id, cx);
+            self.read_facts(track.track_id.into(), cx);
         }
         cx.notify();
     }
@@ -675,8 +679,8 @@ impl LeanBack {
         let client = Arc::clone(&net.client);
         let call = net.rt().spawn(async move {
             client
-                .call::<HistoryTrack>(&TrackHistoryParams {
-                    appearance_id: appearance,
+                .call::<HistoryRecording>(&RecordingHistoryParams {
+                    track_id: appearance.into(),
                 })
                 .await
         });
@@ -713,7 +717,7 @@ impl LeanBack {
         let call = net.rt().spawn(async move {
             client
                 .call::<ReadQueue>(&QueueWindowParams {
-                    player: target,
+                    player_id: target.map(Into::into),
                     offset: 0,
                     limit: Some(1),
                     order: Some(QueueOrder::UpNext),
@@ -814,7 +818,7 @@ impl LeanBack {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = match track.art_id {
+        let key = match track.image_id {
             Some(art) => art.to_string(),
             None => format!(
                 "{}:{}",
@@ -845,12 +849,18 @@ impl LeanBack {
         // The ground, toned for this palette, for the record shown.
         if let Some(top) = self.pictures.last()
             && top.key == key
-            && !(again && top.lacks(track.art_id))
+            && !(again && top.lacks(track.image_id.map(Into::into)))
         {
             if top.ground.as_ref().is_some_and(|(_, toned)| *toned != dark)
                 && self.retoning.is_none()
             {
-                let read = self.read_ground(track.art_id, &name, radius, saturation, brightness);
+                let read = self.read_ground(
+                    track.image_id.map(Into::into),
+                    &name,
+                    radius,
+                    saturation,
+                    brightness,
+                );
                 let key = key.clone();
                 self.retoning = Some(cx.spawn(async move |this, cx| {
                     let ground = read.await;
@@ -895,8 +905,14 @@ impl LeanBack {
                 since: None,
             });
         }
-        let large = self.read_large(track.art_id, &name, window);
-        let ground = self.read_ground(track.art_id, &name, radius, saturation, brightness);
+        let large = self.read_large(track.image_id.map(Into::into), &name, window);
+        let ground = self.read_ground(
+            track.image_id.map(Into::into),
+            &name,
+            radius,
+            saturation,
+            brightness,
+        );
         let read_key = key.clone();
         let read = cx.spawn(async move |this, cx| {
             let ((large, fill), ground) = (large.await, ground.await);
@@ -1146,7 +1162,7 @@ impl LeanBack {
         let ruler = sizes.ruler();
         let measuring = format!(
             "{}:{}:{}x{}",
-            self.read_count, track.appearance_id, size.0, size.1
+            self.read_count, track.track_id, size.0, size.1
         );
         let measured = match &self.measured {
             Some((key, measured)) if *key == measuring => *measured,
@@ -1346,7 +1362,7 @@ impl Render for LeanBack {
             .and_then(|track| {
                 track
                     .recording_id
-                    .map(|recording| player.own(recording, track.rating, None))
+                    .map(|recording| player.own(recording.into(), track.rating, None))
             })
             .flatten();
         let track = state.as_ref().and_then(|state| state.track.clone());
@@ -1424,7 +1440,7 @@ impl Render for LeanBack {
             animating = true;
             let waited = now.saturating_duration_since(asked);
             let has_large = top.is_none_or(|top| {
-                top.large.is_some() || track.as_ref().is_some_and(|track| track.art_id.is_none())
+                top.large.is_some() || track.as_ref().is_some_and(|track| track.image_id.is_none())
             });
             if (has_large || waited >= WAIT_COVER) && (self.fit.is_some() || waited >= WAIT_FIT) {
                 crate::debug(format_args!(
@@ -1852,7 +1868,7 @@ impl Render for LeanBack {
                     move |lean: &mut Self, action, cx| {
                         let Some(recording) = recording else { return };
                         lean.player.update(cx, |player, cx| {
-                            player.star(recording, said, None, loved, action, cx);
+                            player.star(recording.into(), said, None, loved, action, cx);
                         });
                     },
                 )
@@ -2068,7 +2084,7 @@ mod tests {
             assert!(lean.read.as_ref().is_some_and(|read| read.facts.is_none()));
         });
 
-        let history = ritornel_contract::TrackHistory {
+        let history = ritornel_contract::RecordingHistory {
             facts: vec![found()],
             library_revision: 5,
         };
@@ -2077,7 +2093,7 @@ mod tests {
         answers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(("history.track".to_owned(), Ok(history)));
+            .push_back(("history.recording".to_owned(), Ok(history)));
         rig.link
             .update(cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::clone(&net))));
         lean.read_with(cx, |lean, _| assert!(lean.picture_again));
@@ -2092,7 +2108,7 @@ mod tests {
 
     fn bare() -> TrackSummary {
         TrackSummary {
-            appearance_id: Id::new_v7(1, [0; 10]),
+            track_id: (Id::new_v7(1, [0; 10])).into(),
             recording_id: None,
             release_id: None,
             title: Some("Paper Weather".to_owned()),
@@ -2101,7 +2117,7 @@ mod tests {
             disc_number: None,
             track_number: None,
             duration_ms: None,
-            art_id: None,
+            image_id: None,
             rating: None,
             loved: false,
         }
@@ -2135,12 +2151,12 @@ mod tests {
     fn a_song_on_the_same_record_does_not_inherit_the_last_songs_facts() {
         let mut track = song();
         let read = Read {
-            appearance: track.appearance_id,
+            appearance: track.track_id.into(),
             facts: Some(vec![found()]),
             revision: 1,
         };
         assert_eq!(read.for_track(&track), Some(vec![found()]));
-        track.appearance_id = Id::from_bytes([4; 16]);
+        track.track_id = (Id::from_bytes([4; 16])).into();
         assert_eq!(read.for_track(&track), None);
     }
 

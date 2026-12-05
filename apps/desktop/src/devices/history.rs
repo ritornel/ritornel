@@ -4,8 +4,8 @@
 
 use gpui::{Context, Div, InteractiveElement, ParentElement, Styled, div, px};
 use ritornel_contract::{
-    Patch, SyncDeviceAttentionCode, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceLogClock,
-    SyncDeviceLogging, SyncDeviceNotSent, SyncDevicePlay, SyncDeviceSettings,
+    DeviceAttentionCode, DeviceDelivery, DeviceDetail, DeviceLogClock, DeviceLogging,
+    DeviceNotSent, DevicePlay, DeviceSettings, Patch,
 };
 
 use super::model::{Devices, Open};
@@ -28,8 +28,7 @@ const REMIND: [Option<u32>; 5] = [None, Some(7), Some(10), Some(13), Some(30)];
 pub(super) const CLOCK_OFF_MS: u64 = 60 * 1000;
 
 /// The clocks a play log may be written in, in their menu's order.
-pub(super) const LOG_CLOCKS: [SyncDeviceLogClock; 2] =
-    [SyncDeviceLogClock::Local, SyncDeviceLogClock::Utc];
+pub(super) const LOG_CLOCKS: [DeviceLogClock; 2] = [DeviceLogClock::Local, DeviceLogClock::Utc];
 
 /// Those, and one that was set otherwise.
 pub(super) fn reminders(now: Option<u32>) -> Vec<Option<u32>> {
@@ -49,10 +48,7 @@ pub(super) fn remind(days: Option<u32>) -> String {
 
 /// By when a player is to be connected for its plays to be sent, and what
 /// happens after. Where it is connected there is nothing to say.
-pub(super) fn connect_by(
-    detail: &SyncDeviceDetail,
-    clock: &Clock,
-) -> Option<(Status, String, String)> {
+pub(super) fn connect_by(detail: &DeviceDetail, clock: &Clock) -> Option<(Status, String, String)> {
     let by = detail.device.connect_by_ms?;
     if !detail.capabilities.scrobble
         || detail.device.connection.attached
@@ -81,7 +77,7 @@ impl DevicesPage {
         &mut self,
         model: &Devices,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> Div {
@@ -238,7 +234,7 @@ impl DevicesPage {
         view.child(list)
     }
 
-    fn play_row(&mut self, play: &SyncDevicePlay, scrobble_capable: bool, clock: &Clock) -> Div {
+    fn play_row(&mut self, play: &DevicePlay, scrobble_capable: bool, clock: &Clock) -> Div {
         let title = play
             .title
             .clone()
@@ -259,11 +255,11 @@ impl DevicesPage {
         let at = words::play_when(play, clock);
         let (delivery, status) = words::delivery(play.delivery);
         let row = Row::new(title)
-            .lead(self.thumbs.cover(play.art_id))
+            .lead(self.thumbs.cover(play.image_id.map(Into::into)))
             .sub(under);
         // Only exceptions are said on a row: undated plays are normal on a
         // counter player, and accepted plays are counted above the list.
-        let expected = play.delivery == SyncDeviceDelivery::Accepted
+        let expected = play.delivery == DeviceDelivery::Accepted
             || (!scrobble_capable && is_undated(play.delivery));
         let row = if expected {
             row
@@ -286,10 +282,10 @@ impl DevicesPage {
 }
 
 /// Whether a play was withheld solely because the player writes undated counts.
-fn is_undated(delivery: SyncDeviceDelivery) -> bool {
+fn is_undated(delivery: DeviceDelivery) -> bool {
     delivery
-        == SyncDeviceDelivery::NotSent {
-            why: SyncDeviceNotSent::Undated,
+        == DeviceDelivery::NotSent {
+            why: DeviceNotSent::Undated,
         }
 }
 
@@ -297,8 +293,8 @@ fn is_undated(delivery: SyncDeviceDelivery) -> bool {
 /// the state's card: plays being lost, a date to connect it by, a clock that
 /// is wrong.
 pub(super) fn warnings(
-    detail: &SyncDeviceDetail,
-    settings: Option<&SyncDeviceSettings>,
+    detail: &DeviceDetail,
+    settings: Option<&DeviceSettings>,
     clock: &Clock,
 ) -> Vec<(&'static str, Status, String, String)> {
     let mut warnings = Vec::new();
@@ -309,15 +305,15 @@ pub(super) fn warnings(
         && detail
             .probe
             .as_ref()
-            .is_some_and(|probe| probe.logging == SyncDeviceLogging::Off);
+            .is_some_and(|probe| probe.logging == DeviceLogging::Off);
     let said_so = detail
         .device
         .attention
         .reasons
         .iter()
-        .any(|one| one.reason == SyncDeviceAttentionCode::LoggingOff);
+        .any(|one| one.reason == DeviceAttentionCode::LoggingOff);
     if logging_off && !said_so {
-        let (what, then) = words::attention(SyncDeviceAttentionCode::LoggingOff);
+        let (what, then) = words::attention(DeviceAttentionCode::LoggingOff);
         warnings.push((
             "logging_off",
             Status::Need,
@@ -338,7 +334,7 @@ pub(super) fn warnings(
 /// the clock its play log is written in, or was when plays were read: what
 /// is wrong, and what to do about it. A clock the hub could not compare says
 /// nothing.
-fn clock_off(detail: &SyncDeviceDetail) -> Option<(Status, String, String)> {
+fn clock_off(detail: &DeviceDetail) -> Option<(Status, String, String)> {
     let skew = detail
         .probe
         .as_ref()
@@ -357,8 +353,8 @@ fn clock_off(detail: &SyncDeviceDetail) -> Option<(Status, String, String)> {
         plays.deliveries.iter().any(|one| {
             one.count > 0
                 && one.delivery
-                    == SyncDeviceDelivery::NotSent {
-                        why: SyncDeviceNotSent::ClockWrong,
+                    == DeviceDelivery::NotSent {
+                        why: DeviceNotSent::ClockWrong,
                     }
         })
     });

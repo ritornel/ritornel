@@ -125,9 +125,9 @@ fn row(
     state: Option<&PlayerSummary>,
 ) -> PlayerInfo {
     PlayerInfo {
-        player_id: id,
+        player_id: id.into(),
         kind: PlayerKind::Server,
-        server_id: id,
+        server_id: id.into(),
         name,
         is_local: local,
         reachable,
@@ -216,12 +216,14 @@ impl Core {
                 "only a client on this machine points its media keys",
             ));
         }
-        let player = params.player.filter(|player| *player != self.server_id);
+        let player = params
+            .player_id
+            .filter(|player| *player != self.server_id.into());
         // Only a hub knows its players: a satellite is told by its own.
         if let Some(player) = player
             && self.uplink().is_none()
-            && !self.is_linked_player(player)
-            && !self.is_external(player)
+            && !self.is_linked_player(player.into())
+            && !self.is_external(player.into())
         {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
@@ -230,7 +232,7 @@ impl Core {
         }
         #[cfg(feature = "media-session")]
         let player = match player {
-            Some(player) => self.follow(player, Some(session))?.then_some(player),
+            Some(player) => self.follow(player.into(), Some(session))?.then_some(player),
             None => {
                 self.unfollow();
                 None
@@ -239,7 +241,7 @@ impl Core {
         // Built with no media session, it has no keys to point.
         #[cfg(not(feature = "media-session"))]
         let player = player.and(None);
-        Ok(MediaTarget { player })
+        Ok(MediaTarget { player_id: player })
     }
 
     /// Whether `player` is one this hub's links have announced, reachable
@@ -333,7 +335,7 @@ impl Core {
         session: &Session,
         request: ritornel_contract::Request,
     ) -> ritornel_contract::Response {
-        use ritornel_contract::methods::{InspectRuntime, LinkHandoff, MethodId, ServerLogsCall};
+        use ritornel_contract::methods::{LinkHandoff, MethodId, OpsLogsCall, OpsRuntime};
         let has_field = |field: &str| {
             request
                 .params
@@ -344,7 +346,7 @@ impl Core {
             .filter(|id| id.info().link_access.allows_hub_to_satellite())
         {
             Some(id) if id.info().player_routed => {
-                if has_field("player") {
+                if has_field("playerId") {
                     Err(RpcError::new(
                         ErrorCode::Invalid,
                         "a forwarded call cannot name another player",
@@ -359,16 +361,16 @@ impl Core {
             Some(MethodId::LinkHandoff) => {
                 super::run::<LinkHandoff>(request.params, |p| self.local_handoff(self.server_id, p))
             }
-            Some(id @ (MethodId::InspectRuntime | MethodId::ServerLogsCall)) => {
+            Some(id @ (MethodId::OpsRuntime | MethodId::OpsLogsCall)) => {
                 if has_field("serverId") {
                     Err(RpcError::new(
                         ErrorCode::Invalid,
                         "a forwarded call cannot name another server",
                     ))
-                } else if id == MethodId::InspectRuntime {
-                    super::run::<InspectRuntime>(request.params, |_| self.inspect_runtime())
+                } else if id == MethodId::OpsRuntime {
+                    super::run::<OpsRuntime>(request.params, |_| self.inspect_runtime())
                 } else {
-                    super::run::<ServerLogsCall>(request.params, |p| self.server_logs(&p))
+                    super::run::<OpsLogsCall>(request.params, |p| self.server_logs(&p))
                 }
             }
             _ => Err(RpcError::new(
@@ -390,15 +392,15 @@ impl Core {
     pub(super) fn publish_player_event(&self, player: Option<Id>, mut report: LinkPlayerEvent) {
         let event = match &mut report {
             LinkPlayerEvent::Playback(e) => {
-                e.player = player;
+                e.player_id = player.map(Into::into);
                 Some(Event::Playback(e.clone()))
             }
             LinkPlayerEvent::Progress(e) => {
-                e.player = player;
+                e.player_id = player.map(Into::into);
                 Some(Event::Progress(*e))
             }
             LinkPlayerEvent::Queue(e) => {
-                e.player = player;
+                e.player_id = player.map(Into::into);
                 Some(Event::Queue(*e))
             }
             LinkPlayerEvent::Began { .. } => None,
@@ -467,7 +469,7 @@ impl Core {
                         let mut list: PlayersList = serde_json::from_value(answer)
                             .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
                         for p in &mut list.players {
-                            p.is_local = p.player_id == self.server_id;
+                            p.is_local = p.player_id == self.server_id.into();
                         }
                         return Ok(list);
                     }
@@ -768,6 +770,7 @@ mod tests {
     use super::*;
     use crate::session::SessionGrant;
     use ritornel_contract::{OutputInfo, OutputMode, TokenRole, Topic};
+    use ritornel_contract::{PlayerId, ServerId};
 
     fn peer_session(core: &Core, peer: Id) -> Arc<Session> {
         core.open_link(peer, SessionGrant::for_role(TokenRole::Personal))
@@ -901,7 +904,7 @@ mod tests {
         let id = Id::from_bytes([5; 16]);
         let local = core.open_session(SessionGrant::OWNER).unwrap();
         let report = LinkPlayerEvent::Queue(QueueEvent {
-            player: Some(core.server_id),
+            player_id: Some(core.server_id.into()),
             queue_revision: 9,
         });
         assert_eq!(
@@ -923,7 +926,11 @@ mod tests {
         let frames = local.drain();
         assert!(
             matches!(&frames[..], [ritornel_contract::Frame::Notification(n)] if
-            n.params == Some(serde_json::json!({"topic":"queue","player":id,"queueRevision":9})))
+            n.params == Some(serde_json::json!({
+                "topic":"queue",
+                "playerId":PlayerId::from(id),
+                "queueRevision":9,
+            })))
         );
     }
 
@@ -989,7 +996,7 @@ mod tests {
         let peer = Id::from_bytes([8; 16]);
         let link = peer_session(&core, peer);
         announce(&core, &link, "Kitchen");
-        let target = |player| MediaTarget { player };
+        let target = |player| MediaTarget { player_id: player };
         // Another's session, though it may control playback, and the
         // session a hub's calls come on, which is no client's.
         let other = Client {
@@ -1002,7 +1009,9 @@ mod tests {
                 .open_session_as(Caller { client, grant }, None)
                 .unwrap();
             for player in [Some(peer), None] {
-                let refused = core.set_media_target(&session, target(player)).unwrap_err();
+                let refused = core
+                    .set_media_target(&session, target(player.map(Into::into)))
+                    .unwrap_err();
                 assert_eq!(refused.kind(), ErrorCode::Forbidden);
             }
             core.close_session(&session);
@@ -1014,12 +1023,15 @@ mod tests {
         // still knows one from none.
         for player in [Some(peer), Some(core.server_id()), None] {
             assert_eq!(
-                core.set_media_target(&local, target(player)).unwrap(),
+                core.set_media_target(&local, target(player.map(Into::into)))
+                    .unwrap(),
                 target(None)
             );
         }
         let unknown = Some(Id::from_bytes([0x77; 16]));
-        let refused = core.set_media_target(&local, target(unknown)).unwrap_err();
+        let refused = core
+            .set_media_target(&local, target(unknown.map(Into::into)))
+            .unwrap_err();
         assert_eq!(refused.kind(), ErrorCode::NotFound);
     }
 
@@ -1035,26 +1047,22 @@ mod tests {
             ("server.status", json!({}), ErrorCode::Forbidden),
             ("list.open", json!({}), ErrorCode::Forbidden),
             ("queue.unknown", json!({}), ErrorCode::Forbidden),
-            ("queue.window", json!({"player":null}), ErrorCode::Invalid),
+            ("queue.window", json!({"playerId":null}), ErrorCode::Invalid),
             (
                 "playback.get",
-                json!({"player":core.server_id}),
+                json!({"playerId":PlayerId::from(core.server_id)}),
                 ErrorCode::Invalid,
             ),
+            ("ops.runtime", json!({"serverId":null}), ErrorCode::Invalid),
             (
-                "inspect.runtime",
-                json!({"serverId":null}),
+                "ops.runtime",
+                json!({"serverId":ServerId::from(core.server_id)}),
                 ErrorCode::Invalid,
             ),
+            ("ops.logs", json!({"serverId":null}), ErrorCode::Invalid),
             (
-                "inspect.runtime",
-                json!({"serverId":core.server_id}),
-                ErrorCode::Invalid,
-            ),
-            ("server.logs", json!({"serverId":null}), ErrorCode::Invalid),
-            (
-                "server.logs",
-                json!({"serverId":core.server_id}),
+                "ops.logs",
+                json!({"serverId":ServerId::from(core.server_id)}),
                 ErrorCode::Invalid,
             ),
         ] {
@@ -1093,7 +1101,7 @@ mod tests {
                 let request = Request {
                     id: RequestId::Number(7),
                     method: "queue.window".into(),
-                    params: Some(json!({"player":peer})),
+                    params: Some(json!({"playerId":PlayerId::from(peer)})),
                 };
                 let Some(Frame::Response(answer)) =
                     core.dispatch(&controller, Frame::Request(request))

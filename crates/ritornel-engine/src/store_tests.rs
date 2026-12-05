@@ -61,10 +61,10 @@ fn handoff_recovery_keeps_its_evidence_past_the_retry_window() {
     let clock = Arc::new(FixedClock::at(T0));
     let store = store(&clock);
     let movement = ritornel_contract::PlaybackMoveParams {
-        idempotency_key: id(1),
-        from: id(20),
-        to: id(21),
-        entry_id: id(22),
+        command_id: id(1).into(),
+        from: id(20).into(),
+        to: id(21).into(),
+        entry_id: id(22).into(),
     };
     let pending = crate::playback::PendingMove {
         movement,

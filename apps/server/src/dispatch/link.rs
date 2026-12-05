@@ -1,22 +1,21 @@
 //! `link.invite`, `link.manage`, and `link.status`, the hub's side of a
 //! satellite joining and of replacing its token (`link.renew` and
-//! `link.confirm`), what a hub tells a satellite's player (`link.tracks` and
-//! `link.copies`), and the listens it takes from one (`link.listen`).
+//! `link.confirm`), what a hub tells a satellite's player (`link.snapshot` and
+//! `link.copies`), and the listens it takes from one (`link.observation`).
 //! See "Hub and satellites" in docs/internals/linking.md.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 
-use ritornel_contract::methods::{LinkListen, LinkManage, LinkRenew, Method};
+use ritornel_contract::methods::{LinkManage, LinkObservation, LinkRenew, Method};
 use ritornel_contract::{
     CONTRACT_VERSION, ContractRange, ErrorCode, HubCopy, HubOnly, HubStatus, Id, InviteLink,
-    LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkListenParams,
-    LinkListened, LinkManageParams, LinkManaged, LinkPingParams, LinkPinged, LinkRenewParams,
-    LinkRenewed, LinkRequest, LinkStatus, LinkTracks, LinkTracksParams, ListenTaken,
-    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, MethodInfo, Receipt, ReceiptStatus, RpcError,
-    SatelliteStatus, SecretString, SecretUrl, ServerRole, hex, link_renew_proof,
-    link_request_proof,
+    LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkManageParams,
+    LinkManaged, LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged, LinkRenewParams,
+    LinkRenewed, LinkRequest, LinkSnapshot, LinkSnapshotParams, LinkStatus, MAX_CLIENT_TEXT,
+    MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, RpcError, SatelliteStatus,
+    SecretString, SecretUrl, ServerRole, hex, link_renew_proof, link_request_proof,
 };
 use ritornel_engine::playback::{Catalog, Copy, Delivered, Destination, deliver_listens_to};
 use ritornel_engine::{
@@ -31,7 +30,7 @@ use crate::link::{self, INVITE_LIFE, Peer};
 use crate::session::{Session, SessionGrant};
 use crate::uplink::Uplink;
 
-/// The most tracks one `link.tracks` answers for, so that no answer
+/// The most tracks one `link.snapshot` answers for, so that no answer
 /// outgrows a frame.
 const MAX_TRACKS_ASKED: usize = 1000;
 
@@ -92,15 +91,17 @@ pub(super) fn from_a_link(method: &MethodInfo, params: Option<&serde_json::Value
             .is_some_and(|asked| {
                 asked.topics.iter().all(|topic| {
                     crate::uplink::HUB_TOPICS.contains(topic)
-                        || (asked.player.is_some()
+                        || (asked.player_id.is_some()
                             && matches!(topic, Topic::Playback | Topic::Progress | Topic::Queue))
                 })
             });
     }
     if method.player_routed {
         return params
-            .and_then(|params| params.get("player"))
-            .is_some_and(|player| serde_json::from_value::<Id>(player.clone()).is_ok());
+            .and_then(|params| params.get("playerId"))
+            .is_some_and(|player| {
+                serde_json::from_value::<ritornel_contract::PlayerId>(player.clone()).is_ok()
+            });
     }
     true
 }
@@ -125,7 +126,7 @@ fn stamps_plausible(stamps: SendStamps) -> bool {
         .all(|stamp| stamp.unsigned_abs() <= MAX_PLAUSIBLE)
 }
 
-/// Whether a `link.listen` error from the hub means this specific listen record
+/// Whether a `link.observation` error from the hub means this specific listen record
 /// is permanently unacceptable and retrying it will never succeed. Session or
 /// permission errors (`Forbidden`, `Unsupported`, `NotFound`), hub-role errors
 /// (`not_a_hub`), and regenerated send-stamp errors remain transient so
@@ -457,7 +458,7 @@ impl Core {
                     &key,
                     &link_request_proof(
                         self.server_id,
-                        asked.server_id,
+                        asked.server_id.into(),
                         asked.contract_version,
                         asked.min_contract_version,
                         &secret,
@@ -468,7 +469,7 @@ impl Core {
         let (Some(key), true) = (key, proved) else {
             return Err(refused(400, "the satellite did not prove it holds its key"));
         };
-        if asked.server_id == self.server_id {
+        if asked.server_id == self.server_id.into() {
             return Err(refused(409, "a server cannot be its own satellite"));
         }
         let name = untrusted_name(&asked.name);
@@ -494,7 +495,7 @@ impl Core {
         // peer registry.
         if stores
             .server
-            .peer_public_key(asked.server_id)
+            .peer_public_key(asked.server_id.into())
             .map_err(failed)?
             .is_some_and(|known| known != key)
         {
@@ -511,11 +512,11 @@ impl Core {
         // join again, and a session with no registry row would deliver
         // listens the library refuses. It has no session to be named by yet.
         library
-            .register_server(asked.server_id, &name, None)
+            .register_server(asked.server_id.into(), &name, None)
             .map_err(failed)?;
         let meta = library.meta().map_err(failed)?;
         let (session, token) = match stores.server.issue_link_session(
-            asked.server_id,
+            asked.server_id.into(),
             key,
             &name,
             grant.role,
@@ -530,16 +531,16 @@ impl Core {
         self.link_sessions.add(
             token.hash(),
             Peer {
-                server: asked.server_id,
+                server: asked.server_id.into(),
                 session,
                 grant,
             },
         );
-        self.linked_server_called(asked.server_id);
+        self.linked_server_called(asked.server_id.into());
         info!(satellite = %asked.server_id, name = %name, "a satellite joined");
         Ok(LinkGranted {
             token: SecretString::new(token.expose()),
-            library_id: meta.library_id,
+            library_id: meta.library_id.into(),
             epoch: meta.hub_epoch,
         })
     }
@@ -554,7 +555,7 @@ impl Core {
     ) -> Result<LinkManaged, RpcError> {
         not_through_a_link(session, "link.manage")?;
         let command = Command {
-            id: params.idempotency_key(),
+            id: params.command_id().into(),
             fingerprint: fingerprint::<LinkManage>(params)?,
         };
         let status = match params {
@@ -562,16 +563,12 @@ impl Core {
                 self.link_join(stores, command, link.expose())?
             }
             LinkManageParams::Unlink { server_id, .. } => {
-                self.link_unlink(stores, command, *server_id)?
+                self.link_unlink(stores, command, (*server_id).map(Into::into))?
             }
             LinkManageParams::Rotate { .. } => self.link_rotate(stores, command)?,
         };
         Ok(LinkManaged {
-            receipt: Receipt {
-                command_id: command.id,
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+            receipt: Receipt::done(command.id.into(), None),
             link_status: status,
         })
     }
@@ -665,7 +662,7 @@ impl Core {
             hub: invite.hub,
             hub_public_key: invite.key,
             hub_name: untrusted_name(&descriptor.name),
-            library_id: granted.library_id,
+            library_id: granted.library_id.into(),
             hub_epoch: granted.epoch,
             // Kept as the invite named them: which is best is decided again
             // at each dial (`link::candidates`).
@@ -1177,40 +1174,47 @@ impl Core {
         Ok(())
     }
 
-    /// `link.tracks`, on a hub.
+    /// `link.snapshot`, on a hub.
     pub(super) fn link_tracks(
         &self,
         stores: &Stores,
-        params: &LinkTracksParams,
-    ) -> Result<LinkTracks, RpcError> {
+        params: &LinkSnapshotParams,
+    ) -> Result<LinkSnapshot, RpcError> {
         let library = stores
             .library
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         let library = library.as_ref().ok_or_else(not_a_hub)?;
-        if params.appearances.len() > MAX_TRACKS_ASKED {
+        if params.track_ids.len() > MAX_TRACKS_ASKED {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 format!("ask for at most {MAX_TRACKS_ASKED} tracks at a time"),
             ));
         }
         let tracks = library
-            .tracks(&params.appearances)
+            .tracks(
+                &params
+                    .track_ids
+                    .iter()
+                    .map(|&id| id.into())
+                    .collect::<Vec<_>>(),
+            )
             .map_err(internal)?
             .iter()
             .map(|track| track.as_ref().map(super::playback::track))
             .collect();
-        let release = match params.release {
+        let release = match params.release_id {
             Some(release) => library
-                .release_tracks(release)
+                .release_tracks(release.into())
                 .map_err(internal)?
                 .map(|tracks| tracks.iter().map(super::playback::track).collect()),
             None => None,
         };
-        Ok(LinkTracks {
+        Ok(LinkSnapshot {
             tracks,
             release,
-            listener: Catalog::first_listener(library.as_ref()).map_err(internal)?,
+            listener_id: (Catalog::first_listener(library.as_ref()).map_err(internal)?)
+                .map(Into::into),
         })
     }
 
@@ -1226,15 +1230,15 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner);
         let library = library.as_ref().ok_or_else(not_a_hub)?;
         let roots = roots(stores)?;
-        let copies = Catalog::copies(library.as_ref(), params.appearance, self.server_id)
+        let copies = Catalog::copies(library.as_ref(), params.track_id.into(), self.server_id)
             .map_err(internal)?
             .into_iter()
             .filter_map(|copy| {
                 let path = copy.path(&roots)?;
                 Some(HubCopy {
-                    source_item_id: copy.source_item(),
+                    source_item_id: copy.source_item().into(),
                     revision: copy.revision_no(),
-                    asset_id: copy.asset(),
+                    audio_asset_id: copy.asset().into(),
                     duration_ms: copy.duration_ms(),
                     size_bytes: copy.facts().size_bytes,
                     extension: path
@@ -1272,7 +1276,7 @@ impl Core {
         Some((copy, roots))
     }
 
-    /// `link.listen`, on a hub: one listen from a satellite's outbox, taken
+    /// `link.observation`, on a hub: one listen from a satellite's outbox, taken
     /// in as the hub's own player's are. A satellite reports listens for
     /// its own player only.
     /// `link.ping`: a satellite says it is there and whether it plays.
@@ -1300,12 +1304,12 @@ impl Core {
         &self,
         stores: &Stores,
         session: &Session,
-        params: LinkListenParams,
-    ) -> Result<LinkListened, RpcError> {
+        params: LinkObservationParams,
+    ) -> Result<LinkObserved, RpcError> {
         let Some(peer) = session.peer() else {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
-                "link.listen is for a satellite's link session",
+                "link.observation is for a satellite's link session",
             ));
         };
         // What another machine sends is checked before the record's
@@ -1342,7 +1346,7 @@ impl Core {
         }
         if record.played_on_server != peer
             || record.played_by() != peer
-            || record.listen_id != params.idempotency_key
+            || record.listen_id != params.command_id.into()
         {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
@@ -1361,7 +1365,7 @@ impl Core {
                 SendStamps {
                     sent_at_ms: params.sent_at_ms,
                     sent_mono_ms: params.sent_mono_ms,
-                    sent_boot: params.sent_boot,
+                    sent_boot: params.sent_boot_id.into(),
                 },
                 session.client(),
             )
@@ -1374,30 +1378,26 @@ impl Core {
             Ingested::Stored(_) => {
                 // A play that counts may now be scrobbled, here.
                 self.wake_scrobbler();
-                ListenTaken::Stored
+                ObservationTaken::Stored
             }
-            Ingested::Duplicate => ListenTaken::Duplicate,
+            Ingested::Duplicate => ObservationTaken::Duplicate,
             Ingested::Conflict => {
                 warn!(
                     listen_id = %record.listen_id,
                     satellite = %peer,
                     "a satellite sent a listen the record holds otherwise"
                 );
-                ListenTaken::Conflict
+                ObservationTaken::Conflict
             }
         };
-        Ok(LinkListened {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+        Ok(LinkObserved {
+            receipt: Receipt::done(params.command_id, None),
             taken,
         })
     }
 
     /// On a satellite, delivers the listens whose turn has come to its hub,
-    /// with `link.listen` on the server's own connection, as
+    /// with `link.observation` on the server's own connection, as
     /// [`deliver_listens`](ritornel_engine::playback::deliver_listens)
     /// delivers to a library. `None` on any other server.
     pub(crate) fn deliver_to_hub(
@@ -1411,15 +1411,15 @@ impl Core {
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref()?;
         let send = |record: &ListenRecord, stamps: SendStamps| {
-            let params = LinkListenParams {
-                idempotency_key: record.listen_id,
+            let params = LinkObservationParams {
+                command_id: record.listen_id.into(),
                 record: serde_json::to_value(record)?,
                 sent_at_ms: stamps.sent_at_ms,
                 sent_mono_ms: stamps.sent_mono_ms,
-                sent_boot: stamps.sent_boot,
+                sent_boot_id: stamps.sent_boot.into(),
             };
             let answer = uplink
-                .call(LinkListen::NAME, serde_json::to_value(params)?)
+                .call(LinkObservation::NAME, serde_json::to_value(params)?)
                 .map_err(|error| {
                     if is_permanent_listen_rejection(&error, stamps) {
                         ritornel_engine::Error::RejectedListen(error.message)
@@ -1427,12 +1427,12 @@ impl Core {
                         ritornel_engine::Error::Playback(error.message)
                     }
                 })?;
-            let listened: LinkListened = serde_json::from_value(answer)?;
+            let listened: LinkObserved = serde_json::from_value(answer)?;
             Ok(match listened.taken {
                 // The hub's revision is the hub's: nothing here reads it.
-                ListenTaken::Stored => Ingested::Stored(0),
-                ListenTaken::Duplicate => Ingested::Duplicate,
-                ListenTaken::Conflict => Ingested::Conflict,
+                ObservationTaken::Stored => Ingested::Stored(0),
+                ObservationTaken::Duplicate => Ingested::Duplicate,
+                ObservationTaken::Conflict => Ingested::Conflict,
             })
         };
         Some(
@@ -1471,9 +1471,9 @@ impl Core {
                 .hub_link()
                 .map_err(internal)?
                 .map(|link| HubStatus {
-                    server_id: link.hub,
+                    server_id: link.hub.into(),
                     name: link.hub_name,
-                    library_id: link.library_id,
+                    library_id: link.library_id.into(),
                     epoch: link.hub_epoch,
                     routes: link.routes,
                     linked_at_ms: link.linked_at_ms,
@@ -1497,7 +1497,7 @@ impl Core {
             .map(|session| {
                 let health = self.peer_health(session.peer);
                 SatelliteStatus {
-                    server_id: session.peer,
+                    server_id: session.peer.into(),
                     name: session.label,
                     linked_at_ms: session.created_at_ms,
                     permissions: session.permissions.to_vec(),
@@ -1523,6 +1523,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ritornel_contract::PlayerId;
     use serde_json::json;
 
     /// Whether a link carries the call named `method` with `params`. A
@@ -1533,31 +1534,34 @@ mod tests {
 
     #[test]
     fn a_link_carries_what_a_satellite_sends() {
-        let player = json!({ "player": Id::from_bytes([7; 16]) });
+        let player = json!({ "playerId": PlayerId::from(Id::from_bytes([7; 16])) });
         for (method, params) in [
             ("server.hello", json!({})),
             ("players.list", json!({})),
-            ("link.tracks", json!({})),
+            ("link.snapshot", json!({})),
             ("link.copies", json!({})),
-            ("link.listen", json!({})),
+            ("link.observation", json!({})),
             ("link.event", json!({})),
             ("link.ping", json!({})),
             ("link.renew", json!({})),
             ("link.confirm", json!({})),
             ("list.open", json!({})),
-            ("ratings.set", json!({})),
+            ("library.setRating", json!({})),
             ("imports.stage", json!({})),
             ("jobs.cancel", json!({})),
             ("playback.move", json!({})),
             ("playback.pause", player.clone()),
-            ("queue.add", player.clone()),
+            ("queue.edit", player.clone()),
             (
                 "events.subscribe",
                 json!({ "topics": ["library", "jobs", "players", "list"] }),
             ),
             (
                 "events.subscribe",
-                json!({ "player": Id::from_bytes([7; 16]), "topics": ["playback", "progress", "queue"] }),
+                json!({
+                    "playerId": PlayerId::from(Id::from_bytes([7; 16])),
+                    "topics": ["playback", "progress", "queue"],
+                }),
             ),
             ("events.unsubscribe", json!({ "topics": ["library"] })),
         ] {
@@ -1574,24 +1578,24 @@ mod tests {
             // The hub hands a queue off to a satellite, never the other way.
             ("link.handoff", json!({})),
             ("server.status", json!({})),
-            ("server.logs", json!({})),
+            ("ops.logs", json!({})),
             ("server.settings", json!({})),
             ("server.setSettings", json!({})),
             ("server.backup", json!({})),
             ("servers.list", json!({})),
             ("media.token", json!({})),
-            ("inspect.db", json!({})),
-            ("inspect.table", json!({})),
-            ("inspect.runtime", json!({})),
-            ("transcode.start", json!({})),
+            ("ops.db", json!({})),
+            ("ops.table", json!({})),
+            ("ops.runtime", json!({})),
+            ("transcode.run", json!({})),
             ("lastfm.signInStart", json!({})),
             ("sources.add", json!({})),
             ("devices.addFolder", json!({})),
             ("library.wipe", json!({})),
             // The hub's own player is reached only by naming it.
             ("playback.pause", json!({})),
-            ("playback.pause", json!({ "player": null })),
-            ("queue.clear", json!({ "player": "not an ID" })),
+            ("playback.pause", json!({ "playerId": null })),
+            ("queue.edit", json!({ "playerId": "not an ID" })),
             ("events.subscribe", json!({ "topics": ["servers"] })),
             ("events.subscribe", json!({ "topics": ["playback"] })),
             ("events.subscribe", json!({})),

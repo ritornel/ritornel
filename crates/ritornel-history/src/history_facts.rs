@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jiff::Unit;
 use jiff::civil::Date;
-use ritornel_contract::{Fact, FactKind, TrackHistory};
+use ritornel_contract::{Fact, FactKind, RecordingHistory};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::history_pages::{
@@ -505,7 +505,7 @@ fn read_track(
     listener: Id,
     appearance: Id,
     today: Today,
-) -> Result<Option<TrackHistory>, Error> {
+) -> Result<Option<RecordingHistory>, Error> {
     let revision: i64 =
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
             row.get(0)
@@ -561,7 +561,7 @@ fn read_track(
         record,
         parts,
     };
-    Ok(Some(TrackHistory {
+    Ok(Some(RecordingHistory {
         facts: facts(&gathered, today),
         library_revision: u64::try_from(revision).unwrap_or(0),
     }))
@@ -576,7 +576,7 @@ impl crate::History<'_> {
         listener: Id,
         appearance: Id,
         today: Today,
-    ) -> Result<Option<TrackHistory>, Error> {
+    ) -> Result<Option<RecordingHistory>, Error> {
         self.read_snapshot(move |connection| read_track(connection, listener, appearance, today))
     }
 }

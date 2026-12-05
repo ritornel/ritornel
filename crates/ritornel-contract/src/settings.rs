@@ -5,7 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Awake, Id};
+use crate::Awake;
+use crate::CommandId;
 
 /// What gave a setting its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,7 +174,7 @@ pub struct ServerSettings {
 #[serde(rename_all = "camelCase")]
 pub struct SetServerSettingsParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// When to keep the machine awake from now on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -201,7 +202,7 @@ pub struct ServerSettingsSet {
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySettings {
     /// Whether MusicBrainz may be asked about the library's discs: one album
-    /// or folder at a time, when `corrections.lookup` asks. Nothing is asked
+    /// or folder at a time, when `curation.lookup` asks. Nothing is asked
     /// by itself. Off by default, until a call turns it on.
     pub lookups: Setting<bool>,
 }
@@ -213,9 +214,9 @@ pub struct LibrarySettings {
 #[serde(rename_all = "camelCase")]
 pub struct SetLibrarySettingsParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// Whether MusicBrainz may be asked about the library's discs, one album
-    /// or folder at a time, when `corrections.lookup` asks.
+    /// or folder at a time, when `curation.lookup` asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub lookups: Option<bool>,
@@ -262,13 +263,13 @@ mod tests {
     #[test]
     fn a_change_leaves_out_what_it_keeps() {
         let params: SetServerSettingsParams = serde_json::from_value(serde_json::json!({
-            "idempotencyKey": "0190d5a4-1c2b-7000-8000-000000000001"
+            "commandId": "command_0190d5a41c2b70008000000000000001"
         }))
         .unwrap();
         assert_eq!(params.awake, None);
         assert_eq!(
             serde_json::to_value(params).unwrap(),
-            serde_json::json!({ "idempotencyKey": "0190d5a4-1c2b-7000-8000-000000000001" })
+            serde_json::json!({ "commandId": "command_0190d5a41c2b70008000000000000001" })
         );
     }
 }

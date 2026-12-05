@@ -204,7 +204,7 @@ mod tests {
         let created = client(&server)
             .await
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(0xc0),
+                command_id: key(0xc0).into(),
             })
             .await
             .unwrap();
@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(
             client
                 .call::<LibraryCreate>(&LibraryCreateParams {
-                    idempotency_key: key(0xc0),
+                    command_id: key(0xc0).into(),
                 })
                 .await
                 .unwrap(),
@@ -239,7 +239,7 @@ mod tests {
         );
         let Err(ritornel_client::Error::Call(refused)) = client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(0xc1),
+                command_id: key(0xc1).into(),
             })
             .await
         else {
@@ -258,7 +258,7 @@ mod tests {
         client(&server)
             .await
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(0xc0),
+                command_id: key(0xc0).into(),
             })
             .await
             .unwrap();
@@ -308,7 +308,7 @@ mod tests {
         client(&server)
             .await
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(0xc0),
+                command_id: key(0xc0).into(),
             })
             .await
             .unwrap();
@@ -345,7 +345,7 @@ mod tests {
         let created = client(&server)
             .await
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(0xc0),
+                command_id: key(0xc0).into(),
             })
             .await
             .unwrap();
@@ -366,7 +366,7 @@ mod tests {
             format!(
                 "library.db: this is library {other}, and server.db says this server holds \
                  library {}",
-                created.library_id
+                ritornel_contract::Id::from(created.library_id)
             )
         );
     }
@@ -407,7 +407,7 @@ mod tests {
         client(&server)
             .await
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(0xc0),
+                command_id: key(0xc0).into(),
             })
             .await
             .unwrap();
@@ -442,13 +442,16 @@ mod tests {
         let server = start(&data_dir).await.unwrap();
         let found = status(&server).await;
         assert_eq!(found.role, ServerRole::Hub);
-        assert_eq!(found.library.unwrap().library_id, library);
+        assert_eq!(found.library.unwrap().library_id, library.into());
         server.stop().await.unwrap();
 
         // It is this server's own record now, and the next start is an
         // ordinary one.
         let server = start(&data_dir).await.unwrap();
-        assert_eq!(status(&server).await.library.unwrap().library_id, library);
+        assert_eq!(
+            status(&server).await.library.unwrap().library_id,
+            library.into()
+        );
         server.stop().await.unwrap();
     }
 

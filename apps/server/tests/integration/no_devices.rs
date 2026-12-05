@@ -17,7 +17,7 @@ async fn stopped_hub() -> Scratch {
     let client = hub.greeted(Via::Memory).await;
     client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -49,7 +49,7 @@ async fn a_registered_device_blocks_a_new_source_until_it_is_forgotten() {
         let client = hub.greeted(Via::Memory).await;
         let error = client
             .call::<SourcesAdd>(&SourcesAddParams {
-                idempotency_key: command,
+                command_id: command.into(),
                 name: "music".to_owned(),
                 path: path.to_owned(),
             })
@@ -59,7 +59,7 @@ async fn a_registered_device_blocks_a_new_source_until_it_is_forgotten() {
             panic!("expected a sources.add refusal, got {error}");
         };
         assert_eq!(error.kind(), ErrorCode::Unsupported);
-        assert_eq!(error.data.details["reason"], "no_devices");
+        assert_eq!(error.data.details["reason"], "not_built");
         assert!(
             client
                 .call::<SourcesList>(&NoParams {})
@@ -78,7 +78,7 @@ async fn a_registered_device_blocks_a_new_source_until_it_is_forgotten() {
         let client = hub.greeted(Via::Memory).await;
         client
             .call::<SourcesAdd>(&SourcesAddParams {
-                idempotency_key: command,
+                command_id: command.into(),
                 name: "music".to_owned(),
                 path: path.to_owned(),
             })
@@ -122,7 +122,7 @@ async fn startup_fails_a_portable_sync_job_left_by_a_previous_build() {
         let job = hub
             .greeted(Via::Memory)
             .await
-            .call::<JobsGet>(&JobGetParams { job_id: id })
+            .call::<JobsGet>(&JobGetParams { job_id: id.into() })
             .await
             .unwrap()
             .job;

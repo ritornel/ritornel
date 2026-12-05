@@ -184,7 +184,7 @@ impl Core {
                 movement.from
             }
         };
-        if target != on {
+        if target != on.into() {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "handoff names another player",
@@ -195,7 +195,7 @@ impl Core {
             LinkHandoffParams::Load {
                 snapshot: Some(snapshot),
                 ..
-            } if snapshot.listener.is_none()
+            } if snapshot.listener_id.is_none()
         ) && let Some(handles) = self.store_handles()
         {
             self.ensure_satellite_listener(&handles)?;
@@ -260,7 +260,7 @@ impl Core {
             ));
         }
         let command = Command {
-            id: m.idempotency_key,
+            id: m.command_id.into(),
             fingerprint: fingerprint::<PlaybackMove>(&m)?,
         };
         let receipt = self.move_store(|s| s.begin_move(command))?;
@@ -273,8 +273,8 @@ impl Core {
         let claim = self
             .moves
             .claim(
-                [m.from, m.to],
-                m.idempotency_key,
+                [m.from.into(), m.to.into()],
+                m.command_id.into(),
                 deadline.saturating_duration_since(Instant::now()),
             )
             .ok_or_else(busy)?;
@@ -286,7 +286,7 @@ impl Core {
             {
                 let Some(status) = self.move_receipt(prior)? else {
                     tracing::warn!(
-                        movement = %prior.idempotency_key,
+                        movement = %prior.command_id,
                         "clearing orphaned handoff journal with missing receipt"
                     );
                     self.forget_pending(pending)?;
@@ -377,7 +377,7 @@ impl Core {
                 }
                 Err(error) if permanent(&error) => {
                     tracing::warn!(
-                        movement = %prior.idempotency_key,
+                        movement = %prior.command_id,
                         reason = %error.message,
                         "clearing refused prior handoff journal"
                     );
@@ -390,7 +390,7 @@ impl Core {
                         && self.is_stale_unaccepted(&pending) =>
                 {
                     tracing::warn!(
-                        movement = %prior.idempotency_key,
+                        movement = %prior.command_id,
                         age_ms = self.unaccepted_age_ms(&pending),
                         reason = %error.message,
                         "clearing stale unaccepted handoff journal"
@@ -402,7 +402,7 @@ impl Core {
             }
         }
         match self.handoff_step(
-            prior.from,
+            prior.from.into(),
             LinkHandoffParams::Release { movement: prior },
             within,
         ) {
@@ -413,7 +413,7 @@ impl Core {
             Ok(_) => Ok(false),
             Err(error) if permanent(&error) => {
                 tracing::warn!(
-                    movement = %prior.idempotency_key,
+                    movement = %prior.command_id,
                     reason = %error.message,
                     "clearing refused prior handoff release"
                 );
@@ -426,7 +426,7 @@ impl Core {
 
     fn move_receipt(&self, m: PlaybackMoveParams) -> Result<Option<Receipt>, RpcError> {
         let command = Command {
-            id: m.idempotency_key,
+            id: m.command_id.into(),
             fingerprint: fingerprint::<PlaybackMove>(&m)?,
         };
         Ok(self
@@ -435,9 +435,9 @@ impl Core {
     }
 
     fn transfer(&self, m: PlaybackMoveParams, deadline: Instant) -> Result<Receipt, RpcError> {
-        self.check_place(m.to)?;
+        self.check_place(m.to.into())?;
         let HandoffResult::Taken { snapshot } = self.handoff_step(
-            m.from,
+            m.from.into(),
             LinkHandoffParams::Take { movement: m },
             remaining(deadline)?,
         )?
@@ -465,10 +465,10 @@ impl Core {
             }
         };
         let reply = self.handoff_step(
-            m.to,
+            m.to.into(),
             LinkHandoffParams::Load {
                 movement: m,
-                attempt,
+                attempt: attempt.into(),
                 snapshot: Some(snapshot),
             },
             load_wait,
@@ -518,10 +518,10 @@ impl Core {
         let m = journal.movement;
         let check = LinkHandoffParams::Load {
             movement: m,
-            attempt: journal.attempt,
+            attempt: journal.attempt.into(),
             snapshot: None,
         };
-        match self.handoff_step(m.to, check, within)? {
+        match self.handoff_step(m.to.into(), check, within)? {
             HandoffResult::Loaded => self.move_store(|s| s.accepted_load(m)).map(Some),
             HandoffResult::NotLoaded => {
                 self.forget_pending(journal)?;
@@ -546,7 +546,7 @@ impl Core {
             let result = (|| {
                 let Some(receipt) = self.move_receipt(m)? else {
                     tracing::warn!(
-                        movement = %m.idempotency_key,
+                        movement = %m.command_id,
                         "clearing orphaned handoff journal with missing receipt"
                     );
                     self.forget_pending(journal)?;
@@ -555,7 +555,11 @@ impl Core {
                 if receipt.status != ReceiptStatus::Done {
                     let _claim = self
                         .moves
-                        .claim([m.from, m.to], m.idempotency_key, Duration::ZERO)
+                        .claim(
+                            [m.from.into(), m.to.into()],
+                            m.command_id.into(),
+                            Duration::ZERO,
+                        )
                         .ok_or_else(busy)?;
                     let Some(receipt) = self.move_receipt(m)? else {
                         self.forget_pending(journal)?;
@@ -569,10 +573,10 @@ impl Core {
                 }
                 let _source = self
                     .moves
-                    .claim([m.from], m.idempotency_key, Duration::ZERO)
+                    .claim([m.from.into()], m.command_id.into(), Duration::ZERO)
                     .ok_or_else(busy)?;
                 if self.handoff_step(
-                    m.from,
+                    m.from.into(),
                     LinkHandoffParams::Release { movement: m },
                     STEP_WAIT,
                 )? != HandoffResult::Released
@@ -589,7 +593,7 @@ impl Core {
             // move (`try_clear_prior`).
             if let Err(e) = result {
                 if permanent(&e) {
-                    tracing::warn!(movement = %m.idempotency_key, reason = %e.message, "ending a refused handoff");
+                    tracing::warn!(movement = %m.command_id, reason = %e.message, "ending a refused handoff");
                     pending |= self.forget_pending(journal).is_err();
                 } else {
                     pending = true;

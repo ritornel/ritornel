@@ -265,7 +265,7 @@ impl Staging {
 
     fn shown(&self, run: Id, meta: &Meta) -> ImportRun {
         ImportRun {
-            run_id: run,
+            import_run_id: run.into(),
             pieces: meta.pieces,
             received: u32::try_from(meta.received.len()).unwrap_or(u32::MAX),
             streams: meta.received.values().sum(),

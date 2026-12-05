@@ -3,7 +3,7 @@
 //!
 //! One thread ([`tend`]) follows what is attached, and each read and each run
 //! of a device has a thread of its own for as long as it takes. A device does
-//! one thing at a time ([`SyncDeviceActivity`]), which is claimed before the
+//! one thing at a time ([`DeviceActivity`]), which is claimed before the
 //! thread that does it begins: the claim is the lease, held by this boot in
 //! memory, and it is let go only once that thread has stopped writing.
 //!
@@ -28,10 +28,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{
-    Event, Id, SyncDeviceActionErrorCode, SyncDeviceActionState, SyncDeviceActivity,
-    SyncDeviceAttentionCode, SyncDeviceChange, SyncDeviceKind, SyncDeviceOutcome,
-    SyncDeviceProblemReason, SyncDeviceRun, SyncDeviceRunState, SyncDeviceStep, SyncDeviceStepName,
-    SyncDeviceStepState, SyncDeviceTrackRow, SyncDevicesEvent,
+    DeviceActivity, DeviceAttentionCode, DeviceChange, DeviceKind, DeviceOutcome,
+    DeviceProblemReason, DeviceTrackRow, DevicesEvent, Event, Id, SyncActionErrorCode,
+    SyncActionState, SyncRun, SyncRunState, SyncStep, SyncStepName, SyncStepState,
 };
 use ritornel_engine::sync::SyncTarget;
 use ritornel_engine::{Error, SendingTo, ServerStore};
@@ -238,7 +237,7 @@ fn volumes_of(target: &SyncTarget) -> impl Iterator<Item = &VolumeIdentity> {
     target
         .identities
         .iter()
-        .filter(|identity| target.kind == SyncDeviceKind::Player && identity.mtp.is_none())
+        .filter(|identity| target.kind == DeviceKind::Portable && identity.mtp.is_none())
         .map(|identity| &identity.volume)
 }
 
@@ -247,7 +246,7 @@ fn mtp_serials_of(target: &SyncTarget) -> impl Iterator<Item = &str> {
     target
         .identities
         .iter()
-        .filter(|_| target.kind == SyncDeviceKind::Player)
+        .filter(|_| target.kind == DeviceKind::Portable)
         .filter_map(|identity| {
             identity
                 .mtp
@@ -321,8 +320,8 @@ pub(crate) struct Open {
 /// commits it to the library database.
 #[derive(Debug, Clone)]
 pub(crate) struct SettledLive {
-    pub(crate) state: SyncDeviceActionState,
-    pub(crate) error: Option<(SyncDeviceActionErrorCode, Option<String>)>,
+    pub(crate) state: SyncActionState,
+    pub(crate) error: Option<(SyncActionErrorCode, Option<String>)>,
 }
 
 /// A run under way, or asked for.
@@ -333,7 +332,7 @@ pub(crate) struct Live {
     pub(crate) begin_again: bool,
     /// Whether `freeze_sync_run` has recorded this run's actions yet.
     pub(crate) frozen: bool,
-    pub(crate) step: Option<SyncDeviceStepName>,
+    pub(crate) step: Option<SyncStepName>,
     pub(crate) stopping: bool,
     /// Whether a test ended it as a crash would: nothing lets go of it.
     pub(crate) crashed: bool,
@@ -345,7 +344,7 @@ pub(crate) struct Live {
     /// The bytes of the object being written.
     pub(crate) in_hand: u64,
     pub(crate) rate: Option<u64>,
-    pub(crate) working: Vec<SyncDeviceTrackRow>,
+    pub(crate) working: Vec<DeviceTrackRow>,
     /// Actions settled within the current window before `sync_window` commits
     /// them to the library database.
     pub(crate) settled: HashMap<Id, SettledLive>,
@@ -374,15 +373,15 @@ impl Live {
     }
 
     /// The run as the contract has it.
-    pub(crate) fn wire(&self) -> SyncDeviceRun {
+    pub(crate) fn wire(&self) -> SyncRun {
         let bytes_done = self.bytes_done.saturating_add(self.in_hand);
-        SyncDeviceRun {
-            run_id: self.run,
-            job_id: self.job,
+        SyncRun {
+            sync_run_id: self.run.into(),
+            job_id: self.job.into(),
             state: if self.stopping {
-                SyncDeviceRunState::Stopping
+                SyncRunState::Stopping
             } else {
-                SyncDeviceRunState::Running
+                SyncRunState::Running
             },
             steps: steps(self.begin_again, self.step, None),
             outcome: None,
@@ -407,11 +406,11 @@ impl Live {
 /// The steps of a run at `at`, live (`outcome: None`) or ended (`Some`).
 pub(crate) fn steps(
     begin_again: bool,
-    at: Option<SyncDeviceStepName>,
-    outcome: Option<SyncDeviceOutcome>,
-) -> Vec<SyncDeviceStep> {
-    use SyncDeviceOutcome::{Complete, FailedInPart};
-    use SyncDeviceStepName::{BeginAgain, Copy, Finish, Plan, Read};
+    at: Option<SyncStepName>,
+    outcome: Option<DeviceOutcome>,
+) -> Vec<SyncStep> {
+    use DeviceOutcome::{Complete, FailedInPart};
+    use SyncStepName::{BeginAgain, Copy, Finish, Plan, Read};
     let order = [Read, Plan, BeginAgain, Copy, Finish];
     let place = |step| order.iter().position(|one| *one == step);
     let now = at.and_then(place);
@@ -419,15 +418,15 @@ pub(crate) fn steps(
     order
         .into_iter()
         .filter(|step| begin_again || *step != BeginAgain)
-        .map(|step| SyncDeviceStep {
+        .map(|step| SyncStep {
             step,
             state: match (outcome, finished_all, now, place(step)) {
-                (Some(_), true, ..) => SyncDeviceStepState::Done,
-                (Some(_), false, Some(now), Some(this)) if this < now => SyncDeviceStepState::Done,
-                (Some(_), false, ..) => SyncDeviceStepState::ToCome,
-                (None, _, Some(now), Some(this)) if this < now => SyncDeviceStepState::Done,
-                (None, _, Some(now), Some(this)) if this == now => SyncDeviceStepState::Running,
-                (None, ..) => SyncDeviceStepState::ToCome,
+                (Some(_), true, ..) => SyncStepState::Done,
+                (Some(_), false, Some(now), Some(this)) if this < now => SyncStepState::Done,
+                (Some(_), false, ..) => SyncStepState::ToCome,
+                (None, _, Some(now), Some(this)) if this < now => SyncStepState::Done,
+                (None, _, Some(now), Some(this)) if this == now => SyncStepState::Running,
+                (None, ..) => SyncStepState::ToCome,
             },
         })
         .collect()
@@ -443,13 +442,13 @@ pub(crate) struct State {
     /// Since when it has been attached, or away, where this run saw that.
     pub(crate) since_ms: Option<i64>,
     /// What keeps it from being reached.
-    pub(crate) problem: Option<SyncDeviceProblemReason>,
+    pub(crate) problem: Option<DeviceProblemReason>,
     /// What is being done with it.
-    activity: Option<SyncDeviceActivity>,
+    activity: Option<DeviceActivity>,
     /// What was last read of it since it was attached.
     pub(crate) read: Option<Arc<ReadNow>>,
     /// Why it could not be read or planned, and since when.
-    pub(crate) trouble: Option<(SyncDeviceAttentionCode, i64)>,
+    pub(crate) trouble: Option<(DeviceAttentionCode, i64)>,
     /// The run under way, or asked for.
     pub(crate) run: Option<Live>,
     /// Whether this run has looked for it.
@@ -460,13 +459,13 @@ pub(crate) struct State {
     pub(crate) unplanned: bool,
     /// Counts what is said of it.
     revision: u64,
-    changed: BTreeSet<SyncDeviceChange>,
+    changed: BTreeSet<DeviceChange>,
     sent: Option<Instant>,
 }
 
 impl State {
-    pub(crate) fn activity(&self) -> SyncDeviceActivity {
-        self.activity.unwrap_or(SyncDeviceActivity::Idle)
+    pub(crate) fn activity(&self) -> DeviceActivity {
+        self.activity.unwrap_or(DeviceActivity::Idle)
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -504,7 +503,7 @@ impl Device {
 
     /// Claims it for `activity`, unless something is done with it already.
     /// [`Devices::claim`] asks its disk too.
-    fn claim(&self, activity: SyncDeviceActivity) -> bool {
+    fn claim(&self, activity: DeviceActivity) -> bool {
         let mut state = self.state();
         if state.activity.is_some() {
             return false;
@@ -514,7 +513,7 @@ impl Device {
     }
 
     /// Turns a claim into one for another activity, or lets it go.
-    pub(crate) fn turn(&self, activity: Option<SyncDeviceActivity>) {
+    pub(crate) fn turn(&self, activity: Option<DeviceActivity>) {
         self.state().activity = activity;
     }
 }
@@ -732,7 +731,7 @@ impl Devices {
 
     /// Claims a device for `activity`, unless something is done with it or
     /// the disk it is on is being ejected.
-    pub(crate) fn claim(&self, device: &Device, activity: SyncDeviceActivity) -> bool {
+    pub(crate) fn claim(&self, device: &Device, activity: DeviceActivity) -> bool {
         let ejecting = lock(&self.ejecting);
         let here = device
             .state()
@@ -757,7 +756,7 @@ impl Devices {
 
     /// Says what changed of a device: its revision moves now, and the event
     /// goes as soon as one may.
-    pub(crate) fn changed(&self, device: &Device, changes: &[SyncDeviceChange]) {
+    pub(crate) fn changed(&self, device: &Device, changes: &[DeviceChange]) {
         {
             let mut state = device.state();
             state.revision += 1;
@@ -1017,8 +1016,8 @@ fn send(core: &Arc<Core>) {
                 return true;
             }
             state.sent = Some(now);
-            events.push(SyncDevicesEvent {
-                device_id: *id,
+            events.push(DevicesEvent {
+                device_id: (*id).into(),
                 device_revision: state.revision,
                 changed: std::mem::take(&mut state.changed).into_iter().collect(),
                 run: state.run.as_ref().map(Live::wire),
@@ -1058,7 +1057,7 @@ impl Core {
     pub(crate) fn claim_device(
         &self,
         device: &Arc<Device>,
-        activity: SyncDeviceActivity,
+        activity: DeviceActivity,
     ) -> Option<Disk<'_>> {
         self.synced().claim(device, activity).then(|| Disk {
             core: self,
@@ -1110,13 +1109,13 @@ impl Core {
             if host.disk(on).map_err(DiskHeld::Unknown)? != name {
                 continue;
             }
-            if !other.claim(SyncDeviceActivity::Ejecting) {
+            if !other.claim(DeviceActivity::Ejecting) {
                 return Err(DiskHeld::Busy);
             }
             disk.devices.push(other);
         }
         for one in &disk.devices {
-            devices.changed(one, &[SyncDeviceChange::State]);
+            devices.changed(one, &[DeviceChange::State]);
         }
         Ok(disk)
     }
@@ -1149,7 +1148,7 @@ impl Core {
             let unplanned = std::mem::take(&mut state.unplanned);
             std::mem::take(&mut state.stale) || unplanned
         };
-        self.synced().changed(device, &[SyncDeviceChange::State]);
+        self.synced().changed(device, &[DeviceChange::State]);
         if stale {
             self.synced().lines.library_changed();
         }
@@ -1180,9 +1179,9 @@ mod tests {
 
     #[test]
     fn the_steps_of_a_run_are_done_in_order_and_only_a_first_one_begins_again() {
-        use SyncDeviceOutcome::{Complete, Failed};
-        use SyncDeviceStepName::{BeginAgain, Copy, Finish, Plan, Read};
-        use SyncDeviceStepState::{Done, Running, ToCome};
+        use DeviceOutcome::{Complete, Failed};
+        use SyncStepName::{BeginAgain, Copy, Finish, Plan, Read};
+        use SyncStepState::{Done, Running, ToCome};
         let states = |begin_again, at, outcome| -> Vec<_> {
             steps(begin_again, at, outcome)
                 .into_iter()

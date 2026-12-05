@@ -88,7 +88,7 @@ fn lean_back_counts_a_record_as_its_page_does() {
         .unwrap();
     let page = store
         .history()
-        .album_history(listener, AlbumRef::ReleaseGroup { id: group }, TODAY)
+        .album_history(listener, AlbumRef::ReleaseGroup { id: group.into() }, TODAY)
         .unwrap()
         .unwrap();
     // When it was first heard, and how often since, are its page's.

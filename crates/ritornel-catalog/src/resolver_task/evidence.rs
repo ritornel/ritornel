@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{
-    AlbumShape, Choice, CorrectionsSummary, Disc, DiscFile, DiscList, DiscsParams, FileValue,
-    LayoutMethod, PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalEvidence,
-    ProposalList,
+    AlbumShape, Choice, CurationList, CurationSummary, Disc, DiscFile, DiscList, DiscsParams,
+    FileValue, LayoutMethod, PreviewShown, Proposal, ProposalCandidate, ProposalChange,
+    ProposalEvidence,
 };
 use ritornel_domain::key::{SidecarRevisionKey, SourceItemKey};
 use ritornel_domain::layout::{self, AudioFile, Folder, Sidecar};
@@ -143,7 +143,7 @@ pub(crate) fn file_value(
         .cloned()
         .unwrap_or_else(|| (Id::from_bytes([0; 16]), String::new(), String::new()));
     FileValue {
-        file_id,
+        source_item_id: file_id.into(),
         root,
         path,
         field,
@@ -666,9 +666,9 @@ pub(crate) fn wire_proposal(
         Vec::new()
     };
     Proposal {
-        proposal_id: cached.id,
+        proposal_id: cached.id.into(),
         kind: prop.kind.to_owned(),
-        group_id: cached.group_id,
+        group_id: cached.group_id.into(),
         root: cached.root.clone(),
         folder: cached.folder.clone(),
         file_count: u32::try_from(prop.items.len()).unwrap_or(u32::MAX),
@@ -773,7 +773,8 @@ impl Catalog {
         })
     }
 
-    pub fn corrections_summary(&self) -> Result<CorrectionsSummary, Error> {
+    /// Where curation stands, and every open proposal, from one read.
+    pub fn curation_list(&self) -> Result<CurationList, Error> {
         let (library_revision, cache, lookups) = self.resolver.evidence_with(lookups_enabled_in)?;
         let groups: HashSet<Id> = cache.proposals.iter().map(|p| p.group_id).collect();
         let (mut moves, mut gains, mut knows) = (0u64, 0u64, 0u64);
@@ -786,7 +787,7 @@ impl Catalog {
                 }
             }
         }
-        Ok(CorrectionsSummary {
+        let summary = CurationSummary {
             library_revision,
             lookups,
             open: cache.proposals.len() as u64,
@@ -794,13 +795,9 @@ impl Catalog {
             moves,
             gains,
             knows,
-        })
-    }
-
-    pub fn proposals(&self) -> Result<ProposalList, Error> {
-        let (library_revision, cache) = self.resolver.evidence()?;
-        Ok(ProposalList {
-            library_revision,
+        };
+        Ok(CurationList {
+            summary,
             proposals: cache
                 .proposals
                 .iter()
@@ -837,7 +834,7 @@ impl Catalog {
                     let cached = cache
                         .proposals
                         .iter()
-                        .find(|p| p.id == choice.proposal_id)
+                        .find(|p| p.id == choice.proposal_id.into())
                         .ok_or(Error::NotFound("no such proposal"))?;
                     let cand = cached
                         .proposal
@@ -997,7 +994,7 @@ impl Catalog {
                     after: shown.after.into_iter().map(album_shape).collect(),
                     songs_joined: shown.songs_joined,
                     songs_parted: shown.songs_parted,
-                    undoes,
+                    undoes: undoes.into_iter().map(Into::into).collect(),
                     values,
                 })
             },

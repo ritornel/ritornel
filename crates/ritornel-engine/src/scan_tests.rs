@@ -158,7 +158,7 @@ impl Rig {
             session: None,
         };
         let command = self.command();
-        self.server.start_job(command, "scan.start", new).unwrap();
+        self.server.start_job(command, "library.scan", new).unwrap();
         self.resume(settings)
     }
 
@@ -1105,7 +1105,7 @@ fn edited_before_its_move(rig: &mut Rig, edit: impl FnOnce(&mut Rig)) -> ScanSum
         session: None,
     };
     let command = rig.command();
-    rig.server.start_job(command, "scan.start", new).unwrap();
+    rig.server.start_job(command, "library.scan", new).unwrap();
     let job = rig.server.claim_job(id(0xcc)).unwrap().unwrap();
     let row = job.id;
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -2089,7 +2089,7 @@ fn walked(rig: &mut Rig) -> (crate::ScanRun, i64) {
         session: None,
     };
     let command = rig.command();
-    rig.server.start_job(command, "scan.start", new).unwrap();
+    rig.server.start_job(command, "library.scan", new).unwrap();
     rig.boot += 1;
     let job = rig.server.claim_job(id(rig.boot)).unwrap().unwrap();
     let row = job.id;

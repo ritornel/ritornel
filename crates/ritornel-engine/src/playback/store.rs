@@ -5,7 +5,7 @@
 //! in docs/internals/playback.md, and "Jobs and outbox" in
 //! docs/internals/server.md.
 
-use ritornel_contract::{DeviceKind, PlayedVia};
+use ritornel_contract::{HardwareKind, PlayedVia};
 use ritornel_domain::history::{ContextKind, CopyKind, EndReason, StartReason};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
@@ -162,7 +162,7 @@ pub(crate) struct Started {
     pub(crate) asset: Id,
     pub(crate) copy_kind: CopyKind,
     /// The hardware the sound comes out of, where the player says.
-    pub(crate) device_kind: Option<DeviceKind>,
+    pub(crate) device_kind: Option<HardwareKind>,
     /// How that hardware plays it, where the player says.
     pub(crate) via: Option<PlayedVia>,
     pub(crate) source_item: Id,
@@ -394,7 +394,7 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             copy_kind: parsed(row.get(34)?, CopyKind::parse)?,
             device_kind: row
                 .get::<_, Option<String>>(35)?
-                .map(|word| DeviceKind::of(&word)),
+                .map(|word| HardwareKind::of(&word)),
             via: row
                 .get::<_, Option<String>>(36)?
                 .map(|word| PlayedVia::of(&word)),
@@ -607,7 +607,7 @@ fn upsert(
             ended.map(|ended| ended.ended_at_ms),
             ended.and_then(|ended| ended.ended_mono_ms),
             started.player.as_bytes(),
-            started.device_kind.map(DeviceKind::as_str),
+            started.device_kind.map(HardwareKind::as_str),
             started.via.map(PlayedVia::as_str),
             queued,
             queued,

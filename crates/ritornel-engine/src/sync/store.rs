@@ -5,8 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use ritornel_contract::{
-    Format, ListKind, Query, SyncDeviceFormat, SyncDeviceHow, SyncDeviceRole, SyncDeviceUnit,
-    SyncDeviceWhenFull,
+    DeviceFormat, DeviceHow, DeviceRole, DeviceUnit, DeviceWhenFull, Format, ListKind, Query,
 };
 use ritornel_device::{
     Description, Digest, Expected, MetadataMode, ObjectKey, ObjectKeyKind, ObjectPath, PlaySource,
@@ -56,7 +55,7 @@ pub struct SavedQuery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncSettings {
     /// Its format.
-    pub format: SyncDeviceFormat,
+    pub format: DeviceFormat,
     /// The longest side of an embedded picture.
     pub cover_px: Option<u32>,
     /// Whether an MP3 also ends in an ID3v1 tag.
@@ -410,9 +409,9 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
                         reserve_bytes: unsigned(row, 4)?,
                         limit_bytes: unsigned(row, 5)?,
                         when_full: if when_full == "fill" {
-                            SyncDeviceWhenFull::Fill
+                            DeviceWhenFull::Fill
                         } else {
-                            SyncDeviceWhenFull::Ask
+                            DeviceWhenFull::Ask
                         },
                     },
                     unsigned(row, 7)?,
@@ -462,14 +461,14 @@ fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>,
             Ok(Rule {
                 id,
                 role: match role.as_str() {
-                    "always" => SyncDeviceRole::Always,
-                    "exclude" => SyncDeviceRole::Exclude,
-                    _ => SyncDeviceRole::InOrder,
+                    "always" => DeviceRole::Always,
+                    "exclude" => DeviceRole::Exclude,
+                    _ => DeviceRole::InOrder,
                 },
                 unit: if unit == "albums" {
-                    SyncDeviceUnit::Albums
+                    DeviceUnit::Albums
                 } else {
-                    SyncDeviceUnit::Tracks
+                    DeviceUnit::Tracks
                 },
                 rows: row_tracks(connection, saved.list, &saved.query, limit, now_ms)?,
             })
@@ -634,7 +633,7 @@ struct Chosen<'a> {
     copy: &'a CopyRow,
     codec: Codec,
     sent: Sent,
-    how: SyncDeviceHow,
+    how: DeviceHow,
     key: ProjectionKey,
     known: KnownEncode,
 }
@@ -816,7 +815,7 @@ fn build_tracks(
             .ok_or(Error::Corrupt("a source was chosen from no copy"))?;
         let gain = copy.gain.unwrap_or_default();
         let (sent, how, codec) = match pass {
-            Some(codec) => (Sent::AsIs(codec), SyncDeviceHow::AsIs, codec),
+            Some(codec) => (Sent::AsIs(codec), DeviceHow::AsIs, codec),
             None => {
                 let (sent, how) =
                     policy.encoded(&copy.codec, candidate.sample_rate_hz, candidate.bit_depth);
@@ -932,7 +931,7 @@ impl SyncSnapshot {
     pub fn inputs_for(
         &self,
         plays: &[&str],
-        format: SyncDeviceFormat,
+        format: DeviceFormat,
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
         let mut settings = self.read.settings.clone();
@@ -1023,7 +1022,7 @@ impl LibraryStore {
         server: Id,
         roots: &HashMap<String, PathBuf>,
         device: &Description,
-        format: Option<SyncDeviceFormat>,
+        format: Option<DeviceFormat>,
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
         // A figure that came later would change the tags of every file sent.

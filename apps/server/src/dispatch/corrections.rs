@@ -7,17 +7,17 @@
 use std::sync::Arc;
 
 use ritornel_contract::methods::{
-    CorrectionsConfirm, CorrectionsDecline, CorrectionsKeepApart, CorrectionsLookup,
-    CorrectionsUndo, LibrarySetSettings, Method,
+    CurationApply, CurationLookup, LibraryEditMetadata, LibrarySetSettings, Method,
 };
 use ritornel_contract::{
     AnswerGot, AnswerList, AnswerParams, AnswerWritten, Answered, AnswersParams, ConfirmParams,
-    CorrectionsSummary, DeclineParams, DiscList, DiscLookup, DiscsParams, ErrorCode, Id,
-    KeepApartParams, LibrarySettings, LibrarySettingsSet, LookupDone, LookupOutcome, LookupParams,
-    PreviewParams, PreviewShown, ProposalGetParams, ProposalGot, ProposalList, Receipt,
-    ReceiptStatus, RpcError, SetBy, SetLibrarySettingsParams, Setting, UndoParams,
+    CurationApplyParams, CurationList, DeclineParams, DiscList, DiscLookup, DiscsParams,
+    EditMetadataParams, ErrorCode, Id, KeepApartParams, LibrarySettings, LibrarySettingsSet,
+    LookupDone, LookupOutcome, LookupParams, MetadataTarget, PreviewParams, PreviewShown,
+    ProposalGetParams, ProposalGot, Receipt, ReceiptStatus, RpcError, SetBy,
+    SetLibrarySettingsParams, Setting, UndoParams,
 };
-use ritornel_engine::{Asked, Command, KeptReply, WriteRequest, reads_as_disc_reply};
+use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
 use ritornel_source::Catalogue;
 
 use super::playback::refused;
@@ -65,11 +65,7 @@ fn answered(
     moved: bool,
 ) -> String {
     let done = Answered {
-        receipt: Receipt {
-            command_id: key,
-            status: ReceiptStatus::Done,
-            revision: Some(revision(rev)),
-        },
+        receipt: Receipt::done(key.into(), Some(revision(rev))),
         answers: answers.collect(),
         moved,
     };
@@ -131,7 +127,7 @@ fn stored<T: serde::de::DeserializeOwned>(method: &str, json: &str) -> Result<T,
 }
 
 impl Core {
-    /// `corrections.discs`: the disc layouts the sidecars give.
+    /// `curation.discs`: the disc layouts the sidecars give.
     pub(super) fn corrections_discs(
         &self,
         stores: &Stores,
@@ -142,24 +138,31 @@ impl Core {
         })
     }
 
-    /// `corrections.summary`.
-    pub(super) fn corrections_summary(
+    /// `curation.list`.
+    pub(super) fn curation_list(&self, stores: &Stores) -> Result<CurationList, RpcError> {
+        Self::library(stores, |library| {
+            library.curation_list().map_err(answer_refused)
+        })
+    }
+
+    /// `curation.apply`: one answer, in one write.
+    pub(super) fn curation_apply(
         &self,
         stores: &Stores,
-    ) -> Result<CorrectionsSummary, RpcError> {
-        Self::library(stores, |library| {
-            library.corrections_summary().map_err(answer_refused)
-        })
+        session: &Session,
+        apply: &CurationApplyParams,
+    ) -> Result<Answered, RpcError> {
+        match apply {
+            CurationApplyParams::Confirm(p) => self.corrections_confirm(stores, session, apply, p),
+            CurationApplyParams::Undo(p) => self.corrections_undo(stores, session, apply, p),
+            CurationApplyParams::Decline(p) => self.corrections_decline(stores, session, apply, p),
+            CurationApplyParams::KeepApart(p) => {
+                self.corrections_keep_apart(stores, session, apply, p)
+            }
+        }
     }
 
-    /// `corrections.list`.
-    pub(super) fn corrections_list(&self, stores: &Stores) -> Result<ProposalList, RpcError> {
-        Self::library(stores, |library| {
-            library.proposals().map_err(answer_refused)
-        })
-    }
-
-    /// `corrections.get`.
+    /// `curation.get`.
     pub(super) fn corrections_get(
         &self,
         stores: &Stores,
@@ -167,7 +170,7 @@ impl Core {
     ) -> Result<ProposalGot, RpcError> {
         Self::library(stores, |library| {
             let (revision, proposal) = library
-                .proposal(params.proposal_id)
+                .proposal(params.proposal_id.into())
                 .map_err(answer_refused)?;
             Ok(ProposalGot {
                 library_revision: revision,
@@ -176,7 +179,7 @@ impl Core {
         })
     }
 
-    /// `corrections.preview`: read-only.
+    /// `curation.preview`: read-only.
     pub(super) fn corrections_preview(
         &self,
         stores: &Stores,
@@ -195,27 +198,30 @@ impl Core {
                 library.preview(&params.choices).map_err(answer_refused)
             }),
             (true, false) => Self::library(stores, |library| {
-                library.preview_undo(&params.undo).map_err(answer_refused)
+                library
+                    .preview_undo(&params.undo.iter().map(|&id| id.into()).collect::<Vec<_>>())
+                    .map_err(answer_refused)
             }),
         }
     }
 
-    /// `corrections.confirm`: yes to proposals, in one write.
-    pub(super) fn corrections_confirm(
+    /// A `curation.apply` that confirms: yes to proposals, in one write.
+    fn corrections_confirm(
         &self,
         stores: &Stores,
         session: &Session,
+        apply: &CurationApplyParams,
         params: &ConfirmParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
         let _answering = lock(&self.answering);
         no_scan_running(stores)?;
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let request = WriteRequest {
-            method: CorrectionsConfirm::NAME,
+            method: CurationApply::NAME,
             command: Some(Command {
-                id: key,
-                fingerprint: fingerprint::<CorrectionsConfirm>(params)?,
+                id: key.into(),
+                fingerprint: fingerprint::<CurationApply>(apply)?,
             }),
             client: session.client(),
         };
@@ -224,11 +230,11 @@ impl Core {
             library
                 .confirm(request, confirmations, move |rev, answers, moved| {
                     answered(
-                        key,
+                        key.into(),
                         rev,
                         answers.into_iter().map(|(answer, proposal)| AnswerWritten {
-                            answer_id: answer,
-                            proposal_id: Some(proposal),
+                            decision_id: answer.into(),
+                            proposal_id: Some(proposal.into()),
                             undoes: None,
                         }),
                         moved,
@@ -236,62 +242,68 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        answered_response(CorrectionsConfirm::NAME, written)
+        answered_response(CurationApply::NAME, written)
     }
 
-    /// `corrections.undo`: undoes answers, in one write.
-    pub(super) fn corrections_undo(
+    /// A `curation.apply` that undoes answers, in one write.
+    fn corrections_undo(
         &self,
         stores: &Stores,
         session: &Session,
+        apply: &CurationApplyParams,
         params: &UndoParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
         let _answering = lock(&self.answering);
         no_scan_running(stores)?;
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let request = WriteRequest {
-            method: CorrectionsUndo::NAME,
+            method: CurationApply::NAME,
             command: Some(Command {
-                id: key,
-                fingerprint: fingerprint::<CorrectionsUndo>(params)?,
+                id: key.into(),
+                fingerprint: fingerprint::<CurationApply>(apply)?,
             }),
             client: session.client(),
         };
-        let answers = params.answers.clone();
+        let answers = params
+            .decision_ids
+            .iter()
+            .map(|&id| id.into())
+            .collect::<Vec<_>>();
         let written = Self::library(stores, |library| {
             library
                 .undo(request, answers, move |rev, undone, moved| {
                     answered(
-                        key,
+                        key.into(),
                         rev,
                         undone.into_iter().map(|(answer, undoes)| AnswerWritten {
-                            answer_id: answer,
+                            decision_id: answer.into(),
                             proposal_id: None,
-                            undoes: Some(undoes),
+                            undoes: Some(undoes.into()),
                         }),
                         moved,
                     )
                 })
                 .map_err(answer_refused)
         })?;
-        answered_response(CorrectionsUndo::NAME, written)
+        answered_response(CurationApply::NAME, written)
     }
 
-    /// `corrections.decline`: not this candidate, or ask no more, in one
+    /// A `curation.apply` that declines: not this candidate, or ask no more, in one
     /// write.
-    pub(super) fn corrections_decline(
+    fn corrections_decline(
         &self,
         stores: &Stores,
         session: &Session,
+        apply: &CurationApplyParams,
         params: &DeclineParams,
     ) -> Result<Answered, RpcError> {
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let request = WriteRequest {
-            method: CorrectionsDecline::NAME,
+            method: CurationApply::NAME,
             command: Some(Command {
-                id: key,
-                fingerprint: fingerprint::<CorrectionsDecline>(params)?,
+                id: key.into(),
+                fingerprint: fingerprint::<CurationApply>(apply)?,
             }),
             client: session.client(),
         };
@@ -300,11 +312,11 @@ impl Core {
             library
                 .decline(request, params, move |rev, said, moved| {
                     answered(
-                        key,
+                        key.into(),
                         rev,
                         said.into_iter().map(|(answer, proposal)| AnswerWritten {
-                            answer_id: answer,
-                            proposal_id: Some(proposal),
+                            decision_id: answer.into(),
+                            proposal_id: Some(proposal.into()),
                             undoes: None,
                         }),
                         moved,
@@ -312,37 +324,42 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        stored(CorrectionsDecline::NAME, &written.result_json)
+        stored(CurationApply::NAME, &written.result_json)
     }
 
-    /// `corrections.keepApart`: two albums never one, in one write.
-    pub(super) fn corrections_keep_apart(
+    /// A `curation.apply` that keeps apart: two albums never one, in one write.
+    fn corrections_keep_apart(
         &self,
         stores: &Stores,
         session: &Session,
+        apply: &CurationApplyParams,
         params: &KeepApartParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
         let _answering = lock(&self.answering);
         no_scan_running(stores)?;
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let request = WriteRequest {
-            method: CorrectionsKeepApart::NAME,
+            method: CurationApply::NAME,
             command: Some(Command {
-                id: key,
-                fingerprint: fingerprint::<CorrectionsKeepApart>(params)?,
+                id: key.into(),
+                fingerprint: fingerprint::<CurationApply>(apply)?,
             }),
             client: session.client(),
         };
-        let releases = params.releases.clone();
+        let releases = params
+            .release_ids
+            .iter()
+            .map(|&id| id.into())
+            .collect::<Vec<_>>();
         let written = Self::library(stores, |library| {
             library
                 .keep_apart(request, releases, move |rev, answer, moved| {
                     answered(
-                        key,
+                        key.into(),
                         rev,
                         std::iter::once(AnswerWritten {
-                            answer_id: answer,
+                            decision_id: answer.into(),
                             proposal_id: None,
                             undoes: None,
                         }),
@@ -351,10 +368,10 @@ impl Core {
                 })
                 .map_err(answer_refused)
         })?;
-        answered_response(CorrectionsKeepApart::NAME, written)
+        answered_response(CurationApply::NAME, written)
     }
 
-    /// `corrections.answers`: the ledger.
+    /// `curation.answers`: the ledger.
     pub(super) fn corrections_answers(
         &self,
         stores: &Stores,
@@ -363,14 +380,14 @@ impl Core {
         Self::library(stores, |library| library.answers(params).map_err(refused))
     }
 
-    /// `corrections.answer`: one answer, and what it rested on.
+    /// `curation.answer`: one answer, and what it rested on.
     pub(super) fn corrections_answer(
         &self,
         stores: &Stores,
         params: &AnswerParams,
     ) -> Result<AnswerGot, RpcError> {
         Self::library(stores, |library| {
-            library.answer(params.answer_id).map_err(refused)
+            library.answer(params.decision_id.into()).map_err(refused)
         })
     }
 
@@ -395,11 +412,11 @@ impl Core {
                 "name a setting to change: lookups",
             ));
         };
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let request = WriteRequest {
             method: LibrarySetSettings::NAME,
             command: Some(Command {
-                id: key,
+                id: key.into(),
                 fingerprint: fingerprint::<LibrarySetSettings>(params)?,
             }),
             client: session.client(),
@@ -408,11 +425,7 @@ impl Core {
             library
                 .set_lookups(request, enabled, move |rev| {
                     let set = LibrarySettingsSet {
-                        receipt: Receipt {
-                            command_id: key,
-                            status: ReceiptStatus::Done,
-                            revision: Some(revision(rev)),
-                        },
+                        receipt: Receipt::done(key, Some(revision(rev))),
                         settings: settings(Some(enabled)),
                     };
                     serde_json::to_string(&set).unwrap_or_default()
@@ -420,6 +433,57 @@ impl Core {
                 .map_err(refused)
         })?;
         stored(LibrarySetSettings::NAME, &written.result_json)
+    }
+
+    /// `library.editMetadata`: the library's own value for one field, or
+    /// its withdrawal, answered once the catalog shows it or the wait ends.
+    pub(super) fn library_edit_metadata(
+        &self,
+        stores: &Stores,
+        session: &Session,
+        params: &EditMetadataParams,
+    ) -> Result<Receipt, RpcError> {
+        let (kind, entity) = match params.target {
+            MetadataTarget::Artist { artist_id } => (EntityKind::Artist, artist_id.into()),
+            MetadataTarget::Recording { recording_id } => {
+                (EntityKind::Recording, recording_id.into())
+            }
+            MetadataTarget::Track { track_id } => (EntityKind::TrackAppearance, track_id.into()),
+            MetadataTarget::Release { release_id } => (EntityKind::Release, release_id.into()),
+            MetadataTarget::ReleaseGroup { release_group_id } => {
+                (EntityKind::ReleaseGroup, release_group_id.into())
+            }
+        };
+        let request = WriteRequest {
+            method: LibraryEditMetadata::NAME,
+            command: Some(Command {
+                id: params.command_id.into(),
+                fingerprint: fingerprint::<LibraryEditMetadata>(params)?,
+            }),
+            client: session.client(),
+        };
+        let field = params.field.as_stored();
+        let projected = Self::library(stores, |library| {
+            match &params.value {
+                Some(value) => library.set_metadata_edit(request, kind, entity, field, value),
+                None => library
+                    .withdraw_metadata_edit(request, kind, entity, field)
+                    .and_then(|withdrawn| {
+                        withdrawn.ok_or(ritornel_engine::Error::NotFound(
+                            "no edit of that field to withdraw",
+                        ))
+                    }),
+            }
+            .map_err(refused)
+        })?;
+        Ok(Receipt {
+            catalog_revision: Some(revision(projected.written.catalog_revision)),
+            projected: Some(projected.projected),
+            ..Receipt::done(
+                params.command_id,
+                Some(revision(projected.written.revision)),
+            )
+        })
     }
 
     async fn lookup_library_async<T: Send + 'static>(
@@ -441,7 +505,7 @@ impl Core {
         .await
     }
 
-    /// `corrections.lookup`: asks the catalogue about the discs of one
+    /// `curation.lookup`: asks the catalogue about the discs of one
     /// album, and keeps each reply. One lookup runs at a time, from its
     /// receipt's check to its commit, so the same question is never sent
     /// twice at once. The library's switch is read again before each
@@ -457,30 +521,26 @@ impl Core {
         session: &Session,
         params: LookupParams,
     ) -> Result<LookupDone, RpcError> {
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let command = Command {
-            id: key,
-            fingerprint: fingerprint::<CorrectionsLookup>(&params)?,
+            id: key.into(),
+            fingerprint: fingerprint::<CurationLookup>(&params)?,
         };
         let _one_at_a_time = self.lookup.lock().await;
         if let Some(done) = self
             .lookup_library_async(move |library| library.replay(&command).map_err(refused))
             .await?
         {
-            return stored(CorrectionsLookup::NAME, &done.result_json);
+            return stored(CurationLookup::NAME, &done.result_json);
         }
-        if params.album.is_none() == params.folder.is_none() {
+        if params.release_id.is_none() == params.folder.is_none() {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "name one album: a release or a folder",
             ));
         }
         let Some(catalogue) = self.services.catalogue.clone() else {
-            return Err(RpcError::new(
-                ErrorCode::Unavailable,
-                "this server is built without MusicBrainz",
-            )
-            .with_detail("reason", "no_catalogue"));
+            return Err(RpcError::not_built("MusicBrainz"));
         };
         let off = || {
             RpcError::new(
@@ -495,11 +555,15 @@ impl Core {
         {
             return Err(off());
         }
-        let (album, root, folder) = (params.album, params.root.clone(), params.folder.clone());
+        let (album, root, folder) = (
+            params.release_id,
+            params.root.clone(),
+            params.folder.clone(),
+        );
         let discs = self
             .lookup_library_async(move |library| {
                 library
-                    .discs_of(album, root, folder)
+                    .discs_of(album.map(Into::into), root, folder)
                     .map_err(answer_refused)
             })
             .await?;
@@ -574,7 +638,7 @@ impl Core {
             }
         }
         let request = WriteRequest {
-            method: CorrectionsLookup::NAME,
+            method: CurationLookup::NAME,
             command: Some(command),
             client: session.client(),
         };
@@ -584,11 +648,7 @@ impl Core {
                 library
                     .keep_replies(request, asked, replies, keys, move |rev, mut albums| {
                         let done = LookupDone {
-                            receipt: Receipt {
-                                command_id: key,
-                                status: ReceiptStatus::Done,
-                                revision: Some(revision(rev)),
-                            },
+                            receipt: Receipt::done(key, Some(revision(rev))),
                             discs: discs
                                 .into_iter()
                                 .zip(outcomes)
@@ -605,12 +665,13 @@ impl Core {
                     .map_err(refused)
             })
             .await?;
-        stored(CorrectionsLookup::NAME, &written.result_json)
+        stored(CurationLookup::NAME, &written.result_json)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::{CommandId, ProposalId};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -730,8 +791,8 @@ mod tests {
         })
     }
 
-    fn key(byte: u8) -> String {
-        ritornel_contract::Id::from_bytes([byte; 16]).to_string()
+    fn key(byte: u8) -> ritornel_contract::Id {
+        ritornel_contract::Id::from_bytes([byte; 16])
     }
 
     /// An AIFF file of CD audio exactly `sectors` long, tagged in an ID3
@@ -851,22 +912,25 @@ mod tests {
             &core,
             &session,
             "library.create",
-            json!({ "idempotencyKey": key(0xc0) }),
+            json!({ "commandId": CommandId::from(key(0xc0)) }),
         )
         .unwrap();
         let added = call(
             &core,
             &session,
             "sources.add",
-            json!({ "idempotencyKey": key(0xc1), "name": "music",
+            json!({ "commandId": CommandId::from(key(0xc1)), "name": "music",
                     "path": scratch.path().join("music").to_str().unwrap() }),
         )
         .unwrap();
         call(
             &core,
             &session,
-            "scan.start",
-            json!({ "idempotencyKey": key(0xc2), "sourceId": added["source"]["sourceId"] }),
+            "library.scan",
+            json!({
+                "commandId": CommandId::from(key(0xc2)),
+                "sourceId": added["source"]["sourceId"],
+            }),
         )
         .unwrap();
         core.with_library(|server, library| {
@@ -893,8 +957,12 @@ mod tests {
         call_async(
             core,
             session,
-            "corrections.lookup",
-            json!({ "idempotencyKey": key(byte), "folder": "Moss Arcade/Tin Weather", "again": again }),
+            "curation.lookup",
+            json!({
+                "commandId": CommandId::from(key(byte)),
+                "folder": "Moss Arcade/Tin Weather",
+                "again": again,
+            }),
         )
         .await
     }
@@ -904,7 +972,7 @@ mod tests {
             core,
             session,
             "library.setSettings",
-            json!({ "idempotencyKey": key(byte), "lookups": enabled }),
+            json!({ "commandId": CommandId::from(key(byte)), "lookups": enabled }),
         )
         .unwrap();
         assert_eq!(
@@ -952,7 +1020,7 @@ mod tests {
                 &core,
                 &session,
                 "library.setSettings",
-                json!({ "idempotencyKey": key(9) })
+                json!({ "commandId": CommandId::from(key(9)) })
             )
             .unwrap_err()
             .0,
@@ -974,7 +1042,7 @@ mod tests {
         let refused = lookup(&core, &session, 1, false).await.unwrap_err();
         assert_eq!(
             (refused.0, refused.1["reason"].clone()),
-            (ErrorCode::Unavailable, json!("no_catalogue"))
+            (ErrorCode::Unsupported, json!("not_built"))
         );
     }
 
@@ -1047,16 +1115,16 @@ mod tests {
         let neither = call_async(
             &core,
             &session,
-            "corrections.lookup",
-            json!({ "idempotencyKey": key(3) }),
+            "curation.lookup",
+            json!({ "commandId": CommandId::from(key(3)) }),
         )
         .await;
         assert_eq!(neither.unwrap_err().0, ErrorCode::Invalid);
         let nowhere = call_async(
             &core,
             &session,
-            "corrections.lookup",
-            json!({ "idempotencyKey": key(4), "folder": "Elsewhere" }),
+            "curation.lookup",
+            json!({ "commandId": CommandId::from(key(4)), "folder": "Elsewhere" }),
         )
         .await;
         assert_eq!(nowhere.unwrap_err().1["reason"], "no_discs");
@@ -1079,8 +1147,8 @@ mod tests {
         let done = call_async(
             &core,
             &session,
-            "corrections.lookup",
-            json!({ "idempotencyKey": key(3), "album": release }),
+            "curation.lookup",
+            json!({ "commandId": CommandId::from(key(3)), "releaseId": release }),
         )
         .await
         .unwrap();
@@ -1089,8 +1157,11 @@ mod tests {
         let unknown = call_async(
             &core,
             &session,
-            "corrections.lookup",
-            json!({ "idempotencyKey": key(4), "album": key(0x77) }),
+            "curation.lookup",
+            json!({
+                "commandId": CommandId::from(key(4)),
+                "releaseId": ritornel_contract::ReleaseId::from(key(0x77)),
+            }),
         )
         .await;
         assert_eq!(unknown.unwrap_err().0, ErrorCode::NotFound);
@@ -1107,15 +1178,18 @@ mod tests {
             &core,
             &session,
             "sources.add",
-            json!({ "idempotencyKey": key(0xd1), "name": "other",
+            json!({ "commandId": CommandId::from(key(0xd1)), "name": "other",
                     "path": scratch.path().join("other").to_str().unwrap() }),
         )
         .unwrap();
         call(
             &core,
             &session,
-            "scan.start",
-            json!({ "idempotencyKey": key(0xd2), "sourceId": added["source"]["sourceId"] }),
+            "library.scan",
+            json!({
+                "commandId": CommandId::from(key(0xd2)),
+                "sourceId": added["source"]["sourceId"],
+            }),
         )
         .unwrap();
         core.with_library(|server, library| {
@@ -1132,8 +1206,12 @@ mod tests {
         let named = call_async(
             &core,
             &session,
-            "corrections.lookup",
-            json!({ "idempotencyKey": key(4), "folder": "Moss Arcade/Tin Weather", "root": "other" }),
+            "curation.lookup",
+            json!({
+                "commandId": CommandId::from(key(4)),
+                "folder": "Moss Arcade/Tin Weather",
+                "root": "other",
+            }),
         )
         .await;
         assert_eq!(named.unwrap()["discs"][0]["outcome"], "not_found");
@@ -1344,7 +1422,7 @@ mod tests {
                 crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
             };
             assert!(!awake_after);
-            let summary = call(&core, &owner, "corrections.summary", json!({})).unwrap();
+            let summary = call(&core, &owner, "curation.list", json!({})).unwrap();
             assert_eq!(summary["open"].as_u64(), Some(0));
         });
     }
@@ -1358,37 +1436,31 @@ mod tests {
             .unwrap()
             .insert(DISC.to_owned(), (200, REPLY.to_owned()));
         let (core, _scratch, session) = hub(Some(catalogue));
-        let summary = call(&core, &session, "corrections.summary", json!({})).unwrap();
+        let summary = call(&core, &session, "curation.list", json!({})).unwrap();
         assert_eq!(
             (summary["open"].as_u64(), summary["lookups"].as_bool()),
             (Some(0), Some(false))
         );
         switch(&core, &session, 2, true);
         lookup(&core, &session, 3, false).await.unwrap();
-        let summary = call(&core, &session, "corrections.summary", json!({})).unwrap();
+        let summary = call(&core, &session, "curation.list", json!({})).unwrap();
         assert_eq!(
             (summary["open"].as_u64(), summary["lookups"].as_bool()),
             (Some(1), Some(true))
         );
-        let list = call(&core, &session, "corrections.list", json!({})).unwrap();
+        let list = call(&core, &session, "curation.list", json!({})).unwrap();
         let proposal = &list["proposals"][0];
         assert_eq!(proposal["folder"], "Moss Arcade/Tin Weather");
         assert_eq!(proposal["candidates"][0]["title"], "Tin Weather");
         let id = proposal["proposalId"].clone();
-        let got = call(
-            &core,
-            &session,
-            "corrections.get",
-            json!({ "proposalId": id }),
-        )
-        .unwrap();
+        let got = call(&core, &session, "curation.get", json!({ "proposalId": id })).unwrap();
         assert_eq!(got["proposal"]["restsOn"][0]["discId"], DISC);
         assert_eq!(got["proposal"]["files"].as_array().unwrap().len(), 3);
         let revision = got["libraryRevision"].clone();
         let shown = call(
             &core,
             &session,
-            "corrections.preview",
+            "curation.preview",
             json!({ "choices": [{ "proposalId": id }] }),
         )
         .unwrap();
@@ -1398,15 +1470,15 @@ mod tests {
         let none = call(
             &core,
             &session,
-            "corrections.preview",
+            "curation.preview",
             json!({ "choices": [] }),
         );
         assert_eq!(none.unwrap_err().0, ErrorCode::Invalid);
         let unknown = call(
             &core,
             &session,
-            "corrections.get",
-            json!({ "proposalId": key(0x55) }),
+            "curation.get",
+            json!({ "proposalId": ProposalId::from(key(0x55)) }),
         );
         assert_eq!(unknown.unwrap_err().0, ErrorCode::NotFound);
     }
@@ -1422,14 +1494,14 @@ mod tests {
         let (core, _scratch, session) = hub(Some(catalogue));
         switch(&core, &session, 2, true);
         lookup(&core, &session, 3, false).await.unwrap();
-        let list = call(&core, &session, "corrections.list", json!({})).unwrap();
+        let list = call(&core, &session, "curation.list", json!({})).unwrap();
         let proposal = list["proposals"][0].clone();
         let answer = |fingerprint: &serde_json::Value, byte: u8| {
             call(
                 &core,
                 &session,
-                "corrections.confirm",
-                json!({ "idempotencyKey": key(byte), "answers": [{
+                "curation.apply",
+                json!({ "type": "confirm", "commandId": CommandId::from(key(byte)), "answers": [{
                     "proposalId": proposal["proposalId"],
                     "releaseGroup": proposal["candidates"][0]["releaseGroup"],
                     "fingerprint": fingerprint,
@@ -1444,19 +1516,19 @@ mod tests {
         let done = answer(&proposal["fingerprint"], 5).unwrap();
         assert_eq!(done["status"], "done");
         assert_eq!(done["moved"], true);
-        let id = done["answers"][0]["answerId"].clone();
-        let ledger = call(&core, &session, "corrections.answers", json!({})).unwrap();
-        assert_eq!(ledger["answers"][0]["answerId"], id);
+        let id = done["answers"][0]["decisionId"].clone();
+        let ledger = call(&core, &session, "curation.answers", json!({})).unwrap();
+        assert_eq!(ledger["answers"][0]["decisionId"], id);
         assert_eq!(ledger["answers"][0]["title"], "Tin Weather");
         let undone = call(
             &core,
             &session,
-            "corrections.undo",
-            json!({ "idempotencyKey": key(6), "answers": [id] }),
+            "curation.apply",
+            json!({ "type": "undo", "commandId": CommandId::from(key(6)), "decisionIds": [id] }),
         )
         .unwrap();
         assert_eq!(undone["answers"][0]["undoes"], id);
-        let list = call(&core, &session, "corrections.list", json!({})).unwrap();
+        let list = call(&core, &session, "curation.list", json!({})).unwrap();
         assert_eq!(list["proposals"][0]["proposalId"], proposal["proposalId"]);
     }
 
@@ -1471,14 +1543,14 @@ mod tests {
         let (core, _scratch, session) = hub(Some(catalogue));
         switch(&core, &session, 2, true);
         lookup(&core, &session, 3, false).await.unwrap();
-        let list = call(&core, &session, "corrections.list", json!({})).unwrap();
+        let list = call(&core, &session, "curation.list", json!({})).unwrap();
         let proposal = list["proposals"][0].clone();
         let answer = |byte: u8| {
             call(
                 &core,
                 &session,
-                "corrections.confirm",
-                json!({ "idempotencyKey": key(byte), "answers": [{
+                "curation.apply",
+                json!({ "type": "confirm", "commandId": CommandId::from(key(byte)), "answers": [{
                     "proposalId": proposal["proposalId"],
                     "releaseGroup": proposal["candidates"][0]["releaseGroup"],
                     "fingerprint": proposal["fingerprint"],
@@ -1501,9 +1573,9 @@ mod tests {
             };
             let command = ritornel_engine::Command {
                 id: id(0x52),
-                fingerprint: ritornel_engine::Fingerprint::of("scan.start", &[1]),
+                fingerprint: ritornel_engine::Fingerprint::of("library.scan", &[1]),
             };
-            server.start_job(command, "scan.start", job).unwrap();
+            server.start_job(command, "library.scan", job).unwrap();
             server.claim_job(id(0x53)).unwrap().unwrap();
         });
         let refused = answer(4).unwrap_err();

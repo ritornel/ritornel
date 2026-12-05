@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{Count, Id};
+use crate::{RecordingId, ReleaseId};
 
 /// The policy one dry run decides by: a named policy, and values to put in
 /// place of its own. A value left out is the named policy's.
@@ -114,7 +115,7 @@ pub struct PolicyValues {
     pub marker_list: u64,
 }
 
-/// The params of `identity.dryRun`.
+/// The params of a policy dry run, which no call offers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -216,7 +217,7 @@ pub struct Nearest {
     /// is bound to now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub recording_id: Option<Id>,
+    pub recording_id: Option<RecordingId>,
 }
 
 /// One side of a dry run's comparison: what an item is bound to, and how
@@ -229,7 +230,7 @@ pub struct Binding {
     /// create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub recording_id: Option<Id>,
+    pub recording_id: Option<RecordingId>,
     /// How it was decided: `user`, `same_audio`, `identifier`,
     /// `tags_duration` or `new`. Left out where nothing was decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,7 +246,7 @@ pub struct Binding {
     /// run would create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub release_id: Option<Id>,
+    pub release_id: Option<ReleaseId>,
     /// That release's title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -279,7 +280,7 @@ pub struct ItemChange {
     pub after: Option<Binding>,
 }
 
-/// The result of `identity.dryRun`: the resolver run again over the stored
+/// The result of a policy dry run: the resolver run again over the stored
 /// revisions, compared with the assignments in force. Nothing is written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -402,7 +403,7 @@ pub struct Review {
     pub contradictions: Vec<String>,
 }
 
-/// The result of `identity.review`: every current binding marked for
+/// The result of `ops.identityReview`: every current binding marked for
 /// review, grouped by cause.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]

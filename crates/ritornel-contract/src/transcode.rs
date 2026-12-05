@@ -1,5 +1,6 @@
 //! Encoder capabilities, reported profiles, encode jobs and download keys.
 
+use crate::{CommandId, TrackId};
 use serde::{Deserialize, Serialize};
 
 /// Which ReplayGain tag a track plays at. See "Audio pipeline" in
@@ -121,9 +122,9 @@ pub struct TranscodeStatus {
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeParams {
     /// Client-generated command ID, reused on retry.
-    pub idempotency_key: crate::Id,
+    pub command_id: CommandId,
     /// One to 128 track appearance IDs, in result order.
-    pub appearances: Vec<crate::Id>,
+    pub track_ids: Vec<TrackId>,
     /// Name of the configured profile.
     pub profile: String,
 }
@@ -134,7 +135,28 @@ pub struct TranscodeParams {
 #[serde(rename_all = "camelCase")]
 pub struct TranscodePruneParams {
     /// Client-generated command ID, reused on retry.
-    pub idempotency_key: crate::Id,
+    pub command_id: CommandId,
+}
+
+/// The params of `transcode.run`: what the job does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscodeRunParams {
+    /// Encode a batch into the hub's cache.
+    Encode(TranscodeParams),
+    /// Evict every unpinned entry.
+    Prune(TranscodePruneParams),
+}
+
+impl TranscodeRunParams {
+    /// The command's ID.
+    pub const fn command_id(&self) -> CommandId {
+        match self {
+            Self::Encode(params) => params.command_id,
+            Self::Prune(params) => params.command_id,
+        }
+    }
 }
 
 /// Receipt and durable job for an encode or prune request.
@@ -155,7 +177,7 @@ pub struct JobStarted {
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeItem {
     /// Appearance requested by the caller.
-    pub appearance_id: crate::Id,
+    pub track_id: TrackId,
     /// What came of it.
     #[serde(flatten)]
     pub outcome: TranscodeOutcome,

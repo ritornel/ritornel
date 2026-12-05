@@ -48,7 +48,7 @@ pub(crate) enum Error {
     /// The folder to scan could not be found.
     Folder(std::io::Error),
     /// The folder of artist pictures could not be read.
-    PictureFolder(std::io::Error),
+    ImageFolder(std::io::Error),
     /// Spotify's history could not be read.
     Archive(spotify::ArchiveError),
     /// What `play` was given is no folder there is.
@@ -91,7 +91,7 @@ impl fmt::Display for Error {
             Self::Runtime(error) => write!(f, "cannot start: {error}"),
             Self::Output(error) => write!(f, "cannot write to standard output: {error}"),
             Self::Folder(error) => write!(f, "cannot scan that folder: {error}"),
-            Self::PictureFolder(error) => {
+            Self::ImageFolder(error) => {
                 write!(f, "cannot read the artist picture folder: {error}")
             }
             Self::Archive(error) => write!(f, "{error}"),
@@ -803,63 +803,8 @@ pub(crate) struct DiscsArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum IdentityCommand {
-    /// Preview how the resolver would match stored files.
-    ///
-    /// Each policy switch accepts on or off. Giving a switch without a value turns it on.
-    ReResolve(Box<ReResolveArgs>),
     /// List uncertain matches and why they need review.
     Review(ServerArgs),
-}
-
-/// What `identity re-resolve` takes. The thresholds are text here and read
-/// by [`identity`], so that a wrong one is told with a fixed message.
-#[derive(Debug, Default, PartialEq, Eq, Args)]
-pub(crate) struct ReResolveArgs {
-    /// Say what would change and write nothing: the only way it runs.
-    #[arg(long)]
-    pub(crate) dry_run: bool,
-    /// List every file that is not unchanged.
-    #[arg(long)]
-    pub(crate) detail: bool,
-    /// The named policy to start from: 1, 2 or 3. The one scans use when it
-    /// is left out.
-    #[arg(long, value_name = "policy")]
-    pub(crate) policy: Option<String>,
-    /// Maximum tag distance for accepting a match.
-    #[arg(long, value_name = "distance")]
-    pub(crate) bind_max: Option<String>,
-    /// Minimum distance advantage over the next candidate.
-    #[arg(long, value_name = "distance")]
-    pub(crate) min_gap: Option<String>,
-    /// Flag a new recording for review if a candidate was closer than this.
-    #[arg(long, value_name = "distance")]
-    pub(crate) review_below: Option<String>,
-    /// Ignore duration differences up to this many milliseconds.
-    #[arg(long, value_name = "ms")]
-    pub(crate) duration_grace_ms: Option<String>,
-    /// Allow cross-album matches within this duration difference (0 disables the exception).
-    #[arg(long, value_name = "ms")]
-    pub(crate) across_albums_within_ms: Option<String>,
-    /// Ignore accents when comparing names.
-    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
-    pub(crate) fold_accents: Option<String>,
-    /// Infer disc numbers from sibling folders with conflicting track numbers.
-    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
-    pub(crate) discs_from_folders: Option<String>,
-    /// Read a trailing disc number from the album title.
-    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
-    pub(crate) disc_from_album_title: Option<String>,
-    /// Allow tags and duration alone to match tracks across albums.
-    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
-    pub(crate) tags_across_albums: Option<String>,
-    /// Keep different tracks of the same release from matching by tags.
-    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
-    pub(crate) tracks_of_one_release_differ: Option<String>,
-    /// Choose marker list 1 or 2. List 2 includes part numbers and a cappella variants.
-    #[arg(long, value_name = "version")]
-    pub(crate) marker_list: Option<String>,
-    #[command(flatten)]
-    pub(crate) server: ServerArgs,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
@@ -1033,9 +978,6 @@ fn try_run(
         Command::Scan(args) => scan::scan(&args, env, out),
         Command::Artists(ArtistsCommand::Pictures(args)) => artists::pictures(&args, env, out),
         Command::Jobs(args) => jobs::jobs(&args, env, out),
-        Command::Identity(IdentityCommand::ReResolve(args)) => {
-            identity::re_resolve(&args, env, out)
-        }
         Command::Identity(IdentityCommand::Review(args)) => identity::review(&args, env, out),
         Command::Corrections(CorrectionsCommand::Discs(args)) => {
             corrections::discs(&args, env, out)
@@ -1342,63 +1284,10 @@ mod tests {
     }
 
     #[test]
-    fn identity_takes_its_dry_run_and_the_values_to_ask_about() {
-        assert_eq!(
-            parse(args(&[
-                "identity",
-                "re-resolve",
-                "--dry-run",
-                "--fold-accents",
-                "--duration-grace-ms",
-                "3000",
-                "--detail",
-                "--json"
-            ]))
-            .unwrap()
-            .command,
-            Command::Identity(IdentityCommand::ReResolve(Box::new(ReResolveArgs {
-                dry_run: true,
-                detail: true,
-                duration_grace_ms: Some("3000".to_owned()),
-                fold_accents: Some("on".to_owned()),
-                server: ServerArgs {
-                    data_dir: None,
-                    json: true
-                },
-                ..ReResolveArgs::default()
-            })))
-        );
-        assert_eq!(
-            parse(args(&[
-                "identity",
-                "re-resolve",
-                "--dry-run",
-                "--policy",
-                "1",
-                "--tags-across-albums",
-                "off",
-                "--disc-from-album-title",
-            ]))
-            .unwrap()
-            .command,
-            Command::Identity(IdentityCommand::ReResolve(Box::new(ReResolveArgs {
-                dry_run: true,
-                policy: Some("1".to_owned()),
-                tags_across_albums: Some("off".to_owned()),
-                disc_from_album_title: Some("on".to_owned()),
-                ..ReResolveArgs::default()
-            })))
-        );
+    fn identity_takes_its_review() {
         assert_eq!(
             parse(args(&["identity", "review"])).unwrap().command,
             Command::Identity(IdentityCommand::Review(ServerArgs::default()))
-        );
-        // Without --dry-run nothing is asked of a server.
-        let (code, out, err) = program(&["identity", "re-resolve"]);
-        assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
-        assert_eq!(
-            err,
-            "ritornelctl: re-resolve only runs with --dry-run: a scan resolves the library at its end\n"
         );
     }
 
@@ -1764,10 +1653,6 @@ mod tests {
                     "$XDG_DATA_HOME/ritornel",
                     "~/.local/share/ritornel",
                 ],
-            ),
-            (
-                "identity re-resolve",
-                &["Each policy switch accepts on or off"],
             ),
         ] {
             let args: Vec<_> = path.split_whitespace().chain(["--help"]).collect();

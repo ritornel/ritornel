@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Id;
+use crate::ServerId;
 
 /// The environment variable that names the data directory.
 pub const DATA_DIR_VAR: &str = "RITORNEL_DATA_DIR";
@@ -125,7 +125,7 @@ pub struct ServerJson {
     /// policy matches the host as written.
     pub endpoint: SocketAddr,
     /// The server's ID.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// The [contract version](crate::CONTRACT_VERSION) the server speaks.
     pub contract_version: u32,
     /// The minimum [contract version](crate::MIN_CONTRACT_VERSION) the server
@@ -250,14 +250,14 @@ pub(crate) mod tests {
         let contents = ServerJson {
             pid: 4312,
             endpoint: SocketAddr::from(([127, 0, 0, 1], 4747)),
-            server_id: Id::from_bytes([0x11; 16]),
+            server_id: (crate::Id::from_bytes([0x11; 16])).into(),
             contract_version: 14,
             min_contract_version: Some(14),
         };
         let wire = json!({
             "pid": 4312,
             "endpoint": "127.0.0.1:4747",
-            "serverId": "11111111-1111-1111-1111-111111111111",
+            "serverId": "server_11111111111111111111111111111111",
             "contractVersion": 14,
             "minContractVersion": 14,
         });
@@ -270,7 +270,7 @@ pub(crate) mod tests {
         let legacy: ServerJson = serde_json::from_value(json!({
             "pid": 4312,
             "endpoint": "127.0.0.1:4747",
-            "serverId": "11111111-1111-1111-1111-111111111111",
+            "serverId": "server_11111111111111111111111111111111",
             "contractVersion": 12,
         }))
         .unwrap();
@@ -282,7 +282,7 @@ pub(crate) mod tests {
         let named = json!({
             "pid": 4312,
             "endpoint": "localhost:4747",
-            "serverId": "11111111-1111-1111-1111-111111111111",
+            "serverId": "server_11111111111111111111111111111111",
             "contractVersion": 0,
         });
         assert!(serde_json::from_value::<ServerJson>(named).is_err());

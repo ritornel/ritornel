@@ -1114,7 +1114,7 @@ mod tests {
                 )?)
             })
             .unwrap();
-        for kind in ritornel_contract::DeviceKind::ALL {
+        for kind in ritornel_contract::HardwareKind::ALL {
             assert!(sql.contains(&format!("'{}'", kind.as_str())), "{kind:?}");
         }
         for via in ritornel_contract::PlayedVia::ALL {

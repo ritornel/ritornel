@@ -10,14 +10,14 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::{
     HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists, HistoryOnThisDay, HistoryRebuild,
-    HistoryRecent, HistorySetZones, HistoryZones, ListClose, ListOpen, ListWindowCall,
+    HistoryRecent, HistorySetTimeZones, HistoryTimeZones, ListClose, ListOpen, ListWindowCall,
 };
 use ritornel_client::contract::{
-    AlbumRef, ErrorCode, Heard, HeardAlbums, HeardArtists, HeardListParams, HeardOrder,
+    AlbumRef, ArtistId, ErrorCode, Heard, HeardAlbums, HeardArtists, HeardListParams, HeardOrder,
     HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryRebuildParams, HistoryRebuilt,
     HistoryRecentParams, Id, ListKind, ListOpenParams, ListWindowParams, NoParams, OnThisDay,
-    OnThisDayParams, Play, PlayOutcome, Query, RecentPlays, Row, SetZonesParams, ViewParams,
-    Window, ZonePeriod, ZonePeriods,
+    OnThisDayParams, Play, PlayOutcome, Query, RecentPlays, ReleaseGroupId, ReleaseId, Row,
+    SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods, ViewParams, Window,
 };
 use ritornel_client::{Client, local};
 
@@ -139,7 +139,7 @@ fn render_rebuilt(rebuilt: &HistoryRebuilt) -> String {
     )
 }
 
-fn render_zones(zones: &ZonePeriods) -> String {
+fn render_zones(zones: &TimeZonePeriods) -> String {
     if zones.periods.is_empty() {
         return "No zones: a play whose source gave no zone has no local date.\n".to_owned();
     }
@@ -242,7 +242,12 @@ async fn named(
     kind: ListKind,
     name: &str,
 ) -> Result<Named, ritornel_client::Error> {
-    if let Ok(id) = name.parse::<Id>() {
+    let id = match kind {
+        ListKind::Artists => name.parse::<ArtistId>().map(Id::from),
+        _ => (name.parse::<ReleaseGroupId>().map(Id::from))
+            .or_else(|_| name.parse::<ReleaseId>().map(Id::from)),
+    };
+    if let Ok(id) = id {
         return Ok(Named::One(id));
     }
     let opened = client
@@ -315,7 +320,7 @@ fn candidate(row: Row) -> Option<Candidate> {
         Row::Artist(artist) => {
             let name = artist.name.unwrap_or_default();
             Some(Candidate {
-                id: artist.artist_id,
+                id: artist.artist_id.into(),
                 name: name.clone(),
                 label: name,
             })
@@ -440,7 +445,7 @@ fn history_of(
         if !album {
             return client
                 .call::<HistoryArtist>(&HistoryArtistParams {
-                    artist_id: Some(id),
+                    artist_id: Some(id.into()),
                     key: None,
                 })
                 .await
@@ -449,7 +454,7 @@ fn history_of(
         // An album's ID is its record's or one release's: the record's first.
         let record = client
             .call::<HistoryAlbum>(&HistoryAlbumParams {
-                album: Some(AlbumRef::ReleaseGroup { id }),
+                album: Some(AlbumRef::ReleaseGroup { id: id.into() }),
                 ..HistoryAlbumParams::default()
             })
             .await;
@@ -457,7 +462,7 @@ fn history_of(
             Err(ritornel_client::Error::Call(error)) if error.data.code == ErrorCode::NotFound => {
                 client
                     .call::<HistoryAlbum>(&HistoryAlbumParams {
-                        album: Some(AlbumRef::Release { id }),
+                        album: Some(AlbumRef::Release { id: id.into() }),
                         ..HistoryAlbumParams::default()
                     })
                     .await
@@ -498,18 +503,18 @@ fn set_zones(
     args: &ServerArgs,
     env: local::Env<'_>,
     out: &mut dyn Write,
-    change: impl FnOnce(Vec<ZonePeriod>) -> Vec<ZonePeriod>,
+    change: impl FnOnce(Vec<TimeZonePeriod>) -> Vec<TimeZonePeriod>,
 ) -> Result<(), Error> {
     let (set, zones) = server::ask(args, env, async |client| {
-        let now = client.call::<HistoryZones>(&NoParams {}).await?;
+        let now = client.call::<HistoryTimeZones>(&NoParams {}).await?;
         let set = client
-            .call::<HistorySetZones>(&SetZonesParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+            .call::<HistorySetTimeZones>(&SetTimeZonesParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 expected_revision: Some(now.revision),
                 periods: change(now.periods),
             })
             .await?;
-        Ok((set, client.call::<HistoryZones>(&NoParams {}).await?))
+        Ok((set, client.call::<HistoryTimeZones>(&NoParams {}).await?))
     })?;
     server::print(args, out, &set, |set| {
         format!(
@@ -563,12 +568,12 @@ pub(crate) fn history(
         }
         Some(HistoryCommand::Zones(zones)) => {
             let found = server::ask(zones, env, async |client| {
-                client.call::<HistoryZones>(&NoParams {}).await
+                client.call::<HistoryTimeZones>(&NoParams {}).await
             })?;
             server::print(zones, out, &found, render_zones)
         }
         Some(HistoryCommand::Zone(ZoneCommand::Add(add))) => {
-            let period = ZonePeriod {
+            let period = TimeZonePeriod {
                 zone: add.zone.clone(),
                 from: add.from.clone(),
                 until: add.until.clone(),
@@ -586,7 +591,7 @@ pub(crate) fn history(
             let rebuilt = server::ask(&rebuild.server, env, async |client| {
                 client
                     .call::<HistoryRebuild>(&HistoryRebuildParams {
-                        idempotency_key: ritornel_client::idempotency_key()?,
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                         dry_run,
                     })
                     .await
@@ -599,6 +604,7 @@ pub(crate) fn history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ritornel_client::contract::{ArtistId, PlayId};
     use serde_json::{Value, json};
 
     #[test]
@@ -621,7 +627,8 @@ mod tests {
             ("none", undated, None, None, "on a player   "),
         ] {
             let play: Play = serde_json::from_value(json!({
-                "playId": Id::from_bytes([1; 16]), "at": at, "localDate": date, "clockBasis": basis,
+                "playId": PlayId::from(Id::from_bytes([1; 16])), "at": at, "localDate": date,
+                "clockBasis": basis,
                 "track": {"title": "Test track"}, "msPlayed": ms_played,
                 "durationMs": duration, "outcome": "listened", "counts": true,
                 "excluded": false, "listens": [],
@@ -641,7 +648,16 @@ mod tests {
         let (replies, incoming) = tokio::sync::mpsc::channel(2);
         let client = Client::over_memory(outgoing, incoming);
         let wanted = Id::from_bytes([42; 16]);
-        let artist = |name: &str, id: Id| json!({"type":"artist","artistId":id,"name":name,"albumCount":0,"trackCount":0,"portrait":false});
+        let artist = |name: &str, id: Id| {
+            json!({
+                "type":"artist",
+                "artistId":ArtistId::from(id),
+                "name":name,
+                "albumCount":0,
+                "trackCount":0,
+                "portrait":false,
+            })
+        };
         let serve = async {
             while let Some(text) = requests.recv().await {
                 let call: Value = serde_json::from_str(&text).unwrap();

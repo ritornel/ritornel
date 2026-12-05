@@ -32,7 +32,7 @@ impl ServerJson {
         let contents = local::ServerJson {
             pid: std::process::id(),
             endpoint,
-            server_id,
+            server_id: server_id.into(),
             contract_version: CONTRACT_VERSION,
             min_contract_version: Some(MIN_CONTRACT_VERSION),
         };
@@ -121,7 +121,7 @@ mod tests {
             serde_json::json!({
                 "pid": std::process::id(),
                 "endpoint": "127.0.0.1:51234",
-                "serverId": "11111111-1111-1111-1111-111111111111",
+                "serverId": "server_11111111111111111111111111111111",
                 "contractVersion": CONTRACT_VERSION,
                 "minContractVersion": MIN_CONTRACT_VERSION,
             })
@@ -154,7 +154,7 @@ mod tests {
         let _published = publish(&path, 0x22);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
-            text.contains("22222222-2222-2222-2222-222222222222"),
+            text.contains("server_22222222222222222222222222222222"),
             "{text}"
         );
         assert!(!text.contains("stale"), "{text}");

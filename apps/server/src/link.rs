@@ -561,13 +561,13 @@ pub(crate) async fn reach(
         .proof
         .as_deref()
         .and_then(hex::decode_array::<64>);
-    let proved = descriptor.server_id == hub
+    let proved = descriptor.server_id == hub.into()
         && descriptor.public_key.as_deref() == Some(hex::encode(key).as_str())
         && proof.is_some_and(|proof| {
             ritornel_engine::verify_signature(
                 key,
                 &descriptor_proof(
-                    hub,
+                    hub.into(),
                     descriptor.contract_version,
                     descriptor.min_contract_version,
                     &nonce,
@@ -629,7 +629,7 @@ pub(crate) async fn request(
 ) -> Result<LinkGranted, String> {
     let asked = LinkRequest {
         secret: SecretString::new(hex::encode(&invite.secret)),
-        server_id,
+        server_id: server_id.into(),
         name: name.to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
@@ -726,7 +726,7 @@ mod tests {
 
     #[test]
     fn a_new_listen_record_is_a_new_contract() {
-        // `link.listen` carries the listen record as JSON, which the
+        // `link.observation` carries the listen record as JSON, which the
         // contract's digest does not see. A hub and a satellite that agree
         // on the contract must agree on the record too, so a change to the
         // record raises CONTRACT_VERSION, and this pair with it.
@@ -735,7 +735,7 @@ mod tests {
                 ritornel_contract::CONTRACT_VERSION,
                 ritornel_engine::LISTEN_RECORD_VERSION
             ),
-            (14, 1),
+            (15, 1),
             "the listen record changed: raise CONTRACT_VERSION too"
         );
     }

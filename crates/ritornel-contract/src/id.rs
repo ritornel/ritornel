@@ -255,6 +255,79 @@ impl<'de, K: IdKind> Deserialize<'de> for EntityId<K> {
     }
 }
 
+/// The bytes of an untyped [`Id`] read as an entity of kind `K`: the step
+/// from storage, where IDs carry no kind, to the wire.
+impl<K: IdKind> From<Id> for EntityId<K> {
+    fn from(id: Id) -> Self {
+        Self::from_bytes(*id.as_bytes())
+    }
+}
+
+/// The bytes of an entity ID as an untyped [`Id`]: the step from the wire
+/// to storage.
+impl<K: IdKind> From<EntityId<K>> for Id {
+    fn from(id: EntityId<K>) -> Self {
+        Self::from_bytes(id.0)
+    }
+}
+
+macro_rules! id_kinds {
+    ($($alias:ident = $kind:ident($prefix:literal);)*) => {
+        /// The kinds of entity a wire ID names, one per prefix.
+        pub mod kind {
+            $(
+                #[doc = concat!("The kind of `", $prefix, "_` IDs.")]
+                #[derive(Debug)]
+                pub enum $kind {}
+
+                impl super::IdKind for $kind {
+                    const PREFIX: &'static str = $prefix;
+                }
+            )*
+        }
+
+        $(
+            #[doc = concat!("An ID on the wire as `", $prefix, "_<32 hex digits>`.")]
+            pub type $alias = EntityId<kind::$kind>;
+        )*
+    };
+}
+
+id_kinds! {
+    ArtistId = Artist("artist");
+    RecordingId = Recording("recording");
+    ReleaseGroupId = ReleaseGroup("releasegroup");
+    ReleaseId = Release("release");
+    TrackId = Track("track");
+    LibraryId = Library("library");
+    SourceId = Source("source");
+    SourceItemId = SourceItem("sourceitem");
+    AudioAssetId = AudioAsset("audioasset");
+    ImageId = Image("image");
+    ServerId = Server("server");
+    BootId = Boot("boot");
+    PlayerId = Player("player");
+    QueueEntryId = QueueEntry("queueentry");
+    HandoffId = Handoff("handoff");
+    SessionId = Session("session");
+    JobId = Job("job");
+    CommandId = Command("command");
+    ListenerId = Listener("listener");
+    EndpointId = Endpoint("endpoint");
+    ObservationId = Observation("observation");
+    PlayId = Play("play");
+    ImportRunId = ImportRun("importrun");
+    ServiceAccountId = ServiceAccount("serviceaccount");
+    ServiceAuthId = ServiceAuth("serviceauth");
+    ProposalId = Proposal("proposal");
+    DecisionId = Decision("decision");
+    DeviceId = Device("device");
+    SyncPlanId = SyncPlan("syncplan");
+    SyncRuleId = SyncRule("syncrule");
+    SyncRunId = SyncRun("syncrun");
+    SyncActionId = SyncAction("syncaction");
+}
+
 #[cfg(test)]
 mod schema {
     use super::{EntityId, Id, IdKind};

@@ -102,7 +102,7 @@ The optional `image.dominant_color` packs hue in degrees above the low byte and 
 
 ## Zone revision
 
-`listener.zones_rev` is the library revision that last set the listener's zones, 0 until one does. Clearing the zones is a set too and leaves no `listener_zone_period` row, so the revision is kept on the listener. `0010_actor_attribution` filled it with the newest `rev` of each listener's periods. `history.setZones` compares it with `expectedRevision` ("Local dates and zone periods" in `docs/internals/history.md`).
+`listener.zones_rev` is the library revision that last set the listener's zones, 0 until one does. Clearing the zones is a set too and leaves no `listener_zone_period` row, so the revision is kept on the listener. `0010_actor_attribution` filled it with the newest `rev` of each listener's periods. `history.setTimeZones` compares it with `expectedRevision` ("Local dates and zone periods" in `docs/internals/history.md`).
 
 ## Ratings and loves
 

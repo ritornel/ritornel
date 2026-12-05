@@ -7,8 +7,7 @@ use std::sync::{Arc, PoisonError, Weak};
 use std::time::Instant;
 
 use ritornel_contract::methods::{
-    self, ArtistsImportPictures, CorrectionsLookup, HistoryRebuild, LibrarySetSettings, Method,
-    RatingsSet, SourcesAdd,
+    self, CurationLookup, HistoryRebuild, LibrarySetRating, LibrarySetSettings, Method, SourcesAdd,
 };
 use ritornel_contract::{
     ErrorCode, Event, Id, LibraryChange, LibraryEvent, ListClosed, ListEvent, ListKind,
@@ -144,7 +143,7 @@ impl Fanout {
 /// Whether a write changed artists' portraits and nothing else: an import
 /// of a picture folder, asked for or on its own.
 fn is_portraits(method: &str) -> bool {
-    method == ArtistsImportPictures::NAME || method == super::watch::REFRESH_PICTURES
+    method == super::watch::IMPORT_PICTURES || method == super::watch::REFRESH_PICTURES
 }
 
 /// Whether a write came from device counter ingestion, which can change both
@@ -173,7 +172,7 @@ fn changes(method: &str) -> Vec<LibraryChange> {
     let evidence = [
         ritornel_engine::SIDECARS_METHOD,
         LibrarySetSettings::NAME,
-        CorrectionsLookup::NAME,
+        CurationLookup::NAME,
         // What is synced to a device is no part of the library shown (except
         // `devices.set` when changing `logClock` re-derives plays; otherwise
         // `change_sync_target` marks the write `nothing_shown`).
@@ -195,7 +194,7 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         || method == methods::DevicesSet::NAME
     {
         vec![LibraryChange::Stats]
-    } else if method == RatingsSet::NAME {
+    } else if method == LibrarySetRating::NAME {
         vec![LibraryChange::Ratings]
     } else {
         LibraryChange::ALL.to_vec()
@@ -445,7 +444,11 @@ impl Core {
         /// cover never write the same file.
         static FETCH: AtomicU64 = AtomicU64::new(0);
 
-        let path = format!("{}/{art}/{size}", ritornel_contract::route::ART);
+        let path = format!(
+            "{}/{}/{size}",
+            ritornel_contract::route::ART,
+            ritornel_contract::ImageId::from(art)
+        );
         let answer = uplink
             .get_media(&path, MAX_COVER_BYTES)
             .await
@@ -616,7 +619,7 @@ mod tests {
         for (method, told_of) in [
             (ritornel_engine::INGEST_METHOD, ("most played", true)),
             (
-                ritornel_contract::methods::RatingsSet::NAME,
+                ritornel_contract::methods::LibrarySetRating::NAME,
                 ("rated", true),
             ),
         ] {
@@ -690,10 +693,8 @@ mod tests {
     fn a_portrait_import_tells_only_artists_views_to_read_again_in_place() {
         let (session, fanout) = watching();
         session.hold_view("artists".to_owned(), view(ListKind::Artists));
-        for method in [
-            ArtistsImportPictures::NAME,
-            crate::dispatch::watch::REFRESH_PICTURES,
-        ] {
+        use crate::dispatch::watch::{IMPORT_PICTURES, REFRESH_PICTURES};
+        for method in [IMPORT_PICTURES, REFRESH_PICTURES] {
             fanout.changed(Committed {
                 revision: 11,
                 catalog_revision: 0,

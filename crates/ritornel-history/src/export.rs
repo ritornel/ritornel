@@ -519,7 +519,7 @@ fn device_log(
     connection: &Connection,
     observation: i64,
     text: &str,
-    periods: &[ritornel_domain::history::ZonePeriod],
+    periods: &[ritornel_domain::history::TimeZonePeriod],
 ) -> Result<Value, Error> {
     let line: LineRecord = serde_json::from_str(text)?;
     let mut statement = connection.prepare_cached(concat!(

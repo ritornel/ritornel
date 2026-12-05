@@ -169,7 +169,7 @@ fn an_import_is_dry_run_applied_and_undone_and_no_dropped_value_is_kept_anywhere
     );
 
     // Applied, the run's four streams are stored in one revision.
-    let run = answer["run"]["runId"].as_str().unwrap().to_owned();
+    let run = answer["run"]["importRunId"].as_str().unwrap().to_owned();
     let before = revision(&data_dir).as_u64().unwrap();
     let out = ok(&data_dir, &["spotify", "apply", &run]);
     assert!(
@@ -193,7 +193,7 @@ fn an_import_is_dry_run_applied_and_undone_and_no_dropped_value_is_kept_anywhere
         &["spotify", "import", archive_path.to_str().unwrap()],
     );
     assert_eq!(again["run"]["report"]["years"][0]["alreadyStored"], 3);
-    let second = again["run"]["runId"].as_str().unwrap().to_owned();
+    let second = again["run"]["importRunId"].as_str().unwrap().to_owned();
     let applied = support::json(&data_dir, &["spotify", "apply", &second]);
     assert_eq!(applied["run"]["applied"]["newStreams"], 0);
     let out = ok(&data_dir, &["spotify", "runs"]);

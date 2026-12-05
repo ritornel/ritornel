@@ -5,11 +5,13 @@
 //! docs/internals/history.md.
 //!
 //! A server built without Last.fm answers each `lastfm.*` call with
-//! `unavailable`; `lastfm.status` says so in `available`.
+//! `unsupported` and the reason `not_built`; `lastfm.status` says so in
+//! `available`.
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, Job, JobState, Receipt, SecretUrl};
+use crate::{CommandId, RecordingId, ServiceAuthId, TrackId};
+use crate::{Job, JobState, Receipt, SecretUrl};
 
 /// The result of `lastfm.status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,7 +123,7 @@ pub struct DeliveryCount {
 #[serde(rename_all = "camelCase")]
 pub struct SignInStarted {
     /// The sign-in, for `lastfm.signInFinish`.
-    pub sign_in: Id,
+    pub service_auth_id: ServiceAuthId,
     /// The address at Last.fm where the listener approves it. It carries
     /// the API key and a one-hour token, as Last.fm's desktop flow has it.
     pub approval_url: SecretUrl,
@@ -133,9 +135,9 @@ pub struct SignInStarted {
 #[serde(rename_all = "camelCase")]
 pub struct SignInFinishParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The sign-in `lastfm.signInStart` began.
-    pub sign_in: Id,
+    pub service_auth_id: ServiceAuthId,
 }
 
 /// The result of `lastfm.signInFinish`.
@@ -159,7 +161,7 @@ pub struct SignInFinished {
 #[serde(rename_all = "camelCase")]
 pub struct KeyParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
 }
 
 /// The result of `lastfm.signOut`.
@@ -180,7 +182,7 @@ pub struct SignedOut {
 #[serde(rename_all = "camelCase")]
 pub struct LastfmSyncParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// Read the whole history again rather than what is new. What is
     /// stored already writes nothing.
     #[serde(default)]
@@ -234,7 +236,7 @@ pub struct SyncSummary {
 #[serde(rename_all = "camelCase")]
 pub struct ScrobblingParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// On, for plays from now on, or off.
     pub on: bool,
 }
@@ -356,7 +358,7 @@ pub struct LastfmReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ZonePeriod {
+pub struct TimeZonePeriod {
     /// The zone, by its IANA name, such as `Europe/London`.
     pub zone: String,
     /// The first day, as `YYYY-MM-DD` in that zone. Left out for every day
@@ -371,29 +373,29 @@ pub struct ZonePeriod {
     pub until: Option<String>,
 }
 
-/// The result of `history.zones`. Where periods overlap, the one that
+/// The result of `history.timeZones`. Where periods overlap, the one that
 /// began last holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ZonePeriods {
+pub struct TimeZonePeriods {
     /// The periods.
-    pub periods: Vec<ZonePeriod>,
-    /// Raised by every `history.setZones` that writes, one that clears them
+    pub periods: Vec<TimeZonePeriod>,
+    /// Raised by every `history.setTimeZones` that writes, one that clears them
     /// too, and 0 until the first: what that call's `expectedRevision` names.
     pub revision: u64,
 }
 
-/// The params of `history.setZones`.
+/// The params of `history.setTimeZones`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct SetZonesParams {
+pub struct SetTimeZonesParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// Every period, in place of what there was.
-    pub periods: Vec<ZonePeriod>,
-    /// The revision of the periods these were decided on, as `history.zones`
+    pub periods: Vec<TimeZonePeriod>,
+    /// The revision of the periods these were decided on, as `history.timeZones`
     /// gave it. If they have changed since, nothing is written and the call
     /// is refused as a `conflict`, with `currentRevision` in its details.
     /// Left out, the periods are replaced whatever they are.
@@ -402,11 +404,11 @@ pub struct SetZonesParams {
     pub expected_revision: Option<u64>,
 }
 
-/// The result of `history.setZones`.
+/// The result of `history.setTimeZones`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ZonesSet {
+pub struct TimeZonesSet {
     /// The receipt.
     #[serde(flatten)]
     pub receipt: Receipt,
@@ -420,7 +422,7 @@ pub struct ZonesSet {
 #[serde(rename_all = "camelCase")]
 pub struct TrackGetParams {
     /// The track.
-    pub track_id: Id,
+    pub track_id: TrackId,
 }
 
 /// A love that reaches a track.
@@ -440,9 +442,9 @@ pub struct TrackLove {
 #[serde(rename_all = "camelCase")]
 pub struct TrackDetail {
     /// The track.
-    pub track_id: Id,
+    pub track_id: TrackId,
     /// Its recording.
-    pub recording_id: Id,
+    pub recording_id: RecordingId,
     /// The title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]

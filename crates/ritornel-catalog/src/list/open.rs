@@ -55,8 +55,8 @@ impl Conditions {
             Ok(())
         };
         match predicate {
-            Predicate::ByArtist { artist_id } => name(*artist_id, false)?,
-            Predicate::WithArtist { artist_id } => name(*artist_id, true)?,
+            Predicate::ByArtist { artist_id } => name((*artist_id).into(), false)?,
+            Predicate::WithArtist { artist_id } => name((*artist_id).into(), true)?,
             Predicate::NoRecord => self.no_record = true,
             Predicate::All { of } => {
                 for each in of {

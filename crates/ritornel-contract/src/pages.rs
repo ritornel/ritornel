@@ -1,14 +1,14 @@
 //! Detail pages for an artist and an album. See "Entities and identifiers"
 //! and "Method summary" in docs/internals/contract.md.
 //!
-//! - `artist.get` takes an [`ArtistGetParams`] and returns an
+//! - `artists.get` takes an [`ArtistGetParams`] and returns an
 //!   [`ArtistPage`]: the artist's row and the colour of their picture.
 //!   Their records are a list, read through a view: `list.open` of
 //!   `albums`, filtered [`Predicate::WithArtist`](crate::Predicate) and
 //!   ordered [`SortKey::Discography`](crate::SortKey), whose sections are
 //!   the shelves; their songs on no record are `list.open` of `songs`,
 //!   filtered by artist and [`Predicate::NoRecord`](crate::Predicate).
-//! - `album.get` takes an [`AlbumGetParams`] and returns an [`AlbumPage`]:
+//! - `albums.get` takes an [`AlbumGetParams`] and returns an [`AlbumPage`]:
 //!   one release with its tracks, in disc and track order, and the other
 //!   versions of its group.
 //!
@@ -16,7 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumRef, AlbumTile, ArtistRow, Id, Quality, Shelf, SongRow};
+use crate::{AlbumRef, AlbumTile, ArtistRow, Quality, Shelf, SongRow};
+use crate::{ArtistId, ReleaseGroupId, ReleaseId};
 
 /// The colour a picture is mostly made of: the hue it has most of,
 /// counting each pixel by how coloured it is, and how strong the colour
@@ -27,23 +28,23 @@ use crate::{AlbumRef, AlbumTile, ArtistRow, Id, Quality, Shelf, SongRow};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ArtColor {
+pub struct DominantColor {
     /// The hue, in degrees from 0 to 359.
     pub hue: u16,
     /// How strong the colour is where it is that hue, from 0 to 100.
     pub saturation: u8,
 }
 
-/// The params of `artist.get`.
+/// The params of `artists.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistGetParams {
     /// The artist.
-    pub artist_id: Id,
+    pub artist_id: ArtistId,
 }
 
-/// The result of `artist.get`: one artist, as the Artists list has them,
+/// The result of `artists.get`: one artist, as the Artists list has them,
 /// and the colour of their picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -54,12 +55,12 @@ pub struct ArtistPage {
     pub artist: ArtistRow,
     /// The colour of that picture. `null` when it has none, or it is close
     /// to grey.
-    pub art_color: Option<ArtColor>,
+    pub art_color: Option<DominantColor>,
     /// The library revision this was read at.
     pub library_revision: u64,
 }
 
-/// The params of `album.get`.
+/// The params of `albums.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -93,8 +94,8 @@ pub enum RecordType {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumVersion {
-    /// The release, for `album.get`.
-    pub release_id: Id,
+    /// The release, for `albums.get`.
+    pub release_id: ReleaseId,
     /// Its title.
     pub title: Option<String>,
     /// The year it came out.
@@ -108,7 +109,7 @@ pub struct AlbumVersion {
     pub shown: bool,
 }
 
-/// The result of `album.get`: one release, with what an album's page
+/// The result of `albums.get`: one release, with what an album's page
 /// shows of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -121,9 +122,9 @@ pub struct AlbumPage {
     #[serde(flatten)]
     pub tile: AlbumTile,
     /// The release shown: for a group, the one the group is set to show.
-    pub release_id: Id,
+    pub release_id: ReleaseId,
     /// The release group it is a version of.
-    pub release_group_id: Id,
+    pub release_group_id: ReleaseGroupId,
     /// What kind of record it is, where that is known.
     pub record_type: Option<RecordType>,
     /// The shelf its artist's discography files it on.
@@ -135,7 +136,7 @@ pub struct AlbumPage {
     pub versions: Vec<AlbumVersion>,
     /// The colour of its cover. `null` when it has none, or it is close to
     /// grey.
-    pub art_color: Option<ArtColor>,
+    pub art_color: Option<DominantColor>,
     /// The library revision this was read at.
     pub library_revision: u64,
 }
@@ -145,51 +146,57 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::Id;
 
     #[test]
     fn an_album_page_is_its_tile_with_its_parts() {
         let id = |byte: u8| Id::from_bytes([byte; 16]);
         let page = AlbumPage {
             tile: AlbumTile {
-                album: AlbumRef::ReleaseGroup { id: id(1) },
+                album: AlbumRef::ReleaseGroup { id: id(1).into() },
                 title: Some("Night".to_owned()),
                 artist_credit: None,
                 year: Some(1997),
                 track_count: 0,
                 duration_ms: 0,
                 version_count: 2,
-                art_id: None,
+                image_id: None,
                 quality: None,
             },
-            release_id: id(2),
-            release_group_id: id(1),
+            release_id: id(2).into(),
+            release_group_id: id(1).into(),
             record_type: None,
             shelf: Shelf::Albums,
             tracks: Vec::new(),
             versions: vec![AlbumVersion {
-                release_id: id(3),
+                release_id: id(3).into(),
                 title: Some("Night (Remastered)".to_owned()),
                 year: Some(2011),
                 track_count: 12,
                 quality: None,
                 shown: false,
             }],
-            art_color: Some(ArtColor {
+            art_color: Some(DominantColor {
                 hue: 212,
                 saturation: 40,
             }),
             library_revision: 9,
         };
         let wire = serde_json::to_value(&page).unwrap();
-        assert_eq!(wire["ref"], json!({ "type": "release_group", "id": id(1) }));
-        assert_eq!(wire["releaseId"], json!(id(2)));
+        assert_eq!(
+            wire["ref"],
+            json!({ "type": "release_group", "id": ReleaseGroupId::from(id(1)) })
+        );
+        assert_eq!(wire["releaseId"], json!(ReleaseId::from(id(2))));
         assert_eq!(wire["recordType"], json!(null));
         assert_eq!(wire["shelf"], "albums");
         assert_eq!(wire["artColor"], json!({ "hue": 212, "saturation": 40 }));
         assert_eq!(wire["versions"][0]["shown"], false);
         assert_eq!(serde_json::from_value::<AlbumPage>(wire).unwrap(), page);
-        let params: AlbumGetParams =
-            serde_json::from_value(json!({ "ref": { "type": "release", "id": id(4) } })).unwrap();
-        assert_eq!(params.album, AlbumRef::Release { id: id(4) });
+        let params: AlbumGetParams = serde_json::from_value(
+            json!({ "ref": { "type": "release", "id": ReleaseId::from(id(4)) } }),
+        )
+        .unwrap();
+        assert_eq!(params.album, AlbumRef::Release { id: id(4).into() });
     }
 }

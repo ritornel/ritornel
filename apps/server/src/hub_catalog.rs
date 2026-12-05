@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
-use ritornel_contract::methods::{LinkCopiesCall, LinkTracksCall, Method};
+use ritornel_contract::methods::{LinkCopiesCall, LinkSnapshotCall, Method};
 use ritornel_contract::{
-    ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkTracks, LinkTracksParams,
+    ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkSnapshot, LinkSnapshotParams,
     MasterPullSample, RpcError, TrackSummary,
 };
 use ritornel_engine::Error;
@@ -24,7 +24,7 @@ use tracing::warn;
 use crate::masters::{CutOff, Master, Masters};
 use crate::uplink::Uplink;
 
-/// The most tracks one `link.tracks` asks for.
+/// The most tracks one `link.snapshot` asks for.
 const TRACKS_PER_CALL: usize = 500;
 
 /// The most uncached track summaries kept in memory for quick local display.
@@ -121,7 +121,7 @@ pub(crate) fn file_name(path: &Path) -> String {
 }
 
 /// Since-boot master-pull and audio-cache statistics kept in memory on a
-/// satellite for `inspect.runtime`.
+/// satellite for `ops.runtime`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PullMetrics {
     pub(crate) last_pull: Option<MasterPullSample>,
@@ -281,7 +281,7 @@ impl HubCache {
         copies.sort_by_key(|copy| {
             state
                 .undecodable
-                .contains(&(copy.source_item_id, copy.revision))
+                .contains(&(copy.source_item_id.into(), copy.revision))
         });
     }
 
@@ -392,7 +392,7 @@ impl HubCache {
             let mut state = self.lock();
             let mut persist = false;
             for summary in summaries {
-                let id = summary.appearance_id;
+                let id = Id::from(summary.track_id);
                 let differs = state.tracks.get(&id) != Some(summary);
                 if differs {
                     state.tracks.insert(id, summary.clone());
@@ -551,7 +551,7 @@ fn kept_path(cache: &Path, copy: &HubCopy) -> PathBuf {
         .filter(char::is_ascii_alphanumeric)
         .take(8)
         .collect();
-    let name = format!("{}-{}", copy.source_item_id, copy.revision);
+    let name = format!("{}-{}", Id::from(copy.source_item_id), copy.revision);
     if extension.is_empty() {
         cache.join(name)
     } else {
@@ -567,9 +567,9 @@ fn kept_facts(kept: &Path, copy: &HubCopy) -> Option<FileFacts> {
 /// A copy of the hub's as the player opens it, kept at `kept`.
 fn fetched(copy: &HubCopy, kept: PathBuf, facts: FileFacts) -> Copy {
     Copy::fetched(
-        copy.source_item_id,
+        copy.source_item_id.into(),
         copy.revision,
-        copy.asset_id,
+        copy.audio_asset_id.into(),
         copy.duration_ms,
         kept,
         facts,
@@ -578,16 +578,16 @@ fn fetched(copy: &HubCopy, kept: PathBuf, facts: FileFacts) -> Copy {
 
 /// A track as the hub showed it.
 fn display(summary: &TrackSummary) -> TrackDisplay {
-    let mut track = TrackDisplay::new(summary.appearance_id);
-    track.recording = summary.recording_id;
-    track.release = summary.release_id;
+    let mut track = TrackDisplay::new(summary.track_id.into());
+    track.recording = summary.recording_id.map(Into::into);
+    track.release = summary.release_id.map(Into::into);
     track.title.clone_from(&summary.title);
     track.artist.clone_from(&summary.artist);
     track.album.clone_from(&summary.album);
     track.disc = summary.disc_number.map(i64::from);
     track.track = summary.track_number.map(i64::from);
     track.duration_ms = summary.duration_ms.and_then(|ms| i64::try_from(ms).ok());
-    track.art = summary.art_id;
+    track.art = summary.image_id.map(Into::into);
     track.rating = summary.rating.map(i64::from);
     track.loved = summary.loved;
     track
@@ -645,14 +645,16 @@ impl HubCatalog {
         Ok(serde_json::from_value(answer)?)
     }
 
-    fn read(&self, params: &LinkTracksParams) -> Result<LinkTracks, Error> {
-        self.call::<LinkTracksCall>(params)
+    fn read(&self, params: &LinkSnapshotParams) -> Result<LinkSnapshot, Error> {
+        self.call::<LinkSnapshotCall>(params)
     }
 
     /// The copies the hub offers of an appearance, best first, distinguishing
     /// a hub that did not answer from a refusal or an empty copy list.
     fn offered(&self, appearance: Id) -> Offered {
-        match self.call::<LinkCopiesCall>(&LinkCopiesParams { appearance }) {
+        match self.call::<LinkCopiesCall>(&LinkCopiesParams {
+            track_id: appearance.into(),
+        }) {
             Ok(copies) => Offered::Answered(copies),
             Err(Error::HubUnreachable(why)) => {
                 warn!(%why, "a track's copies could not be read from the hub");
@@ -819,9 +821,9 @@ impl HubCatalog {
 fn fetching(master: &Master) -> Copy {
     let copy = master.copy();
     Copy::fetching(
-        copy.source_item_id,
+        copy.source_item_id.into(),
         copy.revision,
-        copy.asset_id,
+        copy.audio_asset_id.into(),
         copy.duration_ms,
         master.kept().to_owned(),
         Arc::clone(master.arriving()),
@@ -960,9 +962,9 @@ impl Catalog for HubCatalog {
         let mut shown = Vec::with_capacity(appearances.len());
         let mut to_cache = Vec::new();
         for chunk in appearances.chunks(TRACKS_PER_CALL) {
-            let read = self.read(&LinkTracksParams {
-                appearances: chunk.to_vec(),
-                release: None,
+            let read = self.read(&LinkSnapshotParams {
+                track_ids: chunk.iter().map(|&id| id.into()).collect(),
+                release_id: None,
             })?;
             if read.tracks.len() != chunk.len() {
                 return Err(Error::Playback(
@@ -987,11 +989,11 @@ impl Catalog for HubCatalog {
     }
 
     fn first_listener(&self) -> Result<Option<Id>, Error> {
-        let listener = self.read(&LinkTracksParams::default())?.listener;
+        let listener = self.read(&LinkSnapshotParams::default())?.listener_id;
         if let Some(listener) = listener {
-            self.learn(|index| index.record_listener(listener));
+            self.learn(|index| index.record_listener(listener.into()));
         }
-        Ok(listener)
+        Ok(listener.map(Into::into))
     }
 
     fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, Error> {
@@ -1021,9 +1023,9 @@ impl Catalog for HubCatalog {
     }
 
     fn release_tracks(&self, release: Id) -> Result<Option<Vec<TrackDisplay>>, Error> {
-        let read = self.read(&LinkTracksParams {
-            appearances: Vec::new(),
-            release: Some(release),
+        let read = self.read(&LinkSnapshotParams {
+            track_ids: Vec::new(),
+            release_id: Some(release.into()),
         })?;
         if let Some(tracks) = &read.release {
             self.learn(|index| index.record_tracks(tracks));
@@ -1107,9 +1109,9 @@ mod tests {
 
     fn copy(item: u8, size_bytes: u64) -> HubCopy {
         HubCopy {
-            source_item_id: Id::from_bytes([item; 16]),
+            source_item_id: (Id::from_bytes([item; 16])).into(),
             revision: 1,
-            asset_id: Id::from_bytes([item; 16]),
+            audio_asset_id: (Id::from_bytes([item; 16])).into(),
             duration_ms: 1_000,
             size_bytes,
             extension: "flac".to_owned(),
@@ -1204,7 +1206,7 @@ mod tests {
             index: std::sync::Arc::new(cache),
             masters: std::sync::Arc::default(),
         };
-        local.could_not_play(copies[0].source_item_id, 1);
+        local.could_not_play(copies[0].source_item_id.into(), 1);
         local.index.put_undecodable_last(&mut copies);
         assert_eq!(order(&copies), [2, 3, 1]);
     }
@@ -1269,9 +1271,9 @@ mod tests {
                     cache.record_cached_copy(
                         appearance,
                         HubCopy {
-                            source_item_id: source_item,
+                            source_item_id: source_item.into(),
                             revision: 1,
-                            asset_id: Id::from_bytes([i + 200; 16]),
+                            audio_asset_id: (Id::from_bytes([i + 200; 16])).into(),
                             duration_ms: 1000,
                             size_bytes: 64,
                             extension: "flac".to_owned(),
@@ -1320,7 +1322,7 @@ mod tests {
             Id::from_bytes(bytes)
         };
         let make_summary = |id: Id| TrackSummary {
-            appearance_id: id,
+            track_id: id.into(),
             recording_id: None,
             release_id: None,
             title: Some("Song".to_owned()),
@@ -1329,7 +1331,7 @@ mod tests {
             disc_number: None,
             track_number: None,
             duration_ms: Some(1_000),
-            art_id: None,
+            image_id: None,
             rating: None,
             loved: false,
         };
@@ -1342,9 +1344,9 @@ mod tests {
                 state.copies.insert(
                     id,
                     vec![HubCopy {
-                        source_item_id: make_id(2, i),
+                        source_item_id: (make_id(2, i)).into(),
                         revision: 1,
-                        asset_id: make_id(3, i),
+                        audio_asset_id: (make_id(3, i)).into(),
                         duration_ms: 1_000,
                         size_bytes: 64,
                         extension: "flac".to_owned(),

@@ -159,6 +159,17 @@ impl RpcError {
         Self::numbered(INVALID_REQUEST, ErrorCode::Invalid, message)
     }
 
+    /// The refusal of a call that needs an optional feature this server was
+    /// built without, such as `"Last.fm"`: `unsupported`, never retryable,
+    /// with the reason `not_built`.
+    pub fn not_built(feature: &str) -> Self {
+        Self::new(
+            ErrorCode::Unsupported,
+            format!("this server was built without {feature}"),
+        )
+        .with_detail("reason", "not_built")
+    }
+
     /// Adds one entry to `details`.
     #[must_use]
     pub fn with_detail(mut self, key: &str, value: impl Into<Value>) -> Self {

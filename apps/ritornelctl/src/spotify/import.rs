@@ -9,13 +9,11 @@ use std::fmt::Write as _;
 use std::io::Write;
 
 use ritornel_client::Client;
-use ritornel_client::contract::methods::{
-    ImportsApply, ImportsDryRun, ImportsGet, ImportsList, ImportsStage, ImportsUndo, Method,
-};
+use ritornel_client::contract::methods::{ImportsGet, ImportsList, ImportsRun, ImportsStage};
 use ritornel_client::contract::{
-    AppliedRun, Id, ImportProblem, ImportReport, ImportRun, ImportsGetParams, ImportsJobStarted,
-    ImportsRunParams, ImportsStageParams, Job, JobState, MAX_STREAMS_PER_PIECE, NoParams,
-    SpotifyStream, StreamTier,
+    AppliedRun, ImportAction, ImportProblem, ImportReport, ImportRun, ImportRunId,
+    ImportsGetParams, ImportsRunParams, ImportsStageParams, Job, JobState, MAX_STREAMS_PER_PIECE,
+    NoParams, SpotifyStream, StreamTier,
 };
 use ritornel_client::local;
 use serde_json::json;
@@ -70,8 +68,8 @@ pub(crate) fn import(
         for (at, streams) in pieces.into_iter().enumerate() {
             client
                 .call::<ImportsStage>(&ImportsStageParams {
-                    idempotency_key: ritornel_client::idempotency_key()?,
-                    run_id,
+                    command_id: (ritornel_client::idempotency_key()?).into(),
+                    import_run_id: run_id.into(),
                     piece: u32::try_from(at).unwrap_or(u32::MAX),
                     pieces: count,
                     reader: READER.to_owned(),
@@ -79,9 +77,11 @@ pub(crate) fn import(
                 })
                 .await?;
         }
-        let job = run_job::<ImportsDryRun>(client, run_id).await?;
+        let job = run_job(client, run_id.into(), ImportAction::DryRun).await?;
         let run = client
-            .call::<ImportsGet>(&ImportsGetParams { run_id })
+            .call::<ImportsGet>(&ImportsGetParams {
+                import_run_id: run_id.into(),
+            })
             .await?;
         Ok((job, run))
     })?;
@@ -99,22 +99,24 @@ pub(crate) fn import(
 }
 
 /// Starts a run's job and waits for it to end.
-async fn run_job<M>(client: &mut Client, run_id: Id) -> Result<Job, ritornel_client::Error>
-where
-    M: Method<Params = ImportsRunParams, Result = ImportsJobStarted>,
-{
+async fn run_job(
+    client: &mut Client,
+    import_run_id: ImportRunId,
+    action: ImportAction,
+) -> Result<Job, ritornel_client::Error> {
     let started = client
-        .call::<M>(&ImportsRunParams {
-            idempotency_key: ritornel_client::idempotency_key()?,
-            run_id,
+        .call::<ImportsRun>(&ImportsRunParams {
+            command_id: (ritornel_client::idempotency_key()?).into(),
+            import_run_id,
+            action,
         })
         .await?;
-    crate::jobs::wait(client, started.job.job_id, |_| {}, |_| {}).await
+    crate::jobs::wait(client, started.job.job_id.into(), |_| {}, |_| {}).await
 }
 
-fn run_id(args: &SpotifyRunArgs) -> Result<Id, Error> {
+fn run_id(args: &SpotifyRunArgs) -> Result<ImportRunId, Error> {
     args.run
-        .parse::<Id>()
+        .parse::<ImportRunId>()
         .map_err(|_| Error::Usage("that is not a run's ID"))
 }
 
@@ -126,11 +128,13 @@ pub(crate) fn apply(
 ) -> Result<(), Error> {
     let run_id = run_id(args)?;
     let (job, run, applied) = server::ask_for(&args.server, env, None, async |client| {
-        let job = run_job::<ImportsApply>(client, run_id).await?;
+        let job = run_job(client, run_id, ImportAction::Apply).await?;
         // The staged run, with the report applying worked out, while the
         // hub keeps it; the run as the library holds it in any case.
         let run = client
-            .call::<ImportsGet>(&ImportsGetParams { run_id })
+            .call::<ImportsGet>(&ImportsGetParams {
+                import_run_id: run_id,
+            })
             .await
             .ok();
         let applied = match run.as_ref().and_then(|run| run.applied.clone()) {
@@ -140,7 +144,7 @@ pub(crate) fn apply(
                 .await?
                 .runs
                 .into_iter()
-                .find(|run| run.run_id == run_id),
+                .find(|run| run.import_run_id == run_id),
         };
         Ok((job, run, applied))
     })?;
@@ -155,7 +159,7 @@ pub(crate) fn apply(
                     let _ = writeln!(
                         text,
                         "Applied run {}: {} streams, {} of them new to the library. It is {}.",
-                        applied.run_id,
+                        applied.import_run_id,
                         applied.streams,
                         applied.new_streams,
                         if applied.in_force {
@@ -198,11 +202,14 @@ pub(crate) fn undo(
 ) -> Result<(), Error> {
     let run_id = run_id(args)?;
     let (job, runs) = server::ask_for(&args.server, env, None, async |client| {
-        let job = run_job::<ImportsUndo>(client, run_id).await?;
+        let job = run_job(client, run_id, ImportAction::Undo).await?;
         let runs = client.call::<ImportsList>(&NoParams {}).await?;
         Ok((job, runs))
     })?;
-    let run = runs.runs.into_iter().find(|run| run.run_id == run_id);
+    let run = runs
+        .runs
+        .into_iter()
+        .find(|run| run.import_run_id == run_id);
     server::print(
         &args.server,
         out,
@@ -211,7 +218,7 @@ pub(crate) fn undo(
             (JobState::Succeeded, Some(run)) => format!(
                 "Run {} is out of force. Its {} streams stay stored, and any that a run in \
                  force holds too stay in force.\n",
-                run.run_id, run.streams
+                run.import_run_id, run.streams
             ),
             _ => format!(
                 "The run was not undone: {}.\n",
@@ -232,7 +239,7 @@ fn run_line(run: &AppliedRun) -> String {
     };
     format!(
         "{}  applied {}  {state}  {} streams, {} new  {}\n",
-        run.run_id,
+        run.import_run_id,
         day(run.applied_at),
         run.streams,
         run.new_streams,
@@ -277,7 +284,7 @@ fn rendered(tally: &Tally, run: &ImportRun, job: &Job, samples: bool) -> String 
         text,
         "\nSent {} streams to the hub as run {}, kept there for a day. Nothing was written to \
          the library. To apply it: ritornelctl spotify apply {}",
-        run.streams, run.run_id, run.run_id
+        run.streams, run.import_run_id, run.import_run_id
     );
     let Some(report) = &run.report else {
         let _ = writeln!(

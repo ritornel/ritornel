@@ -95,7 +95,7 @@ pub const LIBRARY_SCHEMA_VERSION: i64 = ritornel_store::LIBRARY_SCHEMA_VERSION;
 pub const SERVER_SCHEMA_VERSION: i64 = ritornel_store::SERVER_SCHEMA_VERSION;
 
 pub use artist_pictures::{
-    KnownPictureFolder, LastPictureImport, PictureFolder, PicturesImported, check_picture_folder,
+    ImageFolder, ImagesImported, KnownPictureFolder, LastPictureImport, check_picture_folder,
 };
 pub use curation_store::is_policy;
 pub use inspect::{
@@ -110,6 +110,7 @@ pub use ritornel_contract::Id;
 pub use ritornel_domain::history::GROUPER_VERSION;
 /// The wall clock in a zone at an instant: what a local date is read with.
 pub use ritornel_domain::history::{LocalTime, known_zone, local_time, start_of_day_ms};
+pub use ritornel_domain::library::Kind as EntityKind;
 pub use ritornel_history::{
     APPLY_METHOD, CorrectionTargets, DELIVERY_METHOD, Dismissal, Doubtful, Due,
     ELIGIBILITY_VERSION, EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History,

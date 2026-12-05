@@ -306,7 +306,7 @@ fn a_last_fm_history_is_imported_through_a_kill_and_a_play_is_scrobbled_once() {
     );
 
     // The loved track shows as loved.
-    let track = play["track"]["appearanceId"].as_str().unwrap();
+    let track = play["track"]["trackId"].as_str().unwrap();
     let shown = ok(&data_dir, &["show", track]);
     assert!(
         shown.contains("Loved             by lastfm:someone"),

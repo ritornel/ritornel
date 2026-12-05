@@ -1,5 +1,5 @@
 //! Durable curation decisions (`curation_decision`) and read-only identity
-//! diagnostics (`identity.dryRun`, `identity.review`).
+//! diagnostics (a policy dry run and `ops.identityReview`).
 //!
 //! Every owner curation input—proposal confirmations, declines, stop-asking
 //! rules, keep-apart rules, metadata edits, recording exclusions, owner-taught
@@ -484,7 +484,7 @@ pub(crate) fn asked_to_undo(connection: &Connection, answers: &[Id]) -> Result<V
 }
 
 /// Values, touched file IDs, and public IDs for the decisions in `all` (used
-/// by `corrections.preview` of an undo).
+/// by `curation.preview` of an undo).
 pub(crate) type UndoPreview = (Vec<(i64, String, u32)>, BTreeSet<i64>, Vec<Id>);
 
 pub(crate) fn undo_preview_items(
@@ -559,7 +559,7 @@ fn chosen_from_cache(cache: &EvidenceCache, confirmation: &Confirmation) -> Resu
     let cached = cache
         .proposals
         .iter()
-        .find(|p| p.id == confirmation.proposal_id)
+        .find(|p| p.id == confirmation.proposal_id.into())
         .ok_or(Error::NotFound("no such proposal"))?;
     let prop = &cached.proposal;
     if prop.fingerprint != confirmation.fingerprint {
@@ -653,8 +653,8 @@ fn chosen_from_cache(cache: &EvidenceCache, confirmation: &Confirmation) -> Resu
     })
 }
 
-/// Filter selecting ledger decisions surfaced by `corrections.answers` and
-/// `corrections.answer`.
+/// Filter selecting ledger decisions surfaced by `curation.answers` and
+/// `curation.answer`.
 const ANSWER_LEDGER_PREDICATE: &str =
     "(d.kind IN ('confirm', 'decline', 'stop_asking', 'keep_apart')
   OR (d.kind = 'withdraw' AND EXISTS (
@@ -701,15 +701,15 @@ fn decode_answer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Answer, serde
             .map(str::to_owned)
     };
     let answer = Answer {
-        answer_id: public_id,
+        decision_id: public_id.into(),
         verb,
         proposal_id: rec.proposal_id.and_then(|s| s.parse().ok()),
         release_group: said("/candidate/releaseGroup").or(rec.candidate),
         kind: rec.proposal_kind,
         release: said("/candidate/release"),
         title: said("/candidate/title"),
-        undoes,
-        undone_by,
+        undoes: undoes.map(Into::into),
+        undone_by: undone_by.map(Into::into),
         files: u32::try_from(files).unwrap_or(u32::MAX),
         answered_at_ms,
     };
@@ -1187,7 +1187,7 @@ impl Catalog {
         Ok(self.finish_curation_write(written))
     }
 
-    /// `corrections.decline`: not this candidate for a proposal's files, or
+    /// A decline: not this candidate for a proposal's files, or
     /// ask no more about them, in one write.
     pub fn decline<F>(
         &self,
@@ -1209,7 +1209,7 @@ impl Catalog {
         let cached = cache
             .proposals
             .iter()
-            .find(|p| p.id == params.proposal_id)
+            .find(|p| p.id == params.proposal_id.into())
             .ok_or(Error::NotFound("no such proposal"))?;
         let prop = &cached.proposal;
         if prop.fingerprint != params.fingerprint {
@@ -1289,12 +1289,12 @@ impl Catalog {
             let (_, id) = insert_decision(write, decision_kind, &request, &record, None)?;
             write.mark_curation_only();
             write.changes_nothing_shown();
-            Ok(finish(write.rev(), vec![(id, proposal_id)], false))
+            Ok(finish(write.rev(), vec![(id, proposal_id.into())], false))
         })?;
         Ok(written)
     }
 
-    /// `corrections.keepApart`: the files on two releases now are never on one
+    /// A keep-apart: the files on two releases now are never on one
     /// release or in one release group.
     pub fn keep_apart<F>(
         &self,
@@ -1397,7 +1397,7 @@ impl Catalog {
         Ok(self.finish_curation_write(written))
     }
 
-    /// `corrections.answers`: one page of the answer ledger, newest first.
+    /// `curation.answers`: one page of the answer ledger, newest first.
     pub fn answers(&self, params: AnswersParams) -> Result<AnswerList, Error> {
         self.read_snapshot(move |connection| {
             let revision = revision(connection)?;
@@ -1431,7 +1431,7 @@ impl Catalog {
                 .collect::<Result<_, _>>()?;
             let next = if listed.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
                 listed.pop();
-                listed.last().map(|(answer, _)| answer.answer_id)
+                listed.last().map(|(answer, _)| answer.decision_id)
             } else {
                 None
             };
@@ -1443,7 +1443,7 @@ impl Catalog {
         })
     }
 
-    /// `corrections.answer`: one answer, with what it rested on and said.
+    /// `curation.answer`: one answer, with what it rested on and said.
     pub fn answer(&self, id: Id) -> Result<AnswerGot, Error> {
         self.read_snapshot(move |connection| {
             let revision = revision(connection)?;
@@ -1610,7 +1610,7 @@ impl Catalog {
 }
 
 // ---------------------------------------------------------------------------
-// Read-only identity diagnostics: `identity.dryRun` and `identity.review`
+// Read-only identity diagnostics: a policy dry run and `ops.identityReview`
 // ---------------------------------------------------------------------------
 
 struct DiagnosticRows {
@@ -1884,7 +1884,7 @@ impl<'a> Lookup<'a> {
             file,
             distance,
             penalties: penalties.map(wire_penalties),
-            recording_id: recording.and_then(|row| self.recording_id(row)),
+            recording_id: (recording.and_then(|row| self.recording_id(row))).map(Into::into),
         }))
     }
 
@@ -1900,11 +1900,11 @@ impl<'a> Lookup<'a> {
         let release = self.release_now(item);
         let shown = release.and_then(|row| self.rows.releases.get(&row));
         Ok(Some(Binding {
-            recording_id: self.recording_id(current.recording),
+            recording_id: self.recording_id(current.recording).map(Into::into),
             method: Some(current.method.as_str().to_owned()),
             score: decision.map(|d| d.score),
             needs_review: current.needs_review,
-            release_id: shown.map(|(id, _)| *id),
+            release_id: (shown.map(|(id, _)| *id)).map(Into::into),
             release_title: shown.and_then(|(_, title)| title.clone()),
             disc: item.facts.disc.and_then(diag_unsigned),
             nearest,
@@ -1994,7 +1994,7 @@ fn after_binding(
     };
     Ok(Some(Binding {
         recording_id: match recording {
-            Ref::Row(row) => lookup.recording_id(row),
+            Ref::Row(row) => lookup.recording_id(row).map(Into::into),
             Ref::New(_) => None,
         },
         method: decision
@@ -2008,7 +2008,7 @@ fn after_binding(
             Some(decision) => decision.needs_review,
             None => item.current.is_some_and(|c| c.needs_review),
         },
-        release_id,
+        release_id: release_id.map(Into::into),
         release_title,
         disc: disc.and_then(diag_unsigned),
         nearest,
@@ -2191,7 +2191,7 @@ fn review_list(lookup: &Lookup<'_>) -> Result<ReviewList, Error> {
 }
 
 impl Catalog {
-    /// `identity.dryRun`: resolves the library again by the policy scans use,
+    /// A policy dry run: resolves the library again by the policy scans use,
     /// or by the policy and overrides `params` names, without writing.
     pub fn dry_run(&self, params: &DryRunParams) -> Result<DryRun, Error> {
         let (library, shown, rows) = self.read(read_diagnostic)?;
@@ -2208,7 +2208,7 @@ impl Catalog {
         )
     }
 
-    /// `identity.review`: every binding in force marked for review, grouped by
+    /// `ops.identityReview`: every binding in force marked for review, grouped by
     /// cause.
     pub fn review(&self) -> Result<ReviewList, Error> {
         let (library, shown, rows) = self.read(read_diagnostic)?;

@@ -5,9 +5,9 @@
 use std::io::Write;
 
 use ritornel_client::Client;
-use ritornel_client::contract::methods::{InspectRuntime, LinkStatusCall, ServerStatus};
+use ritornel_client::contract::methods::{LinkStatusCall, OpsRuntime, ServerStatus};
 use ritornel_client::contract::{
-    Id, InspectRuntimeParams, NoParams, RuntimeCounter, RuntimeSnapshot, StorageStatus,
+    Id, NoParams, OpsRuntimeParams, RuntimeCounter, RuntimeSnapshot, ServerId, StorageStatus,
 };
 use ritornel_client::local;
 
@@ -34,7 +34,7 @@ fn match_server(
     }
 }
 
-/// Resolves `--on <name|id>` for diagnostic commands: a UUID is passed straight
+/// Resolves `--on <name|id>` for diagnostic commands: an ID is passed straight
 /// through to the server (which routes to that satellite or answers locally for
 /// its own ID); otherwise the name is resolved against `server.status` and
 /// `link.status`.
@@ -45,17 +45,17 @@ pub(crate) async fn resolve_server(
     let Some(name) = on else {
         return Ok(Ok(None));
     };
-    if let Ok(id) = name.parse::<Id>() {
-        return Ok(Ok(Some(id)));
+    if let Ok(id) = name.parse::<ServerId>() {
+        return Ok(Ok(Some(id.into())));
     }
     let local = client.call::<ServerStatus>(&NoParams {}).await?;
     let link = client.call::<LinkStatusCall>(&NoParams {}).await?;
     let mut candidates = Vec::with_capacity(1 + link.satellites.len());
-    candidates.push((local.server_id, local.name, true));
+    candidates.push((local.server_id.into(), local.name, true));
     for sat in link.satellites {
-        candidates.push((sat.server_id, sat.name, sat.reachable));
+        candidates.push((sat.server_id.into(), sat.name, sat.reachable));
     }
-    Ok(match_server(local.server_id, &candidates, name))
+    Ok(match_server(local.server_id.into(), &candidates, name))
 }
 
 pub(crate) fn inspect(
@@ -81,7 +81,9 @@ fn runtime(
             Err(error) => return Ok(Err(error)),
         };
         let snap = client
-            .call::<InspectRuntime>(&InspectRuntimeParams { server_id })
+            .call::<OpsRuntime>(&OpsRuntimeParams {
+                server_id: server_id.map(Into::into),
+            })
             .await?;
         Ok(Ok(snap))
     })??;
@@ -267,7 +269,7 @@ mod tests {
     #[test]
     fn renders_runtime_snapshot_with_storage_audio_and_link_sections() {
         let snap = RuntimeSnapshot {
-            server_id: Id::from_bytes([0x11; 16]),
+            server_id: (Id::from_bytes([0x11; 16])).into(),
             name: "living-room".to_owned(),
             role: ServerRole::Satellite,
             started_at_ms: 1_763_744_462_000,
@@ -360,7 +362,7 @@ mod tests {
     #[test]
     fn runtime_renderer_escapes_untrusted_control_and_bidi_characters() {
         let snap = RuntimeSnapshot {
-            server_id: Id::from_bytes([0x22; 16]),
+            server_id: (Id::from_bytes([0x22; 16])).into(),
             name: "desk\x1b[31m\nfake".to_owned(),
             role: ServerRole::Hub,
             started_at_ms: 1_763_744_462_000,

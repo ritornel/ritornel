@@ -478,7 +478,7 @@ const REPLY: &str = include_str!("../../../fixtures/musicbrainz/disc-tin-weather
 
 fn keep(rig: &mut Rig, byte: u8, replies: Vec<crate::KeptReply>) {
     let request = crate::WriteRequest {
-        method: "corrections.lookup",
+        method: "curation.lookup",
         command: Some(crate::Command {
             // Apart from the rig's own commands.
             id: crate::Id::from_bytes([0xe0 + byte; 16]),
@@ -599,7 +599,7 @@ fn a_reply_is_kept_once_and_a_different_one_after_it() {
     }
     // And only a reply that reads as one about its disc is kept at all.
     let request = crate::WriteRequest {
-        method: "corrections.lookup",
+        method: "curation.lookup",
         command: None,
         client: None,
     };

@@ -1,8 +1,8 @@
-//! `ratings.set`: the listener's stars for a recording. See "Ratings and
+//! `library.setRating`: the listener's stars for a recording. See "Ratings and
 //! loves" in docs/internals/schema.md.
 
-use ritornel_contract::methods::{Method, RatingsSet};
-use ritornel_contract::{ErrorCode, RatingSet, RatingSetParams, Receipt, ReceiptStatus, RpcError};
+use ritornel_contract::methods::{LibrarySetRating, Method};
+use ritornel_contract::{ErrorCode, RatingSet, RatingSetParams, Receipt, RpcError};
 use ritornel_engine::{Command, WriteRequest};
 
 use super::playback::refused;
@@ -16,12 +16,12 @@ impl Core {
         session: &Session,
         params: &RatingSetParams,
     ) -> Result<RatingSet, RpcError> {
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let request = WriteRequest {
-            method: RatingsSet::NAME,
+            method: LibrarySetRating::NAME,
             command: Some(Command {
-                id: key,
-                fingerprint: fingerprint::<RatingsSet>(params)?,
+                id: key.into(),
+                fingerprint: fingerprint::<LibrarySetRating>(params)?,
             }),
             client: session.client(),
         };
@@ -31,16 +31,12 @@ impl Core {
                 .history()
                 .set_rating(
                     request,
-                    params.recording_id,
+                    params.recording_id.into(),
                     rating,
                     move |rev, recording| {
                         let set = RatingSet {
-                            receipt: Receipt {
-                                command_id: key,
-                                status: ReceiptStatus::Done,
-                                revision: Some(revision(rev)),
-                            },
-                            recording_id: recording,
+                            receipt: Receipt::done(key, Some(revision(rev))),
+                            recording_id: recording.into(),
                             rating,
                         };
                         // These few fields always write.
@@ -58,7 +54,7 @@ impl Core {
                 ErrorCode::Internal,
                 format!(
                     "the stored result of {} could not be read: {error}",
-                    RatingsSet::NAME
+                    LibrarySetRating::NAME
                 ),
             )
         })

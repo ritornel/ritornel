@@ -212,14 +212,14 @@ async fn a_call_waits_as_long_as_its_caller_does_and_the_connection_goes_on() {
     let long = Duration::from_secs(300);
     let (slow, quick, ()) = within("answered", async {
         tokio::join!(
-            client.call_raw("corrections.lookup", json!({})),
+            client.call_raw("curation.lookup", json!({})),
             async {
                 let quick = client.call_raw("players.list", json!({})).await;
                 assert!(begun.elapsed() < long);
                 quick
             },
             async {
-                let slow = server.asked("corrections.lookup").await;
+                let slow = server.asked("curation.lookup").await;
                 let quick = server.asked("players.list").await;
                 server.answer(&quick, json!({ "for": "players" })).await;
                 server.wait_while_answering_pings(long).await;

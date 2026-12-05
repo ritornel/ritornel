@@ -28,9 +28,9 @@ impl Held {
     }
 
     pub(crate) fn take_server(&mut self, server: ServerInfo) {
-        let newest = self.servers.get(&server.server_id);
+        let newest = self.servers.get(&server.server_id.into());
         if newest.is_none_or(|held| server.revision >= held.revision) {
-            self.servers.insert(server.server_id, server);
+            self.servers.insert(server.server_id.into(), server);
         }
     }
 
@@ -54,7 +54,7 @@ pub(crate) fn playing(revision: u64, status: PlaybackStatus) -> PlaybackState {
     PlaybackState {
         revision,
         status,
-        entry_id: Some(id(0xe1)),
+        entry_id: Some(id(0xe1).into()),
         index: Some(0),
         track: None,
         copy: None,
@@ -79,7 +79,7 @@ pub(crate) fn playing(revision: u64, status: PlaybackStatus) -> PlaybackState {
 /// The event that says it.
 pub(crate) fn played(revision: u64, status: PlaybackStatus) -> Event {
     Event::Playback(Box::new(PlaybackEvent {
-        player: None,
+        player_id: None,
         state: playing(revision, status),
     }))
 }
@@ -87,7 +87,7 @@ pub(crate) fn played(revision: u64, status: PlaybackStatus) -> Event {
 /// An invented server.
 pub(crate) fn desk(revision: u64, reachable: bool) -> ServerInfo {
     ServerInfo {
-        server_id: id(0x11),
+        server_id: id(0x11).into(),
         name: "desk".to_owned(),
         role: ServerRole::Hub,
         is_this_server: false,

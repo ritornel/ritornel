@@ -8,8 +8,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use ritornel_contract::{
-    SyncDeviceDetail, SyncDeviceMusicGroupRow, SyncDeviceMusicRow, SyncDeviceMusicTrackRow,
-    SyncDevicePendingChange,
+    DeviceDetail, DeviceMusicGroupRow, DeviceMusicRow, DeviceMusicTrackRow, DevicePendingChange,
 };
 
 use super::changes::{group_button, group_noun, group_sub, group_title};
@@ -24,7 +23,7 @@ impl DevicesPage {
     pub(super) fn on_device_view(
         &mut self,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> Div {
@@ -68,7 +67,7 @@ impl DevicesPage {
         &mut self,
         mut view: Div,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         cx: &Context<Self>,
     ) -> Div {
         if let Some(problem) = &open.music.problem {
@@ -89,14 +88,14 @@ impl DevicesPage {
         let mut list = div().flex().flex_col();
         for row in &music.rows {
             match row {
-                SyncDeviceMusicRow::Group(group) => {
+                DeviceMusicRow::Group(group) => {
                     let expanded = open.music.expanded.contains(&group.group_id);
                     list = list.child(self.music_group(open, detail, group, expanded, cx));
                     if expanded {
                         list = list.children(tracks(music, group));
                     }
                 }
-                SyncDeviceMusicRow::Track(track) => {
+                DeviceMusicRow::Track(track) => {
                     let about = track
                         .pending
                         .as_ref()
@@ -106,7 +105,7 @@ impl DevicesPage {
                         .flatten()
                         .collect();
                     let row = Row::new(title(track))
-                        .lead(self.thumbs.cover(track.art_id))
+                        .lead(self.thumbs.cover(track.image_id.map(Into::into)))
                         .sub((!sub.is_empty()).then(|| sub.join(" · ")))
                         .about(about.unwrap_or_default())
                         .size(words::size(track.bytes));
@@ -129,8 +128,8 @@ impl DevicesPage {
     fn music_group(
         &mut self,
         open: &Open,
-        detail: &SyncDeviceDetail,
-        group: &SyncDeviceMusicGroupRow,
+        detail: &DeviceDetail,
+        group: &DeviceMusicGroupRow,
         expanded: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -149,7 +148,7 @@ impl DevicesPage {
         let id = group.group_id.clone();
         let label = title.clone();
         let row = Row::new(title)
-            .lead(self.thumbs.of_group(by, group.art_id))
+            .lead(self.thumbs.of_group(by, group.image_id.map(Into::into)))
             .sub(Some(sub))
             .about(about.unwrap_or_default())
             .size(words::size(group.bytes));
@@ -217,7 +216,7 @@ impl DevicesPage {
 }
 
 /// A row with the pill of what a sync would still do to it.
-fn pending(row: Row, pending: Option<&SyncDevicePendingChange>) -> Row {
+fn pending(row: Row, pending: Option<&DevicePendingChange>) -> Row {
     match pending {
         Some(pending) => {
             let (pill, tone) = rows::kind_pill(pending.kind, pending.reason);
@@ -227,12 +226,12 @@ fn pending(row: Row, pending: Option<&SyncDevicePendingChange>) -> Row {
     }
 }
 
-fn title(track: &SyncDeviceMusicTrackRow) -> String {
+fn title(track: &DeviceMusicTrackRow) -> String {
     track.title.clone().unwrap_or_else(|| "Untitled".to_owned())
 }
 
 /// The tracks of an open group, each under its group's title.
-fn tracks(music: &Music, group: &SyncDeviceMusicGroupRow) -> Vec<Div> {
+fn tracks(music: &Music, group: &DeviceMusicGroupRow) -> Vec<Div> {
     let Some(tracks) = music.groups.get(&group.group_id) else {
         return Vec::new();
     };

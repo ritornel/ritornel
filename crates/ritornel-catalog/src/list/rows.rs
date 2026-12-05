@@ -71,7 +71,7 @@ fn credits(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, Credit>
         keys,
         |row| {
             if let Some(credit) = credits.get_mut(&row.get::<_, i64>(0)?) {
-                credit.artist_ids.push(id(row.get(1)?));
+                credit.artist_ids.push((id(row.get(1)?)).into());
             }
             Ok(())
         },
@@ -235,12 +235,12 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 })
             };
             Ok(Row::Artist(ArtistRow {
-                artist_id: *artist_id,
+                artist_id: (*artist_id).into(),
                 name: name.clone(),
                 sort_name: sort_name.clone(),
                 album_count,
                 track_count,
-                art_id: portrait.or_else(cover),
+                image_id: portrait.or_else(cover).map(Into::into),
                 portrait: portrait.is_some(),
             }))
         })
@@ -427,13 +427,21 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 let Some((release_id, group)) = release_rows.get(&-key) else {
                     return Ok(gone());
                 };
-                (AlbumRef::Release { id: *release_id }, release.year, *group)
+                (
+                    AlbumRef::Release {
+                        id: (*release_id).into(),
+                    },
+                    release.year,
+                    *group,
+                )
             } else {
                 let Some((group_id, _, first_year)) = group_rows.get(key) else {
                     return Ok(gone());
                 };
                 (
-                    AlbumRef::ReleaseGroup { id: *group_id },
+                    AlbumRef::ReleaseGroup {
+                        id: (*group_id).into(),
+                    },
                     first_year.or(release.year),
                     *key,
                 )
@@ -451,7 +459,7 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 version_count: versions
                     .get(&group)
                     .map_or(1, |live| live.len().max(1) as u64),
-                art_id: release.art,
+                image_id: release.art.map(Into::into),
                 quality: qualities.get(release_key).cloned(),
             }))
         })
@@ -630,7 +638,7 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut copies: HashMap<i64, Vec<TrackCopy>> = HashMap::new();
     for_each_formats(connection, &live, |appearance, server, role, format| {
         copies.entry(appearance).or_default().push(TrackCopy {
-            server,
+            server_id: server.into(),
             role,
             format,
         });
@@ -645,9 +653,9 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 plays.get(&song.recording).copied().unwrap_or((0, None));
             let said = said.get(&song.recording).copied().unwrap_or_default();
             Ok(Row::Song(SongRow {
-                appearance_id: song.public_id,
-                recording_id: song.recording_id,
-                release_id: song.release_id,
+                track_id: song.public_id.into(),
+                recording_id: song.recording_id.into(),
+                release_id: song.release_id.map(Into::into),
                 title: song.title.clone(),
                 artist_credit: song.credit.and_then(|credit| credits.get(&credit).cloned()),
                 album_title: song.album_title.clone(),

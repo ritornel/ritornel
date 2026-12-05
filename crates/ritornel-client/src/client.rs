@@ -518,7 +518,7 @@ impl Client {
     /// returns every topic the session then has.
     pub async fn subscribe(&self, topics: &[Topic]) -> Result<Subscriptions, Error> {
         self.call::<EventsSubscribe>(&TopicsParams {
-            player: None,
+            player_id: None,
             topics: topics.to_vec(),
         })
         .await
@@ -533,7 +533,7 @@ impl Client {
         topics: &[Topic],
     ) -> Result<Subscriptions, Error> {
         self.call::<EventsSubscribe>(&TopicsParams {
-            player: Some(player),
+            player_id: Some(player.into()),
             topics: topics.to_vec(),
         })
         .await
@@ -544,7 +544,7 @@ impl Client {
     /// the response.
     pub async fn unsubscribe(&self, topics: &[Topic]) -> Result<Subscriptions, Error> {
         self.call::<EventsUnsubscribe>(&TopicsParams {
-            player: None,
+            player_id: None,
             topics: topics.to_vec(),
         })
         .await
@@ -558,7 +558,7 @@ impl Client {
         topics: &[Topic],
     ) -> Result<Subscriptions, Error> {
         self.call::<EventsUnsubscribe>(&TopicsParams {
-            player: Some(player),
+            player_id: Some(player.into()),
             topics: topics.to_vec(),
         })
         .await
@@ -892,6 +892,7 @@ async fn read_out(mut read: Pin<&mut impl Future<Output = ReadEnd>>) -> Option<R
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
+    use ritornel_contract::ServerId;
     use ritornel_contract::methods::{JobsList, LibraryStats, ServerStatus, ServersList};
     use ritornel_contract::{ClientKind, ErrorCode, Id, NoParams, RpcError};
     use serde_json::json;
@@ -958,7 +959,7 @@ mod tests {
         json!({ "jsonrpc": "2.0", "method": "event", "params": {
             "topic": "servers",
             "server": {
-                "serverId": Id::from_bytes([0x11; 16]),
+                "serverId": ServerId::from(Id::from_bytes([0x11; 16])),
                 "name": "desk",
                 "role": "unassigned",
                 "isThisServer": true,
@@ -1000,7 +1001,7 @@ mod tests {
             })
         );
         let descriptor = json!({
-            "serverId": "11111111-1111-1111-1111-111111111111",
+            "serverId": "server_11111111111111111111111111111111",
             "name": "desk",
             "role": "hub",
             "contractVersion": version,
@@ -1042,7 +1043,7 @@ mod tests {
             .send(result(
                 id,
                 json!({
-                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "serverId": "server_11111111111111111111111111111111",
                     "name": "desk",
                     "role": "hub",
                     "contractVersion": version + 1,
@@ -1076,7 +1077,7 @@ mod tests {
             .send(result(
                 id,
                 json!({
-                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "serverId": "server_11111111111111111111111111111111",
                     "name": "desk",
                     "role": "hub",
                     "contractVersion": version + 2,
@@ -1120,7 +1121,7 @@ mod tests {
             .send(result(
                 id,
                 json!({
-                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "serverId": "server_11111111111111111111111111111111",
                     "name": "sat",
                     "role": "satellite",
                     "contractVersion": version,
@@ -1131,14 +1132,14 @@ mod tests {
                     "hubPermissions": ["library:read"],
                     "hubContractVersion": version,
                     "hubMinContractVersion": floor,
-                    "hubCapabilities": ["corrections.lookup"],
+                    "hubCapabilities": ["curation.lookup"],
                 }),
             ))
             .await
             .unwrap();
         let mut client = hello_call.await.unwrap();
         assert!(client.can::<LibraryStats>());
-        assert!(client.can_feature(Capability::CorrectionsLookup));
+        assert!(client.can_feature(Capability::CurationLookup));
         assert!(client.can_feature(Capability::Playback));
 
         // An event for a different server does not disturb this descriptor.
@@ -1150,7 +1151,7 @@ mod tests {
                     "params": {
                         "topic": "servers",
                         "server": {
-                            "serverId": "22222222-2222-2222-2222-222222222222",
+                            "serverId": "server_22222222222222222222222222222222",
                             "name": "other",
                             "role": "hub",
                             "isThisServer": false,
@@ -1168,7 +1169,7 @@ mod tests {
             Some(Ok(Event::Servers(_)))
         ));
         assert!(client.can::<LibraryStats>());
-        assert!(client.can_feature(Capability::CorrectionsLookup));
+        assert!(client.can_feature(Capability::CurationLookup));
 
         // Hub goes away: forwarded calls and features flip false without a new hello.
         to_client
@@ -1179,7 +1180,7 @@ mod tests {
                     "params": {
                         "topic": "servers",
                         "server": {
-                            "serverId": "11111111-1111-1111-1111-111111111111",
+                            "serverId": "server_11111111111111111111111111111111",
                             "name": "sat",
                             "role": "satellite",
                             "isThisServer": true,
@@ -1198,7 +1199,7 @@ mod tests {
             Some(Ok(Event::Servers(_)))
         ));
         assert!(!client.can::<LibraryStats>());
-        assert!(!client.can_feature(Capability::CorrectionsLookup));
+        assert!(!client.can_feature(Capability::CurationLookup));
         assert!(client.can_feature(Capability::Playback));
 
         // Hub returns with updated capabilities; open client picks them up live.
@@ -1210,7 +1211,7 @@ mod tests {
                     "params": {
                         "topic": "servers",
                         "server": {
-                            "serverId": "11111111-1111-1111-1111-111111111111",
+                            "serverId": "server_11111111111111111111111111111111",
                             "name": "sat-renamed",
                             "role": "satellite",
                             "isThisServer": true,
@@ -1221,7 +1222,7 @@ mod tests {
                         "hubPermissions": ["library:read"],
                         "hubContractVersion": version,
                         "hubMinContractVersion": floor,
-                        "hubCapabilities": ["corrections.lookup", "devices"],
+                        "hubCapabilities": ["curation.lookup", "devices"],
                     },
                 })
                 .to_string(),
@@ -1234,7 +1235,7 @@ mod tests {
         ));
         assert_eq!(client.descriptor().unwrap().server.name, "sat-renamed");
         assert!(client.can::<LibraryStats>());
-        assert!(client.can_feature(Capability::CorrectionsLookup));
+        assert!(client.can_feature(Capability::CurationLookup));
         assert!(client.can_feature(Capability::Devices));
     }
 
@@ -1266,7 +1267,7 @@ mod tests {
             .send(result(
                 id,
                 json!({
-                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "serverId": "server_11111111111111111111111111111111",
                     "name": "sat",
                     "role": "satellite",
                     "revision": 1,
@@ -1291,7 +1292,7 @@ mod tests {
                     "params": {
                         "topic": "servers",
                         "server": {
-                            "serverId": "11111111-1111-1111-1111-111111111111",
+                            "serverId": "server_11111111111111111111111111111111",
                             "name": "sat",
                             "role": "satellite",
                             "isThisServer": true,
@@ -1331,7 +1332,7 @@ mod tests {
                     "topics": ["servers"],
                     "server": {
                         "server": {
-                            "serverId": "11111111-1111-1111-1111-111111111111",
+                            "serverId": "server_11111111111111111111111111111111",
                             "name": "sat",
                             "role": "satellite",
                             "isThisServer": true,
@@ -1362,7 +1363,7 @@ mod tests {
             .send(result(
                 id2,
                 json!({
-                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "serverId": "server_11111111111111111111111111111111",
                     "name": "sat-stale",
                     "role": "satellite",
                     "revision": 2,
@@ -2163,14 +2164,14 @@ mod tests {
                 assert_eq!(sub_req.method, EventsSubscribe::NAME);
                 let sub_params: TopicsParams =
                     serde_json::from_value(sub_req.params.unwrap()).unwrap();
-                assert_eq!(sub_params.player, Some(player));
+                assert_eq!(sub_params.player_id, Some(player.into()));
                 assert_eq!(sub_params.topics, vec![Topic::Playback, Topic::Queue]);
                 to_client
                     .send(
                         Frame::Response(Response {
                             id: Some(sub_req.id),
                             outcome: Ok(serde_json::to_value(Subscriptions {
-                                player: Some(player),
+                                player_id: Some(player.into()),
                                 topics: vec![Topic::Playback, Topic::Queue],
                                 server: None,
                             })
@@ -2188,14 +2189,14 @@ mod tests {
                 assert_eq!(unsub_req.method, EventsUnsubscribe::NAME);
                 let unsub_params: TopicsParams =
                     serde_json::from_value(unsub_req.params.unwrap()).unwrap();
-                assert_eq!(unsub_params.player, Some(player));
+                assert_eq!(unsub_params.player_id, Some(player.into()));
                 assert_eq!(unsub_params.topics, vec![Topic::Queue]);
                 to_client
                     .send(
                         Frame::Response(Response {
                             id: Some(unsub_req.id),
                             outcome: Ok(serde_json::to_value(Subscriptions {
-                                player: Some(player),
+                                player_id: Some(player.into()),
                                 topics: vec![Topic::Playback],
                                 server: None,
                             })
@@ -2211,14 +2212,14 @@ mod tests {
                 .subscribe_player(player, &[Topic::Playback, Topic::Queue])
                 .await
                 .unwrap();
-            assert_eq!(subscribed.player, Some(player));
+            assert_eq!(subscribed.player_id, Some(player.into()));
             assert_eq!(subscribed.topics, vec![Topic::Playback, Topic::Queue]);
 
             let remaining = client
                 .unsubscribe_player(player, &[Topic::Queue])
                 .await
                 .unwrap();
-            assert_eq!(remaining.player, Some(player));
+            assert_eq!(remaining.player_id, Some(player.into()));
             assert_eq!(remaining.topics, vec![Topic::Playback]);
 
             server.await.unwrap();

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
-use ritornel_client::contract::{DeviceKind, Platform, PlayedVia, SpotifyStream, is_track_uri};
+use ritornel_client::contract::{HardwareKind, Platform, PlayedVia, SpotifyStream, is_track_uri};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -331,14 +331,14 @@ fn instant(ts: &str) -> Option<i64> {
 /// operating system, the hardware the sound came out of, and how it played
 /// it. Each is left out where the text does not say. Only these words are
 /// kept, and the text is read only for them.
-pub(crate) type Words = (Option<Platform>, Option<DeviceKind>, Option<PlayedVia>);
+pub(crate) type Words = (Option<Platform>, Option<HardwareKind>, Option<PlayedVia>);
 
 /// The words for a platform's text. Spotify's text names the system first
 /// and the device after it, or, for a Spotify Connect device, `Partner`
 /// and its maker and model. A device's own name never decides a word: the
 /// system, a model of the maker's or a kind the maker names does.
 pub(crate) fn device_words(text: &str) -> Words {
-    use DeviceKind::{Car, Computer, Phone, Tablet, Watch};
+    use HardwareKind::{Car, Computer, Phone, Tablet, Watch};
     use Platform::{Android, Ios, Linux, Mac, Windows};
     let text = text.trim().to_ascii_lowercase();
     let app = Some(PlayedVia::App);
@@ -406,7 +406,7 @@ pub(crate) fn device_words(text: &str) -> Words {
 /// and dongles are cast to; a receiver or a network speaker with no app is a
 /// Connect receiver.
 fn partner(text: &str) -> Words {
-    use DeviceKind::{Car, Console, Group, Speaker, Tv};
+    use HardwareKind::{Car, Console, Group, Speaker, Tv};
     use PlayedVia::{App, Cast, Connect};
     let mut words = text.split_whitespace();
     let _partner = words.next();
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn a_platform_is_kept_as_words_for_its_system_its_device_and_how_it_played() {
-        use DeviceKind::{Car, Computer, Console, Group, Phone, Speaker, Tablet, Tv, Watch};
+        use HardwareKind::{Car, Computer, Console, Group, Phone, Speaker, Tablet, Tv, Watch};
         use Platform::{Android, Ios, Linux, Mac, Other, Windows};
         use PlayedVia::{App, Cast, Connect, Web};
         for (text, words) in [

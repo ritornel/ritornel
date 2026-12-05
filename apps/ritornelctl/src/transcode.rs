@@ -2,9 +2,10 @@
 use crate::cli::{Error, ServerArgs};
 use crate::server;
 use clap::Subcommand;
-use ritornel_client::contract::methods::{JobsGet, ServerStatus, TranscodePrune, TranscodeStart};
+use ritornel_client::contract::methods::{JobsGet, ServerStatus, TranscodeRun};
 use ritornel_client::contract::{
-    Id, JobGetParams, JobState, NoParams, TranscodeOutcome, TranscodeParams, TranscodePruneParams,
+    JobGetParams, JobState, NoParams, TrackId, TranscodeOutcome, TranscodeParams,
+    TranscodePruneParams, TranscodeRunParams,
 };
 use ritornel_client::local;
 use std::io::Write;
@@ -22,9 +23,9 @@ pub(crate) enum TranscodeCommand {
         /// Encoding profile to use.
         #[arg(long, value_name = "profile")]
         profile: String,
-        /// Track appearance IDs to encode.
+        /// IDs of the tracks to encode.
         #[arg(required = true, value_name = "id")]
-        appearances: Vec<Id>,
+        tracks: Vec<TrackId>,
         #[command(flatten)]
         server: ServerArgs,
     },
@@ -72,28 +73,25 @@ pub(crate) fn run(
         TranscodeCommand::Run {
             server,
             profile,
-            appearances,
+            tracks,
         } => (
             server,
             Some(TranscodeParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 profile,
-                appearances,
+                track_ids: tracks,
             }),
         ),
     };
     let detail = server::ask_for(&args, env, None, async |client| {
-        let started = match request {
-            Some(params) => client.call::<TranscodeStart>(&params).await?,
-            None => {
-                client
-                    .call::<TranscodePrune>(&TranscodePruneParams {
-                        idempotency_key: ritornel_client::idempotency_key()?,
-                    })
-                    .await?
-            }
+        let params = match request {
+            Some(params) => TranscodeRunParams::Encode(params),
+            None => TranscodeRunParams::Prune(TranscodePruneParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
+            }),
         };
-        crate::jobs::wait(client, started.job.job_id, |_| {}, |_| {}).await?;
+        let started = client.call::<TranscodeRun>(&params).await?;
+        crate::jobs::wait(client, started.job.job_id.into(), |_| {}, |_| {}).await?;
         client
             .call::<JobsGet>(&JobGetParams {
                 job_id: started.job.job_id,
@@ -115,7 +113,7 @@ pub(crate) fn run(
                 TranscodeOutcome::Blocked { reason } => format!("blocked: {}", reason.as_str()),
                 TranscodeOutcome::Failed { reason } => format!("failed: {reason}"),
             };
-            text.push_str(&format!("{}  {outcome}\n", item.appearance_id));
+            text.push_str(&format!("{}  {outcome}\n", item.track_id));
         }
         text
     })?;

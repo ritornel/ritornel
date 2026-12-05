@@ -163,9 +163,9 @@ mod tests {
 
     fn hub(answers: bool, since_ms: i64) -> HubStatus {
         HubStatus {
-            server_id: ritornel_contract::Id::from_bytes([1; 16]),
+            server_id: (ritornel_contract::Id::from_bytes([1; 16])).into(),
             name: "Studio Mac".to_owned(),
-            library_id: ritornel_contract::Id::from_bytes([2; 16]),
+            library_id: (ritornel_contract::Id::from_bytes([2; 16])).into(),
             epoch: 1,
             routes: Vec::new(),
             linked_at_ms: 0,

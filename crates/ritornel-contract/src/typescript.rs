@@ -67,7 +67,7 @@ pub(super) const CAPABILITIES: &[(&str, &str)] = &[
     ("playback", capability::PLAYBACK),
     ("players", capability::PLAYERS),
     ("devices", capability::DEVICES),
-    ("correctionsLookup", capability::CORRECTIONS_LOOKUP),
+    ("curationLookup", capability::CURATION_LOOKUP),
     ("lastfm", capability::LASTFM),
 ];
 
@@ -562,8 +562,8 @@ fn the_wire_digest_follows_the_text_and_not_the_version() {
     assert_eq!(wire_digest(&text), wire_digest(&other));
     // A field given a comment is put on a line of its own.
     let commented = text.replace(
-        "export type Dismissed = { record: RecordStatus,",
-        "export type Dismissed = {\n/**\n * The record.\n */\nrecord: RecordStatus,",
+        "export type Dismissed = { record: HealthReport,",
+        "export type Dismissed = {\n/**\n * The record.\n */\nrecord: HealthReport,",
     );
     assert_ne!(text, commented);
     assert_eq!(wire_digest(&text), wire_digest(&commented));
@@ -580,7 +580,7 @@ fn every_integer_is_a_number() {
         "serverSchema: number",
         "librarySchema?: number",
         "revision: number",
-        "revision?: number",
+        "libraryRevision?: number",
     ] {
         assert!(text.contains(field), "{field}");
     }
@@ -589,7 +589,7 @@ fn every_integer_is_a_number() {
 #[test]
 fn an_id_is_a_string_and_a_field_left_out_is_optional_and_never_null() {
     let text = generate();
-    assert!(text.contains("  serverId: string,\n"));
+    assert!(text.contains("  serverId: `server_${string}`,\n"));
     assert!(text.contains("  dataBytes?: number,\n"));
 }
 
@@ -613,7 +613,9 @@ fn the_maps_follow_the_method_table_and_the_topics() {
         "  \"link.invite\": {{ kind: \"session\", needs: [\"access:manage\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: true, requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
     )));
     assert!(text.contains(&format!(
-        "  \"link.tracks\": {{ kind: \"query\", needs: [\"library:read\"], linkOnly: true, linkAccess: \"satellite_to_hub\", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
+        "  \"link.snapshot\": {{ kind: \"query\", needs: [\"library:read\"], linkOnly: true, \
+         linkAccess: \"satellite_to_hub\", playerRouted: false, requiresHub: false, \
+         requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
     )));
     assert!(text.contains(&format!(
         "  \"link.handoff\": {{ kind: \"session\", needs: [\"playback:control\"], linkOnly: true, linkAccess: \"hub_to_satellite\", playerRouted: false, requiresHub: false, requiresCapability: \"playback\", onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"

@@ -10,8 +10,7 @@ use gpui::{
     Rgba, Styled, div, px, relative,
 };
 use ritornel_contract::{
-    SyncDeviceDetail, SyncDeviceFigures, SyncDeviceRoom, SyncDeviceRun, SyncDeviceRunState,
-    SyncDeviceStepName,
+    DeviceDetail, DeviceFigures, DeviceRoom, SyncRun, SyncRunState, SyncStepName,
 };
 
 use super::words::{self, size};
@@ -31,19 +30,19 @@ pub(crate) struct Stretches {
 }
 
 /// The limit of a folder, where it is one its disk is larger than.
-fn limit(room: &SyncDeviceRoom) -> Option<u64> {
+fn limit(room: &DeviceRoom) -> Option<u64> {
     room.limit_bytes
         .filter(|limit| *limit < room.capacity_bytes)
 }
 
 /// What the bar is as long as: a folder's limit, where it has one, and
 /// otherwise the device's size.
-fn whole(room: &SyncDeviceRoom) -> u64 {
+fn whole(room: &DeviceRoom) -> u64 {
     limit(room).unwrap_or(room.capacity_bytes)
 }
 
 /// What a sync leaves on a device, and what of it is new.
-fn kept_and_adding(room: &SyncDeviceRoom) -> (u64, u64) {
+fn kept_and_adding(room: &DeviceRoom) -> (u64, u64) {
     let after = room.after.map_or(room.now.managed_bytes, |after| {
         // What does not fit is not there after it.
         after.managed_bytes
@@ -55,7 +54,7 @@ fn kept_and_adding(room: &SyncDeviceRoom) -> (u64, u64) {
 /// What is neither Ritornel's nor free: the files that are not its own, and
 /// whatever else is on the disk. A folder's limit is on Ritornel's own
 /// files, so the rest of its disk is not in it.
-fn left_alone(room: &SyncDeviceRoom) -> u64 {
+fn left_alone(room: &DeviceRoom) -> u64 {
     if limit(room).is_some() {
         return 0;
     }
@@ -65,7 +64,7 @@ fn left_alone(room: &SyncDeviceRoom) -> u64 {
         .max(room.now.unmanaged_bytes)
 }
 
-pub(crate) fn stretches(room: &SyncDeviceRoom) -> Stretches {
+pub(crate) fn stretches(room: &DeviceRoom) -> Stretches {
     let whole = whole(room);
     if whole == 0 {
         return Stretches {
@@ -101,7 +100,7 @@ pub(crate) fn stretches(room: &SyncDeviceRoom) -> Stretches {
 
 /// What is left after a sync, and whether a folder's limit is what keeps it
 /// from being more: free on the device, or what is left of the limit.
-pub(crate) fn left_after(detail: &SyncDeviceDetail, free_after: u64) -> (u64, bool) {
+pub(crate) fn left_after(detail: &DeviceDetail, free_after: u64) -> (u64, bool) {
     let of_limit = detail.room.as_ref().and_then(|room| {
         let held = room.after.unwrap_or(room.now).managed_bytes;
         Some(limit(room)?.saturating_sub(held))
@@ -114,7 +113,7 @@ pub(crate) fn left_after(detail: &SyncDeviceDetail, free_after: u64) -> (u64, bo
 
 /// What the bar says under it: each stretch that is drawn on the bar, and its
 /// size, plus any overflow beyond what fits.
-pub(crate) fn legend(room: &SyncDeviceRoom) -> Vec<(&'static str, String, Rgba)> {
+pub(crate) fn legend(room: &DeviceRoom) -> Vec<(&'static str, String, Rgba)> {
     let (kept, adding) = kept_and_adding(room);
     let mut said = Vec::new();
     if kept > 0 {
@@ -137,9 +136,9 @@ pub(crate) fn legend(room: &SyncDeviceRoom) -> Vec<(&'static str, String, Rgba)>
 /// plan it is what a sync would leave, and of a folder with a limit, what is
 /// left of the limit where that is less than the disk has.
 pub(crate) fn free(
-    detail: &SyncDeviceDetail,
-    room: &SyncDeviceRoom,
-    figures: Option<&SyncDeviceFigures>,
+    detail: &DeviceDetail,
+    room: &DeviceRoom,
+    figures: Option<&DeviceFigures>,
 ) -> (String, String) {
     let free = figures.map_or(room.now.free_bytes, |figures| figures.free_after_bytes);
     let (left, limited) = left_after(detail, free);
@@ -187,9 +186,9 @@ fn line(left: Div, right: Div) -> Div {
 
 /// The bar and what it says.
 pub(crate) fn bar(
-    detail: &SyncDeviceDetail,
-    room: &SyncDeviceRoom,
-    figures: Option<&SyncDeviceFigures>,
+    detail: &DeviceDetail,
+    room: &DeviceRoom,
+    figures: Option<&DeviceFigures>,
 ) -> Div {
     let Stretches {
         kept,
@@ -286,7 +285,7 @@ pub(crate) fn bar(
 
 /// How far a run's copy has come, as a share of its bytes, or of its actions
 /// on a zero-byte run (removals or in-place retags).
-pub(crate) fn share(run: &SyncDeviceRun) -> f32 {
+pub(crate) fn share(run: &SyncRun) -> f32 {
     let (done, total) = words::run_progress(run);
     if total == 0 {
         0.
@@ -302,10 +301,10 @@ const BREATH: Duration = Duration::from_millis(1600);
 /// fills as the copy goes, and at a step with no measure of its own
 /// breathes whole. Under it, on the one line, what is being done and how
 /// far it has come, each in its own place so that neither moves the other.
-pub(crate) fn progress(run: &SyncDeviceRun) -> Div {
+pub(crate) fn progress(run: &SyncRun) -> Div {
     let step = words::step(run);
-    let copying = step == Some(SyncDeviceStepName::Copy);
-    let stopping = run.state == SyncDeviceRunState::Stopping;
+    let copying = step == Some(SyncStepName::Copy);
+    let stopping = run.state == SyncRunState::Stopping;
     let fill = div()
         .debug_selector(|| "run-bar".into())
         .h_full()
@@ -378,27 +377,27 @@ pub(crate) fn progress(run: &SyncDeviceRun) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_contract::{SyncDeviceBasis, SyncDeviceSpace};
+    use ritornel_contract::{DeviceBasis, DeviceSpace};
 
     use super::*;
 
-    fn space(managed: u64, unmanaged: u64, free: u64) -> SyncDeviceSpace {
-        SyncDeviceSpace {
+    fn space(managed: u64, unmanaged: u64, free: u64) -> DeviceSpace {
+        DeviceSpace {
             managed_bytes: managed,
             unmanaged_bytes: unmanaged,
             free_bytes: free,
         }
     }
 
-    fn room(now: SyncDeviceSpace, after: Option<SyncDeviceSpace>) -> SyncDeviceRoom {
-        SyncDeviceRoom {
+    fn room(now: DeviceSpace, after: Option<DeviceSpace>) -> DeviceRoom {
+        DeviceRoom {
             capacity_bytes: 1_000,
             limit_bytes: None,
             reserve_bytes: 100,
             now,
             after,
             over_bytes: None,
-            basis: SyncDeviceBasis::Live,
+            basis: DeviceBasis::Live,
         }
     }
 
@@ -478,7 +477,7 @@ mod tests {
             stretches(&room(space(100, 0, 500), None))
         );
 
-        let none = SyncDeviceRoom {
+        let none = DeviceRoom {
             capacity_bytes: 0,
             ..room(space(0, 0, 0), None)
         };

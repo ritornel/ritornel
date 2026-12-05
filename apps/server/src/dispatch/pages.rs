@@ -1,4 +1,4 @@
-//! `artist.get` and `album.get`: the reads of an artist's page and an
+//! `artists.get` and `albums.get`: the reads of an artist's page and an
 //! album's that are one entity each. Their lists are views. See
 //! `ritornel_contract`'s `pages` module. And `library.search`, which holds
 //! no view either.
@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ritornel_contract::{
-    AlbumGetParams, AlbumPage, ArtColor, ArtistGetParams, ArtistPage, ErrorCode, Id,
+    AlbumGetParams, AlbumPage, ArtistGetParams, ArtistPage, DominantColor, ErrorCode, Id,
     MAX_SEARCH_RESULTS, RpcError, SearchParams, SearchResults,
 };
 use ritornel_engine::LibraryStore;
@@ -36,7 +36,7 @@ impl Core {
         stores: &Stores,
         library: &Arc<LibraryStore>,
         art: Option<Id>,
-    ) -> Option<ArtColor> {
+    ) -> Option<DominantColor> {
         let art = art?;
         if let Ok(Some(color)) = library.image_color(art) {
             return Some(color);
@@ -65,10 +65,10 @@ impl Core {
     ) -> Result<ArtistPage, RpcError> {
         Self::library(stores, |library| {
             let (artist, revision) = library
-                .artist_row(params.artist_id)
+                .artist_row(params.artist_id.into())
                 .map_err(failed)?
                 .ok_or_else(|| not_found("artist"))?;
-            let art_color = self.art_color(stores, library, artist.art_id);
+            let art_color = self.art_color(stores, library, artist.image_id.map(Into::into));
             Ok(ArtistPage {
                 artist,
                 art_color,
@@ -111,7 +111,7 @@ impl Core {
                 .album_page(params.album)
                 .map_err(failed)?
                 .ok_or_else(|| not_found("album"))?;
-            page.art_color = self.art_color(stores, library, page.tile.art_id);
+            page.art_color = self.art_color(stores, library, page.tile.image_id.map(Into::into));
             Ok(page)
         })
     }

@@ -214,7 +214,7 @@ fn library_create_makes_the_running_server_a_hub_and_a_second_one_is_refused() {
     let [("Library ID", library_id), ("Library revision", "1")] = created[..] else {
         panic!("{created:?}");
     };
-    assert_eq!(library_id.len(), 36, "{library_id}");
+    assert_eq!(library_id.len(), "library_".len() + 32, "{library_id}");
 
     // Creating the library wakes the watcher. Wait for it to report that
     // it is on before checking how status prints the new hub.
@@ -295,9 +295,12 @@ fn library_create_prints_its_receipt_as_json_when_asked() {
     let json: Value = serde_json::from_str(&printed.stdout).unwrap();
     let mut fields: Vec<_> = json.as_object().unwrap().keys().collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["commandId", "libraryId", "revision", "status"]);
     assert_eq!(
-        (&json["status"], &json["revision"]),
+        fields,
+        ["commandId", "libraryId", "libraryRevision", "status"]
+    );
+    assert_eq!(
+        (&json["status"], &json["libraryRevision"]),
         (&"done".into(), &1.into())
     );
     let stopped = server.end("TERM");

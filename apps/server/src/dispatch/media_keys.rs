@@ -65,30 +65,35 @@ impl Core {
     }
 
     fn press(&self, key: Key, player: Option<Id>) -> Result<(), RpcError> {
-        let state = self.ask::<PlaybackGet>(player, &PlaybackGetParams { player })?;
+        let state = self.ask::<PlaybackGet>(
+            player,
+            &PlaybackGetParams {
+                player_id: player.map(Into::into),
+            },
+        )?;
         if self.is_stopping() {
             return Ok(());
         }
         let idempotency_key = ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
             .map_err(super::playback::refused)?;
         let command = PlaybackCommandParams {
-            player,
-            idempotency_key,
+            player_id: player.map(Into::into),
+            command_id: idempotency_key.into(),
         };
         // Buffering is about to play, so the toggle pauses it.
         let playing = matches!(
             state.status,
             PlaybackStatus::Playing | PlaybackStatus::Buffering
         );
-        match (key, state.entry_id) {
+        match (key, state.entry_id.map(Id::from)) {
             (Key::Toggle, _) if playing => self.ask::<PlaybackPause>(player, &command),
             (Key::Toggle | Key::Play, _) => self.ask::<PlaybackResume>(player, &command),
             (Key::Pause, _) => self.ask::<PlaybackPause>(player, &command),
             (Key::Volume(volume), _) => self.ask::<PlaybackSet>(
                 player,
                 &PlaybackSetParams {
-                    player,
-                    idempotency_key,
+                    player_id: player.map(Into::into),
+                    command_id: idempotency_key.into(),
                     volume: Some(volume),
                     muted: Some(false),
                     shuffle: None,
@@ -99,9 +104,9 @@ impl Core {
             | (Key::Next | Key::Previous, Some(from_entry_id)) => self.ask::<PlaybackSkip>(
                 player,
                 &PlaybackSkipParams {
-                    player,
-                    idempotency_key,
-                    from_entry_id,
+                    player_id: player.map(Into::into),
+                    command_id: idempotency_key.into(),
+                    from_entry_id: from_entry_id.into(),
                     direction: if key == Key::Previous {
                         SkipDirection::Previous
                     } else {
@@ -119,9 +124,9 @@ impl Core {
             ) => self.ask::<PlaybackSeek>(
                 player,
                 &PlaybackSeekParams {
-                    player,
-                    idempotency_key,
-                    entry_id,
+                    player_id: player.map(Into::into),
+                    command_id: idempotency_key.into(),
+                    entry_id: entry_id.into(),
                     position_ms,
                 },
             ),

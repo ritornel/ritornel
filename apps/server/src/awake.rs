@@ -208,7 +208,12 @@ mod tests {
         ] {
             assert!(!is_activity(kept), "{kept}");
         }
-        for used in ["list.open", "link.copies", "link.listen", "servers.list"] {
+        for used in [
+            "list.open",
+            "link.copies",
+            "link.observation",
+            "servers.list",
+        ] {
             assert!(is_activity(used), "{used}");
         }
     }

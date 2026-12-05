@@ -2,26 +2,27 @@
 //! test process, each on a data directory of its own and a port the system
 //! picks, joined over loopback as two machines are over their network.
 
+use ritornel_contract::{ArtistId, CommandId, PlayerId, RecordingId, ServerId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    LibraryCreate, LibraryStats, LinkInvite, LinkListen, LinkManage, LinkPing, LinkStatusCall,
-    ListClose, ListOpen, ListWindowCall, PlaybackGet, PlaybackPause, PlaybackPlay, QueueWindow,
-    RatingsSet, ScanStart, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
-    SourcesAdd,
+    LibraryCreate, LibraryScan, LibrarySetRating, LibraryStats, LinkInvite, LinkManage,
+    LinkObservation, LinkPing, LinkStatusCall, ListClose, ListOpen, ListWindowCall, PlaybackGet,
+    PlaybackPause, PlaybackPlay, QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus,
+    ServersList, SourcesAdd,
 };
 use ritornel_client::contract::{
-    Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, InviteLink,
-    LibraryCreateParams, LinkInviteParams, LinkListenParams, LinkManageParams, LinkPingParams,
-    LinkRequest, LinkStatus, ListKind, ListOpenParams, ListWindowParams, ListenTaken,
-    MIN_CONTRACT_VERSION, NoParams, Permission, PermissionSet, PlaySource, PlaybackCommandParams,
+    Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, ImageId, InviteLink,
+    LibraryCreateParams, LinkInviteParams, LinkManageParams, LinkObservationParams, LinkPingParams,
+    LinkRequest, LinkStatus, ListKind, ListOpenParams, ListWindowParams, MIN_CONTRACT_VERSION,
+    NoParams, ObservationTaken, Permission, PermissionSet, PlaySource, PlaybackCommandParams,
     PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, Query, QueueOrder,
     QueueWindowParams, RatingSetParams, Row, ScanStartParams, SecretString, SecretUrl, ServerRole,
-    SetBy, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, ViewParams, Window,
-    capability, hex, link_request_proof, route,
+    SetBy, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, TrackId, ViewParams,
+    Window, capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -111,7 +112,7 @@ async fn scan(scratch: &Scratch, hub: &mut Client) {
 async fn scan_folder(hub: &mut Client, folder: &Path) {
     let source = hub
         .call::<SourcesAdd>(&SourcesAddParams {
-            idempotency_key: key(),
+            command_id: key().into(),
             name: "music".to_owned(),
             path: folder.to_str().unwrap().to_owned(),
         })
@@ -120,8 +121,8 @@ async fn scan_folder(hub: &mut Client, folder: &Path) {
         .source;
     hub.subscribe(&[Topic::Jobs]).await.unwrap();
     let job = hub
-        .call::<ScanStart>(&ScanStartParams {
-            idempotency_key: key(),
+        .call::<LibraryScan>(&ScanStartParams {
+            command_id: key().into(),
             source_id: source.source_id,
         })
         .await
@@ -210,7 +211,7 @@ fn request_with_versions(
     let signer = ritornel_engine::Signer::from_seed([seed; 32]);
     LinkRequest {
         secret: SecretString::new(hex::encode(&invite.secret)),
-        server_id,
+        server_id: server_id.into(),
         name: "invented".to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
@@ -283,7 +284,7 @@ async fn invite_with_role(hub: &Server, client: &Client, role: Option<TokenRole>
 /// answering for the few seconds a satellite gives it.
 async fn join(client: &Client, link: &str) -> Result<LinkStatus, ritornel_client::Error> {
     let params = LinkManageParams::Join {
-        idempotency_key: key(),
+        command_id: key().into(),
         link: SecretUrl::new(link.to_owned()),
     };
     loop {
@@ -302,7 +303,7 @@ async fn two(scratch: &Scratch) -> (Server, Client, Server, Client) {
     let hub_client = client(scratch, "hub", &hub).await;
     hub_client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: ritornel_client::idempotency_key().unwrap(),
+            command_id: ritornel_client::idempotency_key().unwrap().into(),
         })
         .await
         .unwrap();
@@ -327,7 +328,7 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
         let joined = join(&desk_client, &link).await.unwrap();
         assert_eq!(joined.role, ServerRole::Satellite);
         let held = joined.hub.clone().unwrap();
-        assert_eq!(held.server_id, hub.server_id());
+        assert_eq!(held.server_id, hub.server_id().into());
         assert_eq!(held.routes, vec![hub.endpoint().to_string()]);
         let library = hub_client
             .call::<ServerStatus>(&NoParams {})
@@ -375,7 +376,7 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
                 .iter()
                 .map(|satellite| satellite.server_id)
                 .collect::<Vec<_>>(),
-            vec![desk.server_id()]
+            vec![desk.server_id().into()]
         );
 
         // Joining again needs an invite that works, and one that does not
@@ -401,7 +402,7 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
             .await
             .unwrap();
         assert_eq!(status.role, ServerRole::Satellite);
-        assert_eq!(status.hub.unwrap().server_id, hub.server_id());
+        assert_eq!(status.hub.unwrap().server_id, hub.server_id().into());
     })
     .await;
 }
@@ -461,7 +462,7 @@ async fn a_route_may_be_a_name_resolved_at_each_dial_and_a_name_for_another_serv
         // each tested exactly on its own; here the join through them is.
         let status = join(&desk_client, &named.to_string()).await.unwrap();
         let hub_status = status.hub.unwrap();
-        assert_eq!(hub_status.server_id, hub.server_id());
+        assert_eq!(hub_status.server_id, hub.server_id().into());
         assert_eq!(hub_status.routes, named.routes);
         let stats = desk_client
             .call::<LibraryStats>(&NoParams {})
@@ -521,7 +522,7 @@ async fn an_invite_works_once_and_only_for_the_hub_it_names() {
         // A join read on its way cannot be sent again as another server:
         // the proof names the server it is for.
         let mut taken = request(&parsed, other.server_id(), 1);
-        taken.server_id = ritornel_client::contract::Id::from_bytes([3; 16]);
+        taken.server_id = (ritornel_client::contract::Id::from_bytes([3; 16])).into();
         assert_eq!(post(&hub, &taken).await.0, 400);
 
         // A join is never taken over plain HTTP. Its secret has travelled
@@ -689,7 +690,7 @@ async fn only_a_hub_listening_beyond_loopback_invites_and_only_an_empty_server_j
         let other_client = client(&scratch, "other", &other).await;
         other_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: ritornel_client::idempotency_key().unwrap(),
+                command_id: ritornel_client::idempotency_key().unwrap().into(),
             })
             .await
             .unwrap();
@@ -754,8 +755,7 @@ async fn a_satellite_opens_a_socket_at_its_hub_with_its_link_session_and_no_tick
             "sources.add",
             "server.backup",
             "history.export",
-            "transcode.start",
-            "transcode.prune",
+            "transcode.run",
         ] {
             let refused = linked
                 .call_raw(method, serde_json::json!({}))
@@ -897,21 +897,21 @@ async fn an_embedded_client_reads_album_art_through_its_satellite_and_keeps_it_o
             .rows
             .iter()
             .find_map(|row| match row {
-                Row::Album(album) => album.art_id,
+                Row::Album(album) => album.image_id,
                 _ => None,
             })
             .unwrap();
-        let jpeg = satellite.cover(art, 128).await.unwrap();
+        let jpeg = satellite.cover(art.into(), 128).await.unwrap();
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
-        assert_eq!(jpeg, hub.cover(art, 128).await.unwrap());
+        assert_eq!(jpeg, hub.cover(art.into(), 128).await.unwrap());
         hub.stop().await.unwrap();
-        assert_eq!(satellite.cover(art, 128).await.unwrap(), jpeg);
+        assert_eq!(satellite.cover(art.into(), 128).await.unwrap(), jpeg);
         assert_eq!(
-            satellite.cover(art, 100).await,
+            satellite.cover(art.into(), 100).await,
             Err(ritornel_server::NoCover::NotFound)
         );
         assert_eq!(
-            satellite.cover(art, 96).await,
+            satellite.cover(art.into(), 96).await,
             Err(ritornel_server::NoCover::Unavailable)
         );
     })
@@ -935,13 +935,13 @@ async fn a_satellites_clients_reach_what_its_link_forwards() {
             ("sources.list", json!({})),
             ("jobs.list", json!({})),
             ("history.recent", json!({})),
-            ("history.zones", json!({})),
+            ("history.timeZones", json!({})),
             ("imports.list", json!({})),
             ("library.settings", json!({})),
-            ("corrections.summary", json!({})),
-            ("corrections.list", json!({})),
-            ("inspect.conflicts", json!({})),
-            ("library.revisions", json!({})),
+            ("curation.list", json!({})),
+            ("curation.list", json!({})),
+            ("ops.conflicts", json!({})),
+            ("ops.revisions", json!({})),
         ] {
             desk_client
                 .call_raw(method, params)
@@ -973,8 +973,8 @@ async fn the_hubs_library_events_reach_a_satellites_client() {
         };
         // A change made at the hub, by any client.
         hub_client
-            .call::<RatingsSet>(&RatingSetParams {
-                idempotency_key: key(),
+            .call::<LibrarySetRating>(&RatingSetParams {
+                command_id: key().into(),
                 recording_id: song.recording_id,
                 rating: Some(80),
             })
@@ -994,7 +994,7 @@ async fn what_names_the_hubs_folders_is_done_on_the_hub() {
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, _hub_client, _desk, desk_client) = linked(&scratch).await;
-        for method in ["transcode.start", "transcode.prune", "devices.addFolder"] {
+        for method in ["transcode.run", "devices.addFolder"] {
             assert_eq!(
                 code(
                     &desk_client
@@ -1007,7 +1007,7 @@ async fn what_names_the_hubs_folders_is_done_on_the_hub() {
         }
         let refused = desk_client
             .call::<SourcesAdd>(&SourcesAddParams {
-                idempotency_key: key(),
+                command_id: key().into(),
                 name: "music".to_owned(),
                 path: "/music".to_owned(),
             })
@@ -1137,7 +1137,7 @@ async fn linked_player_of(
     let mut hub_client = client(scratch, "hub", &hub).await;
     hub_client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -1156,8 +1156,8 @@ async fn play_to_the_end(client: &mut Client, source: PlaySource) {
     client.subscribe(&[Topic::Playback]).await.unwrap();
     let play = client
         .call::<PlaybackPlay>(&PlaybackPlayParams {
-            player: None,
-            idempotency_key: key(),
+            player_id: None,
+            command_id: key().into(),
             source,
             start: None,
             context: None,
@@ -1180,7 +1180,7 @@ async fn play_to_the_end(client: &mut Client, source: PlaySource) {
     // Stopped with every attempted entry failed is not the end of a play.
     let queue = client
         .call::<QueueWindow>(&QueueWindowParams {
-            player: None,
+            player_id: None,
             offset: 0,
             limit: None,
             order: Some(QueueOrder::Play),
@@ -1222,17 +1222,17 @@ async fn a_satellite_keeps_no_more_of_the_hubs_music_than_its_cache_size() {
             .rows
             .iter()
             .filter_map(|row| match row {
-                Row::Song(song) => Some(song.appearance_id),
+                Row::Song(song) => Some(song.track_id),
                 _ => None,
             })
             .collect();
         assert!(ids.len() >= 3, "{ids:?}");
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids }).await;
+        play_to_the_end(&mut desk_client, PlaySource::Tracks { track_ids: ids }).await;
         // Each played, and only the last is kept, and the one before it if
         // that still played as the last was pulled.
         let window = desk_client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -1276,7 +1276,7 @@ async fn a_satellite_answers_and_stops_while_a_slow_pull_is_under_way() {
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -1294,9 +1294,11 @@ async fn a_satellite_answers_and_stops_while_a_slow_pull_is_under_way() {
         tokio::time::timeout(
             quick,
             desk_client.call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
-                source: PlaySource::Tracks { ids },
+                player_id: None,
+                command_id: key().into(),
+                source: PlaySource::Tracks {
+                    track_ids: ids.into_iter().collect::<Vec<_>>(),
+                },
                 start: None,
                 context: None,
                 shuffle: None,
@@ -1316,8 +1318,8 @@ async fn a_satellite_answers_and_stops_while_a_slow_pull_is_under_way() {
         tokio::time::timeout(
             quick,
             desk_client.call::<PlaybackPause>(&PlaybackCommandParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
             }),
         )
         .await
@@ -1359,14 +1361,16 @@ fn partial(scratch: &Scratch) -> Vec<PathBuf> {
 
 /// Waits until a satellite keeps the masters of these tracks, as its index
 /// says: a track begins before its master is whole.
-async fn kept_masters(scratch: &Scratch, ids: &[ritornel_client::contract::Id]) {
+async fn kept_masters(scratch: &Scratch, ids: &[ritornel_client::contract::TrackId]) {
     let index = scratch.data_dir("desk").join("cache/audio-index.json");
     loop {
         let copies = std::fs::read(&index)
             .ok()
             .and_then(|index| serde_json::from_slice::<serde_json::Value>(&index).ok())
             .map_or(serde_json::Value::Null, |index| index["copies"].clone());
-        if ids.iter().all(|id| copies[id.to_string()].is_array()) {
+        // The index keys each track by its bare UUID.
+        let bare = |id: &ritornel_client::contract::TrackId| Id::from(*id).to_string();
+        if ids.iter().all(|id| copies[bare(id)].is_array()) {
             return;
         }
         // sleep: between looks; the test's WAIT bounds them.
@@ -1398,7 +1402,7 @@ async fn a_satellites_stop_ends_its_pull_and_leaves_nothing_behind() {
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -1411,9 +1415,11 @@ async fn a_satellites_stop_ends_its_pull_and_leaves_nothing_behind() {
         let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
-                source: PlaySource::Tracks { ids },
+                player_id: None,
+                command_id: key().into(),
+                source: PlaySource::Tracks {
+                    track_ids: ids.into_iter().collect::<Vec<_>>(),
+                },
                 start: None,
                 context: None,
                 shuffle: None,
@@ -1463,7 +1469,10 @@ async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song
         std::fs::copy(fixtures.join(next), music.join(next)).unwrap();
         let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.call::<LibraryCreate>(&LibraryCreateParams { idempotency_key: key() }).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams { command_id: key().into() })
+            .await
+            .unwrap();
         scan_folder(&mut hub_client, &music).await;
         let desk = start_playing_with(&scratch, "desk", 100, None).await;
         let mut client = client(&scratch, "desk", &desk).await;
@@ -1477,17 +1486,17 @@ async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song
                 .iter()
                 .find_map(|row| match row {
                     Row::Song(song) if song.title.as_deref() == Some(title) => {
-                        Some(song.appearance_id)
+                        Some(song.track_id)
                     }
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("missing {title:?} from {:?}", songs.rows))
         };
         let ids = vec![id("Paper Kites"), id("Salt Road")];
-        play_to_the_end(&mut client, PlaySource::Tracks { ids }).await;
+        play_to_the_end(&mut client, PlaySource::Tracks { track_ids: ids }).await;
         let window = client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -1520,12 +1529,18 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
             .rows
             .iter()
             .filter_map(|row| match row {
-                Row::Song(song) => Some(song.appearance_id),
+                Row::Song(song) => Some(song.track_id),
                 _ => None,
             })
             .collect();
         assert!(!ids.is_empty());
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: ids.clone(),
+            },
+        )
+        .await;
 
         // Each master was pulled whole into the satellite's own cache.
         kept_masters(&scratch, &ids).await;
@@ -1536,7 +1551,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
         // And the queue shows what the hub says of each track.
         let window = desk_client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -1559,7 +1574,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
         play_to_the_end(
             &mut desk_client,
             PlaySource::Release {
-                id: song.release_id.unwrap(),
+                release_id: song.release_id.unwrap(),
             },
         )
         .await;
@@ -1574,8 +1589,8 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
             .unwrap();
         let refused = desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::View { view: albums.view },
                 start: None,
                 context: None,
@@ -1587,12 +1602,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
 
         // A master is read by a satellite's link session alone: not by a
         // client of the hub, and not by anyone without a credential.
-        let path = format!(
-            "{}/{}/{}/1",
-            route::AUDIO,
-            song.appearance_id,
-            song.appearance_id
-        );
+        let path = format!("{}/{}/{}/1", route::AUDIO, song.track_id, song.track_id);
         let token = std::fs::read_to_string(scratch.data_dir("hub").join("credential")).unwrap();
         let local = ritornel_client::get(hub.endpoint(), &path, Some(&Credential::new(token)))
             .await
@@ -1697,10 +1707,10 @@ async fn delivered(scratch: &Scratch) {
     }
 }
 
-fn song_ids(rows: &[Row]) -> Vec<ritornel_client::contract::Id> {
+fn song_ids(rows: &[Row]) -> Vec<ritornel_client::contract::TrackId> {
     rows.iter()
         .filter_map(|row| match row {
-            Row::Song(song) => Some(song.appearance_id),
+            Row::Song(song) => Some(song.track_id),
             _ => None,
         })
         .collect()
@@ -1712,7 +1722,13 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
         let scratch = Scratch::new();
         let (_hub, _hub_client, desk, mut desk_client) = linked_player(&scratch).await;
         let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: ids.clone().into_iter().collect::<Vec<_>>(),
+            },
+        )
+        .await;
         delivered(&scratch).await;
         let taken = at_hub(&scratch, desk.server_id());
         assert_eq!(taken.len(), ids.len());
@@ -1749,7 +1765,13 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
         );
 
         // Played again, they are new listens, and each is taken once.
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: ids.clone().into_iter().collect::<Vec<_>>(),
+            },
+        )
+        .await;
         delivered(&scratch).await;
         let mut taken = at_hub(&scratch, desk.server_id());
         assert_eq!(taken.len(), 2 * ids.len());
@@ -1775,9 +1797,11 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
         desk_client.subscribe(&[Topic::Playback]).await.unwrap();
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
-                source: PlaySource::Tracks { ids: vec![ids[0]] },
+                player_id: None,
+                command_id: key().into(),
+                source: PlaySource::Tracks {
+                    track_ids: vec![ids[0]],
+                },
                 start: None,
                 context: None,
                 shuffle: None,
@@ -1797,7 +1821,8 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
         drop(hub_client);
         hub.stop().await.unwrap();
         let near_the_end = serde_json::json!({
-            "idempotencyKey": key(), "entryId": entry_id, "positionMs": 39_500,
+            "commandId": CommandId::from(key()), "entryId": entry_id,
+            "positionMs": 39_500,
         });
         desk_client
             .call_raw("playback.seek", near_the_end)
@@ -1827,7 +1852,13 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
         let scratch = Scratch::new();
         let (hub, _hub_client, desk, mut desk_client) = linked_player(&scratch).await;
         let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![ids[0]] }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: vec![ids[0]],
+            },
+        )
+        .await;
         delivered(&scratch).await;
         // The listen as the hub stored it, as a satellite whose
         // acknowledgement was lost would send it again.
@@ -1864,18 +1895,18 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
             })
             .await
             .unwrap();
-        let send = |record: serde_json::Value, id| LinkListenParams {
-            idempotency_key: id,
+        let send = |record: serde_json::Value, id| LinkObservationParams {
+            command_id: id,
             record,
             sent_at_ms: 1,
             sent_mono_ms: 1,
-            sent_boot: id,
+            sent_boot_id: Id::from(id).into(),
         };
         let again = linked
-            .call::<LinkListen>(&send(record.clone(), listen_id))
+            .call::<LinkObservation>(&send(record.clone(), listen_id.into()))
             .await
             .unwrap();
-        assert_eq!(again.taken, ListenTaken::Duplicate);
+        assert_eq!(again.taken, ObservationTaken::Duplicate);
         assert_eq!(at_hub(&scratch, desk.server_id()).len(), 1);
 
         // A listen of another server's player is not this satellite's to
@@ -1887,7 +1918,7 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
         external["player"] = serde_json::json!(hub.server_id().to_string());
         for forged in [forged, external] {
             let refused = linked
-                .call::<LinkListen>(&send(forged, listen_id))
+                .call::<LinkObservation>(&send(forged, listen_id.into()))
                 .await
                 .unwrap_err();
             assert_eq!(code(&refused), Some(ErrorCode::Forbidden), "{refused}");
@@ -1897,19 +1928,19 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
         let mut wild = record.clone();
         wild["startedAtMs"] = serde_json::json!(i64::MAX);
         let refused = linked
-            .call::<LinkListen>(&send(wild, listen_id))
+            .call::<LinkObservation>(&send(wild, listen_id.into()))
             .await
             .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Invalid), "{refused}");
         let again = linked
-            .call::<LinkListen>(&send(record.clone(), listen_id))
+            .call::<LinkObservation>(&send(record.clone(), listen_id.into()))
             .await
             .unwrap();
-        assert_eq!(again.taken, ListenTaken::Duplicate);
+        assert_eq!(again.taken, ObservationTaken::Duplicate);
         // Nor does a client of the hub report listens at all.
         let hub_client = client(&scratch, "hub", &hub).await;
         let refused = hub_client
-            .call::<LinkListen>(&send(record, listen_id))
+            .call::<LinkObservation>(&send(record, listen_id.into()))
             .await
             .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Forbidden), "{refused}");
@@ -1975,7 +2006,7 @@ async fn a_satellite_pings_its_hub_and_only_the_hubs_own_machine_says_when_it_st
         assert_eq!(settings.awake.value, Awake::default());
         assert_eq!(settings.awake.set_by, SetBy::Default);
         let to = |awake| SetServerSettingsParams {
-            idempotency_key: ritornel_client::idempotency_key().unwrap(),
+            command_id: ritornel_client::idempotency_key().unwrap().into(),
             awake: Some(awake),
         };
         let set = hub_client
@@ -2059,7 +2090,7 @@ async fn a_satellite_answers_with_its_own_settings_and_changes_only_its_own() {
 
         let set = desk_client
             .call::<ServerSetSettings>(&SetServerSettingsParams {
-                idempotency_key: key(),
+                command_id: key().into(),
                 awake: Some(Awake::Always),
             })
             .await
@@ -2460,7 +2491,7 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -2508,10 +2539,10 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
         desk_client.subscribe(&[Topic::Playback]).await.unwrap();
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![ids[0], ids[0]],
+                    track_ids: vec![ids[0], ids[0]],
                 },
                 start: None,
                 context: None,
@@ -2568,8 +2599,8 @@ async fn rate(hub_client: &Client, rating: u32) {
         panic!("not a song");
     };
     hub_client
-        .call::<RatingsSet>(&RatingSetParams {
-            idempotency_key: key(),
+        .call::<LibrarySetRating>(&RatingSetParams {
+            command_id: key().into(),
             recording_id: song.recording_id,
             rating: Some(rating),
         })
@@ -2879,8 +2910,8 @@ async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() {
-    use ritornel_client::contract::methods::TranscodePrune;
-    use ritornel_client::contract::transcode::TranscodePruneParams;
+    use ritornel_client::contract::methods::TranscodeRun;
+    use ritornel_client::contract::transcode::{TranscodePruneParams, TranscodeRunParams};
     use ritornel_engine::transcode::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     bounded(async {
@@ -2919,7 +2950,8 @@ async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() 
         download.read_line(&mut first).await.unwrap();
         assert!(first.contains("200 OK"), "{first}");
         c.subscribe(&[Topic::Jobs]).await.unwrap();
-        let job = c.call::<TranscodePrune>(&TranscodePruneParams {idempotency_key:key()}).await.unwrap().job;
+        let prune = TranscodeRunParams::Prune(TranscodePruneParams { command_id: key().into() });
+        let job = c.call::<TranscodeRun>(&prune).await.unwrap().job;
         loop {
             if let Event::Jobs(event) = c.next_event().await.unwrap().unwrap()
                 && event.job.job_id == job.job_id && event.job.state.ended() {
@@ -2953,7 +2985,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -2986,7 +3018,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
         assert_eq!(list.players.len(), 2);
         for p in &list.players {
             assert!(p.reachable);
-            assert_eq!(p.is_local, p.server_id == hub.server_id());
+            assert_eq!(p.is_local, p.server_id == hub.server_id().into());
             assert_eq!(p.kind, PlayerKind::Server);
             assert_eq!(
                 (p.fixed_volume, p.external_source.as_deref()),
@@ -3012,7 +3044,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
                 .iter()
                 .find(|q| q.player_id == p.player_id)
                 .unwrap();
-            assert_eq!(p.is_local, p.server_id == desk.server_id());
+            assert_eq!(p.is_local, p.server_id == desk.server_id().into());
             assert_eq!(p.kind, PlayerKind::Server);
             assert_eq!(p.since_ms, from_hub.since_ms);
         }
@@ -3030,7 +3062,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
             if rows
                 .players
                 .iter()
-                .any(|p| p.server_id == hub.server_id() && p.name == "Hall speakers")
+                .any(|p| p.server_id == hub.server_id().into() && p.name == "Hall speakers")
             {
                 break;
             }
@@ -3048,12 +3080,12 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
             let row = rows
                 .players
                 .iter()
-                .find(|p| p.server_id == desk.server_id())
+                .find(|p| p.server_id == desk.server_id().into())
                 .unwrap();
             let before = list
                 .players
                 .iter()
-                .find(|p| p.server_id == desk.server_id())
+                .find(|p| p.server_id == desk.server_id().into())
                 .unwrap();
             assert!(row.reachable);
             assert_eq!(row.since_ms, before.since_ms);
@@ -3068,7 +3100,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
             .await
             .unwrap();
         assert_eq!(offline.players.len(), 1);
-        assert_eq!(offline.players[0].server_id, desk.server_id());
+        assert_eq!(offline.players[0].server_id, desk.server_id().into());
         assert!(offline.players[0].is_local && offline.players[0].reachable);
         assert_eq!(offline.players[0].kind, PlayerKind::Server);
         desk.stop().await.unwrap();
@@ -3120,16 +3152,16 @@ async fn the_hub_reports_what_plays_on_the_satellite_and_its_open_output() {
         desk_client
             .call_raw(
                 "playback.set",
-                serde_json::json!({"idempotencyKey":key(),"repeat":"one"}),
+                serde_json::json!({"commandId":CommandId::from(key()),"repeat":"one"}),
             )
             .await
             .unwrap();
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![song.appearance_id],
+                    track_ids: vec![song.track_id],
                 },
                 start: None,
                 context: None,
@@ -3147,7 +3179,7 @@ async fn the_hub_reports_what_plays_on_the_satellite_and_its_open_output() {
                 .await
                 .unwrap();
             if let Some(player) = list.players.iter().find(|p| {
-                p.server_id == desk.server_id() && p.status == Some(PlaybackStatus::Playing)
+                p.server_id == desk.server_id().into() && p.status == Some(PlaybackStatus::Playing)
             }) {
                 assert_eq!(player.title.as_ref(), Some(&title));
                 assert_eq!(player.output.as_ref().unwrap().name, "null");
@@ -3176,7 +3208,7 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
             if list
                 .players
                 .iter()
-                .any(|p| p.player_id == id && p.reachable)
+                .any(|p| p.player_id == id.into() && p.reachable)
             {
                 break;
             }
@@ -3201,19 +3233,27 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
             panic!("no scanned track");
         };
         let source = PlaySource::Tracks {
-            ids: vec![song.appearance_id],
+            track_ids: vec![song.track_id],
         };
-        let request = json!({"idempotencyKey":key(), "source":source, "place":{"type":"end"}});
+        let request = json!({
+            "type":"add",
+            "commandId":CommandId::from(key()),
+            "source":source,
+            "place":{"type":"end"},
+        });
         let mut routed = request.clone();
-        routed["player"] = json!(id);
-        let receipt = limited.call_raw("queue.add", routed.clone()).await.unwrap();
-        assert_eq!(receipt["commandId"], request["idempotencyKey"]);
+        routed["playerId"] = json!(PlayerId::from(id));
+        let receipt = limited
+            .call_raw("queue.edit", routed.clone())
+            .await
+            .unwrap();
+        assert_eq!(receipt["commandId"], request["commandId"]);
         assert_eq!(
-            limited.call_raw("queue.add", routed).await.unwrap(),
+            limited.call_raw("queue.edit", routed).await.unwrap(),
             receipt
         );
         assert_eq!(
-            desk_client.call_raw("queue.add", request).await.unwrap(),
+            desk_client.call_raw("queue.edit", request).await.unwrap(),
             receipt
         );
 
@@ -3228,7 +3268,7 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
         .await
         .unwrap();
         let window = other_client
-            .call_raw("queue.window", json!({"player":id}))
+            .call_raw("queue.window", json!({"playerId":PlayerId::from(id)}))
             .await
             .unwrap();
         assert_eq!(window["total"], 1);
@@ -3241,14 +3281,14 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
                 .unwrap()
         );
         let state = limited
-            .call_raw("playback.get", json!({"player":id}))
+            .call_raw("playback.get", json!({"playerId":PlayerId::from(id)}))
             .await
             .unwrap();
         assert_eq!(state["queueLength"], 1);
 
         for target in [hub.server_id(), other.server_id(), key()] {
             let Err(ritornel_client::Error::Call(error)) = limited
-                .call_raw("playback.get", json!({"player":target}))
+                .call_raw("playback.get", json!({"playerId":PlayerId::from(target)}))
                 .await
             else {
                 panic!("expected a no_player error");
@@ -3265,14 +3305,14 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
             if let Some(p) = list
                 .players
                 .into_iter()
-                .find(|p| p.player_id == id && !p.reachable)
+                .find(|p| p.player_id == id.into() && !p.reachable)
             {
                 break p;
             }
             observer.next_event().await.unwrap().unwrap();
         };
         let Err(ritornel_client::Error::Call(error)) = other_client
-            .call_raw("playback.get", json!({"player":id}))
+            .call_raw("playback.get", json!({"playerId":PlayerId::from(id)}))
             .await
         else {
             panic!("expected a player_unreachable error");
@@ -3325,9 +3365,10 @@ async fn a_remote_view_over_twenty_thousand_rows_is_refused_before_loading_the_p
         assert_eq!(opened.total, 20_001);
         let error = controller
             .call_raw(
-                "queue.add",
+                "queue.edit",
                 json!({
-                    "player":desk.server_id(), "idempotencyKey":key(),
+                    "type":"add", "playerId":PlayerId::from(desk.server_id()),
+                    "commandId":CommandId::from(key()),
                     "source":{"type":"view","view":opened.view}, "place":{"type":"end"}
                 }),
             )
@@ -3368,7 +3409,7 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
                 song.title
                     .as_deref()?
                     .starts_with("A fixture")
-                    .then_some((index, song.appearance_id))
+                    .then_some((index, song.track_id))
             })
             .collect();
         let [(gone, first), (_, second)] = fixtures[..] else {
@@ -3389,23 +3430,30 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
                 .unwrap();
             assert_eq!(changed, 1);
         };
-        retire(first);
+        retire(first.into());
         tracks.remove(gone);
         let source = json!({"type":"view","view":opened.view});
         let refused = controller
             .call_raw(
                 "playback.play",
                 json!({
-                    "player":target, "idempotencyKey":key(), "source":source, "start":gone
+                    "playerId":PlayerId::from(target), "commandId":CommandId::from(key()),
+                    "source":source, "start":gone
                 }),
             )
             .await
             .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::NotFound));
-        let play = json!({"player":target,"idempotencyKey":key(),"source":source,"start":start});
+        let play = json!({
+            "playerId":PlayerId::from(target),
+            "commandId":CommandId::from(key()),
+            "source":source,
+            "start":start,
+        });
         let add = json!({
-            "player": target, "idempotencyKey": key(), "source": source,
-            "place": {"type":"end"}, "context": {"kind":"artist","ref":key()}
+            "type": "add", "playerId": PlayerId::from(target), "commandId": CommandId::from(key()),
+            "source": source,
+            "place": {"type":"end"}, "context": {"type":"artist","artistId":ArtistId::from(key())}
         });
         let played = controller
             .call_raw("playback.play", play.clone())
@@ -3413,7 +3461,7 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
             .unwrap();
         let window = local
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -3425,15 +3473,21 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
             window
                 .entries
                 .iter()
-                .map(|e| e.track.appearance_id)
+                .map(|e| e.track.track_id)
                 .collect::<Vec<_>>(),
             tracks
         );
-        let added = controller.call_raw("queue.add", add.clone()).await.unwrap();
+        let added = controller
+            .call_raw("queue.edit", add.clone())
+            .await
+            .unwrap();
         // Re-resolving the still-open view would now give a different queue.
-        retire(second);
+        retire(second.into());
         assert_eq!(
-            controller.call_raw("queue.add", add.clone()).await.unwrap(),
+            controller
+                .call_raw("queue.edit", add.clone())
+                .await
+                .unwrap(),
             added
         );
         assert!(
@@ -3453,7 +3507,10 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
             played
         );
         assert_eq!(
-            controller.call_raw("queue.add", add.clone()).await.unwrap(),
+            controller
+                .call_raw("queue.edit", add.clone())
+                .await
+                .unwrap(),
             added
         );
         let contexts = {
@@ -3475,7 +3532,9 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
                 .all(|(kind, id)| kind == "query" && id.is_none())
         );
         let reference: ritornel_contract::Id =
-            serde_json::from_value(add["context"]["ref"].clone()).unwrap();
+            serde_json::from_value::<ArtistId>(add["context"]["artistId"].clone())
+                .unwrap()
+                .into();
         assert!(
             contexts[tracks.len()..]
                 .iter()
@@ -3504,17 +3563,21 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
         );
 
         // A client cannot certify unknown tracks, even when asking through the hub.
-        for method in ["queue.add", "playback.play"] {
-            let invalid = json!({
-                "source":{"type":"tracks","ids":[key()]}, "idempotencyKey":key(),
+        for method in ["queue.edit", "playback.play"] {
+            let mut invalid = json!({
+                "source":{"type":"tracks","trackIds": [TrackId::from(key())]},
+                "commandId":CommandId::from(key()),
                 "tracksKnown":true, "place":{"type":"end"}
             });
+            if method == "queue.edit" {
+                invalid["type"] = json!("add");
+            }
             assert_eq!(
                 code(&local.call_raw(method, invalid.clone()).await.unwrap_err()),
                 Some(ErrorCode::NotFound)
             );
             let mut routed = invalid;
-            routed["player"] = json!(target);
+            routed["playerId"] = json!(PlayerId::from(target));
             assert_eq!(
                 code(&controller.call_raw(method, routed).await.unwrap_err()),
                 Some(ErrorCode::NotFound)
@@ -3542,7 +3605,7 @@ async fn a_satellite_controller_can_play_its_song_view_on_another_satellite() {
         .unwrap();
         let play = |view| {
             json!({
-                "player": desk.server_id(), "idempotencyKey": key(),
+                "playerId": PlayerId::from(desk.server_id()), "commandId": CommandId::from(key()),
                 "source": {"type":"view", "view":view}, "shuffle":true
             })
         };
@@ -3595,7 +3658,12 @@ async fn the_player_loads_hub_checked_tracks_without_validation_round_trips() {
         let scratch = Scratch::new();
         let hub = start(&scratch, "hub").await;
         let mut controller = client(&scratch, "hub", &hub).await;
-        controller.call::<LibraryCreate>(&LibraryCreateParams { idempotency_key: key() }).await.unwrap();
+        controller
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                command_id: key().into(),
+            })
+            .await
+            .unwrap();
         scan(&scratch, &mut controller).await;
         let relay = Relay::to(&scratch, "hub", &hub).await;
         let link = controller
@@ -3614,24 +3682,33 @@ async fn the_player_loads_hub_checked_tracks_without_validation_round_trips() {
         let current = song_ids(&controller.call::<ListOpen>(&songs()).await.unwrap().rows)[0];
         add_view_rows(&scratch, 1);
         let probe = song_ids(&controller.call::<ListOpen>(&songs()).await.unwrap().rows)
-            .into_iter().find(|id| *id != current).unwrap();
-        let request = |ids| json!({"idempotencyKey":key(),"source":{"type":"tracks","ids":ids},"place":{"type":"end"}});
+            .into_iter()
+            .find(|id| *id != current)
+            .unwrap();
+        let request = |ids| {
+            json!({
+                "type":"add",
+                "commandId":CommandId::from(key()),
+                "source":{"type":"tracks","trackIds": ids},
+                "place":{"type":"end"},
+            })
+        };
         // Populate the stopped player's current entry (which reads its title once).
         local
-            .call_raw("queue.add", request(vec![current]))
+            .call_raw("queue.edit", request(vec![current]))
             .await
             .unwrap();
         // Count only summaries of a song other than the current entry, so a
         // background read of the current song cannot affect the measurement.
-        let reply = format!(r#""appearanceId":"{probe}""#);
+        let reply = format!(r#""trackId":"{probe}""#);
         let count = || relay.heard_count(reply.as_bytes());
         let before = count();
         let ids = vec![probe; 1001];
         let mut routed = request(ids.clone());
-        routed["player"] = json!(desk.server_id());
-        controller.call_raw("queue.add", routed).await.unwrap();
+        routed["playerId"] = json!(PlayerId::from(desk.server_id()));
+        controller.call_raw("queue.edit", routed).await.unwrap();
         assert_eq!(count(), before);
-        local.call_raw("queue.add", request(ids)).await.unwrap();
+        local.call_raw("queue.edit", request(ids)).await.unwrap();
         assert_eq!(
             count(),
             before + 1001,
@@ -3645,7 +3722,8 @@ async fn the_player_loads_hub_checked_tracks_without_validation_round_trips() {
                 .queue_length,
             2003
         );
-    }).await;
+    })
+    .await;
 }
 
 async fn wait_for_player(observer: &mut Client, id: ritornel_contract::Id) {
@@ -3658,7 +3736,7 @@ async fn wait_for_player(observer: &mut Client, id: ritornel_contract::Id) {
         if rows
             .players
             .iter()
-            .any(|p| p.player_id == id && p.reachable)
+            .any(|p| p.player_id == id.into() && p.reachable)
         {
             break;
         }
@@ -3674,7 +3752,7 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
     let set = async |c: &Client, volume: f64| {
         c.call_raw(
             "playback.set",
-            json!({"idempotencyKey":key(),"volume":volume}),
+            json!({"commandId":CommandId::from(key()),"volume":volume}),
         )
         .await
         .unwrap();
@@ -3682,7 +3760,7 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
     let volume = async |c: &mut Client, player: Option<Id>, volume: f64| {
         loop {
             if let Event::Playback(e) = c.next_event().await.unwrap().unwrap() {
-                assert_eq!(e.player, player);
+                assert_eq!(e.player_id, player.map(Into::into));
                 if (e.state.volume - volume).abs() < 0.0001 {
                     break;
                 }
@@ -3694,7 +3772,7 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
         let hub = start_playing_with(&scratch, "hub", 1, None).await;
         let h = client(&scratch, "hub", &hub).await;
         h.call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -3716,8 +3794,8 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
         .unwrap();
         let id = desk.server_id();
         let hub_id = hub.server_id();
-        let target = json!({"player":id,"topics":["playback"]});
-        let hub_target = json!({"player":hub_id,"topics":["playback"]});
+        let target = json!({"playerId":PlayerId::from(id),"topics":["playback"]});
+        let hub_target = json!({"playerId":PlayerId::from(hub_id),"topics":["playback"]});
         // Wait for the presence hello before changing the remote player.
         let mut observer = client(&scratch, "hub", &hub).await;
         wait_for_player(&mut observer, id).await;
@@ -3742,7 +3820,7 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
         volume(&mut d, Some(hub_id), 0.42).await;
         assert_eq!(
             d.call_raw("events.unsubscribe", hub_target).await.unwrap(),
-            json!({"player":hub_id,"topics":[]})
+            json!({"playerId":PlayerId::from(hub_id),"topics":[]})
         );
         set(&h, 0.69).await;
         set(&d, 0.53).await;
@@ -3760,32 +3838,35 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
         volume(&mut o, Some(id), 0.64).await;
         // Keep the controller and its hub connection. A restarted player that
         // stays stopped must still refresh both playback and queue watchers.
-        o.call_raw("events.subscribe", json!({"player":id,"topics":["queue"]}))
-            .await
-            .unwrap();
+        o.call_raw(
+            "events.subscribe",
+            json!({"playerId":PlayerId::from(id),"topics":["queue"]}),
+        )
+        .await
+        .unwrap();
         desk.stop().await.unwrap();
         let _desk = start_playing_with(&scratch, "desk", 1, None).await;
         let mut seen_state = false;
         let mut seen_queue = false;
         while !(seen_state && seen_queue) {
             match o.next_event().await.unwrap().unwrap() {
-                Event::Playback(e) if e.player == Some(id) => {
+                Event::Playback(e) if e.player_id == Some(id.into()) => {
                     assert_eq!(e.state.status, PlaybackStatus::Stopped);
                     seen_state = true;
                 }
-                Event::Queue(e) if e.player == Some(id) => seen_queue = true,
+                Event::Queue(e) if e.player_id == Some(id.into()) => seen_queue = true,
                 _ => {}
             }
         }
         o.call_raw(
             "events.unsubscribe",
-            json!({"player":id,"topics":["queue"]}),
+            json!({"playerId":PlayerId::from(id),"topics":["queue"]}),
         )
         .await
         .unwrap();
         assert_eq!(
             o.call_raw("events.unsubscribe", target).await.unwrap(),
-            json!({"player":id,"topics":[]})
+            json!({"playerId":PlayerId::from(id),"topics":[]})
         );
     })
     .await;
@@ -3796,7 +3877,7 @@ async fn move_hub(scratch: &Scratch) -> (Server, Client, ritornel_contract::Id) 
     let hub = start_playing_with(scratch, "hub", 1, None).await;
     let mut c = client(scratch, "hub", &hub).await;
     c.call::<LibraryCreate>(&LibraryCreateParams {
-        idempotency_key: key(),
+        command_id: key().into(),
     })
     .await
     .unwrap();
@@ -3809,16 +3890,26 @@ async fn move_hub(scratch: &Scratch) -> (Server, Client, ritornel_contract::Id) 
         .rows
         .into_iter()
         .find_map(|r| match r {
-            Row::Song(s) if s.duration_ms == Some(40_000) => Some(s.appearance_id),
+            Row::Song(s) if s.duration_ms == Some(40_000) => Some(s.track_id),
             _ => None,
         })
         .unwrap();
-    (hub, c, tone)
+    (hub, c, tone.into())
 }
 
 async fn move_track(c: &Client, id: ritornel_contract::Id) -> serde_json::Value {
     use serde_json::json;
-    c.call_raw("playback.play", json!({"idempotencyKey":key(),"source":{"type":"tracks","ids":[id,id,id]},"shuffle":true,"context":{"kind":"query"}})).await.unwrap();
+    c.call_raw(
+        "playback.play",
+        json!({
+            "commandId":CommandId::from(key()),
+            "source":{"type":"tracks","trackIds":vec![TrackId::from(id); 3]},
+            "shuffle":true,
+            "context":{"type":"query"},
+        }),
+    )
+    .await
+    .unwrap();
     loop {
         let s = c.call_raw("playback.get", json!({})).await.unwrap();
         if s["status"] == "playing" && s["positionMs"].as_u64().unwrap() > 0 {
@@ -3872,14 +3963,19 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         let original = move_track(&h, tone).await;
         h.call_raw(
             "playback.set",
-            json!({"idempotencyKey":key(),"repeat":"one"}),
+            json!({"commandId":CommandId::from(key()),"repeat":"one"}),
         )
         .await
         .unwrap();
         let queue = |order| json!({"order":order});
         let ordered = h.call_raw("queue.window", queue("play")).await.unwrap()["entries"].clone();
         let move_to =
-            |from, to, entry| json!({"idempotencyKey":key(),"from":from,"to":to,"entryId":entry});
+            |from, to, entry| json!({
+                "commandId":CommandId::from(key()),
+                "from":PlayerId::from(from),
+                "to":PlayerId::from(to),
+                "entryId":entry,
+            });
         let stale = move_to(hub.server_id(), desk.server_id(), json!(key()));
         assert_eq!(
             code(&h.call_raw("playback.move", stale).await.unwrap_err()),
@@ -3918,14 +4014,18 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         {
             tokio::task::yield_now().await;
         }
-        d.call_raw("playback.pause", json!({"idempotencyKey":key()}))
+        d.call_raw("playback.pause", json!({"commandId":CommandId::from(key())}))
             .await
             .unwrap();
         // Seeking while paused gives the source a known position after the
         // last output callback has given up the playing span.
         d.call_raw(
             "playback.seek",
-            json!({"idempotencyKey": key(), "entryId": original["entryId"], "positionMs": 12_000}),
+            json!({
+                "commandId": CommandId::from(key()),
+                "entryId": original["entryId"],
+                "positionMs": 12_000,
+            }),
         )
         .await
         .unwrap();
@@ -4044,8 +4144,12 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
         let (peer, mut requests) = scripted_peer(&scratch, &hub).await;
         wait_for_player(&mut h, id).await;
         let entry = move_track(&h, tone).await["entryId"].clone();
-        let outbound =
-            json!({"idempotencyKey":key(),"entryId":entry,"from":hub.server_id(),"to":id});
+        let outbound = json!({
+            "commandId":CommandId::from(key()),
+            "entryId":entry,
+            "from":PlayerId::from(hub.server_id()),
+            "to":PlayerId::from(id),
+        });
         let respond = async |c: &Client, r: Request, outcome| {
             c.respond(Response {
                 id: Some(r.id),
@@ -4080,8 +4184,12 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
             .unwrap();
         assert_eq!(open, 1);
 
-        let inbound =
-            json!({"idempotencyKey":key(),"entryId":entry,"from":id,"to":hub.server_id()});
+        let inbound = json!({
+            "commandId":CommandId::from(key()),
+            "entryId":entry,
+            "from":PlayerId::from(id),
+            "to":PlayerId::from(hub.server_id()),
+        });
         let (receipt, ()) = tokio::join!(h.call_raw("playback.move", inbound.clone()), async {
             loop {
                 let r = requests.recv().await.unwrap();
@@ -4147,7 +4255,8 @@ async fn recover_lost_load(destination_kept_queue: bool) {
         wait_for_player(&mut controller, id).await;
         let state = move_track(&controller, tone).await;
         let movement = json!({
-            "idempotencyKey": key(), "entryId": state["entryId"], "from": hub.server_id(), "to": id
+            "commandId": CommandId::from(key()), "entryId": state["entryId"],
+            "from": PlayerId::from(hub.server_id()), "to": PlayerId::from(id),
         });
         let (lost, attempt) = tokio::join!(
             controller.call_raw("playback.move", movement.clone()),
@@ -4263,7 +4372,7 @@ async fn a_move_to_a_satellite_and_repeat_one_each_show_a_new_now_playing() {
         let hub = start_with_run(&scratch, "hub", run).await;
         let mut h = client(&scratch, "hub", &hub).await;
         h.call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -4277,20 +4386,21 @@ async fn a_move_to_a_satellite_and_repeat_one_each_show_a_new_now_playing() {
             tracks
                 .iter()
                 .find_map(|row| match row {
-                    Row::Song(song) if song.title.as_deref() == Some(title) => {
-                        Some(song.appearance_id)
-                    }
+                    Row::Song(song) if song.title.as_deref() == Some(title) => Some(song.track_id),
                     _ => None,
                 })
                 .unwrap()
         };
         fake.approve_after(0);
         let login = h.call_raw("lastfm.signInStart", json!({})).await.unwrap();
-        let finish = json!({"signIn": login["signIn"], "idempotencyKey": key()});
+        let finish = json!({
+            "serviceAuthId": login["serviceAuthId"],
+            "commandId": CommandId::from(key()),
+        });
         h.call_raw("lastfm.signInFinish", finish).await.unwrap();
         h.call_raw(
             "lastfm.setScrobbling",
-            json!({"on": true, "idempotencyKey": key()}),
+            json!({"on": true, "commandId": CommandId::from(key())}),
         )
         .await
         .unwrap();
@@ -4299,22 +4409,27 @@ async fn a_move_to_a_satellite_and_repeat_one_each_show_a_new_now_playing() {
         join(&d, &invite(&hub, &h).await).await.unwrap();
         wait_for_player(&mut h, desk.server_id()).await;
 
-        let state = move_track(&h, appearance("Paper Kites")).await;
+        let state = move_track(&h, (appearance("Paper Kites")).into()).await;
         h.call_raw(
             "playback.set",
-            json!({"idempotencyKey": key(), "repeat": "one"}),
+            json!({"commandId": CommandId::from(key()), "repeat": "one"}),
         )
         .await
         .unwrap();
         shown(&fake, 1).await;
         let movement = json!({
-            "idempotencyKey": key(), "from": hub.server_id(), "to": desk.server_id(),
+            "commandId": CommandId::from(key()),
+            "from": PlayerId::from(hub.server_id()),
+            "to": PlayerId::from(desk.server_id()),
             "entryId": state["entryId"]
         });
         h.call_raw("playback.move", movement).await.unwrap();
         shown(&fake, 2).await;
-        let near_end =
-            json!({"idempotencyKey": key(), "entryId": state["entryId"], "positionMs": 39_950});
+        let near_end = json!({
+            "commandId": CommandId::from(key()),
+            "entryId": state["entryId"],
+            "positionMs": 39_950,
+        });
         d.call_raw("playback.seek", near_end).await.unwrap();
         shown(&fake, 3).await;
         // Force the playing satellite to reconnect. Its new presence takes
@@ -4323,7 +4438,7 @@ async fn a_move_to_a_satellite_and_repeat_one_each_show_a_new_now_playing() {
         assert!(replacement.next_event().await.is_none());
         // A later settled start on the hub gives the sender a chance to deliver
         // any extra report from the move or repeat before the final assertion.
-        move_track(&h, appearance("River Stones")).await;
+        move_track(&h, (appearance("River Stones")).into()).await;
         shown(&fake, 4).await;
         let updates = fake.now_playing();
         assert_eq!(
@@ -4464,11 +4579,11 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let art_path = format!(
             "{}/{}/96",
             route::ART,
-            ritornel_client::contract::Id::from_bytes([1; 16])
+            ImageId::from(ritornel_client::contract::Id::from_bytes([1; 16]))
         );
         assert_eq!(get_linked(&hub, &art_path, &player_cred).await, 404);
         // Default Player satellite cannot invoke write/admin hub methods.
-        for forbidden_method in ["imports.apply", "corrections.confirm", "history.rebuild"] {
+        for forbidden_method in ["imports.run", "curation.apply", "history.rebuild"] {
             let err = desk_client
                 .call_raw(forbidden_method, serde_json::json!({}))
                 .await
@@ -4544,8 +4659,8 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let cache_path = format!("{}/{}", route::CACHE_DERIVATIVE, "00".repeat(32));
         assert_eq!(get_linked(&hub, &cache_path, &monitor_cred).await, 403);
 
-        // Over WebSocket, a Monitor link can ping, but is refused link.tracks,
-        // link.copies, and link.listen.
+        // Over WebSocket, a Monitor link can ping, but is refused link.snapshot,
+        // link.copies, and link.observation.
         let monitor_ws = linked_socket(&hub, &monitor_cred).await;
         monitor_ws
             .hello(&HelloParams {
@@ -4573,7 +4688,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             })
             .await
             .unwrap();
-        for forbidden_method in ["link.tracks", "link.copies", "link.listen"] {
+        for forbidden_method in ["link.snapshot", "link.copies", "link.observation"] {
             let err = monitor_ws
                 .call_raw(forbidden_method, serde_json::json!({}))
                 .await
@@ -4612,7 +4727,7 @@ async fn a_conflicting_peer_key_does_not_consume_the_invite() {
         );
         let forged = LinkRequest {
             secret: SecretString::new(hex::encode(&parsed.secret)),
-            server_id: desk.server_id(),
+            server_id: desk.server_id().into(),
             name: "imposter".to_owned(),
             public_key: hex::encode(&imposter_key.public_key()),
             proof: hex::encode(&imposter_key.sign(&proof)),
@@ -4679,25 +4794,25 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
             })
             .collect();
         assert!(tracks.len() >= 2, "need at least two scanned tracks");
-        let first = tracks[0].appearance_id;
-        let second = tracks[1].appearance_id;
+        let first = tracks[0].track_id;
+        let second = tracks[1].track_id;
         let first_title = tracks[0].title.clone();
 
         // Whatever plays goes on until it is told otherwise.
         desk_client
             .call_raw(
                 "playback.set",
-                json!({"idempotencyKey": key(), "repeat": "one"}),
+                json!({"commandId": CommandId::from(key()), "repeat": "one"}),
             )
             .await
             .unwrap();
         // Play track 0 so its master and metadata are cached on disk.
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![first, second],
+                    track_ids: vec![first, second],
                 },
                 start: Some(0),
                 context: None,
@@ -4724,7 +4839,10 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
         // Pause before track 1 is prefetched/cached, stop hub, and restart the
         // satellite while the hub stays completely offline.
         desk_client
-            .call_raw("playback.pause", json!({"idempotencyKey": key()}))
+            .call_raw(
+                "playback.pause",
+                json!({"commandId": CommandId::from(key())}),
+            )
             .await
             .unwrap();
         // Ensure only track 0 is cached (remove any prefetched file for track 1).
@@ -4774,7 +4892,10 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
 
         // Track 0 plays offline from cache with its persisted title.
         desk_client
-            .call_raw("playback.resume", json!({"idempotencyKey": key()}))
+            .call_raw(
+                "playback.resume",
+                json!({"commandId": CommandId::from(key())}),
+            )
             .await
             .unwrap();
         let resumed = loop {
@@ -4797,7 +4918,7 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
         desk_client
             .call_raw(
                 "playback.jump",
-                json!({"idempotencyKey": key(), "entryId": second_entry}),
+                json!({"commandId": CommandId::from(key()), "entryId": second_entry}),
             )
             .await
             .unwrap();
@@ -4835,7 +4956,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -4845,7 +4966,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         scan_folder(&mut hub_client, &music).await;
 
         // Loopback TCP proxy between satellite and hub that can stall all
-        // forwarded traffic mid-session (freezing `link.tracks` / `link.copies`
+        // forwarded traffic mid-session (freezing `link.snapshot` / `link.copies`
         // RPCs in flight) while keeping sockets open.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = listener.local_addr().unwrap();
@@ -4942,14 +5063,16 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         let Row::Song(song) = &listed.rows[0] else {
             panic!("expected scanned song");
         };
-        let first = song.appearance_id;
+        let first = song.track_id;
 
         // Play once so desk is actively playing.
         desk_play
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
-                source: PlaySource::Tracks { ids: vec![first] },
+                player_id: None,
+                command_id: key().into(),
+                source: PlaySource::Tracks {
+                    track_ids: vec![first],
+                },
                 start: Some(0),
                 context: None,
                 shuffle: None,
@@ -4970,16 +5093,18 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         // All of it is here, so that it plays on while the hub is stalled.
         kept_masters(&scratch, &[first]).await;
 
-        // Freeze the proxy so the next `playback.play`'s `link.tracks` validation
+        // Freeze the proxy so the next `playback.play`'s `link.snapshot` validation
         // RPC stalls in flight.
         pause_tx.send(true).unwrap();
         let play_call = tokio::spawn({
             async move {
                 desk_play
                     .call::<PlaybackPlay>(&PlaybackPlayParams {
-                        player: None,
-                        idempotency_key: key(),
-                        source: PlaySource::Tracks { ids: vec![first] },
+                        player_id: None,
+                        command_id: key().into(),
+                        source: PlaySource::Tracks {
+                            track_ids: vec![first],
+                        },
                         start: Some(0),
                         context: None,
                         shuffle: None,
@@ -4990,7 +5115,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         // Wait until the stalled call has actually sent bytes into the frozen proxy.
         stalled_rx.recv().await.unwrap();
 
-        // While `link.tracks` is stalled mid-flight, local playback controls on a
+        // While `link.snapshot` is stalled mid-flight, local playback controls on a
         // second client must not block on the player lock.
         let started = std::time::Instant::now();
         let state = desk_ctl
@@ -4999,13 +5124,16 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             .unwrap();
         assert_eq!(state.status, PlaybackStatus::Playing);
         desk_ctl
-            .call_raw("playback.pause", json!({"idempotencyKey": key()}))
+            .call_raw(
+                "playback.pause",
+                json!({"commandId": CommandId::from(key())}),
+            )
             .await
             .unwrap();
         desk_ctl
             .call_raw(
                 "playback.set",
-                json!({"idempotencyKey": key(), "volume": 0.4}),
+                json!({"commandId": CommandId::from(key()), "volume": 0.4}),
             )
             .await
             .unwrap();
@@ -5016,7 +5144,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         );
         assert!(
             !play_call.is_finished(),
-            "link.tracks call should still be stalled while local controls finished"
+            "link.snapshot call should still be stalled while local controls finished"
         );
 
         // Unpause the proxy so the in-flight play completes cleanly.
@@ -5056,25 +5184,37 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
             .canonicalize()
             .unwrap();
         let tracked = hub_client
-            .call_raw("sources.tracks", json!({"path": audio_file}))
+            .call_raw("sources.items", json!({"path": audio_file}))
             .await
             .unwrap();
         let appearance: ritornel_contract::Id =
-            serde_json::from_value(tracked["tracks"][0]["appearanceId"].clone()).unwrap();
+            serde_json::from_value::<ritornel_contract::TrackId>(
+                tracked["tracks"][0]["trackId"].clone(),
+            )
+            .unwrap()
+            .into();
         let recording_id: ritornel_contract::Id =
-            serde_json::from_value(tracked["tracks"][0]["recordingId"].clone()).unwrap();
+            serde_json::from_value::<ritornel_contract::RecordingId>(
+                tracked["tracks"][0]["recordingId"].clone(),
+            )
+            .unwrap()
+            .into();
         let other_tracked = hub_client
-            .call_raw("sources.tracks", json!({"path": other_file}))
+            .call_raw("sources.items", json!({"path": other_file}))
             .await
             .unwrap();
         let other_appearance: ritornel_contract::Id =
-            serde_json::from_value(other_tracked["tracks"][0]["appearanceId"].clone()).unwrap();
+            serde_json::from_value::<ritornel_contract::TrackId>(
+                other_tracked["tracks"][0]["trackId"].clone(),
+            )
+            .unwrap()
+            .into();
 
         // Whatever plays goes on until it is told otherwise.
         desk_client
             .call_raw(
                 "playback.set",
-                json!({"idempotencyKey": key(), "repeat": "one"}),
+                json!({"commandId": CommandId::from(key()), "repeat": "one"}),
             )
             .await
             .unwrap();
@@ -5082,10 +5222,10 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
         // satellite's cache with no rating yet.
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![appearance, other_appearance],
+                    track_ids: vec![appearance.into(), other_appearance.into()],
                 },
                 start: Some(0),
                 context: None,
@@ -5115,7 +5255,7 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
         desk_client
             .call_raw(
                 "playback.jump",
-                json!({"idempotencyKey": key(), "entryId": entry1}),
+                json!({"commandId": CommandId::from(key()), "entryId": entry1}),
             )
             .await
             .unwrap();
@@ -5132,7 +5272,10 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
             tokio::task::yield_now().await;
         }
         desk_client
-            .call_raw("playback.pause", json!({"idempotencyKey": key()}))
+            .call_raw(
+                "playback.pause",
+                json!({"commandId": CommandId::from(key())}),
+            )
             .await
             .unwrap();
 
@@ -5155,12 +5298,16 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
             .await
             .unwrap();
         let source_id: ritornel_contract::Id =
-            serde_json::from_value(sources["sources"][0]["sourceId"].clone()).unwrap();
+            serde_json::from_value::<ritornel_contract::SourceId>(
+                sources["sources"][0]["sourceId"].clone(),
+            )
+            .unwrap()
+            .into();
         hub_client.subscribe(&[Topic::Jobs]).await.unwrap();
         let job = hub_client
-            .call::<ScanStart>(&ScanStartParams {
-                idempotency_key: key(),
-                source_id,
+            .call::<LibraryScan>(&ScanStartParams {
+                command_id: key().into(),
+                source_id: source_id.into(),
             })
             .await
             .unwrap()
@@ -5175,10 +5322,10 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
         }
         hub_client
             .call_raw(
-                "ratings.set",
+                "library.setRating",
                 json!({
-                    "idempotencyKey": key(),
-                    "recordingId": recording_id,
+                    "commandId": CommandId::from(key()),
+                    "recordingId": RecordingId::from(recording_id),
                     "rating": 80,
                 }),
             )
@@ -5190,7 +5337,7 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
         desk_client
             .call_raw(
                 "playback.jump",
-                json!({"idempotencyKey": key(), "entryId": entry0}),
+                json!({"commandId": CommandId::from(key()), "entryId": entry0}),
             )
             .await
             .unwrap();
@@ -5259,8 +5406,8 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
         let Row::Song(second) = &opened.rows[1] else {
             panic!("expected song row 1");
         };
-        let first_id = first.appearance_id;
-        let second_id = second.appearance_id;
+        let first_id = first.track_id;
+        let second_id = second.track_id;
 
         // Retire only row 0's source_item(s) on the hub so list.window returns Row::Gone at index 0.
         {
@@ -5285,7 +5432,7 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
             .call_raw(
                 "playback.play",
                 json!({
-                    "idempotencyKey": key(),
+                    "commandId": CommandId::from(key()),
                     "source": {"type": "view", "view": opened.view},
                     "start": 0,
                 }),
@@ -5299,7 +5446,7 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
             .call_raw(
                 "playback.play",
                 json!({
-                    "idempotencyKey": key(),
+                    "commandId": CommandId::from(key()),
                     "source": {"type": "view", "view": opened.view},
                     "start": 1,
                 }),
@@ -5311,10 +5458,7 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
             .await
             .unwrap();
         assert_eq!(window["currentIndex"], json!(0));
-        assert_eq!(
-            window["entries"][0]["track"]["appearanceId"],
-            json!(second_id)
-        );
+        assert_eq!(window["entries"][0]["track"]["trackId"], json!(second_id));
 
         drop(desk_client);
         drop(hub_client);
@@ -5347,10 +5491,10 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
         // returns Done instead of reporting a false failure.
         let state = move_track(&controller, tone).await;
         let movement = json!({
-            "idempotencyKey": key(),
+            "commandId": CommandId::from(key()),
             "entryId": state["entryId"],
-            "from": hub.server_id(),
-            "to": id,
+            "from": PlayerId::from(hub.server_id()),
+            "to": PlayerId::from(id),
         });
         let (moved, ()) = tokio::join!(controller.call_raw("playback.move", movement), async {
             let load = requests.recv().await.unwrap();
@@ -5374,10 +5518,10 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
         // fences the attempt (NotLoaded), forgets the journal, and returns Unavailable.
         let state2 = move_track(&controller, tone).await;
         let movement2 = json!({
-            "idempotencyKey": key(),
+            "commandId": CommandId::from(key()),
             "entryId": state2["entryId"],
-            "from": hub.server_id(),
-            "to": id,
+            "from": PlayerId::from(hub.server_id()),
+            "to": PlayerId::from(id),
         });
         let (failed, ()) = tokio::join!(controller.call_raw("playback.move", movement2), async {
             let load = requests.recv().await.unwrap();
@@ -5444,7 +5588,7 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|p| p["playerId"] == away_id.to_string() && p["reachable"] == false)
+                .any(|p| p["playerId"] == json!(PlayerId::from(away_id)) && p["reachable"] == false)
             {
                 break;
             }
@@ -5456,10 +5600,10 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
         // targeting the known-but-offline player `away`.
         let stale_key = key();
         let stale_move = ritornel_contract::PlaybackMoveParams {
-            idempotency_key: stale_key,
-            from: hub.server_id(),
-            to: away_id,
-            entry_id: key(),
+            command_id: stale_key.into(),
+            from: hub.server_id().into(),
+            to: away_id.into(),
+            entry_id: key().into(),
         };
         let stale_journal = ritornel_engine::playback::PendingMove {
             movement: stale_move,
@@ -5496,10 +5640,10 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
 
         // A new move from hub to desk clears the stale unaccepted journal and succeeds.
         let fresh = json!({
-            "idempotencyKey": key(),
+            "commandId": CommandId::from(key()),
             "entryId": state["entryId"],
-            "from": hub.server_id(),
-            "to": desk.server_id(),
+            "from": PlayerId::from(hub.server_id()),
+            "to": PlayerId::from(desk.server_id()),
         });
         let receipt = controller.call_raw("playback.move", fresh).await.unwrap();
         assert_eq!(receipt["status"], "done");
@@ -5553,10 +5697,10 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
         // Capture a real HandoffSnapshot from the hub via a refused outbound move.
         let entry_id = move_track(&controller, tone).await["entryId"].clone();
         let outbound = json!({
-            "idempotencyKey": key(),
+            "commandId": CommandId::from(key()),
             "entryId": entry_id,
-            "from": hub_id,
-            "to": desk_id,
+            "from": PlayerId::from(hub_id),
+            "to": PlayerId::from(desk_id),
         });
         let (refused, snapshot) =
             tokio::join!(controller.call_raw("playback.move", outbound), async {
@@ -5576,10 +5720,10 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
         // move `Done`, then attempts Release. Drop `peer` before answering Release.
         let move_key = key();
         let inbound = json!({
-            "idempotencyKey": move_key,
+            "commandId": CommandId::from(move_key),
             "entryId": entry_id,
-            "from": desk_id,
-            "to": hub_id,
+            "from": PlayerId::from(desk_id),
+            "to": PlayerId::from(hub_id),
         });
         let (moved, ()) = tokio::join!(controller.call_raw("playback.move", inbound), async {
             loop {
@@ -5636,9 +5780,9 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             .call_raw(
                 "playback.move",
                 json!({
-                    "idempotencyKey": key(),
-                    "from": hub_id,
-                    "to": desk_id,
+                    "commandId": CommandId::from(key()),
+                    "from": PlayerId::from(hub_id),
+                    "to": PlayerId::from(desk_id),
                     "entryId": entry_id,
                 }),
             )
@@ -5666,8 +5810,8 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             let release = requests.recv().await.unwrap();
             if release.params.as_ref().unwrap()["step"] == "release" {
                 assert_eq!(
-                    release.params.as_ref().unwrap()["movement"]["idempotencyKey"],
-                    json!(move_key)
+                    release.params.as_ref().unwrap()["movement"]["commandId"],
+                    json!(CommandId::from(move_key))
                 );
                 respond(&peer, release, Ok(json!({"step": "released"}))).await;
                 break;
@@ -5699,13 +5843,13 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
 #[tokio::test]
 #[cfg(feature = "portable-sync")]
 async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_a_folder() {
-    use ritornel_client::contract::SyncDeviceActivity;
     use ritornel_client::contract::methods::{
         DevicesAddFolder, DevicesForget, DevicesGet, DevicesList, DevicesSet, DevicesSync, JobsGet,
     };
     use ritornel_client::contract::{
-        AddSyncFolderParams, JobGetParams, NoParams, SyncDeviceParams, SyncDeviceSyncParams,
+        AddDeviceFolderParams, DeviceParams, DeviceSyncParams, JobGetParams, NoParams,
     };
+    use ritornel_client::contract::{DeviceActivity, DeviceId, SyncRuleId};
 
     bounded(async {
         let scratch = Scratch::new();
@@ -5715,8 +5859,8 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
         join(&desk_client, &invite).await.unwrap();
         let folder = scratch.data_dir("car");
         std::fs::create_dir_all(&folder).unwrap();
-        let add = AddSyncFolderParams {
-            idempotency_key: key(),
+        let add = AddDeviceFolderParams {
+            command_id: key().into(),
             path: folder.to_str().unwrap().to_owned(),
             name: "The car".to_owned(),
             purpose: None,
@@ -5738,17 +5882,17 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
         assert_eq!(list.devices.len(), 1);
         assert_eq!(
             list.devices[0].connection.host_server_id,
-            Some(hub.server_id())
+            Some(Into::into(hub.server_id()))
         );
         let get = async |client: &Client| {
             client
-                .call::<DevicesGet>(&SyncDeviceParams { device_id })
+                .call::<DevicesGet>(&DeviceParams { device_id })
                 .await
                 .unwrap()
         };
         let read = async |client: &Client| loop {
             let found = get(client).await;
-            if found.device.activity == SyncDeviceActivity::Idle
+            if found.device.activity == DeviceActivity::Idle
                 && found.device.connection.attached
                 && found.plan.is_some()
             {
@@ -5766,9 +5910,10 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
             folder.canonicalize().unwrap()
         );
         let set = serde_json::from_value(serde_json::json!({
-            "idempotencyKey": key(), "deviceId": device_id,
+            "commandId": CommandId::from(key()), "deviceId": DeviceId::from(device_id),
             "rules": [{
-                "ruleId": key(), "role": "in_order", "list": "songs", "query": {},
+                "syncRuleId": SyncRuleId::from(key()), "role": "in_order", "list": "songs",
+                "query": {},
                 "unit": "tracks",
             }],
         }))
@@ -5776,8 +5921,8 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
         desk_client.call::<DevicesSet>(&set).await.unwrap();
         let plan = read(&desk_client).await.plan.unwrap();
         let started = desk_client
-            .call::<DevicesSync>(&SyncDeviceSyncParams {
-                idempotency_key: key(),
+            .call::<DevicesSync>(&DeviceSyncParams {
+                command_id: key().into(),
                 device_id,
                 plan_revision: plan.plan_revision,
                 begin_again: true,
@@ -5808,11 +5953,11 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
             }
         }
         let run = read(&desk_client).await.run.unwrap();
-        assert_eq!(run.run_id, started.run_id);
+        assert_eq!(run.sync_run_id, started.sync_run_id);
         assert!(run.outcome.is_some());
         assert!(folder.join(".ritornel/root.json").exists());
         let forget = serde_json::from_value(serde_json::json!({
-            "idempotencyKey": key(), "deviceId": device_id,
+            "commandId": CommandId::from(key()), "deviceId": DeviceId::from(device_id),
         }))
         .unwrap();
         desk_client.call::<DevicesForget>(&forget).await.unwrap();
@@ -5940,7 +6085,7 @@ async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite
         let hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -5975,7 +6120,7 @@ async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite
         let parsed = InviteLink::parse(&link).unwrap();
         let malformed_body = serde_json::json!({
             "secret": hex::encode(&parsed.secret),
-            "serverId": key(),
+            "serverId": ServerId::from(key()),
             "name": "malformed-sat",
             "publicKey": hex::encode(&[0x44u8; 32]),
             "proof": hex::encode(&[0x55u8; 64]),
@@ -6014,7 +6159,7 @@ async fn satellite_ratings_set_updates_playing_track_stars() {
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -6043,10 +6188,10 @@ async fn satellite_ratings_set_updates_playing_track_stars() {
         };
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![song.appearance_id],
+                    track_ids: vec![song.track_id],
                 },
                 start: Some(0),
                 context: None,
@@ -6069,8 +6214,8 @@ async fn satellite_ratings_set_updates_playing_track_stars() {
         // Rate the playing track through the satellite; the forwarded write must
         // wake the satellite player actor to refresh the playing track's stars.
         desk_client
-            .call::<RatingsSet>(&RatingSetParams {
-                idempotency_key: key(),
+            .call::<LibrarySetRating>(&RatingSetParams {
+                command_id: key().into(),
                 recording_id: song.recording_id,
                 rating: Some(80),
             })

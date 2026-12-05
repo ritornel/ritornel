@@ -12,7 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumTile, ArtistRow, Id, ListKind, SongRow};
+use crate::ImageId;
+use crate::{AlbumTile, ArtistRow, ListKind, SongRow};
 
 /// The most of each kind `library.search` answers with.
 pub const MAX_SEARCH_RESULTS: u32 = 20;
@@ -70,5 +71,5 @@ pub struct SongFound {
     pub song: SongRow,
     /// Its record's cover, for `GET /v1/art/{artId}/{size}`. `null` when it
     /// has none, or the song is on no record.
-    pub art_id: Option<Id>,
+    pub image_id: Option<ImageId>,
 }

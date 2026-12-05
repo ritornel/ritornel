@@ -18,17 +18,16 @@
 use std::io::Write;
 
 use ritornel_client::contract::methods::{
-    CorrectionsAnswer, CorrectionsAnswers, CorrectionsConfirm, CorrectionsDecline,
-    CorrectionsDiscs, CorrectionsGet, CorrectionsKeepApart, CorrectionsList, CorrectionsLookup,
-    CorrectionsPreview, CorrectionsUndo, LibrarySetSettings,
+    CurationAnswer, CurationAnswers, CurationApply, CurationDiscs, CurationGet, CurationListCall,
+    CurationLookup, CurationPreview, LibrarySetSettings,
 };
 use ritornel_client::contract::{
     AlbumShape, Answer, AnswerGot, AnswerList, AnswerParams, AnswerVerb, Answered, AnswersParams,
-    Choice, ConfirmParams, Confirmation, DeclineParams, Disc, DiscList, DiscsParams, ErrorCode,
-    FileValue, Id, KeepApartParams, LayoutMethod, LibrarySettingsSet, LookupDone, LookupOutcome,
-    LookupParams, NoParams, PreviewParams, PreviewShown, Proposal, ProposalCandidate,
-    ProposalChange, ProposalGetParams, ProposalGot, ProposalList, RpcError,
-    SetLibrarySettingsParams, UndoParams,
+    Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList, DecisionId,
+    DeclineParams, Disc, DiscList, DiscsParams, ErrorCode, FileValue, Id, KeepApartParams,
+    LayoutMethod, LibrarySettingsSet, LookupDone, LookupOutcome, LookupParams, NoParams,
+    PreviewParams, PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalGetParams,
+    ProposalGot, ProposalId, ReleaseId, RpcError, SetLibrarySettingsParams, UndoParams,
 };
 use ritornel_client::local;
 
@@ -47,7 +46,7 @@ pub(crate) fn discs(
         folder: args.folder.clone(),
     };
     let list = server::ask(&args.server, env, async |client| {
-        client.call::<CorrectionsDiscs>(&params).await
+        client.call::<CurationDiscs>(&params).await
     })?;
     server::print(&args.server, out, &list, render)
 }
@@ -65,7 +64,7 @@ pub(crate) fn musicbrainz(
     let set = server::ask(&args.server, env, async |client| {
         client
             .call::<LibrarySetSettings>(&SetLibrarySettingsParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 lookups: Some(enabled),
             })
             .await
@@ -90,7 +89,7 @@ pub(crate) fn lookup(
         .album
         .as_deref()
         .map(|text| {
-            text.parse::<Id>()
+            text.parse::<ReleaseId>()
                 .map_err(|_| Error::Usage("--album needs a release ID"))
         })
         .transpose()?;
@@ -100,9 +99,9 @@ pub(crate) fn lookup(
     let (folder, root, again) = (args.folder.clone(), args.root.clone(), args.again);
     let done = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
         client
-            .call::<CorrectionsLookup>(&LookupParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
-                album,
+            .call::<CurationLookup>(&LookupParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
+                release_id: album,
                 folder,
                 root,
                 again,
@@ -152,7 +151,7 @@ pub(crate) fn list(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     let list = server::ask(args, env, async |client| {
-        client.call::<CorrectionsList>(&NoParams {}).await
+        client.call::<CurationListCall>(&NoParams {}).await
     })?;
     server::print(args, out, &list, render_list)
 }
@@ -164,11 +163,11 @@ pub(crate) fn show(
 ) -> Result<(), Error> {
     let proposal_id = args
         .proposal
-        .parse::<Id>()
+        .parse::<ProposalId>()
         .map_err(|_| Error::Usage("show needs a proposal ID"))?;
     let got = server::ask(&args.server, env, async |client| {
         client
-            .call::<CorrectionsGet>(&ProposalGetParams { proposal_id })
+            .call::<CurationGet>(&ProposalGetParams { proposal_id })
             .await
     })?;
     server::print(&args.server, out, &got, |got: &ProposalGot| {
@@ -195,7 +194,7 @@ pub(crate) fn preview(
         let undo = answer_ids(&args.proposals)?;
         let shown = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
             client
-                .call::<CorrectionsPreview>(&PreviewParams {
+                .call::<CurationPreview>(&PreviewParams {
                     choices: Vec::new(),
                     undo,
                 })
@@ -208,9 +207,9 @@ pub(crate) fn preview(
         .iter()
         .map(|text| {
             Ok(Choice {
-                proposal_id: text
-                    .parse::<Id>()
-                    .map_err(|_| Error::Usage("preview needs proposal IDs"))?,
+                proposal_id: (text
+                    .parse::<ProposalId>()
+                    .map_err(|_| Error::Usage("preview needs proposal IDs"))?),
                 release_group: args.candidate.clone(),
                 release: args.release.clone(),
             })
@@ -218,7 +217,7 @@ pub(crate) fn preview(
         .collect::<Result<Vec<_>, Error>>()?;
     let shown = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
         client
-            .call::<CorrectionsPreview>(&PreviewParams {
+            .call::<CurationPreview>(&PreviewParams {
                 choices,
                 undo: Vec::new(),
             })
@@ -262,7 +261,7 @@ pub(crate) fn confirm(
         .proposals
         .iter()
         .map(|text| {
-            text.parse::<Id>()
+            text.parse::<ProposalId>()
                 .map_err(|_| Error::Usage("confirm needs proposal IDs"))
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -276,7 +275,7 @@ pub(crate) fn confirm(
         let mut answers = Vec::new();
         for proposal_id in ids {
             let got = client
-                .call::<CorrectionsGet>(&ProposalGetParams { proposal_id })
+                .call::<CurationGet>(&ProposalGetParams { proposal_id })
                 .await?;
             // The one named, or the likeliest: for an edition, a release.
             let chosen = got.proposal.candidates.iter().find(|one| {
@@ -292,7 +291,7 @@ pub(crate) fn confirm(
                 release_group: chosen
                     .map(|one| one.release_group.clone())
                     .or_else(|| candidate.clone())
-                    .ok_or_else(|| no_matching_candidate(proposal_id))?,
+                    .ok_or_else(|| no_matching_candidate(proposal_id.into()))?,
                 release: chosen
                     .and_then(|one| one.release.clone())
                     .or_else(|| release.clone()),
@@ -300,10 +299,10 @@ pub(crate) fn confirm(
             });
         }
         client
-            .call::<CorrectionsConfirm>(&ConfirmParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+            .call::<CurationApply>(&CurationApplyParams::Confirm(ConfirmParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 answers,
-            })
+            }))
             .await
     })?;
     server::print(&args.server, out, &done, render_answered)
@@ -319,11 +318,11 @@ fn no_matching_candidate(proposal: Id) -> ritornel_client::Error {
 }
 
 /// Answer IDs, as typed.
-fn answer_ids(texts: &[String]) -> Result<Vec<Id>, Error> {
+fn answer_ids(texts: &[String]) -> Result<Vec<DecisionId>, Error> {
     texts
         .iter()
         .map(|text| {
-            text.parse::<Id>()
+            text.parse::<DecisionId>()
                 .map_err(|_| Error::Usage("undo needs answer IDs"))
         })
         .collect()
@@ -336,13 +335,13 @@ pub(crate) fn undo(args: &UndoArgs, env: local::Env<'_>, out: &mut dyn Write) ->
     let asked = answers.clone();
     let done = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
         client
-            .call::<CorrectionsUndo>(&UndoParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
-                answers,
-            })
+            .call::<CurationApply>(&CurationApplyParams::Undo(UndoParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
+                decision_ids: answers,
+            }))
             .await
     })?;
-    let resting: Vec<Id> = done
+    let resting: Vec<DecisionId> = done
         .answers
         .iter()
         .filter_map(|written| written.undoes)
@@ -367,12 +366,12 @@ pub(crate) fn decline(
 ) -> Result<(), Error> {
     let proposal_id = args
         .proposal
-        .parse::<Id>()
+        .parse::<ProposalId>()
         .map_err(|_| Error::Usage("decline needs a proposal ID"))?;
     let (candidate, release) = (args.candidate.clone(), args.release.clone());
     let done = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
         let got = client
-            .call::<CorrectionsGet>(&ProposalGetParams { proposal_id })
+            .call::<CurationGet>(&ProposalGetParams { proposal_id })
             .await?;
         let chosen = got.proposal.candidates.iter().find(|one| {
             candidate
@@ -383,8 +382,8 @@ pub(crate) fn decline(
                     .is_none_or(|release| one.release.as_ref() == Some(release))
         });
         client
-            .call::<CorrectionsDecline>(&DeclineParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+            .call::<CurationApply>(&CurationApplyParams::Decline(DeclineParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 proposal_id,
                 fingerprint: got.proposal.fingerprint,
                 release_group: chosen
@@ -394,7 +393,7 @@ pub(crate) fn decline(
                     .and_then(|one| one.release.clone())
                     .or_else(|| release.clone()),
                 stop_asking: false,
-            })
+            }))
             .await
     })?;
     server::print(&args.server, out, &done, |done: &Answered| {
@@ -410,21 +409,21 @@ pub(crate) fn stop(
 ) -> Result<(), Error> {
     let proposal_id = args
         .proposal
-        .parse::<Id>()
+        .parse::<ProposalId>()
         .map_err(|_| Error::Usage("stop needs a proposal ID"))?;
     let done = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
         let got = client
-            .call::<CorrectionsGet>(&ProposalGetParams { proposal_id })
+            .call::<CurationGet>(&ProposalGetParams { proposal_id })
             .await?;
         client
-            .call::<CorrectionsDecline>(&DeclineParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+            .call::<CurationApply>(&CurationApplyParams::Decline(DeclineParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 proposal_id,
                 fingerprint: got.proposal.fingerprint,
                 release_group: None,
                 release: None,
                 stop_asking: true,
-            })
+            }))
             .await
     })?;
     server::print(&args.server, out, &done, |done: &Answered| {
@@ -442,16 +441,16 @@ pub(crate) fn apart(
         .releases
         .iter()
         .map(|text| {
-            text.parse::<Id>()
+            text.parse::<ReleaseId>()
                 .map_err(|_| Error::Usage("apart needs two release IDs"))
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let done = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
         client
-            .call::<CorrectionsKeepApart>(&KeepApartParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
-                releases,
-            })
+            .call::<CurationApply>(&CurationApplyParams::KeepApart(KeepApartParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
+                release_ids: releases,
+            }))
             .await
     })?;
     server::print(&args.server, out, &done, |done: &Answered| {
@@ -468,7 +467,7 @@ pub(crate) fn answers(
         .before
         .as_deref()
         .map(|text| {
-            text.parse::<Id>()
+            text.parse::<DecisionId>()
                 .map_err(|_| Error::Usage("--before needs an answer ID"))
         })
         .transpose()?;
@@ -477,7 +476,7 @@ pub(crate) fn answers(
         limit: args.limit,
     };
     let list = server::ask(&args.server, env, async |client| {
-        client.call::<CorrectionsAnswers>(&params).await
+        client.call::<CurationAnswers>(&params).await
     })?;
     server::print(&args.server, out, &list, render_answers)
 }
@@ -489,11 +488,13 @@ pub(crate) fn answer(
 ) -> Result<(), Error> {
     let answer_id = args
         .answer
-        .parse::<Id>()
+        .parse::<DecisionId>()
         .map_err(|_| Error::Usage("answer needs an answer ID"))?;
     let got = server::ask(&args.server, env, async |client| {
         client
-            .call::<CorrectionsAnswer>(&AnswerParams { answer_id })
+            .call::<CurationAnswer>(&AnswerParams {
+                decision_id: answer_id,
+            })
             .await
     })?;
     server::print(&args.server, out, &got, render_answer)
@@ -503,7 +504,7 @@ pub(crate) fn answer(
 fn render_no(done: &Answered, said: &str) -> String {
     let mut text = String::new();
     for answer in &done.answers {
-        text.push_str(&format!("{}  {said}\n", answer.answer_id));
+        text.push_str(&format!("{}  {said}\n", answer.decision_id));
     }
     text.push_str(if done.moved {
         "The library changed.\n"
@@ -518,9 +519,11 @@ fn render_answered(done: &Answered) -> String {
     for answer in &done.answers {
         match (answer.proposal_id, answer.undoes) {
             (Some(proposal), _) => {
-                text.push_str(&format!("{}  yes to {proposal}\n", answer.answer_id))
+                text.push_str(&format!("{}  yes to {proposal}\n", answer.decision_id))
             }
-            (_, Some(undone)) => text.push_str(&format!("{}  undid {undone}\n", answer.answer_id)),
+            (_, Some(undone)) => {
+                text.push_str(&format!("{}  undid {undone}\n", answer.decision_id))
+            }
             _ => {}
         }
     }
@@ -645,7 +648,7 @@ fn answer_line(answer: &Answer) -> String {
     let undone = answer
         .undone_by
         .map_or_else(String::new, |by| format!(", undone by {by}"));
-    format!("{}  {said}{undone}\n", answer.answer_id)
+    format!("{}  {said}{undone}\n", answer.decision_id)
 }
 
 fn change(change: ProposalChange) -> &'static str {
@@ -688,7 +691,7 @@ fn candidate(candidate: &ProposalCandidate) -> String {
     )
 }
 
-fn render_list(list: &ProposalList) -> String {
+fn render_list(list: &CurationList) -> String {
     if list.proposals.is_empty() {
         return "Nothing is proposed.\n".to_owned();
     }

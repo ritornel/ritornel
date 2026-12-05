@@ -4,7 +4,7 @@ use crate::{
     Command, Error, ServerStore,
     jobs::{receipt, record_receipt},
 };
-use ritornel_contract::{Id, PlaybackMoveParams, Receipt, ReceiptStatus};
+use ritornel_contract::{Id, PlaybackMoveParams, Receipt};
 use serde::{Deserialize, Serialize};
 
 /// A load that may have reached the destination and whose source still needs release.
@@ -26,11 +26,7 @@ impl ServerStore {
             if let Some(saved) = receipt(tx, &command)? {
                 return Ok(serde_json::from_str(&saved)?);
             }
-            let result = Receipt {
-                command_id: command.id,
-                status: ReceiptStatus::Accepted,
-                revision: None,
-            };
+            let result = Receipt::accepted(command.id.into(), None);
             record_receipt(
                 tx,
                 &command,
@@ -52,7 +48,7 @@ impl ServerStore {
             tx.execute(
                 "INSERT INTO server_setting(key,value_json) VALUES (?1,?2)",
                 (
-                    format!("move.{}", pending.movement.idempotency_key),
+                    format!("move.{}", Id::from(pending.movement.command_id)),
                     serde_json::to_string(&pending)?,
                 ),
             )?;
@@ -61,17 +57,13 @@ impl ServerStore {
     }
 
     pub fn accepted_load(&self, movement: PlaybackMoveParams) -> Result<Receipt, Error> {
-        let result = Receipt {
-            command_id: movement.idempotency_key,
-            status: ReceiptStatus::Done,
-            revision: None,
-        };
+        let result = Receipt::done(movement.command_id, None);
         self.transact(move |tx, _, _| {
             tx.execute(
                 "UPDATE command_receipt SET result_json=?2
                  WHERE command_uuid=?1 AND method='playback.move'",
                 (
-                    movement.idempotency_key.as_bytes(),
+                    movement.command_id.as_bytes(),
                     serde_json::to_string(&result)?,
                 ),
             )?;
@@ -93,7 +85,7 @@ impl ServerStore {
                         .query_row(
                             "SELECT created_at_ms FROM command_receipt
                              WHERE command_uuid = ?1 AND method = 'playback.move'",
-                            [pending.movement.idempotency_key.as_bytes()],
+                            [pending.movement.command_id.as_bytes()],
                             |r| r.get::<_, i64>(0),
                         )
                         .optional()?
@@ -107,10 +99,11 @@ impl ServerStore {
     }
 
     pub fn forget_move(&self, pending: PendingMove) -> Result<(), Error> {
+        let key = format!("move.{}", Id::from(pending.movement.command_id));
         self.transact(move |tx, _, _| {
             tx.execute(
                 "DELETE FROM server_setting WHERE key=?1 AND json_extract(value_json,'$.attempt')=?2",
-                (format!("move.{}", pending.movement.idempotency_key), pending.attempt.to_string()),
+                (&key, pending.attempt.to_string()),
             )?;
             Ok(())
         })

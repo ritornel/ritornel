@@ -20,18 +20,18 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Entity, Subscription, Task};
 use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{
-    AlbumGet, ListClose, ListOpen, Method, PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay,
-    PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSetMediaTarget, PlaybackSkip, QueueAdd,
-    QueueMove, QueueRemove, QueueWindow, RatingsSet,
+    AlbumsGet, LibrarySetRating, ListClose, ListOpen, Method, PlaybackGet, PlaybackJump,
+    PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSetMediaTarget,
+    PlaybackSkip, QueueEdit, QueueWindow,
 };
 use ritornel_contract::{
     AlbumGetParams, AlbumRef, ContextKind, ErrorCode, FILTER_VERSION, Filter, Id, ListKind,
     ListOpenParams, MediaTarget, PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams,
     PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
     PlaybackSkipParams, PlaybackState, PlaybackStatus, Predicate, ProgressEvent, Query,
-    QueueAddParams, QueueEntry, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams,
-    QueueWindowParams, RatingSetParams, Repeat, SkipDirection, Sort, SortKey, Topic, TrackSummary,
-    ViewParams,
+    QueueAddParams, QueueEditParams, QueueEntry, QueueMoveParams, QueueOrder, QueuePlace,
+    QueueRemoveParams, QueueWindowParams, RatingSetParams, Repeat, SkipDirection, Sort, SortKey,
+    Topic, TrackSummary, ViewParams,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -151,7 +151,7 @@ pub(crate) fn moved(
     let (taken, kept): (Vec<QueueEntry>, Vec<QueueEntry>) = entries
         .iter()
         .cloned()
-        .partition(|entry| moving.contains(&entry.entry_id));
+        .partition(|entry| moving.contains(&Id::from(entry.entry_id)));
     let at = match place {
         QueuePlace::End => {
             return if complete {
@@ -175,7 +175,7 @@ pub(crate) fn moved(
 /// card has read. `None` for entries dropped on themselves.
 pub(crate) fn move_to(place: QueuePlace, moving: &[Id]) -> Option<QueuePlace> {
     match place {
-        QueuePlace::After { entry_id } if moving.contains(&entry_id) => None,
+        QueuePlace::After { entry_id } if moving.contains(&Id::from(entry_id)) => None,
         _ => Some(place),
     }
 }
@@ -358,7 +358,9 @@ async fn follow_places(
         if want != keys {
             // A server that cannot leaves the keys where they were, which
             // the place played on does not depend on.
-            let target = MediaTarget { player: want };
+            let target = MediaTarget {
+                player_id: want.map(Into::into),
+            };
             let _ = client.call::<PlaybackSetMediaTarget>(&target).await;
             keys = want;
         }
@@ -631,11 +633,13 @@ impl Player {
 
     /// The appearance playing, to mark its row wherever it is listed.
     pub(crate) fn appearance(&self) -> Option<Id> {
-        self.state
+        (self
+            .state
             .as_ref()?
             .track
             .as_ref()
-            .map(|track| track.appearance_id)
+            .map(|track| track.track_id))
+        .map(Into::into)
     }
 
     /// Where the playing entry is now, carried on between ticks, and held
@@ -656,7 +660,9 @@ impl Player {
         let generation = self.generation;
         let read = net.rt().spawn(async move {
             client
-                .call::<PlaybackGet>(&PlaybackGetParams { player: target })
+                .call::<PlaybackGet>(&PlaybackGetParams {
+                    player_id: target.map(Into::into),
+                })
                 .await
         });
         cx.spawn(async move |this, cx| {
@@ -719,7 +725,7 @@ impl Player {
         // The song moved keeps its name and cover until the place names it.
         match &self.kept_track {
             Some((entry, track, duration))
-                if state.entry_id == Some(*entry) && state.track.is_none() =>
+                if state.entry_id == Some((*entry).into()) && state.track.is_none() =>
             {
                 state.track = Some(track.clone());
                 state.duration_ms = state.duration_ms.or(*duration);
@@ -915,8 +921,8 @@ impl Player {
         };
         let sent = self.send::<PlaybackPlay>(
             PlaybackPlayParams {
-                player: self.target,
-                idempotency_key: key,
+                player_id: self.target.map(Into::into),
+                command_id: key.into(),
                 source,
                 start,
                 context,
@@ -934,8 +940,8 @@ impl Player {
         }
         let Some(key) = self.key(cx) else { return };
         let params = PlaybackCommandParams {
-            player: self.target,
-            idempotency_key: key,
+            player_id: self.target.map(Into::into),
+            command_id: key.into(),
         };
         if self.playing() {
             self.send::<PlaybackPause>(params, cx).detach();
@@ -951,8 +957,8 @@ impl Player {
         let Some(key) = self.key(cx) else { return };
         self.send::<PlaybackSkip>(
             PlaybackSkipParams {
-                player: self.target,
-                idempotency_key: key,
+                player_id: self.target.map(Into::into),
+                command_id: key.into(),
                 from_entry_id: from,
                 direction,
             },
@@ -963,7 +969,7 @@ impl Player {
 
     /// Moves the playing entry to `position_ms`, and shows it there at once.
     pub(crate) fn seek(&mut self, entry: Id, position_ms: u64, cx: &mut Context<Self>) {
-        if self.state.as_ref().and_then(|state| state.entry_id) != Some(entry) {
+        if self.state.as_ref().and_then(|state| state.entry_id) != Some(entry.into()) {
             return;
         }
         let Some(key) = self.key(cx) else { return };
@@ -972,9 +978,9 @@ impl Player {
         cx.emit(PlayerProgress);
         self.send::<PlaybackSeek>(
             PlaybackSeekParams {
-                player: self.target,
-                idempotency_key: key,
-                entry_id: entry,
+                player_id: self.target.map(Into::into),
+                command_id: key.into(),
+                entry_id: entry.into(),
                 position_ms,
             },
             cx,
@@ -986,8 +992,8 @@ impl Player {
         let Some(key) = self.key(cx) else { return };
         self.send::<PlaybackSet>(
             PlaybackSetParams {
-                player: self.target,
-                idempotency_key: key,
+                player_id: self.target.map(Into::into),
+                command_id: key.into(),
                 volume: None,
                 muted: None,
                 shuffle,
@@ -1037,8 +1043,8 @@ impl Player {
         self.volume_set = Some(set);
         cx.notify();
         let params = PlaybackSetParams {
-            player: self.target,
-            idempotency_key: key,
+            player_id: self.target.map(Into::into),
+            command_id: key.into(),
             volume,
             muted: Some(muted),
             shuffle: None,
@@ -1113,7 +1119,9 @@ impl Player {
         let generation = self.generation;
         let read = net.rt().spawn(async move {
             client
-                .call::<PlaybackGet>(&PlaybackGetParams { player: target })
+                .call::<PlaybackGet>(&PlaybackGetParams {
+                    player_id: target.map(Into::into),
+                })
                 .await
         });
         cx.spawn(async move |this, cx| {
@@ -1214,11 +1222,13 @@ impl Player {
         self.moving = false;
         self.held_back = None;
         self.sounds_unanswered = 0;
-        self.kept_track = self
-            .state
-            .as_ref()
-            .filter(|_| kept)
-            .and_then(|state| Some((state.entry_id?, state.track.clone()?, state.duration_ms)));
+        self.kept_track = self.state.as_ref().filter(|_| kept).and_then(|state| {
+            Some((
+                state.entry_id?.into(),
+                state.track.clone()?,
+                state.duration_ms,
+            ))
+        });
         self.tick = Tick {
             position_ms: if kept { self.position() } else { 0 },
             at: Instant::now(),
@@ -1290,9 +1300,9 @@ impl Player {
         let Some(key) = self.key(cx) else { return };
         self.send::<PlaybackJump>(
             PlaybackJumpParams {
-                player: self.target,
-                idempotency_key: key,
-                entry_id: entry,
+                player_id: self.target.map(Into::into),
+                command_id: key.into(),
+                entry_id: entry.into(),
             },
             cx,
         )
@@ -1318,16 +1328,16 @@ impl Player {
             .state
             .as_ref()
             .is_none_or(|state| state.queue_length == 0);
-        let sent = self.send::<QueueAdd>(
-            QueueAddParams {
-                player: self.target,
-                idempotency_key: key,
+        let sent = self.send::<QueueEdit>(
+            QueueEditParams::Add(QueueAddParams {
+                player_id: self.target.map(Into::into),
+                command_id: key.into(),
                 source,
                 place,
                 context,
                 expected_revision: None,
                 play_if_empty: Some(true),
-            },
+            }),
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -1362,17 +1372,17 @@ impl Player {
         let revision = self.up_next.as_ref().map(|up_next| up_next.revision);
         if let Some(up_next) = &mut self.up_next {
             up_next.total = up_next.total.saturating_sub(1);
-            up_next.entries.retain(|kept| kept.entry_id != entry);
+            up_next.entries.retain(|kept| kept.entry_id != entry.into());
             self.up_next_version = self.up_next_version.wrapping_add(1);
             cx.notify();
         }
-        self.send::<QueueRemove>(
-            QueueRemoveParams {
-                player: self.target,
-                idempotency_key: key,
-                entry_ids: vec![entry],
+        self.send::<QueueEdit>(
+            QueueEditParams::Remove(QueueRemoveParams {
+                player_id: self.target.map(Into::into),
+                command_id: key.into(),
+                entry_ids: vec![entry.into()],
                 expected_revision: revision,
-            },
+            }),
             cx,
         )
         .detach();
@@ -1396,14 +1406,14 @@ impl Player {
             self.up_next_version = self.up_next_version.wrapping_add(1);
             cx.notify();
         }
-        self.send::<QueueMove>(
-            QueueMoveParams {
-                player: self.target,
-                idempotency_key: key,
-                entry_ids: entries,
+        self.send::<QueueEdit>(
+            QueueEditParams::Move(QueueMoveParams {
+                player_id: self.target.map(Into::into),
+                command_id: key.into(),
+                entry_ids: entries.into_iter().map(Into::into).collect::<Vec<_>>(),
                 place,
                 expected_revision: Some(revision),
-            },
+            }),
             cx,
         )
         .detach();
@@ -1420,7 +1430,7 @@ impl Player {
         let read = net.rt().spawn(async move {
             client
                 .call::<QueueWindow>(&QueueWindowParams {
-                    player: target,
+                    player_id: target.map(Into::into),
                     offset: 0,
                     limit: Some(UP_NEXT),
                     order: Some(QueueOrder::UpNext),
@@ -1528,10 +1538,10 @@ impl Player {
 
     fn send_rating(&mut self, recording: Id, key: Id, rating: Option<u32>, cx: &mut Context<Self>) {
         let session = self.net.clone();
-        let sent = self.send::<RatingsSet>(
+        let sent = self.send::<LibrarySetRating>(
             RatingSetParams {
-                idempotency_key: key,
-                recording_id: recording,
+                command_id: key.into(),
+                recording_id: recording.into(),
                 rating,
             },
             cx,
@@ -1549,10 +1559,12 @@ impl Player {
                 }
                 let (current_edit, next) = player.rated.finish(recording, key);
                 if let Some(set) = answer {
-                    if let Some(revision) = set.receipt.revision {
+                    if let Some(revision) = set.receipt.library_revision {
                         player.rated.confirm(recording, set.rating, revision);
-                        if set.recording_id != recording {
-                            player.rated.confirm(set.recording_id, set.rating, revision);
+                        if set.recording_id != recording.into() {
+                            player
+                                .rated
+                                .confirm(set.recording_id.into(), set.rating, revision);
                         }
                     }
                 } else if current_edit {
@@ -1575,21 +1587,14 @@ impl Player {
         album: AlbumRef,
         cx: &mut Context<Self>,
     ) -> Task<Option<(PlaySource, PlayContext)>> {
-        let read = self.send::<AlbumGet>(AlbumGetParams { album }, cx);
+        let read = self.send::<AlbumsGet>(AlbumGetParams { album }, cx);
         cx.spawn(async move |_, _| {
             let page = read.await?;
             Some((
                 PlaySource::Tracks {
-                    ids: page
-                        .tracks
-                        .iter()
-                        .map(|track| track.appearance_id)
-                        .collect(),
+                    track_ids: page.tracks.iter().map(|track| track.track_id).collect(),
                 },
-                PlayContext {
-                    kind: ContextKind::Album,
-                    reference: Some(page.release_id),
-                },
+                PlayContext::of(ContextKind::Album, Some(page.release_id.into())),
             ))
         })
     }
@@ -1606,7 +1611,9 @@ impl Player {
                 query: Query {
                     filter: Some(Filter {
                         version: FILTER_VERSION,
-                        predicate: Predicate::ByArtist { artist_id: artist },
+                        predicate: Predicate::ByArtist {
+                            artist_id: artist.into(),
+                        },
                     }),
                     sort: Some(vec![Sort {
                         key: SortKey::Album,
@@ -1624,10 +1631,7 @@ impl Player {
                 PlaySource::View {
                     view: opened.view.clone(),
                 },
-                PlayContext {
-                    kind: ContextKind::Artist,
-                    reference: Some(artist),
-                },
+                PlayContext::of(ContextKind::Artist, Some(artist)),
                 opened.view,
             ))
         })
@@ -1710,6 +1714,7 @@ impl Doing {
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::{QueueEntryId, RecordingId, TrackId};
 
     #[test]
     fn a_short_wait_for_audio_shows_nothing_then_breathes_from_nothing() {
@@ -1746,7 +1751,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "revision": revision, "status": status, "positionMs": 0, "volume": 1.0,
             "muted": false, "shuffle": false, "repeat": "off", "queueRevision": 1,
-            "queueLength": 2, "entryId": entry,
+            "queueLength": 2, "entryId": QueueEntryId::from(entry),
             "output": {"name": "null", "mode": "shared", "sampleRateHz": 44100, "channels": 2}
         }))
         .unwrap_or_else(|error| unreachable!("an invented state reads: {error}"))
@@ -1791,15 +1796,13 @@ mod tests {
         let player = cx.new(|cx| Player::unheard(&link, cx));
         let tracks = cx.new(|cx| Tracks::new(player.clone(), false, cx));
         let row = serde_json::from_value(serde_json::json!({
-            "appearanceId": song, "recordingId": song, "playCount": 0, "copies": [], "loved": false
+            "trackId": TrackId::from(song), "recordingId": RecordingId::from(song), "playCount": 0,
+            "copies": [], "loved": false
         }))
         .unwrap_or_else(|error| unreachable!("an invented row reads: {error}"));
         tracks.update(cx, |tracks, cx| {
             tracks.width = 450.;
-            let album = PlayContext {
-                kind: ritornel_contract::ContextKind::Album,
-                reference: None,
-            };
+            let album = PlayContext::of(ritornel_contract::ContextKind::Album, None);
             tracks.set(vec![row], 1, None, album, cx);
         });
         let card = cx.new(|cx| UpNextCard::new(link, player.clone(), cx));
@@ -1813,7 +1816,7 @@ mod tests {
             revision += 1;
             let mut state = state_of(revision, status, song);
             state.track = Some(
-                serde_json::from_value(serde_json::json!({"appearanceId": song}))
+                serde_json::from_value(serde_json::json!({"trackId": TrackId::from(song)}))
                     .unwrap_or_else(|error| unreachable!("an invented track reads: {error}")),
             );
             player.update(cx, |player, cx| player.took(state, cx));
@@ -1891,8 +1894,8 @@ mod tests {
         player.update(cx, |player, cx| {
             player.ticked(
                 &ProgressEvent {
-                    player: None,
-                    entry_id: first,
+                    player_id: None,
+                    entry_id: first.into(),
                     position_ms: 0,
                     playing: true,
                 },
@@ -1904,8 +1907,8 @@ mod tests {
         player.update(cx, |player, cx| {
             player.ticked(
                 &ProgressEvent {
-                    player: None,
-                    entry_id: second,
+                    player_id: None,
+                    entry_id: second.into(),
                     position_ms: 10,
                     playing: true,
                 },
@@ -2224,9 +2227,9 @@ mod tests {
 
     fn entry(id: u128) -> QueueEntry {
         QueueEntry {
-            entry_id: id_of(id),
+            entry_id: id_of(id).into(),
             track: ritornel_contract::TrackSummary {
-                appearance_id: Id::from_bytes((id + 100).to_be_bytes()),
+                track_id: (Id::from_bytes((id + 100).to_be_bytes())).into(),
                 recording_id: None,
                 release_id: None,
                 title: None,
@@ -2235,7 +2238,7 @@ mod tests {
                 disc_number: None,
                 track_number: None,
                 duration_ms: None,
-                art_id: None,
+                image_id: None,
                 rating: None,
                 loved: false,
             },
@@ -2252,7 +2255,7 @@ mod tests {
 
     fn after(id: u128) -> QueuePlace {
         QueuePlace::After {
-            entry_id: id_of(id),
+            entry_id: id_of(id).into(),
         }
     }
 
@@ -2400,12 +2403,11 @@ mod tests {
                 let v: serde_json::Value =
                     serde_json::from_str(rpc).unwrap_or_else(|e| unreachable!("rpc json: {e}"));
                 let result = ritornel_contract::RatingSet {
-                    receipt: ritornel_contract::Receipt {
-                        command_id: Id::from_bytes([rev as u8; 16]),
-                        status: ritornel_contract::ReceiptStatus::Done,
-                        revision: Some(rev),
-                    },
-                    recording_id: rec_id,
+                    receipt: ritornel_contract::Receipt::done(
+                        Id::from_bytes([rev as u8; 16]).into(),
+                        Some(rev),
+                    ),
+                    recording_id: rec_id.into(),
                     rating,
                 };
                 let msg = serde_json::json!({

@@ -3,14 +3,15 @@
 //! renderer in the test process ([`speaker`]). See "External players" in
 //! docs/internals/playback.md.
 
+use ritornel_contract::{CommandId, PlayerId, QueueEntryId, TrackId};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ritornel_client::contract::methods::{
-    LibraryCreate, ListOpen, PlaybackGet, PlaybackMove, PlayersListCall, QueueWindow, RatingsSet,
-    ScanStart, SourcesAdd,
+    LibraryCreate, LibraryScan, LibrarySetRating, ListOpen, PlaybackGet, PlaybackMove,
+    PlayersListCall, QueueWindow, SourcesAdd,
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, Event, HelloParams, Id, LibraryCreateParams, ListKind,
@@ -106,14 +107,14 @@ async fn library(client: &mut Client, scratch: &Scratch) -> [Id; 2] {
     tone::write_aiff(&folder.join("02.aiff"), SECOND, "2", 660.0, seconds);
     client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
     let folder = folder.canonicalize().unwrap();
     let source = client
         .call::<SourcesAdd>(&SourcesAddParams {
-            idempotency_key: key(),
+            command_id: key().into(),
             name: "music".to_owned(),
             path: folder.to_str().unwrap().to_owned(),
         })
@@ -122,8 +123,8 @@ async fn library(client: &mut Client, scratch: &Scratch) -> [Id; 2] {
         .source;
     client.subscribe(&[Topic::Jobs]).await.unwrap();
     let job = client
-        .call::<ScanStart>(&ScanStartParams {
-            idempotency_key: key(),
+        .call::<LibraryScan>(&ScanStartParams {
+            command_id: key().into(),
             source_id: source.source_id,
         })
         .await
@@ -152,7 +153,7 @@ async fn library(client: &mut Client, scratch: &Scratch) -> [Id; 2] {
         .unwrap();
     [FIRST, SECOND].map(|title| {
         let of = songs.rows.iter().find_map(|row| match row {
-            Row::Song(song) if song.title.as_deref() == Some(title) => Some(song.appearance_id),
+            Row::Song(song) if song.title.as_deref() == Some(title) => Some(song.track_id.into()),
             _ => None,
         });
         of.unwrap()
@@ -198,7 +199,10 @@ impl Hub {
     }
 
     async fn play(&self, player: Id) -> Value {
-        let play = json!({ "player": player, "source": { "type": "tracks", "ids": self.tracks } });
+        let play = json!({
+            "playerId": PlayerId::from(player),
+            "source": { "type": "tracks", "trackIds": self.tracks.map(TrackId::from) },
+        });
         self.call("playback.play", play).await
     }
 
@@ -239,7 +243,7 @@ impl Hub {
 }
 
 async fn call(client: &Client, method: &str, mut params: Value) -> Value {
-    params["idempotencyKey"] = json!(key());
+    params["commandId"] = json!(CommandId::from(key()));
     client
         .call_raw(method, params)
         .await
@@ -248,14 +252,16 @@ async fn call(client: &Client, method: &str, mut params: Value) -> Value {
 
 async fn state(client: &Client, player: Id) -> PlaybackState {
     let params = PlaybackGetParams {
-        player: Some(player),
+        player_id: Some(player.into()),
     };
     client.call::<PlaybackGet>(&params).await.unwrap()
 }
 
 async fn row(client: &Client) -> Option<PlayerInfo> {
     let list = client.call::<PlayersListCall>(&NoParams {}).await.unwrap();
-    list.players.into_iter().find(|row| row.player_id == PLAYER)
+    list.players
+        .into_iter()
+        .find(|row| row.player_id == PLAYER.into())
 }
 
 async fn found(client: &Client) -> PlayerInfo {
@@ -356,7 +362,7 @@ async fn a_speaker_found_is_listed_and_nothing_is_kept_of_it_until_it_is_played_
         let hub = Hub::new().await;
         let row = hub.found().await;
         assert_eq!(row.kind, PlayerKind::External);
-        assert_eq!(row.server_id, hub.server.server_id());
+        assert_eq!(row.server_id, hub.server.server_id().into());
         assert_eq!(
             (row.name.as_str(), row.is_local, row.fixed_volume),
             (NAME, false, true)
@@ -369,29 +375,29 @@ async fn a_speaker_found_is_listed_and_nothing_is_kept_of_it_until_it_is_played_
         assert_eq!(state.status, PlaybackStatus::Stopped);
         assert_eq!((state.volume, state.output.mode), (0.3, OutputMode::Direct));
         let window = QueueWindowParams {
-            player: Some(PLAYER),
+            player_id: Some(PLAYER.into()),
             offset: 0,
             limit: None,
             order: None,
         };
         let queue = hub.client.call::<QueueWindow>(&window).await.unwrap();
         assert_eq!(queue.total, 0);
-        let subscribed = json!({ "player": PLAYER, "topics": ["playback"] });
+        let subscribed = json!({ "playerId": PlayerId::from(PLAYER), "topics": ["playback"] });
         hub.client
             .call_raw("events.subscribe", subscribed)
             .await
             .unwrap();
         // With no media session in this process there are no keys to point.
-        let target = json!({ "player": PLAYER });
+        let target = json!({ "playerId": PlayerId::from(PLAYER) });
         let target = hub.client.call_raw("playback.setMediaTarget", target).await;
         assert_eq!(target.unwrap(), json!({}));
-        let unknown = json!({ "player": key() });
+        let unknown = json!({ "playerId": PlayerId::from(key()) });
         hub.client
             .call_raw("playback.setMediaTarget", unknown)
             .await
             .unwrap_err();
         // Nor does a call it cannot read.
-        let nothing = json!({ "player": PLAYER });
+        let nothing = json!({ "playerId": PlayerId::from(PLAYER) });
         hub.client
             .call_raw("playback.pause", nothing)
             .await
@@ -413,7 +419,10 @@ async fn the_speaker_fetches_each_track_and_runs_on_into_the_next() {
     bounded(async {
         let mut hub = Hub::new().await;
         hub.found().await;
-        let topics = json!({ "player": PLAYER, "topics": ["playback", "progress", "queue"] });
+        let topics = json!({
+            "playerId": PlayerId::from(PLAYER),
+            "topics": ["playback", "progress", "queue"],
+        });
         hub.client
             .call_raw("events.subscribe", topics)
             .await
@@ -467,7 +476,8 @@ async fn the_speaker_fetches_each_track_and_runs_on_into_the_next() {
 
         // Near its end it is told of the next, and runs on into it.
         let near = json!({
-            "player": PLAYER, "entryId": state.entry_id, "positionMs": TRACK_MS - 1000
+            "playerId": PlayerId::from(PLAYER), "entryId": state.entry_id,
+            "positionMs": TRACK_MS - 1000
         });
         hub.call("playback.seek", near).await;
         let next = |hub: &Hub| hub.speaker.calls("SetNextAVTransportURI").pop();
@@ -534,7 +544,7 @@ async fn last_fm_is_told_what_the_speaker_plays_and_has_played() {
         .await;
         fake.approve_after(0);
         let login = hub.client.call_raw("lastfm.signInStart", json!({})).await;
-        let finish = json!({ "signIn": login.unwrap()["signIn"] });
+        let finish = json!({ "serviceAuthId": login.unwrap()["serviceAuthId"] });
         hub.call("lastfm.signInFinish", finish).await;
         // Nothing is sent before scrobbling is turned on.
         hub.plays().await;
@@ -543,7 +553,11 @@ async fn last_fm_is_told_what_the_speaker_plays_and_has_played() {
         hub.call("lastfm.setScrobbling", json!({ "on": true }))
             .await;
         let entry = hub.state(PLAYER).await.entry_id;
-        let skip = json!({ "player": PLAYER, "fromEntryId": entry, "direction": "next" });
+        let skip = json!({
+            "playerId": PlayerId::from(PLAYER),
+            "fromEntryId": entry,
+            "direction": "next",
+        });
         hub.call("playback.skip", skip).await;
         holds("Last.fm is told", || !fake.now_playing().is_empty()).await;
         let told = fake.now_playing().remove(0);
@@ -555,7 +569,11 @@ async fn last_fm_is_told_what_the_speaker_plays_and_has_played() {
             (state.position_ms > TRACK_MS / 2 + 1000).then_some(())
         })
         .await;
-        hub.call("playback.stop", json!({ "player": PLAYER })).await;
+        hub.call(
+            "playback.stop",
+            json!({ "playerId": PlayerId::from(PLAYER) }),
+        )
+        .await;
         holds("it is scrobbled", || !fake.scrobbled().is_empty()).await;
         let scrobbled = fake.scrobbled();
         assert_eq!(scrobbled.len(), 1, "{scrobbled:?}");
@@ -574,7 +592,13 @@ async fn a_move_to_the_speaker_and_back_carries_the_queue_and_one_chain_of_liste
         hub.play(own).await;
         let before = hub.heard(own).await;
         let entry = before.entry_id.unwrap();
-        let moves = |from: Id, to: Id| json!({ "from": from, "to": to, "entryId": entry });
+        let moves = |from: Id, to: Id| {
+            json!({
+                "from": PlayerId::from(from),
+                "to": PlayerId::from(to),
+                "entryId": QueueEntryId::from(entry),
+            })
+        };
         hub.call("playback.move", moves(own, PLAYER)).await;
 
         let there = hub.heard(PLAYER).await;
@@ -622,8 +646,11 @@ async fn a_move_to_the_speaker_and_back_carries_the_queue_and_one_chain_of_liste
         // A device that does not answer takes nothing from where it is.
         hub.play(own).await;
         let playing = hub.heard(own).await;
-        let gone = json!({ "from": own, "to": key(), "entryId": playing.entry_id,
-            "idempotencyKey": key() });
+        let gone = json!({
+            "from": PlayerId::from(own), "to": PlayerId::from(key()),
+            "entryId": playing.entry_id,
+            "commandId": CommandId::from(key()),
+        });
         hub.client
             .call_raw("playback.move", gone)
             .await
@@ -666,8 +693,11 @@ async fn a_speaker_taken_over_is_left_to_whoever_took_it() {
         // What took it plays on, until play takes it back.
         assert!(hub.speaker.is_playing());
         assert!(hub.speaker.calls("Stop").is_empty());
-        hub.call("playback.resume", json!({ "player": PLAYER }))
-            .await;
+        hub.call(
+            "playback.resume",
+            json!({ "playerId": PlayerId::from(PLAYER) }),
+        )
+        .await;
         let resumed = hub.heard(PLAYER).await;
         assert_eq!(resumed.output.problem, None);
         hub.server.stop().await.unwrap();
@@ -702,12 +732,13 @@ async fn a_satellite_lists_plays_and_moves_to_the_speakers_of_its_hub() {
         })
         .await;
         assert_eq!(row.kind, PlayerKind::External);
-        assert_eq!(row.server_id, hub.server.server_id());
+        assert_eq!(row.server_id, hub.server.server_id().into());
         assert!(!row.is_local);
-        let topics = json!({ "player": PLAYER, "topics": ["playback"] });
+        let topics = json!({ "playerId": PlayerId::from(PLAYER), "topics": ["playback"] });
         d.call_raw("events.subscribe", topics).await.unwrap();
         // Its own player has something to play, and the speaker takes it.
-        let play = json!({ "source": { "type": "tracks", "ids": hub.tracks } });
+        let play =
+            json!({ "source": { "type": "tracks", "trackIds": hub.tracks.map(TrackId::from) } });
         call(&d, "playback.play", play).await;
         let own = desk.server_id();
         until("the satellite plays", || async {
@@ -718,16 +749,22 @@ async fn a_satellite_lists_plays_and_moves_to_the_speakers_of_its_hub() {
         until("the hub knows the satellite's player", || async {
             let list = hub.client.call::<PlayersListCall>(&NoParams {}).await;
             let players = list.unwrap().players;
-            let known = players.iter().any(|p| p.player_id == own && p.reachable);
+            let known = players
+                .iter()
+                .any(|p| p.player_id == own.into() && p.reachable);
             known.then_some(())
         })
         .await;
         let entry = state(&d, own).await.entry_id;
-        let to = json!({ "from": own, "to": PLAYER, "entryId": entry });
+        let to = json!({
+            "from": PlayerId::from(own),
+            "to": PlayerId::from(PLAYER),
+            "entryId": entry,
+        });
         call(&d, "playback.move", to).await;
         loop {
             if let Event::Playback(event) = d.next_event().await.unwrap().unwrap()
-                && event.player == Some(PLAYER)
+                && event.player_id == Some(PLAYER.into())
                 && event.state.status == PlaybackStatus::Playing
             {
                 assert_eq!(event.state.entry_id, entry);
@@ -735,10 +772,20 @@ async fn a_satellite_lists_plays_and_moves_to_the_speakers_of_its_hub() {
             }
         }
         hub.heard(PLAYER).await;
-        call(&d, "playback.pause", json!({ "player": PLAYER })).await;
+        call(
+            &d,
+            "playback.pause",
+            json!({ "playerId": PlayerId::from(PLAYER) }),
+        )
+        .await;
         holds("the speaker pauses", || !hub.speaker.is_playing()).await;
         assert_eq!(state(&d, PLAYER).await.status, PlaybackStatus::Paused);
-        call(&d, "playback.stop", json!({ "player": PLAYER })).await;
+        call(
+            &d,
+            "playback.stop",
+            json!({ "playerId": PlayerId::from(PLAYER) }),
+        )
+        .await;
         let listens = hub.listens(2).await;
         assert_eq!(listens[0].player, own.as_bytes());
         listens[1].was_on_the_speaker();
@@ -807,7 +854,10 @@ async fn a_hub_that_dies_keeps_the_listen_and_comes_back_paused_and_silent() {
         let mut client = Process::client(&data_dir).await;
         let tracks = library(&mut client, &scratch).await;
         found(&client).await;
-        let play = json!({ "player": PLAYER, "source": { "type": "tracks", "ids": tracks } });
+        let play = json!({
+            "playerId": PlayerId::from(PLAYER),
+            "source": { "type": "tracks", "trackIds": tracks.map(TrackId::from) },
+        });
         call(&client, "playback.play", play).await;
         // Past a checkpoint, so that it comes back to a place in the track.
         let staged = database(&data_dir, "server.db");
@@ -866,7 +916,12 @@ async fn a_hub_that_dies_keeps_the_listen_and_comes_back_paused_and_silent() {
         assert_eq!(status["keptAwake"], false, "{status}");
         // Play loads it afresh, and carries the listen on.
         let fetches = speaker.fetched().len();
-        call(&client, "playback.resume", json!({ "player": PLAYER })).await;
+        call(
+            &client,
+            "playback.resume",
+            json!({ "playerId": PlayerId::from(PLAYER) }),
+        )
+        .await;
         holds("the speaker fetches it again", || {
             speaker.fetched().len() > fetches && speaker.calls("Play").len() == 1
         })
@@ -878,7 +933,12 @@ async fn a_hub_that_dies_keeps_the_listen_and_comes_back_paused_and_silent() {
             on.then_some(())
         })
         .await;
-        call(&client, "playback.stop", json!({ "player": PLAYER })).await;
+        call(
+            &client,
+            "playback.stop",
+            json!({ "playerId": PlayerId::from(PLAYER) }),
+        )
+        .await;
         let resumed = listens(&data_dir, 2).await.remove(1);
         resumed.was_on_the_speaker();
         assert_eq!(resumed.continues, Some(listen.id));
@@ -922,8 +982,8 @@ async fn stalled_local_audio_open_does_not_block_independent_external_player() {
             .call_raw(
                 "playback.play",
                 json!({
-                    "idempotencyKey": key(),
-                    "source": { "type": "tracks", "ids": tracks },
+                    "commandId": CommandId::from(key()),
+                    "source": { "type": "tracks", "trackIds": tracks.map(TrackId::from) },
                 }),
             )
             .await;
@@ -1002,9 +1062,9 @@ async fn tick_driven_handoff_stalled_open_does_not_block_reads_or_ratings() {
     let arrived = entered.notified();
     hub.client
         .call::<PlaybackMove>(&PlaybackMoveParams {
-            idempotency_key: key(),
-            from: PLAYER,
-            to: hub.server.server_id(),
+            command_id: key().into(),
+            from: PLAYER.into(),
+            to: hub.server.server_id().into(),
             entry_id,
         })
         .await
@@ -1023,11 +1083,11 @@ async fn tick_driven_handoff_stalled_open_does_not_block_reads_or_ratings() {
     .unwrap();
     assert_eq!(local.status, PlaybackStatus::Buffering);
 
-    // 2. ratings.set commits immediately without waiting on the stalled open.
+    // 2. library.setRating commits immediately without waiting on the stalled open.
     let rated = tokio::time::timeout(
         Duration::from_secs(2),
-        hub.client.call::<RatingsSet>(&RatingSetParams {
-            idempotency_key: key(),
+        hub.client.call::<LibrarySetRating>(&RatingSetParams {
+            command_id: key().into(),
             recording_id,
             rating: Some(80),
         }),

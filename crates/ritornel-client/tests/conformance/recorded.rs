@@ -199,7 +199,10 @@ async fn recorded_out_of_order_responses_match_their_callers() {
                 );
                 let players = players.unwrap();
                 assert_eq!(players.players.len(), 1);
-                assert_eq!(players.players[0].player_id, desc.server.server_id);
+                assert_eq!(
+                    players.players[0].player_id,
+                    Id::from(desc.server.server_id).into()
+                );
                 assert!(jobs.unwrap().jobs.is_empty());
 
                 let state = client
@@ -433,21 +436,21 @@ async fn recorded_held_and_lost_connection_and_targeted_player_subscription() {
                 let server_id = desc.server.server_id;
 
                 let sub = client1
-                    .subscribe_player(server_id, &[Topic::Playback, Topic::Queue])
+                    .subscribe_player(Id::from(server_id), &[Topic::Playback, Topic::Queue])
                     .await
                     .unwrap();
-                assert_eq!(sub.player, Some(server_id));
+                assert_eq!(sub.player_id, Some(Id::from(server_id).into()));
                 assert_eq!(sub.topics, vec![Topic::Playback, Topic::Queue]);
 
                 let unsub = client1
-                    .unsubscribe_player(server_id, &[Topic::Queue])
+                    .unsubscribe_player(Id::from(server_id), &[Topic::Queue])
                     .await
                     .unwrap();
-                assert_eq!(unsub.player, Some(server_id));
+                assert_eq!(unsub.player_id, Some(Id::from(server_id).into()));
                 assert_eq!(unsub.topics, vec![Topic::Playback]);
 
                 let bad = client1
-                    .subscribe_player(server_id, &[Topic::Servers])
+                    .subscribe_player(Id::from(server_id), &[Topic::Servers])
                     .await
                     .unwrap_err();
                 assert!(matches!(bad, Error::Call(rpc) if rpc.data.code == ErrorCode::Invalid));
@@ -476,13 +479,13 @@ async fn recorded_held_and_lost_connection_and_targeted_player_subscription() {
             async {
                 client2.hello(&hello_params()).await.unwrap();
                 let pause = PlaybackCommandParams {
-                    player: None,
-                    idempotency_key,
+                    player_id: None,
+                    command_id: idempotency_key.into(),
                 };
                 let first = client2.call::<PlaybackPause>(&pause).await.unwrap();
                 let retry = client2.call::<PlaybackPause>(&pause).await.unwrap();
                 assert_eq!(first, retry);
-                assert_eq!(first.receipt.command_id, idempotency_key);
+                assert_eq!(first.receipt.command_id, idempotency_key.into());
                 assert_eq!(first.receipt.status, ReceiptStatus::Done);
                 assert_eq!(drain_to_end(&mut client2).await, []);
             },

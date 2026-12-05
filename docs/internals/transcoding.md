@@ -45,7 +45,7 @@ ritornelctl transcode run --profile opus-160 <appearance-id> <appearance-id>
 ritornelctl transcode prune
 ```
 
-A full session on the hub submits one to 128 track appearance IDs to `transcode.start`, which warms the encode cache. The durable job records the resolved profile and chooses a local, present copy of each appearance without opening it. `jobs.get` then says what came of each, in request order:
+A full session on the hub submits one to 128 track appearance IDs to `transcode.run` (`encode`), which warms the encode cache. The durable job records the resolved profile and chooses a local, present copy of each appearance without opening it. `jobs.get` then says what came of each, in request order:
 
 | Outcome | Meaning |
 |---|---|
@@ -56,7 +56,7 @@ A full session on the hub submits one to 128 track appearance IDs to `transcode.
 
 Encoder stderr stays beside the staged audio in the cache attempt directory.
 
-One track that is blocked or fails does not fail the batch: the job succeeds and counts it. The CLI waits for the terminal job, prints each outcome and returns a failing exit status if any track was blocked or failed. Interrupting the CLI leaves the durable job on the hub. A client can cancel it with `jobs.cancel`. `transcode.prune` removes unpinned encodes. The server leaves the masters in place.
+One track that is blocked or fails does not fail the batch: the job succeeds and counts it. The CLI waits for the terminal job, prints each outcome and returns a failing exit status if any track was blocked or failed. Interrupting the CLI leaves the durable job on the hub. A client can cancel it with `jobs.cancel`. `transcode.run` (`prune`) removes unpinned encodes. The server leaves the masters in place.
 
 ## Prepared transfers
 

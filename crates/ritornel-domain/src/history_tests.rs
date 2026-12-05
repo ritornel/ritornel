@@ -80,7 +80,7 @@ fn bound() -> HashMap<SourceItemKey, Binding> {
 fn derive_with(
     listens: &[Listen],
     corrections: &[Correction],
-    periods: &[ZonePeriod],
+    periods: &[TimeZonePeriod],
 ) -> Vec<Play> {
     derive(&Inputs {
         listens,
@@ -474,13 +474,13 @@ fn a_zone_that_says_nothing_gives_way_to_the_listeners_zone_for_that_date() {
     let mut no_zone = listen(2, 2, 200_000);
     no_zone.zone = None;
     let periods = [
-        ZonePeriod {
+        TimeZonePeriod {
             listener: lis(1),
             zone: "Europe/Lisbon".to_owned(),
             from_ms: None,
             to_ms: Some(T0 + 15 * MINUTE),
         },
-        ZonePeriod {
+        TimeZonePeriod {
             listener: lis(1),
             zone: "Asia/Tokyo".to_owned(),
             from_ms: Some(T0 + 15 * MINUTE),
@@ -673,7 +673,7 @@ fn derive_all(
     listens: &[Listen],
     imports: &[Import],
     corrections: &[Correction],
-    periods: &[ZonePeriod],
+    periods: &[TimeZonePeriod],
 ) -> Vec<Play> {
     derive(&Inputs {
         listens,
@@ -695,13 +695,13 @@ fn an_import_counts_by_its_sources_verdict_and_is_dated_in_the_listeners_zone_th
     // New York.
     let at = 1_246_404_600_000;
     let periods = [
-        ZonePeriod {
+        TimeZonePeriod {
             listener: lis(1),
             zone: "America/New_York".to_owned(),
             from_ms: None,
             to_ms: None,
         },
-        ZonePeriod {
+        TimeZonePeriod {
             listener: lis(1),
             zone: "Europe/Helsinki".to_owned(),
             from_ms: Some(1_243_814_400_000),
@@ -806,7 +806,7 @@ fn played_time_stays_within_the_range_of_a_play() {
 
 #[test]
 fn an_unrecognised_captured_zone_leaves_room_for_the_listeners_zone() {
-    let period = ZonePeriod {
+    let period = TimeZonePeriod {
         listener: lis(1),
         zone: "Asia/Tokyo".to_owned(),
         from_ms: None,
@@ -1258,7 +1258,7 @@ fn line(observation: i64) -> DeviceLine {
     }
 }
 
-fn derive_lines_of(lines: &[DeviceLine], periods: &[ZonePeriod]) -> Vec<Play> {
+fn derive_lines_of(lines: &[DeviceLine], periods: &[TimeZonePeriod]) -> Vec<Play> {
     derive(&Inputs {
         listens: &[],
         imports: &[],
@@ -1287,7 +1287,7 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
     );
     // Five hours behind, the same wall clock is five hours later, which is
     // after a read an hour on: it is not believed.
-    let chicago = [ZonePeriod {
+    let chicago = [TimeZonePeriod {
         listener: lis(1),
         zone: "America/Chicago".to_owned(),
         from_ms: None,
@@ -1323,7 +1323,7 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
 
 #[test]
 fn a_utc_device_log_dates_directly_and_uses_zone_only_for_calendar_fields() {
-    let chicago = [ZonePeriod {
+    let chicago = [TimeZonePeriod {
         listener: lis(1),
         zone: "America/Chicago".to_owned(),
         from_ms: None,
@@ -1375,7 +1375,7 @@ fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
     assert_eq!(play.time.anchor, TimeAnchor::End);
 
     // Checked clock skew & agreement under both local and UTC.
-    let chicago = [ZonePeriod {
+    let chicago = [TimeZonePeriod {
         listener: lis(1),
         zone: "America/Chicago".to_owned(),
         from_ms: None,
@@ -1669,13 +1669,13 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     let boundary_ms = 1_794_765_600_000; // 2026-11-15T18:00:00Z
     let wall_1330_s = 1_794_749_400; // 2026-11-15T13:30:00 as wall seconds
     let periods = vec![
-        ZonePeriod {
+        TimeZonePeriod {
             listener: lis(1),
             zone: "America/Los_Angeles".to_owned(),
             from_ms: None,
             to_ms: Some(boundary_ms),
         },
-        ZonePeriod {
+        TimeZonePeriod {
             listener: lis(1),
             zone: "America/New_York".to_owned(),
             from_ms: Some(boundary_ms),
@@ -1729,7 +1729,7 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     // Fall-back period starting between the two occurrences of 01:30 must accept
     // the second occurrence (06:30Z) instead of discarding the period after
     // testing only 05:30Z.
-    let fold_periods = vec![ZonePeriod {
+    let fold_periods = vec![TimeZonePeriod {
         listener: lis(1),
         zone: "America/New_York".to_owned(),
         from_ms: Some(1_793_512_800_000), // 2026-11-01T06:00:00Z
@@ -1783,13 +1783,13 @@ fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
     // before the boundary, so its calendar zone must come from the start time.
     let boundary_ms = WALL * 1000 - 120_000;
     let periods = vec![
-        ZonePeriod {
+        TimeZonePeriod {
             listener: lis(1),
             zone: "America/Los_Angeles".to_owned(),
             from_ms: None,
             to_ms: Some(boundary_ms),
         },
-        ZonePeriod {
+        TimeZonePeriod {
             listener: lis(1),
             zone: "America/New_York".to_owned(),
             from_ms: Some(boundary_ms),

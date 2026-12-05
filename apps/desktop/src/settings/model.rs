@@ -17,17 +17,17 @@ use std::time::{Duration, Instant};
 use gpui::{AnyWindowHandle, AppContext, Context, Entity, Subscription, Task};
 use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{
-    ArtistsImportPictures, ArtistsPictureFolders, HistorySetZones, HistoryZones, JobsCancel,
+    HealthDismiss, HistorySetTimeZones, HistoryTimeZones, ImagesFolders, ImagesImport, JobsCancel,
     JobsList, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart, LastfmSignOut,
-    LastfmStatusCall, LastfmSync, LibraryCreate, LibrarySetWatching, RecordDismiss, ScanStart,
-    ServerStatus as StatusCall, SourcesAdd, SourcesList,
+    LastfmStatusCall, LastfmSync, LibraryCreate, LibraryScan, ServerStatus as StatusCall,
+    SourcesAdd, SourcesList, SourcesSetWatching,
 };
 use ritornel_contract::{
-    DismissParams, ErrorCode, Event, Id, ImportPicturesParams, Job, JobCancelParams, JobState,
-    JobTarget, KeyParams, LastfmStatus, LastfmSyncParams, LibraryCreateParams, LibraryCreated,
-    Method, NoParams, PictureFolders, ReceiptStatus, ScanStartParams, ScrobblingParams, SecretUrl,
-    ServerRole, ServerStatus, SetZonesParams, SignInFinishParams, Source, SourceAdded,
-    SourcesAddParams, WatchingParams, ZonePeriod, ZonePeriods,
+    DismissParams, ErrorCode, Event, Id, ImageFolders, ImportImagesParams, Job, JobCancelParams,
+    JobState, JobTarget, KeyParams, LastfmStatus, LastfmSyncParams, LibraryCreateParams,
+    LibraryCreated, Method, NoParams, ReceiptStatus, ScanStartParams, ScrobblingParams, SecretUrl,
+    ServerRole, ServerStatus, SetTimeZonesParams, SignInFinishParams, Source, SourceAdded,
+    SourcesAddParams, TimeZonePeriod, TimeZonePeriods, WatchingParams,
 };
 
 use crate::link::{Link, LinkEvent};
@@ -91,11 +91,11 @@ pub(crate) enum Zones {
     NoLibrary,
     Failed(String),
     /// The periods, and the revision of them an edit is decided on.
-    Loaded(ZonePeriods),
+    Loaded(TimeZonePeriods),
 }
 
 impl Zones {
-    pub(crate) fn loaded(&self) -> Option<&[ZonePeriod]> {
+    pub(crate) fn loaded(&self) -> Option<&[TimeZonePeriod]> {
         match self {
             Self::Loaded(zones) => Some(&zones.periods),
             Self::Loading | Self::NoLibrary | Self::Failed(_) => None,
@@ -114,7 +114,7 @@ pub(crate) struct Model {
     /// The newest scan of each source, by its ID.
     pub scans: HashMap<Id, Job>,
     sources_read: u64,
-    pub pictures: Option<PictureFolders>,
+    pub pictures: Option<ImageFolders>,
     pub lastfm: Option<LastfmStatus>,
     pub zones: Zones,
     zones_read: u64,
@@ -186,7 +186,7 @@ fn key() -> Result<Id, Error> {
 /// client has just made one.
 async fn make_library(net: &Arc<Net>) -> Result<(), Error> {
     let params = LibraryCreateParams {
-        idempotency_key: key()?,
+        command_id: (key()?).into(),
     };
     made_or_found(ask::<LibraryCreate>(net, params).await)
 }
@@ -272,7 +272,7 @@ const SET_ZONES_TIMEOUT: Duration = Duration::from_secs(125);
 /// The source a scan job is of, or `None` for any other job.
 fn scanned(job: &Job) -> Option<Id> {
     match (job.kind.as_str(), job.target) {
-        ("scan", Some(JobTarget::Source { id })) => Some(id),
+        ("scan", Some(JobTarget::Source { source_id })) => Some(source_id.into()),
         _ => None,
     }
 }
@@ -472,12 +472,12 @@ impl Model {
         let asked = self.pictures_read;
         self.reading(
             cx,
-            |net| ask::<ArtistsPictureFolders>(&net, NoParams {}),
+            |net| ask::<ImagesFolders>(&net, NoParams {}),
             move |model, found, _| match found {
                 _ if asked != model.pictures_read => {}
                 Ok(pictures) => model.pictures = Some(pictures),
                 Err(error) if no_library(&error) => {
-                    model.pictures = Some(PictureFolders {
+                    model.pictures = Some(ImageFolders {
                         folders: Vec::new(),
                         last_import_at: None,
                         last_import: None,
@@ -524,7 +524,7 @@ impl Model {
         cx.notify();
         self.reading(
             cx,
-            |net| ask::<HistoryZones>(&net, NoParams {}),
+            |net| ask::<HistoryTimeZones>(&net, NoParams {}),
             move |model, found, _| {
                 if asked != model.zones_read {
                     return;
@@ -576,7 +576,7 @@ impl Model {
     }
 
     /// The picture folders as a change made here left them.
-    fn took_pictures(&mut self, pictures: PictureFolders) {
+    fn took_pictures(&mut self, pictures: ImageFolders) {
         self.pictures_read += 1;
         self.pictures = Some(pictures);
     }
@@ -689,17 +689,17 @@ impl Model {
             .iter()
             .flatten()
             .filter(|source| source.path.is_some())
-            .map(|source| source.source_id)
+            .map(|source| source.source_id.into())
             .collect();
         for source_id in here {
             self.reading(
                 cx,
                 |net| async move {
                     let params = ScanStartParams {
-                        idempotency_key: key()?,
-                        source_id,
+                        command_id: (key()?).into(),
+                        source_id: source_id.into(),
                     };
-                    ask::<ScanStart>(&net, params).await
+                    ask::<LibraryScan>(&net, params).await
                 },
                 move |model, started, cx| match started {
                     Ok(started) => model.heard_job(started.job, cx),
@@ -717,15 +717,15 @@ impl Model {
             .scans
             .values()
             .filter(|job| !is_ended(job))
-            .map(|job| job.job_id)
+            .map(|job| job.job_id.into())
             .collect();
         for job_id in running {
             self.reading(
                 cx,
                 |net| async move {
                     let params = JobCancelParams {
-                        idempotency_key: key()?,
-                        job_id,
+                        command_id: (key()?).into(),
+                        job_id: job_id.into(),
                     };
                     ask::<JobsCancel>(&net, params).await
                 },
@@ -786,7 +786,7 @@ impl Model {
                         format!("{base} {n}")
                     };
                     let params = SourcesAddParams {
-                        idempotency_key: key()?,
+                        command_id: (key()?).into(),
                         name,
                         path: path.clone(),
                     };
@@ -805,10 +805,10 @@ impl Model {
                     }
                 };
                 let params = ScanStartParams {
-                    idempotency_key: key()?,
+                    command_id: (key()?).into(),
                     source_id: added.source_id,
                 };
-                let started = ask::<ScanStart>(&net, params).await?;
+                let started = ask::<LibraryScan>(&net, params).await?;
                 Ok((added, started.job))
             },
             |model, (source, job), cx| {
@@ -830,10 +830,10 @@ impl Model {
             cx,
             move |net| async move {
                 let params = WatchingParams {
-                    idempotency_key: key()?,
+                    command_id: (key()?).into(),
                     on,
                 };
-                Ok(ask::<LibrarySetWatching>(&net, params).await?)
+                Ok(ask::<SourcesSetWatching>(&net, params).await?)
             },
             |model, set, _| model.took_status(|status| status.watch = Some(set.watch)),
         )
@@ -849,9 +849,9 @@ impl Model {
             cx,
             move |net| async move {
                 let params = DismissParams {
-                    idempotency_key: key()?,
+                    command_id: (key()?).into(),
                 };
-                Ok(ask::<RecordDismiss>(&net, params).await?)
+                Ok(ask::<HealthDismiss>(&net, params).await?)
             },
             |model, dismissed, _| {
                 model.took_status(|status| status.record = Some(dismissed.record));
@@ -924,20 +924,18 @@ impl Model {
                     } else {
                         format!("{base} {n}")
                     };
-                    let params = ImportPicturesParams {
-                        idempotency_key: key()?,
+                    let params = ImportImagesParams {
+                        command_id: (key()?).into(),
                         name,
                         path: folder.clone(),
                     };
-                    match ask_within::<ArtistsImportPictures>(&net, params, IMPORT_PICTURES_TIMEOUT)
-                        .await
-                    {
+                    match ask_within::<ImagesImport>(&net, params, IMPORT_PICTURES_TIMEOUT).await {
                         Ok(_) => break,
                         Err(error) if conflict(&error) && known.is_none() && n < 20 => n += 1,
                         Err(error) => return Err(error.into()),
                     }
                 }
-                Ok(ask::<ArtistsPictureFolders>(&net, NoParams {}).await?)
+                Ok(ask::<ImagesFolders>(&net, NoParams {}).await?)
             },
             |model, pictures, _| model.took_pictures(pictures),
         )
@@ -973,8 +971,8 @@ impl Model {
                 let until = Instant::now() + SIGN_IN_WAIT;
                 loop {
                     let params = SignInFinishParams {
-                        idempotency_key: key()?,
-                        sign_in: started.sign_in,
+                        command_id: (key()?).into(),
+                        service_auth_id: started.service_auth_id,
                     };
                     let finished = ask::<LastfmSignInFinish>(&net, params).await?;
                     if finished.receipt.status == ReceiptStatus::Done {
@@ -1028,7 +1026,7 @@ impl Model {
             cx,
             |net| async move {
                 let params = KeyParams {
-                    idempotency_key: key()?,
+                    command_id: (key()?).into(),
                 };
                 ask::<LastfmSignOut>(&net, params).await?;
                 Ok(ask::<LastfmStatusCall>(&net, NoParams {}).await?)
@@ -1045,7 +1043,7 @@ impl Model {
             cx,
             move |net| async move {
                 let params = ScrobblingParams {
-                    idempotency_key: key()?,
+                    command_id: (key()?).into(),
                     on,
                 };
                 ask::<LastfmSetScrobbling>(&net, params).await?;
@@ -1064,7 +1062,7 @@ impl Model {
             cx,
             |net| async move {
                 let params = LastfmSyncParams {
-                    idempotency_key: key()?,
+                    command_id: (key()?).into(),
                     full: false,
                 };
                 ask::<LastfmSync>(&net, params).await?;
@@ -1080,7 +1078,7 @@ impl Model {
     /// the server takes it only while that list is still what it has. One
     /// changed somewhere else is shown as it is now instead, and the task
     /// says the zones were not saved, so a form that is open stays so.
-    fn set_zones(&mut self, periods: Vec<ZonePeriod>, cx: &mut Context<Self>) -> Task<bool> {
+    fn set_zones(&mut self, periods: Vec<TimeZonePeriod>, cx: &mut Context<Self>) -> Task<bool> {
         let Zones::Loaded(shown) = &self.zones else {
             return Task::ready(false);
         };
@@ -1094,18 +1092,19 @@ impl Model {
             Group::Zones,
             cx,
             move |net| async move {
-                let params = SetZonesParams {
-                    idempotency_key: key()?,
+                let params = SetTimeZonesParams {
+                    command_id: (key()?).into(),
                     periods,
                     expected_revision,
                 };
-                let saved =
-                    match ask_within::<HistorySetZones>(&net, params, SET_ZONES_TIMEOUT).await {
-                        Ok(_) => true,
-                        Err(error) if conflict(&error) => false,
-                        Err(error) => return Err(error.into()),
-                    };
-                let read = ask::<HistoryZones>(&net, NoParams {}).await;
+                let saved = match ask_within::<HistorySetTimeZones>(&net, params, SET_ZONES_TIMEOUT)
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(error) if conflict(&error) => false,
+                    Err(error) => return Err(error.into()),
+                };
+                let read = ask::<HistoryTimeZones>(&net, NoParams {}).await;
                 Ok((saved, read.map_err(|error| trouble(&error))))
             },
             move |model, (saved, read), cx| {
@@ -1169,7 +1168,7 @@ impl Model {
         let Some(zones) = self.zones.loaded() else {
             return;
         };
-        let period = ZonePeriod {
+        let period = TimeZonePeriod {
             zone: adding.zone,
             from: (!adding.from.is_empty()).then_some(adding.from),
             until: None,
@@ -1202,7 +1201,7 @@ impl Model {
             cx.notify();
             return;
         }
-        let periods: Vec<ZonePeriod> = zones
+        let periods: Vec<TimeZonePeriod> = zones
             .iter()
             .enumerate()
             .filter(|(at, _)| *at != chosen)
@@ -1228,6 +1227,7 @@ pub(crate) fn new(link: Entity<Link>, quiet: bool, cx: &mut gpui::App) -> Entity
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::{CommandId, JobId, SourceId};
     use std::cell::{Cell, RefCell};
     use std::future::ready;
 
@@ -1239,7 +1239,7 @@ mod tests {
 
     fn params() -> SourcesAddParams {
         SourcesAddParams {
-            idempotency_key: Id::from_bytes([0xa1; 16]),
+            command_id: (Id::from_bytes([0xa1; 16])).into(),
             name: "Music".to_owned(),
             path: "/Volumes/Records/Music".to_owned(),
         }
@@ -1259,11 +1259,11 @@ mod tests {
 
     fn added(params: &SourcesAddParams) -> Result<SourceAdded, Error> {
         serde_json::from_value(json!({
-            "commandId": params.idempotency_key,
+            "commandId": CommandId::from(params.command_id),
             "status": "done",
             "revision": 2,
             "source": {
-                "sourceId": Id::from_bytes([0xb2; 16]),
+                "sourceId": SourceId::from(Id::from_bytes([0xb2; 16])),
                 "name": params.name,
                 "kind": "folder",
                 "path": params.path,
@@ -1380,7 +1380,7 @@ mod tests {
     fn a_start_reply_after_completion_leaves_the_scan_finished() -> Result<(), serde_json::Error> {
         let id = Id::from_bytes([1; 16]);
         let queued: Job = serde_json::from_value(serde_json::json!({
-            "jobId": id, "kind": "scan", "state": "queued", "createdAt": 1,
+            "jobId": JobId::from(id), "kind": "scan", "state": "queued", "createdAt": 1,
             "done": 0, "failed": 0, "skipped": 0, "bytes": 0
         }))?;
         let mut scans = HashMap::new();
@@ -1391,7 +1391,7 @@ mod tests {
         assert!(scans.get(&id).is_some_and(is_ended));
 
         let mut next = queued.clone();
-        next.job_id = Id::from_bytes([2; 16]);
+        next.job_id = (Id::from_bytes([2; 16])).into();
         assert!(!keep_scan(&mut scans, id, next.clone(), false));
         assert!(keep_scan(&mut scans, id, next.clone(), true));
         assert!(!keep_scan(&mut scans, id, queued, false));
@@ -1421,9 +1421,9 @@ mod tests {
         use ritornel_contract::{
             CONTRACT_VERSION, EVENT_METHOD, Event, Frame, FreeDisk, Id, ImportSchedule, Job,
             JobState, JobTarget, LastfmStatus, LibraryCreated, LibraryStatus, Notification,
-            Receipt, ReceiptStatus, Request, Response, RpcError, ScanStarted, ServerInfo,
-            ServerRole, ServerStatus, ServersEvent, Source, SourceAdded, SourceKind, Versions,
-            WatchStatus, WatchingParams, WatchingSet, ZonePeriod, ZonePeriods, ZonesSet,
+            Receipt, Request, Response, RpcError, ScanStarted, ServerInfo, ServerRole,
+            ServerStatus, ServersEvent, Source, SourceAdded, SourceKind, TimeZonePeriod,
+            TimeZonePeriods, TimeZonesSet, Versions, WatchStatus, WatchingParams, WatchingSet,
         };
         use serde_json::{Value, json};
         use tokio::sync::{mpsc, watch};
@@ -1467,11 +1467,11 @@ mod tests {
         struct ServerState {
             has_library: bool,
             zones_error: Option<String>,
-            zones: Vec<ZonePeriod>,
+            zones: Vec<TimeZonePeriod>,
             zones_revision: u64,
             sources: Vec<Source>,
             calls: HashMap<String, usize>,
-            sent_zones: Vec<Vec<ZonePeriod>>,
+            sent_zones: Vec<Vec<TimeZonePeriod>>,
             hold_zones: Option<Gate>,
             hold_set_zones: Option<Gate>,
             /// Holds `server.status`'s answer, as it was when asked.
@@ -1516,7 +1516,7 @@ mod tests {
                 let library_id = Id::from_bytes([0x20; 16]);
                 ServerStatus {
                     transcode: None,
-                    server_id,
+                    server_id: server_id.into(),
                     name: "Test Server".to_owned(),
                     role: if has_library {
                         ServerRole::Hub
@@ -1531,7 +1531,7 @@ mod tests {
                         library_schema: has_library.then_some(1),
                     },
                     library: has_library.then_some(LibraryStatus {
-                        library_id,
+                        library_id: library_id.into(),
                         revision: 1,
                     }),
                     free_disk: FreeDisk { data_bytes: None },
@@ -1579,7 +1579,7 @@ mod tests {
                         let fake = fake.clone();
                         let answers = answers.clone();
                         // Spawn each request independently so holding one RPC
-                        // (e.g. history.zones or scan.start) never blocks others
+                        // (e.g. history.timeZones or library.scan) never blocks others
                         // (e.g. server.status during Link::restate).
                         tokio::spawn(async move {
                             let (outcome, extra_event) = fake.handle(&request).await;
@@ -1619,17 +1619,17 @@ mod tests {
                     gate.wait().await;
                     return (said, None);
                 }
-                if request.method == "history.zones"
+                if request.method == "history.timeZones"
                     && let Some(gate) = zones_gate
                 {
                     gate.wait().await;
                 }
-                if request.method == "history.setZones"
+                if request.method == "history.setTimeZones"
                     && let Some(gate) = set_zones_gate
                 {
                     gate.wait().await;
                 }
-                if request.method == "scan.start"
+                if request.method == "library.scan"
                     && let Some(gate) = &self.hold_scan
                 {
                     gate.wait().await;
@@ -1650,7 +1650,7 @@ mod tests {
                 };
                 let outcome = match request.method.as_str() {
                     "server.status" => Self::status_now(&state),
-                    "library.setWatching" => {
+                    "sources.setWatching" => {
                         let params = request
                             .params
                             .clone()
@@ -1659,11 +1659,7 @@ mod tests {
                             Some(params) => {
                                 state.watching = Some(params.on);
                                 ok(serde_json::to_value(WatchingSet {
-                                    receipt: Receipt {
-                                        command_id: params.idempotency_key,
-                                        status: ReceiptStatus::Done,
-                                        revision: None,
-                                    },
+                                    receipt: Receipt::done(params.command_id, None),
                                     watch: Self::watch(params.on),
                                 }))
                             }
@@ -1684,7 +1680,7 @@ mod tests {
                             Ok(json!({ "jobs": [] }))
                         }
                     }
-                    "artists.pictureFolders" => {
+                    "images.folders" => {
                         if !state.has_library {
                             Err(no_lib())
                         } else {
@@ -1703,19 +1699,19 @@ mod tests {
                         import: ImportSchedule::default(),
                         deliveries: Vec::new(),
                     })),
-                    "history.zones" => {
+                    "history.timeZones" => {
                         if !state.has_library {
                             Err(no_lib())
                         } else if let Some(message) = &state.zones_error {
                             Err(RpcError::new(ErrorCode::Unavailable, message.clone()))
                         } else {
-                            ok(serde_json::to_value(ZonePeriods {
+                            ok(serde_json::to_value(TimeZonePeriods {
                                 periods: state.zones.clone(),
                                 revision: state.zones_revision,
                             }))
                         }
                     }
-                    "history.setZones" => {
+                    "history.setTimeZones" => {
                         if !state.has_library {
                             Err(no_lib())
                         } else {
@@ -1724,9 +1720,9 @@ mod tests {
                                 .clone()
                                 .ok_or_else(|| RpcError::new(ErrorCode::Invalid, "missing params"))
                                 .and_then(|raw| {
-                                    serde_json::from_value::<SetZonesParams>(raw).map_err(|err| {
-                                        RpcError::new(ErrorCode::Invalid, err.to_string())
-                                    })
+                                    serde_json::from_value::<SetTimeZonesParams>(raw).map_err(
+                                        |err| RpcError::new(ErrorCode::Invalid, err.to_string()),
+                                    )
                                 }) {
                                 Ok(params)
                                     if params
@@ -1739,12 +1735,8 @@ mod tests {
                                     state.zones_revision += 1;
                                     state.sent_zones.push(params.periods.clone());
                                     state.zones = params.periods;
-                                    ok(serde_json::to_value(ZonesSet {
-                                        receipt: Receipt {
-                                            command_id: params.idempotency_key,
-                                            status: ReceiptStatus::Done,
-                                            revision: Some(2),
-                                        },
+                                    ok(serde_json::to_value(TimeZonesSet {
+                                        receipt: Receipt::done(params.command_id, Some(2)),
                                         changed: 0,
                                     }))
                                 }
@@ -1756,14 +1748,16 @@ mod tests {
                         let key = request
                             .params
                             .as_ref()
-                            .and_then(|params| params.get("idempotencyKey"))
-                            .and_then(|value| serde_json::from_value::<Id>(value.clone()).ok())
-                            .unwrap_or_else(|| Id::from_bytes([0x30; 16]));
+                            .and_then(|params| params.get("commandId"))
+                            .and_then(|value| {
+                                serde_json::from_value::<CommandId>(value.clone()).ok()
+                            })
+                            .unwrap_or_else(|| Id::from_bytes([0x30; 16]).into());
                         state.has_library = true;
                         if self.emit_servers_on_create {
                             event = Some(Event::Servers(ServersEvent {
                                 server: ServerInfo {
-                                    server_id: Id::from_bytes([0x10; 16]),
+                                    server_id: (Id::from_bytes([0x10; 16])).into(),
                                     name: "Test Server".to_owned(),
                                     role: ServerRole::Hub,
                                     is_this_server: true,
@@ -1778,12 +1772,8 @@ mod tests {
                             }));
                         }
                         ok(serde_json::to_value(LibraryCreated {
-                            receipt: Receipt {
-                                command_id: key,
-                                status: ReceiptStatus::Done,
-                                revision: Some(1),
-                            },
-                            library_id: Id::from_bytes([0x20; 16]),
+                            receipt: Receipt::done(key, Some(1)),
+                            library_id: (Id::from_bytes([0x20; 16])).into(),
                         }))
                     }
                     "sources.add" => {
@@ -1801,18 +1791,14 @@ mod tests {
                                 }) {
                                 Ok(params) => {
                                     let source = Source {
-                                        source_id: Id::from_bytes([0x40; 16]),
+                                        source_id: (Id::from_bytes([0x40; 16])).into(),
                                         name: params.name,
                                         kind: SourceKind::Folder,
                                         path: Some(params.path),
                                     };
                                     state.sources.push(source.clone());
                                     ok(serde_json::to_value(SourceAdded {
-                                        receipt: Receipt {
-                                            command_id: params.idempotency_key,
-                                            status: ReceiptStatus::Done,
-                                            revision: Some(2),
-                                        },
+                                        receipt: Receipt::done(params.command_id, Some(2)),
                                         source,
                                     }))
                                 }
@@ -1820,23 +1806,27 @@ mod tests {
                             }
                         }
                     }
-                    "scan.start" => {
+                    "library.scan" => {
                         let key = request
                             .params
                             .as_ref()
-                            .and_then(|params| params.get("idempotencyKey"))
-                            .and_then(|value| serde_json::from_value::<Id>(value.clone()).ok())
-                            .unwrap_or_else(|| Id::from_bytes([0x50; 16]));
+                            .and_then(|params| params.get("commandId"))
+                            .and_then(|value| {
+                                serde_json::from_value::<CommandId>(value.clone()).ok()
+                            })
+                            .unwrap_or_else(|| Id::from_bytes([0x50; 16]).into());
                         let source_id = request
                             .params
                             .as_ref()
                             .and_then(|params| params.get("sourceId"))
-                            .and_then(|value| serde_json::from_value::<Id>(value.clone()).ok())
-                            .unwrap_or_else(|| Id::from_bytes([0x40; 16]));
+                            .and_then(|value| {
+                                serde_json::from_value::<SourceId>(value.clone()).ok()
+                            })
+                            .unwrap_or_else(|| Id::from_bytes([0x40; 16]).into());
                         let job = Job {
-                            job_id: Id::from_bytes([0x60; 16]),
+                            job_id: (Id::from_bytes([0x60; 16])).into(),
                             kind: "scan".to_owned(),
-                            target: Some(JobTarget::Source { id: source_id }),
+                            target: Some(JobTarget::Source { source_id }),
                             state: JobState::Running,
                             done: 0,
                             total: None,
@@ -1852,11 +1842,7 @@ mod tests {
                             sync: None,
                         };
                         ok(serde_json::to_value(ScanStarted {
-                            receipt: Receipt {
-                                command_id: key,
-                                status: ReceiptStatus::Accepted,
-                                revision: None,
-                            },
+                            receipt: Receipt::accepted(key, None),
                             job,
                         }))
                     }
@@ -1890,8 +1876,8 @@ mod tests {
             }
         }
 
-        fn period(zone: &str, from: Option<&str>) -> ZonePeriod {
-            ZonePeriod {
+        fn period(zone: &str, from: Option<&str>) -> TimeZonePeriod {
+            TimeZonePeriod {
                 zone: zone.to_owned(),
                 from: from.map(str::to_owned),
                 until: None,
@@ -1911,7 +1897,7 @@ mod tests {
             link.update(cx, |link, cx| link.connect(net, events, cx));
             let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
 
-            // Wait until history.zones is in flight and other initial reads finished.
+            // Wait until history.timeZones is in flight and other initial reads finished.
             wait_until(cx, "started reading zones", |cx| {
                 gate.reached() == 1 && model.read_with(cx, |m, _| m.lastfm.is_some())
             });
@@ -1932,7 +1918,7 @@ mod tests {
                 model.remove(cx);
             });
             cx.run_until_parked();
-            assert_eq!(fake.asked("history.setZones"), 0);
+            assert_eq!(fake.asked("history.setTimeZones"), 0);
 
             // Once the initial read finishes, adding preserves the server's periods.
             gate.release();
@@ -1949,7 +1935,7 @@ mod tests {
                 model.add(cx);
             });
             wait_until(cx, "saved added zone", |cx| {
-                fake.asked("history.setZones") == 1
+                fake.asked("history.setTimeZones") == 1
                     && model.read_with(cx, |m, _| !m.is_busy(Busy::Zones) && m.adding.is_none())
             });
             assert_eq!(
@@ -1994,7 +1980,7 @@ mod tests {
                 model.remove(cx);
             });
             cx.run_until_parked();
-            assert_eq!(fake.asked("history.setZones"), 0);
+            assert_eq!(fake.asked("history.setTimeZones"), 0);
 
             // Retrying transitions through Loading and enables editing once loaded.
             fake.lock().zones_error = None;
@@ -2017,7 +2003,7 @@ mod tests {
                 model.add(cx);
             });
             wait_until(cx, "saved zone after retry", |cx| {
-                fake.asked("history.setZones") == 1
+                fake.asked("history.setTimeZones") == 1
                     && model.read_with(cx, |m, _| !m.is_busy(Busy::Zones) && m.adding.is_none())
             });
             assert_eq!(
@@ -2059,8 +2045,8 @@ mod tests {
             assert!(model.read_with(cx, |m, _| m.is_busy(Busy::Adding)));
 
             // Wait until library.create triggered Link::restate (new Arc<Net>, same session)
-            // while scan.start is still in flight.
-            wait_until(cx, "restated status while scan.start is held", |cx| {
+            // while library.scan is still in flight.
+            wait_until(cx, "restated status while library.scan is held", |cx| {
                 scan_gate.reached() == 1
                     && link.read_with(cx, |link, _| {
                         link.net().is_some_and(|current| {
@@ -2235,7 +2221,7 @@ mod tests {
                 model.add(cx);
             });
             cx.run_until_parked();
-            assert_eq!(fake.asked("history.setZones"), 0);
+            assert_eq!(fake.asked("history.setTimeZones"), 0);
 
             // Releasing the refresh loads the server's new list with no stale selection.
             refresh_gate.release();
@@ -2268,7 +2254,7 @@ mod tests {
                 model.read_with(cx, |m, _| m.zones.is_loaded())
             });
 
-            // Hold history.setZones while a newer read_zones starts and fails.
+            // Hold history.setTimeZones while a newer read_zones starts and fails.
             let save_gate = Gate::hold();
             fake.lock().hold_set_zones = Some(save_gate.clone());
             model.update(cx, |model, cx| {
@@ -2333,13 +2319,13 @@ mod tests {
                 model.add(cx);
             });
             wait_until(cx, "refused the stale save", |cx| {
-                fake.asked("history.setZones") == 1
+                fake.asked("history.setTimeZones") == 1
                     && model.read_with(cx, |m, _| !m.is_busy(Busy::Zones))
             });
             cx.run_until_parked();
             // Nothing was written: the list is the other client's, what
             // happened is said, and the form is as it was.
-            assert_eq!(fake.lock().sent_zones, Vec::<Vec<ZonePeriod>>::new());
+            assert_eq!(fake.lock().sent_zones, Vec::<Vec<TimeZonePeriod>>::new());
             model.read_with(cx, |m, _| {
                 assert_eq!(m.zones.loaded(), Some(&[period("Europe/Paris", None)][..]));
                 assert_eq!(

@@ -11,12 +11,14 @@
     clippy::indexing_slicing
 )]
 
+use ritornel_contract::{CommandId, DeviceId, ImportRunId, ServerId};
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    CorrectionsLookup, DevicesList, LastfmReportCall, LibraryCreate, LibraryStats, LinkInvite,
+    CurationLookup, DevicesList, LastfmReportCall, LibraryCreate, LibraryStats, LinkInvite,
     LinkManage, LinkStatusCall, PlaybackGet, ServerStatus, SourcesAdd,
 };
 use ritornel_client::contract::{
@@ -98,7 +100,7 @@ async fn start_real_hub(dir: &Path) -> (Server, Client) {
     let client = connect_local_owner(dir, &hub).await;
     client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: test_id(1),
+            command_id: test_id(1).into(),
         })
         .await
         .unwrap();
@@ -171,7 +173,7 @@ fn below_floor_hub_descriptor_probe_rejects_current_satellite_without_burning_in
 
         let err = sat_client
             .call::<LinkManage>(&LinkManageParams::Join {
-                idempotency_key: test_id(2),
+                command_id: test_id(2).into(),
                 link: SecretUrl::new(older_hub.invite_link().to_string()),
             })
             .await
@@ -212,7 +214,7 @@ fn legacy_hub_descriptor_without_min_rejects_current_satellite() {
 
         let err = sat_client
             .call::<LinkManage>(&LinkManageParams::Join {
-                idempotency_key: test_id(3),
+                command_id: test_id(3).into(),
                 link: SecretUrl::new(older_hub.invite_link().to_string()),
             })
             .await
@@ -344,7 +346,7 @@ fn below_floor_satellite_link_rejected_by_current_hub_without_burning_invite() {
         // 400 ("that is not a request to link") without burning the invite.
         let legacy_body = json!({
             "secret": hex::encode(&invite.secret),
-            "serverId": sat_id,
+            "serverId": ServerId::from(sat_id),
             "name": "legacy-sat",
             "publicKey": hex::encode(&signer.public_key()),
             "proof": hex::encode(&[0x55u8; 64]),
@@ -440,14 +442,17 @@ async fn assert_satellite_pairs_with_synthetic_hub(
 
     let joined = sat_client
         .call::<LinkManage>(&LinkManageParams::Join {
-            idempotency_key: test_id(seed),
+            command_id: test_id(seed).into(),
             link: SecretUrl::new(hub.invite_link().to_string()),
         })
         .await
         .unwrap()
         .link_status;
     assert_eq!(joined.role, ServerRole::Satellite);
-    assert_eq!(joined.hub.as_ref().unwrap().server_id, hub.server_id());
+    assert_eq!(
+        joined.hub.as_ref().unwrap().server_id,
+        hub.server_id().into()
+    );
 
     // Forwarded call exercises hub reply decoding and ensures the satellite's
     // uplink has cached HubInfo.
@@ -476,8 +481,8 @@ async fn assert_satellite_pairs_with_synthetic_hub(
     assert!(!sat_client.can_feature(Capability::Lastfm));
     assert!(!sat_client.can::<DevicesList>());
     assert!(!sat_client.can_feature(Capability::Devices));
-    assert!(!sat_client.can::<CorrectionsLookup>());
-    assert!(!sat_client.can_feature(Capability::CorrectionsLookup));
+    assert!(!sat_client.can::<CurationLookup>());
+    assert!(!sat_client.can_feature(Capability::CurationLookup));
     assert!(!sat_client.can::<SourcesAdd>());
 
     let hub_stats = hub.stats().await;
@@ -599,7 +604,7 @@ fn newer_satellite_links_older_real_hub_with_capability_degradation() {
             .hello(&hello_params("newer-sat", ClientKind::Server, newer))
             .await
             .unwrap();
-        assert_eq!(desc.server.server_id, hub.server_id());
+        assert_eq!(desc.server.server_id, hub.server_id().into());
         assert_eq!(desc.server.contract_version, CONTRACT_VERSION);
         assert_eq!(desc.server.min_contract_version, MIN_CONTRACT_VERSION);
 
@@ -619,7 +624,12 @@ fn newer_satellite_links_older_real_hub_with_capability_degradation() {
             .call::<LinkStatusCall>(&NoParams {})
             .await
             .unwrap();
-        assert!(link_status.satellites.iter().any(|s| s.server_id == sat_id));
+        assert!(
+            link_status
+                .satellites
+                .iter()
+                .any(|s| s.server_id == sat_id.into())
+        );
 
         drop(link_client);
         drop(hub_client);
@@ -642,8 +652,8 @@ fn strict_deny_unknown_fields_enforced_against_real_hub() {
         // an unknown field fails Invalid naming that field.
         let manage_valid = json!({
             "type": "unlink",
-            "idempotencyKey": test_id(51),
-            "serverId": test_id(59),
+            "commandId": CommandId::from(test_id(51)),
+            "serverId": ServerId::from(test_id(59)),
         });
         let manage_control = client
             .call_raw("link.manage", manage_valid.clone())
@@ -665,8 +675,8 @@ fn strict_deny_unknown_fields_enforced_against_real_hub() {
         // 2. devices.set: valid control returns NotFound (never Invalid); adding
         // an unknown field fails Invalid naming that field.
         let devices_valid = json!({
-            "idempotencyKey": test_id(52),
-            "deviceId": test_id(53),
+            "commandId": CommandId::from(test_id(52)),
+            "deviceId": DeviceId::from(test_id(53)),
             "name": "Player",
         });
         let devices_control = client
@@ -696,8 +706,8 @@ fn strict_deny_unknown_fields_enforced_against_real_hub() {
             "artist": "Artist",
         });
         let imports_valid = json!({
-            "idempotencyKey": test_id(54),
-            "runId": test_id(55),
+            "commandId": CommandId::from(test_id(54)),
+            "importRunId": ImportRunId::from(test_id(55)),
             "piece": 0,
             "pieces": 1,
             "reader": "ritornelctl 0.2.0",
@@ -719,8 +729,8 @@ fn strict_deny_unknown_fields_enforced_against_real_hub() {
             .call_raw(
                 "imports.stage",
                 json!({
-                    "idempotencyKey": test_id(56),
-                    "runId": test_id(57),
+                    "commandId": CommandId::from(test_id(56)),
+                    "importRunId": ImportRunId::from(test_id(57)),
                     "piece": 0,
                     "pieces": 1,
                     "reader": "ritornelctl 0.2.0",

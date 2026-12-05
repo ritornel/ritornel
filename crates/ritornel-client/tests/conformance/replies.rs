@@ -9,7 +9,7 @@ use serde_json::json;
 use crate::held::{Held, desk, played, playing, seen};
 use crate::server::{connect, next_event, within};
 
-const ASK: PlaybackGetParams = PlaybackGetParams { player: None };
+const ASK: PlaybackGetParams = PlaybackGetParams { player_id: None };
 
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_answered_after_a_newer_event_does_not_undo_it() {

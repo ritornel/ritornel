@@ -8,10 +8,10 @@
 //! GET, HEAD  /v1/health          whether the server is up
 //! POST       /v1/ticket          trades the credential for a ticket that opens one socket
 //! GET        /v1/ws              the socket that carries calls and events
-//! GET, HEAD  /v1/art/{artId}/{size}
+//! GET, HEAD  /v1/art/{imageId}/{size}
 //!                                a cover, with the credential or a media token
 //! POST       /v1/link            a satellite joining, with an invite's secret (TLS only)
-//! GET, HEAD  /v1/audio/{appearanceId}/{sourceItemId}/{revision}
+//! GET, HEAD  /v1/audio/{trackId}/{sourceItemId}/{revision}
 //!                                a master, for a satellite, with its link session (TLS only)
 //! GET, HEAD  /v1/cache/derivative/{key}
 //!                                encoded audio, for a satellite, with its link session (TLS only)
@@ -70,7 +70,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use ritornel_contract::route::{self, Health, HealthStatus};
-use ritornel_contract::{Id, NONCE_PARAM, Permission, hex};
+use ritornel_contract::{Id, ImageId, NONCE_PARAM, Permission, SourceItemId, TrackId, hex};
 use ritornel_engine::playback::FileFacts;
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
@@ -577,7 +577,7 @@ async fn ticket(
 /// How much of a master is read from the disk at a time while it is sent.
 const AUDIO_CHUNK: usize = 256 * 1024;
 
-/// A master, for a satellite to play: `GET /v1/audio/{appearanceId}/
+/// A master, for a satellite to play: `GET /v1/audio/{trackId}/
 /// {sourceItemId}/{revision}`, as `link.copies` named it, whole or a range of
 /// it. Only a link session reads it. The file is sent as it is read, and
 /// refused, each time it is asked for, if it is
@@ -598,12 +598,13 @@ async fn audio(
             .into_response();
     }
     let (Ok(appearance), Ok(item), Ok(revision)) = (
-        appearance.parse::<Id>(),
-        item.parse::<Id>(),
+        appearance.parse::<TrackId>(),
+        item.parse::<SourceItemId>(),
         revision.parse::<i64>(),
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let (appearance, item) = (Id::from(appearance), Id::from(item));
     let pace = core.services.audio_pace;
     // Reading the library and opening the file wait on the disk.
     let opened = tokio::task::spawn_blocking(move || {
@@ -810,7 +811,7 @@ pub(crate) async fn stream_file(
     }
 }
 
-/// A cover: `GET /v1/art/{artId}/{size}`. From the cache if it is there,
+/// A cover: `GET /v1/art/{imageId}/{size}`. From the cache if it is there,
 /// or else made on a cover thread, newest request first. A client that
 /// goes before its cover is made has it dropped from the queue.
 ///
@@ -825,10 +826,10 @@ async fn art(
     if !auth.has(Permission::LibraryRead) {
         return (StatusCode::FORBIDDEN, "artwork requires library:read\n").into_response();
     }
-    let (Ok(art), Ok(size)) = (art.parse::<Id>(), size.parse::<u32>()) else {
+    let (Ok(art), Ok(size)) = (art.parse::<ImageId>(), size.parse::<u32>()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    cover(core, art, size).await
+    cover(core, art.into(), size).await
 }
 
 async fn cover(core: Arc<Core>, art: Id, size: u32) -> Response {

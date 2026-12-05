@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    LibraryCreate, LibrarySetWatching, LibraryStats, ScanStart, ServerStatus, SourcesAdd,
+    LibraryCreate, LibraryScan, LibraryStats, ServerStatus, SourcesAdd, SourcesSetWatching,
 };
 use ritornel_client::contract::{
     AutoTrigger, CONTRACT_VERSION, ClientKind, Event, HelloParams, JobState, LibraryCreateParams,
@@ -67,13 +67,13 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
         std::fs::copy(fixture("a.flac"), folder.join("Tin Weather/01.flac")).unwrap();
         client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
         let source = client
             .call::<SourcesAdd>(&SourcesAddParams {
-                idempotency_key: key(),
+                command_id: key().into(),
                 name: "music".to_owned(),
                 path: folder.to_str().unwrap().to_owned(),
             })
@@ -82,8 +82,8 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
             .source;
         client.subscribe(&[Topic::Jobs]).await.unwrap();
         let first = client
-            .call::<ScanStart>(&ScanStartParams {
-                idempotency_key: key(),
+            .call::<LibraryScan>(&ScanStartParams {
+                command_id: key().into(),
                 source_id: source.source_id,
             })
             .await
@@ -168,16 +168,16 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
 
         // Turned off from Settings, the hub says so; turned on, it watches.
         let set = |on: bool| WatchingParams {
-            idempotency_key: key(),
+            command_id: key().into(),
             on,
         };
         let off = client
-            .call::<LibrarySetWatching>(&set(false))
+            .call::<SourcesSetWatching>(&set(false))
             .await
             .unwrap();
         assert!(!off.watch.on && !off.watch.enabled);
         assert_eq!(off.watch.off.as_deref(), Some("watching is turned off"));
-        let on = client.call::<LibrarySetWatching>(&set(true)).await.unwrap();
+        let on = client.call::<SourcesSetWatching>(&set(true)).await.unwrap();
         assert!(on.watch.enabled);
         waiting.set("watching to turn back on");
         while !client

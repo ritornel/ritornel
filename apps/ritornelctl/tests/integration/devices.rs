@@ -43,7 +43,7 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
     let rules = scratch.0.join("rules.json");
     std::fs::write(
         &rules,
-        r#"[{"ruleId": "0190d5a4-1c2b-7000-8000-000000000001", "role": "in_order",
+        r#"[{"syncRuleId": "syncrule_0190d5a41c2b70008000000000000001", "role": "in_order",
              "list": "songs", "query": {}, "unit": "tracks"}]"#,
     )
     .unwrap();
@@ -109,7 +109,7 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
         &dir,
         &["devices", "actions", "The car", "--kind", "conflict"],
     )["rows"][0];
-    let conflict = conflict["actionId"].as_str().unwrap();
+    let conflict = conflict["syncActionId"].as_str().unwrap();
     let (code, ..) = ritornelctl(&dir, &["devices", "resolve", "The car", "keep-library"]);
     assert_eq!(code, Some(2), "neither a conflict nor all of them");
     ok(
@@ -123,7 +123,7 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
     let started = json(&dir, &["devices", "sync", "The car", "--no-wait"]);
     assert_eq!(started["status"], "accepted");
     let job = started["job"]["jobId"].as_str().unwrap();
-    assert!(started["runId"].is_string() && started.get("deviceId").is_none());
+    assert!(started["syncRunId"].is_string() && started.get("deviceId").is_none());
     until(&dir, &["jobs", job], |found| {
         found["job"]["state"] == "succeeded"
     });

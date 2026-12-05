@@ -8,7 +8,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, HelloParams, Id, MIN_CONTRACT_VERSION,
+    CONTRACT_VERSION, ClientKind, EntityId, HelloParams, IdKind, MIN_CONTRACT_VERSION,
 };
 use ritornel_client::{Client, EventError, local};
 
@@ -154,7 +154,7 @@ pub(crate) enum NameMatch<'a, T> {
     Ambiguous,
 }
 
-/// Outcome of resolving a user-supplied target (`name` or UUID `ID`) against a
+/// Outcome of resolving a user-supplied target (`name` or `ID`) against a
 /// list of named candidates.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TargetMatch<'a, T> {
@@ -193,22 +193,22 @@ pub(crate) fn match_name<'a, T>(
     }
 }
 
-/// Resolves `target` against `items` by exact [`Id`] or ASCII case-insensitive
-/// name (with an exact-case tie-break).
+/// Resolves `target` against `items` by exact [`EntityId`] or ASCII
+/// case-insensitive name (with an exact-case tie-break).
 ///
-/// If `target` parses as an [`Id`] and matches an item's ID, any other item
+/// If `target` parses as an [`EntityId`] and matches an item's ID, any other item
 /// whose name also matches `target` (ASCII case-insensitively) produces
 /// [`TargetMatch::IdNameConflict`] rather than silently routing to either item.
 /// If no item has that ID, lookup falls back to [`match_name`] so items whose
-/// name happens to look like a UUID remain reachable; if neither matches,
+/// name happens to look like an ID remain reachable; if neither matches,
 /// returns [`TargetMatch::NoSuchId`].
-pub(crate) fn match_target<'a, T>(
+pub(crate) fn match_target<'a, T, K: IdKind>(
     items: &'a [T],
     target: &str,
-    id: impl Fn(&T) -> Id,
+    id: impl Fn(&T) -> EntityId<K>,
     name: impl Fn(&T) -> &str,
 ) -> TargetMatch<'a, T> {
-    let wanted = target.parse::<Id>().ok();
+    let wanted = target.parse::<EntityId<K>>().ok();
     if let Some(wanted) = wanted
         && let Some(found) = items.iter().find(|item| id(item) == wanted)
     {
@@ -271,13 +271,15 @@ pub(crate) fn facts(lines: &[(&str, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ritornel_client::contract::{Id, PlayerId};
+
     use super::*;
 
     #[derive(Debug, PartialEq, Eq)]
-    struct Item<'a>(Id, &'a str);
+    struct Item<'a>(PlayerId, &'a str);
 
-    fn id(byte: u8) -> Id {
-        Id::from_bytes([byte; 16])
+    fn id(byte: u8) -> PlayerId {
+        Id::from_bytes([byte; 16]).into()
     }
 
     #[test]
@@ -299,7 +301,7 @@ mod tests {
 
         assert_eq!(lookup(&colliding_id), TargetMatch::One(&items[3]));
         assert_eq!(lookup(&id(98).to_string()), TargetMatch::NoSuchId);
-        // A UUID-shaped name stays reachable when no item carries that ID.
+        // An ID-shaped name stays reachable when no item carries that ID.
         assert_eq!(lookup(&missing_id), TargetMatch::One(&items[7]));
         // An item whose own name equals its own ID does not conflict with itself.
         assert_eq!(lookup(&self_named_id), TargetMatch::One(&items[6]));

@@ -9,8 +9,8 @@
 use std::io::Write;
 use std::time::Duration;
 
-use ritornel_client::contract::methods::ArtistsImportPictures;
-use ritornel_client::contract::{ImportPicturesParams, PicturesImported};
+use ritornel_client::contract::methods::ImagesImport;
+use ritornel_client::contract::{ImagesImported, ImportImagesParams};
 use ritornel_client::local;
 
 use crate::cli::{Error, PicturesArgs};
@@ -25,7 +25,7 @@ pub(crate) fn pictures(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     // The server is given the folder's real path, as `scan` gives it.
-    let folder = std::fs::canonicalize(&args.folder).map_err(Error::PictureFolder)?;
+    let folder = std::fs::canonicalize(&args.folder).map_err(Error::ImageFolder)?;
     let (Some(path), true) = (folder.to_str(), folder.is_dir()) else {
         return Err(Error::Usage(
             "artists pictures needs a folder whose path is UTF-8",
@@ -40,18 +40,18 @@ pub(crate) fn pictures(
             .to_owned(),
     };
     let key = ritornel_client::idempotency_key()?;
-    let params = ImportPicturesParams {
-        idempotency_key: key,
+    let params = ImportImagesParams {
+        command_id: key.into(),
         name,
         path: path.to_owned(),
     };
     let imported = server::ask_for(&args.server, env, Some(IMPORT_WAIT), async |client| {
-        client.call::<ArtistsImportPictures>(&params).await
+        client.call::<ImagesImport>(&params).await
     })?;
     server::print(&args.server, out, &imported, render)
 }
 
-fn render(imported: &PicturesImported) -> String {
+fn render(imported: &ImagesImported) -> String {
     server::facts(&[
         ("Artists", imported.artists.to_string()),
         ("By MusicBrainz ID", imported.by_mbid.to_string()),
@@ -66,16 +66,12 @@ fn render(imported: &PicturesImported) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ritornel_client::contract::{Id, Receipt, ReceiptStatus};
+    use ritornel_client::contract::{Id, Receipt};
 
     #[test]
     fn what_was_imported_is_one_fact_a_line() {
-        let imported = PicturesImported {
-            receipt: Receipt {
-                command_id: Id::from_bytes([1; 16]),
-                status: ReceiptStatus::Done,
-                revision: Some(4),
-            },
+        let imported = ImagesImported {
+            receipt: Receipt::done((Id::from_bytes([1; 16])).into(), Some(4)),
             artists: 487,
             by_mbid: 380,
             by_name: 20,

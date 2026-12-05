@@ -756,6 +756,7 @@ fn catalog_catch_up(library: &ritornel_engine::LibraryStore) -> Result<(), Error
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::{CommandId, PlayerId};
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
@@ -909,7 +910,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn repeat_one_reports_each_start_on_the_satellites_presence_connection() {
         use ritornel_client::Client;
-        use ritornel_contract::methods::{LibraryCreate, ScanStart, SourcesAdd};
+        use ritornel_contract::methods::{LibraryCreate, LibraryScan, SourcesAdd};
         use ritornel_contract::{
             Event, LibraryCreateParams, LinkPlayerEvent, ScanStartParams, SourcesAddParams, Topic,
         };
@@ -953,7 +954,7 @@ mod tests {
             let mut h = controller(&hub).await;
             let d = controller(&desk).await;
             h.call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -967,7 +968,7 @@ mod tests {
             .unwrap();
             let source = h
                 .call::<SourcesAdd>(&SourcesAddParams {
-                    idempotency_key: key(),
+                    command_id: key().into(),
                     name: "album".to_owned(),
                     path: music.to_str().unwrap().to_owned(),
                 })
@@ -976,8 +977,8 @@ mod tests {
                 .source;
             h.subscribe(&[Topic::Jobs, Topic::Players]).await.unwrap();
             let scan = h
-                .call::<ScanStart>(&ScanStartParams {
-                    idempotency_key: key(),
+                .call::<LibraryScan>(&ScanStartParams {
+                    command_id: key().into(),
                     source_id: source.source_id,
                 })
                 .await
@@ -992,10 +993,10 @@ mod tests {
                 }
             }
             let list = h
-                .call_raw("sources.tracks", json!({"path":music}))
+                .call_raw("sources.items", json!({"path":music}))
                 .await
                 .unwrap();
-            let appearance = list["tracks"][0]["appearanceId"].clone();
+            let appearance = list["tracks"][0]["trackId"].clone();
             let invite = h
                 .call_raw(
                     "link.invite",
@@ -1005,7 +1006,7 @@ mod tests {
                 .unwrap();
             d.call_raw(
                 "link.manage",
-                json!({"type":"join","idempotencyKey":key(),"link":invite["link"]}),
+                json!({"type":"join","commandId":CommandId::from(key()),"link":invite["link"]}),
             )
             .await
             .unwrap();
@@ -1017,24 +1018,31 @@ mod tests {
             let topics = [Topic::Playback, Topic::Progress, Topic::Queue];
             h.call_raw(
                 "events.subscribe",
-                json!({"player":desk.server_id(), "topics":topics}),
+                json!({"playerId":PlayerId::from(desk.server_id()), "topics":topics}),
             )
             .await
             .unwrap();
-            let forged = json!({"topic":"queue", "player":desk.server_id(), "queueRevision":1});
+            let forged = json!({
+                "topic":"queue",
+                "playerId":PlayerId::from(desk.server_id()),
+                "queueRevision":1,
+            });
             assert!(
                 matches!(h.call_raw("link.event", forged).await, Err(ritornel_client::Error::Call(e)) if e.kind() == ritornel_contract::ErrorCode::Forbidden)
             );
             let mut events = hub.core.player_events();
             d.call_raw(
                 "playback.set",
-                json!({"idempotencyKey":key(),"repeat":"one"}),
+                json!({"commandId":CommandId::from(key()),"repeat":"one"}),
             )
             .await
             .unwrap();
             d.call_raw(
                 "playback.play",
-                json!({"idempotencyKey":key(),"source":{"type":"tracks","ids":[appearance]}}),
+                json!({
+                    "commandId":CommandId::from(key()),
+                    "source":{"type":"tracks","trackIds": [appearance]},
+                }),
             )
             .await
             .unwrap();
@@ -1042,7 +1050,7 @@ mod tests {
                 loop {
                     let (player, event) = events.recv().await.unwrap();
                     if let LinkPlayerEvent::Began {
-                        appearance_id,
+                        track_id: appearance_id,
                         duration_ms,
                     } = event
                     {
@@ -1065,7 +1073,7 @@ mod tests {
             // Dropping it releases that session even while the desk stays online.
             d.call_raw(
                 "events.subscribe",
-                json!({"player":hub.server_id(), "topics":["queue"]}),
+                json!({"playerId":PlayerId::from(hub.server_id()), "topics":["queue"]}),
             )
             .await
             .unwrap();

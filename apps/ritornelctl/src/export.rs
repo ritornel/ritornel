@@ -28,7 +28,7 @@ pub(crate) fn export(
     let exported = server::ask_for(&args.server, env, None, async |client| {
         client
             .call::<HistoryExport>(&HistoryExportParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 folder,
             })
             .await

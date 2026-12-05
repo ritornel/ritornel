@@ -5,8 +5,8 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
-use ritornel_client::contract::methods::ServerLogsCall;
-use ritornel_client::contract::{LogLevel, MAX_LOG_LIMIT, ServerLogs, ServerLogsParams};
+use ritornel_client::contract::methods::OpsLogsCall;
+use ritornel_client::contract::{LogLevel, MAX_LOG_LIMIT, OpsLogs, OpsLogsParams};
 use ritornel_client::local;
 
 use crate::cli::{Error, LogLevelArg, LogsArgs};
@@ -43,8 +43,8 @@ pub(crate) fn logs(
             Err(error) => return Ok(Err(error)),
         };
         let logs = client
-            .call::<ServerLogsCall>(&ServerLogsParams {
-                server_id,
+            .call::<OpsLogsCall>(&OpsLogsParams {
+                server_id: server_id.map(Into::into),
                 limit,
                 min_level,
                 since_ms,
@@ -55,7 +55,7 @@ pub(crate) fn logs(
     server::print(&args.server, out, &result, render_logs)
 }
 
-fn render_logs(logs: &ServerLogs) -> String {
+fn render_logs(logs: &OpsLogs) -> String {
     if logs.entries.is_empty() {
         return if logs.truncated {
             "No matching log entries (log tail was truncated by scan limits, skipped oversized entries, or read errors).\n".to_owned()
@@ -103,15 +103,15 @@ mod tests {
 
     #[test]
     fn renders_empty_truncated_and_populated_log_tails() {
-        let empty = ServerLogs {
-            server_id: Id::from_bytes([1; 16]),
+        let empty = OpsLogs {
+            server_id: (Id::from_bytes([1; 16])).into(),
             name: "desk".to_owned(),
             entries: Vec::new(),
             truncated: false,
         };
         assert_eq!(render_logs(&empty), "No log entries.\n");
 
-        let empty_truncated = ServerLogs {
+        let empty_truncated = OpsLogs {
             truncated: true,
             ..empty
         };
@@ -123,8 +123,8 @@ mod tests {
         let mut fields = BTreeMap::new();
         fields.insert("pid".to_owned(), json!(4312));
         fields.insert("name".to_owned(), json!("desk"));
-        let logs = ServerLogs {
-            server_id: Id::from_bytes([1; 16]),
+        let logs = OpsLogs {
+            server_id: (Id::from_bytes([1; 16])).into(),
             name: "desk".to_owned(),
             entries: vec![LogEntry {
                 ts: "2026-11-15T22:33:02.123Z".to_owned(),
@@ -149,8 +149,8 @@ mod tests {
     fn log_renderer_escapes_control_ansi_and_bidi_sequences() {
         let mut fields = BTreeMap::new();
         fields.insert("bad\nkey".to_owned(), json!("val\x1b[31m\u{202e}x"));
-        let logs = ServerLogs {
-            server_id: Id::from_bytes([1; 16]),
+        let logs = OpsLogs {
+            server_id: (Id::from_bytes([1; 16])).into(),
             name: "desk".to_owned(),
             entries: vec![LogEntry {
                 ts: "2026-11-15T22:33:02.123Z\r".to_owned(),

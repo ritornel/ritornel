@@ -3,12 +3,12 @@
 use super::settings::set_by;
 use super::{Core, Stores};
 use crate::session::Session;
-use ritornel_contract::methods::{Method, TranscodePrune, TranscodeStart};
+use ritornel_contract::methods::{Method, TranscodeRun};
 use ritornel_contract::transcode::{
     EncoderCapability, JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome,
-    TranscodeParams, TranscodeStatus,
+    TranscodeParams, TranscodeRunParams, TranscodeStatus,
 };
-use ritornel_contract::{ErrorCode, Id, Receipt, ReceiptStatus, RpcError, Setting};
+use ritornel_contract::{ErrorCode, Id, Receipt, RpcError, Setting};
 use ritornel_engine::transcode::{
     EncodeItem, Encoder, EncoderId, Encoding, FlacEncoder, LameEncoder, MasterChoice, OpusEncoder,
     Profile, Target, TranscodePool,
@@ -18,6 +18,10 @@ use ritornel_engine::{
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Weak, atomic::AtomicBool};
+
+/// The kinds of the jobs `transcode.run` starts, as they are stored.
+pub(crate) const ENCODE_JOB: &str = "transcode.start";
+pub(crate) const PRUNE_JOB: &str = "transcode.prune";
 
 #[derive(Debug)]
 pub(crate) struct Transcodes {
@@ -94,28 +98,36 @@ impl Core {
         }))
     }
 
-    pub(super) fn start_transcode(
+    /// `transcode.run`: an encode or a prune, each a job.
+    pub(super) fn transcode_run(
         &self,
         stores: &Stores,
         session: &Session,
-        p: TranscodeParams,
+        p: &TranscodeRunParams,
         show_paths: bool,
     ) -> Result<JobStarted, RpcError> {
-        self.enqueue_transcode::<TranscodeStart>(
-            stores,
-            session,
-            &p,
-            p.idempotency_key,
-            show_paths,
-            || self.batch_request(&p),
-        )
+        match p {
+            TranscodeRunParams::Encode(encode) => {
+                self.enqueue_transcode(stores, session, p, ENCODE_JOB, show_paths, || {
+                    self.batch_request(encode)
+                })
+            }
+            TranscodeRunParams::Prune(_) => self.enqueue_transcode(
+                stores,
+                session,
+                p,
+                PRUNE_JOB,
+                show_paths,
+                || Ok("{}".into()),
+            ),
+        }
     }
 
     fn batch_request(&self, p: &TranscodeParams) -> Result<String, RpcError> {
         let service = self.transcodes().ok_or_else(|| {
             RpcError::new(ErrorCode::Unavailable, "transcode pool is unavailable")
         })?;
-        if p.appearances.is_empty() || p.appearances.len() > 128 {
+        if p.track_ids.is_empty() || p.track_ids.len() > 128 {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "select 1 to 128 appearances",
@@ -127,32 +139,29 @@ impl Core {
             .get(&p.profile)
             .ok_or_else(|| RpcError::new(ErrorCode::Invalid, "unknown transcode profile"))?;
         let request = BatchRequest {
-            appearances: p.appearances.clone(),
+            appearances: p.track_ids.iter().map(|&id| id.into()).collect::<Vec<_>>(),
             profile,
         };
         serde_json::to_string(&request)
             .map_err(|_| RpcError::new(ErrorCode::Internal, "cannot serialize transcode request"))
     }
 
-    pub(super) fn enqueue_transcode<M: Method>(
+    fn enqueue_transcode(
         &self,
         stores: &Stores,
         session: &Session,
-        p: &M::Params,
-        key: Id,
+        p: &TranscodeRunParams,
+        kind: &'static str,
         show_paths: bool,
         request: impl FnOnce() -> Result<String, RpcError>,
     ) -> Result<JobStarted, RpcError> {
+        let key = p.command_id();
         let command = Command {
-            id: key,
-            fingerprint: super::fingerprint::<M>(p)?,
+            id: key.into(),
+            fingerprint: super::fingerprint::<TranscodeRun>(p)?,
         };
         let response = |job: &ritornel_engine::Job| JobStarted {
-            receipt: Receipt {
-                command_id: key,
-                status: ReceiptStatus::Accepted,
-                revision: None,
-            },
+            receipt: Receipt::accepted(key, None),
             job: super::calls::job_for(job, show_paths),
         };
         // A retry can arrive after a startup profile was renamed or removed.
@@ -169,10 +178,10 @@ impl Core {
             .server()
             .start_job(
                 command,
-                M::NAME,
+                TranscodeRun::NAME,
                 NewJob {
-                    kind: M::NAME,
-                    dedupe_key: key.to_string(),
+                    kind,
+                    dedupe_key: Id::from(key).to_string(),
                     params_json: json,
                     target_kind: "server",
                     target: self.server_id,
@@ -196,7 +205,7 @@ impl Core {
             if let Some(stop) = cancel.stopped() {
                 return Err(Arc::new(Error::JobStopped(stop)));
             }
-            if job.kind == TranscodePrune::NAME {
+            if job.kind == PRUNE_JOB {
                 self.with_stores(|stores| s.pool.cache().prune_unpinned(stores.server()))
                     .ok_or(Error::WriterStopped)??;
                 return Ok(());
@@ -266,7 +275,7 @@ impl Core {
                 .into_iter()
                 .zip(outcomes.into_iter().flatten())
                 .map(|(appearance_id, outcome)| TranscodeItem {
-                    appearance_id,
+                    track_id: appearance_id.into(),
                     outcome,
                 })
                 .collect();

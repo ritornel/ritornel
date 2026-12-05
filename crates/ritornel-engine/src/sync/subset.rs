@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ritornel_contract::{SyncDeviceRole, SyncDeviceUnit};
+use ritornel_contract::{DeviceRole, DeviceUnit};
 
 use crate::Id;
 
@@ -13,9 +13,9 @@ pub struct Rule {
     /// The rule.
     pub id: Id,
     /// What it does.
-    pub role: SyncDeviceRole,
+    pub role: DeviceRole,
     /// What it is cut by.
-    pub unit: SyncDeviceUnit,
+    pub unit: DeviceUnit,
     /// The rows of its query it takes, already as many as it may: each the
     /// tracks of one, as an appearance and its release.
     pub rows: Vec<Vec<(i64, Option<i64>)>>,
@@ -34,13 +34,13 @@ pub struct Unit {
 /// each in the order the rules are in. An `exclude` takes from them all. An
 /// appearance belongs to the first that claims it.
 pub fn claim(rules: &[Rule]) -> Vec<Unit> {
-    let of = |role: SyncDeviceRole| rules.iter().filter(move |rule| rule.role == role);
-    let mut taken: HashSet<i64> = of(SyncDeviceRole::Exclude)
+    let of = |role: DeviceRole| rules.iter().filter(move |rule| rule.role == role);
+    let mut taken: HashSet<i64> = of(DeviceRole::Exclude)
         .flat_map(|rule| rule.rows.iter().flatten())
         .map(|(track, _)| *track)
         .collect();
     let mut units = Vec::new();
-    for rule in of(SyncDeviceRole::Always).chain(of(SyncDeviceRole::InOrder)) {
+    for rule in of(DeviceRole::Always).chain(of(DeviceRole::InOrder)) {
         // An album is one unit wherever in the order its tracks are. A track
         // on none is a unit of its own.
         let mut albums: HashMap<i64, usize> = HashMap::new();
@@ -48,7 +48,7 @@ pub fn claim(rules: &[Rule]) -> Vec<Unit> {
             if !taken.insert(track) {
                 continue;
             }
-            let release = release.filter(|_| rule.unit == SyncDeviceUnit::Albums);
+            let release = release.filter(|_| rule.unit == DeviceUnit::Albums);
             if let Some(unit) = release
                 .and_then(|release| albums.get(&release))
                 .and_then(|at| units.get_mut(*at))
@@ -73,12 +73,7 @@ pub fn claim(rules: &[Rule]) -> Vec<Unit> {
 mod tests {
     use super::*;
 
-    fn rule(
-        n: u8,
-        role: SyncDeviceRole,
-        unit: SyncDeviceUnit,
-        rows: &[&[(i64, Option<i64>)]],
-    ) -> Rule {
+    fn rule(n: u8, role: DeviceRole, unit: DeviceUnit, rows: &[&[(i64, Option<i64>)]]) -> Rule {
         Rule {
             id: Id::from_bytes([n; 16]),
             role,
@@ -96,8 +91,8 @@ mod tests {
 
     #[test]
     fn always_comes_first_an_exclude_takes_from_all_and_the_first_to_claim_has_it() {
-        use SyncDeviceRole::{Always, Exclude, InOrder};
-        use SyncDeviceUnit::{Albums, Tracks};
+        use DeviceRole::{Always, Exclude, InOrder};
+        use DeviceUnit::{Albums, Tracks};
         let first: &[(i64, Option<i64>)] = &[(1, Some(10)), (2, Some(10))];
         let second: &[(i64, Option<i64>)] = &[(3, Some(20)), (4, Some(20))];
         assert_eq!(
@@ -120,8 +115,8 @@ mod tests {
 
     #[test]
     fn a_unit_is_an_album_where_a_rule_says_so() {
-        use SyncDeviceRole::InOrder;
-        use SyncDeviceUnit::{Albums, Tracks};
+        use DeviceRole::InOrder;
+        use DeviceUnit::{Albums, Tracks};
         // Songs, whose records come and go in the order.
         let songs: Vec<[(i64, Option<i64>); 1]> = [
             (1, Some(10)),

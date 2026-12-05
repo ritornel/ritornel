@@ -7,9 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ritornel_contract::{
-    AlbumRef, Filter, ListKind, Predicate, Query, Sort, SortKey, SyncDeviceActionKind as Kind,
-    SyncDeviceActionReason as Reason, SyncDeviceBasis, SyncDeviceFormat, SyncDeviceHiRes,
-    SyncDeviceLossyTarget,
+    AlbumRef, DeviceBasis, DeviceFormat, DeviceHiRes, DeviceLossyTarget, Filter, ListKind,
+    Predicate, Query, Sort, SortKey, SyncActionKind as Kind, SyncActionReason as Reason,
 };
 use ritornel_device::{
     Authority, DeviceDriver, DeviceError, DeviceSession, Digest, Expected, InventoryScope, Marker,
@@ -87,8 +86,8 @@ fn rig() -> Rig {
         rig.scan(track.file);
     }
     fs::create_dir(rig.folder()).unwrap();
-    let format = serde_json::to_string(&SyncDeviceFormat::Lossless {
-        hi_res: SyncDeviceHiRes::Cd,
+    let format = serde_json::to_string(&DeviceFormat::Lossless {
+        hi_res: DeviceHiRes::Cd,
     })
     .unwrap();
     rig.sql(&format!(
@@ -326,7 +325,7 @@ impl Rig {
             tracks: &inputs.tracks,
             baselines: &inputs.baselines,
             seen: &seen,
-            basis: SyncDeviceBasis::Live,
+            basis: DeviceBasis::Live,
             storage: session.storage().unwrap(),
             settings: inputs.settings.room,
             choices: &[],
@@ -619,8 +618,8 @@ fn a_replace_by_another_format_cut_short_between_its_two_files_leaves_the_new_on
     let mut first = at.look();
     at.cut_off(1, &mut first, 4);
     at.look();
-    let format = serde_json::to_string(&SyncDeviceFormat::Encode {
-        target: SyncDeviceLossyTarget::Mp3 {
+    let format = serde_json::to_string(&DeviceFormat::Encode {
+        target: DeviceLossyTarget::Mp3 {
             mode: ritornel_contract::transcode::Mp3::V0,
         },
     })
@@ -1000,7 +999,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     };
     assert!(at.wanted().is_empty());
     let tracks = |ids: &[usize]| Predicate::Tracks {
-        appearance_ids: ids.iter().map(|n| at.appearances[*n]).collect(),
+        track_ids: ids.iter().map(|n| at.appearances[*n].into()).collect(),
     };
     let a = [
         at.appearance_id(0),
@@ -1054,7 +1053,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     at.sql("DELETE FROM sync_rule");
     let albums = Predicate::Albums {
         albums: vec![AlbumRef::Release {
-            id: Id::from_bytes([9; 16]),
+            id: (Id::from_bytes([9; 16])).into(),
         }],
     };
     at.rule(
@@ -1182,7 +1181,7 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
     );
     assert_eq!(first.encode_ms, 240_000, "it is remembered, and not kept");
     assert_eq!(first.to.sample_rate_hz, 44_100);
-    assert_eq!(first.how, ritornel_contract::SyncDeviceHow::Resample);
+    assert_eq!(first.how, ritornel_contract::DeviceHow::Resample);
     // Half its master's length, and then what the first really came to.
     let second = file(&inputs, a1);
     assert_eq!(

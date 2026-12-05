@@ -576,7 +576,7 @@ pub struct Binding {
 
 /// The zone a listener was in over a range of time.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ZonePeriod {
+pub struct TimeZonePeriod {
     /// Whose.
     pub listener: ListenerKey,
     /// The zone, by its IANA name.
@@ -667,7 +667,7 @@ pub struct Inputs<'a> {
     /// Every correction.
     pub corrections: &'a [Correction],
     /// The zones listeners were in.
-    pub zone_periods: &'a [ZonePeriod],
+    pub zone_periods: &'a [TimeZonePeriod],
     /// The play rule in force.
     pub rule: PlayRule,
     /// Spotify's streams in force. A scrobble joins one when the stream
@@ -873,8 +873,8 @@ pub fn date_listen(listen: &Listen) -> (i64, ClockBasis, i64) {
 pub fn assumed_zone(
     listener: ListenerKey,
     at_ms: i64,
-    periods: &[ZonePeriod],
-) -> Option<&ZonePeriod> {
+    periods: &[TimeZonePeriod],
+) -> Option<&TimeZonePeriod> {
     periods
         .iter()
         .filter(|period| {
@@ -891,7 +891,7 @@ pub fn assumed_zone(
 fn zone_of(
     listen: &Listen,
     event_at_ms: i64,
-    periods: &[ZonePeriod],
+    periods: &[TimeZonePeriod],
 ) -> (Option<String>, ZoneBasis) {
     let captured = listen.zone.as_ref().filter(|name| known_zone(name));
     if let Some(captured) = captured
@@ -911,7 +911,7 @@ fn zone_of(
 /// When an import was: the time its source gives, in UTC, read in the zone
 /// the listener was in then. With no zone known for that date it has an
 /// instant and no local date.
-fn import_time(import: &Import, periods: &[ZonePeriod]) -> PlayTime {
+fn import_time(import: &Import, periods: &[TimeZonePeriod]) -> PlayTime {
     let zone = assumed_zone(import.listener, import.played_at_ms, periods);
     let local = zone.and_then(|period| local_time(import.played_at_ms, &period.zone));
     PlayTime {
@@ -936,7 +936,7 @@ fn import_time(import: &Import, periods: &[ZonePeriod]) -> PlayTime {
 }
 
 /// When a play whose first listen is `head` was.
-fn play_time(head: &Listen, periods: &[ZonePeriod]) -> PlayTime {
+fn play_time(head: &Listen, periods: &[TimeZonePeriod]) -> PlayTime {
     let (event_at_ms, clock_basis, precision_ms) = date_listen(head);
     let (zone, zone_basis) = zone_of(head, event_at_ms, periods);
     let local = zone
@@ -1017,7 +1017,7 @@ pub fn device_instant(
     clock: LogClock,
     wall_s: i64,
     host_zone: Option<&str>,
-    periods: &[ZonePeriod],
+    periods: &[TimeZonePeriod],
 ) -> Option<(i64, Option<String>)> {
     let near = wall_s.checked_mul(1000)?;
     match clock {
@@ -1034,7 +1034,7 @@ pub fn device_instant(
             // Try candidate periods for this listener in the same priority order
             // as `assumed_zone` (latest `from_ms` first) and accept the first
             // whose converted UTC instant actually resolves back to that period.
-            let mut candidates: Vec<&ZonePeriod> = periods
+            let mut candidates: Vec<&TimeZonePeriod> = periods
                 .iter()
                 .filter(|period| period.listener == listener && known_zone(&period.zone))
                 .collect();
@@ -1070,7 +1070,7 @@ pub fn device_clock_skew_ms(
     device_ms: i64,
     host_ms: i64,
     host_zone: Option<&str>,
-    periods: &[ZonePeriod],
+    periods: &[TimeZonePeriod],
 ) -> Option<i64> {
     match clock {
         LogClock::Utc => device_ms.checked_sub(host_ms),
@@ -1132,7 +1132,7 @@ pub fn clock_agrees(
     device_ms: i64,
     host_ms: i64,
     host_zone: Option<&str>,
-    periods: &[ZonePeriod],
+    periods: &[TimeZonePeriod],
 ) -> Option<bool> {
     let skew = device_clock_skew_ms(listener, clock, device_ms, host_ms, host_zone, periods)?;
     Some(skew.unsigned_abs() <= DEVICE_CLOCK_TOLERANCE_MS.unsigned_abs())
@@ -1154,7 +1154,7 @@ pub fn device_start_ms(end_ms: i64, position_ms: Option<i64>, length_ms: Option<
 /// When the play a log's line tells of ended, if its time can be trusted:
 /// no earlier than the file was written, and no later than the line was
 /// read. A clock that fell back does not pass.
-pub fn date_line(line: &DeviceLine, periods: &[ZonePeriod]) -> Option<(i64, Option<String>)> {
+pub fn date_line(line: &DeviceLine, periods: &[TimeZonePeriod]) -> Option<(i64, Option<String>)> {
     let wall_s = line.ended_wall_s?;
     let (at, zone) = device_instant(
         line.listener,
@@ -1173,7 +1173,7 @@ pub fn date_line(line: &DeviceLine, periods: &[ZonePeriod]) -> Option<(i64, Opti
 /// with `anchor = End`. Because position is playback position rather than true
 /// elapsed time, seeks or resumes shift the derived start by up to the track's
 /// length; `precision_ms` reflects the clock's tolerance.
-fn line_time(line: &DeviceLine, periods: &[ZonePeriod]) -> PlayTime {
+fn line_time(line: &DeviceLine, periods: &[TimeZonePeriod]) -> PlayTime {
     let Some((end, end_zone)) = date_line(line, periods) else {
         return PlayTime {
             event_at_ms: None,
@@ -1697,7 +1697,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
 /// When a stream was: its end less the time played, in UTC, read in the
 /// zone the listener was in then, and marked as dated from its end, since
 /// a pause would make the start it gives late.
-fn stream_time(stream: &StreamImport, periods: &[ZonePeriod]) -> PlayTime {
+fn stream_time(stream: &StreamImport, periods: &[TimeZonePeriod]) -> PlayTime {
     let start = stream
         .record
         .ended_at

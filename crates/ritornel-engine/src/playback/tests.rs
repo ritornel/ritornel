@@ -4453,10 +4453,10 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     let replaced = dst.player.open_listen().unwrap();
     let source_listen = src.player.open_listen().unwrap();
     let movement = PlaybackMoveParams {
-        idempotency_key: id(0xd0),
-        from: id(0xa0),
-        to: id(0xa2),
-        entry_id: src.entry(),
+        command_id: id(0xd0).into(),
+        from: id(0xa0).into(),
+        to: id(0xa2).into(),
+        entry_id: src.entry().into(),
     };
     let take = LinkHandoffParams::Take { movement };
     let taken = src
@@ -4466,7 +4466,7 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     let HandoffResult::Taken { snapshot } = taken.clone() else {
         panic!("expected snapshot")
     };
-    assert_eq!(snapshot.listen, Some(source_listen));
+    assert_eq!(snapshot.observation_id, Some(Into::into(source_listen)));
     assert_eq!(snapshot.position_ms, 12_000);
     assert_eq!(
         src.player
@@ -4477,7 +4477,7 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     let retired = id(0xb3);
     let probe = LinkHandoffParams::Load {
         movement,
-        attempt: retired,
+        attempt: retired.into(),
         snapshot: None,
     };
     assert_eq!(
@@ -4488,7 +4488,7 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     );
     let late = LinkHandoffParams::Load {
         movement,
-        attempt: retired,
+        attempt: retired.into(),
         snapshot: Some(snapshot.clone()),
     };
     assert_eq!(
@@ -4500,7 +4500,7 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     assert_eq!(dst.player.open_listen(), Some(replaced));
     let load = LinkHandoffParams::Load {
         movement,
-        attempt: id(0xb4),
+        attempt: id(0xb4).into(),
         snapshot: Some(snapshot),
     };
     dst.player
@@ -4558,10 +4558,10 @@ fn a_delayed_release_leaves_music_the_listener_resumed_in_place() {
     let mut rig = Rig::new();
     rig.play(1);
     let movement = PlaybackMoveParams {
-        idempotency_key: id(0xc0),
-        from: id(1),
-        to: id(2),
-        entry_id: rig.entry(),
+        command_id: id(0xc0).into(),
+        from: id(1).into(),
+        to: id(2).into(),
+        entry_id: rig.entry().into(),
     };
     rig.player
         .handoff(
@@ -4579,7 +4579,7 @@ fn a_delayed_release_leaves_music_the_listener_resumed_in_place() {
             &mut Vec::new(),
         )
         .unwrap();
-    assert_eq!(rig.entry(), movement.entry_id);
+    assert_eq!(rig.entry(), movement.entry_id.into());
     assert_eq!(rig.player.status(), Status::Paused);
 }
 
@@ -4591,10 +4591,10 @@ fn a_gapless_join_during_take_reports_the_next_track_and_leaves_it_playing() {
     rig.play(2);
     rig.pass(ALBUM[2].length_ms - 1);
     let movement = PlaybackMoveParams {
-        idempotency_key: id(0xc3),
-        from: id(1),
-        to: id(2),
-        entry_id: rig.entry(),
+        command_id: id(0xc3).into(),
+        from: id(1).into(),
+        to: id(2).into(),
+        entry_id: rig.entry().into(),
     };
     rig.busy(2);
     let mut events = Vec::new();
@@ -4607,7 +4607,7 @@ fn a_gapless_join_during_take_reports_the_next_track_and_leaves_it_playing() {
             )
             .is_err()
     );
-    assert_ne!(rig.entry(), movement.entry_id);
+    assert_ne!(rig.entry(), movement.entry_id.into());
     assert_eq!(rig.player.status(), Status::Playing);
     assert!(events.iter().any(|e| matches!(e, super::PlayerEvent::Began { appearance, .. } if *appearance == rig.tracks[3])));
     rig.pass(1000);
@@ -4629,10 +4629,10 @@ fn taking_an_entry_that_already_drained_leaves_its_successor_on_the_source() {
     let mut rig = Rig::new();
     rig.play(2);
     let movement = PlaybackMoveParams {
-        idempotency_key: id(0xc4),
-        from: id(1),
-        to: id(2),
-        entry_id: rig.entry(),
+        command_id: id(0xc4).into(),
+        from: id(1).into(),
+        to: id(2).into(),
+        entry_id: rig.entry().into(),
     };
     rig.fake.advance(ALBUM[2].length_ms.unsigned_abs());
     assert!(
@@ -4645,7 +4645,7 @@ fn taking_an_entry_that_already_drained_leaves_its_successor_on_the_source() {
             .is_err()
     );
     rig.tick();
-    assert_ne!(rig.entry(), movement.entry_id);
+    assert_ne!(rig.entry(), movement.entry_id.into());
     assert_eq!(rig.player.status(), Status::Playing);
 }
 
@@ -4658,10 +4658,10 @@ fn a_shutdown_before_release_delivers_both_the_pause_and_the_actual_close() {
     let listen = rig.player.open_listen().unwrap();
     let mono = rig.stamps().sent_mono_ms;
     let movement = PlaybackMoveParams {
-        idempotency_key: id(0xce),
-        from: id(3),
-        to: id(4),
-        entry_id: rig.entry(),
+        command_id: id(0xce).into(),
+        from: id(3).into(),
+        to: id(4).into(),
+        entry_id: rig.entry().into(),
     };
     rig.player
         .handoff(
@@ -5317,10 +5317,10 @@ fn transient_tick_error_keeps_loaded_handoff_retryable() {
     src.pass(2_000);
     let entry_id = src.player.state().current.unwrap().entry_id;
     let movement = PlaybackMoveParams {
-        from: src.player.player_id(),
-        to: dst.player.player_id(),
-        entry_id,
-        idempotency_key: id(0xd1),
+        from: src.player.player_id().into(),
+        to: dst.player.player_id().into(),
+        entry_id: entry_id.into(),
+        command_id: id(0xd1).into(),
     };
     let HandoffResult::Taken { snapshot } = src
         .player
@@ -5337,7 +5337,7 @@ fn transient_tick_error_keeps_loaded_handoff_retryable() {
         .handoff(
             LinkHandoffParams::Load {
                 movement,
-                attempt: id(0xd2),
+                attempt: id(0xd2).into(),
                 snapshot: Some(snapshot),
             },
             &dst.server,
@@ -5435,10 +5435,10 @@ fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
     src.pass(1_000);
     let entry_id = src.player.state().current.unwrap().entry_id;
     let movement = PlaybackMoveParams {
-        from: src.player.player_id(),
-        to: dst.player.player_id(),
-        entry_id,
-        idempotency_key: id(0xd3),
+        from: src.player.player_id().into(),
+        to: dst.player.player_id().into(),
+        entry_id: entry_id.into(),
+        command_id: id(0xd3).into(),
     };
     let HandoffResult::Taken { snapshot } = src
         .player
@@ -5455,7 +5455,7 @@ fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
         .handoff(
             LinkHandoffParams::Load {
                 movement,
-                attempt: id(0xd4),
+                attempt: id(0xd4).into(),
                 snapshot: Some(snapshot),
             },
             &dst.server,
@@ -5599,10 +5599,10 @@ fn pausing_loaded_handoff_before_first_tick_still_reads_track_display() {
     src.pass(1_000);
     let entry_id = src.player.state().current.unwrap().entry_id;
     let movement = PlaybackMoveParams {
-        from: src.player.player_id(),
-        to: dst.player.player_id(),
-        entry_id,
-        idempotency_key: id(0xd7),
+        from: src.player.player_id().into(),
+        to: dst.player.player_id().into(),
+        entry_id: entry_id.into(),
+        command_id: id(0xd7).into(),
     };
     let HandoffResult::Taken { snapshot } = src
         .player
@@ -5619,7 +5619,7 @@ fn pausing_loaded_handoff_before_first_tick_still_reads_track_display() {
         .handoff(
             LinkHandoffParams::Load {
                 movement,
-                attempt: id(0xd8),
+                attempt: id(0xd8).into(),
                 snapshot: Some(snapshot),
             },
             &dst.server,

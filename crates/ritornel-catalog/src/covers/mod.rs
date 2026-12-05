@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use image::ImageDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use ritornel_contract::{ART_SIZES, ArtColor, Id};
+use ritornel_contract::{ART_SIZES, DominantColor, Id};
 use rusqlite::Connection;
 
 use crate::{Catalog, Error, ServerStore};
@@ -185,12 +185,12 @@ impl Covers {
 
     /// The colour of `art`, if the cache has worked it out: `Some(None)`
     /// for a picture that is close to grey.
-    pub fn cached_color(&self, art: Id) -> Option<Option<ArtColor>> {
+    pub fn cached_color(&self, art: Id) -> Option<Option<DominantColor>> {
         let text = std::fs::read_to_string(self.color_path(art)).ok()?;
         let mut parts = text.split_whitespace();
         match (parts.next(), parts.next()) {
             (Some("none"), None) => Some(None),
-            (Some(hue), Some(saturation)) => Some(Some(ArtColor {
+            (Some(hue), Some(saturation)) => Some(Some(DominantColor {
                 hue: hue.parse().ok()?,
                 saturation: saturation.parse().ok()?,
             })),
@@ -203,7 +203,7 @@ impl Covers {
     /// never larger than the largest of [`ART_SIZES`], and kept. `None` when
     /// it would take its source, read and decoded whole, which
     /// [`Covers::color_from`] does off the caller's way.
-    pub fn quick_color(&self, art: Id) -> Option<Option<ArtColor>> {
+    pub fn quick_color(&self, art: Id) -> Option<Option<DominantColor>> {
         if let Some(known) = self.cached_color(art) {
             return Some(known);
         }
@@ -223,7 +223,7 @@ impl Covers {
         library: &Catalog,
         servers: &ServerStore,
         art: Id,
-    ) -> Result<Option<ArtColor>, CoverError> {
+    ) -> Result<Option<DominantColor>, CoverError> {
         if let Some(color) = library.image_color(art)? {
             return Ok(Some(color));
         }
@@ -246,7 +246,7 @@ impl Covers {
         art: Id,
         roots: &[(String, String)],
         sources: &[Source],
-    ) -> Result<Option<ArtColor>, CoverError> {
+    ) -> Result<Option<DominantColor>, CoverError> {
         if let Some(known) = self.cached_color(art) {
             return Ok(known);
         }
@@ -264,7 +264,7 @@ impl Covers {
 
     /// Keeps a colour worked out. A cache that cannot be written loses
     /// nothing: the colour is worked out again next time.
-    fn store_color(&self, art: Id, color: Option<ArtColor>) {
+    fn store_color(&self, art: Id, color: Option<DominantColor>) {
         let text = match color {
             Some(color) => format!("{} {}", color.hue, color.saturation),
             None => "none".to_owned(),
@@ -362,13 +362,13 @@ const COLOR_SIDE: u32 = 24;
 /// for nothing), and the hue is the middle of the twelfth of the colour
 /// wheel that has the most, with the colour's strength there. `None` for a
 /// picture that is close to grey all over.
-pub(crate) fn color_of(decoded: &image::DynamicImage) -> Option<ArtColor> {
+pub(crate) fn color_of(decoded: &image::DynamicImage) -> Option<DominantColor> {
     let small = decoded.thumbnail_exact(COLOR_SIDE, COLOR_SIDE).to_rgb8();
     color_of_pixels(small.pixels().map(|pixel| pixel.0))
 }
 
 /// [`color_of`], from pixels already shrunk.
-fn color_of_pixels(pixels: impl Iterator<Item = [u8; 3]>) -> Option<ArtColor> {
+fn color_of_pixels(pixels: impl Iterator<Item = [u8; 3]>) -> Option<DominantColor> {
     // For each twelfth: its weight, and the weighted sums of the hue's sine
     // and cosine and of the saturation.
     let mut buckets = [[0.0_f64; 4]; 12];
@@ -402,7 +402,7 @@ fn color_of_pixels(pixels: impl Iterator<Item = [u8; 3]>) -> Option<ArtColor> {
         return None;
     }
     let hue = (best[1].atan2(best[2]).to_degrees() + 360.0) % 360.0;
-    Some(ArtColor {
+    Some(DominantColor {
         hue: (hue.round() as u16) % 360,
         saturation: (100.0 * best[3] / best[0]).round().clamp(0.0, 100.0) as u8,
     })
@@ -509,7 +509,7 @@ fn read_source(roots: &[(String, String)], source: &Source) -> Option<Vec<u8>> {
 
 impl Catalog {
     /// The durable hue and saturation of an image, once measured.
-    pub fn image_color(&self, art: Id) -> Result<Option<ArtColor>, Error> {
+    pub fn image_color(&self, art: Id) -> Result<Option<DominantColor>, Error> {
         use rusqlite::OptionalExtension;
         self.read(|db| {
             Ok(db
@@ -518,7 +518,7 @@ impl Catalog {
                      WHERE public_id = ?1 AND dominant_color IS NOT NULL",
                     [art.as_bytes()],
                     |row| {
-                        Ok(ArtColor {
+                        Ok(DominantColor {
                             hue: row.get(0)?,
                             saturation: row.get(1)?,
                         })
@@ -529,7 +529,7 @@ impl Catalog {
     }
 
     /// Stores a measured color once, stamping the image with its library revision.
-    fn remember_image_color(&self, art: Id, color: ArtColor) -> Result<(), Error> {
+    fn remember_image_color(&self, art: Id, color: DominantColor) -> Result<(), Error> {
         let request = crate::WriteRequest {
             method: "image.color",
             command: None,

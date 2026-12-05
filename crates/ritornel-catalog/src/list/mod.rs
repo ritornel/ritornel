@@ -137,9 +137,17 @@ impl Catalog {
     }
 
     /// The key a row of a list of `kind` is held by, from the ID a client
-    /// knows it by. `None` if no row of that kind has that ID.
+    /// knows it by: the row's prefixed ID, or its bare UUID. `None` if no row
+    /// of that kind has that ID.
     pub fn list_key(&self, kind: ListKind, id: &str) -> Result<Option<i64>, Error> {
-        let Ok(id) = id.parse::<crate::Id>() else {
+        use ritornel_contract::{ArtistId, ReleaseGroupId, ReleaseId, TrackId};
+        let typed = match kind {
+            ListKind::Artists => id.parse::<ArtistId>().map(crate::Id::from),
+            ListKind::Albums => (id.parse::<ReleaseGroupId>().map(crate::Id::from))
+                .or_else(|_| id.parse::<ReleaseId>().map(crate::Id::from)),
+            ListKind::Songs => id.parse::<TrackId>().map(crate::Id::from),
+        };
+        let Ok(id) = typed.or_else(|_| id.parse::<crate::Id>()) else {
             return Ok(None);
         };
         self.read(move |connection| open::key_of(connection, kind, id))

@@ -83,7 +83,7 @@ impl CardSnapshot {
         let art_id = state
             .filter(|s| s.entry_id.is_some())
             .and_then(|s| s.track.as_ref())
-            .and_then(|t| t.art_id);
+            .and_then(|t| t.image_id);
         let up_next = player.up_next.as_ref();
         let ahead: u64 = up_next.map_or(0, |q| {
             q.entries
@@ -97,8 +97,8 @@ impl CardSnapshot {
             .saturating_sub(player.position());
         let left_minutes = (ahead + here + 30_000) / 60_000;
         Self {
-            entry_id,
-            art_id,
+            entry_id: entry_id.map(Into::into),
+            art_id: art_id.map(Into::into),
             advancing: player.advancing(),
             repeat: state.map_or(Repeat::Off, |s| s.repeat),
             shuffle: state.is_some_and(|s| s.shuffle),
@@ -272,11 +272,15 @@ impl UpNextCard {
             .as_ref()
             .filter(|state| state.entry_id.is_some())
             .and_then(|state| state.track.as_ref())
-            .and_then(|track| track.art_id);
+            .and_then(|track| track.image_id.map(Id::from));
         let read = player.up_next.clone();
         let mut arts: Vec<Id> = now.into_iter().collect();
         if let Some(read) = &read {
-            arts.extend(read.entries.iter().filter_map(|entry| entry.track.art_id));
+            arts.extend(
+                read.entries
+                    .iter()
+                    .filter_map(|entry| entry.track.image_id.map(Id::from)),
+            );
         }
         self.covers
             .set_protected(arts.iter().copied().collect(), cx);
@@ -291,11 +295,15 @@ impl UpNextCard {
             && read
                 .entries
                 .iter()
-                .all(|entry| self.seen.contains(&entry.entry_id))
+                .all(|entry| self.seen.contains(&Id::from(entry.entry_id)))
         {
             return;
         }
-        let ids: HashSet<Id> = read.entries.iter().map(|entry| entry.entry_id).collect();
+        let ids: HashSet<Id> = read
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.into())
+            .collect();
         if self.last_revision.is_some_and(|last| read.revision > last) {
             self.fresh = ids.difference(&self.seen).copied().collect();
             self.fresh_since = Some(Instant::now());
@@ -397,8 +405,8 @@ impl UpNextCard {
 
     /// A cover, or its soft colours for a song with none, `side` points square.
     fn art(&self, track: &TrackSummary, side: f32, radius: f32, window: &Window) -> gpui::Div {
-        let picture = match track.art_id {
-            Some(art) => self.covers.peek(art, 88),
+        let picture = match track.image_id {
+            Some(art) => self.covers.peek(art.into(), 88),
             None => Some(theme::soft_cached(
                 track
                     .album
@@ -530,14 +538,21 @@ impl UpNextCard {
             move |card: &mut Self, action, cx| {
                 let Some(recording) = recording else { return };
                 card.player.update(cx, |player, cx| {
-                    player.star(recording, said, Some(ratings_revision), loved, action, cx);
+                    player.star(
+                        recording.into(),
+                        said,
+                        Some(ratings_revision),
+                        loved,
+                        action,
+                        cx,
+                    );
                 });
             },
         );
         let rm_group: SharedString = format!("entry-rm-{index}").into();
         let summary = track.clone();
         let carried = Carried::Entries {
-            ids: vec![id],
+            ids: vec![id.into()],
             name: title.clone(),
         };
         let hovered = self.hovered == Some(index);
@@ -569,7 +584,7 @@ impl UpNextCard {
             .keyboard_button(title, theme::focus_ring())
             .keyboard_activate({
                 let player = self.player.clone();
-                move |_, cx| player.update(cx, |p, cx| p.jump(id, cx))
+                move |_, cx| player.update(cx, |p, cx| p.jump(id.into(), cx))
             })
             .hover(theme::hovered)
             .when(menu > 0., |row| row.bg(crate::menu::fill(menu)))
@@ -579,7 +594,8 @@ impl UpNextCard {
                 MouseButton::Left,
                 cx.listener(move |card, event: &MouseDownEvent, _, cx| {
                     if event.click_count == 2 {
-                        card.player.update(cx, |player, cx| player.jump(id, cx));
+                        card.player
+                            .update(cx, |player, cx| player.jump(id.into(), cx));
                     }
                 }),
             )
@@ -588,7 +604,7 @@ impl UpNextCard {
                 cx.listener(move |_, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let entries = crate::menu::entry_menu(
-                        id,
+                        id.into(),
                         &summary,
                         index == 0,
                         index as u64 + 1 == total,
@@ -656,7 +672,8 @@ impl UpNextCard {
                     // Not a double-click on the row, nor a drag of it.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |card, _, _, cx| {
-                        card.player.update(cx, |player, cx| player.remove(id, cx));
+                        card.player
+                            .update(cx, |player, cx| player.remove(id.into(), cx));
                     }))
                     .child(
                         icon("close", 9., theme::dim()).group_hover(rm_group, theme::hovered_ink),
@@ -752,7 +769,7 @@ impl Render for UpNextCard {
                     .track
                     .recording_id
                     .map_or(entry.track.rating, |recording| {
-                        player.own(recording, entry.track.rating, Some(ratings_revision))
+                        player.own(recording.into(), entry.track.rating, Some(ratings_revision))
                     })
             })
             .collect();
@@ -856,7 +873,7 @@ impl Render for UpNextCard {
             self.drawn.rows.borrow_mut().truncate(entries.len());
             let mut list = div().flex().flex_col();
             for (index, entry) in entries.iter().enumerate() {
-                let shown = if self.fresh.contains(&entry.entry_id) {
+                let shown = if self.fresh.contains(&Id::from(entry.entry_id)) {
                     arrived
                 } else {
                     0.
@@ -1150,9 +1167,9 @@ mod tests {
 
     fn entry(id: u8) -> QueueEntry {
         QueueEntry {
-            entry_id: Id::from_bytes([id; 16]),
+            entry_id: (Id::from_bytes([id; 16])).into(),
             track: TrackSummary {
-                appearance_id: Id::from_bytes([id + 100; 16]),
+                track_id: (Id::from_bytes([id + 100; 16])).into(),
                 recording_id: None,
                 release_id: None,
                 title: None,
@@ -1161,7 +1178,7 @@ mod tests {
                 disc_number: None,
                 track_number: None,
                 duration_ms: None,
-                art_id: None,
+                image_id: None,
                 rating: None,
                 loved: false,
             },
@@ -1173,7 +1190,7 @@ mod tests {
     fn a_drop_goes_after_the_row_above_it_or_next_at_the_top() {
         let entries: Vec<QueueEntry> = (1..=3).map(entry).collect();
         let after = |id: u8| QueuePlace::After {
-            entry_id: Id::from_bytes([id; 16]),
+            entry_id: (Id::from_bytes([id; 16])).into(),
         };
         let row = |index, after| Target::Row { index, after };
         assert_eq!(place_of(row(0, false), &entries), QueuePlace::Next);
@@ -1252,7 +1269,7 @@ mod tests {
             CardSnapshot::of(player)
         });
         let after = player.update(cx, |player, cx| {
-            player.move_entries(vec![e2_id], QueuePlace::Next, cx);
+            player.move_entries(vec![e2_id.into()], QueuePlace::Next, cx);
             CardSnapshot::of(player)
         });
         assert_ne!(before, after);
@@ -1307,7 +1324,7 @@ mod tests {
 
         let art = Id::from_bytes([77; 16]);
         let mut queued = entry(1);
-        queued.track.art_id = Some(art);
+        queued.track.image_id = Some(art.into());
 
         let (send, _calls) = tokio::sync::mpsc::channel::<String>(16);
         let (_answer, receive) = tokio::sync::mpsc::channel(16);

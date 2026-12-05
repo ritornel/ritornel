@@ -1,8 +1,9 @@
+use ritornel_contract::{CommandId, PlayerId, QueueEntryId, ServerId};
 use std::path::Path;
 use std::time::Instant;
 
 use ritornel_client::Client;
-use ritornel_contract::methods::{LibraryCreate, ScanStart, SourcesAdd};
+use ritornel_contract::methods::{LibraryCreate, LibraryScan, SourcesAdd};
 use ritornel_contract::{
     CONTRACT_VERSION, ClientKind, Frame, HelloParams, LibraryCreateParams, LinkPlayerEvent,
     MediaTarget, OutputInfo, OutputMode, PlaybackEvent, PlayerSummary, PresenceHello, Repeat,
@@ -155,10 +156,10 @@ fn state(revision: u64, status: PlaybackStatus, title: &str) -> PlaybackState {
     PlaybackState {
         revision,
         status,
-        entry_id: Some(id(0xe1)),
+        entry_id: Some(id(0xe1).into()),
         index: Some(0),
         track: Some(TrackSummary {
-            appearance_id: id(0xa1),
+            track_id: id(0xa1).into(),
             recording_id: None,
             release_id: None,
             title: Some(title.to_owned()),
@@ -167,7 +168,7 @@ fn state(revision: u64, status: PlaybackStatus, title: &str) -> PlaybackState {
             disc_number: None,
             track_number: None,
             duration_ms: Some(200_000),
-            art_id: None,
+            image_id: None,
             rating: None,
             loved: false,
         }),
@@ -233,14 +234,17 @@ impl Hub {
     }
 
     async fn set_target(&self, session: &Arc<Session>, player: Option<Id>) -> Option<Id> {
-        let params = json!(MediaTarget { player });
+        let params = json!(MediaTarget {
+            player_id: player.map(Into::into)
+        });
         let answer = self
             .call(session, "playback.setMediaTarget", params)
             .await
             .unwrap();
-        serde_json::from_value::<MediaTarget>(answer)
+        (serde_json::from_value::<MediaTarget>(answer)
             .unwrap()
-            .player
+            .player_id)
+            .map(Into::into)
     }
 
     async fn until_heard(&self, heard: Heard) {
@@ -349,7 +353,7 @@ impl Speaker {
 
     fn report(&self, state: PlaybackState) {
         let event = PlaybackEvent {
-            player: None,
+            player_id: None,
             state,
         };
         self.core
@@ -373,14 +377,14 @@ impl Speaker {
 }
 
 fn command(byte: u8, player: Id) -> Value {
-    json!({ "idempotencyKey": id(byte), "player": player })
+    json!({ "commandId": CommandId::from(id(byte)), "playerId": PlayerId::from(player) })
 }
 
 const KITCHEN: Id = Id::from_bytes([8; 16]);
 
 #[test]
 fn only_the_calls_that_play_take_the_keys_with_them() {
-    let on = json!({ "player": KITCHEN });
+    let on = json!({ "playerId": PlayerId::from(KITCHEN) });
     for method in [
         "playback.play",
         "playback.resume",
@@ -397,14 +401,13 @@ fn only_the_calls_that_play_take_the_keys_with_them() {
         "playback.set",
         "playback.seek",
         "queue.window",
-        "queue.clear",
-        "queue.add",
+        "queue.edit",
     ] {
         assert_eq!(plays_on(method, Some(&on)), None, "{method}");
     }
-    let add = json!({ "player": KITCHEN, "playIfEmpty": true });
-    assert_eq!(plays_on("queue.add", Some(&add)), Some(Some(KITCHEN)));
-    let moved = json!({ "from": id(1), "to": KITCHEN });
+    let add = json!({ "type": "add", "playerId": PlayerId::from(KITCHEN), "playIfEmpty": true });
+    assert_eq!(plays_on("queue.edit", Some(&add)), Some(Some(KITCHEN)));
+    let moved = json!({ "from": PlayerId::from(id(1)), "to": PlayerId::from(KITCHEN) });
     assert_eq!(plays_on("playback.move", Some(&moved)), Some(Some(KITCHEN)));
 }
 
@@ -421,10 +424,10 @@ async fn a_player_followed_is_shown_and_takes_the_keys() {
     // Each key names what it must, and no player: it has been routed.
     hub.system.press(Key::Toggle);
     let paused = speaker.until_asked("playback.pause").await;
-    assert_eq!(paused.get("player"), None);
+    assert_eq!(paused.get("playerId"), None);
     hub.system.press(Key::Next);
     let skipped = speaker.until_asked("playback.skip").await;
-    assert_eq!(skipped["fromEntryId"], json!(id(0xe1)));
+    assert_eq!(skipped["fromEntryId"], json!(QueueEntryId::from(id(0xe1))));
     assert_eq!(skipped["direction"], "next");
     hub.system.press(Key::Seek(90_000));
     let sought = speaker.until_asked("playback.seek").await;
@@ -451,12 +454,12 @@ async fn an_external_player_of_this_hub_takes_the_keys_until_it_has_gone() {
     let device = mock.device().await;
     let player = device.player_id;
     let desktop = hub.client();
-    let key = json!({ "idempotencyKey": id(1) });
+    let key = json!({ "commandId": CommandId::from(id(1)) });
     hub.call(&desktop, "library.create", key).await.unwrap();
     hub.core.start_external_players().unwrap();
     let following = tokio::spawn(crate::dispatch::follow_devices(Arc::clone(&hub.core)));
     let unknown = json!(MediaTarget {
-        player: Some(player)
+        player_id: Some(player.into())
     });
     let refused = hub
         .call(&desktop, "playback.setMediaTarget", unknown)
@@ -510,7 +513,7 @@ async fn a_player_no_client_here_asked_for_never_takes_the_keys() {
     speaker.now(PlaybackStatus::Playing, "Paper Wings");
     assert_eq!(hub.target(), None);
     // Nor may a linked server point this machine's keys.
-    let params = json!({ "player": KITCHEN });
+    let params = json!({ "playerId": PlayerId::from(KITCHEN) });
     let refused = hub
         .call(&studio.session, "playback.setMediaTarget", params)
         .await
@@ -774,7 +777,7 @@ async fn a_target_is_a_linked_player_or_this_servers_own() {
     let hub = Hub::new();
     hub.link(KITCHEN);
     let desktop = hub.client();
-    let params = json!({ "player": id(0x77) });
+    let params = json!({ "playerId": PlayerId::from(id(0x77)) });
     let refused = hub
         .call(&desktop, "playback.setMediaTarget", params)
         .await
@@ -852,7 +855,7 @@ impl Pair {
         let desk_client = client_of(&desk).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -863,7 +866,7 @@ impl Pair {
         std::fs::write(music.join("cover.png"), PNG).unwrap();
         let source = hub_client
             .call::<SourcesAdd>(&SourcesAddParams {
-                idempotency_key: key(),
+                command_id: key().into(),
                 name: "music".to_owned(),
                 path: music.to_str().unwrap().to_owned(),
             })
@@ -875,8 +878,8 @@ impl Pair {
             .await
             .unwrap();
         let scan = hub_client
-            .call::<ScanStart>(&ScanStartParams {
-                idempotency_key: key(),
+            .call::<LibraryScan>(&ScanStartParams {
+                command_id: key().into(),
                 source_id: source.source_id,
             })
             .await
@@ -891,10 +894,10 @@ impl Pair {
             }
         }
         let found = hub_client
-            .call_raw("sources.tracks", json!({ "path": music }))
+            .call_raw("sources.items", json!({ "path": music }))
             .await
             .unwrap();
-        let song = found["tracks"][0]["appearanceId"].clone();
+        let song = found["tracks"][0]["trackId"].clone();
         let routes = [hub.endpoint().to_string()];
         let invite = hub_client
             .call_raw(
@@ -906,7 +909,11 @@ impl Pair {
         desk_client
             .call_raw(
                 "link.manage",
-                json!({ "type": "join", "idempotencyKey": key(), "link": invite["link"] }),
+                json!({
+                    "type": "join",
+                    "commandId": CommandId::from(key()),
+                    "link": invite["link"],
+                }),
             )
             .await
             .unwrap();
@@ -928,16 +935,19 @@ impl Pair {
     /// Plays the song on `player`, or on the client's own.
     async fn play(&self, client: &Client, player: Option<Id>) {
         let play = json!({
-            "idempotencyKey": key(),
-            "player": player,
-            "source": { "type": "tracks", "ids": [self.song] },
+            "commandId": CommandId::from(key()),
+            "playerId": player.map(PlayerId::from),
+            "source": { "type": "tracks", "trackIds": [self.song] },
         });
         client.call_raw("playback.play", play).await.unwrap();
     }
 
     async fn status(client: &Client, player: Option<Id>) -> Value {
         let state = client
-            .call_raw("playback.get", json!({ "player": player }))
+            .call_raw(
+                "playback.get",
+                json!({ "playerId": player.map(PlayerId::from) }),
+            )
             .await
             .unwrap();
         state["status"].clone()
@@ -1039,20 +1049,23 @@ async fn a_satellite_controls_the_hubs_player_and_shows_its_cover() {
 
         // The hub clears its queue.
         pair.hub_client
-            .call_raw("queue.clear", json!({ "idempotencyKey": key() }))
+            .call_raw(
+                "queue.edit",
+                json!({ "type": "clear", "commandId": CommandId::from(key()) }),
+            )
             .await
             .unwrap();
         pair.desk_system.until_closed().await;
         assert!(pair.desk.core().media_followed().is_none());
 
         // Asked for, it is followed until the hub goes.
-        let params = json!({ "player": hub });
+        let params = json!({ "playerId": PlayerId::from(hub) });
         let answer = pair
             .desk_client
             .call_raw("playback.setMediaTarget", params)
             .await
             .unwrap();
-        assert_eq!(answer, json!({ "player": hub }));
+        assert_eq!(answer, json!({ "playerId": PlayerId::from(hub) }));
         pair.play(&pair.hub_client, None).await;
         pair.desk_system
             .until("showed the hub's song", |shown| title(shown).is_some())
@@ -1074,10 +1087,15 @@ async fn a_move_takes_the_keys_with_the_music() {
         let move_of = async |from: Id, to: Id| {
             let state = pair
                 .hub_client
-                .call_raw("playback.get", json!({ "player": from }))
+                .call_raw("playback.get", json!({ "playerId": PlayerId::from(from) }))
                 .await
                 .unwrap();
-            json!({ "idempotencyKey": key(), "from": from, "to": to, "entryId": state["entryId"] })
+            json!({
+                "commandId": CommandId::from(key()),
+                "from": PlayerId::from(from),
+                "to": PlayerId::from(to),
+                "entryId": state["entryId"],
+            })
         };
         let move_it = async |movement: &Value| {
             let hub = &pair.hub_client;
@@ -1128,7 +1146,7 @@ async fn a_satellite_unlinked_is_followed_no_more_on_its_hub() {
     bounded(async {
         let pair = Pair::start().await;
         let desk = pair.desk.server_id();
-        let params = json!({ "player": desk });
+        let params = json!({ "playerId": PlayerId::from(desk) });
         pair.hub_client
             .call_raw("playback.setMediaTarget", params.clone())
             .await
@@ -1142,7 +1160,11 @@ async fn a_satellite_unlinked_is_followed_no_more_on_its_hub() {
         pair.hub_client
             .call_raw(
                 "link.manage",
-                json!({ "type": "unlink", "idempotencyKey": key(), "serverId": desk }),
+                json!({
+                    "type": "unlink",
+                    "commandId": CommandId::from(key()),
+                    "serverId": ServerId::from(desk),
+                }),
             )
             .await
             .unwrap();
@@ -1168,7 +1190,10 @@ async fn a_server_that_leaves_its_hub_follows_none_of_its_players() {
         let pair = Pair::start().await;
         let hub = pair.hub.server_id();
         pair.desk_client
-            .call_raw("playback.setMediaTarget", json!({ "player": hub }))
+            .call_raw(
+                "playback.setMediaTarget",
+                json!({ "playerId": PlayerId::from(hub) }),
+            )
             .await
             .unwrap();
         pair.play(&pair.desk_client, Some(hub)).await;
@@ -1178,7 +1203,7 @@ async fn a_server_that_leaves_its_hub_follows_none_of_its_players() {
         pair.desk_client
             .call_raw(
                 "link.manage",
-                json!({ "type": "unlink", "idempotencyKey": key() }),
+                json!({ "type": "unlink", "commandId": CommandId::from(key()) }),
             )
             .await
             .unwrap();
@@ -1224,7 +1249,10 @@ async fn stopping_a_server_joins_an_active_media_target_follower() {
         let hub_id = pair.hub.server_id();
         let desk_id = pair.desk.server_id();
         pair.hub_client
-            .call_raw("playback.setMediaTarget", json!({ "player": desk_id }))
+            .call_raw(
+                "playback.setMediaTarget",
+                json!({ "playerId": PlayerId::from(desk_id) }),
+            )
             .await
             .unwrap();
         pair.play(&pair.hub_client, Some(desk_id)).await;
@@ -1234,7 +1262,10 @@ async fn stopping_a_server_joins_an_active_media_target_follower() {
         // Ask the satellite to follow the hub after the satellite is already
         // playing, so both servers hold an active follower when stopped.
         pair.desk_client
-            .call_raw("playback.setMediaTarget", json!({ "player": hub_id }))
+            .call_raw(
+                "playback.setMediaTarget",
+                json!({ "playerId": PlayerId::from(hub_id) }),
+            )
             .await
             .unwrap();
 
@@ -1275,7 +1306,10 @@ async fn satellite_does_not_read_when_media_subscription_is_refused() {
         }
 
         pair.desk_client
-            .call_raw("playback.setMediaTarget", json!({ "player": hub_id }))
+            .call_raw(
+                "playback.setMediaTarget",
+                json!({ "playerId": PlayerId::from(hub_id) }),
+            )
             .await
             .unwrap();
 
@@ -1338,14 +1372,20 @@ async fn queued_media_key_during_shutdown_does_not_resume_local_player() {
         pair.play(&pair.hub_client, None).await;
         Pair::until_status(&pair.hub_client, None, "playing").await;
         pair.hub_client
-            .call_raw("playback.pause", json!({ "idempotencyKey": key() }))
+            .call_raw(
+                "playback.pause",
+                json!({ "commandId": CommandId::from(key()) }),
+            )
             .await
             .unwrap();
         Pair::until_status(&pair.hub_client, None, "paused").await;
 
         // Follow the satellite so media keys point away from the hub's player.
         pair.hub_client
-            .call_raw("playback.setMediaTarget", json!({ "player": desk_id }))
+            .call_raw(
+                "playback.setMediaTarget",
+                json!({ "playerId": PlayerId::from(desk_id) }),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1389,7 +1429,10 @@ async fn satellite_follows_and_handles_media_key_with_one_free_hub_slot() {
         pair.play(&pair.hub_client, None).await;
         Pair::until_status(&pair.hub_client, None, "playing").await;
         pair.hub_client
-            .call_raw("playback.pause", json!({ "idempotencyKey": key() }))
+            .call_raw(
+                "playback.pause",
+                json!({ "commandId": CommandId::from(key()) }),
+            )
             .await
             .unwrap();
         Pair::until_status(&pair.hub_client, None, "paused").await;
@@ -1413,7 +1456,10 @@ async fn satellite_follows_and_handles_media_key_with_one_free_hub_slot() {
             .collect();
 
         pair.desk_client
-            .call_raw("playback.setMediaTarget", json!({ "player": hub_id }))
+            .call_raw(
+                "playback.setMediaTarget",
+                json!({ "playerId": PlayerId::from(hub_id) }),
+            )
             .await
             .unwrap();
         pair.desk_system
@@ -1481,7 +1527,10 @@ async fn satellite_follows_and_handles_media_key_with_one_free_hub_slot() {
 
         pair.hub.core().close_session(&follower_sessions[0]);
         pair.hub_client
-            .call_raw("playback.pause", json!({ "idempotencyKey": key() }))
+            .call_raw(
+                "playback.pause",
+                json!({ "commandId": CommandId::from(key()) }),
+            )
             .await
             .unwrap();
         Pair::until_status(&pair.hub_client, None, "paused").await;
@@ -1613,7 +1662,10 @@ async fn satellite_clears_and_releases_target_when_hub_becomes_away_with_open_st
         assert!(!desk_uplink.away());
 
         pair.desk_client
-            .call_raw("playback.setMediaTarget", json!({ "player": hub_id }))
+            .call_raw(
+                "playback.setMediaTarget",
+                json!({ "playerId": PlayerId::from(hub_id) }),
+            )
             .await
             .unwrap();
         pair.desk_system

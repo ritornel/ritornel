@@ -400,19 +400,15 @@ methods! {
     SourcesAdd: "sources.add", Command, needs: [FoldersManage],
     SourcesAddParams => SourceAdded, on_satellite: Refused(Folders);
 
-    /// `scan.start`: starts a scan of a source as a job, and returns the
+    /// `library.scan`: starts a scan of a source as a job, and returns the
     /// job. A source that is being scanned returns the job that is running.
-    ScanStart: "scan.start", Command, needs: [LibraryWrite],
+    LibraryScan: "library.scan", Command, needs: [LibraryWrite],
     ScanStartParams => ScanStarted, on_satellite: Forward;
 
-    /// Encodes tracks into the hub's cache with a named profile. `jobs.get`
-    /// says what came of each.
-    TranscodeStart: "transcode.start", Command, needs: [ServerManage],
-    TranscodeParams => JobStarted, on_satellite: Refused(Transcodes);
-
-    /// Remove unpinned encodes on the hub.
-    TranscodePrune: "transcode.prune", Command, needs: [ServerManage],
-    TranscodePruneParams => JobStarted, on_satellite: Refused(Transcodes);
+    /// Starts a transcode job: encodes tracks to a profile, or prunes the
+    /// cache to its budget.
+    TranscodeRun: "transcode.run", Command, needs: [ServerManage],
+    TranscodeRunParams => JobStarted, on_satellite: Refused(Transcodes);
 
     /// `jobs.list`: the newest jobs, newest first.
     JobsList: "jobs.list", Query, needs: [StatusRead],
@@ -432,17 +428,10 @@ methods! {
     LibraryStats: "library.stats", Query, needs: [LibraryRead],
     NoParams => LibraryStats, on_satellite: Forward;
 
-    /// `identity.dryRun`: runs the resolver again over the stored
-    /// revisions, by policy 1 or by other values put in its place, and
-    /// says what that would change. It writes nothing. It names files by
-    /// path, so it needs `folders:manage`.
-    IdentityDryRun: "identity.dryRun", Query, needs: [FoldersManage],
-    DryRunParams => DryRun, on_satellite: Refused(Folders);
-
-    /// `identity.review`: every binding marked for review, with the
+    /// `ops.identityReview`: every binding marked for review, with the
     /// candidate it nearly matched and why it did not bind. It names files
     /// by path, so it needs `folders:manage`.
-    IdentityReview: "identity.review", Query, needs: [FoldersManage],
+    OpsIdentityReview: "ops.identityReview", Query, needs: [FoldersManage],
     NoParams => ReviewList, on_satellite: Refused(Folders);
 
     /// `list.open`: resolves a query into a view this session holds, and
@@ -476,15 +465,15 @@ methods! {
     LibrarySearch: "library.search", Query, needs: [LibraryRead],
     SearchParams => SearchResults, on_satellite: Forward;
 
-    /// `album.get`: one release, with its tracks in disc and track order
+    /// `albums.get`: one release, with its tracks in disc and track order
     /// and the other versions of its group. Given a release group, the
     /// release the group is set to show.
-    AlbumGet: "album.get", Query, needs: [LibraryRead],
+    AlbumsGet: "albums.get", Query, needs: [LibraryRead],
     AlbumGetParams => AlbumPage, on_satellite: Forward;
 
-    /// `artist.get`: one artist, as the Artists list has them, and the
+    /// `artists.get`: one artist, as the Artists list has them, and the
     /// colour of their picture.
-    ArtistGet: "artist.get", Query, needs: [LibraryRead],
+    ArtistsGet: "artists.get", Query, needs: [LibraryRead],
     ArtistGetParams => ArtistPage, on_satellite: Forward;
 
     /// `media.token`: the token a page puts in the query string of a media
@@ -546,28 +535,17 @@ methods! {
     QueueWindow: "queue.window", Query, needs: [PlaybackControl],
     QueueWindowParams => QueueWindow, on_satellite: Local, player_routed: true, capability: Playback;
 
-    /// `queue.add`: adds tracks after the current entry, at the end, or
-    /// after an entry it names.
-    QueueAdd: "queue.add", Command, needs: [PlaybackControl],
-    QueueAddParams => PlaybackChanged, on_satellite: Local, player_routed: true, capability: Playback;
+    /// Changes the queue: adds to it, removes from it, moves within it, or
+    /// clears it.
+    QueueEdit: "queue.edit", Command, needs: [PlaybackControl],
+    QueueEditParams => PlaybackChanged, on_satellite: Local, player_routed: true,
+    capability: Playback;
 
-    /// `queue.remove`: takes entries out of the queue, by their IDs.
-    QueueRemove: "queue.remove", Command, needs: [PlaybackControl],
-    QueueRemoveParams => PlaybackChanged, on_satellite: Local, player_routed: true, capability: Playback;
-
-    /// `queue.move`: puts entries straight after another, by their IDs.
-    QueueMove: "queue.move", Command, needs: [PlaybackControl],
-    QueueMoveParams => PlaybackChanged, on_satellite: Local, player_routed: true, capability: Playback;
-
-    /// `queue.clear`: empties the queue and stops the player.
-    QueueClear: "queue.clear", Command, needs: [PlaybackControl],
-    QueueClearParams => PlaybackChanged, on_satellite: Local, player_routed: true, capability: Playback;
-
-    /// `sources.tracks`: the tracks of the files in a folder of one of this
+    /// `sources.items`: the tracks of the files in a folder of one of this
     /// server's roots, in the order they are played. It takes a path, so
     /// it needs `folders:manage`.
-    SourcesTracks: "sources.tracks", Query, needs: [FoldersManage],
-    SourcesTracksParams => SourceTracks, on_satellite: Refused(Folders);
+    SourcesItems: "sources.items", Query, needs: [FoldersManage],
+    SourcesItemsParams => SourceItems, on_satellite: Refused(Folders);
 
     /// `history.recent`: the newest plays, newest first. Until list views
     /// arrive, this is how history is read.
@@ -601,10 +579,10 @@ methods! {
     HistoryAlbums: "history.albums", Query, needs: [LibraryRead],
     HeardListParams => HeardAlbums, on_satellite: Forward;
 
-    /// `history.track`: what Lean back says about a song and its record,
+    /// `history.recording`: what Lean back says about a song and its record,
     /// one fact at a time.
-    HistoryTrack: "history.track", Query, needs: [LibraryRead],
-    TrackHistoryParams => TrackHistory, on_satellite: Forward;
+    HistoryRecording: "history.recording", Query, needs: [LibraryRead],
+    RecordingHistoryParams => RecordingHistory, on_satellite: Forward;
 
     /// `history.stream`: the listener's whole history as the History tab
     /// draws it: every month's plays, in layers by the year each artist
@@ -618,22 +596,22 @@ methods! {
     HistoryRebuild: "history.rebuild", Command, needs: [LibraryWrite],
     HistoryRebuildParams => HistoryRebuilt, on_satellite: Forward;
 
-    /// `history.zones`: the zones the listener was in, by date, which date
+    /// `history.timeZones`: the zones the listener was in, by date, which date
     /// a play whose source gave no zone.
-    HistoryZones: "history.zones", Query, needs: [LibraryRead],
-    NoParams => ZonePeriods, on_satellite: Forward;
+    HistoryTimeZones: "history.timeZones", Query, needs: [LibraryRead],
+    NoParams => TimeZonePeriods, on_satellite: Forward;
 
-    /// `history.setZones`: replaces the zones the listener was in, and
+    /// `history.setTimeZones`: replaces the zones the listener was in, and
     /// derives the plays again with them.
-    HistorySetZones: "history.setZones", Command, needs: [LibraryWrite],
-    SetZonesParams => ZonesSet, on_satellite: Forward;
+    HistorySetTimeZones: "history.setTimeZones", Command, needs: [LibraryWrite],
+    SetTimeZonesParams => TimeZonesSet, on_satellite: Forward;
 
     /// `tracks.get`: one track, with its plays and the loves that reach it.
     TracksGet: "tracks.get", Query, needs: [LibraryRead],
     TrackGetParams => TrackDetail, on_satellite: Forward;
 
-    /// `ratings.set`: the listener's stars for a recording, or none.
-    RatingsSet: "ratings.set", Command, needs: [LibraryWrite],
+    /// `library.setRating`: the listener's stars for a recording, or none.
+    LibrarySetRating: "library.setRating", Command, needs: [LibraryWrite],
     RatingSetParams => RatingSet, on_satellite: Forward;
 
     /// `lastfm.status`: whether this server has Last.fm, the account it is
@@ -679,23 +657,9 @@ methods! {
     ImportsStage: "imports.stage", Command, needs: [LibraryWrite],
     ImportsStageParams => ImportsStaged, on_satellite: Forward;
 
-    /// `imports.dryRun`: starts a job that works out, read-only, what
-    /// applying a staged run would do. A dry run of the run that is running
-    /// already is returned.
-    ImportsDryRun: "imports.dryRun", Command, needs: [LibraryWrite],
-    ImportsRunParams => ImportsJobStarted, on_satellite: Forward;
-
-    /// `imports.apply`: starts a job that stores a staged run's streams
-    /// that are new and records the run, in one library write. It is
-    /// refused when the run is gone, or, applied for the first time, has no
-    /// dry run or one made before the matcher or the play rule changed. A
-    /// run applied already needs neither, and its job ends as done.
-    ImportsApply: "imports.apply", Command, needs: [LibraryWrite],
-    ImportsRunParams => ImportsJobStarted, on_satellite: Forward;
-
-    /// `imports.undo`: starts a job that takes an applied run out of force,
-    /// in one library write. Its streams stay stored.
-    ImportsUndo: "imports.undo", Command, needs: [LibraryWrite],
+    /// Starts a job that tries a staged run without writing, applies it, or
+    /// undoes an applied one.
+    ImportsRun: "imports.run", Command, needs: [LibraryWrite],
     ImportsRunParams => ImportsJobStarted, on_satellite: Forward;
 
     /// `imports.get`: a staged run, with its last report and, once applied,
@@ -707,23 +671,23 @@ methods! {
     ImportsList: "imports.list", Query, needs: [LibraryRead],
     NoParams => ImportRuns, on_satellite: Forward;
 
-    /// `artists.importPictures`: adds a picture folder on this server as a
+    /// `images.import`: adds a picture folder on this server as a
     /// named root, if it is not one, and takes each artist's portrait from
     /// it, dropping those it no longer chooses. The server only ever reads
     /// it.
-    ArtistsImportPictures: "artists.importPictures", Command, needs: [FoldersManage],
-    ImportPicturesParams => PicturesImported, on_satellite: Refused(Folders);
+    ImagesImport: "images.import", Command, needs: [FoldersManage],
+    ImportImagesParams => ImagesImported, on_satellite: Refused(Folders);
 
-    /// `artists.pictureFolders`: the picture folders, with where each is on
+    /// `images.folders`: the picture folders, with where each is on
     /// this server, and what the last import did. It names paths, so it
     /// needs `folders:manage`.
-    ArtistsPictureFolders: "artists.pictureFolders", Query, needs: [FoldersManage],
-    NoParams => PictureFolders, on_satellite: Refused(Folders);
+    ImagesFolders: "images.folders", Query, needs: [FoldersManage],
+    NoParams => ImageFolders, on_satellite: Refused(Folders);
 
-    /// `library.setWatching`: turns watching the library's folders for
+    /// `sources.setWatching`: turns watching the library's folders for
     /// changes on or off for this machine, and keeps it so. It answers with
     /// watching as the status then says it.
-    LibrarySetWatching: "library.setWatching", Command, needs: [FoldersManage],
+    SourcesSetWatching: "sources.setWatching", Command, needs: [FoldersManage],
     WatchingParams => WatchingSet, on_satellite: Refused(Folders);
 
     /// `library.settings`: the library's settings, each with what gave it.
@@ -735,6 +699,11 @@ methods! {
     /// them with it. A satellite's call is its hub's to answer.
     LibrarySetSettings: "library.setSettings", Command, needs: [LibraryWrite],
     SetLibrarySettingsParams => LibrarySettingsSet, on_satellite: Forward;
+
+    /// Sets or clears the library's own value for fields of a release's,
+    /// recording's or track's metadata, which wins over its files' tags.
+    LibraryEditMetadata: "library.editMetadata", Command, needs: [LibraryWrite],
+    EditMetadataParams => Receipt, on_satellite: Forward;
 
     /// `server.backup`: copies this server's databases into a new folder in
     /// the place its backups go, and answers when the copy is whole. It
@@ -757,11 +726,11 @@ methods! {
     HistoryExport: "history.export", Command, needs: [FoldersManage],
     HistoryExportParams => HistoryExported, on_satellite: Refused(Folders);
 
-    /// `record.dismiss`: sets aside the scrobbles that ended unknown,
+    /// `health.dismiss`: sets aside the scrobbles that ended unknown,
     /// withdrawn or refused until now, so that the status stops saying the record has
     /// stopped for them. A new one says it again. What else stops the
     /// record ends only when it is put right.
-    RecordDismiss: "record.dismiss", Command, needs: [LibraryWrite],
+    HealthDismiss: "health.dismiss", Command, needs: [LibraryWrite],
     DismissParams => Dismissed, on_satellite: Forward;
 
     /// `link.invite`: on a hub listening on the private network, makes a
@@ -780,23 +749,23 @@ methods! {
     LinkStatusCall: "link.status", Query, needs: [StatusRead],
     NoParams => LinkStatus, on_satellite: Local;
 
-    /// `link.tracks`: on a hub, what a satellite's player reads of the
+    /// `link.snapshot`: on a hub, what a satellite's player reads of the
     /// library: what tracks show, a release's tracks in order, and whom a
     /// player plays for.
-    LinkTracksCall: "link.tracks", Query, needs: [LibraryRead],
-    LinkTracksParams => LinkTracks, on_satellite: Local, link_only: true;
+    LinkSnapshotCall: "link.snapshot", Query, needs: [LibraryRead],
+    LinkSnapshotParams => LinkSnapshot, on_satellite: Local, link_only: true;
 
     /// `link.copies`: on a hub, the masters of a track, best first, for a
     /// satellite to fetch and play.
     LinkCopiesCall: "link.copies", Query, needs: [LibraryRead],
     LinkCopiesParams => LinkCopies, on_satellite: Local, link_only: true;
 
-    /// `link.listen`: on a hub, takes in one listen a satellite's player
+    /// `link.observation`: on a hub, takes in one listen a satellite's player
     /// recorded, from the satellite's link session alone and only for its
     /// own player. Keyed on the listen's ID, so sent again it changes
     /// nothing.
-    LinkListen: "link.listen", Command, needs: [LibraryRead, StatusRead],
-    LinkListenParams => LinkListened, on_satellite: Local, link_only: true;
+    LinkObservation: "link.observation", Command, needs: [LibraryRead, StatusRead],
+    LinkObservationParams => LinkObserved, on_satellite: Local, link_only: true;
 
     /// `link.event`: a live player event from a satellite's presence connection.
     LinkEvent: "link.event", Session, needs: [LibraryRead, StatusRead],
@@ -839,179 +808,156 @@ methods! {
     ServerSetSettings: "server.setSettings", Command, needs: [ServerManage],
     SetServerSettingsParams => ServerSettingsSet, on_satellite: Local;
 
-    /// `corrections.discs`: each disc layout the library's sidecars give:
+    /// `curation.discs`: each disc layout the library's sidecars give:
     /// every one, or one folder's with the file at each position. It names
     /// paths, so it needs `folders:manage`.
-    CorrectionsDiscs: "corrections.discs", Query, needs: [FoldersManage],
+    CurationDiscs: "curation.discs", Query, needs: [FoldersManage],
     DiscsParams => DiscList, on_satellite: Refused(Folders);
 
-    /// `corrections.lookup`: asks MusicBrainz about the discs of one album,
+    /// `curation.lookup`: asks MusicBrainz about the discs of one album,
     /// a release or a folder, and keeps each reply. A disc with a reply is
     /// not asked about again unless `again` says to. It is refused as
     /// `unavailable` with the reason `lookups_off` until
-    /// `library.setSettings` allows it, and with `no_catalogue` on a
-    /// server built without MusicBrainz.
-    CorrectionsLookup: "corrections.lookup", Command, needs: [LibraryWrite],
-    LookupParams => LookupDone, on_satellite: Forward, capability: CorrectionsLookup;
+    /// `library.setSettings` allows it, and as `unsupported` with the reason
+    /// `not_built` on a server built without MusicBrainz.
+    CurationLookup: "curation.lookup", Command, needs: [LibraryWrite],
+    LookupParams => LookupDone, on_satellite: Forward, capability: CurationLookup;
 
-    /// `corrections.summary`: the open proposals counted, and whether the
-    /// library may be asked about.
-    CorrectionsSummaryCall: "corrections.summary", Query, needs: [LibraryRead],
-    NoParams => CorrectionsSummary, on_satellite: Forward;
+    /// What the curation of the library stands at, and its open proposals.
+    CurationListCall: "curation.list", Query, needs: [LibraryRead],
+    NoParams => CurationList, on_satellite: Forward;
 
-    /// `corrections.list`: every open proposal, by group.
-    CorrectionsList: "corrections.list", Query, needs: [LibraryRead],
-    NoParams => ProposalList, on_satellite: Forward;
-
-    /// `corrections.get`: one proposal whole: its files, what it rests on,
+    /// `curation.get`: one proposal whole: its files, what it rests on,
     /// and the values a yes to each candidate would put on the files.
-    CorrectionsGet: "corrections.get", Query, needs: [LibraryRead],
+    CurationGet: "curation.get", Query, needs: [LibraryRead],
     ProposalGetParams => ProposalGot, on_satellite: Forward;
 
-    /// `corrections.preview`: what proposals, each with a candidate, would
+    /// `curation.preview`: what proposals, each with a candidate, would
     /// change, as one: the albums now and after. It writes nothing.
-    CorrectionsPreview: "corrections.preview", Query, needs: [LibraryRead],
+    CurationPreview: "curation.preview", Query, needs: [LibraryRead],
     PreviewParams => PreviewShown, on_satellite: Forward;
 
-    /// `corrections.confirm`: yes to proposals, each with its candidate and
-    /// the fingerprint it was shown, in one write: the values each puts on
-    /// its files, and the catalog worked out again with them. A proposal
-    /// that has changed since is refused as `conflict` with the reason
-    /// `plan_stale`, and nothing is written.
-    CorrectionsConfirm: "corrections.confirm", Command, needs: [LibraryWrite],
-    ConfirmParams => Answered, on_satellite: Forward;
+    /// Answers curation proposals: confirms, declines, keeps releases apart,
+    /// or undoes earlier answers.
+    CurationApply: "curation.apply", Command, needs: [LibraryWrite],
+    CurationApplyParams => Answered, on_satellite: Forward;
 
-    /// `corrections.undo`: undoes answers, in one write. Each undo is an
-    /// answer of its own; the values the undone answer put are withdrawn,
-    /// and the files go back to the rows they were on.
-    CorrectionsUndo: "corrections.undo", Command, needs: [LibraryWrite],
-    UndoParams => Answered, on_satellite: Forward;
-
-    /// `corrections.decline`: not this candidate for a proposal's files, or
-    /// ask no more about them, in one write. Undone like any answer.
-    CorrectionsDecline: "corrections.decline", Command, needs: [LibraryWrite],
-    DeclineParams => Answered, on_satellite: Forward;
-
-    /// `corrections.keepApart`: the files of two albums are never one
-    /// album, in one write. Undone like any answer.
-    CorrectionsKeepApart: "corrections.keepApart", Command, needs: [LibraryWrite],
-    KeepApartParams => Answered, on_satellite: Forward;
-
-    /// `corrections.answers`: the ledger of answers, newest first, a page
+    /// `curation.answers`: the ledger of answers, newest first, a page
     /// at a time.
-    CorrectionsAnswers: "corrections.answers", Query, needs: [LibraryRead],
+    CurationAnswers: "curation.answers", Query, needs: [LibraryRead],
     AnswersParams => AnswerList, on_satellite: Forward;
 
-    /// `corrections.answer`: one answer, with what it rested on and said
+    /// `curation.answer`: one answer, with what it rested on and said
     /// as it was kept when it was given.
-    CorrectionsAnswer: "corrections.answer", Query, needs: [LibraryRead],
+    CurationAnswer: "curation.answer", Query, needs: [LibraryRead],
     AnswerParams => AnswerGot, on_satellite: Forward;
 
-    /// `inspect.db`: read-only summary of `server.db` and (on a hub)
+    /// `ops.db`: read-only summary of `server.db` and (on a hub)
     /// `library.db`—file/WAL sizes, migration checksums, tables grouped by
     /// durability layer with columns, indexes, triggers, row counts, and
     /// queue depths.
-    InspectDbCall: "inspect.db", Query, needs: [StatusRead, ServerManage],
+    OpsDbCall: "ops.db", Query, needs: [StatusRead, ServerManage],
     NoParams => DbInspection, on_satellite: Local;
 
-    /// `inspect.table`: paged read-only view of one allowlisted table in
+    /// `ops.table`: paged read-only view of one allowlisted table in
     /// `library.db` or `server.db`, excluding secret/session tables and
     /// redacting host paths when the caller lacks `folders:manage`.
-    InspectTable: "inspect.table", Query, needs: [ServerManage, LibraryRead],
-    InspectTableParams => TablePage, on_satellite: Local;
+    OpsTable: "ops.table", Query, needs: [ServerManage, LibraryRead],
+    OpsTableParams => TablePage, on_satellite: Local;
 
-    /// `inspect.entity`: full provenance chain for a recording, appearance,
+    /// `ops.entity`: full provenance chain for a recording, appearance,
     /// release, source item, or audio asset across source items, revisions,
     /// audio assets, claims, assignments, identity decisions, and exclusions.
     /// Absolute paths are included only when the caller holds `folders:manage`.
-    InspectEntity: "inspect.entity", Query, needs: [LibraryRead],
-    InspectEntityParams => EntityProvenance, on_satellite: Forward;
+    OpsEntity: "ops.entity", Query, needs: [LibraryRead],
+    OpsEntityParams => EntityProvenance, on_satellite: Forward;
 
-    /// `inspect.play`: derived `play_event` together with its raw
+    /// `ops.play`: derived `play_event` together with its raw
     /// `history_observation` rows, join/dedupe reasons, `history_delivery`
     /// rows, and the corrections that target it.
-    InspectPlay: "inspect.play", Query, needs: [LibraryRead],
-    InspectPlayParams => PlayProvenance, on_satellite: Forward;
+    OpsPlay: "ops.play", Query, needs: [LibraryRead],
+    OpsPlayParams => PlayProvenance, on_satellite: Forward;
 
-    /// `inspect.conflicts`: paged `history_ingest_conflict` rows alongside
+    /// `ops.conflicts`: paged `history_ingest_conflict` rows alongside
     /// stuck/refused/unknown `history_delivery` rows and waiting `outbox`
     /// items.
-    InspectConflicts: "inspect.conflicts", Query, needs: [StatusRead, LibraryRead],
-    InspectConflictsParams => ConflictsReport, on_satellite: Forward;
+    OpsConflicts: "ops.conflicts", Query, needs: [StatusRead, LibraryRead],
+    OpsConflictsParams => ConflictsReport, on_satellite: Forward;
 
-    /// `library.revisions`: paged `library_revision` write log, newest first.
-    LibraryRevisions: "library.revisions", Query, needs: [StatusRead],
-    LibraryRevisionsParams => LibraryRevisionsPage, on_satellite: Forward;
+    /// `ops.revisions`: paged `library_revision` write log, newest first.
+    OpsRevisions: "ops.revisions", Query, needs: [StatusRead],
+    OpsRevisionsParams => LibraryRevisionsPage, on_satellite: Forward;
 
-    /// `inspect.runtime`: on-demand process, audio pipeline, satellite link,
+    /// `ops.runtime`: on-demand process, audio pipeline, satellite link,
     /// and outbox telemetry. Routable to a linked satellite through the hub
     /// via `serverId`.
-    InspectRuntime: "inspect.runtime", Query, needs: [StatusRead, ServerManage],
-    InspectRuntimeParams => RuntimeSnapshot, on_satellite: Local, link_access: HubToSatellite;
+    OpsRuntime: "ops.runtime", Query, needs: [StatusRead, ServerManage],
+    OpsRuntimeParams => RuntimeSnapshot, on_satellite: Local, link_access: HubToSatellite;
 
-    /// `server.logs`: bounded tail of structured JSONL log entries in
+    /// `ops.logs`: bounded tail of structured JSONL log entries in
     /// chronological order. Routable to a linked satellite through the hub
     /// via `serverId`. Requires `folders:manage` because log lines can carry
     /// host paths.
-    ServerLogsCall: "server.logs", Query, needs: [StatusRead, ServerManage, FoldersManage],
-    ServerLogsParams => ServerLogs, on_satellite: Local, link_access: HubToSatellite;
+    OpsLogsCall: "ops.logs", Query, needs: [StatusRead, ServerManage, FoldersManage],
+    OpsLogsParams => OpsLogs, on_satellite: Local, link_access: HubToSatellite;
 
     /// `devices.list`: every portable player and synced folder that is not
     /// forgotten. A satellite answers with its hub's, as it does every
     /// `devices.*` call but `devices.addFolder`.
     DevicesList: "devices.list", Query, needs: [LibraryRead],
-    NoParams => SyncDevicesList, on_satellite: Forward, capability: Devices;
+    NoParams => DeviceList, on_satellite: Forward, capability: Devices;
 
     /// `devices.get`: one device whole: what is known of it, its room, its
     /// settings and rules, what the next sync would do, and the run under
     /// way or the last.
     DevicesGet: "devices.get", Query, needs: [LibraryRead],
-    SyncDeviceParams => SyncDeviceDetail, on_satellite: Forward, capability: Devices;
+    DeviceParams => DeviceDetail, on_satellite: Forward, capability: Devices;
 
     /// `devices.formats`: each format the hub can make and the device
     /// plays, with what the device's rules come to in it.
     DevicesFormats: "devices.formats", Query, needs: [LibraryRead],
-    SyncDeviceParams => SyncDeviceFormats, on_satellite: Forward, capability: Devices;
+    DeviceParams => DeviceFormats, on_satellite: Forward, capability: Devices;
 
     /// `devices.actions`: a page of what a plan would do, or of what a run
     /// did, flat or grouped. A plan that is no longer the device's is
     /// refused as `plan_stale`.
     DevicesActions: "devices.actions", Query, needs: [LibraryRead],
-    SyncDeviceActionsParams => SyncDeviceActions, on_satellite: Forward, capability: Devices;
+    SyncActionsParams => SyncActions, on_satellite: Forward, capability: Devices;
 
     /// `devices.music`: a page of the tracks Ritornel wrote that are on a
     /// device, flat or grouped, with what is still to be done to each by the
     /// run under way, or by the plan when none is.
     DevicesMusic: "devices.music", Query, needs: [LibraryRead],
-    SyncDeviceMusicParams => SyncDeviceMusic, on_satellite: Forward, capability: Devices;
+    DeviceMusicParams => DeviceMusic, on_satellite: Forward, capability: Devices;
 
     /// `devices.unmanaged`: a page of the files in the music root that
     /// Ritornel did not write.
     DevicesUnmanaged: "devices.unmanaged", Query, needs: [LibraryRead],
-    SyncDevicePageParams => SyncDeviceUnmanaged, on_satellite: Forward, capability: Devices;
+    DevicePageParams => DeviceUnmanaged, on_satellite: Forward, capability: Devices;
 
     /// `devices.plays`: a page of the plays read from a device, newest
     /// first, with what became of sending each.
     DevicesPlays: "devices.plays", Query, needs: [LibraryRead],
-    SyncDevicePageParams => SyncDevicePlays, on_satellite: Forward, capability: Devices;
+    DevicePageParams => DevicePlays, on_satellite: Forward, capability: Devices;
 
     /// `devices.set`: a device's name, picture, rules, format and every
     /// other setting. A device that is new takes them before it is set up.
     DevicesSet: "devices.set", Command, needs: [LibraryWrite],
-    SetSyncDeviceParams => SyncDeviceUpdated, on_satellite: Forward, capability: Devices;
+    SetDeviceParams => DeviceUpdated, on_satellite: Forward, capability: Devices;
 
     /// `devices.addFolder`: makes a folder on the server called a device.
     /// It takes a path, so it needs `folders:manage`, and no satellite
     /// forwards it. A folder that is, holds or is inside one of the
     /// library's, the data directory or another device's is refused.
     DevicesAddFolder: "devices.addFolder", Command, needs: [LibraryWrite, FoldersManage],
-    AddSyncFolderParams => SyncDeviceUpdated, on_satellite: Refused(DeviceFolders), capability: Devices;
+    AddDeviceFolderParams => DeviceUpdated, on_satellite: Refused(DeviceFolders),
+    capability: Devices;
 
     /// `devices.resolve`: a choice on one conflict or on every one of a
     /// plan. A choice is on the file the person was shown, by its
     /// signature, and on no other.
     DevicesResolve: "devices.resolve", Command, needs: [LibraryWrite],
-    ResolveSyncDeviceParams => SyncDeviceUpdated, on_satellite: Forward, capability: Devices;
+    ResolveDeviceParams => DeviceUpdated, on_satellite: Forward, capability: Devices;
 
     /// `devices.sync`: starts a run of the plan that was shown, as a job
     /// that `jobs.cancel` stops. With `beginAgain` it sets up a device that
@@ -1019,18 +965,18 @@ methods! {
     /// second run of a device is refused as `conflict` with the reason
     /// `busy`.
     DevicesSync: "devices.sync", Command, needs: [LibraryWrite],
-    SyncDeviceSyncParams => SyncDeviceStarted, on_satellite: Forward, capability: Devices;
+    DeviceSyncParams => DeviceStarted, on_satellite: Forward, capability: Devices;
 
     /// `devices.eject`: answers once the device is safe to unplug. It is
     /// refused as `conflict` with the reason `busy` while a run is open.
     DevicesEject: "devices.eject", Command, needs: [LibraryWrite],
-    SyncDeviceCommandParams => SyncDeviceDone, on_satellite: Forward, capability: Devices;
+    DeviceCommandParams => DeviceDone, on_satellite: Forward, capability: Devices;
 
     /// `devices.forget`: ends a device. What it played, and the record of
     /// what was synced to it, stay. It is refused as `conflict` with the
     /// reason `busy` while a run is open.
     DevicesForget: "devices.forget", Command, needs: [LibraryWrite],
-    SyncDeviceCommandParams => SyncDeviceDone, on_satellite: Forward, capability: Devices;
+    DeviceCommandParams => DeviceDone, on_satellite: Forward, capability: Devices;
 }
 
 /// The row of the table for the method named `name`, if there is one.
@@ -1058,23 +1004,21 @@ mod tests {
                 "library.create",
                 "sources.list",
                 "sources.add",
-                "scan.start",
-                "transcode.start",
-                "transcode.prune",
+                "library.scan",
+                "transcode.run",
                 "jobs.list",
                 "jobs.get",
                 "jobs.cancel",
                 "library.stats",
-                "identity.dryRun",
-                "identity.review",
+                "ops.identityReview",
                 "list.open",
                 "list.window",
                 "list.sections",
                 "list.locate",
                 "list.close",
                 "library.search",
-                "album.get",
-                "artist.get",
+                "albums.get",
+                "artists.get",
                 "media.token",
                 "playback.get",
                 "playback.move",
@@ -1088,24 +1032,21 @@ mod tests {
                 "playback.jump",
                 "playback.set",
                 "queue.window",
-                "queue.add",
-                "queue.remove",
-                "queue.move",
-                "queue.clear",
-                "sources.tracks",
+                "queue.edit",
+                "sources.items",
                 "history.recent",
                 "history.onThisDay",
                 "history.artist",
                 "history.album",
                 "history.artists",
                 "history.albums",
-                "history.track",
+                "history.recording",
                 "history.stream",
                 "history.rebuild",
-                "history.zones",
-                "history.setZones",
+                "history.timeZones",
+                "history.setTimeZones",
                 "tracks.get",
-                "ratings.set",
+                "library.setRating",
                 "lastfm.status",
                 "lastfm.signInStart",
                 "lastfm.signInFinish",
@@ -1114,25 +1055,24 @@ mod tests {
                 "lastfm.setScrobbling",
                 "lastfm.report",
                 "imports.stage",
-                "imports.dryRun",
-                "imports.apply",
-                "imports.undo",
+                "imports.run",
                 "imports.get",
                 "imports.list",
-                "artists.importPictures",
-                "artists.pictureFolders",
-                "library.setWatching",
+                "images.import",
+                "images.folders",
+                "sources.setWatching",
                 "library.settings",
                 "library.setSettings",
+                "library.editMetadata",
                 "server.backup",
                 "history.export",
-                "record.dismiss",
+                "health.dismiss",
                 "link.invite",
                 "link.manage",
                 "link.status",
-                "link.tracks",
+                "link.snapshot",
                 "link.copies",
-                "link.listen",
+                "link.observation",
                 "link.event",
                 "link.handoff",
                 "link.ping",
@@ -1140,26 +1080,22 @@ mod tests {
                 "link.confirm",
                 "server.settings",
                 "server.setSettings",
-                "corrections.discs",
-                "corrections.lookup",
-                "corrections.summary",
-                "corrections.list",
-                "corrections.get",
-                "corrections.preview",
-                "corrections.confirm",
-                "corrections.undo",
-                "corrections.decline",
-                "corrections.keepApart",
-                "corrections.answers",
-                "corrections.answer",
-                "inspect.db",
-                "inspect.table",
-                "inspect.entity",
-                "inspect.play",
-                "inspect.conflicts",
-                "library.revisions",
-                "inspect.runtime",
-                "server.logs",
+                "curation.discs",
+                "curation.lookup",
+                "curation.list",
+                "curation.get",
+                "curation.preview",
+                "curation.apply",
+                "curation.answers",
+                "curation.answer",
+                "ops.db",
+                "ops.table",
+                "ops.entity",
+                "ops.play",
+                "ops.conflicts",
+                "ops.revisions",
+                "ops.runtime",
+                "ops.logs",
                 "devices.list",
                 "devices.get",
                 "devices.formats",
@@ -1172,7 +1108,7 @@ mod tests {
                 "devices.resolve",
                 "devices.sync",
                 "devices.eject",
-                "devices.forget"
+                "devices.forget",
             ]
         );
         assert_eq!(method("server.status").unwrap().result, "ServerStatus");

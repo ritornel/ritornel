@@ -11,8 +11,8 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use ritornel_contract::{
-    ImportSchedule, Job, JobState, PicturesImported, ScanSummary, WatchState, WatchedFolder,
-    WatchedKind, ZonePeriod,
+    ImagesImported, ImportSchedule, Job, JobState, ScanSummary, TimeZonePeriod, WatchState,
+    WatchedFolder, WatchedKind,
 };
 
 use crate::words::thousands;
@@ -306,7 +306,7 @@ pub(crate) fn last_auto(folder: &WatchedFolder, clock: &Clock) -> Option<String>
 }
 
 /// What an import of pictures found: "182 of 240 artists have a picture".
-pub(crate) fn pictures_found(imported: &PicturesImported) -> String {
+pub(crate) fn pictures_found(imported: &ImagesImported) -> String {
     let pictured = imported.by_mbid + imported.by_name;
     let mut said = format!(
         "{} of {} artists have a picture",
@@ -373,7 +373,7 @@ pub(crate) fn day_before(date: &str) -> String {
 
 /// The days a zone holds: "Always", "From 1 Jun 2009", "Up to 31 May
 /// 2009", "1 Jun 2009 to 31 May 2010".
-pub(crate) fn zone_span(period: &ZonePeriod, style: Style) -> String {
+pub(crate) fn zone_span(period: &TimeZonePeriod, style: Style) -> String {
     let from = period.from.as_deref().map(|from| day(from, style));
     let to = period
         .until
@@ -469,7 +469,7 @@ pub(crate) fn is_ended(job: &Job) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ritornel_contract::{AutoRun, AutoTrigger, Id, LastImport, Receipt, ReceiptStatus};
+    use ritornel_contract::{AutoRun, AutoTrigger, Id, LastImport, Receipt};
 
     /// 17 November 2026, 15:00 in London.
     fn clock() -> Clock {
@@ -495,7 +495,7 @@ mod tests {
 
     fn job(state: JobState) -> Job {
         Job {
-            job_id: id(1),
+            job_id: id(1).into(),
             kind: "scan".to_owned(),
             target: None,
             state,
@@ -583,12 +583,8 @@ mod tests {
 
     #[test]
     fn counts_the_artists_with_a_picture() {
-        let imported = PicturesImported {
-            receipt: Receipt {
-                command_id: id(2),
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+        let imported = ImagesImported {
+            receipt: Receipt::done(id(2).into(), None),
             artists: 240,
             by_mbid: 150,
             by_name: 32,
@@ -601,7 +597,7 @@ mod tests {
             pictures_found(&imported),
             "182 of 240 artists have a picture"
         );
-        let unread = PicturesImported {
+        let unread = ImagesImported {
             unreadable: 3,
             ..imported
         };
@@ -711,7 +707,7 @@ mod tests {
     #[test]
     fn says_the_days_a_zone_holds_the_last_of_them_included() {
         let style = Style::BRITISH;
-        let period = |zone: &str, from: Option<&str>, until: Option<&str>| ZonePeriod {
+        let period = |zone: &str, from: Option<&str>, until: Option<&str>| TimeZonePeriod {
             zone: zone.to_owned(),
             from: from.map(str::to_owned),
             until: until.map(str::to_owned),

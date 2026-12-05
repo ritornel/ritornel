@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
+use ritornel_contract::RpcError;
 use ritornel_contract::methods::{self, Method};
-use ritornel_contract::{ErrorCode, RpcError};
 use ritornel_engine::{LibraryStore, ServerStore};
 use serde_json::Value;
 
@@ -13,11 +13,7 @@ use crate::session::Session;
 
 fn unavailable<M: Method>(params: Option<Value>) -> Result<Value, RpcError> {
     read_params::<M>(params)?;
-    Err(RpcError::new(
-        ErrorCode::Unsupported,
-        "this server was built without portable sync",
-    )
-    .with_detail("reason", "no_devices"))
+    Err(RpcError::not_built("portable sync"))
 }
 
 impl Core {
@@ -35,11 +31,7 @@ impl Core {
             .has_sync_targets()
             .map_err(super::calls::in_library)?
         {
-            return Err(RpcError::new(
-                ErrorCode::Unsupported,
-                "checking this folder against registered devices requires portable sync",
-            )
-            .with_detail("reason", "no_devices"));
+            return Err(RpcError::not_built("portable sync"));
         }
         Ok(())
     }

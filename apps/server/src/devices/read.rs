@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use ritornel_contract::{
-    SyncDeviceActivity, SyncDeviceAttentionCode, SyncDeviceChange, SyncDeviceLogClock,
-    SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceProblemReason,
-    SyncDeviceSetup,
+    DeviceActivity, DeviceAttentionCode, DeviceChange, DeviceLogClock, DeviceLogging,
+    DeviceOnConnect, DeviceOnLibraryChange, DeviceProblemReason, DeviceSetup,
 };
 use ritornel_engine::sync::{
     Doubt, DoubtFound, DoubtTarget, MarkerState, ReadRecord, Seen, StoredProbe, SyncTarget,
@@ -124,10 +123,10 @@ impl From<Error> for ReadFailed {
 /// already, and starts what its settings say comes after.
 pub(crate) fn start(core: &Arc<Core>, device: &Arc<Device>, trigger: Trigger) {
     let devices = core.synced();
-    if devices.stopping() || !devices.claim(device, SyncDeviceActivity::Reading) {
+    if devices.stopping() || !devices.claim(device, DeviceActivity::Reading) {
         return;
     }
-    devices.changed(device, &[SyncDeviceChange::State]);
+    devices.changed(device, &[DeviceChange::State]);
     let spawned = {
         let (core, device) = (Arc::clone(core), Arc::clone(device));
         devices.spawn("ritornel-device-read", move || {
@@ -151,10 +150,10 @@ fn starts_itself(planned: &plan::Planned, trigger: Trigger) -> bool {
     let settings = &planned.target.settings;
     let asked = match trigger {
         Trigger::Attached => {
-            settings.on_connect == Some(SyncDeviceOnConnect::Sync)
-                || settings.on_library_change == Some(SyncDeviceOnLibraryChange::Sync)
+            settings.on_connect == Some(DeviceOnConnect::Sync)
+                || settings.on_library_change == Some(DeviceOnLibraryChange::Sync)
         }
-        Trigger::Library => settings.on_library_change == Some(SyncDeviceOnLibraryChange::Sync),
+        Trigger::Library => settings.on_library_change == Some(DeviceOnLibraryChange::Sync),
         Trigger::Again => false,
     };
     asked && planned.may_start_itself()
@@ -165,9 +164,9 @@ fn starts_itself(planned: &plan::Planned, trigger: Trigger) -> bool {
 pub(crate) fn read_and_plan(core: &Core, device: &Device) -> Option<plan::Planned> {
     match read(core, device, None, &|| core.synced().stopping()) {
         Ok((read, _)) => {
-            let mut changed = vec![SyncDeviceChange::State];
+            let mut changed = vec![DeviceChange::State];
             if read.plays_read > 0 {
-                changed.push(SyncDeviceChange::Plays);
+                changed.push(DeviceChange::Plays);
                 core.wake_scrobbler();
             }
             {
@@ -197,14 +196,14 @@ pub(crate) fn read_and_plan(core: &Core, device: &Device) -> Option<plan::Planne
             let mut state = device.state();
             state.read = None;
             if unsupported_driver {
-                state.problem = Some(SyncDeviceProblemReason::UnsupportedDriver);
+                state.problem = Some(DeviceProblemReason::UnsupportedDriver);
                 state.trouble = None;
             } else if !gone {
                 state.problem = None;
-                state.trouble = Some((SyncDeviceAttentionCode::ReadFailed, core.now_ms()));
+                state.trouble = Some((DeviceAttentionCode::ReadFailed, core.now_ms()));
             }
             drop(state);
-            core.synced().changed(device, &[SyncDeviceChange::State]);
+            core.synced().changed(device, &[DeviceChange::State]);
             if gone {
                 // The next look says that it is away.
                 core.look_at_devices();
@@ -304,7 +303,7 @@ fn read_session(
             })
             .ok_or(ReadFailed::Closed)??;
         if settled.done > 0 || settled.not_done > 0 || settled.conflicts > 0 {
-            core.synced().changed(device, &[SyncDeviceChange::Music]);
+            core.synced().changed(device, &[DeviceChange::Music]);
         }
         info!(
             device = %target.id,
@@ -370,8 +369,8 @@ fn read_session(
     };
     // Read logs whenever play reading is on, or when adoption (`set_up` /
     // `begin_again`) must baseline raw log bytes regardless of `read_plays`.
-    let keeps = target.setup == SyncDeviceSetup::Ready && target.settings.read_plays;
-    let needs_baseline = target.setup == SyncDeviceSetup::New || state.needs_adopting();
+    let keeps = target.setup == DeviceSetup::Ready && target.settings.read_plays;
+    let needs_baseline = target.setup == DeviceSetup::New || state.needs_adopting();
     let (logs, mut logs_read) = if !reads_plays {
         (Vec::new(), Logs::Read)
     } else if !logs_plays {
@@ -396,7 +395,7 @@ fn read_session(
         core.with_library(|_, library| -> Result<u64, Error> {
             // It may have been told to keep none since.
             let wanted = library.sync_target(target.id)?.is_some_and(|target| {
-                target.setup == SyncDeviceSetup::Ready && target.settings.read_plays
+                target.setup == DeviceSetup::Ready && target.settings.read_plays
             });
             if !wanted {
                 return Ok(0);
@@ -421,7 +420,7 @@ fn read_session(
     if device.state().here.is_none() {
         if plays_read > 0 {
             core.wake_scrobbler();
-            core.synced().changed(device, &[SyncDeviceChange::Plays]);
+            core.synced().changed(device, &[DeviceChange::Plays]);
         }
         return Err(ReadFailed::Device(DeviceError::Detached));
     }
@@ -461,7 +460,7 @@ fn read_session(
         let (plays, ingested) = core
             .with_library(|_, library| -> Result<_, Error> {
                 let wanted = library.sync_target(target.id)?.is_some_and(|target| {
-                    target.setup == SyncDeviceSetup::Ready && target.settings.read_plays
+                    target.setup == DeviceSetup::Ready && target.settings.read_plays
                 });
                 if !wanted {
                     return Ok((0, false));
@@ -494,7 +493,7 @@ fn read_session(
     if device.state().here.is_none() {
         if plays_read > 0 {
             core.wake_scrobbler();
-            core.synced().changed(device, &[SyncDeviceChange::Plays]);
+            core.synced().changed(device, &[DeviceChange::Plays]);
         }
         return Err(ReadFailed::Device(DeviceError::Detached));
     }
@@ -810,15 +809,15 @@ fn stored(here: &Here, probe: &Probe, storage: &Storage, now_ms: i64) -> StoredP
         firmware: probe.firmware.clone(),
         mode: probe.mode.clone(),
         logging: match probe.logging {
-            Logging::On => SyncDeviceLogging::On,
-            Logging::Off => SyncDeviceLogging::Off,
-            Logging::Unknown => SyncDeviceLogging::Unknown,
+            Logging::On => DeviceLogging::On,
+            Logging::Off => DeviceLogging::Off,
+            Logging::Unknown => DeviceLogging::Unknown,
         },
         device_ms: probe.clock.map(|clock| clock.device_ms),
         host_ms: probe.clock.map(|clock| clock.host_ms),
         log_clock: probe.log_clock.map(|clock| match clock {
-            ritornel_sync::device::LogClock::Local => SyncDeviceLogClock::Local,
-            ritornel_sync::device::LogClock::Utc => SyncDeviceLogClock::Utc,
+            ritornel_sync::device::LogClock::Local => DeviceLogClock::Local,
+            ritornel_sync::device::LogClock::Utc => DeviceLogClock::Utc,
         }),
         host_zone: SystemTimekeeper.zone(),
         notes: probe.notes.clone(),

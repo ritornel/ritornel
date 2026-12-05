@@ -4,10 +4,10 @@
 
 use std::path::PathBuf;
 
-use ritornel_contract::methods::{LibrarySetWatching, Method};
+use ritornel_contract::methods::{Method, SourcesSetWatching};
 use ritornel_contract::{
-    AutoTrigger, Id, Receipt, ReceiptStatus, RpcError, WatchStatus, WatchedFolder, WatchedKind,
-    WatchingParams, WatchingSet,
+    AutoTrigger, Id, Receipt, RpcError, WatchStatus, WatchedFolder, WatchedKind, WatchingParams,
+    WatchingSet,
 };
 use ritornel_engine::{Command, Fingerprint, JobState, NewJob, SettingChange, WriteRequest};
 use serde::Serialize;
@@ -19,6 +19,10 @@ use crate::watch::{Folder, Rescan, Signal, Watching};
 /// The internal write method of a picture folder imported again on its
 /// own.
 pub(crate) const REFRESH_PICTURES: &str = "artists.refreshPictures";
+
+/// The write method `images.import` records, under its earlier name, which
+/// is how the last import of a picture folder is found.
+pub(crate) const IMPORT_PICTURES: &str = "artists.importPictures";
 
 /// The params an automatic scan's job holds: what started it, which is how
 /// the status tells it from one asked for.
@@ -322,7 +326,7 @@ impl Core {
         }
     }
 
-    /// `library.setWatching`: the setting is kept in `server.db` with the
+    /// `sources.setWatching`: the setting is kept in `server.db` with the
     /// command's receipt, and the watching thread told. Sent again, after
     /// a newer command or not, it changes nothing, and answers with
     /// watching as it is.
@@ -332,14 +336,14 @@ impl Core {
         params: &WatchingParams,
     ) -> Result<WatchingSet, RpcError> {
         let command = Command {
-            id: params.idempotency_key,
-            fingerprint: super::fingerprint::<LibrarySetWatching>(params)?,
+            id: params.command_id.into(),
+            fingerprint: super::fingerprint::<SourcesSetWatching>(params)?,
         };
         let changed = stores
             .server()
             .change_once(
                 command,
-                LibrarySetWatching::NAME,
+                SourcesSetWatching::NAME,
                 SettingChange::Watching(params.on),
             )
             .map_err(crate::Error::Store)
@@ -348,11 +352,7 @@ impl Core {
             self.watching_set(params.on);
         }
         Ok(WatchingSet {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+            receipt: Receipt::done(params.command_id, None),
             watch: self.watch_status(stores),
         })
     }

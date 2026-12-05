@@ -13,6 +13,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    AudioAssetId, BootId, CommandId, LibraryId, ListenerId, ReleaseId, ServerId, SourceItemId,
+    TrackId,
+};
+use crate::{
     Id, Permission, Receipt, SecretString, SecretUrl, ServerRole, TokenRole, TrackSummary, hex,
 };
 
@@ -69,7 +73,7 @@ pub enum LinkManageParams {
     /// Another hub is refused until this server is unlinked.
     Join {
         /// The command's ID, made by the client.
-        idempotency_key: Id,
+        command_id: CommandId,
         /// The link `link.invite` gave on the hub.
         link: SecretUrl,
     },
@@ -81,12 +85,12 @@ pub enum LinkManageParams {
     /// there too.
     Unlink {
         /// The command's ID, made by the client.
-        idempotency_key: Id,
+        command_id: CommandId,
         /// On a hub, the satellite to unlink. On a satellite, left out or its
         /// hub's ID.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
-        server_id: Option<Id>,
+        server_id: Option<ServerId>,
     },
     /// On a satellite, replaces its link's token with a new one from its hub,
     /// over the link's pinned TLS. The old token ends once the hub has seen
@@ -95,21 +99,17 @@ pub enum LinkManageParams {
     /// yet seen it: it will at the next connection.
     Rotate {
         /// The command's ID, made by the client.
-        idempotency_key: Id,
+        command_id: CommandId,
     },
 }
 
 impl LinkManageParams {
-    /// The command's idempotency key.
-    pub const fn idempotency_key(&self) -> Id {
+    /// The command's ID.
+    pub const fn command_id(&self) -> CommandId {
         match self {
-            Self::Join {
-                idempotency_key, ..
-            }
-            | Self::Unlink {
-                idempotency_key, ..
-            }
-            | Self::Rotate { idempotency_key } => *idempotency_key,
+            Self::Join { command_id, .. }
+            | Self::Unlink { command_id, .. }
+            | Self::Rotate { command_id } => *command_id,
         }
     }
 }
@@ -190,11 +190,11 @@ impl Default for Awake {
 #[serde(rename_all = "camelCase")]
 pub struct HubStatus {
     /// The hub's server ID.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// The hub's name. Text from another machine: display only.
     pub name: String,
     /// The library the hub holds.
-    pub library_id: Id,
+    pub library_id: LibraryId,
     /// The hub epoch the satellite last saw.
     pub epoch: i64,
     /// Where the hub is reached, in the order they are tried.
@@ -229,7 +229,7 @@ pub struct HubStatus {
 #[serde(rename_all = "camelCase")]
 pub struct SatelliteStatus {
     /// The satellite's server ID.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// Its name when it joined. Text from another machine: display only.
     pub name: String,
     /// When its link session was issued, as Unix milliseconds: when it
@@ -263,27 +263,27 @@ pub struct SatelliteStatus {
     pub audio_problem: Option<String>,
 }
 
-/// The params of `link.tracks`.
+/// The params of `link.snapshot`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct LinkTracksParams {
+pub struct LinkSnapshotParams {
     /// Track appearances, each answered in its place.
     #[serde(default)]
-    pub appearances: Vec<Id>,
+    pub track_ids: Vec<TrackId>,
     /// A release, whose tracks are answered after them, in disc and track
     /// order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub release: Option<Id>,
+    pub release_id: Option<ReleaseId>,
 }
 
-/// The result of `link.tracks`: what a satellite's player reads of the
+/// The result of `link.snapshot`: what a satellite's player reads of the
 /// library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct LinkTracks {
+pub struct LinkSnapshot {
     /// Each appearance asked for, in order: `null` for one the library
     /// does not have.
     pub tracks: Vec<Option<TrackSummary>>,
@@ -295,7 +295,7 @@ pub struct LinkTracks {
     /// The library's first listener: whom a new player plays for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub listener: Option<Id>,
+    pub listener_id: Option<ListenerId>,
 }
 
 /// The params of `link.copies`.
@@ -304,11 +304,11 @@ pub struct LinkTracks {
 #[serde(rename_all = "camelCase")]
 pub struct LinkCopiesParams {
     /// The track appearance.
-    pub appearance: Id,
+    pub track_id: TrackId,
 }
 
 /// The result of `link.copies`: the masters of a track the hub holds, best
-/// first, each fetched from `GET /v1/audio/{appearanceId}/{sourceItemId}/
+/// first, each fetched from `GET /v1/audio/{trackId}/{sourceItemId}/
 /// {revision}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -324,11 +324,11 @@ pub struct LinkCopies {
 #[serde(rename_all = "camelCase")]
 pub struct HubCopy {
     /// The master's source item: what a listen names.
-    pub source_item_id: Id,
+    pub source_item_id: SourceItemId,
     /// The revision of it the scan last read.
     pub revision: i64,
     /// The audio asset it plays as.
-    pub asset_id: Id,
+    pub audio_asset_id: AudioAssetId,
     /// Its length, as the scan read it. 0 when unknown.
     pub duration_ms: i64,
     /// Its size in bytes.
@@ -337,15 +337,15 @@ pub struct HubCopy {
     pub extension: String,
 }
 
-/// The params of `link.listen`: one listen a satellite's player recorded,
+/// The params of `link.observation`: one listen a satellite's player recorded,
 /// as its outbox sends it, with the stamps of this send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct LinkListenParams {
+pub struct LinkObservationParams {
     /// The listen's ID, which is also its source key at the hub: sent
     /// again, it is taken in once.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The listen record, as the playing server staged it.
     pub record: serde_json::Value,
     /// The satellite's wall clock when it sent this.
@@ -353,14 +353,14 @@ pub struct LinkListenParams {
     /// Its monotonic clock then.
     pub sent_mono_ms: i64,
     /// The boot that clock counts from.
-    pub sent_boot: Id,
+    pub sent_boot_id: BootId,
 }
 
 /// What became of a listen a satellite sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum ListenTaken {
+pub enum ObservationTaken {
     /// It is in the record now.
     Stored,
     /// The record had it already: this was a resend.
@@ -369,16 +369,16 @@ pub enum ListenTaken {
     Conflict,
 }
 
-/// The result of `link.listen`.
+/// The result of `link.observation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct LinkListened {
+pub struct LinkObserved {
     /// The receipt.
     #[serde(flatten)]
     pub receipt: Receipt,
     /// What became of it.
-    pub taken: ListenTaken,
+    pub taken: ObservationTaken,
 }
 
 /// One live report on a player's presence connection. The hub identifies
@@ -400,7 +400,7 @@ pub enum LinkPlayerEvent {
     /// The player started hearing a track, including a new play of the same entry.
     Began {
         /// The appearance being heard.
-        appearance_id: Id,
+        track_id: TrackId,
         /// Length of the track in milliseconds.
         duration_ms: u64,
     },
@@ -479,7 +479,7 @@ pub struct LinkRequest {
     /// The invite's secret, as hex.
     pub secret: SecretString,
     /// The satellite's server ID.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// The satellite's name.
     pub name: String,
     /// The satellite's public key, as 64 hex digits.
@@ -503,7 +503,7 @@ pub struct LinkGranted {
     /// The link session's token, which the satellite presents from now on.
     pub token: SecretString,
     /// The library the hub holds.
-    pub library_id: Id,
+    pub library_id: LibraryId,
     /// The hub epoch.
     pub epoch: i64,
 }
@@ -650,7 +650,7 @@ mod tests {
         assert!(!format!("{renewed:?}").contains("secret"));
         let granted = LinkGranted {
             token: SecretString::new("SENTINEL_GRANTED"),
-            library_id: hub,
+            library_id: hub.into(),
             epoch: 1,
         };
         assert!(!format!("{granted:?}").contains("SENTINEL"));
@@ -664,11 +664,7 @@ mod tests {
     #[test]
     fn link_managed_and_listened_round_trip_with_flattened_receipt() {
         let managed = LinkManaged {
-            receipt: Receipt {
-                command_id: Id::from_bytes([7; 16]),
-                status: crate::ReceiptStatus::Done,
-                revision: None,
-            },
+            receipt: Receipt::done(Id::from_bytes([7; 16]).into(), None),
             link_status: LinkStatus {
                 role: ServerRole::Unassigned,
                 hub: None,
@@ -685,19 +681,15 @@ mod tests {
             managed
         );
 
-        let listened = LinkListened {
-            receipt: Receipt {
-                command_id: Id::from_bytes([8; 16]),
-                status: crate::ReceiptStatus::Done,
-                revision: None,
-            },
-            taken: ListenTaken::Stored,
+        let listened = LinkObserved {
+            receipt: Receipt::done(Id::from_bytes([8; 16]).into(), None),
+            taken: ObservationTaken::Stored,
         };
         let encoded = serde_json::to_value(listened).unwrap();
         assert_eq!(encoded["status"], "done");
         assert_eq!(encoded["taken"], "stored");
         assert_eq!(
-            serde_json::from_value::<LinkListened>(encoded).unwrap(),
+            serde_json::from_value::<LinkObserved>(encoded).unwrap(),
             listened
         );
     }

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ritornel_contract::Id;
+use ritornel_contract::{AudioAssetId, Id, SourceItemId, TrackId};
 use ritornel_engine::{LISTEN_RECORD_VERSION, ListenRecord, Observations, SendStamps};
 use ritornel_lastfm::fake::FakeScrobble;
 use serde_json::json;
@@ -17,17 +17,26 @@ const BOOT: Id = Id::from_bytes([0xb0; 16]);
 
 /// Ingests a listen of the hub's first song, played whole from `start`.
 fn listen(hub: &Hub, start: i64) {
-    let appearance = hub.songs[0]["appearanceId"].clone();
+    let appearance = hub.songs[0]["trackId"].clone();
     let peer = hub.peer(0x70, false);
     let copies = call(
         &hub.core,
         &peer,
         "link.copies",
-        json!({ "appearance": appearance }),
+        json!({ "trackId": appearance }),
     )
     .unwrap();
     let copy = &copies["copies"][0];
-    let id = |value: &serde_json::Value| value.as_str().unwrap().parse::<Id>().unwrap();
+    let typed = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+    let appearance: Id = typed(&appearance).parse::<TrackId>().unwrap().into();
+    let asset: Id = typed(&copy["audioAssetId"])
+        .parse::<AudioAssetId>()
+        .unwrap()
+        .into();
+    let source_item: Id = typed(&copy["sourceItemId"])
+        .parse::<SourceItemId>()
+        .unwrap()
+        .into();
     let played = 43_000;
     hub.core
         .with_library(|_, library| {
@@ -37,13 +46,13 @@ fn listen(hub: &Hub, start: i64) {
                 listener: library.history().default_listener().unwrap().unwrap(),
                 actor_session: None,
                 played_on_server: hub.core.server_id(),
-                appearance: id(&appearance),
-                asset: id(&copy["assetId"]),
+                appearance,
+                asset,
                 copy_kind: "master".to_owned(),
                 player: None,
                 device_kind: None,
                 via: None,
-                source_item: id(&copy["sourceItemId"]),
+                source_item,
                 source_revision: copy["revision"].as_i64().unwrap(),
                 started_at_ms: start,
                 zone: Some("Europe/Helsinki".to_owned()),

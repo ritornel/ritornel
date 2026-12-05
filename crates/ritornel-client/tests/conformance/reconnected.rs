@@ -7,15 +7,16 @@ use ritornel_client::contract::methods::{
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, Event, HelloParams, LibraryChange, LibraryEvent, ListEvent,
     MIN_CONTRACT_VERSION, PlaybackChanged, PlaybackCommandParams, PlaybackGetParams, PlaybackState,
-    PlaybackStatus, Receipt, ReceiptStatus, Subscriptions, Topic,
+    PlaybackStatus, Receipt, Subscriptions, Topic,
 };
 use ritornel_client::{Client, Error};
+use ritornel_contract::ServerId;
 use serde_json::json;
 
 use crate::held::{Held, played, playing};
 use crate::server::{Server, connect, id, next_event, within};
 
-const ASK: PlaybackGetParams = PlaybackGetParams { player: None };
+const ASK: PlaybackGetParams = PlaybackGetParams { player_id: None };
 
 /// Connects, says hello, subscribes and reads the player again, as a program
 /// does each time. The server says `meanwhile` once the program is subscribed
@@ -34,7 +35,7 @@ async fn restated(meanwhile: &[Event], snapshot: PlaybackState) -> (Client, Serv
     let (read, ()) = tokio::join!(
         async {
             let server = client.hello(&hello).await?.server;
-            assert_eq!(server.server_id, id(0x11));
+            assert_eq!(server.server_id, id(0x11).into());
             assert_eq!(
                 client.subscribe(&[Topic::Playback]).await?.topics,
                 [Topic::Playback]
@@ -45,7 +46,7 @@ async fn restated(meanwhile: &[Event], snapshot: PlaybackState) -> (Client, Serv
             let (asked, said) = server.asked_for::<ServerHello>().await;
             assert_eq!(said, hello);
             let descriptor = json!({
-                "serverId": id(0x11), "name": "desk", "role": "hub",
+                "serverId": ServerId::from(id(0x11)), "name": "desk", "role": "hub",
                 "contractVersion": CONTRACT_VERSION,
                 "minContractVersion": MIN_CONTRACT_VERSION,
                 "capabilities": [],
@@ -58,7 +59,7 @@ async fn restated(meanwhile: &[Event], snapshot: PlaybackState) -> (Client, Serv
                 .answer(
                     &asked,
                     Subscriptions {
-                        player: None,
+                        player_id: None,
                         topics,
                         server: None,
                     },
@@ -167,15 +168,11 @@ async fn an_event_merged_from_several_says_all_they_said() {
 #[tokio::test(start_paused = true)]
 async fn a_command_cut_off_is_sent_again_under_its_key_and_gets_its_first_receipt() {
     let pause = PlaybackCommandParams {
-        player: None,
-        idempotency_key: id(0xc1),
+        player_id: None,
+        command_id: id(0xc1).into(),
     };
     let receipt = PlaybackChanged {
-        receipt: Receipt {
-            command_id: id(0xc1),
-            status: ReceiptStatus::Done,
-            revision: None,
-        },
+        receipt: Receipt::done(id(0xc1).into(), None),
         queue_revision: 1,
         entry_id: None,
     };

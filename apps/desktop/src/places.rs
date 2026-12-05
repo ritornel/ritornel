@@ -327,7 +327,7 @@ pub(crate) fn order(places: &[PlayerInfo]) -> Vec<Id> {
                 b.player_id,
             ))
     });
-    sorted.into_iter().map(|row| row.player_id).collect()
+    sorted.into_iter().map(|row| row.player_id.into()).collect()
 }
 
 /// What a row says under its name: what is true now.
@@ -368,11 +368,12 @@ pub(crate) fn plays(row: &PlayerInfo) -> bool {
 /// Where a restart plays: the place remembered, if it is still playing.
 pub(crate) fn restore(remembered: Option<Id>, places: &[PlayerInfo]) -> Option<Id> {
     let id = remembered?;
-    places
+    (places
         .iter()
-        .find(|row| row.player_id == id && !row.is_local)
+        .find(|row| row.player_id == id.into() && !row.is_local)
         .filter(|row| plays(row))
-        .map(|row| row.player_id)
+        .map(|row| row.player_id))
+    .map(Into::into)
 }
 
 /// The picker while it is open: its rows in the order they had when it
@@ -395,7 +396,7 @@ impl Picker {
     /// at the end, and none moves.
     pub(crate) fn refresh(&mut self, places: &[PlayerInfo]) {
         self.rows
-            .retain(|id| places.iter().any(|row| row.player_id == *id));
+            .retain(|id| places.iter().any(|row| row.player_id == (*id).into()));
         let new: Vec<Id> = order(places)
             .into_iter()
             .filter(|id| !self.rows.contains(id))
@@ -412,7 +413,7 @@ impl Picker {
         let choosable = |id: &Id| {
             places
                 .iter()
-                .any(|row| row.player_id == *id && row.reachable)
+                .any(|row| row.player_id == (*id).into() && row.reachable)
         };
         let from = self
             .at
@@ -588,7 +589,7 @@ impl Places {
     }
 
     fn row(&self, id: Id) -> Option<&PlayerInfo> {
-        self.list.iter().find(|row| row.player_id == id)
+        self.list.iter().find(|row| row.player_id == id.into())
     }
 
     /// This computer's own row, if its server has a player.
@@ -612,7 +613,7 @@ impl Places {
         self.player
             .read(cx)
             .target()
-            .or_else(|| self.local().map(|row| row.player_id))
+            .or_else(|| (self.local().map(|row| row.player_id)).map(Into::into))
     }
 
     /// Whether the volume of the place played on cannot be set.
@@ -690,7 +691,7 @@ impl Places {
         // on is kept, out of reach since the hub went.
         if let Some(since_ms) = hub_away
             && let Some(target) = self.player.read(cx).target()
-            && !list.iter().any(|row| row.player_id == target)
+            && !list.iter().any(|row| row.player_id == target.into())
             && let Some(mut row) = self.row(target).cloned()
         {
             if row.reachable {
@@ -767,11 +768,11 @@ impl Places {
             }
         });
         match away {
-            Some((id, since_ms, name, kind)) if self.away_said != Some((id, since_ms)) => {
+            Some((id, since_ms, name, kind)) if self.away_said != Some((id.into(), since_ms)) => {
                 let now = crate::away::now_ms();
                 let left = crate::away::QUIET_MS - now.saturating_sub(since_ms);
                 if left <= 0 {
-                    self.away_said = Some((id, since_ms));
+                    self.away_said = Some((id.into(), since_ms));
                     self.away_check = None;
                     self.say_status(
                         Mark::away(Status::Need),
@@ -926,9 +927,9 @@ impl Places {
         crate::debug(format_args!("places: moving from {from} to {to}"));
         let movement = Move {
             params: PlaybackMoveParams {
-                idempotency_key: key,
+                command_id: key.into(),
                 from,
-                to,
+                to: to.into(),
                 entry_id,
             },
             name: row.name,
@@ -941,7 +942,7 @@ impl Places {
     /// whose answer is lost with the session is sent again once, under the
     /// same key, on the next.
     fn send_move(&mut self, movement: Move, resent: bool, cx: &mut Context<Self>) {
-        self.moving = Some(movement.params.to);
+        self.moving = Some(movement.params.to.into());
         self.player.update(cx, |player, _| player.move_began());
         cx.notify();
         let Some(net) = self.net.clone() else {
@@ -1012,6 +1013,7 @@ struct Move {
     reason = "a test fails by saying what it found"
 )]
 pub(crate) mod tests {
+    use ritornel_contract::{PlayerId, QueueEntryId};
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::time::Instant;
@@ -1033,10 +1035,10 @@ pub(crate) mod tests {
 
     pub(crate) fn place(id: Id, name: &str, local: bool, reachable: bool) -> PlayerInfo {
         PlayerInfo {
-            player_id: id,
+            player_id: id.into(),
             name: name.to_owned(),
             kind: PlayerKind::Server,
-            server_id: id,
+            server_id: id.into(),
             is_local: local,
             reachable,
             since_ms: 1_794_776_400_000,
@@ -1077,7 +1079,8 @@ pub(crate) mod tests {
 
     pub(crate) fn state(volume: f64) -> PlaybackState {
         let Ok(state) = serde_json::from_value(json!({
-            "revision": 1, "status": "playing", "entryId": ENTRY.to_string(), "positionMs": 2000,
+            "revision": 1, "status": "playing", "entryId": QueueEntryId::from(ENTRY),
+            "positionMs": 2000,
             "volume": volume, "muted": false, "shuffle": false, "repeat": "off",
             "queueRevision": 1, "queueLength": 1,
             "output": {"name": "null", "mode": "shared", "sampleRateHz": 44100, "channels": 2}
@@ -1108,7 +1111,7 @@ pub(crate) mod tests {
         );
         // A place that leaves the list leaves the picker, and the keys with it.
         picker.at = Some(DESK);
-        list.retain(|row| row.player_id != DESK);
+        list.retain(|row| row.player_id != DESK.into());
         picker.refresh(&list);
         assert_eq!(
             picker.rows,
@@ -1314,7 +1317,7 @@ pub(crate) mod tests {
     fn speaker() -> PlayerInfo {
         PlayerInfo {
             kind: PlayerKind::External,
-            server_id: HERE,
+            server_id: HERE.into(),
             ..place(LIVING_ROOM, "Living Room", false, true)
         }
     }
@@ -1349,7 +1352,7 @@ pub(crate) mod tests {
     fn a_speaker_is_listed_among_the_places_and_says_what_else_plays_on_it() {
         let clock = clock();
         let mut list = places();
-        list.retain(|row| row.player_id != LIVING_ROOM);
+        list.retain(|row| row.player_id != LIVING_ROOM.into());
         list.push(speaker());
         assert_eq!(order(&list), [HERE, LIVING_ROOM, STUDIO, DESK]);
         let mut picker = Picker::open(&list, Some(HERE));
@@ -1633,15 +1636,15 @@ pub(crate) mod tests {
                     "players.list" => Ok(json!({ "players": list })),
                     "playback.get" => Ok(json!(state(0.4))),
                     "events.subscribe" | "events.unsubscribe" => Ok(json!({
-                        "player": params.get("player"),
+                        "playerId": params.get("playerId"),
                         "topics": params.get("topics"),
                     })),
                     "playback.move" => Ok(json!({
-                        "commandId": params.get("idempotencyKey"),
+                        "commandId": params.get("commandId"),
                         "status": "done",
                     })),
                     _ => Ok(json!({
-                        "commandId": params.get("idempotencyKey"),
+                        "commandId": params.get("commandId"),
                         "status": "done",
                         "queueRevision": 1,
                     })),
@@ -1730,20 +1733,20 @@ pub(crate) mod tests {
         });
         let moved = asked.of("playback.move");
         assert_eq!(moved.len(), 1);
-        assert_eq!(moved[0]["from"], json!(HERE.to_string()));
-        assert_eq!(moved[0]["to"], json!(LIVING_ROOM.to_string()));
-        assert_eq!(moved[0]["entryId"], json!(ENTRY.to_string()));
+        assert_eq!(moved[0]["from"], json!(PlayerId::from(HERE)));
+        assert_eq!(moved[0]["to"], json!(PlayerId::from(LIVING_ROOM)));
+        assert_eq!(moved[0]["entryId"], json!(QueueEntryId::from(ENTRY)));
         until(cx, "subscribed to the living room", |_| {
             asked
                 .of("events.subscribe")
                 .iter()
-                .any(|params| params["player"] == json!(LIVING_ROOM.to_string()))
+                .any(|params| params["playerId"] == json!(PlayerId::from(LIVING_ROOM)))
         });
         assert!(
             asked
                 .of("playback.get")
                 .iter()
-                .any(|params| params["player"] == json!(LIVING_ROOM.to_string()))
+                .any(|params| params["playerId"] == json!(PlayerId::from(LIVING_ROOM)))
         );
 
         // From then on, its calls name it.
@@ -1752,8 +1755,8 @@ pub(crate) mod tests {
             !asked.of("playback.pause").is_empty()
         });
         assert_eq!(
-            asked.of("playback.pause")[0]["player"],
-            json!(LIVING_ROOM.to_string())
+            asked.of("playback.pause")[0]["playerId"],
+            json!(PlayerId::from(LIVING_ROOM))
         );
 
         // Its events are followed, and this computer's own pass.
@@ -1764,13 +1767,13 @@ pub(crate) mod tests {
         rig.link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: ours,
                 },
             ))));
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: Some(LIVING_ROOM),
+                    player_id: Some(LIVING_ROOM.into()),
                     state: theirs,
                 },
             ))));
@@ -1782,7 +1785,8 @@ pub(crate) mod tests {
 
         // This machine's media keys went with it.
         until(cx, "pointed the media keys at the living room", |_| {
-            asked.of("playback.setMediaTarget") == [json!({ "player": LIVING_ROOM })]
+            asked.of("playback.setMediaTarget")
+                == [json!({ "playerId": PlayerId::from(LIVING_ROOM) })]
         });
 
         // Back here, the living room's events are let go.
@@ -1792,16 +1796,19 @@ pub(crate) mod tests {
             asked
                 .of("events.unsubscribe")
                 .iter()
-                .any(|params| params["player"] == json!(LIVING_ROOM.to_string()))
+                .any(|params| params["playerId"] == json!(PlayerId::from(LIVING_ROOM)))
         });
         assert_eq!(
             asked.of("playback.setMediaTarget"),
-            [json!({ "player": LIVING_ROOM }), json!({})]
+            [
+                json!({ "playerId": PlayerId::from(LIVING_ROOM) }),
+                json!({})
+            ]
         );
         let back = asked.of("playback.move");
         assert_eq!(back.len(), 2);
-        assert_eq!(back[1]["from"], json!(LIVING_ROOM.to_string()));
-        assert_eq!(back[1]["to"], json!(HERE.to_string()));
+        assert_eq!(back[1]["from"], json!(PlayerId::from(LIVING_ROOM)));
+        assert_eq!(back[1]["to"], json!(PlayerId::from(HERE)));
     }
 
     #[gpui::test]
@@ -1828,7 +1835,8 @@ pub(crate) mod tests {
                     .read_with(cx, |player, _| player.state.is_some() && !player.stale())
         });
         until(cx, "pointed the media keys at the speaker", |_| {
-            asked.of("playback.setMediaTarget") == [json!({ "player": LIVING_ROOM })]
+            asked.of("playback.setMediaTarget")
+                == [json!({ "playerId": PlayerId::from(LIVING_ROOM) })]
         });
         for key in ["up", "down"] {
             let took = rig
@@ -1855,7 +1863,7 @@ pub(crate) mod tests {
             asked
                 .of("playback.resume")
                 .iter()
-                .any(|params| params["player"] == json!(LIVING_ROOM.to_string()))
+                .any(|params| params["playerId"] == json!(PlayerId::from(LIVING_ROOM)))
         });
     }
 
@@ -1871,7 +1879,8 @@ pub(crate) mod tests {
         rig.places
             .update(cx, |places, cx| places.choose(LIVING_ROOM, cx));
         until(cx, "pointed the media keys at the living room", |_| {
-            asked.of("playback.setMediaTarget") == [json!({ "player": LIVING_ROOM })]
+            asked.of("playback.setMediaTarget")
+                == [json!({ "playerId": PlayerId::from(LIVING_ROOM) })]
         });
 
         // A server started again has forgotten them.
@@ -1879,7 +1888,8 @@ pub(crate) mod tests {
         rig.link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
         connect(&rig, net, cx);
         until(cx, "pointed the new server's media keys there", |_| {
-            again.of("playback.setMediaTarget") == [json!({ "player": LIVING_ROOM })]
+            again.of("playback.setMediaTarget")
+                == [json!({ "playerId": PlayerId::from(LIVING_ROOM) })]
         });
         until(cx, "followed the living room in the new session", |_| {
             !again.of("events.subscribe").is_empty()
@@ -1898,12 +1908,12 @@ pub(crate) mod tests {
             again
                 .of("events.unsubscribe")
                 .iter()
-                .any(|params| params["player"] == json!(LIVING_ROOM.to_string()))
+                .any(|params| params["playerId"] == json!(PlayerId::from(LIVING_ROOM)))
         });
         for asked in [asked, again] {
             assert_eq!(
                 asked.of("playback.setMediaTarget"),
-                [json!({ "player": LIVING_ROOM })]
+                [json!({ "playerId": PlayerId::from(LIVING_ROOM) })]
             );
         }
     }
@@ -1950,7 +1960,7 @@ pub(crate) mod tests {
             asked
                 .of("events.subscribe")
                 .iter()
-                .all(|params| params.get("player").is_none())
+                .all(|params| params.get("playerId").is_none())
         );
     }
 
@@ -2066,7 +2076,7 @@ pub(crate) mod tests {
             !asked.of("playback.set").is_empty()
         });
         let set = &asked.of("playback.set")[0];
-        assert_eq!(set["player"], json!(STUDIO.to_string()));
+        assert_eq!(set["playerId"], json!(PlayerId::from(STUDIO)));
         let sent = set["volume"].as_f64().unwrap_or_default();
         assert!((sent - 0.45).abs() < 1e-9, "{sent}");
     }
@@ -2097,7 +2107,7 @@ pub(crate) mod tests {
         });
         let (sent, resent) = (first.of("playback.move"), second.of("playback.move"));
         assert_eq!((sent.len(), resent.len()), (1, 1));
-        assert_eq!(sent[0]["idempotencyKey"], resent[0]["idempotencyKey"]);
+        assert_eq!(sent[0]["commandId"], resent[0]["commandId"]);
     }
 
     #[gpui::test]
@@ -2157,7 +2167,7 @@ pub(crate) mod tests {
                 player
                     .state
                     .as_ref()
-                    .map(|state| (state.entry_id, state.volume, player.stale()))
+                    .map(|state| (state.entry_id.map(Id::from), state.volume, player.stale()))
             })
         };
         // Moved: nothing blinks out while the living room is asked.
@@ -2185,7 +2195,7 @@ pub(crate) mod tests {
         rig.link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: Some(LIVING_ROOM),
+                    player_id: Some(LIVING_ROOM.into()),
                     state: theirs,
                 },
             ))));
@@ -2209,7 +2219,7 @@ pub(crate) mod tests {
 
     fn named_track() -> ritornel_contract::TrackSummary {
         ritornel_contract::TrackSummary {
-            appearance_id: Id::from_bytes([8; 16]),
+            track_id: (Id::from_bytes([8; 16])).into(),
             recording_id: None,
             release_id: None,
             title: Some("Nightjar".to_owned()),
@@ -2218,7 +2228,7 @@ pub(crate) mod tests {
             disc_number: None,
             track_number: None,
             duration_ms: Some(200_000),
-            art_id: None,
+            image_id: None,
             rating: None,
             loved: false,
         }
@@ -2247,7 +2257,7 @@ pub(crate) mod tests {
         rig.link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: emptied,
                 },
             ))));
@@ -2282,7 +2292,7 @@ pub(crate) mod tests {
         rig.link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: emptied,
                 },
             ))));
