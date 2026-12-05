@@ -58,6 +58,8 @@ fn satellite() -> (TempDir, PathBuf, Connection) {
         .unwrap();
     let path = dir.path().join("v01-server.db");
     let db = Connection::open(&path).unwrap();
+    // As v0.1's server kept it.
+    db.pragma_update(None, "journal_mode", "WAL").unwrap();
     db.execute_batch(V01_SCHEMA).unwrap();
     for (version, name) in (1..).zip(V01_MIGRATIONS) {
         db.execute(
@@ -329,15 +331,13 @@ fn refusal(dir: &Path, source: &Path) -> String {
         panic!("imported, or failed otherwise: {imported:?}");
     };
     assert!(!destination.exists());
+    // The source's own WAL files may be there while the test holds it open.
     let left: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name())
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.starts_with("v01-server.db"))
         .collect();
-    assert_eq!(
-        left,
-        ["v01-server.db"],
-        "a refused import left files behind"
-    );
+    assert!(left.is_empty(), "a refused import left {left:?} behind");
     why
 }
 
