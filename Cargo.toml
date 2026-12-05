@@ -16,6 +16,7 @@ members = [
     "crates/ritornel-musicbrainz",
     "crates/ritornel-windows",
     "crates/ritornel-conformance-server",
+    "crates/ritornel-migrate",
     "apps/server",
     "apps/ritornelctl",
 ]

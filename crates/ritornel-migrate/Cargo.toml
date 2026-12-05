@@ -1,0 +1,15 @@
+[package]
+name = "ritornel-migrate"
+description = "One-way importers from a v0.1 install's databases to v0.2's, reading the old files without writing them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ritornel-store.workspace = true
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled"] }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

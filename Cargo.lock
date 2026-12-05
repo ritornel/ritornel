@@ -2516,6 +2516,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-migrate"
+version = "0.1.0"
+dependencies = [
+ "ritornel-store",
+ "rusqlite",
+ "tempfile",
+]
+
+[[package]]
 name = "ritornel-musicbrainz"
 version = "0.1.0"
 dependencies = [

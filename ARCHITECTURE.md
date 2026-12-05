@@ -19,7 +19,7 @@ The server can also be built with MusicBrainz, portable sync and the full set of
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds the library crates and two binaries. The desktop app (`apps/desktop`) is an excluded Cargo workspace of its own so the server and headless hub build without GPUI or any desktop library.
+The main Cargo workspace (`Cargo.toml`) holds the library crates, two binaries, and the unshipped `ritornel-migrate` tool. The desktop app (`apps/desktop`) is an excluded Cargo workspace of its own so the server and headless hub build without GPUI or any desktop library.
 
 | Path | Role |
 |---|---|
@@ -36,6 +36,7 @@ The main Cargo workspace (`Cargo.toml`) holds the library crates and two binarie
 | `crates/ritornel-device-zune` | Microsoft Zune players over MTPZ as a device family, implementing `ritornel-device`. |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
 | `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue` behind the server's `musicbrainz` feature. |
+| `crates/ritornel-migrate` | `ritornel-migrate`, a tool that is not shipped: imports a stopped v0.1 install's databases into new v0.2 ones without writing the old files, refusing what it cannot carry over whole and accounting for every row it reads. |
 | `crates/ritornel-windows` | Safe wrappers around the few Win32 calls the standard library cannot make (byte-range locks, file identity, interrupt clock, hidden shutdown window, and, with its `media` feature, the system media transport controls). Empty on non-Windows. |
 | `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer fixture (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
 | `apps/server` | `ritornel-server`: socket listener, auth/sessions, job runner, file watcher, media keys/Now Playing, and platform service integration. |
@@ -47,6 +48,7 @@ Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 ```text
 ritornel-contract ◄── ritornel-domain ◄── ritornel-audio ◄── ritornel-engine ◄── ritornel-server
 ritornel-contract ◄── ritornel-domain ◄── ritornel-store ◄── ritornel-engine ◄── ritornel-server
+ritornel-store    ◄── ritornel-migrate
 ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desktop-gpui
 ritornel-source   ◄── ritornel-engine
 ritornel-device   ◄── ritornel-engine
