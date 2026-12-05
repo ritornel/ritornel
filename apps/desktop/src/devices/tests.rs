@@ -6113,106 +6113,62 @@ fn devices_tab_traversal_arrow_keys_activation_and_escape_work_without_mouse(
     });
     cx.simulate_window_resize(cx.window_handle(), size(px(1400.), px(1000.)));
     link.update(cx, |link, cx| link.connect(net, events, cx));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while devices.read_with(cx, |d, _| {
-        d.open.as_ref().and_then(|o| o.detail.as_ref()).is_none()
-    }) {
-        assert!(Instant::now() < deadline, "device detail loaded");
-        cx.run_until_parked();
-        std::thread::yield_now();
-    }
-    assert!(cx.refresh().is_ok());
+    let wait_for_about = |cx: &mut VisualTestContext| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cx.debug_bounds("device-about").is_none() {
+            assert!(Instant::now() < deadline, "About button never appeared");
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+            std::thread::yield_now();
+        }
+    };
+    wait_for_about(cx);
     let page = host.read_with(cx, |h, _| h.page.clone());
 
-    // Tab enters the sidebar device column first (tab_group 1 -> Alpha Player),
-    // and Down switches to Beta Player; Up switches back to Alpha Player.
+    // The arrows move both selection and focus while device details are loading.
     press(cx, "tab");
-    assert_eq!(
-        devices.read_with(cx, |d, _| d.open.as_ref().map(|o| o.id)),
-        Some(id(1))
-    );
+    assert_eq!(devices.read_with(cx, |d, _| d.open_id()), Some(id(1)));
+    let alpha = cx.update(|window, cx| window.focused(cx));
+    fake.hold("devices.get", true);
     press(cx, "down");
-    assert_eq!(
-        devices.read_with(cx, |d, _| d.open.as_ref().map(|o| o.id)),
-        Some(id(2))
-    );
+    assert_eq!(devices.read_with(cx, |d, _| d.open_id()), Some(id(2)));
     press(cx, "up");
-    assert_eq!(
-        devices.read_with(cx, |d, _| d.open.as_ref().map(|o| o.id)),
-        Some(id(1))
-    );
+    assert_eq!(devices.read_with(cx, |d, _| d.open_id()), Some(id(1)));
 
-    // Tab advances past both sidebar devices into the main pane (tab_group 2)
-    // and Shift+Tab reverses back to the previous tab stop.
-    let mut unique = Vec::new();
-    for _ in 0..8 {
-        if let Some(focused) = cx.update(|window, cx| window.focused(cx))
-            && !unique.contains(&focused)
-        {
-            unique.push(focused);
-        }
-        press(cx, "tab");
-    }
-    assert!(
-        unique.len() >= 6,
-        "Tab traverses sidebar, header, tiles, and controls (got {})",
-        unique.len()
-    );
-    let before_back = cx.update(|window, cx| window.focused(cx));
+    assert!(cx.debug_bounds("device-about").is_none());
+    fake.hold("devices.get", false);
+    wait_for_about(cx);
+    assert_eq!(cx.update(|window, cx| window.focused(cx)), alpha);
+
+    // Walk the sidebar into the header without activating another device.
+    press(cx, "tab"); // Beta
+    press(cx, "tab"); // Add device
+    press(cx, "tab"); // About
+    press(cx, "tab"); // Sync
     press(cx, "shift-tab");
-    assert_ne!(cx.update(|window, cx| window.focused(cx)), before_back);
-
-    // Tab until we reach the device-about disclosure or tiles; verify Enter
-    // activates About card and Escape closes it.
-    let root = host.read_with(cx, |h, _| h.focus.clone());
-    cx.update(|window, cx| window.focus(&root, cx));
-    let mut opened_about = false;
-    for _ in 0..12 {
-        press(cx, "tab");
-        if cx.debug_bounds("about-card").is_none() {
-            let before_card = page.read_with(cx, |p, _| p.card);
-            press(cx, "enter");
-            if matches!(
-                page.read_with(cx, |p, _| p.card),
-                Some((_, super::Card::About))
-            ) && before_card.is_none()
-            {
-                opened_about = true;
-                break;
-            }
-            if page.read_with(cx, |p, _| p.card).is_some() {
-                press(cx, "escape");
-            }
-        }
-    }
-    assert!(opened_about, "keyboard Tab+Enter opened About card");
-    press(cx, "escape");
+    press(cx, "enter");
     assert_eq!(
         page.read_with(cx, |p, _| p.card),
-        None,
-        "Escape dismissed About card"
+        Some((id(1), super::Card::About))
     );
+    assert!(cx.debug_bounds("about-card").is_some());
+    press(cx, "escape");
+    assert!(cx.debug_bounds("about-card").is_none());
+    assert_eq!(page.read_with(cx, |p, _| p.card), None);
 
-    // Arrow right on a focused section tile switches from Changes to Rules.
+    // Pass the header actions to reach the Changes tile.
+    press(cx, "tab"); // Sync
+    press(cx, "tab"); // Eject
+    press(cx, "tab"); // Device actions
+    press(cx, "tab"); // Changes
     assert_eq!(
         devices.read_with(cx, |d, _| d.open.as_ref().map(super::model::Open::view)),
         Some(View::Changes)
     );
-    let mut stepped_tile = false;
-    cx.update(|window, cx| window.focus(&root, cx));
-    for _ in 0..14 {
-        press(cx, "tab");
-        press(cx, "right");
-        if devices.read_with(cx, |d, _| d.open.as_ref().map(super::model::Open::view))
-            == Some(View::Rules)
-        {
-            stepped_tile = true;
-            break;
-        }
-    }
-    assert!(
-        stepped_tile,
-        "Right arrow on focused tile switched to Rules"
+    press(cx, "right");
+    assert_eq!(
+        devices.read_with(cx, |d, _| d.open.as_ref().map(super::model::Open::view)),
+        Some(View::Rules)
     );
 
     // Escape dismisses the Forget confirmation notice.
