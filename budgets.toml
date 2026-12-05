@@ -107,6 +107,10 @@ shipped = true
 baseline_loc = 9709
 shipped = true
 
+[crates."crates/ritornel-catalog"]
+baseline_loc = 0
+shipped = true
+
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
 shipped = true

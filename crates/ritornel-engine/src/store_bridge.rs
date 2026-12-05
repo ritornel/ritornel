@@ -87,32 +87,29 @@ impl ServerStore {
 /// An open `library.db`, backed by [`ritornel_store::LibraryStore`] and its
 /// resident `ResolverTask`.
 #[derive(Debug)]
-pub struct LibraryStore {
-    // Declared before `inner` so `Drop` shuts down the resolver worker before
-    // the underlying SQLite handle closes.
-    resolver: crate::resolver_task::ResolverHandle,
-    inner: Arc<ritornel_store::LibraryStore>,
-}
+pub struct LibraryStore(ritornel_catalog::Catalog);
 
 impl Deref for LibraryStore {
-    type Target = ritornel_store::LibraryStore;
+    type Target = ritornel_catalog::Catalog;
 
     fn deref(&self) -> &Self::Target {
-        &self.inner
+        &self.0
     }
 }
 
 impl LibraryStore {
     fn wrap(inner: ritornel_store::LibraryStore) -> Self {
         inner.on_history_input_change(Arc::new(ritornel_history::history_store::catalog_changed));
-        let inner = Arc::new(inner);
-        let resolver = crate::resolver_task::ResolverHandle::start(Arc::clone(&inner));
-        Self { resolver, inner }
+        Self(ritornel_catalog::Catalog::new(
+            inner,
+            |store, cancel| ritornel_history::History::new(store).match_library_with(cancel),
+            ritornel_history::history_heard::find_names_again,
+        ))
     }
 
     /// Accesses listening-history reads and writes over this library store.
     pub fn history(&self) -> ritornel_history::History<'_> {
-        ritornel_history::History::new(&self.inner)
+        ritornel_history::History::new(self)
     }
 
     /// Convenience wrapper over [`ritornel_history::History::artist_history`]
@@ -137,10 +134,6 @@ impl LibraryStore {
     ) -> Result<Option<ritornel_contract::HistoryOf>, Error> {
         self.history()
             .heard_artist_history(listener, key, today, crate::list::album_tiles)
-    }
-
-    pub(crate) fn resolver(&self) -> &crate::resolver_task::ResolverHandle {
-        &self.resolver
     }
 
     /// Creates the library in the file at `path`, with `server` as its hub,
@@ -198,13 +191,6 @@ impl LibraryStore {
     /// Closes the database cleanly: stops the resolver worker, drains the
     /// writer, checkpoints and truncates the WAL, and joins the writer thread.
     pub fn close(self) -> Result<(), Error> {
-        self.resolver.shutdown();
-        drop(self.resolver);
-        match Arc::into_inner(self.inner) {
-            Some(inner) => inner.close(),
-            None => Err(Error::Io(std::io::Error::other(
-                "library store still has active references",
-            ))),
-        }
+        self.0.close()
     }
 }

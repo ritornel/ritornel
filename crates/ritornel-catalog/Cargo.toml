@@ -1,0 +1,37 @@
+[package]
+name = "ritornel-catalog"
+description = "Scanning, catalog queries, artwork, curation and catalog projection."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ritornel-contract.workspace = true
+ritornel-domain.workspace = true
+ritornel-store.workspace = true
+ritornel-audio.workspace = true
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "cache", "functions"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+symphonia = { workspace = true, features = ["all", "opt-simd"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+unicode-normalization = "=0.1.25"
+blake3.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+ritornel-windows.workspace = true
+
+[features]
+extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
+test-helpers = []
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

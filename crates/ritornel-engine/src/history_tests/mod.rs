@@ -18,6 +18,6 @@ mod ratings_tests;
 
 impl LibraryStore {
     pub(crate) fn said_of(&self, recordings: Vec<i64>) -> Result<HashMap<i64, Said>, Error> {
-        self.read(move |connection| ritornel_history::ratings::said(connection, &recordings))
+        self.read(move |connection| ritornel_store::ratings::said(connection, &recordings))
     }
 }
