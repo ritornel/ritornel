@@ -976,6 +976,18 @@ fn refuses_other_file() {
     assert!(why.ends_with("this is not a SQLite database"), "{why}");
 }
 
+#[test]
+fn refuses_truncated_file() {
+    let (dir, source, db) = satellite();
+    db.close().unwrap();
+    let cut = dir.path().join("cut.db");
+    std::fs::write(&cut, &std::fs::read(&source).unwrap()[..2048]).unwrap();
+    let Err(Error::Refused(why)) = V01Server::open(&cut) else {
+        panic!("opened a cut-off file");
+    };
+    assert!(why.starts_with("the database is damaged"), "{why}");
+}
+
 /// A marker that is not even UTF-8, which `v0.2` takes for damage too.
 #[test]
 fn refuses_garbled_handoff() {

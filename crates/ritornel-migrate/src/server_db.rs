@@ -412,6 +412,9 @@ impl V01Server {
         source.check().map_err(|error| match error {
             Error::Sqlite(sqlite) => match sqlite.sqlite_error_code() {
                 Some(ErrorCode::NotADatabase) => cannot("this is not a SQLite database".into()),
+                Some(ErrorCode::DatabaseCorrupt) => {
+                    refused(format!("the database is damaged: {sqlite}"))
+                }
                 Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen) => cannot(
                     "a write that never finished, or a WAL file SQLite cannot read here, lies \
                      beside it. Start the v0.1 server and stop it, then import again"
