@@ -3295,8 +3295,8 @@ fn add_view_rows(scratch: &Scratch, count: u64) {
            FROM entity e JOIN added a ON a.id = e.id;
          INSERT INTO source_item(id, public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
            SELECT id, randomblob(16), (SELECT min(source_instance_id) FROM source_item), 'file', 'row-' || id, 1, 1 FROM added;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method)
-           SELECT id, (SELECT min(id) FROM recording), id, 'new' FROM added;",
+         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+           SELECT id, (SELECT min(id) FROM recording), id, 'new', 1 FROM added;",
     ).unwrap();
     tx.commit().unwrap();
 }

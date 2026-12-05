@@ -2866,7 +2866,6 @@ fn under_policy_2_a_match_on_tags_alone_never_binds_across_albums() {
         (withheld.cause, withheld.item),
         (WithheldCause::OtherAlbum, album)
     );
-    assert_eq!(withheld.cause.as_str(), "other_album");
     // Resolved again, it names the recording as the row it now is.
     let again = catalog::resolve(&world.library, &Policy::v2());
     assert_eq!(
@@ -3026,7 +3025,6 @@ fn under_policy_2_two_tracks_of_one_release_are_never_one_recording_by_tags() {
         (withheld.cause, withheld.item),
         (WithheldCause::SameRelease, one)
     );
-    assert_eq!(withheld.cause.as_str(), "same_release");
     // Policy 1, or policy 2 with the switch off, binds it.
     for policy in [
         Policy::v1(),

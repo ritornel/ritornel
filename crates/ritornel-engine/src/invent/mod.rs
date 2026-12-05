@@ -1000,7 +1000,7 @@ impl Rows {
         ))?;
         statements
             .placement
-            .execute((item, track.recording, appearance))?;
+            .execute((item, track.recording, appearance, rev))?;
         for entity in [
             Some(track.recording),
             Some(appearance),
@@ -1112,8 +1112,8 @@ impl<'a> Statements<'a> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?,
             placement: connection.prepare(
-                "INSERT INTO placement (source_item_id, recording_id, track_id, method)
-                 VALUES (?1, ?2, ?3, 'new')",
+                "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                 VALUES (?1, ?2, ?3, 'new', ?4)",
             )?,
             origin_memory: connection.prepare(
                 "INSERT OR IGNORE INTO entity_origin_memory (entity_id, source_item_id, rev)

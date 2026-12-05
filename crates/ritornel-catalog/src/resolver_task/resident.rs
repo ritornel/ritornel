@@ -14,7 +14,7 @@ use ritornel_domain::library::{
 };
 use ritornel_domain::payload::{PAYLOAD_VERSION, Payload, Tag};
 use ritornel_domain::{
-    Claim, EXTRACTOR_VERSION, Facts, NORMALIZER_VERSION, Scope, Source, extract,
+    Claim, EXTRACTOR_VERSION, Facts, NORMALIZER_VERSION, Policy, Scope, Source, extract,
 };
 use ritornel_store::CatalogDurableDelta;
 use rusqlite::{Connection, OptionalExtension};
@@ -197,10 +197,21 @@ pub struct Shown {
     pub(super) live_members: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
     pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
     pub(super) search: HashMap<TrackKey, (String, String, String)>,
-    pub(crate) versions: Text,
+    pub(super) versions: Text,
     pub(super) revision: i64,
     pub(crate) catalog_revision: i64,
     pub(crate) projected_catalog_revision: i64,
+}
+
+impl Shown {
+    pub(crate) fn resolver_policy(&self) -> Policy {
+        self.versions
+            .as_deref()
+            .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+            .and_then(|v| v.get("resolver")?.as_i64())
+            .and_then(Policy::of_version)
+            .unwrap_or_else(Policy::current)
+    }
 }
 
 pub(super) type EntityMembers = HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>;
@@ -920,8 +931,8 @@ impl ResidentCatalog {
                 }
                 let external_mutation: bool = conn.query_row(
                     "SELECT EXISTS (
-                         SELECT 1 FROM source_item si
-                         WHERE si.rev > ?1 AND si.item_kind = 'file'
+                         SELECT 1 FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                         WHERE p.rev > ?1 AND si.item_kind = 'file'
                      )
                      OR EXISTS (SELECT 1 FROM artist_key WHERE rev > ?1)
                      OR EXISTS (SELECT 1 FROM entity_successor WHERE rev > ?1)

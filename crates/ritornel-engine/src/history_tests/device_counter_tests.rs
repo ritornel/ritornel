@@ -594,9 +594,9 @@ impl Rig {
                     params![item_b, rev_b, write.rev()],
                 )?;
                 db.execute(
-                    "INSERT INTO placement (source_item_id, recording_id, track_id, method)
-                     VALUES (?1, ?2, ?3, 'new')",
-                    params![item_b, recording_row, appearance],
+                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     VALUES (?1, ?2, ?3, 'new', ?4)",
+                    params![item_b, recording_row, appearance, write.rev()],
                 )?;
                 Ok(serde_json::to_string(&(item_b, rev_b))?)
             })

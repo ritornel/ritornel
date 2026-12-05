@@ -586,6 +586,7 @@ fn copy_placements(tx: &Transaction<'_>) -> Result<(), Error> {
             by_user: bool = "d.actor_kind <> 'resolver'",
             needs_review: bool = "d.needs_review",
             evidence: String = "d.evidence_json",
+            rev: i64 = "a.rev",
         }
     }
     let mut read = tx.prepare(&LegacyBinding::select_sql(
@@ -594,8 +595,9 @@ fn copy_placements(tx: &Transaction<'_>) -> Result<(), Error> {
     ))?;
     let mut insert = tx.prepare(
         "INSERT INTO main.placement
-           (source_item_id, recording_id, track_id, method, by_user, needs_review, across_albums)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+           (source_item_id, recording_id, track_id, method, by_user, needs_review,
+            across_albums, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     for binding in read.query_map([], LegacyBinding::decode)? {
         let b = binding?;
@@ -614,6 +616,7 @@ fn copy_placements(tx: &Transaction<'_>) -> Result<(), Error> {
             b.by_user,
             b.needs_review,
             across_albums,
+            b.rev,
         ))?;
     }
     Ok(())

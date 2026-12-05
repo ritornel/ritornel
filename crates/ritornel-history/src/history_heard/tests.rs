@@ -259,9 +259,9 @@ impl Rig {
                     )?;
                     let item = c.last_insert_rowid();
                     c.execute(
-                        "INSERT INTO placement (source_item_id, recording_id, track_id, method)
-                     VALUES (?1, ?2, ?3, 'new')",
-                    (item, recording, appearance),
+                        "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     VALUES (?1, ?2, ?3, 'new', ?4)",
+                    (item, recording, appearance, rev),
                     )?;
                 }
                 crate::history_store::catalog_changed(write)?;

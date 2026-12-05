@@ -760,8 +760,8 @@ impl Rig {
                     )?;
                     connection.execute(
                         "INSERT OR REPLACE INTO placement
-                           (source_item_id, recording_id, track_id, method, by_user)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                           (source_item_id, recording_id, track_id, method, by_user, rev)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         (
                             item,
                             recording,
@@ -772,6 +772,7 @@ impl Rig {
                                 "user"
                             },
                             actor != "resolver",
+                            write.rev(),
                         ),
                     )?;
                     connection.execute(
@@ -1056,8 +1057,8 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
             first_seen_at_ms, rev)
            SELECT 900, randomblob(16), source_instance_id, 'file', 'Moss Arcade/copy.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method)
-           VALUES (900, 900, 901, 'new');",
+         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+           VALUES (900, 900, 901, 'new', ?1);",
     );
     // The play was bound to the merged recording before the merge.
     rig.exec(
@@ -1188,8 +1189,8 @@ fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
             first_seen_at_ms, rev)
            SELECT 970, randomblob(16), source_instance_id, 'file', 'Night Drives/07.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method)
-           VALUES (970, 970, 973, 'new');",
+         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+           VALUES (970, 970, 973, 'new', ?1);",
     );
     let mut there = record(T0 - HOUR, "Moss Arcade", "Paper Kites", 0);
     there.track.album = Some("Night Drives".to_owned());
@@ -1359,8 +1360,8 @@ fn unmatched_scrobble_loses_placement() {
             first_seen_at_ms, rev)
          SELECT 990, randomblob(16), source_instance_id, 'extra/paper-kites-2.flac', 'file', 990, 1, ?1
          FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method)
-           VALUES (990, 990, 991, 'tags_duration');",
+         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+           VALUES (990, 990, 991, 'tags_duration', ?1);",
     );
 
     assert_eq!(
@@ -1955,9 +1956,10 @@ fn the_owners_binding_of_a_track_is_never_judged_again() {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 connection.execute(
-                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, by_user)
-                     VALUES (?1, ?2, ?3, 'user', 1)",
-                    (item, recording, appearance),
+                    "INSERT INTO placement
+                       (source_item_id, recording_id, track_id, method, by_user, rev)
+                     VALUES (?1, ?2, ?3, 'user', 1, ?4)",
+                    (item, recording, appearance, write.rev()),
                 )?;
                 connection.execute(
                     "UPDATE source_item SET current_recording_id = ?2 WHERE id = ?1",

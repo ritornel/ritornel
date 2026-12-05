@@ -776,8 +776,8 @@ mod tests {
             )
             .unwrap();
             lib.execute(
-                "INSERT INTO placement (source_item_id, recording_id, track_id, method)
-                     VALUES (?1, ?2, ?3, 'new')",
+                "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     VALUES (?1, ?2, ?3, 'new', 1)",
                 (item, recording, appearance),
             )
             .unwrap();

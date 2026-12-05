@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  d61bcaa8850b34361210effa8254229058b845722b244e3f4163de7dacafdb60
+--   0001_initial  6cd1e6da2a6604f0c1a56ba7e6cba052ce236bf0130fd20673c589b803cfd635
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -181,12 +181,13 @@ CREATE TABLE placement (
   by_user        INTEGER NOT NULL DEFAULT 0 CHECK (by_user IN (0, 1)),
   needs_review   INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
   across_albums  INTEGER NOT NULL DEFAULT 0 CHECK (across_albums IN (0, 1)),
+  rev            INTEGER NOT NULL,
   FOREIGN KEY (track_id, recording_id) REFERENCES track_appearance (id, recording_id)
 ) STRICT;
 
 CREATE INDEX placement_recording ON placement (recording_id);
 
-CREATE INDEX placement_track ON placement (track_id);
+CREATE INDEX placement_track ON placement (track_id) WHERE track_id IS NOT NULL;
 
 CREATE TABLE audio_asset (
   id                 INTEGER PRIMARY KEY,

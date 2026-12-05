@@ -184,9 +184,9 @@ pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (
                     (item, revision, recording),
                 )?;
                 connection.execute(
-                    "INSERT INTO placement (source_item_id, recording_id, track_id, method)
-                     VALUES (?1, ?2, ?3, 'new')",
-                    (item, recording, appearance),
+                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     VALUES (?1, ?2, ?3, 'new', ?4)",
+                    (item, recording, appearance, rev),
                 )?;
                 made.push((Id::from_bytes(<[u8; 16]>::try_from(appearance_pid).unwrap()), item));
             }

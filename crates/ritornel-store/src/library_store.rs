@@ -1009,7 +1009,9 @@ impl LibraryStore {
                 touched: Cell::new(Some(delta.touched)),
                 catalog_changed: Cell::new(false),
                 history_input_changed: Cell::new(
-                    delta.history_input_changed || !delta.bindings.is_empty(),
+                    delta.history_input_changed
+                        || !delta.bindings.is_empty()
+                        || delta.align_source_items,
                 ),
                 scope: Cell::new(WriteScope::NonCatalog),
             };
@@ -1319,12 +1321,13 @@ fn apply_catalog_durable_delta(
         connection
             .prepare_cached(
                 "INSERT INTO placement
-                   (source_item_id, recording_id, track_id, method, needs_review, across_albums)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                   (source_item_id, recording_id, track_id, method, needs_review,
+                    across_albums, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(source_item_id) DO UPDATE SET
                    recording_id = excluded.recording_id, track_id = excluded.track_id,
                    method = excluded.method, by_user = 0, needs_review = excluded.needs_review,
-                   across_albums = excluded.across_albums",
+                   across_albums = excluded.across_albums, rev = excluded.rev",
             )?
             .execute((
                 binding.source_item_id,
@@ -1333,6 +1336,7 @@ fn apply_catalog_durable_delta(
                 binding.method,
                 binding.needs_review,
                 binding.across_albums,
+                rev,
             ))?;
         connection
             .prepare_cached(

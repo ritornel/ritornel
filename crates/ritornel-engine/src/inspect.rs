@@ -283,7 +283,7 @@ impl LibraryStore {
                             return Ok(None);
                         };
                         let mut stmt = connection.prepare(
-                            "SELECT DISTINCT a.source_item_id
+                            "SELECT a.source_item_id
                              FROM placement a
                              LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
                              WHERE coalesce(s.successor_id, a.recording_id) = ?1
@@ -335,7 +335,7 @@ impl LibraryStore {
                             return Ok(None);
                         };
                         let mut stmt = connection.prepare(
-                            "SELECT DISTINCT a.source_item_id
+                            "SELECT a.source_item_id
                              FROM placement a
                              LEFT JOIN entity_successor s ON s.entity_id = a.track_id
                              WHERE a.track_id IS NOT NULL
@@ -382,7 +382,7 @@ impl LibraryStore {
                             return Ok(None);
                         };
                         let mut stmt = connection.prepare(
-                            "SELECT DISTINCT a.source_item_id
+                            "SELECT a.source_item_id
                              FROM placement a
                              JOIN track_appearance ta ON ta.id = a.track_id
                              LEFT JOIN entity_successor s ON s.entity_id = ta.release_id

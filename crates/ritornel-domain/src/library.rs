@@ -429,16 +429,6 @@ pub enum WithheldCause {
     SameRelease,
 }
 
-impl WithheldCause {
-    /// The cause as the evidence writes it.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OtherAlbum => "other_album",
-            Self::SameRelease => "same_release",
-        }
-    }
-}
-
 /// A match the policy held back from binding: the decision was marked for
 /// review instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

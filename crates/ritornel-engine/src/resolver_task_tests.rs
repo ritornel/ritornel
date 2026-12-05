@@ -1633,7 +1633,24 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
 
     // Simulate post-0016 migration state: projected_catalog_revision = 0 and
     // legacy commands backfilled with `catalog_revision = rev <= library_meta.catalog_revision`.
-    let before = rig.one("SELECT count(*) FROM placement");
+    let placements = || {
+        rig.library
+            .read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT source_item_id, recording_id, coalesce(track_id, -1), method, by_user,
+                    needs_review, across_albums, rev FROM placement ORDER BY source_item_id",
+                )?;
+                type Placement = (i64, i64, i64, String, bool, bool, bool, i64);
+                Ok(stmt
+                    .query_map([], |row| Placement::try_from(row))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+    };
+    let before = placements();
+    assert!(!before.is_empty());
+    let history_rev = || rig.one("SELECT history_input_revision FROM library_meta");
+    let before_history = history_rev();
     rig.library
         .write(req("test.sim0016"), |w| {
             w.connection()
@@ -1651,7 +1668,9 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
     let wait = rig.library.catch_up_catalog_unbounded().unwrap();
     assert!(wait.projected);
 
-    assert_eq!(rig.one("SELECT count(*) FROM placement"), before);
+    assert_eq!(wait.resolved.assignments, 0);
+    assert_eq!(placements(), before);
+    assert_eq!(history_rev(), before_history);
 
     // Both legacy catalog and non-catalog receipts replay cleanly after catch-up.
     let replayed_cat = rig

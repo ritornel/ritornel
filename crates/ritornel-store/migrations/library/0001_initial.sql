@@ -176,12 +176,13 @@ CREATE TABLE placement (
   by_user        INTEGER NOT NULL DEFAULT 0 CHECK (by_user IN (0, 1)),
   needs_review   INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
   across_albums  INTEGER NOT NULL DEFAULT 0 CHECK (across_albums IN (0, 1)),
+  rev            INTEGER NOT NULL,
   FOREIGN KEY (track_id, recording_id) REFERENCES track_appearance (id, recording_id)
 ) STRICT;
 
 CREATE INDEX placement_recording ON placement (recording_id);
 
-CREATE INDEX placement_track ON placement (track_id);
+CREATE INDEX placement_track ON placement (track_id) WHERE track_id IS NOT NULL;
 
 CREATE TABLE audio_asset (
   id                 INTEGER PRIMARY KEY,

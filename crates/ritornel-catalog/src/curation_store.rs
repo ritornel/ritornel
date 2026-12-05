@@ -22,8 +22,8 @@ use ritornel_domain::key::{
 };
 use ritornel_domain::layout::LAYOUT_VERSION;
 use ritornel_domain::library::{
-    Candidate, Evidence, Item, ItemOut, Join, Kind, Library, MetadataEdit, Penalties, Ref,
-    Resolution, follow_merge,
+    Candidate, Decision, Evidence, Item, ItemOut, Join, Kind, Library, MetadataEdit, Penalties,
+    Ref, Resolution, WithheldCause, follow_merge,
 };
 use ritornel_domain::normalize::{NORMALIZER_VERSION, normalize};
 use ritornel_domain::propose::PROPOSER_VERSION;
@@ -1677,8 +1677,10 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
 }
 
 fn read_diagnostic(connection: &Connection) -> Result<(Library, Shown, DiagnosticRows), Error> {
-    let (library, shown) = load_in(connection)?;
-    let rows = diagnostic_rows_in(connection)?;
+    let tx = connection.unchecked_transaction()?;
+    let (library, shown) = load_in(&tx)?;
+    let rows = diagnostic_rows_in(&tx)?;
+    tx.commit()?;
     Ok((library, shown, rows))
 }
 
@@ -1763,18 +1765,13 @@ struct Lookup<'a> {
     library: &'a Library,
     shown: &'a Shown,
     rows: &'a DiagnosticRows,
-    cache: &'a EvidenceCache,
+    decisions: std::cell::OnceCell<HashMap<SourceItemKey, Decision>>,
     policy: Policy,
     index: HashMap<SourceItemKey, usize>,
 }
 
 impl<'a> Lookup<'a> {
-    fn new(
-        library: &'a Library,
-        shown: &'a Shown,
-        rows: &'a DiagnosticRows,
-        cache: &'a EvidenceCache,
-    ) -> Self {
+    fn new(library: &'a Library, shown: &'a Shown, rows: &'a DiagnosticRows) -> Self {
         let index = library
             .items
             .iter()
@@ -1785,16 +1782,23 @@ impl<'a> Lookup<'a> {
             library,
             shown,
             rows,
-            cache,
-            policy: shown
-                .versions
-                .as_deref()
-                .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
-                .and_then(|v| v.get("resolver")?.as_i64())
-                .and_then(Policy::of_version)
-                .unwrap_or_else(Policy::current),
+            decisions: Default::default(),
+            policy: shown.resolver_policy(),
             index,
         }
+    }
+
+    fn decision(&self, item: SourceItemKey) -> Option<&Decision> {
+        self.decisions
+            .get_or_init(|| {
+                ritornel_domain::resolve(self.library, &self.policy)
+                    .items
+                    .into_iter()
+                    .filter(|out| !out.changed)
+                    .filter_map(|out| Some((out.item, out.decision?)))
+                    .collect()
+            })
+            .get(&item)
     }
 
     fn canonical<T: KeyTag>(&self, row: Key<T>) -> Key<T> {
@@ -1888,7 +1892,7 @@ impl<'a> Lookup<'a> {
         let Some(current) = item.current else {
             return Ok(None);
         };
-        let decision = self.cache.decision(self.library, &self.policy, item.id);
+        let decision = self.decision(item.id);
         let nearest = decision
             .map(|d| self.nearest_from_evidence(&d.evidence, None))
             .transpose()?
@@ -2116,13 +2120,9 @@ fn review_cause(
     if !evidence.contradictions.is_empty() {
         return ReviewCause::Contradiction;
     }
-    match evidence
-        .withheld
-        .as_ref()
-        .map(|withheld| withheld.cause.as_str())
-    {
-        Some("other_album") => return ReviewCause::OtherAlbum,
-        Some("same_release") => return ReviewCause::SameRelease,
+    match evidence.withheld.as_ref().map(|withheld| withheld.cause) {
+        Some(WithheldCause::OtherAlbum) => return ReviewCause::OtherAlbum,
+        Some(WithheldCause::SameRelease) => return ReviewCause::SameRelease,
         _ => {}
     }
     let Some(distance) = distance else {
@@ -2149,9 +2149,7 @@ fn review_list(lookup: &Lookup<'_>) -> Result<ReviewList, Error> {
         if item.retired || !item.current.is_some_and(|p| p.needs_review) {
             continue;
         }
-        let decision = lookup
-            .cache
-            .decision(lookup.library, &lookup.policy, item.id);
+        let decision = lookup.decision(item.id);
         let evidence = decision.map_or(&empty, |d| &d.evidence);
         let first = evidence.candidates.first();
         let penalties = first.and_then(|c| c.penalties.as_ref());
@@ -2196,8 +2194,8 @@ impl Catalog {
     /// `identity.dryRun`: resolves the library again by the policy scans use,
     /// or by the policy and overrides `params` names, without writing.
     pub fn dry_run(&self, params: &DryRunParams) -> Result<DryRun, Error> {
-        let (_, cache, (library, shown, rows)) = self.resolver().evidence_with(read_diagnostic)?;
-        let lookup = Lookup::new(&library, &shown, &rows, &cache);
+        let (library, shown, rows) = self.read(read_diagnostic)?;
+        let lookup = Lookup::new(&library, &shown, &rows);
         let policy = policy_with(&params.policy);
         let resolution = ritornel_domain::resolve(&library, &policy);
         let plan = Plan::new(resolution, &library, &shown, policy.version);
@@ -2213,8 +2211,8 @@ impl Catalog {
     /// `identity.review`: every binding in force marked for review, grouped by
     /// cause.
     pub fn review(&self) -> Result<ReviewList, Error> {
-        let (_, cache, (library, shown, rows)) = self.resolver().evidence_with(read_diagnostic)?;
-        let lookup = Lookup::new(&library, &shown, &rows, &cache);
+        let (library, shown, rows) = self.read(read_diagnostic)?;
+        let lookup = Lookup::new(&library, &shown, &rows);
         review_list(&lookup)
     }
 }

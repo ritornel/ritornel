@@ -457,10 +457,10 @@ fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds
             },
             move |write| {
                 write.connection().execute(
-                    "INSERT INTO placement (source_item_id, recording_id, track_id, method)
-                     SELECT si.id, ta.recording_id, ta.id, 'new'
+                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     SELECT si.id, ta.recording_id, ta.id, 'new', ?3
                      FROM source_item si, track_appearance ta WHERE si.public_id = ?1 AND ta.public_id = ?2",
-                    (item.as_bytes(), appearance.as_bytes()),
+                    (item.as_bytes(), appearance.as_bytes(), write.rev()),
                 )?;
                 rebind(write)?;
                 Ok(String::new())

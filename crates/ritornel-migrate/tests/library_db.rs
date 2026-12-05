@@ -139,7 +139,7 @@ fn schema(db: &Connection) -> Vec<String> {
     let objects: Vec<(String, String, Option<String>)> = db
         .prepare(
             "SELECT type, name, sql FROM sqlite_schema
-             WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement', 'artist_key')
+             WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement')
              ORDER BY rowid",
         )
         .unwrap()
@@ -170,6 +170,9 @@ fn unconverted_schema_matches_frozen_migrations() {
     migrate::run(&mut fresh, migrate::LIBRARY, &SystemClock).unwrap();
     let mut migrated = Connection::open_in_memory().unwrap();
     in_place(&mut migrated, IN_PLACE.len()).unwrap();
+    migrated
+        .execute_batch("ALTER TABLE artist_key DROP COLUMN decision_id")
+        .unwrap();
     assert_eq!(schema(&fresh), schema(&migrated));
 }
 
@@ -201,11 +204,11 @@ fn matches_in_place(schema: usize) {
          DROP TABLE identity_decision;
          CREATE TABLE placement (
            source_item_id INTEGER PRIMARY KEY, recording_id, track_id, method,
-           by_user, needs_review, across_albums);
+           by_user, needs_review, across_albums, rev);
          INSERT INTO placement VALUES
-           (1, 10, 13, 'new', 0, 0, 0),
-           (2, 18, 21, 'new', 0, 0, 0),
-           (3, 10, 13, 'scrobble_text', 0, 0, 0);",
+           (1, 10, 13, 'new', 0, 0, 0, 2),
+           (2, 18, 21, 'new', 0, 0, 0, 2),
+           (3, 10, 13, 'scrobble_text', 0, 0, 0, 3);",
         )
         .unwrap();
     let expected = rows(&answer);
@@ -821,7 +824,7 @@ fn hub_import_preserves_current_placement() {
     assert!(one::<bool>(
         &db,
         "SELECT recording_id = 18 AND track_id IS NULL AND method = 'user'
-                AND by_user AND needs_review AND across_albums
+                AND by_user AND needs_review AND across_albums AND rev = 7
          FROM placement WHERE source_item_id = 1"
     ));
 }

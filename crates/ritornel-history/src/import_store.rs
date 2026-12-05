@@ -322,13 +322,13 @@ fn settle(write: &Write<'_>, item: i64, wanted: Option<Bound>) -> Result<bool, E
     if let Some((recording, track)) = wanted {
         connection
             .prepare_cached(
-                "INSERT INTO placement (source_item_id, recording_id, track_id, method)
-             VALUES (?1, ?2, ?3, 'scrobble_text')
-             ON CONFLICT(source_item_id) DO UPDATE SET recording_id = excluded.recording_id,
-               track_id = excluded.track_id, method = excluded.method, needs_review = 0,
-               across_albums = 0",
+                "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                 VALUES (?1, ?2, ?3, 'scrobble_text', ?4)
+                 ON CONFLICT(source_item_id) DO UPDATE SET recording_id = excluded.recording_id,
+                   track_id = excluded.track_id, method = excluded.method, by_user = 0,
+                   needs_review = 0, across_albums = 0, rev = excluded.rev",
             )?
-            .execute((item, recording, track))?;
+            .execute((item, recording, track, write.rev()))?;
     } else {
         connection
             .prepare_cached("DELETE FROM placement WHERE source_item_id = ?1")?
@@ -1450,8 +1450,7 @@ fn judged_subjects(
         "SELECT si.id, si.provider_key,
                 CASE WHEN a.recording_id IS NOT NULL
                      THEN coalesce(sr.successor_id, a.recording_id) END,
-                CASE WHEN a.track_id IS NOT NULL
-                     THEN coalesce(sta.successor_id, a.track_id) END
+                coalesce(sta.successor_id, a.track_id)
          FROM source_item si
          LEFT JOIN placement a ON a.source_item_id = si.id
          LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
@@ -1499,8 +1498,7 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
          SELECT si.source_instance_id, si.id, i.artist, i.album, i.title,
                 CASE WHEN a.recording_id IS NOT NULL
                      THEN coalesce(sr.successor_id, a.recording_id) END,
-                CASE WHEN a.track_id IS NOT NULL
-                     THEN coalesce(sta.successor_id, a.track_id) END
+                coalesce(sta.successor_id, a.track_id)
            FROM newest n
            JOIN observation_import i ON i.observation_id = n.observation
            JOIN source_item si ON si.id = n.item
@@ -1533,8 +1531,7 @@ fn unnamed_tracks(connection: &Connection) -> Result<Vec<(i64, i64, Option<Bound
     let mut statement = connection.prepare(&format!(
         "SELECT si.source_instance_id, si.id,
                 coalesce(sr.successor_id, a.recording_id),
-                CASE WHEN a.track_id IS NOT NULL
-                     THEN coalesce(sta.successor_id, a.track_id) END
+                coalesce(sta.successor_id, a.track_id)
            FROM source_item si
            JOIN placement a ON a.source_item_id = si.id AND a.by_user = 0
            LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
