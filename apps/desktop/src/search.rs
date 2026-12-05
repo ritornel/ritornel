@@ -41,69 +41,8 @@ const ALBUMS: usize = 4;
 const SONGS: usize = 5;
 /// Most search-result thumbnails kept at once (four full dropdowns).
 const MAX_PICTURES: usize = 48;
-
-/// Bounded LRU thumbnail cache for search results that protects active hits.
-#[derive(Default)]
-struct Pictures {
-    map: HashMap<Id, (Arc<RenderImage>, u64)>,
-    in_flight: HashSet<Id>,
-    tick: u64,
-}
-
-impl Pictures {
-    fn get(&mut self, art: &Id) -> Option<Arc<RenderImage>> {
-        self.tick += 1;
-        let (image, used) = self.map.get_mut(art)?;
-        *used = self.tick;
-        Some(Arc::clone(image))
-    }
-
-    fn want(&mut self, art: Id) -> bool {
-        !self.map.contains_key(&art) && self.in_flight.insert(art)
-    }
-
-    fn finish_failed(&mut self, art: Id) {
-        self.in_flight.remove(&art);
-    }
-
-    fn clear_in_flight(&mut self) {
-        self.in_flight.clear();
-    }
-
-    fn insert(
-        &mut self,
-        art: Id,
-        image: Arc<RenderImage>,
-        keep: &HashSet<Id>,
-    ) -> Vec<Arc<RenderImage>> {
-        self.in_flight.remove(&art);
-        self.tick += 1;
-        let mut evicted = Vec::new();
-        if let Some((old, _)) = self.map.insert(art, (image, self.tick)) {
-            evicted.push(old);
-        }
-        while self.map.len() > MAX_PICTURES {
-            let oldest = self
-                .map
-                .iter()
-                .filter(|(id, _)| !keep.contains(id))
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(id, _)| *id);
-            let Some(old_id) = oldest else {
-                break;
-            };
-            if let Some((old, _)) = self.map.remove(&old_id) {
-                evicted.push(old);
-            }
-        }
-        evicted
-    }
-
-    fn drain(&mut self) -> Vec<Arc<RenderImage>> {
-        self.in_flight.clear();
-        self.map.drain().map(|(_, (image, _))| image).collect()
-    }
-}
+/// Search thumbnail resolution (36 pt at 2x).
+const THUMB_PX: u32 = 72;
 
 /// One result as it drops down.
 #[derive(Debug, Clone)]
@@ -202,12 +141,7 @@ pub(crate) struct SearchBox {
     asking: Option<Task<()>>,
     /// When the dropdown came down, for it to rise into place.
     dropped: Option<Instant>,
-    pictures: Pictures,
-    /// In-flight thumbnail fetches, aborted when cleared or dropped.
-    fetches: crate::covers::FetchBag,
-    /// Generation bumped whenever thumbnail fetches are cleared so late
-    /// cancellation callbacks cannot erase a reopened search's bookkeeping.
-    fetch_gen: u64,
+    pictures: crate::covers::ImageCache,
     /// Where each row's picture is, for a record's cover to travel from.
     arts: Rc<std::cell::RefCell<HashMap<Id, Bounds<Pixels>>>>,
     /// Where the dropdown is, so a press in it does not close it.
@@ -240,9 +174,7 @@ impl SearchBox {
             },
         );
         cx.on_release(|search, cx| {
-            for image in search.pictures.drain() {
-                crate::covers::drop_unshared(image, None, cx);
-            }
+            search.pictures.drain(None, cx);
         })
         .detach();
         Self {
@@ -255,9 +187,7 @@ impl SearchBox {
             asked: 0,
             asking: None,
             dropped: None,
-            pictures: Pictures::default(),
-            fetches: crate::covers::FetchBag::default(),
-            fetch_gen: 0,
+            pictures: crate::covers::ImageCache::by_count(MAX_PICTURES).immediate_retry(),
             arts: Rc::default(),
             drop_bounds: Rc::default(),
             hovered_song: None,
@@ -288,9 +218,7 @@ impl SearchBox {
         self.hovered_song = None;
         if text.trim().is_empty() {
             self.asking = None;
-            self.fetch_gen = self.fetch_gen.wrapping_add(1);
-            self.fetches.clear();
-            self.pictures.clear_in_flight();
+            self.pictures.cancel();
             self.view = View {
                 settled: true,
                 ..View::default()
@@ -372,7 +300,7 @@ impl SearchBox {
         let Some(net) = self.link.read(cx).net() else {
             return;
         };
-        let arts: Vec<Id> = self
+        let keep: HashSet<Id> = self
             .view
             .hits
             .iter()
@@ -382,50 +310,9 @@ impl SearchBox {
                 Hit::Song(song) => song.art_id,
             })
             .collect();
-        for art in arts {
-            if !self.pictures.want(art) {
-                continue;
-            }
-            let px = 72;
-            let generation = self.fetch_gen;
-            let http = Arc::clone(&net.art);
-            let sizes = net.art_sizes.clone();
-            let read = net
-                .rt()
-                .spawn(async move { crate::covers::fetch_square(&http, &sizes, art, px).await });
-            self.fetches.push(read.abort_handle());
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = read.await else {
-                    return;
-                };
-                this.update(cx, |search, cx| {
-                    if search.fetch_gen != generation {
-                        return;
-                    }
-                    match result {
-                        Ok((image, _, _)) => {
-                            let keep: HashSet<Id> = search
-                                .view
-                                .hits
-                                .iter()
-                                .filter_map(|hit| match hit {
-                                    Hit::Artist(row) => row.art_id,
-                                    Hit::Album(tile) => tile.art_id,
-                                    Hit::Song(song) => song.art_id,
-                                })
-                                .collect();
-                            for old in search.pictures.insert(art, Arc::new(image), &keep) {
-                                crate::covers::drop_unshared(old, None, cx);
-                            }
-                            cx.notify();
-                        }
-                        Err(_) => search.pictures.finish_failed(art),
-                    }
-                })
-                .ok();
-            })
-            .detach();
-        }
+        self.pictures.set_protected(keep, cx);
+        self.pictures
+            .fetch_protected(&net, THUMB_PX, cx, |search| &mut search.pictures);
     }
 
     /// The arrows: moves the choice, staying within the results.
@@ -467,7 +354,7 @@ impl SearchBox {
             }
             Hit::Album(tile) => {
                 let id = tile.album.id();
-                let image = tile.art_id.and_then(|art| self.pictures.get(&art));
+                let image = tile.art_id.and_then(|art| self.pictures.get(art, THUMB_PX));
                 let lift = self.arts.borrow().get(&id).copied().map(|at| (at, image));
                 SearchEvent::OpenAlbum {
                     row: Arc::new(TileRow::of_album(tile)),
@@ -507,9 +394,7 @@ impl SearchBox {
         self.asked += 1;
         self.hovered_song = None;
         self.asking = None;
-        self.fetch_gen = self.fetch_gen.wrapping_add(1);
-        self.fetches.clear();
-        self.pictures.clear_in_flight();
+        self.pictures.cancel();
         self.view = View {
             settled: true,
             ..View::default()
@@ -699,7 +584,7 @@ impl SearchBox {
         let asked = self.asked;
         let settled = self.view.settled;
         let lit = settled && index == self.view.selected;
-        let picture = art.and_then(|art| self.pictures.get(&art));
+        let picture = art.and_then(|art| self.pictures.get(art, THUMB_PX));
         let scale = window.scale_factor();
         let soft = (art.is_none())
             .then(|| theme::soft_cached(&format!("{title}{sub}"), (36. * scale).ceil() as u32));
@@ -1161,36 +1046,59 @@ mod tests {
 
     #[test]
     fn search_pictures_stay_bounded_protect_active_hits_and_retry_failures() {
-        let mut cache = Pictures::default();
+        let mut cache = crate::covers::ImageCache::by_count(MAX_PICTURES).immediate_retry();
         let active = Id::from_bytes([1; 16]);
         let evictable = Id::from_bytes([2; 16]);
         let failed = Id::from_bytes([250; 16]);
-        let keep = HashSet::from([active]);
+        let now = Instant::now();
+        cache.set_protected_raw(HashSet::from([active]));
 
         // Failed requests clear in_flight so a later search can retry.
-        assert!(cache.want(failed));
-        assert!(!cache.want(failed));
-        cache.finish_failed(failed);
-        assert!(cache.want(failed));
-        cache.finish_failed(failed);
+        let g = cache
+            .want(failed, THUMB_PX, now)
+            .unwrap_or_else(|| unreachable!());
+        assert!(cache.want(failed, THUMB_PX, now).is_none());
+        let _ = cache.land_raw(failed, THUMB_PX, g, Err(crate::net::NoArt::Failed), now);
+        let g = cache
+            .want(failed, THUMB_PX, now)
+            .unwrap_or_else(|| unreachable!());
+        let _ = cache.land_raw(failed, THUMB_PX, g, Err(crate::net::NoArt::Missing), now);
 
-        assert!(cache.want(active));
-        assert!(cache.insert(active, tiny_image(), &keep).is_empty());
-        assert!(cache.want(evictable));
-        assert!(cache.insert(evictable, tiny_image(), &keep).is_empty());
+        let g = cache
+            .want(active, THUMB_PX, now)
+            .unwrap_or_else(|| unreachable!());
+        assert!(
+            cache
+                .land_raw(active, THUMB_PX, g, Ok((tiny_image(), 4)), now)
+                .evicted
+                .is_empty()
+        );
+        let g = cache
+            .want(evictable, THUMB_PX, now)
+            .unwrap_or_else(|| unreachable!());
+        assert!(
+            cache
+                .land_raw(evictable, THUMB_PX, g, Ok((tiny_image(), 4)), now)
+                .evicted
+                .is_empty()
+        );
         for i in 3..=(MAX_PICTURES + 5) {
             let id = Id::from_bytes([i as u8; 16]);
-            assert!(cache.want(id));
-            let evicted = cache.insert(id, tiny_image(), &keep);
+            let g = cache
+                .want(id, THUMB_PX, now)
+                .unwrap_or_else(|| unreachable!());
+            let evicted = cache
+                .land_raw(id, THUMB_PX, g, Ok((tiny_image(), 4)), now)
+                .evicted;
             if i > MAX_PICTURES {
                 assert_eq!(evicted.len(), 1);
             }
         }
-        assert_eq!(cache.map.len(), MAX_PICTURES);
+        assert_eq!(cache.len(), MAX_PICTURES);
         // Active hit stays cached even after more than MAX_PICTURES inserts.
-        assert!(cache.get(&active).is_some());
-        assert!(cache.get(&evictable).is_none());
+        assert!(cache.get(active, THUMB_PX).is_some());
+        assert!(cache.get(evictable, THUMB_PX).is_none());
         // Evicted art can be requested again on a later search.
-        assert!(cache.want(evictable));
+        assert!(cache.want(evictable, THUMB_PX, now).is_some());
     }
 }

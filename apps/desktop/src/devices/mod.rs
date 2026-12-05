@@ -145,12 +145,7 @@ impl DevicesPage {
         );
         let heard = cx.observe(&devices, |_, _, cx| cx.notify());
         devices.update(cx, |devices, cx| devices.watch(true, cx));
-        cx.on_release(|page, cx| {
-            for image in page.thumbs.drain() {
-                crate::covers::drop_unshared(image, None, cx);
-            }
-        })
-        .detach();
+        cx.on_release(|page, cx| page.thumbs.drain(cx)).detach();
         Self {
             devices,
             home,

@@ -27,6 +27,27 @@ pub(crate) fn replace(
     slot.replace((image, at)).map(|(old, _)| old)
 }
 
+/// Replaces a page's banner and wash blurs together, dropping any old ones
+/// from the sprite atlas.
+pub(crate) fn replace_page(
+    banner: &mut Shown,
+    wash: &mut Shown,
+    images: (RenderImage, RenderImage),
+    mut window: Option<&mut gpui::Window>,
+    cx: &mut gpui::App,
+) {
+    let now = Instant::now();
+    for old in [
+        replace(banner, Arc::new(images.0), now),
+        replace(wash, Arc::new(images.1), now),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        crate::covers::drop_unshared(old, window.as_deref_mut(), cx);
+    }
+}
+
 /// The side the picture is blurred at.
 pub(crate) const SIDE: u32 = 128;
 
@@ -49,6 +70,48 @@ pub(crate) fn radius(sigma: f32, drawn: f32) -> usize {
 /// in the light palette, saturation is 1.25 and brightness is 1.18.
 pub(crate) fn wash_tone(dark: bool) -> (f32, f32) {
     if dark { (WASH.1, 1.) } else { (1.25, 1.18) }
+}
+
+/// The banner and wash box-blur radii for a page of `width` in `viewport`.
+pub(crate) fn page_radii(width: f32, viewport: f32) -> (usize, usize) {
+    (
+        radius(BANNER.0, width + 120.),
+        radius(WASH.0, width.max(viewport + 128.) + 180.),
+    )
+}
+
+/// Reads `art` at `SIDE` and builds the page's `(banner, wash)` blurs on the
+/// shared decode pool.
+pub(crate) async fn fetch_page(
+    http: &crate::net::ArtHttp,
+    art: ritornel_contract::Id,
+    radii: (usize, usize),
+    dark: bool,
+) -> Result<(RenderImage, RenderImage), crate::net::NoArt> {
+    let bytes = http.get(art, SIDE).await?;
+    let tone = wash_tone(dark);
+    crate::covers::decode(move || {
+        Some((
+            jpeg(&bytes, radii.0, BANNER.1)?,
+            jpeg_toned(&bytes, radii.1, tone.0, tone.1)?,
+        ))
+    })
+    .await
+    .ok_or(crate::net::NoArt::Missing)
+}
+
+/// Builds the soft-colour `(banner, wash)` blurs for `name`.
+pub(crate) fn soft_page(
+    name: &str,
+    radii: (usize, usize),
+    dark: bool,
+) -> (RenderImage, RenderImage) {
+    let soft = crate::theme::soft_pixels(name, SIDE);
+    let tone = wash_tone(dark);
+    (
+        pixels(&soft, radii.0, BANNER.1),
+        toned(&soft, radii.1, tone.0, tone.1),
+    )
 }
 
 /// A JPEG cover, blurred, for a banner: drawn square over the banner 30% of
