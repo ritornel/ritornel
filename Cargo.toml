@@ -53,6 +53,7 @@ ritornel-device-zune = { path = "crates/ritornel-device-zune" }
 ritornel-lastfm = { path = "crates/ritornel-lastfm" }
 ritornel-musicbrainz = { path = "crates/ritornel-musicbrainz" }
 ritornel-windows = { path = "crates/ritornel-windows" }
+ritornel-migrate = { path = "crates/ritornel-migrate" }
 # Pure-Rust MTP/PTP client for USB portable players. Pinned to a commit on
 # `ritornel/mtp-rs` carrying Zune fixes not yet released upstream.
 mtp-rs = { git = "https://github.com/ritornel/mtp-rs.git", rev = "4dc3a9021d8625b3ddffd7cf2695997e451e644c" }
