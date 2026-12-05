@@ -57,8 +57,7 @@ fn said_where(
     // its answer. The table is small: one row for each thing said.
     let mut statement = connection.prepare_cached(&RatingRow::select_sql(
         "FROM listener_rating lr
-         LEFT JOIN assignment a ON a.source_item_id = lr.source_item_id
-                               AND a.superseded_at_ms IS NULL
+         LEFT JOIN placement a ON a.source_item_id = lr.source_item_id
          LEFT JOIN entity_successor sra ON sra.entity_id = a.recording_id
          LEFT JOIN entity_successor srr ON srr.entity_id = lr.recording_id
          WHERE lr.listener_id = (SELECT min(id) FROM listener)

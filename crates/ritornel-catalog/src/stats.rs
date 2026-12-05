@@ -14,10 +14,10 @@ use crate::{Catalog, Error};
 /// Files that are not retired and are bound, and what they are bound to.
 const LIVE: &str = "
 WITH live AS (
-  SELECT a.source_item_id AS item, a.recording_id AS recording, a.appearance_id AS appearance,
-         a.decision_id AS decision
-  FROM assignment a JOIN source_item si ON si.id = a.source_item_id
-  WHERE a.superseded_at_ms IS NULL AND si.retired_at_ms IS NULL AND si.item_kind = 'file'),
+  SELECT a.source_item_id AS item, a.recording_id AS recording, a.track_id AS appearance,
+         a.method, a.needs_review
+  FROM placement a JOIN source_item si ON si.id = a.source_item_id
+  WHERE si.retired_at_ms IS NULL AND si.item_kind = 'file'),
 apps AS (
   SELECT DISTINCT coalesce(sta.successor_id, live.appearance) AS id
   FROM live
@@ -119,11 +119,11 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
         decisions: counts(
             connection,
             &format!(
-                "{LIVE} SELECT d.method, count(*) FROM live JOIN identity_decision d ON d.id = live.decision
+                "{LIVE} SELECT method, count(*) FROM live
                  GROUP BY 1 ORDER BY 2 DESC, 1"
             ),
         )?,
-        needs_review: live("SELECT sum(d.needs_review) FROM live JOIN identity_decision d ON d.id = live.decision")?,
+        needs_review: live("SELECT sum(needs_review) FROM live")?,
         groups_with_kind: live(
             "SELECT count(*) FROM grps JOIN release_group g ON g.id = grps.id WHERE g.display_primary_type IS NOT NULL",
         )?,

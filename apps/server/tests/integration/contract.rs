@@ -2655,8 +2655,22 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
                 .is_some_and(|p| p.ends_with("a.flac"))
         );
         assert!(si.audio_asset.is_some());
-        assert!(!si.assignments.is_empty());
-        assert!(!si.decisions.is_empty());
+        assert!(si.assignments.is_empty());
+        assert!(si.decisions.is_empty());
+        assert!(prov.entity_decisions.is_empty());
+        let placements = owner
+            .call::<InspectTable>(&InspectTableParams {
+                db: InspectDb::Library,
+                table: "placement".into(),
+                offset: 0,
+                limit: None,
+                order: None,
+                column: None,
+                equals: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(placements.rows.len(), 1);
 
         // library.revisions returns newest-first write history.
         let revs = owner

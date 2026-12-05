@@ -573,8 +573,6 @@ const TABLES: &[&str] = &[
     "audio_asset",
     "source_item",
     "source_item_revision",
-    "identity_decision",
-    "assignment",
     "picture",
 ];
 
@@ -667,8 +665,8 @@ impl Rows {
                 .connection()
                 .prepare_cached(
                     "INSERT OR IGNORE INTO artist_key
-                       (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
-                     VALUES ('name', ?1, ?2, ?3, NULL, ?4)",
+                       (key_kind, key_value, artist_id, normalizer_version, rev)
+                     VALUES ('name', ?1, ?2, ?3, ?4)",
                 )?
                 .execute((
                     &match_name,
@@ -1000,20 +998,9 @@ impl Rows {
             i64::from(facts.has_original_date_year),
             rev,
         ))?;
-        let decision = self.key("identity_decision");
         statements
-            .identity_decision
-            .execute((decision, item, track.added, rev))?;
-        let assignment = self.key("assignment");
-        statements.assignment.execute((
-            assignment,
-            item,
-            track.recording,
-            appearance,
-            decision,
-            track.added,
-            rev,
-        ))?;
+            .placement
+            .execute((item, track.recording, appearance, rev))?;
         for entity in [
             Some(track.recording),
             Some(appearance),
@@ -1056,8 +1043,7 @@ struct Statements<'a> {
     source_item: rusqlite::Statement<'a>,
     source_item_revision: rusqlite::Statement<'a>,
     source_item_facts: rusqlite::Statement<'a>,
-    identity_decision: rusqlite::Statement<'a>,
-    assignment: rusqlite::Statement<'a>,
+    placement: rusqlite::Statement<'a>,
     origin_memory: rusqlite::Statement<'a>,
     revision_picture: rusqlite::Statement<'a>,
     search_text: rusqlite::Statement<'a>,
@@ -1125,13 +1111,10 @@ impl<'a> Statements<'a> {
                     has_original_date_year, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?,
-            identity_decision: connection.prepare("INSERT INTO identity_decision (id, action, source_item_id, method, resolver_version,
-                                                normalizer_version, score, evidence_json, actor_kind,
-                                                decided_at_ms, rev)
-                 VALUES (?1, 'bind', ?2, 'new', 1, 1, 0, '{\"invented\":true}', 'resolver', ?3, ?4)")?,
-            assignment: connection.prepare("INSERT INTO assignment (id, source_item_id, recording_id, appearance_id, decision_id,
-                                         effective_from_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?,
+            placement: connection.prepare(
+                "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                 VALUES (?1, ?2, ?3, 'new', ?4)",
+            )?,
             origin_memory: connection.prepare(
                 "INSERT OR IGNORE INTO entity_origin_memory (entity_id, source_item_id, rev)
                  VALUES (?1, ?2, ?3)",

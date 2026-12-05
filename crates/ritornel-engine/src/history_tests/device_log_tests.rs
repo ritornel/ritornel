@@ -121,10 +121,10 @@ impl Rig {
                (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
                 object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms,
                 rev)
-             SELECT {row}, {row}, a.appearance_id, a.source_item_id, si.current_revision_id,
+             SELECT {row}, {row}, a.track_id, a.source_item_id, si.current_revision_id,
                     '{path}', zeroblob(32), 9, zeroblob(32), zeroblob(32), {at_ms}, 1
-             FROM assignment a JOIN source_item si ON si.id = a.source_item_id
-             WHERE a.id = {file}"
+             FROM placement a JOIN source_item si ON si.id = a.source_item_id
+             WHERE a.source_item_id = {file}"
         ));
     }
 
@@ -1161,10 +1161,7 @@ fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_s
 fn an_unbound_play_is_exported_by_the_file_its_line_was_of() {
     let at = rig();
     at.read(&line(T0 - HOUR, 240_000, KITES));
-    at.sql(
-        "DROP TRIGGER assignment_no_delete; DELETE FROM assignment WHERE source_item_id = 1"
-            .to_owned(),
-    );
+    at.sql("DELETE FROM placement WHERE source_item_id = 1".to_owned());
     at.library
         .history()
         .rebuild_history(request(), false, |_| String::new())
@@ -1272,6 +1269,64 @@ fn a_zone_set_later_dates_the_plays_again_and_a_correction_moves_one_by_its_inst
         // Nothing unbound, or undated, is sent.
         assert_eq!(at.plan(), usize::from(unbound == 0));
     }
+}
+
+#[test]
+fn placement_split_regroups_corroborating_device_line() {
+    let at = rig();
+    let other = Id::from_bytes([0xd2; 16]);
+    at.player(2, other, "other");
+    at.write_file(2, 2, LANTERN, T0 - DAY);
+    let (catalog_rev, recording, track): (i64, i64, i64) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT catalog_revision, recording_id, track_id FROM library_meta, placement
+             WHERE source_item_id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    at.sql(
+        "UPDATE placement SET (recording_id, track_id) =
+             (SELECT recording_id, track_id FROM placement WHERE source_item_id = 1)
+             WHERE source_item_id = 2"
+            .into(),
+    );
+    at.read_by(at.target, &line(T0 - HOUR, 240_000, KITES), None);
+    at.read_by(other, &line(T0 - HOUR, 240_000, LANTERN), None);
+    assert_eq!(at.counted(), 1);
+    let split = at
+        .library
+        .commit_catalog_projection(request(), catalog_rev, Vec::new(), None, move |_, _| {
+            Ok((
+                (),
+                ritornel_store::CatalogDurableDelta {
+                    bindings: vec![ritornel_store::BindingRecord {
+                        source_item_id: 2,
+                        recording_id: recording,
+                        effective_recording_id: recording,
+                        appearance_id: Some(track),
+                        method: "new",
+                        needs_review: false,
+                        across_albums: false,
+                    }],
+                    ..Default::default()
+                },
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        at.rows("SELECT history_input_revision FROM library_meta"),
+        [split.written.revision.to_string()]
+    );
+    assert_eq!(at.counted(), 2);
+    assert_eq!(
+        at.rows("SELECT count(DISTINCT recording_id) FROM play_event WHERE counts"),
+        ["2"]
+    );
+    at.stands();
 }
 
 #[test]
@@ -1661,9 +1716,10 @@ fn baseline_archives_raw_bytes_including_partial_line_even_with_read_plays_off()
         "INSERT INTO sync_object
            (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
             object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
-         SELECT 1, 2, a.appearance_id, a.source_item_id, si.current_revision_id,
+         SELECT 1, 2, a.track_id, a.source_item_id, si.current_revision_id,
                 '{KITES}', zeroblob(32), 9, zeroblob(32), zeroblob(32), {}, 2
-         FROM assignment a JOIN source_item si ON si.id = a.source_item_id WHERE a.id = 2",
+         FROM placement a JOIN source_item si ON si.id = a.source_item_id
+         WHERE a.source_item_id = 2",
         T0 + MINUTE
     ));
 

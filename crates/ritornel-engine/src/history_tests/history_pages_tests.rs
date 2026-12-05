@@ -381,8 +381,8 @@ fn played_most_skips_a_record_the_albums_list_no_longer_has() {
         store,
         &format!(
             "UPDATE source_item SET retired_at_ms = 1 WHERE id IN (
-               SELECT a.source_item_id FROM assignment a
-               JOIN track_appearance ta ON ta.id = a.appearance_id
+               SELECT a.source_item_id FROM placement a
+               JOIN track_appearance ta ON ta.id = a.track_id
                JOIN release rel ON rel.id = ta.release_id
                JOIN release_group rg ON rg.id = rel.release_group_id
                WHERE rg.public_id IN ({}))",

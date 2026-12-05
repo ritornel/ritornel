@@ -22,8 +22,8 @@ use ritornel_domain::key::{
 };
 use ritornel_domain::layout::LAYOUT_VERSION;
 use ritornel_domain::library::{
-    Candidate, Item, ItemOut, Join, Kind, Library, MetadataEdit, Penalties, Ref, Resolution,
-    follow_merge,
+    Candidate, Decision, Evidence, Item, ItemOut, Join, Kind, Library, MetadataEdit, Penalties,
+    Ref, Resolution, WithheldCause, follow_merge,
 };
 use ritornel_domain::normalize::{NORMALIZER_VERSION, normalize};
 use ritornel_domain::propose::PROPOSER_VERSION;
@@ -1329,12 +1329,11 @@ impl Catalog {
                 let row = row.ok_or(Error::NotFound("no such release"))?;
                 let files = connection
                     .prepare_cached(
-                        "SELECT a.source_item_id FROM assignment a
+                        "SELECT a.source_item_id FROM placement a
                          JOIN source_item si ON si.id = a.source_item_id
-                         JOIN track_appearance ta ON ta.id = a.appearance_id
+                         JOIN track_appearance ta ON ta.id = a.track_id
                          LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
-                         WHERE a.superseded_at_ms IS NULL
-                           AND coalesce(s.successor_id, ta.release_id) = ?1
+                         WHERE coalesce(s.successor_id, ta.release_id) = ?1
                            AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
                          ORDER BY a.source_item_id",
                     )?
@@ -1614,43 +1613,12 @@ impl Catalog {
 // Read-only identity diagnostics: `identity.dryRun` and `identity.review`
 // ---------------------------------------------------------------------------
 
-struct StoredDecision {
-    resolver_version: i64,
-    score: Option<f64>,
-    needs_review: bool,
-    runner_up_gap: Option<f64>,
-    evidence: String,
-}
-
 struct DiagnosticRows {
     revision: u64,
     claims_stale: bool,
     items: HashMap<SourceItemKey, (Id, String)>,
     recordings: HashMap<RecordingKey, Id>,
     releases: HashMap<ReleaseKey, (Id, Option<String>)>,
-    decisions: HashMap<SourceItemKey, StoredDecision>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct StoredEvidence {
-    #[serde(default)]
-    candidates: Vec<StoredCandidate>,
-    #[serde(default)]
-    contradictions: Vec<String>,
-    #[serde(default)]
-    withheld: Option<StoredWithheld>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StoredCandidate {
-    item: i64,
-    distance: f64,
-}
-
-#[derive(Debug, Deserialize)]
-struct StoredWithheld {
-    cause: String,
-    recording: Option<i64>,
 }
 
 fn diag_unsigned(number: i64) -> Option<u64> {
@@ -1699,40 +1667,20 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
             ))
         },
     )?;
-    let decisions = rows(
-        connection,
-        "SELECT a.source_item_id, d.score, d.needs_review, d.runner_up_gap, d.evidence_json,
-                d.resolver_version
-         FROM assignment a JOIN identity_decision d ON d.id = a.decision_id
-         JOIN source_item si ON si.id = a.source_item_id
-         WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'",
-        |row| {
-            Ok((
-                SourceItemKey::from_raw(row.get(0)?),
-                StoredDecision {
-                    score: row.get(1)?,
-                    needs_review: row.get(2)?,
-                    runner_up_gap: row.get(3)?,
-                    evidence: row.get(4)?,
-                    resolver_version: row.get(5)?,
-                },
-            ))
-        },
-    )?;
     Ok(DiagnosticRows {
         revision: diag_unsigned(revision).unwrap_or(0),
         claims_stale,
         items: items.into_iter().collect(),
         recordings: recordings.into_iter().collect(),
         releases: releases.into_iter().collect(),
-        decisions: decisions.into_iter().collect(),
     })
 }
 
 fn read_diagnostic(connection: &Connection) -> Result<(Library, Shown, DiagnosticRows), Error> {
-    let transaction = connection.unchecked_transaction()?;
-    let (library, shown) = load_in(&transaction)?;
-    let rows = diagnostic_rows_in(&transaction)?;
+    let tx = connection.unchecked_transaction()?;
+    let (library, shown) = load_in(&tx)?;
+    let rows = diagnostic_rows_in(&tx)?;
+    tx.commit()?;
     Ok((library, shown, rows))
 }
 
@@ -1817,6 +1765,8 @@ struct Lookup<'a> {
     library: &'a Library,
     shown: &'a Shown,
     rows: &'a DiagnosticRows,
+    decisions: std::cell::OnceCell<HashMap<SourceItemKey, Decision>>,
+    policy: Policy,
     index: HashMap<SourceItemKey, usize>,
 }
 
@@ -1832,8 +1782,23 @@ impl<'a> Lookup<'a> {
             library,
             shown,
             rows,
+            decisions: Default::default(),
+            policy: shown.resolver_policy(),
             index,
         }
+    }
+
+    fn decision(&self, item: SourceItemKey) -> Option<&Decision> {
+        self.decisions
+            .get_or_init(|| {
+                ritornel_domain::resolve(self.library, &self.policy)
+                    .items
+                    .into_iter()
+                    .filter(|out| !out.changed)
+                    .filter_map(|out| Some((out.item, out.decision?)))
+                    .collect()
+            })
+            .get(&item)
     }
 
     fn canonical<T: KeyTag>(&self, row: Key<T>) -> Key<T> {
@@ -1888,7 +1853,7 @@ impl<'a> Lookup<'a> {
 
     fn nearest_from_evidence(
         &self,
-        evidence: &StoredEvidence,
+        evidence: &Evidence,
         penalties: Option<&Penalties>,
     ) -> Result<Option<Nearest>, Error> {
         let Some(first) = evidence.candidates.first() else {
@@ -1897,13 +1862,8 @@ impl<'a> Lookup<'a> {
         let held = evidence
             .withheld
             .as_ref()
-            .map(|withheld| withheld.recording.map(RecordingKey::from_raw));
-        self.nearest(
-            SourceItemKey::from_raw(first.item),
-            first.distance,
-            penalties,
-            held,
-        )
+            .map(|withheld| withheld.recording.and_then(Ref::row));
+        self.nearest(first.item, first.distance, penalties, held)
     }
 
     fn nearest(
@@ -1932,19 +1892,18 @@ impl<'a> Lookup<'a> {
         let Some(current) = item.current else {
             return Ok(None);
         };
-        let stored = self.rows.decisions.get(&item.id);
-        let evidence: StoredEvidence = match stored {
-            Some(stored) => serde_json::from_str(&stored.evidence)?,
-            None => StoredEvidence::default(),
-        };
-        let nearest = self.nearest_from_evidence(&evidence, None)?;
+        let decision = self.decision(item.id);
+        let nearest = decision
+            .map(|d| self.nearest_from_evidence(&d.evidence, None))
+            .transpose()?
+            .flatten();
         let release = self.release_now(item);
         let shown = release.and_then(|row| self.rows.releases.get(&row));
         Ok(Some(Binding {
             recording_id: self.recording_id(current.recording),
             method: Some(current.method.as_str().to_owned()),
-            score: stored.and_then(|stored| stored.score),
-            needs_review: stored.is_some_and(|stored| stored.needs_review),
+            score: decision.map(|d| d.score),
+            needs_review: current.needs_review,
             release_id: shown.map(|(id, _)| *id),
             release_title: shown.and_then(|(_, title)| title.clone()),
             disc: item.facts.disc.and_then(diag_unsigned),
@@ -2047,11 +2006,7 @@ fn after_binding(
         score: decision.map(|decision| decision.score),
         needs_review: match decision {
             Some(decision) => decision.needs_review,
-            None => lookup
-                .rows
-                .decisions
-                .get(&item.id)
-                .is_some_and(|stored| stored.needs_review),
+            None => item.current.is_some_and(|c| c.needs_review),
         },
         release_id,
         release_title,
@@ -2061,15 +2016,13 @@ fn after_binding(
 }
 
 fn compare_dry_run(
-    library: &Library,
-    shown: &Shown,
+    lookup: &Lookup<'_>,
     resolution: &Resolution,
-    rows: &DiagnosticRows,
     policy: &Policy,
     would_write: bool,
     detail: bool,
 ) -> Result<DryRun, Error> {
-    let lookup = Lookup::new(library, shown, rows);
+    let (library, rows) = (lookup.library, lookup.rows);
     let placed = placed(resolution);
     let mut run = DryRun {
         policy: policy_values(policy),
@@ -2126,11 +2079,7 @@ fn compare_dry_run(
         if item.retired {
             continue;
         }
-        let reviewed_now = item.current.is_some()
-            && rows
-                .decisions
-                .get(&item.id)
-                .is_some_and(|stored| stored.needs_review);
+        let reviewed_now = item.current.is_some_and(|c| c.needs_review);
         let reviewed_after = out
             .decision
             .as_ref()
@@ -2144,13 +2093,13 @@ fn compare_dry_run(
             parted.entry(now).or_default().insert(next);
         }
         releases_now.extend(lookup.release_now(item));
-        releases_after.extend(release_after(&lookup, &placed, out));
+        releases_after.extend(release_after(lookup, &placed, out));
         if detail && outcome != ItemOutcome::Unchanged {
             run.changes.push(ItemChange {
                 outcome,
                 file: lookup.file(item)?,
                 now: lookup.now(item)?,
-                after: after_binding(&lookup, resolution, &placed, item, out)?,
+                after: after_binding(lookup, resolution, &placed, item, out)?,
             });
         }
     }
@@ -2164,20 +2113,16 @@ fn compare_dry_run(
 
 fn review_cause(
     policy: &Policy,
-    evidence: &StoredEvidence,
+    evidence: &Evidence,
     distance: Option<f64>,
     penalties: Option<&Penalties>,
 ) -> ReviewCause {
     if !evidence.contradictions.is_empty() {
         return ReviewCause::Contradiction;
     }
-    match evidence
-        .withheld
-        .as_ref()
-        .map(|withheld| withheld.cause.as_str())
-    {
-        Some("other_album") => return ReviewCause::OtherAlbum,
-        Some("same_release") => return ReviewCause::SameRelease,
+    match evidence.withheld.as_ref().map(|withheld| withheld.cause) {
+        Some(WithheldCause::OtherAlbum) => return ReviewCause::OtherAlbum,
+        Some(WithheldCause::SameRelease) => return ReviewCause::SameRelease,
         _ => {}
     }
     let Some(distance) = distance else {
@@ -2197,52 +2142,30 @@ fn review_cause(
     }
 }
 
-fn review_list(
-    library: &Library,
-    shown: &Shown,
-    rows: &DiagnosticRows,
-) -> Result<ReviewList, Error> {
-    let mut fresh: BTreeMap<i64, Resolution> = BTreeMap::new();
-    let lookup = Lookup::new(library, shown, rows);
+fn review_list(lookup: &Lookup<'_>) -> Result<ReviewList, Error> {
+    let empty = Evidence::default();
     let mut reviews = Vec::new();
-    for (index, item) in library.items.iter().enumerate() {
-        let Some(stored) = rows.decisions.get(&item.id) else {
-            continue;
-        };
-        if item.retired || item.current.is_none() || !stored.needs_review {
+    for item in &lookup.library.items {
+        if item.retired || !item.current.is_some_and(|p| p.needs_review) {
             continue;
         }
-        let policy = Policy::of_version(stored.resolver_version).unwrap_or_else(Policy::current);
-        let out = fresh
-            .entry(policy.version)
-            .or_insert_with(|| ritornel_domain::resolve(library, &policy))
-            .items
-            .get(index);
-        let evidence: StoredEvidence = serde_json::from_str(&stored.evidence)?;
+        let decision = lookup.decision(item.id);
+        let evidence = decision.map_or(&empty, |d| &d.evidence);
         let first = evidence.candidates.first();
-        let penalties = first.and_then(|first| {
-            let target = SourceItemKey::from_raw(first.item);
-            out?.decision
-                .as_ref()?
-                .evidence
-                .candidates
-                .iter()
-                .find(|candidate| candidate.item == target)?
-                .penalties
-        });
-        let nearest = lookup.nearest_from_evidence(&evidence, penalties.as_ref())?;
+        let penalties = first.and_then(|c| c.penalties.as_ref());
+        let nearest = lookup.nearest_from_evidence(evidence, penalties)?;
         reviews.push(Review {
             cause: review_cause(
-                &policy,
-                &evidence,
+                &lookup.policy,
+                evidence,
                 first.map(|first| first.distance),
-                penalties.as_ref(),
+                penalties,
             ),
             file: lookup.file(item)?,
             nearest,
-            runner_up_gap: stored.runner_up_gap,
+            runner_up_gap: decision.and_then(|d| d.runner_up_gap),
             candidates: evidence.candidates.len() as u64,
-            contradictions: evidence.contradictions,
+            contradictions: evidence.contradictions.clone(),
         });
     }
     reviews.sort_by(|a, b| {
@@ -2261,7 +2184,7 @@ fn review_list(
         }
     }
     Ok(ReviewList {
-        library_revision: rows.revision,
+        library_revision: lookup.rows.revision,
         causes,
         reviews,
     })
@@ -2272,14 +2195,13 @@ impl Catalog {
     /// or by the policy and overrides `params` names, without writing.
     pub fn dry_run(&self, params: &DryRunParams) -> Result<DryRun, Error> {
         let (library, shown, rows) = self.read(read_diagnostic)?;
+        let lookup = Lookup::new(&library, &shown, &rows);
         let policy = policy_with(&params.policy);
         let resolution = ritornel_domain::resolve(&library, &policy);
         let plan = Plan::new(resolution, &library, &shown, policy.version);
         compare_dry_run(
-            &library,
-            &shown,
+            &lookup,
             plan.resolution(),
-            &rows,
             &policy,
             !plan.is_empty(),
             params.detail,
@@ -2290,6 +2212,7 @@ impl Catalog {
     /// cause.
     pub fn review(&self) -> Result<ReviewList, Error> {
         let (library, shown, rows) = self.read(read_diagnostic)?;
-        review_list(&library, &shown, &rows)
+        let lookup = Lookup::new(&library, &shown, &rows);
+        review_list(&lookup)
     }
 }

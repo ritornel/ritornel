@@ -558,14 +558,13 @@ pub(crate) fn bindings(
                 coalesce(sr.successor_id, a.recording_id),
                 CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                           = coalesce(sr.successor_id, a.recording_id)
-                     THEN coalesce(sta.successor_id, a.appearance_id) END
-         FROM assignment a
+                     THEN coalesce(sta.successor_id, a.track_id) END
+         FROM placement a
          LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-         LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
          LEFT JOIN track_appearance ta_canon
-           ON ta_canon.id = coalesce(sta.successor_id, a.appearance_id)
-         LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
-         WHERE a.superseded_at_ms IS NULL";
+           ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
+         LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id";
     let binding = |row: &Row<'_>| -> rusqlite::Result<(SourceItemKey, Binding)> {
         Ok((
             SourceItemKey::from_raw(row.get(0)?),
@@ -580,7 +579,7 @@ pub(crate) fn bindings(
         let rows = statement.query_map([], binding)?;
         return Ok(rows.collect::<Result<_, _>>()?);
     };
-    let mut one = connection.prepare_cached(&format!("{BINDING} AND a.source_item_id = ?1"))?;
+    let mut one = connection.prepare_cached(&format!("{BINDING} WHERE a.source_item_id = ?1"))?;
     let mut found = HashMap::new();
     for item in only {
         if let Some((item, bound)) = one.query_row([item], binding).optional()? {
@@ -1626,18 +1625,17 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
         let mut statement = connection.prepare(
             "SELECT peo.observation_id FROM play_event pe
              JOIN play_event_observation peo ON peo.play_event_id = pe.id
-             LEFT JOIN assignment a ON a.source_item_id = pe.source_item_id
-                                   AND a.superseded_at_ms IS NULL
+             LEFT JOIN placement a ON a.source_item_id = pe.source_item_id
              LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-             LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+             LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
              LEFT JOIN track_appearance ta_canon
-               ON ta_canon.id = coalesce(sta.successor_id, a.appearance_id)
+               ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
              LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
              WHERE pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
                 OR pe.appearance_id IS NOT
                    (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                               = coalesce(sr.successor_id, a.recording_id)
-                         THEN coalesce(sta.successor_id, a.appearance_id) END)",
+                         THEN coalesce(sta.successor_id, a.track_id) END)",
         )?;
         let rows = statement.query_map([], |row| row.get(0))?;
         return Ok(rows.collect::<Result<_, _>>()?);
@@ -1725,12 +1723,11 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
          SELECT peo.observation_id
          FROM play_event pe
          LEFT JOIN winner w ON w.play_event_id = pe.id AND w.rn = 1
-         LEFT JOIN assignment a ON a.source_item_id = pe.source_item_id
-                               AND a.superseded_at_ms IS NULL
+         LEFT JOIN placement a ON a.source_item_id = pe.source_item_id
          LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-         LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
          LEFT JOIN track_appearance ta_canon
-           ON ta_canon.id = coalesce(sta.successor_id, a.appearance_id)
+           ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
          LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
          JOIN play_event_observation peo ON peo.play_event_id = pe.id
          WHERE (w.play_event_id IS NOT NULL
@@ -1740,7 +1737,7 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
                      OR pe.appearance_id IS NOT
                         (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                                    = coalesce(sr.successor_id, a.recording_id)
-                              THEN coalesce(sta.successor_id, a.appearance_id) END)))",
+                              THEN coalesce(sta.successor_id, a.track_id) END)))",
     )?;
     let rows = statement.query_map([encoded], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -1762,7 +1759,20 @@ pub fn catalog_changed(write: &Write<'_>) -> Result<(), Error> {
 /// matcher's.
 #[doc(hidden)]
 pub fn rebind(write: &Write<'_>) -> Result<(), Error> {
-    let stale = stale_bindings(write.connection())?;
+    let connection = write.connection();
+    let mut stale = stale_bindings(connection)?;
+    // A corroborating device line can move while the primary file stays put.
+    let mut repeats = connection.prepare_cached(
+        "SELECT o.id FROM play_event_observation m
+         JOIN play_event pe ON pe.id = m.play_event_id
+         JOIN history_observation o ON o.id = m.observation_id
+         JOIN source_item si ON si.id = o.source_item_id AND si.rev = ?1
+         WHERE m.joined_by = 'repeat' AND o.kind = 'device_log'
+           AND si.id <> pe.source_item_id",
+    )?;
+    for row in repeats.query_map([write.rev()], |row| row.get(0))? {
+        stale.insert(row?);
+    }
     if stale.is_empty() {
         return Ok(());
     }

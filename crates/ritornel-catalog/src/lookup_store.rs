@@ -291,7 +291,7 @@ impl Catalog {
                     "SELECT DISTINCT si.source_instance_id, si.provider_key
                      FROM track_appearance ta
                      LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
-                     JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
+                     JOIN placement a ON a.track_id = ta.id
                      JOIN source_item si ON si.id = a.source_item_id
                      WHERE ta.release_id IS NOT NULL
                        AND coalesce(srel.successor_id, ta.release_id) = ?1

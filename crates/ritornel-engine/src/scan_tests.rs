@@ -255,18 +255,16 @@ impl Rig {
         self.rows(
             "SELECT si.provider_key, si.missing_since_ms IS NOT NULL, si.retired_at_ms IS NOT NULL,
                     (SELECT count(*) FROM source_item_revision sr WHERE sr.source_item_id = si.id),
-                    d.method, d.needs_review, r.display_title, rc.display_text, ta.display_title,
+                    a.method, a.needs_review, r.display_title, rc.display_text, ta.display_title,
                     ta.display_disc_number, ta.display_track_number, rel.display_title, relc.display_text,
                     rel.display_date, g.display_primary_type, g.display_first_year,
-                    (SELECT count(*) FROM assignment o WHERE o.recording_id = a.recording_id
-                       AND o.superseded_at_ms IS NULL),
+                    (SELECT count(*) FROM placement o WHERE o.recording_id = a.recording_id),
                     (SELECT count(*) FROM release o WHERE o.release_group_id = g.id)
              FROM source_item si
-             LEFT JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-             LEFT JOIN identity_decision d ON d.id = a.decision_id
+             LEFT JOIN placement a ON a.source_item_id = si.id
              LEFT JOIN recording r ON r.id = a.recording_id
              LEFT JOIN artist_credit rc ON rc.id = r.display_artist_credit_id
-             LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
+             LEFT JOIN track_appearance ta ON ta.id = a.track_id
              LEFT JOIN release rel ON rel.id = ta.release_id
              LEFT JOIN artist_credit relc ON relc.id = rel.display_artist_credit_id
              LEFT JOIN release_group g ON g.id = rel.release_group_id
@@ -369,7 +367,10 @@ fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
     );
     // Every row a scan wrote is stamped with the revision that wrote it.
     assert_eq!(
-        rig.one("SELECT count(*) FROM assignment WHERE rev <> 4"),
+        rig.one(
+            "SELECT count(*) FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.rev <> 4"
+        ),
         "0"
     );
     assert_eq!(
@@ -455,7 +456,7 @@ fn a_moved_file_keeps_its_item_and_its_binding() {
     album(&mut rig);
     rig.scan();
     let before = rig.one(
-        "SELECT si.id, a.id, a.recording_id FROM source_item si JOIN assignment a
+        "SELECT si.id, a.track_id, a.recording_id FROM source_item si JOIN placement a
                           ON a.source_item_id = si.id WHERE si.provider_key LIKE '%copy.mp3'",
     );
     let root = rig.root();
@@ -480,8 +481,8 @@ fn a_moved_file_keeps_its_item_and_its_binding() {
     // row: nothing about the binding was written.
     assert_eq!(
         rig.one(
-            "SELECT si.id, a.id, a.recording_id FROM source_item si JOIN assignment a
-                 ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+            "SELECT si.id, a.track_id, a.recording_id FROM source_item si JOIN placement a
+                 ON a.source_item_id = si.id
                  WHERE si.provider_key = 'Sorted/Moss Arcade/02.mp3'"
         ),
         before
@@ -492,7 +493,7 @@ fn a_moved_file_keeps_its_item_and_its_binding() {
                   WHERE source_item_id = (SELECT id FROM source_item WHERE provider_key LIKE 'Sorted%') ORDER BY 1"),
         ["1|Moss Arcade/Tin Weather/copy.mp3", "2|Sorted/Moss Arcade/02.mp3"]
     );
-    assert_eq!(rig.one("SELECT count(*) FROM assignment"), "3");
+    assert_eq!(rig.one("SELECT count(*) FROM placement"), "3");
 }
 
 #[test]
@@ -519,15 +520,15 @@ fn a_file_moved_to_another_root_is_a_new_item_bound_by_the_same_audio() {
     let moved_recording = rig.one(
         "SELECT a.recording_id FROM source_item si
          JOIN source_instance src ON src.id = si.source_instance_id
-         JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+         JOIN placement a ON a.source_item_id = si.id
          WHERE src.name = 'main' AND si.provider_key LIKE '%02%.flac'",
     );
     assert_eq!(
         rig.rows(
-            "SELECT src.name, si.missing_since_ms IS NOT NULL, d.method, a.recording_id, sr.audio_asset_id
+            "SELECT src.name, si.missing_since_ms IS NOT NULL, a.method, a.recording_id,
+                    sr.audio_asset_id
              FROM source_item si JOIN source_instance src ON src.id = si.source_instance_id
-             JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-             JOIN identity_decision d ON d.id = a.decision_id
+             JOIN placement a ON a.source_item_id = si.id
              JOIN source_item_revision sr ON sr.id = si.current_revision_id
              WHERE si.provider_key LIKE '%02%.flac' ORDER BY si.id"
         ),
@@ -555,7 +556,7 @@ fn a_copy_is_a_new_item_with_the_same_asset_and_a_second_location() {
         ["Backup/02 Paper Kites.flac|-", "Moss Arcade/Tin Weather/02 Paper Kites.flac|-"]
     );
     assert_eq!(
-        rig.one("SELECT d.method FROM assignment a JOIN identity_decision d ON d.id = a.decision_id
+        rig.one("SELECT a.method FROM placement a
                  JOIN source_item si ON si.id = a.source_item_id WHERE si.provider_key LIKE 'Backup%'"),
         "same_audio"
     );
@@ -623,18 +624,17 @@ fn a_retagged_file_keeps_its_item_and_asset_and_shows_its_new_tags() {
     );
     assert_eq!(
         rig.one(&format!(
-            "SELECT ta.display_title, ta.release_id FROM assignment a JOIN track_appearance ta ON ta.id = a.appearance_id
-             WHERE a.source_item_id = {item} AND a.superseded_at_ms IS NULL"
+            "SELECT ta.display_title, ta.release_id FROM placement a
+             JOIN track_appearance ta ON ta.id = a.track_id
+             WHERE a.source_item_id = {item}"
         )),
         "Another Name Entirely|-"
     );
-    // The old assignment was superseded, never updated.
     assert_eq!(
-        rig.rows(&format!(
-            "SELECT superseded_at_ms IS NOT NULL, superseded_by_id IS NOT NULL FROM assignment
-             WHERE source_item_id = {item} ORDER BY id"
+        rig.one(&format!(
+            "SELECT count(*) FROM placement WHERE source_item_id = {item}"
         )),
-        ["1|1", "0|0"]
+        "1"
     );
     assert_eq!(
         rig.rows("SELECT rowid FROM search_text WHERE search_text MATCH 'entirely'")
@@ -654,7 +654,8 @@ fn the_same_song_encoded_again_keeps_its_item_with_a_new_asset() {
     rig.put("Tin Weather/02.flac", "b.flac");
     rig.put("Tin Weather/elsewhere.flac", "a.retagged.flac");
     rig.scan();
-    let before = rig.one("SELECT si.id, a.id, a.recording_id FROM source_item si JOIN assignment a
+    let before = rig.one("SELECT si.id, a.track_id, a.recording_id FROM source_item si
+                          JOIN placement a
                           ON a.source_item_id = si.id WHERE si.provider_key = 'Tin Weather/02.flac'");
     // Other audio under the same song's tags: a re-rip.
     rig.put("Tin Weather/02.flac", "a.m4a");
@@ -663,8 +664,8 @@ fn the_same_song_encoded_again_keeps_its_item_with_a_new_asset() {
     assert_eq!((summary.changed, summary.retired, summary.new), (1, 0, 0));
     assert_eq!(
         rig.one(
-            "SELECT si.id, a.id, a.recording_id FROM source_item si JOIN assignment a
-                 ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+            "SELECT si.id, a.track_id, a.recording_id FROM source_item si JOIN placement a
+                 ON a.source_item_id = si.id
                  WHERE si.provider_key = 'Tin Weather/02.flac' AND si.retired_at_ms IS NULL"
         ),
         before
@@ -687,7 +688,7 @@ fn a_different_song_saved_over_an_old_file_name_gets_a_new_source_item() {
     rig.put("Tin Weather/02.flac", "b.flac");
     rig.scan();
     let old = rig.one(
-        "SELECT si.id, a.id, a.recording_id FROM source_item si JOIN assignment a
+        "SELECT si.id, a.track_id, a.recording_id FROM source_item si JOIN placement a
                        ON a.source_item_id = si.id",
     );
     rig.put("Tin Weather/02.flac", "a.retagged.flac");
@@ -698,15 +699,18 @@ fn a_different_song_saved_over_an_old_file_name_gets_a_new_source_item() {
     // path and a recording of its own.
     assert_eq!(
         rig.rows(
-            "SELECT si.provider_key, si.retired_at_ms IS NOT NULL, a.superseded_at_ms IS NULL, r.display_title
-             FROM source_item si JOIN assignment a ON a.source_item_id = si.id
+            "SELECT si.provider_key, si.retired_at_ms IS NOT NULL, r.display_title
+             FROM source_item si JOIN placement a ON a.source_item_id = si.id
              JOIN recording r ON r.id = a.recording_id ORDER BY si.id"
         ),
-        ["Tin Weather/02.flac|1|1|Paper Kites", "Tin Weather/02.flac|0|1|Another Name Entirely"]
+        [
+            "Tin Weather/02.flac|1|Paper Kites",
+            "Tin Weather/02.flac|0|Another Name Entirely"
+        ]
     );
     assert_eq!(
         rig.one(
-            "SELECT si.id, a.id, a.recording_id FROM source_item si JOIN assignment a
+            "SELECT si.id, a.track_id, a.recording_id FROM source_item si JOIN placement a
                         ON a.source_item_id = si.id WHERE si.retired_at_ms IS NOT NULL"
         ),
         old
@@ -724,7 +728,7 @@ fn a_moved_file_keeps_its_item_when_other_audio_takes_its_old_path() {
     rig.put("Tin Weather/02.flac", "b.flac");
     rig.scan();
     let before = rig.one(
-        "SELECT si.id, a.id, a.recording_id FROM source_item si JOIN assignment a
+        "SELECT si.id, a.track_id, a.recording_id FROM source_item si JOIN placement a
                           ON a.source_item_id = si.id",
     );
     let root = rig.root();
@@ -744,8 +748,8 @@ fn a_moved_file_keeps_its_item_when_other_audio_takes_its_old_path() {
     // revisions say where it has been.
     assert_eq!(
         rig.one(
-            "SELECT si.id, a.id, a.recording_id FROM source_item si JOIN assignment a
-                 ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+            "SELECT si.id, a.track_id, a.recording_id FROM source_item si JOIN placement a
+                 ON a.source_item_id = si.id
                  WHERE si.provider_key = 'Tin Weather/moved.flac'"
         ),
         before
@@ -767,8 +771,7 @@ fn a_moved_file_keeps_its_item_when_other_audio_takes_its_old_path() {
     assert_eq!(
         rig.rows(
             "SELECT si.provider_key, si.retired_at_ms IS NOT NULL, r.display_title
-             FROM source_item si JOIN assignment a ON a.source_item_id = si.id
-               AND a.superseded_at_ms IS NULL
+             FROM source_item si JOIN placement a ON a.source_item_id = si.id
              JOIN recording r ON r.id = a.recording_id ORDER BY si.id"
         ),
         [
@@ -877,7 +880,7 @@ fn every_item(rig: &Rig) -> Vec<String> {
                 si.retired_at_ms IS NOT NULL, sr.audio_asset_id, a.recording_id
          FROM source_item si
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
-         LEFT JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+         LEFT JOIN placement a ON a.source_item_id = si.id
          ORDER BY si.id",
     )
 }
@@ -1356,12 +1359,12 @@ fn files_each_renamed_into_the_next_ones_place_keep_their_items() {
     );
 }
 
-/// Each live item's ID, path, audio and current assignment row, by ID.
+/// Each live item's ID, path, audio and current track, by ID.
 fn bound_items(rig: &Rig) -> Vec<String> {
     rig.rows(
-        "SELECT si.id, si.provider_key, sr.audio_asset_id, a.id FROM source_item si
+        "SELECT si.id, si.provider_key, sr.audio_asset_id, a.track_id FROM source_item si
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
-         LEFT JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+         LEFT JOIN placement a ON a.source_item_id = si.id
          WHERE si.retired_at_ms IS NULL ORDER BY si.id",
     )
 }
@@ -1448,9 +1451,8 @@ fn a_file_moved_onto_another_files_path_keeps_its_item_and_retires_the_other() {
     );
     assert_eq!(
         rig.rows(
-            "SELECT si.id, si.provider_key, si.missing_since_ms IS NULL, a.id
-             FROM source_item si JOIN assignment a ON a.source_item_id = si.id
-               AND a.superseded_at_ms IS NULL
+            "SELECT si.id, si.provider_key, si.missing_since_ms IS NULL, a.track_id
+             FROM source_item si JOIN placement a ON a.source_item_id = si.id
              WHERE si.retired_at_ms IS NOT NULL"
         ),
         [{
@@ -1581,8 +1583,8 @@ fn a_file_that_vanishes_is_marked_missing_and_reclaims_its_rows_when_it_returns(
     let path = rig.root().join("Moss Arcade/Tin Weather/copy.mp3");
     let kept = rig.scratch.path().join("kept.mp3");
     std::fs::rename(&path, &kept).unwrap();
-    let rows = "SELECT si.id, si.current_revision_id, a.id FROM source_item si
-                JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+    let rows = "SELECT si.id, si.current_revision_id, a.track_id FROM source_item si
+                JOIN placement a ON a.source_item_id = si.id
                 WHERE si.provider_key LIKE '%copy.mp3'";
     let before = rig.one(rows);
 
@@ -1926,8 +1928,8 @@ fn a_scan_cut_off_after_any_step_converges_to_what_an_uninterrupted_scan_makes()
             "10|10"
         );
         assert_eq!(
-            rig.one("SELECT count(*) FROM assignment"),
-            whole.one("SELECT count(*) FROM assignment")
+            rig.one("SELECT count(*) FROM placement"),
+            whole.one("SELECT count(*) FROM placement")
         );
         let done = rig.server.jobs(1).unwrap().remove(0);
         assert_eq!(
@@ -2033,7 +2035,7 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
         })
         .unwrap();
     assert_eq!(
-        rig.one("SELECT count(*) FROM identity_decision WHERE method = 'scrobble_text'"),
+        rig.one("SELECT count(*) FROM placement WHERE method = 'scrobble_text'"),
         "1"
     );
 
@@ -2047,8 +2049,8 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
     rig.scan();
     assert_eq!(
         rig.one(
-            "SELECT count(*) FROM assignment a JOIN identity_decision d ON d.id = a.decision_id
-                 WHERE d.method = 'scrobble_text' AND a.superseded_at_ms IS NULL"
+            "SELECT count(*) FROM placement a
+                 WHERE a.method = 'scrobble_text'"
         ),
         "1"
     );
@@ -2085,7 +2087,7 @@ fn a_disk_that_goes_away_mid_scan_leaves_every_file_as_it_was_and_the_next_scan_
     rig.put("Tin Weather/02.flac", "b.flac");
     rig.scan();
     let title = "SELECT r.display_title FROM source_item si
-                 JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+                 JOIN placement a ON a.source_item_id = si.id
                  JOIN recording r ON r.id = a.recording_id
                  WHERE si.provider_key = 'Tin Weather/01.flac'";
     assert_eq!(rig.one(title), "Paper Kites");
@@ -2408,8 +2410,8 @@ fn a_file_that_reads_again_after_a_failed_read_keeps_its_item() {
     let mut rig = Rig::new();
     rig.put("Tin Weather/01.flac", "a.flac");
     rig.scan();
-    let item = "SELECT si.id, a.id, a.recording_id FROM source_item si
-                JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+    let item = "SELECT si.id, a.track_id, a.recording_id FROM source_item si
+                JOIN placement a ON a.source_item_id = si.id
                 WHERE si.provider_key = 'Tin Weather/01.flac' AND si.retired_at_ms IS NULL";
     let before = rig.one(item);
     // Its read fails: what is at the path is not audio.
@@ -2442,9 +2444,8 @@ fn a_different_song_that_takes_a_path_after_a_failed_read_gets_a_new_source_item
     assert_eq!(
         rig.rows(
             "SELECT si.retired_at_ms IS NOT NULL, r.display_title
-             FROM source_item si JOIN assignment a ON a.source_item_id = si.id
-             JOIN recording r ON r.id = a.recording_id
-             WHERE a.superseded_at_ms IS NULL ORDER BY si.id"
+             FROM source_item si JOIN placement a ON a.source_item_id = si.id
+             JOIN recording r ON r.id = a.recording_id ORDER BY si.id"
         ),
         ["1|Paper Kites", "0|Salt Road"]
     );
@@ -2481,9 +2482,8 @@ fn a_song_an_item_had_before_another_took_its_path_is_judged_after_a_failed_read
     assert_eq!(
         rig.rows(
             "SELECT si.retired_at_ms IS NOT NULL, r.display_title
-             FROM source_item si JOIN assignment a ON a.source_item_id = si.id
-             JOIN recording r ON r.id = a.recording_id
-             WHERE a.superseded_at_ms IS NULL ORDER BY si.id"
+             FROM source_item si JOIN placement a ON a.source_item_id = si.id
+             JOIN recording r ON r.id = a.recording_id ORDER BY si.id"
         ),
         ["1|Salt Road", "0|Paper Kites"]
     );
@@ -2502,7 +2502,7 @@ fn a_file_unreadable_since_its_first_scan_keeps_its_item_when_it_reads() {
     assert_eq!(rig.one("SELECT id FROM source_item"), item);
     assert_eq!(
         rig.one(
-            "SELECT r.display_title FROM assignment a JOIN recording r ON r.id = a.recording_id"
+            "SELECT r.display_title FROM placement a JOIN recording r ON r.id = a.recording_id"
         ),
         "Paper Kites"
     );
@@ -2556,8 +2556,7 @@ fn a_song_the_item_has_since_left_is_judged_after_a_failed_read() {
     );
     assert_eq!(
         rig.one(
-            "SELECT r.display_title FROM assignment a JOIN recording r ON r.id = a.recording_id
-                 WHERE a.superseded_at_ms IS NULL"
+            "SELECT r.display_title FROM placement a JOIN recording r ON r.id = a.recording_id"
         ),
         "Paper Kites"
     );
@@ -2572,9 +2571,8 @@ fn a_song_the_item_has_since_left_is_judged_after_a_failed_read() {
     assert_eq!(
         rig.rows(
             "SELECT si.retired_at_ms IS NOT NULL, r.display_title
-             FROM source_item si JOIN assignment a ON a.source_item_id = si.id
-             JOIN recording r ON r.id = a.recording_id
-             WHERE a.superseded_at_ms IS NULL ORDER BY si.id"
+             FROM source_item si JOIN placement a ON a.source_item_id = si.id
+             JOIN recording r ON r.id = a.recording_id ORDER BY si.id"
         ),
         ["1|Paper Kites", "0|Salt Road"]
     );

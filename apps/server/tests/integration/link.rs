@@ -3295,8 +3295,8 @@ fn add_view_rows(scratch: &Scratch, count: u64) {
            FROM entity e JOIN added a ON a.id = e.id;
          INSERT INTO source_item(id, public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
            SELECT id, randomblob(16), (SELECT min(source_instance_id) FROM source_item), 'file', 'row-' || id, 1, 1 FROM added;
-         INSERT INTO assignment(source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           SELECT id, (SELECT min(id) FROM recording), id, (SELECT min(id) FROM identity_decision), 1, 1 FROM added;",
+         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+           SELECT id, (SELECT min(id) FROM recording), id, 'new', 1 FROM added;",
     ).unwrap();
     tx.commit().unwrap();
 }
@@ -5257,8 +5257,8 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
                 .execute(
                     "UPDATE source_item SET retired_at_ms = 1
                      WHERE id IN (
-                         SELECT a.source_item_id FROM assignment a
-                         JOIN track_appearance ta ON ta.id = a.appearance_id
+                         SELECT a.source_item_id FROM placement a
+                         JOIN track_appearance ta ON ta.id = a.track_id
                          WHERE ta.public_id = ?1
                      )",
                     [first_id.as_bytes()],

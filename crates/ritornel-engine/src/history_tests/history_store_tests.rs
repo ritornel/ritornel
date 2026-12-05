@@ -118,8 +118,7 @@ fn library() -> Library {
             },
             move |write| {
                 write.connection().execute_batch(&format!(
-                    "DROP TRIGGER assignment_no_delete;
-                     DELETE FROM assignment WHERE source_item_id = {loose_item};"
+                    "DELETE FROM placement WHERE source_item_id = {loose_item};"
                 ))?;
                 Ok(String::new())
             },
@@ -458,8 +457,8 @@ fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds
             },
             move |write| {
                 write.connection().execute(
-                    "INSERT INTO assignment (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-                     SELECT si.id, ta.recording_id, ta.id, (SELECT max(id) FROM identity_decision), 0, ?3
+                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     SELECT si.id, ta.recording_id, ta.id, 'new', ?3
                      FROM source_item si, track_appearance ta WHERE si.public_id = ?1 AND ta.public_id = ?2",
                     (item.as_bytes(), appearance.as_bytes(), write.rev()),
                 )?;
@@ -648,8 +647,8 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
                  FROM source_item si
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-                 JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-                 JOIN track_appearance ta ON ta.id = a.appearance_id",
+                 JOIN placement a ON a.source_item_id = si.id
+                 JOIN track_appearance ta ON ta.id = a.track_id",
                 [],
                 |row| {
                     Ok((

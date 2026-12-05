@@ -137,7 +137,11 @@ fn schema(db: &Connection) -> Vec<String> {
             .collect()
     };
     let objects: Vec<(String, String, Option<String>)> = db
-        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY rowid")
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_schema
+             WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement')
+             ORDER BY rowid",
+        )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .unwrap()
@@ -161,16 +165,19 @@ fn schema(db: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn initial_schema_is_where_in_place_migrations_end() {
+fn unconverted_schema_matches_frozen_migrations() {
     let mut fresh = Connection::open_in_memory().unwrap();
     migrate::run(&mut fresh, migrate::LIBRARY, &SystemClock).unwrap();
     let mut migrated = Connection::open_in_memory().unwrap();
     in_place(&mut migrated, IN_PLACE.len()).unwrap();
+    migrated
+        .execute_batch("ALTER TABLE artist_key DROP COLUMN decision_id")
+        .unwrap();
     assert_eq!(schema(&fresh), schema(&migrated));
 }
 
 /// A library at each schema imported, against the same library brought to
-/// the end of the in-place migrations: every row of every table is the same.
+/// the end of the frozen migrations, with its expected placements.
 #[test]
 fn import_matches_in_place() {
     for schema in [12, 13, 16] {
@@ -189,6 +196,21 @@ fn matches_in_place(schema: usize) {
     let destination = dir.path().join("library.db");
     let copied = import(&source, &destination).unwrap();
     let imported = Connection::open(&destination).unwrap();
+    answer
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+         ALTER TABLE artist_key DROP COLUMN decision_id;
+         DROP TABLE assignment;
+         DROP TABLE identity_decision;
+         CREATE TABLE placement (
+           source_item_id INTEGER PRIMARY KEY, recording_id, track_id, method,
+           by_user, needs_review, across_albums, rev);
+         INSERT INTO placement VALUES
+           (1, 10, 13, 'new', 0, 0, 0, 2),
+           (2, 18, 21, 'new', 0, 0, 0, 2),
+           (3, 10, 13, 'scrobble_text', 0, 0, 0, 3);",
+        )
+        .unwrap();
     let expected = rows(&answer);
     assert_eq!(rows(&imported), expected);
     let counted: BTreeMap<String, usize> = copied
@@ -776,6 +798,35 @@ fn hub_refusal(dir: &Path, source: &Path) -> String {
         Error::Refused(why) => why,
         other => panic!("failed otherwise: {other:?}"),
     }
+}
+
+#[test]
+fn hub_import_preserves_current_placement() {
+    let (dir, source) = v01_hub(HUB, 16);
+    change(
+        &source,
+        "library.db",
+        "UPDATE assignment SET superseded_at_ms = 100 WHERE source_item_id = 1;
+         INSERT INTO identity_decision
+           (id, action, source_item_id, method, resolver_version, normalizer_version,
+            evidence_json, needs_review, actor_kind, decided_at_ms, rev)
+         VALUES (90, 'bind', 1, 'user', 1, 1, json_object('across_albums', json('{}')),
+                 1, 'agent', 100, 7);
+         INSERT INTO assignment
+           (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
+         VALUES (1, 18, NULL, 90, 100, 7);
+         UPDATE source_item SET current_recording_id = 18 WHERE id = 1;",
+    );
+    let destination = dir.path().join("v02");
+    import_hub(&source, &destination).unwrap();
+    let db = Connection::open(destination.join("library.db")).unwrap();
+    assert_eq!(one::<i64>(&db, "SELECT count(*) FROM placement"), 3);
+    assert!(one::<bool>(
+        &db,
+        "SELECT recording_id = 18 AND track_id IS NULL AND method = 'user'
+                AND by_user AND needs_review AND across_albums AND rev = 7
+         FROM placement WHERE source_item_id = 1"
+    ));
 }
 
 #[test]

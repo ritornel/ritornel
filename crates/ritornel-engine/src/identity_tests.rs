@@ -39,9 +39,8 @@ fn scanned() -> Rig {
     rig.scan();
     assert_eq!(
         rig.rows(
-            "SELECT si.provider_key, d.method FROM source_item si
-             JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-             JOIN identity_decision d ON d.id = a.decision_id ORDER BY si.provider_key"
+            "SELECT si.provider_key, a.method FROM source_item si
+             JOIN placement a ON a.source_item_id = si.id ORDER BY si.provider_key"
         ),
         [format!("{FLAC}|new"), format!("{COPY}|tags_duration")]
     );
@@ -239,35 +238,14 @@ fn confirm(rig: &Rig, path: &str) {
     rig.library
         .write(request, move |write| {
             let connection = write.connection();
-            let (item, old, recording, appearance): (i64, i64, i64, Option<i64>) = connection
-                .query_row(
-                    "SELECT a.source_item_id, a.id, a.recording_id, a.appearance_id
-                     FROM assignment a JOIN source_item si ON si.id = a.source_item_id
-                     WHERE si.provider_key = ?1 AND a.superseded_at_ms IS NULL",
-                    [&path],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )?;
             connection.execute(
-                "INSERT INTO identity_decision
-                   (action, source_item_id, method, resolver_version, normalizer_version, evidence_json,
-                    actor_kind, decided_at_ms, rev)
-                 VALUES ('bind', ?1, 'user', 1, 1, '{}', 'person', ?2, ?3)",
-                (item, write.now_ms(), write.rev()),
-            )?;
-            let decision = connection.last_insert_rowid();
-            connection.execute(
-                "UPDATE assignment SET superseded_at_ms = ?2, rev = ?3 WHERE id = ?1",
-                (old, write.now_ms(), write.rev()),
+                "UPDATE placement SET method = 'user', by_user = 1
+                 WHERE source_item_id = (SELECT id FROM source_item WHERE provider_key = ?1)",
+                [&path],
             )?;
             connection.execute(
-                "INSERT INTO assignment
-                   (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (item, recording, appearance, decision, write.now_ms(), write.rev()),
-            )?;
-            connection.execute(
-                "UPDATE assignment SET superseded_by_id = ?2 WHERE id = ?1",
-                (old, connection.last_insert_rowid()),
+                "UPDATE source_item SET rev = ?1 WHERE provider_key = ?2",
+                (write.rev(), &path),
             )?;
             write.advance_catalog_revision();
             Ok(String::new())
@@ -302,17 +280,17 @@ fn a_plan_made_before_the_owner_confirms_a_binding_never_supersedes_it() {
     };
     let applied = rig.library.apply_plan(request(), plan);
     let owners = format!(
-        "SELECT d.actor_kind FROM assignment a JOIN identity_decision d ON d.id = a.decision_id
+        "SELECT a.by_user FROM placement a
          JOIN source_item si ON si.id = a.source_item_id
-         WHERE si.provider_key = '{COPY}' AND a.superseded_at_ms IS NULL"
+         WHERE si.provider_key = '{COPY}'"
     );
-    assert_eq!(rig.one(&owners), "person", "{applied:?}");
+    assert_eq!(rig.one(&owners), "1", "{applied:?}");
     assert!(matches!(applied, Err(Error::PlanStale)), "{applied:?}");
 
     // Resolving again plans from what is there now, and leaves the
     // owner's assignment in force.
     rig.library.resolve(request()).unwrap();
-    assert_eq!(rig.one(&owners), "person");
+    assert_eq!(rig.one(&owners), "1");
     let run = rig.library.dry_run(&detail()).unwrap();
     assert_eq!(
         (run.would_change, run.pinned, run.would_write),
@@ -349,8 +327,8 @@ fn a_retag_recorded_by_a_scan_that_was_cancelled_is_resolved_by_the_next_scan() 
     assert_eq!(
         rig.one(&format!(
             "SELECT ta.display_title FROM source_item si
-             JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-             JOIN track_appearance ta ON ta.id = a.appearance_id WHERE si.provider_key = '{COPY}'"
+             JOIN placement a ON a.source_item_id = si.id
+             JOIN track_appearance ta ON ta.id = a.track_id WHERE si.provider_key = '{COPY}'"
         )),
         "Another Name Entirely"
     );
@@ -402,15 +380,14 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
     };
     let plan = rig.library.plan_by(&Policy::v1()).unwrap().unwrap();
     rig.library.apply_plan(request(), plan).unwrap();
-    let decisions = "SELECT si.provider_key, d.method, d.resolver_version, d.needs_review
+    let decisions = "SELECT si.provider_key, a.method, a.needs_review
          FROM source_item si
-         JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-         JOIN identity_decision d ON d.id = a.decision_id ORDER BY si.provider_key";
+         JOIN placement a ON a.source_item_id = si.id ORDER BY si.provider_key";
     assert_eq!(
         rig.rows(decisions),
         [
-            format!("{ON_ALBUM}|new|1|0"),
-            format!("{COMPILATION}|tags_duration|1|0")
+            format!("{ON_ALBUM}|new|0"),
+            format!("{COMPILATION}|tags_duration|0")
         ]
     );
     assert_eq!(
@@ -484,14 +461,10 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
         (summary.unchanged, summary.assignments, summary.recordings),
         (2, 1, 1)
     );
-    // Only the decision that changed is made again; the other stays policy
-    // 1's, which the current policy agrees with.
+    // The album file keeps its placement, and the compilation now awaits review.
     assert_eq!(
         rig.rows(decisions),
-        [
-            format!("{ON_ALBUM}|new|1|0"),
-            format!("{COMPILATION}|new|3|1")
-        ]
+        [format!("{ON_ALBUM}|new|0"), format!("{COMPILATION}|new|1")]
     );
     assert_ne!(
         recording_of(&rig, COMPILATION),
@@ -506,32 +479,6 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
             ritornel_domain::CATALOG_VERSION
         )
     );
-    // The evidence names the cause, the file it nearly matched and that
-    // file's recording.
-    let evidence: serde_json::Value = serde_json::from_str(&rig.one(&format!(
-        "SELECT d.evidence_json FROM source_item si
-         JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-         JOIN identity_decision d ON d.id = a.decision_id WHERE si.provider_key = '{COMPILATION}'"
-    )))
-    .unwrap();
-    let album_item: i64 = rig
-        .one(&format!(
-            "SELECT id FROM source_item WHERE provider_key = '{ON_ALBUM}'"
-        ))
-        .parse()
-        .unwrap();
-    let album_recording: i64 = rig
-        .one(&format!(
-            "SELECT current_recording_id FROM source_item WHERE provider_key = '{ON_ALBUM}'"
-        ))
-        .parse()
-        .unwrap();
-    assert_eq!(
-        evidence["withheld"],
-        serde_json::json!({ "cause": "other_album", "item": album_item, "recording": album_recording })
-    );
-    assert_eq!(evidence["candidates"][0]["item"], album_item);
-
     // The review listing groups it by that cause.
     let review = rig.library.review().unwrap();
     assert_eq!(review.causes.len(), 1);
@@ -567,15 +514,12 @@ fn policy_2_binds_across_albums_at_an_equal_length_and_says_so() {
     rig.put(COMPILATION, "b.compilation.flac");
     rig.scan();
     assert_eq!(recording_of(&rig, COMPILATION), recording_of(&rig, FLAC));
-    let evidence: serde_json::Value = serde_json::from_str(&rig.one(&format!(
-        "SELECT d.evidence_json FROM source_item si
-         JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-         JOIN identity_decision d ON d.id = a.decision_id WHERE si.provider_key = '{COMPILATION}'"
-    )))
-    .unwrap();
     assert_eq!(
-        evidence["across_albums"],
-        serde_json::json!({ "length_difference_ms": 0 })
+        rig.one(&format!(
+            "SELECT across_albums FROM placement JOIN source_item si ON si.id = source_item_id
+         WHERE si.provider_key = '{COMPILATION}'"
+        )),
+        "1"
     );
     assert_eq!(rig.library.review().unwrap().reviews, []);
     // With no exception it would be a recording of its own, for review.
@@ -602,25 +546,16 @@ fn an_alias_the_owner_taught_under_another_normaliser_is_not_read_as_a_key() {
     rig.library
         .write(request, move |write| {
             let connection = write.connection();
-            let item: i64 = connection.query_row(
-                "SELECT id FROM source_item WHERE provider_key = ?1",
-                [FLAC],
-                |row| row.get(0),
-            )?;
-            connection.execute(
-                "INSERT INTO identity_decision
-                   (action, source_item_id, method, resolver_version, normalizer_version, evidence_json,
-                    actor_kind, decided_at_ms, rev)
-                 VALUES ('bind', ?1, 'user', 1, 1, '{}', 'person', ?2, ?3)",
-                (item, write.now_ms(), write.rev()),
-            )?;
-            let _decision = connection.last_insert_rowid();
             // The first key was made by normaliser 1, which joined the
             // letters round a dash: it cannot be compared with a key of
             // today's.
             for (a, b, version) in [
                 ("moss arcade", "mossarcade", 1),
-                ("moss arcade", "the moss arcade", ritornel_domain::NORMALIZER_VERSION),
+                (
+                    "moss arcade",
+                    "the moss arcade",
+                    ritornel_domain::NORMALIZER_VERSION,
+                ),
             ] {
                 connection.execute(
                     "INSERT INTO curation_decision
@@ -690,8 +625,9 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
                     (row, pid.as_bytes(), name, &key, write.rev()),
                 )?;
                 connection.execute(
-                    "INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
-                     VALUES ('name', ?1, ?2, 1, NULL, ?3)",
+                    "INSERT INTO artist_key
+                       (key_kind, key_value, artist_id, normalizer_version, rev)
+                     VALUES ('name', ?1, ?2, 1, ?3)",
                     (&key, row, write.rev()),
                 )?;
             }
@@ -710,8 +646,9 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
                 (pid_906.as_bytes(), write.rev()),
             )?;
             connection.execute(
-                "INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
-                 VALUES ('name', 'saltharbor', 906, 1, NULL, ?1)",
+                "INSERT INTO artist_key
+                       (key_kind, key_value, artist_id, normalizer_version, rev)
+                 VALUES ('name', 'saltharbor', 906, 1, ?1)",
                 [write.rev()],
             )?;
             connection.execute(
@@ -808,8 +745,9 @@ fn an_artist_keyed_by_normaliser_2_is_keyed_again_with_its_symbol() {
                     (pid.as_bytes(), &key, write.rev()),
                 )?;
                 connection.execute(
-                    "INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
-                     VALUES ('name', ?1, 911, 2, NULL, ?2)",
+                    "INSERT INTO artist_key
+                       (key_kind, key_value, artist_id, normalizer_version, rev)
+                     VALUES ('name', ?1, 911, 2, ?2)",
                     (&key, write.rev()),
                 )?;
                 let versions: String = connection.query_row(
@@ -1334,8 +1272,9 @@ fn rebuild_display_preserves_retired_rows_and_migrates_stale_keys_safely() {
                     (pid_950.as_bytes(), write.rev()),
                 )?;
                 c.execute(
-                    "INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
-                     VALUES ('name', 'lanterns42', 950, 1, NULL, ?1)",
+                    "INSERT INTO artist_key
+                       (key_kind, key_value, artist_id, normalizer_version, rev)
+                     VALUES ('name', 'lanterns42', 950, 1, ?1)",
                     [write.rev()],
                 )?;
                 Ok(String::new())
@@ -1361,8 +1300,8 @@ fn rebuild_display_preserves_retired_rows_and_migrates_stale_keys_safely() {
     assert_ne!(
         rig.one(
             "SELECT coalesce(ta.display_title, '') FROM source_item si
-             JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-             JOIN track_appearance ta ON ta.id = a.appearance_id
+             JOIN placement a ON a.source_item_id = si.id
+             JOIN track_appearance ta ON ta.id = a.track_id
              WHERE si.provider_key = 'Other/track.ogg'"
         ),
         ""
@@ -1781,8 +1720,8 @@ fn where_edit_rating_and_play_land_after_recording_split() {
                      FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-                     JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-                     JOIN track_appearance ta ON ta.id = a.appearance_id
+                     JOIN placement a ON a.source_item_id = si.id
+                     JOIN track_appearance ta ON ta.id = a.track_id
                      WHERE si.provider_key = ?1",
                 [COPY],
                 |row| {
@@ -2066,9 +2005,8 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         .unwrap();
     assert_eq!(
         rig.one(
-            "SELECT count(DISTINCT ta.release_id) FROM assignment a
-             JOIN track_appearance ta ON ta.id = a.appearance_id
-             WHERE a.superseded_at_ms IS NULL"
+            "SELECT count(DISTINCT ta.release_id) FROM placement a
+             JOIN track_appearance ta ON ta.id = a.track_id"
         ),
         "1"
     );
@@ -2092,9 +2030,9 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                  FROM source_item si
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-                 JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+                 JOIN placement a ON a.source_item_id = si.id
                  JOIN recording r ON r.id = a.recording_id
-                 JOIN track_appearance ta ON ta.id = a.appearance_id
+                 JOIN track_appearance ta ON ta.id = a.track_id
                  JOIN release rel ON rel.id = ta.release_id
                  JOIN release_group rg ON rg.id = rel.release_group_id
                  WHERE si.provider_key = 'Moss Arcade/Tin Weather/03 Second Track.ogg'",
@@ -2265,8 +2203,8 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
             Ok(connection.query_row(
                 "SELECT rel.id, rel.release_group_id, ta.public_id
                  FROM source_item si
-                 JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-                 JOIN track_appearance ta ON ta.id = a.appearance_id
+                 JOIN placement a ON a.source_item_id = si.id
+                 JOIN track_appearance ta ON ta.id = a.track_id
                  JOIN release rel ON rel.id = ta.release_id
                  WHERE si.provider_key = 'Moss Arcade/Tin Weather/03 Second Track.ogg'",
                 [],
@@ -2492,9 +2430,8 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                 write.advance_catalog_revision();
                 // Force a fresh binding decision on COPY so same_audio runs now.
                 c.execute(
-                    "UPDATE assignment SET superseded_at_ms = 2, rev = ?2
-                     WHERE source_item_id = ?1 AND superseded_at_ms IS NULL",
-                    (copy, write.rev()),
+                    "DELETE FROM placement WHERE source_item_id = ?1",
+                    [copy],
                 )?;
                 c.execute(
                     "UPDATE source_item SET current_recording_id = NULL, rev = ?2 WHERE id = ?1",
@@ -2591,9 +2528,8 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                         (item, new_rev, write.rev()),
                     )?;
                     c.execute(
-                        "UPDATE assignment SET superseded_at_ms = 3, rev = ?2
-                         WHERE source_item_id = ?1 AND superseded_at_ms IS NULL",
-                        (item, write.rev()),
+                        "DELETE FROM placement WHERE source_item_id = ?1",
+                    [item],
                     )?;
                     let claims = vec![
                         ritornel_domain::extract::Claim {
@@ -2674,10 +2610,10 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
 }
 
 #[test]
-fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() {
+fn legacy_alias_spellings_survive_migration() {
     let scratch = crate::testing::Scratch::new();
     let v01 = scratch.path().join("v01-library.db");
-    let (decisions_before, aliases_before): (i64, Vec<(String, String, String)>) = {
+    let aliases_before: Vec<(String, String, String)> = {
         let mut connection = rusqlite::Connection::open(&v01).unwrap();
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
@@ -2687,9 +2623,6 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
             .execute_batch(include_str!(
                 "../../ritornel-migrate/tests/fixtures/library/0002.sql"
             ))
-            .unwrap();
-        let decisions: i64 = connection
-            .query_row("SELECT count(*) FROM identity_decision", [], |r| r.get(0))
             .unwrap();
         let aliases: Vec<(String, String, String)> = {
             let mut stmt = connection
@@ -2740,10 +2673,9 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
                 )
                 .is_err()
         );
-        (decisions, aliases)
+        aliases
     };
     let db = crate::testing::import(&v01);
-    assert!(decisions_before > 0);
     assert!(!aliases_before.is_empty());
 
     let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
@@ -2751,53 +2683,6 @@ fn migration_0006_preserves_decisions_and_enforces_alias_spellings_and_unbind() 
     let library =
         crate::LibraryStore::open(&db, crate::Id::from_bytes([0x01; 16]), clock, entropy).unwrap();
     assert_eq!(library.schema_version(), crate::LIBRARY_SCHEMA_VERSION);
-    let decisions_after: i64 = library
-        .read(|c| Ok(c.query_row("SELECT count(*) FROM identity_decision", [], |r| r.get(0))?))
-        .unwrap();
-    assert_eq!(decisions_after, decisions_before);
-    library
-        .write(
-            WriteRequest {
-                method: "test.checkConstraints",
-                command: None,
-                client: None,
-            },
-            |write| {
-                let c = write.connection();
-                // Immutability triggers on `identity_decision` survive the rebuild.
-                assert!(
-                    c.execute("UPDATE identity_decision SET rationale = 'x' WHERE id = 1", [])
-                        .is_err()
-                );
-                assert!(
-                    c.execute("DELETE FROM identity_decision WHERE id = 1", [])
-                        .is_err()
-                );
-                let item: i64 =
-                    c.query_row("SELECT id FROM source_item LIMIT 1", [], |r| r.get(0))?;
-                // Valid `unbind` decision succeeds.
-                c.execute(
-                    "INSERT INTO identity_decision
-                       (action, source_item_id, method, resolver_version, normalizer_version,
-                        score, evidence_json, needs_review, actor_kind, decided_at_ms, rev)
-                     VALUES ('unbind', ?1, 'scrobble_text', 1, 2, NULL, '{}', 0, 'resolver', 1, ?2)",
-                    (item, write.rev()),
-                )?;
-                // `unbind` with a non-null score fails the CHECK.
-                assert!(
-                    c.execute(
-                        "INSERT INTO identity_decision
-                           (action, source_item_id, method, resolver_version, normalizer_version,
-                            score, evidence_json, needs_review, actor_kind, decided_at_ms, rev)
-                         VALUES ('unbind', ?1, 'scrobble_text', 1, 2, 0.5, '{}', 0, 'resolver', 1, ?2)",
-                        (item, write.rev()),
-                    )
-                    .is_err()
-                );
-                Ok(String::new())
-            },
-        )
-        .unwrap();
 }
 
 #[test]
@@ -2886,10 +2771,10 @@ fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_foundi
     rig.scan();
     assert_eq!(
         rig.one(&format!(
-            "SELECT count(*) FROM assignment a
+            "SELECT count(*) FROM placement a
              JOIN source_item si ON si.id = a.source_item_id
-             JOIN track_appearance ta ON ta.id = a.appearance_id
-             WHERE a.superseded_at_ms IS NULL AND si.retired_at_ms IS NULL
+             JOIN track_appearance ta ON ta.id = a.track_id
+             WHERE si.retired_at_ms IS NULL
                AND ta.release_id = {orig_rel}"
         )),
         "1"
@@ -2968,8 +2853,8 @@ fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_foundi
     let active_rel: i64 = rig
         .one(&format!(
             "SELECT ta.release_id FROM source_item si
-             JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-             JOIN track_appearance ta ON ta.id = a.appearance_id
+             JOIN placement a ON a.source_item_id = si.id
+             JOIN track_appearance ta ON ta.id = a.track_id
              WHERE si.provider_key = '{F2}'"
         ))
         .parse()

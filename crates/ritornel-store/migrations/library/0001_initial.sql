@@ -167,32 +167,22 @@ BEGIN
   SELECT RAISE(ABORT, 'source_item_revision is immutable');
 END;
 
-CREATE TABLE assignment (
-  id                INTEGER PRIMARY KEY,
-  source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
-  recording_id      INTEGER NOT NULL REFERENCES recording(id),   -- with an appearance, that appearance's own recording; read through recording.canonical_id
-  appearance_id     INTEGER,                                     -- NULL when no appearance is known
-  decision_id       INTEGER NOT NULL REFERENCES identity_decision(id),
-  effective_from_ms INTEGER NOT NULL,
-  superseded_at_ms  INTEGER,                                     -- NULL marks the current row
-  superseded_by_id  INTEGER REFERENCES assignment(id),
-  rev               INTEGER NOT NULL,
-  FOREIGN KEY (appearance_id, recording_id) REFERENCES track_appearance (id, recording_id)
+CREATE TABLE placement (
+  source_item_id INTEGER PRIMARY KEY REFERENCES source_item(id),
+  recording_id   INTEGER NOT NULL REFERENCES recording(id),
+  track_id       INTEGER,
+  method         TEXT NOT NULL CHECK (method IN
+                   ('user', 'same_audio', 'identifier', 'tags_duration', 'new', 'scrobble_text')),
+  by_user        INTEGER NOT NULL DEFAULT 0 CHECK (by_user IN (0, 1)),
+  needs_review   INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
+  across_albums  INTEGER NOT NULL DEFAULT 0 CHECK (across_albums IN (0, 1)),
+  rev            INTEGER NOT NULL,
+  FOREIGN KEY (track_id, recording_id) REFERENCES track_appearance (id, recording_id)
 ) STRICT;
 
-CREATE UNIQUE INDEX assignment_current
-  ON assignment (source_item_id)
-  WHERE superseded_at_ms IS NULL;
+CREATE INDEX placement_recording ON placement (recording_id);
 
-CREATE INDEX assignment_current_appearance
-  ON assignment (appearance_id)
-  WHERE superseded_at_ms IS NULL;
-
-CREATE TRIGGER assignment_no_delete
-BEFORE DELETE ON assignment
-BEGIN
-  SELECT RAISE(ABORT, 'assignment is insert-only: rows are never deleted');
-END;
+CREATE INDEX placement_track ON placement (track_id) WHERE track_id IS NOT NULL;
 
 CREATE TABLE audio_asset (
   id                 INTEGER PRIMARY KEY,
@@ -647,7 +637,6 @@ CREATE TABLE artist_key (
   key_value           TEXT NOT NULL CHECK (length(key_value) > 0),
   artist_id           INTEGER NOT NULL REFERENCES artist(id),
   normalizer_version  INTEGER,                                             -- NULL for 'mbid'; the normaliser version that made key_value for 'name'
-  decision_id         INTEGER REFERENCES identity_decision(id),            -- set when an owner decision pinned this key
   rev                 INTEGER NOT NULL,
   UNIQUE (key_kind, key_value),
   CHECK ((key_kind = 'mbid') = (normalizer_version IS NULL))
@@ -908,38 +897,6 @@ BEFORE INSERT ON lookup_response
 WHEN EXISTS (SELECT 1 FROM lookup_response WHERE id = NEW.id)
 BEGIN
   SELECT RAISE(ABORT, 'lookup_response is immutable');
-END;
-
-CREATE TABLE identity_decision (
-  id                   INTEGER PRIMARY KEY,
-  action               TEXT NOT NULL CHECK (action IN ('bind', 'unbind', 'merge', 'unmerge')),
-  source_item_id       INTEGER REFERENCES source_item(id),   -- bind and unbind: the item decided
-  entity_kind          TEXT CHECK (entity_kind IN ('recording', 'artist', 'release', 'track_appearance')),   -- merge and unmerge: what was redirected
-  entity_id            INTEGER,                              -- the row whose redirect was set or cleared
-  target_entity_id     INTEGER,                              -- merge: where it now points
-  method               TEXT NOT NULL CHECK (method IN ('user', 'same_audio', 'identifier', 'tags_duration', 'new', 'scrobble_text')),   -- scrobble_text: a text-only item bound or unbound by its artist and title
-  resolver_version     INTEGER NOT NULL,
-  normalizer_version   INTEGER NOT NULL,
-  score                REAL CHECK (score BETWEEN 0 AND 1),   -- a distance; 0 for exact methods, NULL for a user or unbind decision
-  runner_up_gap        REAL,                                 -- NULL with no runner-up
-  penalty_vector_json  TEXT,
-  evidence_json        TEXT NOT NULL,                        -- claims used (by namespace or field and value, never by row ID), candidates with distances, contradictions
-  needs_review         INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
-  actor_kind           TEXT NOT NULL CHECK (actor_kind IN ('resolver', 'person', 'agent', 'server')),
-  actor_session_pid    BLOB CHECK (length(actor_session_pid) = 16),
-  rationale            TEXT,
-  decided_at_ms        INTEGER NOT NULL,
-  rev                  INTEGER NOT NULL,
-  CHECK ((action IN ('bind', 'unbind')) = (source_item_id IS NOT NULL)),
-  CHECK ((action IN ('bind', 'unbind')) = (entity_kind IS NULL AND entity_id IS NULL)),
-  CHECK ((action = 'merge') = (target_entity_id IS NOT NULL)),
-  CHECK (action <> 'unbind' OR score IS NULL)
-) STRICT;
-
-CREATE TRIGGER identity_decision_no_delete
-BEFORE DELETE ON identity_decision
-BEGIN
-  SELECT RAISE(ABORT, 'identity_decision is immutable');
 END;
 
 CREATE TABLE listener_rating (
@@ -1804,19 +1761,6 @@ CREATE INDEX track_appearance_release ON track_appearance (release_id);
 
 CREATE INDEX track_appearance_display_artist_credit ON track_appearance (display_artist_credit_id);
 
-CREATE TRIGGER assignment_no_rebind
-BEFORE UPDATE ON assignment
-WHEN NEW.source_item_id IS NOT OLD.source_item_id
-  OR NEW.recording_id IS NOT OLD.recording_id
-  OR NEW.appearance_id IS NOT OLD.appearance_id
-  OR NEW.decision_id IS NOT OLD.decision_id
-  OR NEW.effective_from_ms IS NOT OLD.effective_from_ms
-  OR (OLD.superseded_at_ms IS NOT NULL AND NEW.superseded_at_ms IS NOT OLD.superseded_at_ms)
-  OR (OLD.superseded_by_id IS NOT NULL AND NEW.superseded_by_id IS NOT OLD.superseded_by_id)
-BEGIN
-  SELECT RAISE(ABORT, 'assignment is insert-only: supersede the row, never update the binding');
-END;
-
 CREATE TRIGGER observation_listen_no_update
 BEFORE UPDATE ON observation_listen
 BEGIN
@@ -1857,12 +1801,6 @@ WHEN OLD.ended_at_ms IS NOT NULL
                AND NEW.last_observed_at_ms < OLD.last_observed_at_ms)))
 BEGIN
   SELECT RAISE(ABORT, 'a sync_object changes only by ending once or advancing last_observed_at_ms');
-END;
-
-CREATE TRIGGER identity_decision_no_update
-BEFORE UPDATE ON identity_decision
-BEGIN
-  SELECT RAISE(ABORT, 'identity_decision is immutable');
 END;
 
 CREATE TABLE source_item_facts (

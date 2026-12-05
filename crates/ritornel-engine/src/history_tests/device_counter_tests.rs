@@ -112,10 +112,10 @@ fn rig() -> Rig {
                     i64,
                     i64,
                 ) = connection.query_row(
-                    "SELECT a.appearance_id, ta.public_id,
+                    "SELECT a.track_id, ta.public_id,
                             coalesce(sr.successor_id, a.recording_id), si.current_revision_id
-                     FROM assignment a
-                     JOIN track_appearance ta ON ta.id = a.appearance_id
+                     FROM placement a
+                     JOIN track_appearance ta ON ta.id = a.track_id
                      LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
                      JOIN source_item si ON si.id = a.source_item_id
                      WHERE a.source_item_id = ?1",
@@ -564,14 +564,14 @@ impl Rig {
         self.library
             .write(request(), move |write| {
                 let db = write.connection();
-                let (src_inst, asset_id, decision_id): (i64, i64, i64) = db.query_row(
-                    "SELECT si.source_instance_id, sr.audio_asset_id, a.decision_id
+                let (src_inst, asset_id): (i64, i64) = db.query_row(
+                    "SELECT si.source_instance_id, sr.audio_asset_id
                      FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                     JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+                     JOIN placement a ON a.source_item_id = si.id
                      WHERE si.id = ?1",
                     [item],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 let pid = write.new_id()?;
                 db.execute(
@@ -594,11 +594,9 @@ impl Rig {
                     params![item_b, rev_b, write.rev()],
                 )?;
                 db.execute(
-                    "INSERT INTO assignment
-                       (source_item_id, recording_id, appearance_id, decision_id,
-                        effective_from_ms, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![item_b, recording_row, appearance, decision_id, T0, write.rev()],
+                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     VALUES (?1, ?2, ?3, 'new', ?4)",
+                    params![item_b, recording_row, appearance, write.rev()],
                 )?;
                 Ok(serde_json::to_string(&(item_b, rev_b))?)
             })
@@ -1404,8 +1402,8 @@ fn unhearting_one_appearance_does_not_clear_love_on_separate_removed_appearance_
         .write(request(), move |write| {
             let db = write.connection();
             let second_rec: i64 = db.query_row(
-                "SELECT recording_id FROM assignment
-                 WHERE source_item_id = ?1 AND superseded_at_ms IS NULL",
+                "SELECT recording_id FROM placement
+                 WHERE source_item_id = ?1",
                 [second_item],
                 |r| r.get(0),
             )?;

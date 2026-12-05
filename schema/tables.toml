@@ -272,13 +272,7 @@ layer = "decision"
 backup = true
 replica = false
 
-[library.identity_decision]
-role = "durable_immutable"
-layer = "decision"
-backup = true
-replica = false
-
-[library.assignment]
+[library.placement]
 role = "durable_mutable"
 layer = "decision"
 backup = true

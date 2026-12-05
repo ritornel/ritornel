@@ -979,7 +979,7 @@ fn a_file_is_removed_only_if_its_master_is_on_disk_at_that_moment() {
     // A library emptied by mistake empties no player.
     at.sql(
         "UPDATE source_item SET retired_at_ms = 5 WHERE id > 0;
-         UPDATE assignment SET superseded_at_ms = 5 WHERE superseded_at_ms IS NULL;",
+         DELETE FROM placement;",
     );
     assert_eq!(at.told(), [(Kind::Conflict, Reason::MasterGone); 4]);
 }

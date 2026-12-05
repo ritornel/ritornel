@@ -1,13 +1,10 @@
 //! `library.db`, from `v0.1` to `v0.2`.
 //!
 //! Before `v0.2`, the server changed `library.db` in place, a numbered
-//! migration at a time. `v0.2` starts over at one, `0001_initial`, whose
-//! schema is the one those migrations end at. A `v0.1` library's schema is
-//! held to the one the migrations its ledger names made. It is then copied
-//! to a scratch file and brought to the end of them there, by the same SQL
-//! that once ran in place ([`IN_PLACE`]). Its rows then go table for table,
-//! with their row IDs, into a new database that `0001_initial` made. The
-//! source is never written.
+//! migration at a time. The importer checks the source schema against its ledger,
+//! then brings a scratch copy through the frozen migrations ([`IN_PLACE`]).
+//! It copies the resulting rows into a fresh `0001_initial` database, folding
+//! current bindings into placements and discarding historical resolver decisions.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -525,11 +522,9 @@ fn bare(sql: &str) -> String {
     words
 }
 
-/// Copies every row of every table but the ledger from the attached `v01`,
-/// with its row ID, and names the tables. The new tables' triggers are set
-/// aside while it does, as they were not there when many of the rows were
-/// first written, and the tables FTS5 keeps for the search index are copied
-/// as they are.
+/// Imports the attached `v01` tables, folding current bindings into placements,
+/// preserving row IDs elsewhere, and naming the destination tables.
+/// Triggers are restored after copying rows, including the FTS5 shadow tables.
 fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
     let triggers: Vec<(String, String)> = transaction
         .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY rowid")?
@@ -549,6 +544,11 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         .collect::<Result<_, _>>()?;
     let mut copied = Vec::new();
     for (table, kind, without_rowid) in tables {
+        if table == "placement" {
+            copy_placements(transaction)?;
+            copied.push(table);
+            continue;
+        }
         let columns: Vec<String> = transaction
             .prepare("SELECT '\"' || name || '\"' FROM pragma_table_info(?1, 'main') ORDER BY cid")?
             .query_map([&table], |row| row.get(0))?
@@ -572,6 +572,54 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         transaction.execute_batch(sql)?;
     }
     Ok(copied)
+}
+
+fn copy_placements(tx: &Transaction<'_>) -> Result<(), Error> {
+    use ritornel_store::{SelectSpec, sql_row};
+
+    sql_row! {
+        struct LegacyBinding {
+            item: i64 = "a.source_item_id",
+            recording: i64 = "a.recording_id",
+            track: Option<i64> = "a.appearance_id",
+            method: String = "d.method",
+            by_user: bool = "d.actor_kind <> 'resolver'",
+            needs_review: bool = "d.needs_review",
+            evidence: String = "d.evidence_json",
+            rev: i64 = "a.rev",
+        }
+    }
+    let mut read = tx.prepare(&LegacyBinding::select_sql(
+        "FROM v01.assignment a JOIN v01.identity_decision d ON d.id = a.decision_id
+         WHERE a.superseded_at_ms IS NULL",
+    ))?;
+    let mut insert = tx.prepare(
+        "INSERT INTO main.placement
+           (source_item_id, recording_id, track_id, method, by_user, needs_review,
+            across_albums, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    for binding in read.query_map([], LegacyBinding::decode)? {
+        let b = binding?;
+        let evidence: serde_json::Value = serde_json::from_str(&b.evidence).map_err(|error| {
+            refused(format!(
+                "invalid match evidence for source item {}: {error}",
+                b.item
+            ))
+        })?;
+        let across_albums = evidence.get("across_albums").is_some_and(|v| !v.is_null());
+        insert.execute((
+            b.item,
+            b.recording,
+            b.track,
+            b.method,
+            b.by_user,
+            b.needs_review,
+            across_albums,
+            b.rev,
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

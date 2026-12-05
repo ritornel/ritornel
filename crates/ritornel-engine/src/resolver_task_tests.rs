@@ -240,11 +240,10 @@ fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<Strin
              FROM track_appearance ORDER BY id",
         ),
         (
-            "assignment",
-            "SELECT a.source_item_id, a.recording_id, coalesce(a.appearance_id, -1),
-                    d.method, d.needs_review
-             FROM assignment a JOIN identity_decision d ON d.id = a.decision_id
-             WHERE a.superseded_at_ms IS NULL
+            "placement",
+            "SELECT a.source_item_id, a.recording_id, coalesce(a.track_id, -1),
+                    a.method, a.needs_review
+             FROM placement a
              ORDER BY a.source_item_id",
         ),
         (
@@ -1634,15 +1633,24 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
 
     // Simulate post-0016 migration state: projected_catalog_revision = 0 and
     // legacy commands backfilled with `catalog_revision = rev <= library_meta.catalog_revision`.
-    let (decisions_before, assignments_before): (i64, i64) = rig
-        .library
-        .read(|c| {
-            Ok((
-                c.query_row("SELECT count(*) FROM identity_decision", [], |r| r.get(0))?,
-                c.query_row("SELECT count(*) FROM assignment", [], |r| r.get(0))?,
-            ))
-        })
-        .unwrap();
+    let placements = || {
+        rig.library
+            .read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT source_item_id, recording_id, coalesce(track_id, -1), method, by_user,
+                    needs_review, across_albums, rev FROM placement ORDER BY source_item_id",
+                )?;
+                type Placement = (i64, i64, i64, String, bool, bool, bool, i64);
+                Ok(stmt
+                    .query_map([], |row| Placement::try_from(row))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+    };
+    let before = placements();
+    assert!(!before.is_empty());
+    let history_rev = || rig.one("SELECT history_input_revision FROM library_meta");
+    let before_history = history_rev();
     rig.library
         .write(req("test.sim0016"), |w| {
             w.connection()
@@ -1660,17 +1668,9 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
     let wait = rig.library.catch_up_catalog_unbounded().unwrap();
     assert!(wait.projected);
 
-    let (decisions_after, assignments_after): (i64, i64) = rig
-        .library
-        .read(|c| {
-            Ok((
-                c.query_row("SELECT count(*) FROM identity_decision", [], |r| r.get(0))?,
-                c.query_row("SELECT count(*) FROM assignment", [], |r| r.get(0))?,
-            ))
-        })
-        .unwrap();
-    assert_eq!(decisions_after, decisions_before);
-    assert_eq!(assignments_after, assignments_before);
+    assert_eq!(wait.resolved.assignments, 0);
+    assert_eq!(placements(), before);
+    assert_eq!(history_rev(), before_history);
 
     // Both legacy catalog and non-catalog receipts replay cleanly after catch-up.
     let replayed_cat = rig

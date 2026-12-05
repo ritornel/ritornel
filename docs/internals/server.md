@@ -245,7 +245,7 @@ Migrations (`crates/ritornel-store/src/migrate.rs`) are append-only numbered SQL
 - A migration on `main` is never edited: startup refuses a database if any applied migration's checksum differs, or if the database's schema version is newer than the binary understands. Because shipped migration files are immutable, historical doc-path comments inside them stay frozen as written.
 - `server.db` starts from a single 14-table migration (`crates/ritornel-store/migrations/server/0001_initial.sql`), classified exhaustively in `schema/tables.toml` and verified by `scripts/check-schema.py`.
 - Before applying pending migrations to a non-empty database, the server takes a pre-migration snapshot (to `--backup-dir` if configured, otherwise `<data-dir>/backups/`).
-- Every table in `library.db` carries a `rev` column (verified by test in `schema_snapshot.rs`), except `schema_migration` and the rebuildable FTS5 `search_text` table.
+- Every table in `library.db` carries a `rev` column (verified by test in `schema_snapshot.rs`), except `schema_migration`, `placement` (stamped on its source item), and the rebuildable FTS5 `search_text` table.
 
 ## Commands, receipts, and revisions
 

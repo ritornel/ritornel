@@ -35,12 +35,6 @@ use crate::key::{RecordingKey, TrackKey};
 use crate::normalize::{core, fold_accents, normalize};
 use crate::resolve::{album_markers_of, markers_of, part_number};
 
-/// The matcher's version, recorded on each binding it makes.
-///
-/// 2: the album holds a binding back, artist and title also match
-/// loosely, and every track is judged again.
-pub const MATCHER_VERSION: i64 = 2;
-
 /// One appearance of a recording: on which record, and credited to whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Appearance {
@@ -113,16 +107,6 @@ pub enum Rule {
     /// With spacing, punctuation, a leading "The", accents and a featured
     /// artist passed over.
     Loose,
-}
-
-impl Rule {
-    /// The rule as a word.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Exact => "exact",
-            Self::Loose => "loose",
-        }
-    }
 }
 
 /// What the matcher makes of a scrobble.

@@ -7,15 +7,12 @@ use ritornel_domain::key::{
     ArtistIdKey, EntityKey, ImageKey, RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey,
     TrackKey,
 };
-use ritornel_domain::library::{
-    ArtistKeyKind, Evidence, Kind, Library, Ref, Resolution, Successor,
-};
+use ritornel_domain::library::{ArtistKeyKind, Kind, Library, Ref, Resolution, Successor};
 use ritornel_domain::normalize::normalize;
 use ritornel_domain::{EXTRACTOR_VERSION, NORMALIZER_VERSION};
 use ritornel_store::{
     AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection, InvalidationSet,
 };
-use serde::Serialize;
 
 use super::resident::{EntityMembers, FactsUpsert, Shown};
 use super::{Resolved, versions};
@@ -23,21 +20,6 @@ use crate::Error;
 
 pub(super) fn year(date: Option<&str>) -> Option<u32> {
     date?.get(..4)?.parse().ok()
-}
-
-#[derive(Serialize)]
-struct StoredEvidence<'a> {
-    #[serde(flatten)]
-    evidence: &'a Evidence,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    withheld: Option<StoredWithheld>,
-}
-
-#[derive(Serialize)]
-struct StoredWithheld {
-    cause: &'static str,
-    item: i64,
-    recording: Option<i64>,
 }
 
 fn same_ref<T: Copy + Eq>(wanted: Option<Ref<T>>, held: Option<T>) -> bool {
@@ -885,18 +867,6 @@ impl Plan {
                 continue;
             };
             let bound = recording(bound)?;
-            let withheld = decision
-                .evidence
-                .withheld
-                .as_ref()
-                .map(|w| {
-                    Ok::<_, Error>(StoredWithheld {
-                        cause: w.cause.as_str(),
-                        item: w.item.raw(),
-                        recording: w.recording.map(&recording).transpose()?,
-                    })
-                })
-                .transpose()?;
             let appearance_id = match out.appearance {
                 Some(Ref::Row(r)) => Some(r.raw()),
                 Some(Ref::New(at)) => Some(appearance_rows.get(at).copied().ok_or_else(missing)?),
@@ -909,19 +879,6 @@ impl Plan {
                 effective_recording_id,
                 appearance_id,
                 method: decision.method.as_str(),
-                resolver_version: self.resolver,
-                normalizer_version: NORMALIZER_VERSION,
-                score: Some(decision.score),
-                runner_up_gap: decision.runner_up_gap,
-                penalty_vector_json: decision
-                    .penalties
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                evidence_json: serde_json::to_string(&StoredEvidence {
-                    evidence: &decision.evidence,
-                    withheld,
-                })?,
                 needs_review: decision.needs_review,
                 across_albums: decision.evidence.across_albums.is_some(),
             });
@@ -1075,12 +1032,12 @@ impl Plan {
 /// Clears derived display columns on live catalog rows and `search_text`
 /// under the projection write authorizer (`rebuild_display`).
 fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error> {
-    let live_apps = "SELECT a.appearance_id FROM assignment a
+    let live_apps = "SELECT a.track_id FROM placement a
         JOIN source_item si ON si.id = a.source_item_id
         JOIN source_item_revision sr ON sr.id = si.current_revision_id
-        WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'
+        WHERE si.item_kind = 'file'
           AND si.retired_at_ms IS NULL AND sr.audio_asset_id IS NOT NULL
-          AND a.appearance_id IS NOT NULL";
+          AND a.track_id IS NOT NULL";
     let live_rels = format!(
         "SELECT ta.release_id FROM track_appearance ta
          WHERE ta.id IN ({live_apps}) AND ta.release_id IS NOT NULL
@@ -1108,10 +1065,10 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
         ),
         "UPDATE recording SET display_title = NULL, display_artist_credit_id = NULL, rev = ?1
          WHERE EXISTS (
-           SELECT 1 FROM assignment a JOIN source_item si ON si.id = a.source_item_id
+           SELECT 1 FROM placement a JOIN source_item si ON si.id = a.source_item_id
            JOIN source_item_revision sr ON sr.id = si.current_revision_id
            LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
-           WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'
+           WHERE si.item_kind = 'file'
              AND si.retired_at_ms IS NULL AND sr.audio_asset_id IS NOT NULL
              AND coalesce(s.successor_id, a.recording_id) = recording.id
          )"
