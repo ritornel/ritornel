@@ -179,9 +179,9 @@ impl Shown {
     /// How far it is scrolled.
     fn top(&self, cx: &gpui::App) -> f32 {
         match self {
-            Self::Album(album) => album.read(cx).top,
-            Self::Artist(artist) => artist.read(cx).top,
-            Self::History(history) => history.read(cx).top,
+            Self::Album(album) => album.read(cx).scroll.read(cx).top(),
+            Self::Artist(artist) => artist.read(cx).scroll.read(cx).top(),
+            Self::History(history) => history.read(cx).scroll.read(cx).top(),
             Self::Devices(devices) => devices.read(cx).top,
             _ => 0.,
         }
@@ -995,7 +995,7 @@ impl Shell {
         }
         let (artist, top, portrait) = {
             let page = page.read(cx);
-            (page.artist_id, page.top, page.portrait())
+            (page.artist_id, page.scroll.read(cx).top(), page.portrait())
         };
         let Some(portrait) = portrait.filter(|_| top < 8.) else {
             return false;
@@ -1097,7 +1097,7 @@ impl Shell {
             return None;
         }
         let page = album.read(cx);
-        let from = page.cover_bounds(self.width - upnext::rail(cx), TITLE_BAR);
+        let from = page.cover_bounds(self.width - upnext::rail(cx), TITLE_BAR, cx);
         if f32::from(from.origin.y + from.size.height) <= TITLE_BAR + 60. {
             return None;
         }
@@ -1327,11 +1327,11 @@ impl Shell {
             return;
         }
         let to = match &carry.target {
-            Target::Album(album) => Some(
-                album
-                    .read(cx)
-                    .cover_bounds(width - upnext::rail(cx), TITLE_BAR),
-            ),
+            Target::Album(album) => Some(album.read(cx).cover_bounds(
+                width - upnext::rail(cx),
+                TITLE_BAR,
+                cx,
+            )),
             Target::Wall(index) => self.wall.read(cx).art_bounds(*index),
             Target::Landing(landings, record) => landings.bounds(*record),
             Target::Portrait(artist) => artist

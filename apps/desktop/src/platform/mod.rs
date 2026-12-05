@@ -161,28 +161,8 @@ pub(crate) struct Feel {
     pub rubber_band: bool,
 }
 
-/// A scroll's phase, as AppKit gives a gesture's and its momentum's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScrollPhase {
-    None,
-    #[allow(dead_code, reason = "only a Mac's touchpad says it")]
-    MayBegin,
-    Began,
-    Changed,
-    Ended,
-    Cancelled,
-}
-
-/// What the system says of a scroll that GPUI's event leaves out.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ScrollDetails {
-    pub phase: ScrollPhase,
-    pub momentum: ScrollPhase,
-    /// Down the page is positive.
-    pub unaccelerated_dy: f32,
-    /// Seconds, by the system's steady clock.
-    pub timestamp: f64,
-}
+/// A scroll's phase and native scroll metadata GPUI leaves out.
+pub(crate) use ritornel_ui::elastic::{ScrollDetails, ScrollPhase};
 
 /// The accent colour the system names: its first reading, then each
 /// change, for as long as this is held. `None` is no accent, which leaves

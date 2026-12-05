@@ -59,6 +59,10 @@ max_ritornelctl_mib = 8
 baseline_loc = 41243
 shipped = true
 
+[crates."apps/desktop/crates/ritornel-ui"]
+baseline_loc = 0
+shipped = true
+
 [crates."apps/ritornelctl"]
 baseline_loc = 8152
 shipped = true

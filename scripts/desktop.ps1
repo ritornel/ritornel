@@ -127,16 +127,16 @@ switch ($Command) {
     'check' {
         # As scripts/desktop.sh check does. The quoted '--' reaches cargo
         # whatever PowerShell makes of a bare one.
-        cargo fmt --manifest-path "$app\Cargo.toml" --check
+        cargo fmt --manifest-path "$app\Cargo.toml" --all '--' --check
         Assert-Exit
-        cargo clippy --locked --manifest-path "$app\Cargo.toml" --all-targets '--' -D warnings
+        cargo clippy --locked --workspace --manifest-path "$app\Cargo.toml" --all-targets '--' -D warnings
         Assert-Exit
-        cargo clippy --locked --manifest-path "$app\Cargo.toml" --features dev-tools --all-targets '--' -D warnings
+        cargo clippy --locked --package ritornel-desktop-gpui --manifest-path "$app\Cargo.toml" --features dev-tools --all-targets '--' -D warnings
         Assert-Exit
         $prevRustdocFlags = $env:RUSTDOCFLAGS
         try {
             $env:RUSTDOCFLAGS = '-D rustdoc::broken_intra_doc_links'
-            cargo doc --locked --manifest-path "$app\Cargo.toml" --no-deps --document-private-items
+            cargo doc --locked --workspace --manifest-path "$app\Cargo.toml" --no-deps --document-private-items
             Assert-Exit
         } finally {
             $env:RUSTDOCFLAGS = $prevRustdocFlags
@@ -145,12 +145,12 @@ switch ($Command) {
         $prevTestServerBin = $env:RITORNEL_TEST_SERVER_BIN
         try {
             $env:RITORNEL_TEST_SERVER_BIN = Build-TestServer
-            cargo nextest run --locked --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile
+            cargo nextest run --locked --workspace --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile
             Assert-Exit
         } finally {
             $env:RITORNEL_TEST_SERVER_BIN = $prevTestServerBin
         }
-        cargo nextest run --locked --features dev-tools --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile -E 'test(capture::) | test(parse_args_gates_script)'
+        cargo nextest run --locked --package ritornel-desktop-gpui --features dev-tools --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile -E 'test(capture::) | test(parse_args_gates_script)'
         Assert-Exit
         $tree = cargo tree --locked --manifest-path "$app\Cargo.toml" --target x86_64-unknown-linux-gnu --edges normal --invert gpui-pre-linux --depth 0
         Assert-Exit

@@ -30,11 +30,15 @@ TREE_MARKER_RE = re.compile(r"\s*(?:\x1b\[[0-9;]*m)*\((?:\*|proc-macro)\)(?:\x1b
 TREE_PACKAGE_RE = re.compile(r"^([A-Za-z0-9_-]+) v(\S+)(?: \((.*)\))?$")
 
 
-def measure_crate(crate_dir: pathlib.Path, target_roots: set[str] | None = None) -> tuple[int, int]:
+def measure_crate(
+    crate_dir: pathlib.Path,
+    target_roots: set[str] | None = None,
+    exclude_dirs: set[str] | None = None,
+) -> tuple[int, int]:
     """Return (shipped code lines, non-test lint exemptions) for one crate directory."""
     loc = 0
     exemptions = gl.count_cargo_toml_allows(crate_dir / "Cargo.toml")
-    for scan in gl.shipped_rust_files(crate_dir, target_roots).values():
+    for scan in gl.shipped_rust_files(crate_dir, target_roots, exclude_dirs).values():
         loc += scan.loc
         exemptions += gl.count_lint_exemptions(scan.code_text)
     return loc, exemptions
@@ -200,8 +204,10 @@ def main() -> None:
     shipped_loc = 0
     total_exemptions = gl.count_cargo_toml_allows(root / "Cargo.toml")
 
+    crate_dirs = {os.path.realpath(root / c) for c in actual_crates}
     for c in actual_crates:
-        loc, exemptions = measure_crate(root / c, target_roots.get(os.path.realpath(root / c)))
+        crate_real = os.path.realpath(root / c)
+        loc, exemptions = measure_crate(root / c, target_roots.get(crate_real), crate_dirs)
         total_exemptions += exemptions
         entry = crate_budgets.get(c, {})
         baseline = int(entry.get("baseline_loc", 0))
@@ -307,7 +313,10 @@ def main() -> None:
         )
         desktop_deps = count_tree_packages(
             root,
-            ["--locked", "--manifest-path", "apps/desktop/Cargo.toml", "--edges", "normal", "--target", "all"],
+            [
+                "--locked", "--manifest-path", "apps/desktop/Cargo.toml",
+                "--workspace", "--edges", "normal", "--target", "all",
+            ],
             first_party,
         )
         dep_counts = {

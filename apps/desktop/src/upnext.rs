@@ -125,6 +125,11 @@ pub(crate) fn rail(cx: &gpui::App) -> f32 {
     cx.try_global::<Rail>().map_or(0., |rail| rail.0)
 }
 
+/// Right-edge inset that keeps overlay scrollbars clear of the docked card.
+pub(crate) fn scrollbar_inset(cx: &gpui::App) -> f32 {
+    if rail(cx) > 0. { WIDTH + RIGHT } else { 0. }
+}
+
 /// Cubic ease-out curve.
 pub(crate) fn cubic_out(t: f32) -> f32 {
     1. - (1. - t).powi(3)

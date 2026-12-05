@@ -85,27 +85,38 @@ def workspace_members(root: pathlib.Path, manifest_path: str | None = None) -> l
     ]
 
 
+def _manifest_members(root: pathlib.Path, manifest_path: pathlib.Path) -> set[str]:
+    """Resolve workspace members declared in `manifest_path` to repo-relative paths."""
+    base = manifest_path.parent
+    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    found: set[str] = set()
+    if "package" in manifest:
+        found.add(base.resolve().relative_to(root).as_posix())
+    for pattern in manifest.get("workspace", {}).get("members", []):
+        if any(ch in pattern for ch in "*?["):
+            for m in sorted(base.glob(pattern)):
+                if m.is_dir():
+                    found.add(m.resolve().relative_to(root).as_posix())
+        else:
+            found.add((base / pattern).resolve().relative_to(root).as_posix())
+    return found
+
+
 def discover_crates(root: pathlib.Path, use_cargo: bool = True) -> list[str]:
-    """Return sorted repo-relative crate paths across root workspace and apps/desktop."""
+    """Return sorted repo-relative crate paths across root and apps/desktop workspaces."""
     root = root.resolve()
     crates: set[str] = set()
+    desktop_manifest = root / "apps" / "desktop" / "Cargo.toml"
     if use_cargo:
         for member in workspace_members(root):
             crates.add(pathlib.Path(member.dir).relative_to(root).as_posix())
+        if desktop_manifest.exists():
+            for member in workspace_members(root, "apps/desktop/Cargo.toml"):
+                crates.add(pathlib.Path(member.dir).relative_to(root).as_posix())
     else:
-        manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-        for pattern in manifest.get("workspace", {}).get("members", []):
-            matches = sorted(root.glob(pattern))
-            if matches:
-                for m in matches:
-                    if m.is_dir():
-                        crates.add(m.resolve().relative_to(root).as_posix())
-            else:
-                crates.add(pattern)
-
-    desktop_manifest = root / "apps" / "desktop" / "Cargo.toml"
-    if desktop_manifest.exists():
-        crates.add("apps/desktop")
+        crates.update(_manifest_members(root, root / "Cargo.toml"))
+        if desktop_manifest.exists():
+            crates.update(_manifest_members(root, desktop_manifest))
     return sorted(crates)
 
 
@@ -616,29 +627,43 @@ def _is_target_root(rel: pathlib.Path) -> bool:
     )
 
 
-def _rust_files(crate_dir: pathlib.Path) -> list[pathlib.Path]:
-    """Crate-relative `.rs` paths, following symlinked folders, outside target/tests/benches/examples."""
+def _rust_files(
+    crate_dir: pathlib.Path, exclude_dirs: set[str] | None = None
+) -> list[pathlib.Path]:
+    """Crate-relative `.rs` paths, following symlinked folders, outside target/tests/benches/examples and nested workspace crates."""
     found: list[pathlib.Path] = []
     seen: set[str] = set()
+    excluded = exclude_dirs or set()
+    crate_real = os.path.realpath(crate_dir)
     for dirpath, dirnames, filenames in os.walk(crate_dir, followlinks=True):
         real = os.path.realpath(dirpath)
-        if real in seen:
+        if real in seen or (real != crate_real and real in excluded):
             dirnames[:] = []
             continue
         seen.add(real)
-        dirnames[:] = sorted(d for d in dirnames if d not in ("target", "tests", "benches", "examples"))
-        rel_dir = pathlib.Path(dirpath).relative_to(crate_dir)
+        cur = pathlib.Path(dirpath)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in ("target", "tests", "benches", "examples")
+            and os.path.realpath(cur / d) not in excluded
+        )
+        rel_dir = cur.relative_to(crate_dir)
         found.extend(rel_dir / f for f in sorted(filenames) if f.endswith(".rs"))
     return found
 
 
 def shipped_rust_files(
-    crate_dir: pathlib.Path, target_roots: set[str] | None = None
+    crate_dir: pathlib.Path,
+    target_roots: set[str] | None = None,
+    exclude_dirs: set[str] | None = None,
 ) -> dict[pathlib.Path, RustScan]:
     """Scan a crate's Rust files and return those that ship, keyed by crate-relative path.
 
     `target_roots` holds the real paths of the crate's Cargo target sources
     (from `cargo metadata`); without it, the default layout's roots are used.
+    `exclude_dirs` holds real directory paths of other workspace crates so
+    nested workspace members are scanned only under their own crate entry.
     A file is left out when `is_excluded_test_file` says so (unless it is a
     target source), or when it is
     reached only through `#[cfg(test)] mod x;` declarations: `x.rs`,
@@ -648,7 +673,7 @@ def shipped_rust_files(
     reached through a symlink counts once.
     """
     scans: dict[pathlib.Path, RustScan] = {}
-    for rel in _rust_files(crate_dir):
+    for rel in _rust_files(crate_dir, exclude_dirs):
         scans[rel] = scan_rust((crate_dir / rel).read_text(encoding="utf-8").splitlines())
     real = {rel: os.path.realpath(crate_dir / rel) for rel in scans}
     if target_roots is None:

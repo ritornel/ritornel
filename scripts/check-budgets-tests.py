@@ -592,4 +592,81 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
         f"the Markdown summary must report both shipped-code-line deltas, got:\n{md}",
     )
 
+    # Nested workspace members under apps/desktop are discovered once and never
+    # double-counted inside apps/desktop's own LOC scan.
+    write(
+        root / "apps/desktop/Cargo.toml",
+        '[package]\nname = "desktop"\nversion = "0.1.0"\n'
+        '[workspace]\nmembers = [".", "crates/ui"]\n',
+    )
+    write(root / "apps/desktop/src/main.rs", "fn main() {}\n")
+    write(
+        root / "apps/desktop/crates/ui/Cargo.toml",
+        '[package]\nname = "ui"\nversion = "0.1.0"\n',
+    )
+    write(
+        root / "apps/desktop/crates/ui/src/lib.rs",
+        "pub fn one() {}\npub fn two() {}\n",
+    )
+    discovered = gl.discover_crates(root, use_cargo=False)
+    check(
+        discovered == ["apps/desktop", "apps/desktop/crates/ui", "crates/alpha"],
+        f"discover_crates must include nested desktop workspace members once, got {discovered}",
+    )
+    crate_dirs = {os.path.realpath(root / c) for c in discovered}
+    desktop_loc, _ = cb.measure_crate(root / "apps/desktop", exclude_dirs=crate_dirs)
+    ui_loc, _ = cb.measure_crate(root / "apps/desktop/crates/ui", exclude_dirs=crate_dirs)
+    check(
+        desktop_loc == 1 and ui_loc == 2,
+        f"nested desktop crate must not be double-counted: desktop={desktop_loc}, ui={ui_loc}",
+    )
+    write(
+        root / "budgets.toml",
+        base_budgets(max_shipped=7, cutover_max=7)
+        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
+        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
+    )
+    expect(True, "when nested desktop workspace member is registered and counted once (4+1+2=7)")
+    write(
+        root / "budgets.toml",
+        base_budgets(max_shipped=6, cutover_max=6)
+        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
+        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
+    )
+    expect(False, "when nested desktop workspace member pushes total shipped LOC over cap (7>6)")
+
+    # A stray Cargo.toml inside a non-member subdirectory must NOT hide .rs
+    # files or lint exemptions from the owning crate's budget scan.
+    write(root / "crates/alpha/src/sub/Cargo.toml", '[package]\nname = "decoy"\n')
+    write(
+        root / "crates/alpha/src/sub/extra.rs",
+        "#[allow(dead_code)]\npub fn hidden() {}\n",
+    )
+    alpha_loc, alpha_ex = cb.measure_crate(root / "crates/alpha", exclude_dirs=crate_dirs)
+    check(
+        alpha_loc == 6 and alpha_ex == 1,
+        f"stray Cargo.toml must not hide code or exemptions: loc={alpha_loc}, ex={alpha_ex}",
+    )
+    write(
+        root / "budgets.toml",
+        base_budgets(max_shipped=8, cutover_max=8, max_exemptions=1)
+        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
+        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
+    )
+    expect(False, "when stray Cargo.toml subdirectory pushes total shipped LOC over cap (9>8)")
+    write(
+        root / "budgets.toml",
+        base_budgets(max_shipped=9, cutover_max=9, max_exemptions=0)
+        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
+        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
+    )
+    expect(False, "when stray Cargo.toml subdirectory pushes lint exemptions over cap (1>0)")
+    write(
+        root / "budgets.toml",
+        base_budgets(max_shipped=9, cutover_max=9, max_exemptions=1)
+        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
+        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
+    )
+    expect(True, "when stray Cargo.toml subdirectory is accounted for in LOC and exemptions")
+
 sys.exit(1 if failed else 0)

@@ -22,13 +22,14 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, Entity, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement,
-    IntoElement, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point, Render, Rgba,
-    ScrollEvent, StatefulInteractiveElement, Styled, StyledText, Subscription, Task, Window,
+    AppContext, ClickEvent, Context, Entity, FontStyle, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point,
+    Render, Rgba, StatefulInteractiveElement, Styled, StyledText, Subscription, Task, Window,
     canvas, div, point, px,
 };
 use ritornel_contract::methods::{HistoryOnThisDay, HistoryStreamCall};
 use ritornel_contract::{Event, HistoryStream, LibraryChange, NoParams, OnThisDayParams, Phrase};
+use ritornel_ui::{ScrollState, ScrollView};
 
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, no_library};
@@ -117,13 +118,10 @@ pub(crate) struct HistoryPage {
     fades: HashMap<i32, Fades>,
     /// Where the picture stands in the window, for the pointer.
     origin: Rc<Cell<Point<Pixels>>>,
-    pub top: f32,
-    elastic: crate::elastic::Elastic,
-    /// How tall the page was when last drawn.
-    height: Rc<Cell<f32>>,
+    pub(crate) scroll: Entity<ScrollState>,
     /// The link, for what the server is preparing before there is a session.
     link: Entity<Link>,
-    _link: Subscription,
+    _subs: [Subscription; 2],
 }
 
 /// What a picture was drawn for: the same again draws nothing new.
@@ -172,6 +170,8 @@ impl HistoryPage {
                 _ => {}
             },
         );
+        let scroll = cx.new(|_| ScrollState::new());
+        let scrolled = cx.observe(&scroll, |_, _, cx| cx.notify());
         let mut page = Self {
             net: link.read(cx).net(),
             read: None,
@@ -186,11 +186,9 @@ impl HistoryPage {
             held: None,
             fades: HashMap::new(),
             origin: Rc::new(Cell::new(Point::default())),
-            top: 0.,
-            elastic: crate::elastic::Elastic::default(),
-            height: Rc::new(Cell::new(0.)),
+            scroll,
             link: link.clone(),
-            _link: followed,
+            _subs: [followed, scrolled],
         };
         page.load(cx);
         page
@@ -259,21 +257,6 @@ impl HistoryPage {
     /// with no session to read it through.
     pub(crate) fn ready(&self) -> bool {
         self.read.is_some() || self.problem.is_some() || self.unheld || self.net.is_none()
-    }
-
-    /// Scrolls the page by `dy` at once, as a script's jump does.
-    #[cfg(feature = "dev-tools")]
-    pub(crate) fn jump(&mut self, dy: f32, viewport: f32) {
-        let max = (self.height.get() - viewport).max(0.);
-        self.top = (self.top + dy).clamp(0., max);
-    }
-
-    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (_, viewport) = viewport_of(window);
-        let max = (self.height.get() - viewport).max(0.);
-        self.elastic
-            .scroll(&mut self.top, crate::elastic::Wheel::of(event), max);
-        cx.notify();
     }
 
     /// Where the pointer is over the picture: a month, and the layer it is on.
@@ -755,10 +738,10 @@ impl Render for HistoryPage {
         let width = window_width - crate::upnext::rail(cx);
         let gutter = gutter(width);
         let content = width - 2. * gutter;
-        let max = (self.height.get() - viewport).max(0.);
-        self.top = self.top.clamp(0., max);
-        let mut animating = self.elastic.step(Instant::now());
-        let top = self.top + self.elastic.shown();
+        let frame = self
+            .scroll
+            .update(cx, |scroll, cx| scroll.frame(viewport, window, cx));
+        let mut animating = frame.animating;
 
         let years = self
             .read
@@ -881,46 +864,23 @@ impl Render for HistoryPage {
             body = body.child(div().mt(px(16.)).px(px(gutter)).child(cols));
         }
 
-        // The page measures itself: from a mark at its head to one at its foot.
-        let height = Rc::clone(&self.height);
-        let head = Rc::new(Cell::new(0f32));
-        let start = Rc::clone(&head);
-        let page = div()
-            .absolute()
-            .left_0()
-            .top(px(-top))
-            .w(px(width))
-            .flex()
-            .flex_col()
-            .child(
-                canvas(
-                    move |bounds, _, _| start.set(f32::from(bounds.origin.y)),
-                    |_, (), _, _| {},
-                )
-                .h(px(0.))
-                .w_full(),
-            )
-            .child(div().h(px(20.)).flex_none())
-            .child(body)
-            .child(div().h(px(48.)).flex_none())
-            .child(
-                canvas(
-                    move |bounds, _, _| height.set(f32::from(bounds.origin.y) - head.get()),
-                    |_, (), _, _| {},
-                )
-                .h(px(0.))
-                .w_full(),
-            );
         if animating {
             window.request_animation_frame();
         }
-        div()
-            .id("history")
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .on_scroll(cx.listener(Self::on_scroll))
-            .child(page)
+        ScrollView::new(
+            "history",
+            self.scroll.clone(),
+            width,
+            theme::scrollbar(),
+            div()
+                .flex()
+                .flex_col()
+                .child(div().h(px(20.)).flex_none())
+                .child(body)
+                .child(div().h(px(48.)).flex_none()),
+        )
+        .wheel_reader(crate::elastic::wheel)
+        .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
     }
 }
 
