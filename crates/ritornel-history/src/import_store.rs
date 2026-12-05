@@ -6,14 +6,17 @@
 //! docs/internals/identity.md.
 //!
 //! A service's plays are observations of the account's own history
-//! endpoint, each with an `observation_import` detail and the record
-//! verbatim as its payload. What a play was of is a `scrobble_subject`
+//! endpoint of kind `import`, each with what the service said of it as its
+//! record and the reply it came in kept apart, packed. What a play was of is a `scrobble_subject`
 //! source item of the account's source instance, one for each distinct
 //! artist, album and title, which binds to a recording only on a confident
 //! match ([`ritornel_domain::scrobble`]) and otherwise stays unbound. A love
 //! is a `listener_rating` row naming such an item, with no album.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use ritornel_contract::SpotifyStream;
 
 use ritornel_domain::scrobble::{Appearance, Catalog, Recording, Scrobbled, Verdict};
 use ritornel_domain::{ObservationKey, RecordingKey, TrackKey};
@@ -21,10 +24,12 @@ use ritornel_source::{Batch, Love, LovesStored, Stored};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
-use crate::history_store::{INGEST_METHOD, rebind, rederive};
+use crate::history_store::{INGEST_METHOD, SHIFTED_READ, rebind, record_of, rederive_new};
 use crate::history_streams::IN_FORCE;
 use crate::library_store::Write;
 use crate::{Client, Error, Id, WriteRequest};
+use ritornel_store::HistorySnapshotToken;
+use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord, pack_raw};
 
 /// The services an account can be at.
 pub const SERVICES: &[&str] = &["lastfm"];
@@ -482,9 +487,8 @@ fn gone(connection: &Connection, endpoint: i64, batch: &Batch) -> Result<u64, Er
         .map(|record| record.source_key.as_slice())
         .collect();
     let mut statement = connection.prepare_cached(
-        "SELECT o.source_key FROM observation_import i
-         JOIN history_observation o ON o.id = i.observation_id
-         WHERE o.endpoint_id = ?1 AND i.played_at_utc_ms >= ?2 AND i.played_at_utc_ms < ?3",
+        "SELECT source_key FROM history_observation
+         WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms >= ?2 AND played_at_ms < ?3",
     )?;
     let held: Vec<Vec<u8>> = statement
         .query_map((endpoint, batch.span.from_ms, batch.span.to_ms), |row| {
@@ -497,6 +501,29 @@ fn gone(connection: &Connection, endpoint: i64, batch: &Batch) -> Result<u64, Er
         .count() as u64)
 }
 
+/// The newest of `corrections` that targets `observation`.
+fn set_aside_by(
+    connection: &Connection,
+    observation: i64,
+    corrections: &BTreeSet<i64>,
+) -> Result<Option<i64>, Error> {
+    if corrections.is_empty() {
+        return Ok(None);
+    }
+    let mut targeting = connection.prepare_cached(
+        "SELECT adjustment_id FROM history_adjustment_target WHERE target_observation_id = ?1",
+    )?;
+    let by = targeting.query_map([observation], |row| row.get::<_, i64>(0))?;
+    let mut newest = None;
+    for by in by {
+        let by = by?;
+        if corrections.contains(&by) {
+            newest = newest.max(Some(by));
+        }
+    }
+    Ok(newest)
+}
+
 /// What [`relisted`] finds.
 #[derive(Debug, Default)]
 struct Relisted {
@@ -506,6 +533,10 @@ struct Relisted {
     /// them, which [`gone`] counts.
     replaced: u64,
 }
+
+/// The imports of an endpoint in a span.
+pub(crate) const IMPORTS_IN: &str = "SELECT id, source_key, record FROM history_observation
+    WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms >= ?2 AND played_at_ms < ?3";
 
 /// The batch's records that are scrobbles the library holds already under
 /// another key, because the source changed what one names after it was
@@ -535,36 +566,28 @@ fn relisted(
         album: Option<String>,
         set_aside_by: Option<i64>,
     }
-    let mut statement = connection.prepare_cached(
-        "SELECT o.id, o.source_key, i.played_at_utc_ms, i.artist, i.title, i.album,
-                (SELECT max(c.observation_id) FROM correction_target t
-                 JOIN observation_correction c ON c.observation_id = t.correction_id
-                 JOIN history_observation co ON co.id = c.observation_id
-                 WHERE t.target_observation_id = o.id AND c.verb = 'exclude'
-                   AND json_extract(co.payload_json, '$.reason') = ?4)
-         FROM observation_import i
-         JOIN history_observation o ON o.id = i.observation_id
-         WHERE o.endpoint_id = ?1 AND i.played_at_utc_ms >= ?2 AND i.played_at_utc_ms < ?3
-         ORDER BY o.id",
-    )?;
-    let mut rows = statement.query(rusqlite::params![
-        endpoint,
-        batch.span.from_ms,
-        batch.span.to_ms,
-        SHIFTED_READ
-    ])?;
+    let shifted = crate::history_store::excluded_for(connection, SHIFTED_READ)?;
+    let mut statement = connection.prepare_cached(IMPORTS_IN)?;
+    let mut rows = statement.query((endpoint, batch.span.from_ms, batch.span.to_ms))?;
     let mut unlisted = Vec::new();
     while let Some(row) = rows.next()? {
         let (observation, key): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
         if !keys.contains(key.as_slice()) && !set_aside.contains(&observation) {
-            unlisted.push(Unlisted {
-                named: (row.get(2)?, row.get(3)?, row.get(4)?),
-                album: row.get(5)?,
-                set_aside_by: row.get(6)?,
-            });
+            let record: ScrobbleRecord = record_of(row, 2)?;
+            unlisted.push((
+                observation,
+                Unlisted {
+                    named: (record.played_at_ms, record.artist, record.title),
+                    album: record.album,
+                    set_aside_by: set_aside_by(connection, observation, &shifted)?,
+                },
+            ));
         }
     }
     drop(rows);
+    // Oldest stored first, so that one album is taken before another.
+    unlisted.sort_unstable_by_key(|(observation, _)| *observation);
+    let unlisted: Vec<Unlisted> = unlisted.into_iter().map(|(_, import)| import).collect();
     if unlisted.is_empty() {
         return Ok(Relisted::default());
     }
@@ -616,10 +639,6 @@ pub const DUPLICATE_NOTE: &str = "set aside by a full sync: the source lists as 
      scrobbles in this second as its first read stored, with fewer of this one, as a read \
      whose pages shifted leaves";
 
-/// What such a correction is marked with in its payload, as its `reason`:
-/// how a later full sync knows it for its own, whatever its note says.
-const SHIFTED_READ: &str = "shifted_read";
-
 /// What a revocation of such a correction says, when the source lists the
 /// import again.
 const LISTED_AGAIN_NOTE: &str = "the source lists this scrobble again";
@@ -651,7 +670,12 @@ struct Recheck {
 /// set aside is offered to no stream. One set aside before, even if that was revoked since, is
 /// not set aside again. An import set aside so whose key the source lists
 /// again has its correction revoked, if it stands.
-fn recheck(connection: &Connection, endpoint: i64, batch: &Batch) -> Result<Recheck, Error> {
+fn recheck(
+    connection: &Connection,
+    _whole: &HistorySnapshotToken,
+    endpoint: i64,
+    batch: &Batch,
+) -> Result<Recheck, Error> {
     type Track = (String, Option<String>, String);
     let keys: HashSet<&[u8]> = batch
         .records
@@ -682,54 +706,49 @@ fn recheck(connection: &Connection, endpoint: i64, batch: &Batch) -> Result<Rech
         takeable: bool,
         set_aside_by: Option<i64>,
     }
+    let shifted = crate::history_store::excluded_for(connection, SHIFTED_READ)?;
     let mut statement = connection.prepare_cached(
-        "SELECT o.id, o.rev, o.source_key, i.played_at_utc_ms, i.artist, i.album, i.title,
+        "SELECT o.id, o.rev, o.source_key, o.record,
                 EXISTS (SELECT 1 FROM play_event_observation peo
                         JOIN play_event pe ON pe.id = peo.play_event_id
                         WHERE peo.observation_id = o.id AND pe.excluded = 1
                           AND NOT EXISTS (
                             SELECT 1 FROM play_event_observation primary_of
-                            JOIN observation_import_stream s
-                              ON s.observation_id = primary_of.observation_id
+                            JOIN history_observation p
+                              ON p.id = primary_of.observation_id AND p.kind = 'stream_import'
                             WHERE primary_of.play_event_id = pe.id
                               AND primary_of.role = 'primary')),
-                NOT EXISTS (SELECT 1 FROM correction_target t
-                            JOIN observation_correction c ON c.observation_id = t.correction_id
+                NOT EXISTS (SELECT 1 FROM history_adjustment_target t
+                            JOIN history_adjustment c ON c.observation_id = t.adjustment_id
                             WHERE t.target_observation_id = o.id AND c.verb = 'exclude')
                 AND NOT EXISTS (SELECT 1 FROM play_event_observation mine
                                 JOIN play_event_observation other
                                   ON other.play_event_id = mine.play_event_id
-                                JOIN observation_listen l ON l.observation_id = other.observation_id
-                                WHERE mine.observation_id = o.id),
-                (SELECT max(c.observation_id) FROM correction_target t
-                 JOIN observation_correction c ON c.observation_id = t.correction_id
-                 JOIN history_observation co ON co.id = c.observation_id
-                 WHERE t.target_observation_id = o.id AND c.verb = 'exclude'
-                   AND json_extract(co.payload_json, '$.reason') = ?4)
-         FROM observation_import i
-         JOIN history_observation o ON o.id = i.observation_id
-         WHERE o.endpoint_id = ?1 AND i.played_at_utc_ms >= ?2 AND i.played_at_utc_ms < ?3
+                                JOIN history_observation l
+                                  ON l.id = other.observation_id AND l.kind = 'listen'
+                                WHERE mine.observation_id = o.id)
+         FROM history_observation o
+         WHERE o.kind = 'import' AND o.endpoint_id = ?1
+           AND o.played_at_ms >= ?2 AND o.played_at_ms < ?3
          ORDER BY o.id",
     )?;
-    let mut rows = statement.query(rusqlite::params![
-        endpoint,
-        batch.span.from_ms,
-        batch.span.to_ms,
-        SHIFTED_READ
-    ])?;
+    let mut rows = statement.query((endpoint, batch.span.from_ms, batch.span.to_ms))?;
     let mut held: BTreeMap<i64, Vec<Held>> = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let key: Vec<u8> = row.get(2)?;
-        held.entry(row.get(3)?).or_default().push(Held {
-            observation: row.get(0)?,
+        let record: ScrobbleRecord = record_of(row, 3)?;
+        let observation = row.get(0)?;
+        held.entry(record.played_at_ms).or_default().push(Held {
+            observation,
             rev: row.get(1)?,
             listed: keys.contains(key.as_slice()),
-            track: (row.get(4)?, row.get(5)?, row.get(6)?),
-            excluded: row.get(7)?,
-            takeable: row.get(8)?,
-            set_aside_by: row.get(9)?,
+            track: (record.artist, record.album, record.title),
+            excluded: row.get(4)?,
+            takeable: row.get(5)?,
+            set_aside_by: set_aside_by(connection, observation, &shifted)?,
         });
     }
+    drop(rows);
     // Which corrections stand, as derivation has it: a revocation that is
     // itself revoked lets its target stand again.
     let active = ritornel_domain::history::active_corrections(&crate::history_store::corrections(
@@ -821,12 +840,23 @@ pub(crate) fn ingest_imports(
                 track.title.clone(),
             ));
         }
+        // What the service said goes in the record, and the reply it came
+        // in beside it, as it was.
+        let said = ScrobbleRecord {
+            played_at_ms: record.played_at_ms,
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            title: track.title.clone(),
+            artist_mbid: record.ids.artist_mbid.clone(),
+            album_mbid: record.ids.album_mbid.clone(),
+            track_mbid: record.ids.track_mbid.clone(),
+        };
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
                    (endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
-                    received_at_utc_ms, zone_basis, payload_json, rev)
-                 VALUES (?1, ?2, 'import', ?3, ?4, ?5, ?5, 'none', ?6, ?7)",
+                    received_at_utc_ms, zone_basis, played_at_ms, record_version, record, rev)
+                 VALUES (?1, ?2, 'import', ?3, ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?9)",
             )?
             .execute(rusqlite::params![
                 rows.endpoint,
@@ -834,28 +864,22 @@ pub(crate) fn ingest_imports(
                 item,
                 rows.listener,
                 write.now_ms(),
-                record.payload_json,
+                record.played_at_ms,
+                RECORD_VERSION,
+                serde_json::to_string(&said)?,
                 write.rev(),
             ])?;
         let observation = connection.last_insert_rowid();
         connection
             .prepare_cached(
-                "INSERT INTO observation_import
-                   (observation_id, played_at_utc_ms, artist, album, title, artist_mbid,
-                    album_mbid, track_mbid, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO history_observation_raw (observation_id, raw_zstd, rev)
+                 VALUES (?1, ?2, ?3)",
             )?
-            .execute(rusqlite::params![
+            .execute((
                 observation,
-                record.played_at_ms,
-                track.artist,
-                track.album,
-                track.title,
-                record.ids.artist_mbid,
-                record.ids.album_mbid,
-                record.ids.track_mbid,
+                pack_raw(record.payload_json.as_bytes())?,
                 write.rev(),
-            ])?;
+            ))?;
         observations.insert(observation);
     }
     if observations.is_empty() {
@@ -864,7 +888,7 @@ pub(crate) fn ingest_imports(
     if !new_items.is_empty() {
         match_items(write, &catalog(connection)?, &new_items)?;
     }
-    rederive(write, &observations, rule)?;
+    rederive_new(write, &observations, rule)?;
     connection
         .prepare_cached(
             "INSERT INTO history_cursor (endpoint_id, cursor_json, updated_at_ms, rev)
@@ -1134,7 +1158,7 @@ impl crate::History<'_> {
         // set aside or lift, writes nothing and takes no library revision.
         let (new, gone, rechecked) = {
             let batch = batch.clone();
-            self.read(move |connection| {
+            self.read_snapshot(move |connection| {
                 let rows = rows_of(connection, account)?;
                 let held = stored_keys(
                     connection,
@@ -1142,7 +1166,8 @@ impl crate::History<'_> {
                     batch.records.iter().map(|record| &record.source_key),
                 )?;
                 let found = if full {
-                    recheck(connection, rows.endpoint, &batch)?
+                    let whole = HistorySnapshotToken::take(connection)?;
+                    recheck(connection, &whole, rows.endpoint, &batch)?
                 } else {
                     Recheck::default()
                 };
@@ -1183,8 +1208,9 @@ impl crate::History<'_> {
                 // Before the new records go in: what the library held is
                 // what is compared.
                 let found = if full {
+                    let whole = HistorySnapshotToken::take(write.connection())?;
                     let endpoint = rows_of(write.connection(), account)?.endpoint;
-                    recheck(write.connection(), endpoint, &batch)?
+                    recheck(write.connection(), &whole, endpoint, &batch)?
                 } else {
                     Recheck::default()
                 };
@@ -1247,26 +1273,19 @@ impl crate::History<'_> {
                 .entry((love.artist.clone(), love.title.clone()))
                 .or_insert(love.loved_at_ms);
         }
-        let loved_now = self.read(move |connection| loved_now(connection, account))?;
-        let new: Vec<((String, String), i64)> = wanted
-            .iter()
-            .filter(|(key, _)| !loved_now.contains_key(*key))
-            .map(|(key, at)| (key.clone(), *at))
-            .collect();
-        let cleared: Vec<i64> = loved_now
-            .iter()
-            .filter(|(key, _)| !wanted.contains_key(*key))
-            .map(|(_, item)| *item)
-            .collect();
-        let stored = LovesStored {
-            loved: wanted.len() as u64,
-            new: new.len() as u64,
-            cleared: cleared.len() as u64,
-        };
+        // Read first: loves that agree write nothing and take no revision.
+        // What changes is worked out again inside the write, from what is
+        // loved as it begins, so that a concurrent replacement is not undone.
+        let loved = self.read(move |connection| loved_now(connection, account))?;
+        let (new, cleared) = love_changes(&loved, &wanted);
         if new.is_empty() && cleared.is_empty() {
-            return Ok(stored);
+            return Ok(LovesStored {
+                loved: wanted.len() as u64,
+                new: 0,
+                cleared: 0,
+            });
         }
-        self.write_guarded(
+        let written = self.write_guarded(
             WriteRequest {
                 method: LOVES_METHOD,
                 command: None,
@@ -1277,6 +1296,12 @@ impl crate::History<'_> {
                 write.mark_non_catalog();
                 let connection = write.connection();
                 let rows = rows_of(connection, account)?;
+                let (new, cleared) = love_changes(&loved_now(connection, account)?, &wanted);
+                let stored = LovesStored {
+                    loved: wanted.len() as u64,
+                    new: new.len() as u64,
+                    cleared: cleared.len() as u64,
+                };
                 let mut made = Vec::new();
                 let love = |item: i64, cleared: bool, at: i64| -> Result<(), Error> {
                     connection
@@ -1302,10 +1327,19 @@ impl crate::History<'_> {
                 if !made.is_empty() {
                     match_items(write, &catalog(connection)?, &made)?;
                 }
-                Ok(String::new())
+                Ok(serde_json::to_string(&(
+                    stored.loved,
+                    stored.new,
+                    stored.cleared,
+                ))?)
             },
         )?;
-        Ok(stored)
+        let (loved, new, cleared) = serde_json::from_str(&written.result_json)?;
+        Ok(LovesStored {
+            loved,
+            new,
+            cleared,
+        })
     }
 
     /// Judges again every track another service named, bound or not, but
@@ -1416,6 +1450,28 @@ pub const LOVED_NOW: &str = "SELECT si.id, si.provider_key, lr.cleared FROM list
 
 /// The account's love items that are loved now, by artist and title: for
 /// each item, its newest love row is the account's answer.
+/// Loves by artist and title: when each was loved, or the item it is.
+type Loves<T> = Vec<((String, String), T)>;
+
+/// The loves `wanted` adds to those `loved` now, and the loved items it
+/// clears.
+fn love_changes(
+    loved: &HashMap<(String, String), i64>,
+    wanted: &BTreeMap<(String, String), i64>,
+) -> (Loves<i64>, Vec<i64>) {
+    let new = wanted
+        .iter()
+        .filter(|(key, _)| !loved.contains_key(*key))
+        .map(|(key, at)| (key.clone(), *at))
+        .collect();
+    let cleared = loved
+        .iter()
+        .filter(|(key, _)| !wanted.contains_key(*key))
+        .map(|(_, item)| *item)
+        .collect();
+    (new, cleared)
+}
+
 fn loved_now(
     connection: &Connection,
     account: Id,
@@ -1484,45 +1540,58 @@ fn judged_subjects(
 /// in force, and what it is bound to now. Of two streams that ended at the
 /// same moment the names decide, so which archive came first never does.
 fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bound>)>, Error> {
+    type Rank = (Reverse<i64>, String, String, String, Vec<u8>);
+    let mut newest: BTreeMap<i64, (Rank, Option<String>)> = BTreeMap::new();
     let mut statement = connection.prepare(&format!(
-        "WITH newest AS (
-           SELECT o.id AS observation, o.source_item_id AS item,
-                  row_number() OVER (
-                    PARTITION BY o.source_item_id
-                    ORDER BY s.ended_at_utc_ms DESC, i.title, i.artist, coalesce(i.album, ''),
-                             o.source_key) AS rank
-             FROM ({IN_FORCE}) f
-             JOIN history_observation o ON o.id = f.observation_id
-             JOIN observation_import_stream s ON s.observation_id = o.id
-             JOIN observation_import i ON i.observation_id = o.id)
-         SELECT si.source_instance_id, si.id, i.artist, i.album, i.title,
+        "SELECT o.source_item_id, o.source_key, o.record FROM ({IN_FORCE}) f
+         JOIN history_observation o ON o.id = f.observation_id"
+    ))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let stream: SpotifyStream = record_of(row, 2)?;
+        let album = stream.album.clone().unwrap_or_default();
+        let rank = (
+            Reverse(stream.ended_at),
+            stream.title,
+            stream.artist,
+            album,
+            row.get(1)?,
+        );
+        let item: i64 = row.get(0)?;
+        if newest.get(&item).is_none_or(|(held, _)| rank < *held) {
+            newest.insert(item, (rank, stream.album));
+        }
+    }
+    drop(rows);
+    let mut judged = connection.prepare_cached(
+        "SELECT si.source_instance_id,
                 CASE WHEN a.recording_id IS NOT NULL
                      THEN coalesce(sr.successor_id, a.recording_id) END,
                 coalesce(sta.successor_id, a.track_id)
-           FROM newest n
-           JOIN observation_import i ON i.observation_id = n.observation
-           JOIN source_item si ON si.id = n.item
+           FROM source_item si
            LEFT JOIN placement a ON a.source_item_id = si.id
            LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
            LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-          WHERE n.rank = 1 AND si.item_kind = 'spotify_track' AND si.retired_at_ms IS NULL
-            AND (a.source_item_id IS NULL OR a.by_user = 0)"
-    ))?;
-    let rows = statement.query_map([], |row| {
-        let appearance: Option<i64> = row.get(6)?;
-        Ok((
-            row.get::<_, i64>(0)?,
-            (
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-            ),
-            row.get::<_, Option<i64>>(5)?
-                .map(|recording| (recording, appearance)),
-        ))
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+          WHERE si.id = ?1 AND si.item_kind = 'spotify_track' AND si.retired_at_ms IS NULL
+            AND (a.source_item_id IS NULL OR a.by_user = 0)",
+    )?;
+    let mut found = Vec::new();
+    for (item, ((_, title, artist, ..), album)) in newest {
+        let bound = judged
+            .query_row([item], |row| {
+                let appearance: Option<i64> = row.get(2)?;
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?
+                        .map(|recording| (recording, appearance)),
+                ))
+            })
+            .optional()?;
+        if let Some((instance, bound)) = bound {
+            found.push((instance, (item, artist, album, title), bound));
+        }
+    }
+    Ok(found)
 }
 
 /// Each of Spotify's tracks that no stream in force names, with its source
@@ -1576,9 +1645,8 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
     let rows = rows_of(connection, account)?;
     let mut report = ImportReport::default();
     (report.imported, report.first_ms, report.last_ms) = connection.query_row(
-        "SELECT count(*), min(i.played_at_utc_ms), max(i.played_at_utc_ms)
-         FROM history_observation o JOIN observation_import i ON i.observation_id = o.id
-         WHERE o.endpoint_id = ?1",
+        "SELECT count(*), min(played_at_ms), max(played_at_ms) FROM history_observation
+         WHERE kind IN ('import', 'stream_import') AND endpoint_id = ?1",
         [rows.endpoint],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;

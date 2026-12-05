@@ -21,6 +21,7 @@
 mod clock;
 mod entropy;
 mod error;
+pub mod history_record;
 pub mod id;
 pub mod invalidation;
 pub mod jobs;
@@ -50,6 +51,7 @@ pub const SERVER_SCHEMA_VERSION: i64 = migrate::SERVER.len() as i64;
 pub use clock::{Clock, SystemClock};
 pub use entropy::{Entropy, OsEntropy};
 pub use error::Error;
+pub use history_record::HistorySnapshotToken;
 pub use id::{new_id, new_ids};
 pub use invalidation::InvalidationSet;
 pub use jobs::{Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command};

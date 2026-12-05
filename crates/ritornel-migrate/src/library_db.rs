@@ -17,6 +17,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, MAIN_DB, OptionalExtension, Transaction};
 use tempfile::{NamedTempFile, PersistError, TempDir};
 
+use crate::library_history;
 use crate::server_db::{Ejection, SkipChoice, V01Server};
 use crate::{
     Error, Ledger, Source, first_read, folder, intact, linked, private_tempdir, read_only, refused,
@@ -522,9 +523,12 @@ fn bare(sql: &str) -> String {
     words
 }
 
-/// Imports the attached `v01` tables, folding current bindings into placements,
-/// preserving row IDs elsewhere, and naming the destination tables.
-/// Triggers are restored after copying rows, including the FTS5 shadow tables.
+/// Copies every row of every table but the ledger from the attached `v01`,
+/// with its row ID, and names the tables. Current bindings are folded into
+/// placements, and listening history is taken into the records `v0.2` keeps
+/// ([`library_history`]). The new tables' triggers are set aside while it
+/// does, as they were not there when many of the rows were first written, and
+/// the tables FTS5 keeps for the search index are copied as they are.
 fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
     let triggers: Vec<(String, String)> = transaction
         .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY rowid")?
@@ -549,8 +553,17 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
             copied.push(table);
             continue;
         }
+        if library_history::TABLES.contains(&table.as_str()) {
+            copied.push(table);
+            continue;
+        }
+        // A column `v0.2` added, which `v0.1` did not have, takes its default.
         let columns: Vec<String> = transaction
-            .prepare("SELECT '\"' || name || '\"' FROM pragma_table_info(?1, 'main') ORDER BY cid")?
+            .prepare(
+                "SELECT '\"' || name || '\"' FROM pragma_table_info(?1, 'main')
+                 WHERE name IN (SELECT name FROM pragma_table_info(?1, 'v01'))
+                 ORDER BY cid",
+            )?
             .query_map([&table], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let mut columns = columns.join(", ");
@@ -568,6 +581,7 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         )?;
         copied.push(table);
     }
+    library_history::take(transaction)?;
     for (_, sql) in &triggers {
         transaction.execute_batch(sql)?;
     }

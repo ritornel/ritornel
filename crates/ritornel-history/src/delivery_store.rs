@@ -31,8 +31,9 @@ use ritornel_domain::history::PlayRule;
 use ritornel_domain::scrobble::{corrected_track, same_track};
 use ritornel_source::Span;
 
-use crate::history_store::{rederive_delivery, rederive_delivery_by};
+use crate::history_store::{record_of, rederive_delivery, rederive_delivery_by};
 use crate::{Error, Id, WriteRequest};
+use ritornel_store::history_record::ScrobbleRecord;
 
 /// What a write that records or settles deliveries is called.
 pub const DELIVERY_METHOD: &str = "history.deliver";
@@ -60,12 +61,11 @@ macro_rules! trusted_clock {
     ($lead:literal) => {
         concat!(
             "(pe.clock_basis = 'hub_age' OR (pe.clock_basis = 'device_wall' AND EXISTS (
-               SELECT 1 FROM observation_device_log line
-               JOIN history_observation lo ON lo.id = line.observation_id
+               SELECT 1 FROM history_observation lo
                JOIN sync_target target ON target.endpoint_id = lo.endpoint_id
                 AND target.setup = 'ready' AND target.read_plays = 1
                 AND target.scrobble_plays = 1
-               WHERE line.observation_id = ",
+               WHERE lo.kind = 'device_log' AND lo.id = ",
             $lead,
             ")))"
         )
@@ -90,15 +90,13 @@ fn device_read_clock_ok(
     }
     let found = connection
         .prepare_cached(
-            "SELECT r.device_clock_ms, r.host_clock_ms,
-                    coalesce(r.host_zone, json_extract(lo.payload_json, '$.hostZone')),
+            "SELECT r.device_clock_ms, r.host_clock_ms, coalesce(r.host_zone, lo.host_zone),
                     target.log_clock
-             FROM observation_device_log line
-             JOIN device_log_read r ON r.id = line.read_id
-             JOIN history_observation lo ON lo.id = line.observation_id
+             FROM history_observation lo
+             JOIN device_log_read r ON r.id = lo.device_read_id
              JOIN sync_target target ON target.endpoint_id = lo.endpoint_id
               AND target.setup = 'ready'
-             WHERE line.observation_id = ?1",
+             WHERE lo.id = ?1",
         )?
         .query_row([observation], |row| {
             Ok(ReadClock {
@@ -129,7 +127,7 @@ fn device_read_clock_ok(
 
 /// The kinds of observation a play of this library's own is led by: what a
 /// scrobble is sent for, and what its echo joins.
-const OURS: &str = "('listen', 'device_log')";
+const OURS: &str = "('listen', 'device_log', 'device_counter')";
 
 /// One delivery whose turn has come, as it is to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,32 +291,27 @@ fn foreign_scrobbles(
     title: &str,
 ) -> Result<Vec<i64>, Error> {
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT i.played_at_utc_ms, i.artist, i.title FROM observation_import i
-         JOIN history_observation o ON o.id = i.observation_id
-         WHERE o.endpoint_id = ?1 AND i.played_at_utc_ms BETWEEN ?2 AND ?3
+        "SELECT o.played_at_ms, o.record FROM history_observation o
+         WHERE o.kind = 'import' AND o.endpoint_id = ?1 AND o.played_at_ms BETWEEN ?2 AND ?3
            AND NOT EXISTS (
              SELECT 1 FROM play_event_observation x
              JOIN play_event pe ON pe.id = x.play_event_id
-             WHERE x.observation_id = i.observation_id
+             WHERE x.observation_id = o.id
                AND (pe.excluded = 1
                     OR EXISTS (SELECT 1 FROM play_event_observation y
                                JOIN history_observation yo
                                  ON yo.id = y.observation_id AND yo.kind IN {OURS}
                                WHERE y.play_event_id = pe.id))
            )
-         ORDER BY i.played_at_utc_ms, o.id"
+         ORDER BY o.played_at_ms, o.id"
     ))?;
     let rows = statement.query_map((endpoint, lo * 1000, hi * 1000 + 999), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
+        Ok((row.get::<_, i64>(0)?, record_of::<ScrobbleRecord>(row, 1)?))
     })?;
     let mut found = Vec::new();
     for row in rows {
-        let (at_ms, their_artist, their_title) = row?;
-        if same_track(artist, title, &their_artist, &their_title) {
+        let (at_ms, theirs) = row?;
+        if same_track(artist, title, &theirs.artist, &theirs.title) {
             found.push(at_ms.div_euclid(1000));
         }
     }
@@ -686,15 +679,15 @@ fn not_sent_again(
     let unclaimed: bool = connection
         .prepare_cached(&format!(
             "SELECT EXISTS (
-               SELECT 1 FROM observation_import i
-               JOIN history_observation o ON o.id = i.observation_id
-               WHERE o.endpoint_id = ?1 AND i.played_at_utc_ms BETWEEN ?2 AND ?3
+               SELECT 1 FROM history_observation o
+               WHERE o.kind = 'import' AND o.endpoint_id = ?1
+                 AND o.played_at_ms BETWEEN ?2 AND ?3
                  AND NOT EXISTS (
                    SELECT 1 FROM play_event_observation x
                    JOIN play_event_observation y ON y.play_event_id = x.play_event_id
                    JOIN history_observation yo
                      ON yo.id = y.observation_id AND yo.kind IN {OURS}
-                   WHERE x.observation_id = i.observation_id))"
+                   WHERE x.observation_id = o.id))"
         ))?
         .query_row((endpoint, seconds * 1000, seconds * 1000 + 999), |row| {
             row.get(0)
@@ -829,30 +822,30 @@ fn echo_of(
     second: i64,
     claimed: &BTreeSet<i64>,
 ) -> Result<Option<(i64, String, String)>, Error> {
-    let found: Vec<(i64, String, String)> = connection
+    let found: Vec<(i64, ScrobbleRecord)> = connection
         .prepare_cached(
-            "SELECT i.observation_id, i.artist, i.title
+            "SELECT o.id, o.record
              FROM history_delivery d
              JOIN play_event_observation mine ON mine.observation_id = d.observation_id
              JOIN play_event_observation theirs ON theirs.play_event_id = mine.play_event_id
-             JOIN observation_import i ON i.observation_id = theirs.observation_id
-             JOIN history_observation o ON o.id = i.observation_id
-             WHERE d.id = ?1 AND o.endpoint_id = ?2 AND i.played_at_utc_ms = ?3
+             JOIN history_observation o ON o.id = theirs.observation_id AND o.kind = 'import'
+             WHERE d.id = ?1 AND o.endpoint_id = ?2 AND o.played_at_ms = ?3
                AND NOT EXISTS (
                  SELECT 1 FROM history_delivery other
                  JOIN play_event_observation y ON y.observation_id = other.observation_id
                  WHERE y.play_event_id = mine.play_event_id AND other.id <> d.id
                    AND other.endpoint_id = ?2 AND other.sent_timestamp_s = d.sent_timestamp_s
                    AND other.state IN ('sending', 'accepted'))
-             ORDER BY i.observation_id",
+             ORDER BY o.id",
         )?
         .query_map((delivery, endpoint, second.saturating_mul(1000)), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, record_of(row, 1)?))
         })?
         .collect::<Result<_, _>>()?;
     Ok(found
         .into_iter()
-        .find(|(import, ..)| !claimed.contains(import)))
+        .find(|(import, _)| !claimed.contains(import))
+        .map(|(import, record)| (import, record.artist, record.title)))
 }
 
 /// The names a play is sent under, of a track appearance `ta` and its
@@ -1778,16 +1771,15 @@ fn unmatched_imports_in(
     let min_ms = min_s.saturating_mul(1000);
     let max_ms = max_s.saturating_mul(1000);
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT o.id, i.played_at_utc_ms, i.artist, i.title
-         FROM observation_import i
-         JOIN history_observation o ON o.id = i.observation_id
-         WHERE o.endpoint_id = ?1
-           AND i.played_at_utc_ms BETWEEN ?2 AND ?3
-           AND i.played_at_utc_ms % 1000 = 0
+        "SELECT o.id, o.played_at_ms, o.record
+         FROM history_observation o
+         WHERE o.kind = 'import' AND o.endpoint_id = ?1
+           AND o.played_at_ms BETWEEN ?2 AND ?3
+           AND o.played_at_ms % 1000 = 0
            AND NOT EXISTS (
              SELECT 1 FROM play_event_observation x
              JOIN play_event pe ON pe.id = x.play_event_id
-             WHERE x.observation_id = i.observation_id
+             WHERE x.observation_id = o.id
                AND (pe.excluded = 1
                     OR EXISTS (SELECT 1 FROM play_event_observation y
                                JOIN history_observation yo
@@ -1798,11 +1790,12 @@ fn unmatched_imports_in(
     ))?;
     let rows = statement.query_map((endpoint, min_ms, max_ms), |row| {
         let at_ms: i64 = row.get(1)?;
+        let record: ScrobbleRecord = record_of(row, 2)?;
         Ok(UnmatchedImport {
             observation: row.get(0)?,
             seconds: at_ms.div_euclid(1000),
-            artist: row.get(2)?,
-            title: row.get(3)?,
+            artist: record.artist,
+            title: record.title,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

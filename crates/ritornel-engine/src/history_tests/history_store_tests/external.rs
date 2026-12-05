@@ -43,12 +43,13 @@ fn rendered(library: &LibraryStore) -> Vec<String> {
     library
         .read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT e.name || ' ' || l.copy_kind || ' ' || coalesce(l.device_kind, '-') || ' '
-                        || coalesce(l.via, '-')
-                 FROM observation_listen l
-                 JOIN history_observation o ON o.id = l.observation_id
+                "SELECT e.name || ' ' || json_extract(o.record, '$.copyKind') || ' '
+                        || coalesce(json_extract(o.record, '$.deviceKind'), '-') || ' '
+                        || coalesce(json_extract(o.record, '$.via'), '-')
+                 FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 ORDER BY l.observation_id",
+                 WHERE o.kind = 'listen'
+                 ORDER BY o.id",
             )?;
             let rows = statement.query_map([], |row| row.get(0))?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -154,7 +155,7 @@ fn a_listen_on_an_external_player_is_kept_at_its_endpoint_and_taken_once() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT payload_json FROM history_observation WHERE id = 1",
+                "SELECT record FROM history_observation WHERE id = 1",
                 [],
                 |row| row.get(0),
             )?)
@@ -240,7 +241,10 @@ fn a_listen_is_refused_at_another_servers_player_and_taken_where_its_endpoint_is
             "{wrong:?}"
         );
     }
-    assert_eq!(at.count("SELECT count(*) FROM observation_listen"), 1);
+    assert_eq!(
+        at.count("SELECT count(*) FROM history_observation WHERE kind = 'listen'"),
+        1
+    );
 }
 
 /// One track begun at a satellite's player, carried on at an external
@@ -303,17 +307,11 @@ fn a_listen_carried_on_between_players_is_one_play_whatever_order_they_arrive_in
 fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
     let scratch = crate::testing::Scratch::new();
     let v01 = scratch.path().join("v01-library.db");
-    let listens = |connection: &rusqlite::Connection| -> Vec<(i64, String, String)> {
+    // Each listen's record, with when it began, what it carries on and the
+    // revision it was stored at.
+    let listens = |connection: &rusqlite::Connection, sql| -> Vec<(i64, String, String)> {
         connection
-            .prepare(
-                "SELECT o.id, o.payload_json,
-                        concat_ws('|', l.played_on_server_id, quote(l.actor_session_pid),
-                          l.source_revision_no, l.copy_kind, l.started_at_utc_ms,
-                          l.ended_mono_ms, quote(l.boot_id), quote(l.continues_source_key),
-                          l.ms_played, l.heard_ranges_json, l.end_reason, l.rev)
-                 FROM history_observation o
-                 JOIN observation_listen l ON l.observation_id = o.id ORDER BY o.id",
-            )
+            .prepare(sql)
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap()
@@ -326,7 +324,13 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
             .execute_batch("PRAGMA foreign_keys = ON;")
             .unwrap();
         crate::testing::library_at_schema_ten(&mut connection);
-        listens(&connection)
+        listens(
+            &connection,
+            "SELECT o.id, o.payload_json,
+                    concat_ws('|', l.started_at_utc_ms, quote(l.continues_source_key), o.rev)
+             FROM history_observation o
+             JOIN observation_listen l ON l.observation_id = o.id ORDER BY o.id",
+        )
     };
     assert_eq!(before.len(), 2);
     let path = crate::testing::import(&v01);
@@ -342,11 +346,18 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
     .unwrap();
     {
         let connection = rusqlite::Connection::open(&path).unwrap();
-        assert_eq!(listens(&connection), before);
+        let after = listens(
+            &connection,
+            "SELECT id, record, concat_ws('|', played_at_ms, quote(continues_source_key), rev)
+             FROM history_observation WHERE kind = 'listen' ORDER BY id",
+        );
+        assert_eq!(after, before);
         let said: i64 = connection
             .query_row(
-                "SELECT count(*) FROM observation_listen
-                 WHERE device_kind IS NOT NULL OR via IS NOT NULL",
+                "SELECT count(*) FROM history_observation
+                 WHERE kind = 'listen'
+                   AND (json_extract(record, '$.deviceKind') IS NOT NULL
+                        OR json_extract(record, '$.via') IS NOT NULL)",
                 [],
                 |row| row.get(0),
             )
@@ -401,7 +412,7 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         "UPDATE history_endpoint SET player_pid = randomblob(16) WHERE id = 3",
         "UPDATE history_endpoint SET kind = 'player', server_id = 1 WHERE id = 3",
         // A listen is still immutable.
-        "UPDATE observation_listen SET via = 'upnp'",
+        "UPDATE history_observation SET record = '{}' WHERE kind = 'listen'",
     ];
     for sql in refused {
         let outcome = store.write(
@@ -479,45 +490,4 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         .map(|play| play.listens.len())
         .max();
     assert_eq!(chained, Some(3));
-
-    // The table takes any word, so that one the contract adds later needs no
-    // change here, but never an empty one. Nothing of this is kept.
-    let undone = store.write(
-        WriteRequest {
-            method: "test.words",
-            command: None,
-            client: None,
-        },
-        |write| {
-            let connection = write.connection();
-            connection.execute(
-                "INSERT INTO history_observation
-                   (id, endpoint_id, source_key, kind, source_item_id, listener_id,
-                    captured_at_utc_ms, received_at_utc_ms, zone_basis, payload_json, rev)
-                 SELECT 99, endpoint_id, zeroblob(16), kind, source_item_id, listener_id,
-                        captured_at_utc_ms, received_at_utc_ms, 'none', '{}', rev
-                 FROM history_observation WHERE id = 4",
-                [],
-            )?;
-            let columns: String = connection.query_row(
-                "SELECT group_concat(name, ', ') FROM pragma_table_info('observation_listen')
-                 WHERE name NOT IN ('observation_id', 'device_kind', 'via')",
-                [],
-                |row| row.get(0),
-            )?;
-            let mut insert = connection.prepare(&format!(
-                "INSERT INTO observation_listen (observation_id, device_kind, via, {columns})
-                 SELECT 99, ?1, ?2, {columns} FROM observation_listen WHERE observation_id = 4"
-            ))?;
-            for (kind, via) in [("", "upnp"), ("speaker", "")] {
-                assert!(insert.execute((kind, via)).is_err(), "{kind:?} {via:?}");
-            }
-            assert_eq!(insert.execute(("headphones", "bluetooth"))?, 1);
-            Err::<String, _>(Error::Invalid("undone"))
-        },
-    );
-    assert!(
-        matches!(undone, Err(Error::Invalid("undone"))),
-        "{undone:?}"
-    );
 }

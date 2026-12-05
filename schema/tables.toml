@@ -368,37 +368,19 @@ layer = "evidence"
 backup = true
 replica = false
 
-[library.observation_listen]
+[library.history_observation_raw]
 role = "durable_immutable"
 layer = "evidence"
 backup = true
 replica = false
 
-[library.observation_import]
-role = "durable_immutable"
-layer = "evidence"
-backup = true
-replica = false
-
-[library.observation_import_stream]
-role = "durable_immutable"
-layer = "evidence"
-backup = true
-replica = false
-
-[library.observation_correction]
+[library.history_adjustment]
 role = "durable_immutable"
 layer = "decision"
 backup = true
 replica = false
 
-[library.correction_target]
-role = "durable_immutable"
-layer = "decision"
-backup = true
-replica = false
-
-[library.correction_recording]
+[library.history_adjustment_target]
 role = "durable_immutable"
 layer = "decision"
 backup = true
@@ -418,12 +400,6 @@ replica = false
 
 [library.import_run_stream]
 role = "durable_immutable"
-layer = "evidence"
-backup = true
-replica = false
-
-[library.stream_device]
-role = "durable_mutable"
 layer = "evidence"
 backup = true
 replica = false
@@ -554,12 +530,6 @@ layer = "evidence"
 backup = true
 replica = false
 
-[library.observation_device_log]
-role = "durable_immutable"
-layer = "evidence"
-backup = true
-replica = false
-
 [library.device_counter_read]
 role = "durable_immutable"
 layer = "evidence"
@@ -572,8 +542,3 @@ layer = "evidence"
 backup = true
 replica = false
 
-[library.observation_device_counter]
-role = "durable_immutable"
-layer = "evidence"
-backup = true
-replica = false
