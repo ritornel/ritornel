@@ -14,15 +14,14 @@ use std::time::{Duration, Instant};
 use gpui::{
     AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Render,
-    RenderImage, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window,
-    canvas, div, img, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
+    prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, OutputProblem, Repeat, SkipDirection};
 use ritornel_ui::InteractiveExt as _;
 
 use crate::icons::icon;
 use crate::link::{Link, LinkEvent};
-use crate::net::NoArt;
 use crate::notices::Notice;
 use crate::places::Places;
 use crate::player::{Player, PlayerProgress, stars_of};
@@ -415,15 +414,8 @@ pub(crate) struct PlayerBar {
     /// Renders `ScrubBar` inline inside `PlayerBar` while an overlay inside
     /// `Shell` (such as Lean back) covers the bar.
     pub inline_scrub: bool,
-    /// The cover of the song playing, by its art, and when it came.
-    cover: Option<(Id, Arc<RenderImage>, Instant)>,
-    /// The art being read, so that it is read once.
-    reading: Option<(Id, Task<()>)>,
-    /// A cover the server does not have, not asked for again.
-    missing: Option<Id>,
-    /// Covers that could not be read, asked for again after a while: the
-    /// bar is drawn often, and would otherwise ask at every frame.
-    retries: crate::covers::Retries,
+    /// The cover of the song playing, cached at the active display scale.
+    covers: crate::covers::ImageCache,
     /// When the song playing changed, for its cover to settle into place.
     arrived: Option<(Id, Instant)>,
     /// The star the pointer is on.
@@ -458,15 +450,12 @@ impl PlayerBar {
         // through the session before is let go.
         let session = cx.subscribe(&link, |bar: &mut Self, _, event: &LinkEvent, cx| {
             if let LinkEvent::Connected(_) = event {
-                bar.reading = None;
-                bar.retries = crate::covers::Retries::default();
+                bar.covers.reset_session();
                 cx.notify();
             }
         });
         cx.on_release(|bar, cx| {
-            if let Some((_, image, _)) = bar.cover.take() {
-                crate::covers::drop_unshared(image, None, cx);
-            }
+            bar.covers.drain(None, cx);
         })
         .detach();
         Self {
@@ -477,10 +466,7 @@ impl PlayerBar {
             scrub,
             scrub_slot: None,
             inline_scrub: false,
-            cover: None,
-            reading: None,
-            missing: None,
-            retries: crate::covers::Retries::default(),
+            covers: crate::covers::ImageCache::prune_over(1).reject_unkept(),
             arrived: None,
             star: None,
             album_hovered: false,
@@ -505,57 +491,20 @@ impl PlayerBar {
     /// Reads the cover of the song playing, at the pixels it is drawn at.
     fn want_cover(&mut self, art: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(art) = art else {
-            if let Some((_, old, _)) = self.cover.take() {
-                crate::covers::drop_unshared(old, Some(window), cx);
-            }
-            self.reading = None;
+            self.covers.drain(Some(window), cx);
+            self.covers.clear_protected();
             return;
         };
-        // A read for the song before is let go: it would land in its place.
-        if self.reading.as_ref().is_some_and(|(id, _)| *id != art) {
-            self.reading = None;
-        }
-        if self.cover.as_ref().is_some_and(|(id, _, _)| *id == art)
-            || self.reading.as_ref().is_some_and(|(id, _)| *id == art)
-            || self.missing == Some(art)
-            || self.retries.waits(art, Instant::now())
-        {
-            return;
+        let px = (50. * window.scale_factor()).ceil() as u32;
+        self.covers.set_sizes(&[px]);
+        if !self.covers.is_protected(art) {
+            self.covers.cancel();
+            self.covers.set_protected([art].into_iter().collect(), cx);
         }
         let Some(net) = self.link.read(cx).net() else {
             return;
         };
-        let px = (50. * window.scale_factor()).ceil() as u32;
-        let sizes = net.art_sizes.clone();
-        let http = Arc::clone(&net.art);
-        let read = crate::covers::AbortOnDrop::new(
-            net.rt()
-                .spawn(async move { crate::covers::fetch_square(&http, &sizes, art, px).await }),
-        );
-        let task = cx.spawn(async move |this, cx| {
-            let image = read.await.unwrap_or(Err(NoArt::Failed));
-            this.update(cx, |bar, cx| {
-                bar.reading = None;
-                match image {
-                    Ok((image, _, _)) => {
-                        bar.retries.read(art);
-                        if let Some((_, old, _)) =
-                            bar.cover.replace((art, Arc::new(image), Instant::now()))
-                        {
-                            crate::covers::drop_unshared(old, None, cx);
-                        }
-                    }
-                    Err(NoArt::Missing) => bar.missing = Some(art),
-                    Err(NoArt::Failed) => {
-                        let wait = bar.retries.failed(art, Instant::now());
-                        crate::covers::notify_after(wait, cx);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        self.reading = Some((art, task));
+        self.covers.fetch(&net, art, px, cx, |bar| &mut bar.covers);
     }
 }
 
@@ -704,12 +653,9 @@ impl Render for PlayerBar {
                     .border_1()
                     .border_color(theme::line());
                 // The cover, or for a song with none its album's soft colours.
-                let image = match (&self.cover, track.art_id) {
-                    (Some((art, image, _)), Some(wanted)) if *art == wanted => {
-                        Some(Arc::clone(image))
-                    }
-                    (_, Some(_)) => None,
-                    (_, None) => Some(theme::soft_cached(
+                let image = match track.art_id {
+                    Some(wanted) => self.covers.get_any(wanted),
+                    None => Some(theme::soft_cached(
                         &format!(
                             "{}{}",
                             track.album.as_deref().unwrap_or(&title),

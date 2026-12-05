@@ -19,7 +19,6 @@
 //! their songs and your history with them.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -67,6 +66,11 @@ const STAYS_AT: f32 = 76.;
 const PART_GAP: f32 = 44.;
 /// Byte budget for shelf covers kept on one artist page.
 const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
+/// Logical cover sizes (points) fetched on an artist page.
+const SMALL_COVER: f32 = 30.;
+const SHELF_COVER: f32 = 140.;
+const FEATURED_COVER: f32 = 220.;
+const COVER_PTS: [f32; 3] = [SMALL_COVER, SHELF_COVER, FEATURED_COVER];
 
 /// What the page asks of the window.
 pub(crate) enum ArtistEvent {
@@ -231,12 +235,7 @@ pub(crate) struct Artist {
     shelves: Vec<(Shelf, Vec<AlbumTile>)>,
     tracks: Entity<Tracks>,
     history: Option<HistoryOf>,
-    covers: HashMap<(Id, u32), (Arc<RenderImage>, usize, u64)>,
-    cover_bytes: usize,
-    covers_scale: f32,
-    frame: u64,
-    asked: HashSet<(Id, u32)>,
-    retries: crate::covers::Retries,
+    covers: crate::covers::ImageCache,
     fetches: crate::covers::FetchBag,
     /// Generation bumped whenever in-flight fetches are aborted so late
     /// cancellation callbacks cannot mark cancelled work as failed.
@@ -311,10 +310,7 @@ pub(crate) struct Artist {
 /// How far the banner's blur and the wash's spread, for the window's size.
 fn blur_radii(window: &Window) -> (usize, usize) {
     let (width, viewport) = viewport_of(window);
-    (
-        crate::blur::radius(crate::blur::BANNER.0, width + 120.),
-        crate::blur::radius(crate::blur::WASH.0, width.max(viewport + 128.) + 180.),
-    )
+    crate::blur::page_radii(width, viewport)
 }
 
 impl EventEmitter<ArtistEvent> for Artist {}
@@ -339,7 +335,7 @@ impl Artist {
                     // lower.
                     page.revision = 0;
                     // What could not be read is asked for again at once.
-                    page.retries = crate::covers::Retries::default();
+                    page.covers.reset_session();
                     page.returns += 1;
                     page.read_unread = page.unread;
                     false
@@ -352,7 +348,7 @@ impl Artist {
                     if !back {
                         return;
                     }
-                    page.retries = crate::covers::Retries::default();
+                    page.covers.reset_retries();
                     page.returns += 1;
                     page.read_unread = page.unread;
                     false
@@ -385,12 +381,7 @@ impl Artist {
             shelves: Vec::new(),
             tracks: cx.new(|cx| Tracks::new(player, false, cx)),
             history: None,
-            covers: HashMap::new(),
-            cover_bytes: 0,
-            covers_scale: 0.,
-            frame: 0,
-            asked: HashSet::new(),
-            retries: crate::covers::Retries::default(),
+            covers: crate::covers::ImageCache::by_bytes(MAX_COVER_BYTES, 1),
             fetches: crate::covers::FetchBag::default(),
             fetch_gen: 0,
             in_flight_pictures: Unread::default(),
@@ -435,33 +426,32 @@ impl Artist {
         page
     }
 
+    fn drop_images(&mut self, reset_covers: bool, cx: &mut gpui::App) {
+        let drained = if reset_covers {
+            self.covers.reset(None, cx)
+        } else {
+            self.covers.drain(None, cx)
+        };
+        let mut released = false;
+        let images = [
+            self.face.take(),
+            self.melted.take().map(|(_, image, _)| image),
+            self.blur.take().map(|(image, _)| image),
+            self.banner_blur.take().map(|(image, _)| image),
+        ];
+        for image in images.into_iter().flatten() {
+            crate::covers::drop_unshared(image, None, cx);
+            released = true;
+        }
+        if released && !drained {
+            crate::platform::give_back();
+        }
+    }
+
     /// Drops every picture this page owns from the sprite atlas when the page
     /// is released.
     fn release_images(&mut self, cx: &mut gpui::App) {
-        let mut released = false;
-        let mut drop_one = |image: Arc<RenderImage>| {
-            released = true;
-            crate::covers::drop_unshared(image, None, cx);
-        };
-        self.cover_bytes = 0;
-        for (_, (image, _, _)) in self.covers.drain() {
-            drop_one(image);
-        }
-        if let Some(image) = self.face.take() {
-            drop_one(image);
-        }
-        if let Some((_, image, _)) = self.melted.take() {
-            drop_one(image);
-        }
-        if let Some((image, _)) = self.blur.take() {
-            drop_one(image);
-        }
-        if let Some((image, _)) = self.banner_blur.take() {
-            drop_one(image);
-        }
-        if released {
-            crate::platform::give_back();
-        }
+        self.drop_images(false, cx);
     }
 
     /// Releases cached pictures when this page sits deep in back history,
@@ -470,8 +460,7 @@ impl Artist {
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.fetches.clear();
         self.in_flight_pictures = Unread::default();
-        self.release_images(cx);
-        self.asked.clear();
+        self.drop_images(true, cx);
         self.portrait = None;
         self.melting = false;
         self.pictured_for = None;
@@ -487,7 +476,7 @@ impl Artist {
         if !seen {
             self.fetch_gen = self.fetch_gen.wrapping_add(1);
             self.fetches.clear();
-            self.asked.retain(|key| self.covers.contains_key(key));
+            self.covers.cancel();
             self.melting = false;
             let cancelled = std::mem::take(&mut self.in_flight_pictures);
             self.read_unread.face |= cancelled.face;
@@ -626,117 +615,26 @@ impl Artist {
     /// Reads a cover at `px` pixels, once, and keeps it. One that could not
     /// be read is asked for again after a while.
     fn want(&mut self, art: Id, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        let image = self.cover_at(art, px, cx);
-        let exact = self.covers.contains_key(&(art, px));
+        let image = if let Some(image) = self.covers.get(art, px) {
+            Some(image)
+        } else {
+            let net = Arc::clone(&self.net);
+            self.covers
+                .fetch(&net, art, px, cx, |page| &mut page.covers);
+            self.covers.get_any(art)
+        };
+        let exact = self.covers.contains(art, px);
         crate::waits::drawn("artist", art, px, exact);
         image
     }
 
-    fn store_cover(
-        &mut self,
-        art: Id,
-        px: u32,
-        image: Arc<RenderImage>,
-        bytes: usize,
-        cx: &mut gpui::App,
-    ) {
-        // Evict any stale-DPI variant of the same cover once a new-scale size lands,
-        // keeping valid sibling slot sizes (30/140/220 pt) at the current display scale.
-        let scale = self.covers_scale;
-        let current_slot = |size: u32| {
-            scale > 0.
-                && [30., 140., 220.]
-                    .into_iter()
-                    .any(|pt| (pt * scale).ceil() as u32 == size)
-        };
-        let stale: Vec<(Id, u32)> = self
-            .covers
-            .keys()
-            .copied()
-            .filter(|&(id, size)| id == art && size != px && !current_slot(size))
-            .collect();
-        for key in stale {
-            if let Some((old, old_bytes, _)) = self.covers.remove(&key) {
-                self.cover_bytes = self.cover_bytes.saturating_sub(old_bytes);
-                self.asked.remove(&key);
-                crate::covers::drop_unshared(old, None, cx);
-            }
-        }
-        if let Some((old, old_bytes, _)) = self.covers.insert((art, px), (image, bytes, self.frame))
-        {
-            self.cover_bytes = self.cover_bytes.saturating_sub(old_bytes);
-            crate::covers::drop_unshared(old, None, cx);
-        }
-        self.cover_bytes += bytes;
-        if self.cover_bytes <= MAX_COVER_BYTES {
-            return;
-        }
-        let mut old: Vec<(u64, (Id, u32))> = self
-            .covers
-            .iter()
-            .filter(|(_, (_, _, used))| used.saturating_add(1) < self.frame)
-            .map(|(key, (_, _, used))| (*used, *key))
-            .collect();
-        old.sort_unstable_by_key(|(used, _)| *used);
-        for (_, key) in old {
-            if self.cover_bytes <= MAX_COVER_BYTES {
-                break;
-            }
-            if let Some((gone, gone_bytes, _)) = self.covers.remove(&key) {
-                self.cover_bytes = self.cover_bytes.saturating_sub(gone_bytes);
-                self.asked.remove(&key);
-                crate::covers::drop_unshared(gone, None, cx);
-            }
-        }
-    }
-
-    fn cover_at(&mut self, art: Id, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        if let Some((image, _, used)) = self.covers.get_mut(&(art, px)) {
-            *used = self.frame;
-            return Some(Arc::clone(image));
-        }
-        if !self.retries.waits(art, Instant::now()) && self.asked.insert((art, px)) {
-            self.fetch_sized(art, px, cx, move |page, image, cx| {
-                let Some(image) = image else {
-                    return;
-                };
-                match image {
-                    Ok((image, bytes)) => {
-                        page.retries.read(art);
-                        page.store_cover(art, px, image, bytes, cx);
-                    }
-                    // Not there: it is not asked for again.
-                    Err(NoArt::Missing) => {}
-                    Err(NoArt::Failed) => {
-                        page.asked.remove(&(art, px));
-                        // Shown at two sizes, it fails twice: the wait grows once.
-                        let now = Instant::now();
-                        if !page.retries.waits(art, now) {
-                            let wait = page.retries.failed(art, now);
-                            crate::covers::notify_after(wait, cx);
-                        }
-                    }
-                }
-            });
-        }
-        // Meanwhile, as it was read for another size or display.
-        self.covers
-            .iter()
-            .filter(|((at, _), _)| *at == art)
-            .max_by_key(|((_, size), _)| *size)
-            .map(|(_, (image, _, _))| Arc::clone(image))
-    }
-
-    fn fetch_sized(
+    fn fetch(
         &mut self,
         art: Id,
         px: u32,
         cx: &mut Context<Self>,
-        took: impl FnOnce(
-            &mut Self,
-            Option<Result<(Arc<RenderImage>, usize), NoArt>>,
-            &mut Context<Self>,
-        ) + 'static,
+        took: impl FnOnce(&mut Self, Option<Result<Arc<RenderImage>, NoArt>>, &mut Context<Self>)
+        + 'static,
     ) {
         let generation = self.fetch_gen;
         let http = Arc::clone(&self.net.art);
@@ -750,7 +648,7 @@ impl Artist {
             let image = read.await.ok();
             this.update(cx, |page, cx| {
                 let result = if page.fetch_gen == generation {
-                    image.map(|res| res.map(|(image, _, bytes)| (Arc::new(image), bytes)))
+                    image.map(|res| res.map(|(image, _, _)| Arc::new(image)))
                 } else {
                     None
                 };
@@ -762,19 +660,6 @@ impl Artist {
             .ok();
         })
         .detach();
-    }
-
-    fn fetch(
-        &mut self,
-        art: Id,
-        px: u32,
-        cx: &mut Context<Self>,
-        took: impl FnOnce(&mut Self, Option<Result<Arc<RenderImage>, NoArt>>, &mut Context<Self>)
-        + 'static,
-    ) {
-        self.fetch_sized(art, px, cx, move |page, result, cx| {
-            took(page, result.map(|res| res.map(|(image, _)| image)), cx);
-        });
     }
 
     /// Makes the portrait for its box, `size` device pixels, off the UI
@@ -886,8 +771,7 @@ impl Artist {
         self.picture_failed = false;
         let Some(art) = art else {
             self.blur_read += 1;
-            let (banner_radius, wash_radius) = blur_radii(window);
-            self.soft_pictures(banner_radius, wash_radius, Some(window), cx);
+            self.soft_pictures(blur_radii(window), Some(window), cx);
             return;
         };
         self.read_face(art, scale, cx);
@@ -920,20 +804,13 @@ impl Artist {
         {
             self.pictures_in_flight += 1;
         }
-        let (banner_radius, wash_radius) = blur_radii(window);
+        let radii = blur_radii(window);
         let http = Arc::clone(&self.net.art);
-        let tone = crate::blur::wash_tone(theme::dark());
-        let blurs = self.net.rt().spawn(async move {
-            let bytes = http.get(art, crate::blur::SIDE).await?;
-            crate::covers::decode(move || {
-                Some((
-                    crate::blur::jpeg(&bytes, banner_radius, crate::blur::BANNER.1)?,
-                    crate::blur::jpeg_toned(&bytes, wash_radius, tone.0, tone.1)?,
-                ))
-            })
-            .await
-            .ok_or(NoArt::Missing)
-        });
+        let dark = theme::dark();
+        let blurs = self
+            .net
+            .rt()
+            .spawn(async move { crate::blur::fetch_page(&http, art, radii, dark).await });
         self.fetches.push(blurs.abort_handle());
         cx.spawn(async move |this, cx| {
             let blurs = blurs.await.ok();
@@ -952,22 +829,21 @@ impl Artist {
                 page.in_flight_pictures.blurs = false;
                 page.came_back(Picture::Blurs, blurs == Err(NoArt::Failed), since);
                 match blurs {
-                    Ok((banner, wash)) => {
-                        let now = Instant::now();
-                        let gone = [
-                            crate::blur::replace(&mut page.banner_blur, Arc::new(banner), now),
-                            crate::blur::replace(&mut page.blur, Arc::new(wash), now),
-                        ];
-                        for old in gone.into_iter().flatten() {
-                            crate::covers::drop_unshared(old, None, cx);
-                        }
+                    Ok(images) => {
+                        crate::blur::replace_page(
+                            &mut page.banner_blur,
+                            &mut page.blur,
+                            images,
+                            None,
+                            cx,
+                        );
                         page.stale_blurs = false;
                     }
                     // A picture the server cannot make (one in a format it
                     // does not read) is no picture: the page takes its
                     // colour from their name, rather than no colour.
                     Err(_) if page.stale_blurs => {
-                        page.soft_blurs(banner_radius, wash_radius, None, cx);
+                        page.soft_blurs(radii, None, cx);
                     }
                     Err(_) => {}
                 }
@@ -1145,37 +1021,24 @@ impl Artist {
     /// and the blurs this replaces.
     fn soft_pictures(
         &mut self,
-        banner_radius: usize,
-        wash_radius: usize,
+        radii: (usize, usize),
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.soft_blurs(banner_radius, wash_radius, window.as_deref_mut(), cx);
+        self.soft_blurs(radii, window.as_deref_mut(), cx);
         self.soft_face(window, cx);
     }
 
     /// Soft colour from their name for the banner's blur and the wash's.
     fn soft_blurs(
         &mut self,
-        banner_radius: usize,
-        wash_radius: usize,
-        mut window: Option<&mut Window>,
+        radii: (usize, usize),
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.stale_blurs = false;
-        let soft = theme::soft_pixels(&self.name, crate::blur::SIDE);
-        let tone = crate::blur::wash_tone(theme::dark());
-        let now = Instant::now();
-        let banner = crate::blur::pixels(&soft, banner_radius, crate::blur::BANNER.1);
-        let wash = crate::blur::toned(&soft, wash_radius, tone.0, tone.1);
-        // The blurs they replace are let go, as the face is.
-        let gone = [
-            crate::blur::replace(&mut self.banner_blur, Arc::new(banner), now),
-            crate::blur::replace(&mut self.blur, Arc::new(wash), now),
-        ];
-        for old in gone.into_iter().flatten() {
-            crate::covers::drop_unshared(old, window.as_deref_mut(), cx);
-        }
+        let images = crate::blur::soft_page(&self.name, radii, theme::dark());
+        crate::blur::replace_page(&mut self.banner_blur, &mut self.blur, images, window, cx);
     }
 
     /// Whether it is ready to be seen: what it shows read, and its picture there.
@@ -1215,10 +1078,7 @@ impl Artist {
             return;
         };
         let row = Arc::new(TileRow::of_album(tile.clone()));
-        let image = tile
-            .art_id
-            .and_then(|art| self.covers.iter().find(|((id, _), _)| *id == art))
-            .map(|(_, (image, _, _))| Arc::clone(image));
+        let image = tile.art_id.and_then(|art| self.covers.get_any(art));
         let lift = record::Lift::of(&self.landings, row.id, image);
         cx.emit(ArtistEvent::Open(row, lift));
     }
@@ -1281,7 +1141,11 @@ impl Artist {
             // Cards far outside the viewport keep no image reference so their
             // covers age out and stay inside the page's cover byte budget.
             Some(art) if fetch => {
-                let read_at = if side > CARD { 220. } else { 140. };
+                let read_at = if side > CARD {
+                    FEATURED_COVER
+                } else {
+                    SHELF_COVER
+                };
                 let px = (read_at * scale).ceil() as u32;
                 self.want(art, px, cx)
             }
@@ -1518,7 +1382,7 @@ impl Artist {
             let tile = &played.tile;
             let title = tile.title.clone().unwrap_or_else(|| "Untitled".to_owned());
             let picture = match tile.art_id {
-                Some(art) => self.want(art, (30. * scale).ceil() as u32, cx),
+                Some(art) => self.want(art, (SMALL_COVER * scale).ceil() as u32, cx),
                 None => Some(theme::soft_cached(
                     &format!(
                         "{title}{}",
@@ -1526,7 +1390,7 @@ impl Artist {
                             .as_ref()
                             .map_or("", |credit| credit.text.as_str())
                     ),
-                    (30. * scale).ceil() as u32,
+                    (SMALL_COVER * scale).ceil() as u32,
                 )),
             };
             let row = Arc::new(TileRow::of_album(tile.clone()));
@@ -1616,14 +1480,15 @@ fn gutter(width: f32) -> f32 {
 
 impl Render for Artist {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.frame += 1;
-        self.covers_scale = window.scale_factor();
+        self.covers.begin_frame();
+        let pixels = window.scale_factor();
+        let sizes = COVER_PTS.map(|pt| (pt * pixels).ceil() as u32);
+        self.covers.set_sizes(&sizes);
         crate::waits::frame("artist");
         self.pictures(window, cx);
         self.menued = crate::menu::marked(window, cx);
         let (width, viewport) = viewport_of(window);
         // The portrait for its box in the banner, made again when that changes.
-        let pixels = window.scale_factor();
         self.melt(
             (
                 (banner::portrait_wide(width) * pixels).round() as u32,
@@ -1827,6 +1692,7 @@ impl Render for Artist {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -2264,15 +2130,26 @@ mod tests {
             )]))
         };
         page.update(cx, |page, cx| {
-            page.covers_scale = 2.;
+            page.covers.set_sizes(&[60, 280, 440]);
+            let now = Instant::now();
             for i in 1u8..=6 {
-                page.frame += 2;
-                page.store_cover(Id::from_bytes([i; 16]), 280, make(), chunk, cx);
+                page.covers.begin_frame();
+                page.covers.begin_frame();
+                let art = Id::from_bytes([i; 16]);
+                let Some(generation) = page.covers.want(art, 280, now) else {
+                    unreachable!()
+                };
+                let landed = page
+                    .covers
+                    .land(art, 280, generation, Ok((make(), chunk)), now);
+                for old in landed.evicted {
+                    crate::covers::drop_unshared(old, None, cx);
+                }
             }
             assert!(
-                page.cover_bytes <= MAX_COVER_BYTES,
+                page.covers.bytes() <= MAX_COVER_BYTES,
                 "expected cover_bytes ({}) <= MAX_COVER_BYTES ({})",
-                page.cover_bytes,
+                page.covers.bytes(),
                 MAX_COVER_BYTES
             );
             assert!(page.covers.len() <= 3);

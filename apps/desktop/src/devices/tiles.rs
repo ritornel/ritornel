@@ -8,7 +8,7 @@
 
 use ritornel_contract::{
     SyncDeviceDetail, SyncDeviceOutcome, SyncDeviceRole, SyncDeviceRuleSpec, SyncDeviceSettings,
-    SyncDeviceStepName,
+    SyncDeviceStepName, SyncDeviceUnit,
 };
 
 use super::changes;
@@ -134,11 +134,7 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
         };
         return tile(DASH.to_owned(), sub.to_owned());
     };
-    let figures = if open.skips_retags() {
-        plan.figures_skipping_retags
-    } else {
-        plan.figures
-    };
+    let figures = *open.figures(plan);
     let counts = &plan.counts;
     // What the last run left undone is the first thing to know of the next.
     let failed = detail
@@ -275,11 +271,7 @@ fn rules(detail: &SyncDeviceDetail, specs: &[SyncDeviceRuleSpec]) -> Tile {
     if plan.wanted.tracks == 0 {
         return tile("nothing chosen".to_owned());
     }
-    let count = if plan.wanted.albums > 0 {
-        plural(plan.wanted.albums, "album")
-    } else {
-        plural(plan.wanted.tracks, "track")
-    };
+    let count = words::amount(&plan.wanted, SyncDeviceUnit::Albums);
     tile(format!("{count} · {}", size(plan.wanted.bytes)))
 }
 
@@ -291,10 +283,10 @@ fn history(detail: &SyncDeviceDetail, settings: &SyncDeviceSettings, clock: &Clo
     let plays = detail.plays.as_ref();
     let read = plays.and_then(|plays| plays.last_read_ms);
     let count = plays.map_or(0, |plays| plays.count);
-    let value = match read {
-        Some(_) => plural(count, "play"),
-        None if count > 0 => plural(count, "play"),
-        None => "None".to_owned(),
+    let value = if read.is_some() || count > 0 {
+        plural(count, "play")
+    } else {
+        "None".to_owned()
     };
     let sub = match read {
         // Today's is told by its time alone, which is all a tile has room

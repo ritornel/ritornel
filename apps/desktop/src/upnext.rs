@@ -14,16 +14,15 @@
 //! over the simulated frost layer (`frost.rs`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
     Bounds, BoxShadow, Context, DragMoveEvent, Entity, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, Render,
-    RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Window, canvas, div, img, prelude::FluentBuilder, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, QueueEntry, QueuePlace, Repeat, TrackSummary};
 use ritornel_ui::InteractiveExt as _;
@@ -31,7 +30,6 @@ use ritornel_ui::InteractiveExt as _;
 use crate::carry::{self, Carried};
 use crate::icons::icon;
 use crate::link::{Link, LinkEvent};
-use crate::net::NoArt;
 use crate::player::{Player, stars_of};
 use crate::theme;
 use crate::words::{clock, length, plural};
@@ -171,18 +169,8 @@ struct Drawn {
 pub(crate) struct UpNextCard {
     link: Entity<Link>,
     player: Entity<Player>,
-    /// Covers read, by their art.
-    pictures: HashMap<Id, Arc<RenderImage>>,
-    /// Covers the server reported missing (404): never re-requested in this session.
-    missing: HashSet<Id>,
-    /// Covers whose fetch failed transiently, with exponential backoff.
-    retries: crate::covers::Retries,
-    /// Covers currently being fetched.
-    in_flight: HashSet<Id>,
-    /// In-flight cover fetch tasks, aborted when the card is dropped.
-    fetches: crate::covers::FetchBag,
-    /// Art IDs currently displayed (now playing + queue entries).
-    current_arts: HashSet<Id>,
+    /// Covers for now-playing and queued entries.
+    covers: crate::covers::ImageCache,
     /// Last displayed player snapshot, to skip redundant progress-only updates.
     snapshot: Option<CardSnapshot>,
     /// The entries of the last read, and its revision: entries that arrive
@@ -228,13 +216,12 @@ impl UpNextCard {
             &link,
             |card: &mut Self, _, event: &LinkEvent, cx| match event {
                 LinkEvent::Connected(_) => {
-                    card.missing.clear();
-                    card.retries = crate::covers::Retries::default();
+                    card.covers.reset_session();
                     card.read(cx);
                     cx.notify();
                 }
                 LinkEvent::Restated(_) => {
-                    card.retries = crate::covers::Retries::default();
+                    card.covers.reset_retries();
                     card.read(cx);
                     cx.notify();
                 }
@@ -249,12 +236,7 @@ impl UpNextCard {
         let mut card = Self {
             link,
             player,
-            pictures: HashMap::new(),
-            missing: HashSet::new(),
-            retries: crate::covers::Retries::default(),
-            in_flight: HashSet::new(),
-            fetches: crate::covers::FetchBag::default(),
-            current_arts: HashSet::new(),
+            covers: crate::covers::ImageCache::prune_over(MAX_PICTURES).reject_unkept(),
             snapshot: None,
             seen: HashSet::new(),
             last_revision: None,
@@ -273,20 +255,12 @@ impl UpNextCard {
             _progress: progress,
         };
         cx.on_release(|card, cx| {
-            for (_, image) in card.pictures.drain() {
-                crate::covers::drop_unshared(image, None, cx);
-            }
+            card.covers.drain(None, cx);
         })
         .detach();
         card.snapshot = Some(CardSnapshot::of(card.player.read(cx)));
         card.read(cx);
         card
-    }
-
-    /// Drops cached covers that are no longer in `current_arts` once the cache
-    /// grows past `MAX_PICTURES`, returning the evicted images for atlas cleanup.
-    fn prune_pictures(&mut self) -> Vec<Arc<RenderImage>> {
-        crate::covers::prune_unprotected(&mut self.pictures, &self.current_arts, MAX_PICTURES)
     }
 
     /// Takes what the player last read of Up next: entries that came in a
@@ -300,29 +274,18 @@ impl UpNextCard {
             .and_then(|state| state.track.as_ref())
             .and_then(|track| track.art_id);
         let read = player.up_next.clone();
-        if let Some(art) = now {
-            self.current_arts.insert(art);
+        let mut arts: Vec<Id> = now.into_iter().collect();
+        if let Some(read) = &read {
+            arts.extend(read.entries.iter().filter_map(|entry| entry.track.art_id));
         }
-        self.want(now.into_iter().collect(), cx);
-        let Some(read) = read else {
-            return;
-        };
-        let arts: Vec<Id> = read
-            .entries
-            .iter()
-            .filter_map(|entry| entry.track.art_id)
-            .collect();
-        let mut keep: HashSet<Id> = arts.iter().copied().collect();
-        if let Some(art) = now {
-            keep.insert(art);
-        }
-        self.current_arts = keep;
-        for old in self.prune_pictures() {
-            crate::covers::drop_unshared(old, None, cx);
-        }
+        self.covers
+            .set_protected(arts.iter().copied().collect(), cx);
         // Reconcile queued covers independently of whether the queue revision
         // changed so retry timers and reconnects recover transiently failed art.
         self.want(arts, cx);
+        let Some(read) = read else {
+            return;
+        };
         if self.last_revision == Some(read.revision)
             && read.entries.len() == self.seen.len()
             && read
@@ -346,60 +309,25 @@ impl UpNextCard {
         let Some(net) = self.link.read(cx).net() else {
             return;
         };
-        let now = Instant::now();
         for art in arts {
-            if self.pictures.contains_key(&art)
-                || self.missing.contains(&art)
-                || self.retries.waits(art, now)
-                || !self.in_flight.insert(art)
-            {
-                continue;
-            }
-            let px = 88;
-            let http = Arc::clone(&net.art);
-            let sizes = net.art_sizes.clone();
-            let read = net
-                .rt()
-                .spawn(async move { crate::covers::fetch_square(&http, &sizes, art, px).await });
-            self.fetches.push(read.abort_handle());
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = read.await else {
-                    return;
-                };
-                this.update(cx, |card, cx| {
-                    card.in_flight.remove(&art);
-                    match result {
-                        Ok((image, _, _)) => {
-                            card.retries.read(art);
-                            let image = Arc::new(image);
-                            for old in
-                                take_picture(&mut card.pictures, &card.current_arts, art, image)
-                            {
-                                crate::covers::drop_unshared(old, None, cx);
-                            }
+            self.covers.fetch_with_retry(
+                &net,
+                art,
+                88,
+                cx,
+                |card| &mut card.covers,
+                |_, wait, cx| {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        this.update(cx, |card, cx| {
+                            card.read(cx);
                             cx.notify();
-                        }
-                        Err(NoArt::Missing) => {
-                            card.retries.read(art);
-                            card.missing.insert(art);
-                        }
-                        Err(NoArt::Failed) => {
-                            let wait = card.retries.failed(art, Instant::now());
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(wait).await;
-                                this.update(cx, |card, cx| {
-                                    card.read(cx);
-                                    cx.notify();
-                                })
-                                .ok();
-                            })
-                            .detach();
-                        }
-                    }
-                })
-                .ok();
-            })
-            .detach();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                },
+            );
         }
     }
 
@@ -470,7 +398,7 @@ impl UpNextCard {
     /// A cover, or its soft colours for a song with none, `side` points square.
     fn art(&self, track: &TrackSummary, side: f32, radius: f32, window: &Window) -> gpui::Div {
         let picture = match track.art_id {
-            Some(art) => self.pictures.get(&art).cloned(),
+            Some(art) => self.covers.peek(art, 88),
             None => Some(theme::soft_cached(
                 track
                     .album
@@ -1211,35 +1139,12 @@ fn outside(shadow: BoxShadow, radius: f32) -> impl IntoElement {
     .size_full()
 }
 
-/// Inserts a fetched cover if `art` is still in `keep`, otherwise returns it
-/// immediately for atlas cleanup so a late completion never repopulates a
-/// pruned queue entry.
-fn take_picture(
-    pictures: &mut HashMap<Id, Arc<RenderImage>>,
-    keep: &HashSet<Id>,
-    art: Id,
-    image: Arc<RenderImage>,
-) -> Vec<Arc<RenderImage>> {
-    if !keep.contains(&art) {
-        return vec![image];
-    }
-    let mut dropped = Vec::new();
-    if let Some(old) = pictures.insert(art, image) {
-        dropped.push(old);
-    }
-    dropped.extend(crate::covers::prune_unprotected(
-        pictures,
-        keep,
-        MAX_PICTURES,
-    ));
-    dropped
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use gpui::AppContext;
+    use gpui::{AppContext, RenderImage};
 
     use super::*;
 
@@ -1281,38 +1186,51 @@ mod tests {
 
     #[test]
     fn pruning_drops_stale_covers_handles_late_completions_and_large_queues() {
-        let mut pictures = HashMap::new();
+        let mut covers = crate::covers::ImageCache::prune_over(MAX_PICTURES).reject_unkept();
         let kept = Id::from_bytes([1; 16]);
         let late = Id::from_bytes([250; 16]);
+        let now = Instant::now();
         let make = || {
             Arc::new(RenderImage::new(vec![image::Frame::new(
                 image::RgbaImage::new(1, 1),
             )]))
         };
-        for i in 1..=(MAX_PICTURES + 10) {
-            let id = Id::from_bytes([i as u8; 16]);
-            pictures.insert(id, make());
+        let initial_keep: HashSet<Id> = (1..=(MAX_PICTURES + 10))
+            .map(|i| Id::from_bytes([i as u8; 16]))
+            .collect();
+        covers.set_protected_raw(initial_keep.clone());
+        for &id in &initial_keep {
+            let g = covers.want(id, 88, now).unwrap_or_else(|| unreachable!());
+            assert!(covers.land(id, 88, g, Ok((make(), 4)), now).notify);
         }
-        let keep = HashSet::from([kept]);
-        let evicted = crate::covers::prune_unprotected(&mut pictures, &keep, MAX_PICTURES);
+        let evicted = covers.set_protected_raw(HashSet::from([kept]));
         assert_eq!(evicted.len(), MAX_PICTURES + 9);
-        assert_eq!(pictures.len(), 1);
-        assert!(pictures.contains_key(&kept));
+        assert_eq!(covers.len(), 1);
+        assert!(covers.contains(kept, 88));
 
         // A late completion for an art ID no longer in the queue is rejected
-        // and returned for atlas cleanup instead of repopulating `pictures`.
-        let rejected = take_picture(&mut pictures, &keep, late, make());
+        // and returned for atlas cleanup instead of repopulating `covers`.
+        let g = covers.want(late, 88, now).unwrap_or_else(|| unreachable!());
+        let rejected = covers.land(late, 88, g, Ok((make(), 4)), now).evicted;
         assert_eq!(rejected.len(), 1);
-        assert!(!pictures.contains_key(&late));
+        assert!(!covers.contains(late, 88));
 
         // A live queue larger than MAX_PICTURES keeps all of its current arts.
         let large_keep: HashSet<Id> = (1..=(MAX_PICTURES + 20))
             .map(|i| Id::from_bytes([i as u8; 16]))
             .collect();
+        covers.set_protected_raw(large_keep.clone());
         for &id in &large_keep {
-            assert!(take_picture(&mut pictures, &large_keep, id, make()).is_empty() || id == kept);
+            if let Some(g) = covers.want(id, 88, now) {
+                assert!(
+                    covers
+                        .land(id, 88, g, Ok((make(), 4)), now)
+                        .evicted
+                        .is_empty()
+                );
+            }
         }
-        assert_eq!(pictures.len(), MAX_PICTURES + 20);
+        assert_eq!(covers.len(), MAX_PICTURES + 20);
     }
 
     #[gpui::test]
@@ -1414,22 +1332,22 @@ mod tests {
         // Wait for the initial 503 failure to finish.
         let deadline = Instant::now() + Duration::from_secs(10);
         while card.read_with(cx, |card, _| {
-            requests.load(Ordering::SeqCst) < 1 || !card.in_flight.is_empty()
+            requests.load(Ordering::SeqCst) < 1 || card.covers.has_in_flight()
         }) {
             assert!(Instant::now() < deadline, "initial fetch did not finish");
             cx.run_until_parked();
             // sleep: yield to Tokio background server for the 503 response.
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!card.read_with(cx, |card, _| card.pictures.contains_key(&art)));
+        assert!(!card.read_with(cx, |card, _| card.covers.contains(art, 88)));
 
         // Simulate retry timer firing with an unchanged queue revision/entries.
         card.update(cx, |card, cx| {
-            card.retries = crate::covers::Retries::default();
+            card.covers.reset_retries();
             card.read(cx);
         });
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !card.read_with(cx, |card, _| card.pictures.contains_key(&art)) {
+        while !card.read_with(cx, |card, _| card.covers.contains(art, 88)) {
             assert!(
                 Instant::now() < deadline,
                 "queued cover was not retried on unchanged queue"

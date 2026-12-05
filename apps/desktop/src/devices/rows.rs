@@ -266,6 +266,17 @@ pub(super) fn under() -> Div {
     div().pl(px(LEAD + GAP)).pb(px(8.))
 }
 
+/// Quiet overflow note under an expanded group when more tracks exist than shown.
+pub(super) fn more_tracks(total: u64, shown: usize) -> Option<Div> {
+    let shown = shown as u64;
+    (total > shown).then(|| {
+        under().child(super::label(format!(
+            "And {}. List by track to see them all.",
+            crate::words::plural(total - shown, "more track")
+        )))
+    })
+}
+
 /// The line at the head of a list: what can be chosen in it at its left,
 /// and how it is put together at its right.
 pub(super) fn bar() -> Div {
