@@ -264,7 +264,7 @@ impl Rig {
                     (item, recording, appearance, rev),
                     )?;
                 }
-                crate::history_store::catalog_changed(write)?;
+                crate::history_store::catalog_changed(write, None)?;
                 Ok(String::new())
             })
             .unwrap();
@@ -360,7 +360,7 @@ impl Rig {
                     "UPDATE track_appearance SET display_artist_credit_id = ?1",
                     [credit],
                 )?;
-                crate::history_store::catalog_changed(write)?;
+                crate::history_store::catalog_changed(write, None)?;
                 Ok(String::new())
             })
             .unwrap();
@@ -870,7 +870,7 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
                  WHERE display_title = 'Low Tide' AND id <> ?1",
                 (merged, rev),
             )?;
-            crate::history_store::catalog_changed(write)?;
+            crate::history_store::catalog_changed(write, None)?;
             Ok(String::new())
         })
         .unwrap();
@@ -903,4 +903,627 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
         .unwrap()
         .unwrap();
     assert_eq!(page.plays, 1);
+}
+
+/// A change to the catalog moves only what it says it changed, and leaves
+/// what a rebuild would.
+mod scoped {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ritornel_domain::history::PlayRule;
+    use ritornel_store::{BindingRecord, CatalogDurableDelta, HistoryInputs};
+
+    use super::*;
+    use crate::history_projector::Phase;
+
+    /// A rig whose library runs history's hook, as the server's does, and
+    /// counts its runs.
+    fn hooked() -> (Rig, Arc<AtomicUsize>) {
+        let rig = rig();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        rig.library
+            .on_history_input_change(Arc::new(move |write, inputs| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                crate::history_store::catalog_changed(write, inputs)
+            }));
+        (rig, runs)
+    }
+
+    fn history(inputs: HistoryInputs) -> CatalogDurableDelta {
+        CatalogDurableDelta {
+            history: inputs,
+            ..CatalogDurableDelta::default()
+        }
+    }
+
+    fn names(names: &[&str]) -> HistoryInputs {
+        HistoryInputs {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..HistoryInputs::default()
+        }
+    }
+
+    fn entities(entities: Vec<i64>) -> HistoryInputs {
+        HistoryInputs {
+            entities,
+            ..HistoryInputs::default()
+        }
+    }
+
+    impl Rig {
+        /// Runs `sql` as a catalog projection that commits `delta`.
+        fn project(&self, sql: &[&str], delta: CatalogDurableDelta) {
+            let sql: Vec<String> = sql.iter().map(|sql| (*sql).to_owned()).collect();
+            let catalog = self.id("SELECT catalog_revision FROM library_meta");
+            self.library
+                .commit_catalog_projection(
+                    request("test.project"),
+                    catalog,
+                    Vec::new(),
+                    None,
+                    move |projection, _| {
+                        for statement in &sql {
+                            projection.execute(statement, [])?;
+                        }
+                        Ok(((), delta))
+                    },
+                )
+                .unwrap();
+        }
+
+        fn id(&self, sql: &str) -> i64 {
+            let sql = sql.to_owned();
+            self.library
+                .read(move |connection| Ok(connection.query_row(&sql, [], |row| row.get(0))?))
+                .unwrap()
+        }
+
+        fn revision(&self) -> i64 {
+            self.id("SELECT history_input_revision FROM library_meta")
+        }
+
+        /// Each name heard, and the library's artist or record it is found
+        /// to be.
+        fn found(&self) -> Vec<String> {
+            self.library
+                .read(|connection| {
+                    let mut statement = connection.prepare(
+                        "SELECT h.name_key || ' ' || coalesce(a.display_name, '-')
+                         FROM heard_artist h LEFT JOIN artist a ON a.id = h.library_artist_id
+                         WHERE h.name_key IS NOT NULL
+                         UNION ALL
+                         SELECT ha.name_key || '/' || h.name_key || ' '
+                                || coalesce((SELECT r.display_title || ' by ' || c.display_text
+                                             FROM release r
+                                             JOIN artist_credit c
+                                               ON c.id = r.display_artist_credit_id
+                                             WHERE r.release_group_id = h.library_group_id), '-')
+                         FROM heard_album h JOIN heard_artist ha ON ha.id = h.heard_artist_id
+                         ORDER BY 1",
+                    )?;
+                    let rows = statement.query_map([], |row| row.get(0))?;
+                    Ok(rows.collect::<Result<_, _>>()?)
+                })
+                .unwrap()
+        }
+
+        /// Every play derived, with its links: what a rebuild must leave as
+        /// the change left it.
+        fn derived(&self) -> Vec<String> {
+            let mut derived = self.library.read(crate::history_store::derived).unwrap();
+            derived.extend(self.links());
+            derived.extend(self.found());
+            derived
+        }
+
+        fn rebuilds_alike(&self) {
+            let incremental = self.derived();
+            self.rebuild();
+            assert_eq!(self.derived(), incremental);
+        }
+
+        /// The import's source item a scrobble of `title` was bound by.
+        fn scrobbled(&self, title: &str) -> i64 {
+            self.id(&format!(
+                "SELECT o.source_item_id FROM history_observation o
+                 JOIN play_event_observation x ON x.observation_id = o.id
+                 JOIN play_event pe ON pe.id = x.play_event_id
+                 JOIN recording r ON r.id = pe.recording_id
+                 WHERE r.display_title = '{title}'"
+            ))
+        }
+    }
+
+    #[test]
+    fn title_edit_runs_no_hook() {
+        let (rig, runs) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.ingest(vec![scrobble(1, "Calla Brandt", "Glasshouse", "Low Tide")]);
+        let (ran, revision) = (runs.load(Ordering::Relaxed), rig.revision());
+        rig.project(
+            &["UPDATE recording SET display_title = 'Low Tide (Live)'"],
+            CatalogDurableDelta::default(),
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), ran);
+        assert_eq!(rig.revision(), revision);
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn artist_rename_moves_names_both_ways() {
+        let (rig, runs) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.record(&["Moss Arcade"], "Tin Weather", &["Paper Kites"]);
+        rig.record(&["Moss Arcade"], "Second Tide", &["Salt Road"]);
+        rig.ingest(vec![
+            scrobble(4, "Calla Brandt", "Night Ferry", "Harbour Lights"),
+            scrobble(3, "Wren Hollow", "Fields", "Oak"),
+            scrobble(2, "Moss Arcade", "Elsewhere", "Not Theirs"),
+        ]);
+        assert_eq!(
+            rig.found(),
+            [
+                "calla brandt Calla Brandt",
+                "calla brandt/night ferry -",
+                "moss arcade -",
+                "moss arcade/elsewhere -",
+                "wren hollow -",
+                "wren hollow/fields -"
+            ]
+        );
+        let (ran, revision) = (runs.load(Ordering::Relaxed), rig.revision());
+        // Calla Brandt takes a name heard; of two namesakes, one is renamed,
+        // so the other takes theirs.
+        rig.project(
+            &[
+                "UPDATE artist SET display_name = 'Wren Hollow'
+                 WHERE display_name = 'Calla Brandt'",
+                "UPDATE artist SET display_name = 'Moss Arcadia'
+                 WHERE id = (SELECT max(id) FROM artist WHERE display_name = 'Moss Arcade')",
+            ],
+            history(names(&[
+                "Calla Brandt",
+                "Wren Hollow",
+                "Moss Arcade",
+                "Moss Arcadia",
+            ])),
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), ran + 1);
+        assert!(rig.revision() > revision);
+        assert_eq!(
+            rig.found(),
+            [
+                "calla brandt -",
+                "calla brandt/night ferry -",
+                "moss arcade Moss Arcade",
+                "moss arcade/elsewhere -",
+                "wren hollow Wren Hollow",
+                "wren hollow/fields -"
+            ]
+        );
+        rig.rebuilds_alike();
+        // A rename that makes a name two artists' leaves it no one's.
+        rig.project(
+            &["UPDATE artist SET display_name = 'Moss Arcade' WHERE display_name = 'Wren Hollow'"],
+            history(names(&["Wren Hollow", "Moss Arcade"])),
+        );
+        assert_eq!(
+            rig.found(),
+            [
+                "calla brandt -",
+                "calla brandt/night ferry -",
+                "moss arcade -",
+                "moss arcade/elsewhere -",
+                "wren hollow -",
+                "wren hollow/fields -"
+            ]
+        );
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn release_rename_moves_albums_both_ways_under_their_artist() {
+        let (rig, _) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.record(&["Odile Castellan"], "Harbour", &["Night Ferry"]);
+        rig.ingest(vec![
+            scrobble(4, "Calla Brandt", "Glasshouse", "Hidden Room"),
+            scrobble(3, "Calla Brandt", "Harbour", "Far Shore"),
+            scrobble(2, "Odile Castellan", "Harbour", "Deep Water"),
+        ]);
+        assert_eq!(
+            rig.found(),
+            [
+                "calla brandt Calla Brandt",
+                "calla brandt/glasshouse Glasshouse by Calla Brandt",
+                "calla brandt/harbour -",
+                "odile castellan Odile Castellan",
+                "odile castellan/harbour Harbour by Odile Castellan"
+            ]
+        );
+        let glasshouse = rig.id("SELECT id FROM release WHERE display_title = 'Glasshouse'");
+        rig.project(
+            &["UPDATE release SET display_title = 'Harbour' WHERE display_title = 'Glasshouse'"],
+            history(entities(vec![glasshouse])),
+        );
+        assert_eq!(
+            rig.found(),
+            [
+                "calla brandt Calla Brandt",
+                "calla brandt/glasshouse -",
+                "calla brandt/harbour Harbour by Calla Brandt",
+                "odile castellan Odile Castellan",
+                "odile castellan/harbour Harbour by Odile Castellan"
+            ]
+        );
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn regrouped_release_relinks_plays_heard_from_it() {
+        let (rig, _) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.record(&["Calla Brandt"], "Harbour", &["Night Ferry"]);
+        rig.ingest(vec![scrobble(1, "Calla Brandt", "Glasshouse", "Low Tide")]);
+        let glasshouse = rig.id("SELECT id FROM release WHERE display_title = 'Glasshouse'");
+        rig.project(
+            &["UPDATE release SET release_group_id =
+                 (SELECT release_group_id FROM release WHERE display_title = 'Harbour')
+               WHERE display_title = 'Glasshouse'"],
+            history(entities(vec![glasshouse])),
+        );
+        let heard_from = rig.id("SELECT h.release_group_id FROM play_event_album pa
+             JOIN heard_album h ON h.id = pa.heard_album_id");
+        assert_eq!(
+            heard_from,
+            rig.id("SELECT release_group_id FROM release WHERE display_title = 'Harbour'")
+        );
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn credit_change_relinks_only_plays_it_credits() {
+        let (rig, _) = hooked();
+        rig.record(
+            &["Calla Brandt"],
+            "Glasshouse",
+            &["Low Tide", "Paper Lanterns"],
+        );
+        rig.record(&["Odile Castellan"], "Harbour", &["Night Ferry"]);
+        rig.ingest(vec![
+            scrobble(3, "Calla Brandt", "Glasshouse", "Low Tide"),
+            scrobble(2, "Calla Brandt", "Glasshouse", "Paper Lanterns"),
+            scrobble(1, "Odile Castellan", "Harbour", "Night Ferry"),
+        ]);
+        let untouched = "SELECT max(pa.rev) FROM play_event_artist pa
+                         JOIN play_event pe ON pe.id = pa.play_event_id
+                         JOIN recording r ON r.id = pe.recording_id
+                         WHERE r.display_title = 'Night Ferry'";
+        let before = rig.id(untouched);
+        let odile =
+            "(SELECT display_artist_credit_id FROM release WHERE display_title = 'Harbour')";
+        // The appearance's credit, which a play heard from it follows.
+        let appearance = rig.id("SELECT id FROM track_appearance WHERE display_title = 'Low Tide'");
+        rig.project(
+            &[&format!(
+                "UPDATE track_appearance SET display_artist_credit_id = {odile}
+                 WHERE display_title = 'Low Tide'"
+            )],
+            history(entities(vec![appearance])),
+        );
+        assert_eq!(
+            plays_of(&rig.artists(), "Odile Castellan"),
+            [("odile castellan", 2, true)]
+        );
+        rig.rebuilds_alike();
+        // The recording's, which a play follows when its appearance credits
+        // no one.
+        let lanterns = [
+            rig.id("SELECT id FROM track_appearance WHERE display_title = 'Paper Lanterns'"),
+            rig.id("SELECT id FROM recording WHERE display_title = 'Paper Lanterns'"),
+        ];
+        rig.project(
+            &[
+                "UPDATE track_appearance SET display_artist_credit_id = NULL
+                 WHERE display_title = 'Paper Lanterns'",
+                &format!(
+                    "UPDATE recording SET display_artist_credit_id = {odile}
+                     WHERE display_title = 'Paper Lanterns'"
+                ),
+            ],
+            history(entities(lanterns.to_vec())),
+        );
+        assert_eq!(
+            plays_of(&rig.artists(), "Odile Castellan"),
+            [("odile castellan", 3, true)]
+        );
+        assert_eq!(rig.id(untouched), before, "a play credited alike is left");
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn merges_move_everything() {
+        let (rig, _) = hooked();
+        rig.record(&["Moss Arcade"], "Tin Weather", &["Paper Kites"]);
+        rig.record(&["Moss Arcade"], "Second Tide", &["Salt Road"]);
+        rig.ingest(vec![
+            scrobble(3, "Moss Arcade", "Tin Weather", "Paper Kites"),
+            scrobble(2, "Moss Arcade", "Second Tide", "Salt Road"),
+            scrobble(1, "Moss Arcade", "Elsewhere", "Not Theirs"),
+        ]);
+        assert_eq!(rig.found(), ["moss arcade -", "moss arcade/elsewhere -"]);
+        // The second artist, their record and its song merge into the
+        // first's, which the store learns from the realignment it is asked
+        // for.
+        rig.project(
+            &[
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 SELECT max(id), 'artist', min(id), 1 FROM artist",
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 SELECT max(id), 'release_group', min(id), 1 FROM release_group",
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 SELECT max(id), 'recording', min(id), 1 FROM recording",
+            ],
+            CatalogDurableDelta {
+                align_source_items: true,
+                ..CatalogDurableDelta::default()
+            },
+        );
+        assert_eq!(
+            rig.found(),
+            ["moss arcade Moss Arcade", "moss arcade/elsewhere -"]
+        );
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn placement_move_rebinds_its_plays_alone() {
+        let (rig, _) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.record(&["Odile Castellan"], "Harbour", &["Night Ferry"]);
+        rig.ingest(vec![
+            scrobble(2, "Calla Brandt", "Glasshouse", "Low Tide"),
+            scrobble(1, "Odile Castellan", "Harbour", "Night Ferry"),
+        ]);
+        // The same song, on Odile Castellan's record too.
+        rig.library
+            .write(request("test.appearance"), |write| {
+                let (c, rev) = (write.connection(), write.rev());
+                c.execute(
+                    "INSERT INTO entity (kind, public_uuid, rev) VALUES ('track', ?1, ?2)",
+                    (write.new_id()?.as_bytes().to_vec(), rev),
+                )?;
+                c.execute(
+                    "INSERT INTO track_appearance
+                       (id, public_id, recording_id, release_id, display_title,
+                        display_artist_credit_id, rev)
+                     SELECT ?1, (SELECT public_uuid FROM entity WHERE id = ?1), ta.recording_id,
+                            r.id, ta.display_title, ta.display_artist_credit_id, ?2
+                     FROM track_appearance ta, release r
+                     WHERE ta.display_title = 'Low Tide' AND r.display_title = 'Harbour'",
+                    (c.last_insert_rowid(), rev),
+                )?;
+                Ok(String::new())
+            })
+            .unwrap();
+        let moved = |recording: &str, appearance: &str| BindingRecord {
+            source_item_id: rig.scrobbled("Low Tide"),
+            recording_id: rig.id(&format!(
+                "SELECT id FROM recording WHERE display_title = '{recording}'"
+            )),
+            effective_recording_id: rig.id(&format!(
+                "SELECT id FROM recording WHERE display_title = '{recording}'"
+            )),
+            appearance_id: Some(rig.id(&format!(
+                "SELECT max(ta.id) FROM track_appearance ta JOIN release r ON r.id = ta.release_id
+                 WHERE ta.display_title = '{recording}' AND r.display_title = '{appearance}'"
+            ))),
+            method: "new",
+            needs_review: false,
+            across_albums: false,
+        };
+        let on_harbour = "SELECT count(*) FROM play_event_album pa
+                          JOIN heard_album h ON h.id = pa.heard_album_id
+                          JOIN release r ON r.release_group_id = h.release_group_id
+                          WHERE r.display_title = 'Harbour'";
+        // Same song, another record.
+        let same = moved("Low Tide", "Harbour");
+        rig.project(
+            &[],
+            CatalogDurableDelta {
+                bindings: vec![same],
+                ..CatalogDurableDelta::default()
+            },
+        );
+        assert_eq!(rig.id(on_harbour), 2);
+        rig.rebuilds_alike();
+        // Another song.
+        let other = moved("Night Ferry", "Harbour");
+        rig.project(
+            &[],
+            CatalogDurableDelta {
+                bindings: vec![other],
+                ..CatalogDurableDelta::default()
+            },
+        );
+        assert_eq!(
+            plays_of(&rig.artists(), "Odile Castellan"),
+            [("odile castellan", 2, true)]
+        );
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn detached_appearance_leaves_album_to_names() {
+        let (rig, _) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.ingest(vec![scrobble(1, "Calla Brandt", "Glasshouse", "Low Tide")]);
+        let recording = rig.id("SELECT id FROM recording WHERE display_title = 'Low Tide'");
+        let item = rig.scrobbled("Low Tide");
+        rig.project(
+            &[],
+            CatalogDurableDelta {
+                bindings: vec![BindingRecord {
+                    source_item_id: item,
+                    recording_id: recording,
+                    effective_recording_id: recording,
+                    appearance_id: None,
+                    method: "new",
+                    needs_review: false,
+                    across_albums: false,
+                }],
+                ..CatalogDurableDelta::default()
+            },
+        );
+        assert_eq!(
+            rig.found(),
+            [
+                "calla brandt Calla Brandt",
+                "calla brandt/glasshouse Glasshouse by Calla Brandt"
+            ]
+        );
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn retired_files_and_unreached_release_find_names_again() {
+        let (rig, _) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.ingest(vec![scrobble(
+            1,
+            "Calla Brandt",
+            "Night Ferry",
+            "Harbour Lights",
+        )]);
+        assert_eq!(
+            rig.found(),
+            ["calla brandt Calla Brandt", "calla brandt/night ferry -"]
+        );
+        rig.retire_files();
+        assert_eq!(
+            rig.found(),
+            ["calla brandt -", "calla brandt/night ferry -"]
+        );
+        rig.rebuilds_alike();
+        // The projection that follows says the release is reached no more.
+        let glasshouse = rig.id("SELECT id FROM release WHERE display_title = 'Glasshouse'");
+        rig.project(&[], history(entities(vec![glasshouse])));
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn rebuilt_display_moves_everything() {
+        let (rig, _) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.ingest(vec![scrobble(1, "Wren Hollow", "Fields", "Oak")]);
+        rig.project(
+            &["UPDATE artist SET display_name = 'Wren Hollow' WHERE display_name = 'Calla Brandt'"],
+            history(HistoryInputs {
+                everything: true,
+                ..HistoryInputs::default()
+            }),
+        );
+        assert_eq!(
+            rig.found(),
+            ["wren hollow Wren Hollow", "wren hollow/fields -"]
+        );
+        rig.rebuilds_alike();
+    }
+
+    /// Rebuilds, running `between` after the first attempt's batches, and
+    /// says how many attempts it took.
+    fn rebuild_around(rig: &Rig, between: impl Fn()) -> usize {
+        let attempts = AtomicUsize::new(0);
+        rig.history()
+            .project_history(
+                request("history.rebuild"),
+                PlayRule::CURRENT,
+                |_| String::new(),
+                |_, attempt, phase| {
+                    attempts.fetch_max(attempt, Ordering::Relaxed);
+                    if attempt == 1 && phase == Phase::AfterBatches {
+                        between();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        attempts.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn rebuild_begins_again_after_rename_alone() {
+        let (rig, _) = hooked();
+        rig.record(&["Calla Brandt"], "Glasshouse", &["Low Tide"]);
+        rig.ingest(vec![
+            scrobble(2, "Calla Brandt", "Glasshouse", "Low Tide"),
+            scrobble(1, "Wren Hollow", "Fields", "Oak"),
+        ]);
+        let title = || {
+            rig.project(
+                &["UPDATE recording SET display_title = 'Low Tide (Live)'"],
+                CatalogDurableDelta::default(),
+            );
+        };
+        assert_eq!(rebuild_around(&rig, title), 1);
+        let rename = || {
+            rig.project(
+                &["UPDATE artist SET display_name = 'Wren Hollow'"],
+                history(names(&["Calla Brandt", "Wren Hollow"])),
+            );
+        };
+        assert_eq!(rebuild_around(&rig, rename), 2);
+        assert_eq!(
+            rig.found(),
+            ["wren hollow Wren Hollow", "wren hollow/fields -"]
+        );
+        rig.rebuilds_alike();
+    }
+
+    #[test]
+    fn single_entity_lookups_scan_no_play() {
+        let (rig, _) = hooked();
+        let plans = rig
+            .library
+            .read(|connection| {
+                let mut plans = Vec::new();
+                for (sql, params) in [
+                    (
+                        format!(
+                            "SELECT pe.id FROM play_event pe
+                             WHERE pe.recording_id IS NOT NULL {}",
+                            super::super::PLAYS_OF
+                        ),
+                        "[1]",
+                    ),
+                    (
+                        format!(
+                            "SELECT pe.id FROM play_event pe WHERE {} 1",
+                            crate::history_store::PLAYS_OF_ITEMS
+                        ),
+                        "[1]",
+                    ),
+                    (crate::history_store::MOVED_REPEATS.to_owned(), "1"),
+                ] {
+                    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let rows = statement.query_map([params], |row| row.get::<_, String>(3))?;
+                    plans.push(rows.collect::<Result<Vec<_>, _>>()?.join("\n"));
+                }
+                Ok(plans)
+            })
+            .unwrap();
+        // Only source items, redirects and the lists of IDs made along the
+        // way are read through; every play and observation is looked up.
+        for plan in plans {
+            for line in plan.lines().filter(|line| line.starts_with("SCAN ")) {
+                let table = line.split_whitespace().nth(1);
+                let allowed = ["json_each", "entity_successor", "e", "t", "hit", "si"];
+                assert!(
+                    table.is_some_and(|table| allowed.contains(&table)),
+                    "{plan}"
+                );
+            }
+        }
+    }
 }

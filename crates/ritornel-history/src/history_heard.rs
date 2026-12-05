@@ -15,7 +15,7 @@ use ritornel_domain::normalize::{album_key, artist_key, artist_spelling};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Error, Id, Today};
-use ritornel_store::REACHED_RELEASE_R;
+use ritornel_store::{HistoryInputs, REACHED_RELEASE_R};
 
 /// The names an import's record gives its play.
 #[derive(serde::Deserialize)]
@@ -681,46 +681,50 @@ pub(crate) fn clear(connection: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
+/// The plays of a file placed on one of the entities `?1` names, read
+/// through redirects: a recording, an appearance, or a release one of its
+/// appearances is on.
+const PLAYS_OF: &str = "AND pe.id IN (
+    WITH e(id) AS (SELECT value FROM json_each(?1)
+                   UNION SELECT entity_id FROM entity_successor
+                   WHERE successor_id IN (SELECT value FROM json_each(?1))),
+         t(id) AS (SELECT id FROM e UNION SELECT id FROM track_appearance WHERE release_id IN e),
+         hit(id) AS (SELECT id FROM t
+                     UNION SELECT entity_id FROM entity_successor WHERE successor_id IN t)
+    SELECT x.play_event_id FROM placement a
+    JOIN history_observation y ON y.source_item_id = a.source_item_id
+    JOIN play_event_observation x ON x.observation_id = y.id
+    WHERE a.recording_id IN hit OR a.track_id IN hit)";
+
 /// What a change to the catalog moves of what plays were heard as, in its
 /// write: a bound play whose song's credit or record is no longer what it
-/// is linked to is linked again, and every name is found again. A play
-/// whose binding moved is derived again before this, and linked with it.
-pub(crate) fn catalog_changed(connection: &Connection, rev: i64) -> Result<bool, Error> {
+/// is linked to is linked again, and names are found again. With `inputs`,
+/// only the plays of the entities they name are looked at, and only the
+/// names with the keys of the artists they touch; without, every one. A
+/// play whose binding moved is derived again before this, and linked with
+/// it.
+pub(crate) fn catalog_changed(
+    connection: &Connection,
+    rev: i64,
+    inputs: Option<&HistoryInputs>,
+) -> Result<bool, Error> {
     let before = connection.total_changes();
     let mut linker = Linker::new(connection, rev);
-    // Each bound play, with the library's artists and record it is linked
-    // to.
-    let mut statement = connection.prepare(
-        "SELECT pe.id, pe.listener_id, pe.recording_id, pe.appearance_id, peo.observation_id,
-                pe.counts = 1 AND pe.excluded = 0, pe.local_date, pe.event_at_utc_ms,
-                (SELECT group_concat(h.artist_id) FROM play_event_artist pa
-                 JOIN heard_artist h ON h.id = pa.heard_artist_id
-                 WHERE pa.play_event_id = pe.id AND h.artist_id IS NOT NULL),
-                (SELECT h.release_group_id FROM play_event_album pa
-                 JOIN heard_album h ON h.id = pa.heard_album_id
-                 WHERE pa.play_event_id = pe.id)
-         FROM play_event pe
-         JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
-         WHERE pe.recording_id IS NOT NULL",
-    )?;
-    let bound: Vec<(ToLink, Option<String>, Option<i64>)> = statement
-        .query_map([], |row| {
-            Ok((
-                ToLink {
-                    event: row.get(0)?,
-                    listener: row.get(1)?,
-                    recording: row.get(2)?,
-                    appearance: row.get(3)?,
-                    primary: row.get(4)?,
-                    counted: row.get(5)?,
-                    local_date: row.get(6)?,
-                    at_ms: row.get(7)?,
-                },
-                row.get(8)?,
-                row.get(9)?,
-            ))
-        })?
-        .collect::<Result<_, _>>()?;
+    // Each bound play, or those of the entities that changed.
+    let bound = match inputs {
+        None => bound_plays(connection, None)?,
+        Some(inputs) if inputs.entities.is_empty() => Vec::new(),
+        Some(inputs) => {
+            // A play a correction binds is found by no file's placement.
+            let corrected: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM history_adjustment WHERE verb = 'set_recording')",
+                [],
+                |row| row.get(0),
+            )?;
+            let entities = serde_json::to_string(&inputs.entities)?;
+            bound_plays(connection, (!corrected).then_some(entities.as_str()))?
+        }
+    };
     let mut stale = BTreeSet::new();
     let mut moved = Vec::new();
     for (play, artists, record) in bound {
@@ -749,10 +753,83 @@ pub(crate) fn catalog_changed(connection: &Connection, rev: i64) -> Result<bool,
     for play in &moved {
         linker.link(play)?;
     }
-    // The catalog changed, so every name is found again.
-    linker.library_moved = true;
+    match inputs {
+        // The names with the key of an artist renamed, or credited on a
+        // release whose title, credit, record or reach changed, now or
+        // before, are found again, and the albums under them.
+        Some(inputs) => {
+            let credited: Vec<String> = connection
+                .prepare_cached(
+                    "SELECT a.display_name FROM artist_credit_name acn
+                     LEFT JOIN entity_successor s ON s.entity_id = acn.artist_id
+                     JOIN artist a ON a.id = coalesce(s.successor_id, acn.artist_id)
+                     WHERE a.display_name IS NOT NULL AND acn.artist_credit_id IN (
+                       SELECT value FROM json_each(?1)
+                       UNION SELECT display_artist_credit_id FROM release
+                       WHERE id IN (SELECT value FROM json_each(?2)))",
+                )?
+                .query_map(
+                    (
+                        serde_json::to_string(&inputs.credits)?,
+                        serde_json::to_string(&inputs.entities)?,
+                    ),
+                    |row| row.get(0),
+                )?
+                .collect::<Result<_, _>>()?;
+            let mut named =
+                connection.prepare_cached("SELECT id FROM heard_artist WHERE name_key = ?1")?;
+            for name in inputs.names.iter().chain(&credited) {
+                let row: Option<i64> = named
+                    .query_row([artist_key(name)], |row| row.get(0))
+                    .optional()?;
+                linker.artists_touched.extend(row);
+            }
+        }
+        // Anything may have changed, so every name is found again.
+        None => linker.library_moved = true,
+    }
     linker.finish()?;
     Ok(connection.total_changes() > before)
+}
+
+/// A bound play, with the library's artists and record it is linked to.
+type BoundPlay = (ToLink, Option<String>, Option<i64>);
+
+/// Each bound play, or those `only` keeps of [`PLAYS_OF`].
+fn bound_plays(connection: &Connection, only: Option<&str>) -> Result<Vec<BoundPlay>, Error> {
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT pe.id, pe.listener_id, pe.recording_id, pe.appearance_id, peo.observation_id,
+                pe.counts = 1 AND pe.excluded = 0, pe.local_date, pe.event_at_utc_ms,
+                (SELECT group_concat(h.artist_id) FROM play_event_artist pa
+                 JOIN heard_artist h ON h.id = pa.heard_artist_id
+                 WHERE pa.play_event_id = pe.id AND h.artist_id IS NOT NULL),
+                (SELECT h.release_group_id FROM play_event_album pa
+                 JOIN heard_album h ON h.id = pa.heard_album_id
+                 WHERE pa.play_event_id = pe.id)
+         FROM play_event pe
+         JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
+         WHERE pe.recording_id IS NOT NULL {}",
+        if only.is_some() { PLAYS_OF } else { "" }
+    ))?;
+    let bound = statement
+        .query_map(rusqlite::params_from_iter(only), |row| {
+            Ok((
+                ToLink {
+                    event: row.get(0)?,
+                    listener: row.get(1)?,
+                    recording: row.get(2)?,
+                    appearance: row.get(3)?,
+                    primary: row.get(4)?,
+                    counted: row.get(5)?,
+                    local_date: row.get(6)?,
+                    at_ms: row.get(7)?,
+                },
+                row.get(8)?,
+                row.get(9)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(bound)
 }
 
 /// Makes every row the History lists from what its links say, as a rebuild

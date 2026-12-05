@@ -27,10 +27,10 @@ use sha2::{Digest, Sha256};
 use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_domain::scrobble::same_track;
-use ritornel_store::HistorySnapshotToken;
 use ritornel_store::history_record::{CorrectionRecord, RECORD_VERSION, ScrobbleRecord};
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
 pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
+use ritornel_store::{HistoryInputs, HistorySnapshotToken};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
@@ -1637,10 +1637,30 @@ fn correction_affected_observations(
     Ok(affected)
 }
 
+/// The plays with an observation of one of the source items `:items` names,
+/// as a condition on `pe` that [`stale_bindings`] narrows to.
+pub(crate) const PLAYS_OF_ITEMS: &str = "pe.id IN (
+    SELECT x.play_event_id FROM history_observation y
+    JOIN play_event_observation x ON x.observation_id = y.id
+    WHERE y.source_item_id IN (SELECT value FROM json_each(:items))) AND";
+
+/// The device lines of a source item the write `?1` moved that corroborate
+/// another's play: one can move while the primary file stays put. Each
+/// `CROSS JOIN` keeps SQLite reading from the source items, not every
+/// device line.
+pub(crate) const MOVED_REPEATS: &str = "SELECT o.id FROM source_item si
+    CROSS JOIN history_observation o ON o.source_item_id = si.id
+    CROSS JOIN play_event_observation m ON m.observation_id = o.id
+    CROSS JOIN play_event pe ON pe.id = m.play_event_id
+    WHERE si.rev = ?1 AND m.joined_by = 'repeat' AND o.kind = 'device_log'
+      AND si.id <> pe.source_item_id";
+
 /// The plays whose binding is not what derivation would give them now: a
 /// scan, a merge or an observation correction has moved what they point to
-/// since they were derived.
-fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
+/// since they were derived. Of the plays of these source items alone, when
+/// `items` (a JSON array) is given.
+fn stale_bindings(connection: &Connection, items: Option<&str>) -> Result<BTreeSet<i64>, Error> {
+    let only = if items.is_some() { PLAYS_OF_ITEMS } else { "" };
     let has_overrides: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM history_adjustment WHERE verb = 'set_recording')",
         [],
@@ -1665,7 +1685,7 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
         Vec::new()
     };
     if active.is_empty() {
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare(&format!(
             "SELECT peo.observation_id FROM play_event pe
              JOIN play_event_observation peo ON peo.play_event_id = pe.id
              LEFT JOIN placement a ON a.source_item_id = pe.source_item_id
@@ -1674,13 +1694,13 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
              LEFT JOIN track_appearance ta_canon
                ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
              LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
-             WHERE pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
+             WHERE {only} (pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
                 OR pe.appearance_id IS NOT
                    (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                               = coalesce(sr.successor_id, a.recording_id)
-                         THEN coalesce(sta.successor_id, a.track_id) END)",
-        )?;
-        let rows = statement.query_map([], |row| row.get(0))?;
+                         THEN coalesce(sta.successor_id, a.track_id) END))"
+        ))?;
+        let rows = statement.query_map(rusqlite::params_from_iter(items), |row| row.get(0))?;
         return Ok(rows.collect::<Result<_, _>>()?);
     }
 
@@ -1688,7 +1708,7 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
     // per play set-wise in SQL and compare each play against its winner (or
     // against its source item's assignment when no override matches it).
     let encoded = serde_json::to_string(&active)?;
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare(&format!(
         "WITH active(corr_id, want_rec, want_app) AS (
              SELECT CAST(json_extract(value, '$[0]') AS INTEGER),
                     CAST(json_extract(value, '$[1]') AS INTEGER),
@@ -1748,25 +1768,27 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
            ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
          LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
          JOIN play_event_observation peo ON peo.play_event_id = pe.id
-         WHERE (w.play_event_id IS NOT NULL
+         WHERE {only} ((w.play_event_id IS NOT NULL
                 AND (pe.recording_id IS NOT w.want_rec OR pe.appearance_id IS NOT w.want_app))
             OR (w.play_event_id IS NULL
                 AND (pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
                      OR pe.appearance_id IS NOT
                         (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                                    = coalesce(sr.successor_id, a.recording_id)
-                              THEN coalesce(sta.successor_id, a.track_id) END)))",
-    )?;
-    let rows = statement.query_map([encoded], |row| row.get(0))?;
+                              THEN coalesce(sta.successor_id, a.track_id) END))))"
+    ))?;
+    let params = std::iter::once(encoded.as_str()).chain(items);
+    let rows = statement.query_map(rusqlite::params_from_iter(params), |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// What a change to the catalog moves, in its write: plays follow their
 /// source items' new bindings, and what each play was heard as follows the
-/// catalog.
-pub fn catalog_changed(write: &Write<'_>) -> Result<(), Error> {
-    rebind(write)?;
-    if crate::history_heard::catalog_changed(write.connection(), write.rev())? {
+/// catalog. Only what `inputs` says changed, when they are given.
+pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Result<(), Error> {
+    let inputs = inputs.filter(|inputs| !inputs.everything);
+    rebind_items(write, inputs.map(|inputs| inputs.source_items.as_slice()))?;
+    if crate::history_heard::catalog_changed(write.connection(), write.rev(), inputs)? {
         write.touch(crate::InvalidationSet::STATS);
     }
     Ok(())
@@ -1777,17 +1799,18 @@ pub fn catalog_changed(write: &Write<'_>) -> Result<(), Error> {
 /// matcher's.
 #[doc(hidden)]
 pub fn rebind(write: &Write<'_>) -> Result<(), Error> {
+    rebind_items(write, None)
+}
+
+/// As [`rebind`], of the plays of these source items alone when given.
+fn rebind_items(write: &Write<'_>, items: Option<&[i64]>) -> Result<(), Error> {
     let connection = write.connection();
-    let mut stale = stale_bindings(connection)?;
-    // A corroborating device line can move while the primary file stays put.
-    let mut repeats = connection.prepare_cached(
-        "SELECT o.id FROM play_event_observation m
-         JOIN play_event pe ON pe.id = m.play_event_id
-         JOIN history_observation o ON o.id = m.observation_id
-         JOIN source_item si ON si.id = o.source_item_id AND si.rev = ?1
-         WHERE m.joined_by = 'repeat' AND o.kind = 'device_log'
-           AND si.id <> pe.source_item_id",
-    )?;
+    if items.is_some_and(<[i64]>::is_empty) {
+        return Ok(());
+    }
+    let items = items.map(serde_json::to_string).transpose()?;
+    let mut stale = stale_bindings(connection, items.as_deref())?;
+    let mut repeats = connection.prepare_cached(MOVED_REPEATS)?;
     for row in repeats.query_map([write.rev()], |row| row.get(0))? {
         stale.insert(row?);
     }

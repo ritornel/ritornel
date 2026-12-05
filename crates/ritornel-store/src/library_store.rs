@@ -251,8 +251,10 @@ pub type CommitHook = Arc<dyn Fn(Committed) + Send + Sync>;
 
 /// Runs inside the write transaction whenever a write marks history inputs as
 /// changed via [`Write::advance_history_input_revision`], right after
-/// `library_meta.history_input_revision` advances.
-pub type HistoryInputHook = Arc<dyn Fn(&Write<'_>) -> Result<(), Error> + Send + Sync>;
+/// `library_meta.history_input_revision` advances: with what a catalog
+/// projection changed, or `None` when anything may have.
+pub type HistoryInputHook =
+    Arc<dyn Fn(&Write<'_>, Option<&HistoryInputs>) -> Result<(), Error> + Send + Sync>;
 
 /// What `library_meta` says: which library this is, which server may write
 /// it, and how far it has come.
@@ -324,10 +326,41 @@ pub struct CatalogDurableDelta {
     pub versions_json: Option<String>,
     /// Library invalidation domains touched by this projection.
     pub touched: InvalidationSet,
-    /// Whether shown catalog or identity inputs to history derivation changed.
-    pub history_input_changed: bool,
+    /// What changed of the catalog that history derivation reads.
+    pub history: HistoryInputs,
     /// Optional serialized result JSON (recorded when `request.command` is `Some`).
     pub result_json: String,
+}
+
+/// What a catalog projection changed that history derivation reads: plays'
+/// bindings, what bound plays are linked to, and which of the library's
+/// artists and records a play's names are. Empty when nothing it reads
+/// changed, such as on a song's new title.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct HistoryInputs {
+    /// The display was rebuilt or entities were merged: everything moves.
+    pub everything: bool,
+    /// `source_item.id`s whose placement moved: what the store fills in from
+    /// [`CatalogDurableDelta::bindings`].
+    pub source_items: Vec<i64>,
+    /// Recordings and appearances whose credit changed, and releases whose
+    /// title, credit, release group or reach by a file changed.
+    pub entities: Vec<i64>,
+    /// `artist_credit.id`s those releases held before.
+    pub credits: Vec<i64>,
+    /// Artists' display names before and after a rename.
+    pub names: Vec<String>,
+}
+
+impl HistoryInputs {
+    /// Whether nothing history reads changed.
+    pub fn is_empty(&self) -> bool {
+        !self.everything
+            && self.source_items.is_empty()
+            && self.entities.is_empty()
+            && self.credits.is_empty()
+            && self.names.is_empty()
+    }
 }
 
 /// What [`LibraryStore::commit_catalog_projection`] passes into the
@@ -1018,6 +1051,9 @@ impl LibraryStore {
             };
 
             apply_catalog_durable_delta(tx.conn, rev, &delta)?;
+            let history = &mut delta.history;
+            history.everything |= delta.align_source_items;
+            history.source_items = delta.bindings.iter().map(|b| b.source_item_id).collect();
             tx.conn.execute(
                 "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
                 [current_catalog_rev],
@@ -1030,14 +1066,14 @@ impl LibraryStore {
                 nothing_shown: Cell::new(false),
                 touched: Cell::new(Some(delta.touched)),
                 catalog_changed: Cell::new(false),
-                history_input_changed: Cell::new(
-                    delta.history_input_changed
-                        || !delta.bindings.is_empty()
-                        || delta.align_source_items,
-                ),
+                history_input_changed: Cell::new(!delta.history.is_empty()),
                 scope: Cell::new(WriteScope::NonCatalog),
             };
-            flush_history_input(&write, on_history_input_change.as_ref())?;
+            flush_history_input(
+                &write,
+                on_history_input_change.as_ref(),
+                Some(&delta.history),
+            )?;
             let touched = write.touched();
             let shown = !touched.is_empty();
             let result_json = std::mem::take(&mut delta.result_json);
@@ -1537,6 +1573,7 @@ fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64), Error> 
 fn flush_history_input(
     write: &Write<'_>,
     on_history_input_change: Option<&HistoryInputHook>,
+    inputs: Option<&HistoryInputs>,
 ) -> Result<(), Error> {
     if !write.history_input_changed.get() {
         return Ok(());
@@ -1546,7 +1583,7 @@ fn flush_history_input(
         [write.rev()],
     )?;
     if let Some(hook) = on_history_input_change {
-        hook(write)?;
+        hook(write, inputs)?;
     }
     Ok(())
 }
@@ -1586,7 +1623,7 @@ fn write_in(
         )?;
         catalog_revision = rev;
     }
-    flush_history_input(&write, on_history_input_change)?;
+    flush_history_input(&write, on_history_input_change, None)?;
     let touched = write.touched();
     let shown = !touched.is_empty();
 
@@ -2578,7 +2615,7 @@ mod tests {
             let store = in_memory(&Arc::new(FixedClock::at(T0)));
             let hook_revs: Arc<Mutex<Vec<i64>>> = Arc::default();
             let sink = Arc::clone(&hook_revs);
-            store.on_history_input_change(Arc::new(move |write| {
+            store.on_history_input_change(Arc::new(move |write, _| {
                 let stored: i64 = write.connection().query_row(
                     "SELECT history_input_revision FROM library_meta WHERE id = 1",
                     [],
@@ -2644,7 +2681,7 @@ mod tests {
             assert_eq!(*hook_revs.lock().unwrap(), vec![3]);
 
             // If the hook fails, the whole write rolls back cleanly.
-            store.on_history_input_change(Arc::new(|_| Err(Error::Invalid("hook failed"))));
+            store.on_history_input_change(Arc::new(|_, _| Err(Error::Invalid("hook failed"))));
             let failed = store.write(request("test.fail", None), |write| {
                 write.advance_history_input_revision();
                 set("rolled_back")(write)

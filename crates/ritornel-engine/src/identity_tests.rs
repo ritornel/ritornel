@@ -3077,7 +3077,8 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
         })
         .unwrap();
 
-    // Metadata edit advances `history_input_revision` and emits `InvalidationSet::METADATA`.
+    // A title edit emits `InvalidationSet::METADATA` but leaves `history_input_revision`, which
+    // no play's derivation or link reads.
     let edit_written = rig
         .library
         .set_metadata_edit(
@@ -3095,7 +3096,7 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
     assert!(edit_written.projected);
     let last_commit = *commits.lock().unwrap().last().unwrap();
     assert!(last_commit.touched.contains(InvalidationSet::METADATA));
-    assert_eq!(history_rev(&rig), last_commit.revision);
+    assert_eq!(history_rev(&rig), meta_after_scan.revision);
 
     // Check schema constraints on `curation_decision`.
     let decision_id: i64 = rig
@@ -3252,6 +3253,99 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
         seen.iter()
             .any(|c| c.method == "catalog.project" && c.touched.contains(InvalidationSet::METADATA))
     );
+}
+
+#[test]
+fn history_hook_hears_only_what_history_reads() {
+    use ritornel_domain::library::Kind;
+    use ritornel_store::HistoryInputs;
+    use std::sync::{Arc, Mutex};
+
+    let mut rig = Rig::new();
+    let heard: Arc<Mutex<Vec<Option<HistoryInputs>>>> = Arc::default();
+    let seen = Arc::clone(&heard);
+    rig.library
+        .on_history_input_change(Arc::new(move |write, inputs| {
+            seen.lock().unwrap().push(inputs.cloned());
+            ritornel_history::history_store::catalog_changed(write, inputs)
+        }));
+    let drain = || -> Vec<Option<HistoryInputs>> { heard.lock().unwrap().drain(..).collect() };
+    rig.put(FLAC, "a.flac");
+    rig.scan();
+    let (item, release): (i64, i64) = (
+        rig.one("SELECT id FROM source_item").parse().unwrap(),
+        rig.one("SELECT id FROM release").parse().unwrap(),
+    );
+    // The first projection binds the file, which reaches its release.
+    let first = drain();
+    assert!(
+        first
+            .iter()
+            .flatten()
+            .any(|inputs| inputs.source_items == [item]
+                && inputs.entities.contains(&release)
+                && !inputs.everything),
+        "{first:?}"
+    );
+    let pid = |table: &str| -> crate::Id {
+        let table = table.to_owned();
+        rig.library
+            .read(move |c| {
+                Ok(
+                    c.query_row(&format!("SELECT public_id FROM {table}"), [], |row| {
+                        Ok(crate::Id::from_bytes(row.get(0)?))
+                    })?,
+                )
+            })
+            .unwrap()
+    };
+    let edit = |kind: Kind, entity: crate::Id, field: &str, value: &str| {
+        let request = WriteRequest {
+            method: "edit.set",
+            command: None,
+            client: None,
+        };
+        let written = rig
+            .library
+            .set_metadata_edit(request, kind, entity, field, value);
+        assert!(written.unwrap().projected);
+    };
+    // No play's derivation or link reads a title, a date or a type.
+    edit(
+        Kind::Recording,
+        pid("recording"),
+        "title",
+        "Paper Kites (Live)",
+    );
+    edit(
+        Kind::TrackAppearance,
+        pid("track_appearance"),
+        "title",
+        "Paper Kites II",
+    );
+    edit(Kind::Release, pid("release"), "date", "1999");
+    edit(
+        Kind::ReleaseGroup,
+        pid("release_group"),
+        "primary_type",
+        "ep",
+    );
+    assert_eq!(drain(), []);
+    // A name heard can be a renamed artist's, or no longer be.
+    let old = rig.one("SELECT display_name FROM artist");
+    edit(Kind::Artist, pid("artist"), "name", "Wren Hollow");
+    let names = HistoryInputs {
+        names: vec![old, "Wren Hollow".to_owned()],
+        ..HistoryInputs::default()
+    };
+    assert_eq!(drain(), [Some(names)]);
+    // An album's name heard can be a retitled release's.
+    edit(Kind::Release, pid("release"), "album", "Second Tide");
+    let retitled = HistoryInputs {
+        entities: vec![release],
+        ..HistoryInputs::default()
+    };
+    assert_eq!(drain(), [Some(retitled)]);
 }
 
 #[test]

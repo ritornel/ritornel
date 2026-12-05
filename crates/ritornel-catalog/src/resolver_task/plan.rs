@@ -11,7 +11,8 @@ use ritornel_domain::library::{ArtistKeyKind, Kind, Library, Ref, Resolution, Su
 use ritornel_domain::normalize::normalize;
 use ritornel_domain::{EXTRACTOR_VERSION, NORMALIZER_VERSION};
 use ritornel_store::{
-    AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection, InvalidationSet,
+    AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection, HistoryInputs,
+    InvalidationSet,
 };
 
 use super::resident::{EntityMembers, FactsUpsert, Shown};
@@ -55,6 +56,7 @@ pub(crate) struct Plan {
     before_live: EntityMembers,
     emptied_entities: HashSet<(Kind, EntityKey)>,
     unrecorded_empties: EntityMembers,
+    history: HistoryInputs,
     versions: bool,
     resolver: i64,
 }
@@ -239,6 +241,59 @@ impl Plan {
                 Ref::New(_) => true,
             });
 
+        // What history reads of rows that stay: credits, release groups, the
+        // titles of releases and the names of artists.
+        let mut history = HistoryInputs {
+            everything: wipe_display || successors_changed,
+            ..HistoryInputs::default()
+        };
+        for o in &resolution.recordings {
+            if let Ref::Row(r) = o.r
+                && shown
+                    .recordings
+                    .get(&r)
+                    .is_none_or(|(_, c)| o.projected && !same_ref(credit(o.credit), *c))
+            {
+                history.entities.push(r.raw());
+            }
+        }
+        for o in &resolution.appearances {
+            if let Ref::Row(r) = o.r
+                && shown
+                    .appearances
+                    .get(&r)
+                    .is_none_or(|(_, c, ..)| !same_ref(credit(o.credit), *c))
+            {
+                history.entities.push(r.raw());
+            }
+        }
+        for o in &resolution.releases {
+            let Ref::Row(r) = o.r else { continue };
+            let moved = match shown.releases.get(&r) {
+                Some((group, title, c, ..)) => {
+                    let recredited = !same_ref(credit(o.credit), *c);
+                    if recredited {
+                        history.credits.extend(c.map(|c| c.raw()));
+                    }
+                    recredited
+                        || *title != o.title
+                        || !same_ref(resolution.groups.get(o.group).map(|g| g.r), Some(*group))
+                }
+                None => true,
+            };
+            if moved {
+                history.entities.push(r.raw());
+            }
+        }
+        for o in &resolution.artists {
+            if let Ref::Row(r) = o.r
+                && let Some((old, ..)) = shown.artists.get(&r)
+                && old.as_deref() != Some(o.name.as_str())
+            {
+                history.names.extend(old.iter().chain([&o.name]).cloned());
+            }
+        }
+
         let mut artist_key_writes = Vec::new();
         let mut stale_artist_key_deletes = Vec::new();
         let mut reached_keyed = HashSet::new();
@@ -378,6 +433,7 @@ impl Plan {
             before_live,
             emptied_entities,
             unrecorded_empties,
+            history,
             versions: false,
             resolver,
         };
@@ -440,7 +496,6 @@ impl Plan {
         allocated: &[AllocatedEntity],
     ) -> Result<(CommittedPatch, CatalogDurableDelta), Error> {
         let (conn, rev) = (projection, projection.rev());
-        let changes_shown = self.changes_shown();
         let mut done = Resolved::default();
         let mut created_entities: Vec<(Kind, EntityKey)> = Vec::new();
         let mut created_any = false;
@@ -991,6 +1046,15 @@ impl Plan {
             .map(|(id, v)| (id.raw(), v.clone()))
             .collect();
         let versions_json = self.versions.then(|| versions(self.resolver));
+        // A release a file reaches now and did not, or the other way round.
+        let mut history = self.history;
+        for key in self.before_live.keys().chain(after_live.keys()) {
+            if key.0 == Kind::Release
+                && self.before_live.contains_key(key) != after_live.contains_key(key)
+            {
+                history.entities.push(key.1.raw());
+            }
+        }
         let delta = CatalogDurableDelta {
             stale_artist_key_deletes,
             artist_key_inserts,
@@ -1001,7 +1065,7 @@ impl Plan {
             emptied_memory_inserts,
             versions_json,
             touched,
-            history_input_changed: changes_shown || self.wipe_display,
+            history,
             result_json: serde_json::to_string(&done)?,
         };
         let patch = CommittedPatch {
