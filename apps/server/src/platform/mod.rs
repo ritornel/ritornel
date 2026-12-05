@@ -257,17 +257,17 @@ mod fallback {
 
     /// No volume is looked for here.
     #[cfg(feature = "portable-sync")]
-    pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
+    pub(crate) fn volumes() -> Vec<ritornel_sync::device::Volume> {
         Vec::new()
     }
 
     #[cfg(feature = "portable-sync")]
-    pub(crate) fn disk_of(_: &ritornel_device::Volume) -> std::io::Result<String> {
+    pub(crate) fn disk_of(_: &ritornel_sync::device::Volume) -> std::io::Result<String> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
     #[cfg(feature = "portable-sync")]
-    pub(crate) fn eject_volume(_: &ritornel_device::Volume) -> std::io::Result<()> {
+    pub(crate) fn eject_volume(_: &ritornel_sync::device::Volume) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "ejecting a volume is built for macOS, Linux and Windows only so far",

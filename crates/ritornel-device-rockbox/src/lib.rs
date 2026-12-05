@@ -355,12 +355,25 @@ mod tests {
         let mut session = RockboxDriver::default()
             .open(&volume(dir.path(), None))
             .unwrap();
-        assert!(session.play_logs().unwrap().is_empty());
+        assert!(session.play_log().unwrap().play_logs().unwrap().is_empty());
         write(dir.path(), ".rockbox/playback.log", "# Started\n");
-        assert_eq!(session.play_logs().unwrap()[0].name, LOG);
-        assert_eq!(session.read_play_log(LOG, 2, 7).unwrap(), b"Started");
+        assert_eq!(
+            session.play_log().unwrap().play_logs().unwrap()[0].name,
+            LOG
+        );
+        assert_eq!(
+            session
+                .play_log()
+                .unwrap()
+                .read_play_log(LOG, 2, 7)
+                .unwrap(),
+            b"Started"
+        );
         assert!(matches!(
-            session.read_play_log("config.cfg", 0, 1),
+            session
+                .play_log()
+                .unwrap()
+                .read_play_log("config.cfg", 0, 1),
             Err(DeviceError::NotFound)
         ));
         let page = session
@@ -384,7 +397,7 @@ mod tests {
                 .unwrap()
         };
         let names = || -> Vec<String> {
-            let logs = open().play_logs().unwrap();
+            let logs = open().play_log().unwrap().play_logs().unwrap();
             logs.into_iter().map(|log| log.name).collect()
         };
         assert!(names().is_empty());
@@ -418,7 +431,11 @@ mod tests {
         );
         let driver = RockboxDriver::default();
         for (name, n) in found.iter().zip([1, 2, 3, 4, 6, 5]) {
-            let bytes = open().read_play_log(name, 0, 100).unwrap();
+            let bytes = open()
+                .play_log()
+                .unwrap()
+                .read_play_log(name, 0, 100)
+                .unwrap();
             assert_eq!(bytes, line(n).as_bytes(), "{name}");
             assert_eq!(driver.play_lines(name, &bytes).len(), 1, "{name}");
         }
@@ -437,7 +454,7 @@ mod tests {
             let path = dir.path().join(log);
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
-            assert!(open().play_logs().is_err(), "{log}");
+            assert!(open().play_log().unwrap().play_logs().is_err(), "{log}");
             fs::remove_dir(&path).unwrap();
             write(dir.path(), log, &line(1));
         }

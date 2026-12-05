@@ -9,10 +9,6 @@ use ritornel_contract::{
     SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceProblemReason,
     SyncDeviceSetup,
 };
-use ritornel_device::{
-    CarryUsage, DeviceError, DeviceSession, Expected, InventoryScope, Logging, Marker, Object,
-    ObjectKey, ObjectPath, PlaySource, Probe, Signature, Storage, Token,
-};
 use ritornel_engine::sync::{
     Doubt, DoubtFound, DoubtTarget, MarkerState, ReadRecord, Seen, StoredProbe, SyncTarget,
     reads_needed,
@@ -20,6 +16,10 @@ use ritornel_engine::sync::{
 use ritornel_engine::{
     CounterEntry, DeviceCounterRead, DeviceLogInventory, DeviceLogRead, Error, Id, LibraryStore,
     SystemTimekeeper, Timekeeper,
+};
+use ritornel_sync::device::{
+    CarryUsage, DeviceError, DeviceSession, Expected, InventoryScope, Logging, Marker, Object,
+    ObjectKey, ObjectPath, PlaySource, Probe, Signature, Storage, Token,
 };
 use tracing::{info, warn};
 
@@ -434,7 +434,8 @@ fn read_session(
             return Err(ReadFailed::Stopped);
         }
         let verified_keys = seen.verified_keys(&baselines, &doubted);
-        let usage = session.read_usage()?;
+        let counters = session.play_counters().ok_or(DeviceError::Unsupported)?;
+        let usage = counters.read_usage()?;
         let usage_map: HashMap<ObjectKey, CarryUsage> = usage
             .iter()
             .map(|entry| {
@@ -627,7 +628,7 @@ fn signature(
                 .next()
                 .map(|object| Signature {
                     bytes: object.bytes,
-                    sampled: ritornel_device::Digest([0; 32]),
+                    sampled: ritornel_sync::device::Digest([0; 32]),
                 }))
         }
         Err(error) => Err(error),
@@ -667,7 +668,7 @@ pub(super) fn whole_if(
 fn unread(signature: Signature) -> Expected {
     Expected {
         signature,
-        digest: ritornel_device::Digest([0; 32]),
+        digest: ritornel_sync::device::Digest([0; 32]),
     }
 }
 
@@ -706,7 +707,10 @@ fn read_logs(
     stopped: &dyn Fn() -> bool,
 ) -> Result<(Vec<NamedLog>, Logs), ReadFailed> {
     let (mut logs, mut read) = (Vec::new(), Logs::Read);
-    for log in session.play_logs()? {
+    let Some(source) = session.play_log() else {
+        return Ok((logs, read));
+    };
+    for log in source.play_logs()? {
         if log.bytes > LOG_MAX {
             warn!(log = %log.name, bytes = log.bytes, "a log is too long to be read");
             read = Logs::TooLong;
@@ -722,7 +726,7 @@ fn read_logs(
             if block == 0 {
                 break;
             }
-            let part = session.read_play_log(&log.name, bytes.len() as u64, block)?;
+            let part = source.read_play_log(&log.name, bytes.len() as u64, block)?;
             if part.is_empty() {
                 break;
             }
@@ -749,7 +753,7 @@ fn log_read<'a>(
         clock: probe
             .device_ms
             .zip(probe.host_ms)
-            .map(|(device_ms, host_ms)| ritornel_device::ClockPair { device_ms, host_ms }),
+            .map(|(device_ms, host_ms)| ritornel_sync::device::ClockPair { device_ms, host_ms }),
         host_zone,
     }
 }
@@ -814,8 +818,8 @@ fn stored(here: &Here, probe: &Probe, storage: &Storage, now_ms: i64) -> StoredP
         device_ms: probe.clock.map(|clock| clock.device_ms),
         host_ms: probe.clock.map(|clock| clock.host_ms),
         log_clock: probe.log_clock.map(|clock| match clock {
-            ritornel_device::LogClock::Local => SyncDeviceLogClock::Local,
-            ritornel_device::LogClock::Utc => SyncDeviceLogClock::Utc,
+            ritornel_sync::device::LogClock::Local => SyncDeviceLogClock::Local,
+            ritornel_sync::device::LogClock::Utc => SyncDeviceLogClock::Utc,
         }),
         host_zone: SystemTimekeeper.zone(),
         notes: probe.notes.clone(),
@@ -830,8 +834,8 @@ fn stored(here: &Here, probe: &Probe, storage: &Storage, now_ms: i64) -> StoredP
 mod tests {
     use std::cell::Cell;
 
-    use ritornel_device::{
-        Authority, Close, InventoryPage, PlayLog, Progress, Put, Result, Sidecars,
+    use ritornel_sync::device::{
+        Authority, Close, InventoryPage, PlayLog, PlayLogSource, Progress, Put, Result,
     };
 
     use super::*;
@@ -844,18 +848,6 @@ mod tests {
     }
 
     impl DeviceSession for Holding {
-        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
-            let log = |(name, bytes): &(&str, u64)| PlayLog {
-                name: (*name).to_owned(),
-                bytes: *bytes,
-            };
-            Ok(self.said.iter().map(log).collect())
-        }
-        fn read_play_log(&mut self, _: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-            self.reads.set(self.reads.get() + 1);
-            let left = self.bytes.saturating_sub(usize::try_from(offset).unwrap());
-            Ok(vec![b'.'; left.min(len)])
-        }
         fn probe(&mut self) -> Result<Probe> {
             Err(DeviceError::Unsupported)
         }
@@ -900,14 +892,29 @@ mod tests {
         fn clear_partial(&mut self, _: &Authority) -> Result<()> {
             Err(DeviceError::Unsupported)
         }
-        fn clear_sidecars(&mut self, _: &Authority, _: &[ObjectKey]) -> Result<Sidecars> {
-            Err(DeviceError::Unsupported)
-        }
         fn flush(&mut self) -> Result<()> {
             Ok(())
         }
         fn close(self: Box<Self>, _: Close) -> Result<()> {
             Ok(())
+        }
+        fn play_log(&mut self) -> Option<&mut dyn PlayLogSource> {
+            Some(self)
+        }
+    }
+
+    impl PlayLogSource for Holding {
+        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
+            let log = |(name, bytes): &(&str, u64)| PlayLog {
+                name: (*name).to_owned(),
+                bytes: *bytes,
+            };
+            Ok(self.said.iter().map(log).collect())
+        }
+        fn read_play_log(&mut self, _: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.reads.set(self.reads.get() + 1);
+            let left = self.bytes.saturating_sub(usize::try_from(offset).unwrap());
+            Ok(vec![b'.'; left.min(len)])
         }
     }
 
@@ -967,7 +974,7 @@ mod tests {
             for (i, byte) in bytes.iter().enumerate() {
                 raw[i % 32] = raw[i % 32].wrapping_add(byte.wrapping_add(i as u8));
             }
-            let digest = ritornel_device::Digest(raw);
+            let digest = ritornel_sync::device::Digest(raw);
             Expected {
                 signature: Signature {
                     bytes: bytes.len() as u64,
@@ -1008,12 +1015,6 @@ mod tests {
                 .get(key)
                 .map(|bytes| Self::expected_of(bytes))
                 .ok_or(DeviceError::NotFound)
-        }
-        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
-            Ok(Vec::new())
-        }
-        fn read_play_log(&mut self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
-            Err(DeviceError::NotFound)
         }
         fn storage(&mut self) -> Result<Storage> {
             Err(DeviceError::Unsupported)

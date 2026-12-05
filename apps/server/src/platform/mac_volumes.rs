@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
-use ritornel_device::{Usb, Volume, VolumeIdentity};
+use ritornel_sync::device::{Usb, Volume, VolumeIdentity};
 
 use super::plist::{Value, parse};
 

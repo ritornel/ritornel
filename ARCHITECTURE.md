@@ -32,9 +32,10 @@ The main Cargo workspace (`Cargo.toml`) holds the library crates, two binaries, 
 | `crates/ritornel-engine` | Domain-specific store extensions, library scanning, cover art, audio pipeline, backups, and portable sync built on `ritornel-store`, `ritornel-history`, and `ritornel-audio`. No networking. |
 | `crates/ritornel-client` | Shared Rust client: server discovery/launch and typed contract calls. |
 | `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`). |
-| `crates/ritornel-device` | Traits and transport-independent types for the portable players and folders a library is synced to (`DeviceDriver`, `DeviceSession`), and the session every mounted volume shares. |
+| `crates/ritornel-device` | Traits and transport-independent types for the portable players and folders a library is synced to (`DeviceDriver`, `DeviceSession`, and the capabilities a session hands out: `MountedStorage` or `ObjectDbStorage`, `PlayLogSource` or `PlayCounterSource`), and the session every mounted volume shares. |
 | `crates/ritornel-device-rockbox` | Players running Rockbox as a device family, implementing `ritornel-device`. |
 | `crates/ritornel-device-zune` | Microsoft Zune players over MTPZ as a device family, implementing `ritornel-device`. |
+| `crates/ritornel-sync` | Portable sync: registers the device families a build drives (Zune behind its `mtp` feature) and re-exports `ritornel-device`, so the server names no family. |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
 | `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue` behind the server's `musicbrainz` feature. |
 | `crates/ritornel-migrate` | `ritornel-migrate`, a tool that is not shipped: imports a stopped v0.1 install's databases into new v0.2 ones without changing the old ones, refusing what it cannot carry over whole and accounting for every row it reads. |
@@ -53,8 +54,8 @@ ritornel-store    ◄── ritornel-migrate
 ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desktop-gpui
 ritornel-source   ◄── ritornel-history, ritornel-engine
 ritornel-device   ◄── ritornel-history (optional feature), ritornel-engine (optional feature)
-ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-server
-ritornel-device   ◄── ritornel-device-zune ◄── ritornel-server (optional feature)
+ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-sync ◄── ritornel-server (optional feature)
+ritornel-device   ◄── ritornel-device-zune ◄── ritornel-sync (optional feature)
 ritornel-source   ◄── ritornel-lastfm ◄── ritornel-server (optional feature)
 ritornel-source   ◄── ritornel-musicbrainz ◄── ritornel-server (optional feature)
 ```
@@ -67,6 +68,7 @@ Key boundary rules:
 - `ritornel-history` depends only on `ritornel-store`, `ritornel-domain`, `ritornel-contract`, `ritornel-source`, and (behind `portable-sync`) `ritornel-device` among workspace crates. It never depends on `ritornel-engine`, async runtimes (`tokio`), audio, or networking.
 - `ritornel-domain` does no I/O and never links `rusqlite`.
 - The core engine never depends on any plugin crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-device-rockbox`, `ritornel-device-zune`, `scrobl`, `reqwest`), and among workspace crates a plugin depends only on `ritornel-source`, and a device family only on `ritornel-device` (plus `ritornel-windows` transitively on Windows).
+- `ritornel-server` never depends directly on `ritornel-device`, `ritornel-device-rockbox`, or `ritornel-device-zune`: it reaches them through `ritornel-sync`, which depends on nothing else among workspace crates and which the engine never depends on.
 - Every crate in the main workspace forbids `unsafe_code` except `ritornel-windows`.
 - OS-specific code sits in a `platform` module per crate (one file per OS behind identical plain functions); no OS `cfg` appears outside it except in platform-specific tests. See [`docs/internals/platforms.md`](docs/internals/platforms.md).
 

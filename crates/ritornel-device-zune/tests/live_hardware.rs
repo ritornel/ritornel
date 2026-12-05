@@ -456,7 +456,11 @@ fn live_zune_round_trip_and_clean_baseline_restore() {
         &mp3_a[..16]
     );
 
-    let usage1 = session.read_usage().expect("read_usage session 1");
+    let usage1 = session
+        .play_counters()
+        .expect("counters")
+        .read_usage()
+        .expect("read_usage session 1");
     let usage_a = usage1
         .iter()
         .find(|u| u.key == obj_a.key)
@@ -496,7 +500,11 @@ fn live_zune_round_trip_and_clean_baseline_restore() {
         reserve_bytes: 0,
     };
 
-    let usage2 = session.read_usage().expect("read_usage session 2");
+    let usage2 = session
+        .play_counters()
+        .expect("counters")
+        .read_usage()
+        .expect("read_usage session 2");
     let usage_a2 = usage2
         .iter()
         .find(|u| u.key == obj_a.key)
@@ -519,6 +527,8 @@ fn live_zune_round_trip_and_clean_baseline_restore() {
         carry: None,
     };
     session
+        .object_db()
+        .expect("object db")
         .retag(&auth_s2, &obj_a.key, exp_a.signature, &retag_1)
         .expect("retag 1 (rename + clear optional fields + 512-byte cover)");
 
@@ -528,6 +538,8 @@ fn live_zune_round_trip_and_clean_baseline_restore() {
         ..retag_1.clone()
     };
     session
+        .object_db()
+        .expect("object db")
         .retag(&auth_s2, &obj_a.key, exp_a.signature, &retag_2)
         .expect("retag 2 (clear cover)");
 
@@ -584,6 +596,8 @@ fn live_zune_round_trip_and_clean_baseline_restore() {
         ..retag_2.clone()
     };
     session
+        .object_db()
+        .expect("object db")
         .retag(&auth_s2b, &obj_a.key, exp_a.signature, &retag_3)
         .expect("retag 3 (re-add 512-byte cover onto cold coverless album)");
 
@@ -594,11 +608,17 @@ fn live_zune_round_trip_and_clean_baseline_restore() {
         ..retag_3
     };
     session
+        .object_db()
+        .expect("object db")
         .retag(&auth_s2b, &obj_a.key, exp_a.signature, &retag_4)
         .expect("retag 4 (move to album token B)");
 
     // Verify usage counters on track A survived all 4 in-place retags!
-    let usage3 = session.read_usage().expect("read_usage after retags");
+    let usage3 = session
+        .play_counters()
+        .expect("counters")
+        .read_usage()
+        .expect("read_usage after retags");
     let usage_a3 = usage3
         .iter()
         .find(|u| u.key == obj_a.key)
@@ -634,7 +654,11 @@ fn live_zune_round_trip_and_clean_baseline_restore() {
         )
         .expect("replace track B (16384 B, delete_first=false)");
     assert_ne!(obj_b2.key, obj_b.key);
-    let usage4 = session.read_usage().expect("read_usage after replace 1");
+    let usage4 = session
+        .play_counters()
+        .expect("counters")
+        .read_usage()
+        .expect("read_usage after replace 1");
     let usage_b2 = usage4
         .iter()
         .find(|u| u.key == obj_b2.key)

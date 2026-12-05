@@ -30,16 +30,16 @@ use ritornel_contract::{
     SyncDeviceTrackRow, SyncDeviceUnmanaged, SyncDeviceUnmanagedFile, SyncDeviceUpdated,
     SyncDeviceWhenFull, SyncDevicesEvent, SyncDevicesList,
 };
-use ritornel_device::{
-    Authority, Close, Description, InventoryScope, Marker, MetadataMode, ObjectKeyKind, ObjectPath,
-    Token, Volume,
-};
 use ritornel_engine::sync::{
     ChooseSyncError, Eject, FolderRefused, MarkerState, NewTarget, Overlaps, PlanRow, Policy,
     StoredPlan, SyncMusicItem, SyncRun, SyncTarget, TargetChanges, TargetIdentity, check_adopt,
     check_folder, folders_overlap, purpose_defaults,
 };
 use ritornel_engine::{Command, LibraryStore, ServerStore, WriteRequest, Written};
+use ritornel_sync::device::{
+    Authority, Close, Description, InventoryScope, Marker, MetadataMode, ObjectKeyKind, ObjectPath,
+    Token, Volume,
+};
 use serde_json::Value;
 use tracing::warn;
 
@@ -1991,7 +1991,7 @@ impl Core {
                 relative_path: Some(relative),
             },
             None => TargetIdentity {
-                volume: ritornel_device::VolumeIdentity::default(),
+                volume: ritornel_sync::device::VolumeIdentity::default(),
                 mtp: None,
                 host: Some(self.server_id()),
                 root: Some(root),
@@ -2453,7 +2453,7 @@ impl Core {
         &self,
         target: &SyncTarget,
         device: &Device,
-    ) -> Result<(), ritornel_device::DeviceError> {
+    ) -> Result<(), ritornel_sync::device::DeviceError> {
         let Some(here) = device.state().here.clone() else {
             return Ok(());
         };
@@ -2530,9 +2530,9 @@ fn register_folder(
 
 /// The target a folder's marker names.
 fn marker_of(path: &std::path::Path) -> Option<Token> {
-    let files = ritornel_device::mounted::Files::under(path).ok()?;
+    let files = ritornel_sync::device::mounted::Files::under(path).ok()?;
     let text = files.text(Marker::Root.path(), 64 * 1024).ok()??;
-    Some(ritornel_device::RootMarker::parse(&text).ok()?.target)
+    Some(ritornel_sync::device::RootMarker::parse(&text).ok()?.target)
 }
 
 /// A command that ejects a device ejects what it was asked of alone.
@@ -2545,8 +2545,8 @@ fn attached_again() -> RpcError {
 }
 
 /// Why a device was not ejected.
-fn refused(failed: ritornel_device::DeviceError) -> RpcError {
-    use ritornel_device::DeviceError;
+fn refused(failed: ritornel_sync::device::DeviceError) -> RpcError {
+    use ritornel_sync::device::DeviceError;
     let is_busy = match &failed {
         DeviceError::Busy => true,
         DeviceError::Io(error) => error.kind() == std::io::ErrorKind::ResourceBusy,

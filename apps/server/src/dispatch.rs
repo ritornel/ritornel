@@ -649,8 +649,8 @@ impl Core {
 
     /// A new ID, for a device to compare.
     #[cfg(feature = "portable-sync")]
-    pub(crate) fn new_token(&self) -> Result<ritornel_device::Token, ritornel_engine::Error> {
-        Ok(ritornel_device::Token(*self.new_id()?.as_bytes()))
+    pub(crate) fn new_token(&self) -> Result<ritornel_sync::device::Token, ritornel_engine::Error> {
+        Ok(ritornel_sync::device::Token(*self.new_id()?.as_bytes()))
     }
 
     /// The runtime the server runs on.

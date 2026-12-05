@@ -13,6 +13,11 @@
 //! persistent ID a device gives an object where it has one. The same verbs
 //! serve both.
 //!
+//! What only some devices do is a trait of its own, which a session hands
+//! out where it has it: [`MountedStorage`] or [`ObjectDbStorage`] by how it
+//! keeps objects, and [`PlayLogSource`] or [`PlayCounterSource`] by how it
+//! reports plays.
+//!
 //! What a session destroys it is shown first. [`DeviceSession::put`] and
 //! [`DeviceSession::delete`] take the [`Signature`] of the object that may
 //! go, and a session that finds anything else there refuses with
@@ -318,10 +323,10 @@ pub enum PlaySource {
     /// It does not report plays.
     #[default]
     None,
-    /// It keeps a timestamped play log read via [`DeviceSession::play_logs`].
+    /// It keeps a timestamped play log read via [`PlayLogSource::play_logs`].
     Log,
     /// It keeps per-object usage counters (and optional ratings) read via
-    /// [`DeviceSession::read_usage`].
+    /// [`PlayCounterSource::read_usage`].
     ///
     /// `heart_rating` names the non-zero raw device rating value that
     /// represents a binary heart/love when the family maps ratings to loves
@@ -348,7 +353,7 @@ pub enum MetadataMode {
     #[default]
     Embedded,
     /// From the device's own database / album objects, updated in place via
-    /// [`DeviceSession::retag`] without re-uploading audio bytes.
+    /// [`ObjectDbStorage::retag`] without re-uploading audio bytes.
     OutOfBand,
 }
 
@@ -541,7 +546,7 @@ pub struct CarryUsage {
 /// Out-of-band metadata a device stores in its own database or album objects
 /// alongside a track's audio bytes. Mounted-volume drivers ignore it.
 ///
-/// During [`DeviceSession::retag`], `None` clears an optional tag field on
+/// During [`ObjectDbStorage::retag`], `None` clears an optional tag field on
 /// devices that support writing it, while `duration_ms: None` preserves any
 /// existing duration on the device. Fields a given player does not support
 /// (such as `disc` or `year` on players without those MTP properties) are
@@ -843,20 +848,6 @@ pub trait DeviceSession: Send {
     /// that it is what was to be written, where nothing recorded that it was.
     fn whole(&mut self, key: &ObjectKey) -> Result<Expected>;
 
-    /// The logs the device keeps of what it played.
-    fn play_logs(&mut self) -> Result<Vec<PlayLog>>;
-
-    /// Up to `len` bytes of a log from `offset`, verbatim. A log is never
-    /// written, moved or cleared.
-    fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>>;
-
-    /// Per-object play counts and raw device ratings for families whose
-    /// [`Description::play_source`] is [`PlaySource::Counters`]. Families that
-    /// do not keep per-object counters return [`DeviceError::Unsupported`].
-    fn read_usage(&mut self) -> Result<Vec<ObjectUsage>> {
-        Err(DeviceError::Unsupported)
-    }
-
     /// How much room there is.
     fn storage(&mut self) -> Result<Storage>;
 
@@ -890,27 +881,6 @@ pub trait DeviceSession: Send {
         progress: &dyn Progress,
     ) -> Result<Object>;
 
-    /// Updates out-of-band track metadata, album links, and cover art on an
-    /// existing object in place without re-uploading its audio bytes or
-    /// changing its key. Refuses with [`DeviceError::Conflict`] if the object
-    /// is absent or no longer matches `signature`.
-    ///
-    /// A failure partway through (such as I/O or detach) may leave some
-    /// metadata properties or album links updated while keeping the audio bytes
-    /// and object key intact; retrying `retag` with the same `metadata` is
-    /// idempotent. Returns [`DeviceError::Unsupported`] on families with
-    /// [`MetadataMode::Embedded`].
-    fn retag(
-        &mut self,
-        authority: &Authority,
-        key: &ObjectKey,
-        signature: Signature,
-        metadata: &TrackMetadata,
-    ) -> Result<()> {
-        let _ = (authority, key, signature, metadata);
-        Err(DeviceError::Unsupported)
-    }
-
     /// Deletes an object that is what `signature` says.
     fn delete(
         &mut self,
@@ -931,23 +901,83 @@ pub trait DeviceSession: Send {
     /// Clears what an earlier run left half written.
     fn clear_partial(&mut self, authority: &Authority) -> Result<()>;
 
-    /// Deletes the sidecar files the system made beside `written`, files the
-    /// core recorded writing since this session's inventory, and beside each
-    /// folder above them inside the music root that was made since, and counts
-    /// those left. One that the inventory saw, or that is not the system's by
-    /// its own header, stays. One beside a folder that the inventory saw is
-    /// not looked at.
-    fn clear_sidecars(&mut self, authority: &Authority, written: &[ObjectKey]) -> Result<Sidecars> {
-        let _ = (authority, written);
-        Ok(Sidecars::default())
-    }
-
     /// Waits until what was written is on the device.
     fn flush(&mut self) -> Result<()>;
 
     /// Ends the session, and with [`Close::Eject`] returns only when the
     /// device is safe to unplug.
     fn close(self: Box<Self>, how: Close) -> Result<()>;
+
+    /// The verbs of a device reached as a mounted volume, where it is one.
+    fn mounted(&mut self) -> Option<&mut dyn MountedStorage> {
+        None
+    }
+
+    /// The verbs of a device that keeps its own object database, where it
+    /// is one.
+    fn object_db(&mut self) -> Option<&mut dyn ObjectDbStorage> {
+        None
+    }
+
+    /// The play logs the device keeps, where it keeps any.
+    fn play_log(&mut self) -> Option<&mut dyn PlayLogSource> {
+        None
+    }
+
+    /// The per-object play counters the device keeps, where it keeps them.
+    fn play_counters(&mut self) -> Option<&mut dyn PlayCounterSource> {
+        None
+    }
+}
+
+/// What only a device reached as a mounted volume does: files beside the
+/// files the core writes, made by the system that mounts it.
+pub trait MountedStorage {
+    /// Deletes the sidecar files the system made beside `written`, files the
+    /// core recorded writing since this session's inventory, and beside each
+    /// folder above them inside the music root that was made since, and counts
+    /// those left. One that the inventory saw, or that is not the system's by
+    /// its own header, stays. One beside a folder that the inventory saw is
+    /// not looked at.
+    fn clear_sidecars(&mut self, authority: &Authority, written: &[ObjectKey]) -> Result<Sidecars>;
+}
+
+/// What only a device keeping its own object database does: track metadata
+/// held apart from the audio, changed in place.
+pub trait ObjectDbStorage {
+    /// Updates out-of-band track metadata, album links, and cover art on an
+    /// existing object in place without re-uploading its audio bytes or
+    /// changing its key. Refuses with [`DeviceError::Conflict`] if the object
+    /// is absent or no longer matches `signature`.
+    ///
+    /// A failure partway through (such as I/O or detach) may leave some
+    /// metadata properties or album links updated while keeping the audio bytes
+    /// and object key intact; retrying `retag` with the same `metadata` is
+    /// idempotent.
+    fn retag(
+        &mut self,
+        authority: &Authority,
+        key: &ObjectKey,
+        signature: Signature,
+        metadata: &TrackMetadata,
+    ) -> Result<()>;
+}
+
+/// A device that logs each play with its time: Rockbox's `playback.log`.
+pub trait PlayLogSource {
+    /// The logs the device keeps of what it played.
+    fn play_logs(&mut self) -> Result<Vec<PlayLog>>;
+
+    /// Up to `len` bytes of a log from `offset`, verbatim. A log is never
+    /// written, moved or cleared.
+    fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>>;
+}
+
+/// A device that counts plays and keeps a rating per object, with no time:
+/// a Zune's `UseCount` and `Rating`.
+pub trait PlayCounterSource {
+    /// Per-object play counts and raw device ratings.
+    fn read_usage(&mut self) -> Result<Vec<ObjectUsage>>;
 }
 
 /// How a session ends.

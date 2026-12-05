@@ -31,11 +31,11 @@ use ritornel_client::contract::{
     SyncDeviceSetup, SyncDeviceSpeed, SyncDeviceStarted, SyncDeviceStepName, SyncDeviceStepState,
     SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
 };
-use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_server::{
     Bounds, DevicesRun, HeldDir, Listen, MtpHost, Run, RunHook, RunPoint, Server, VolumeHost,
 };
+use ritornel_sync::device::{Volume, VolumeIdentity};
 
 use super::support::{Scratch, bounded, key};
 
@@ -4952,17 +4952,18 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
 /// Rockbox in the test's hands: its clock shows where it is told to, and it is
 /// pulled when it is told to be.
 mod held {
-    use ritornel_device::{
+    use ritornel_sync::device::{
         Authority, ClockPair, Close, Description, DeviceDriver, DeviceError, DeviceSession,
-        Expected, InventoryPage, InventoryScope, Marker, Object, ObjectKey, PlayLine, PlayLog,
-        Probe, Progress, Put, Result, Sidecars, Signature, Storage,
+        Expected, InventoryPage, InventoryScope, Marker, MountedStorage, Object, ObjectKey,
+        PlayLine, PlayLog, PlayLogSource, Probe, Progress, Put, Result, Sidecars, Signature,
+        Storage,
     };
 
     use super::*;
 
     #[derive(Debug, Default)]
     pub(super) struct Held {
-        pub(super) inner: ritornel_device_rockbox::RockboxDriver,
+        pub(super) inner: ritornel_sync::RockboxDriver,
         pub(super) clock: bool,
         pub(super) clock_utc: bool,
         pub(super) gone: Arc<AtomicBool>,
@@ -5096,13 +5097,6 @@ mod held {
         fn whole(&mut self, key: &ObjectKey) -> Result<Expected> {
             self.there()?.whole(key)
         }
-        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
-            self.there()?.play_logs()
-        }
-        fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-            self.logs.fetch_add(1, Ordering::SeqCst);
-            self.there()?.read_play_log(name, offset, len)
-        }
         fn storage(&mut self) -> Result<Storage> {
             self.there()?.storage()
         }
@@ -5142,18 +5136,40 @@ mod held {
         fn clear_partial(&mut self, authority: &Authority) -> Result<()> {
             self.there()?.clear_partial(authority)
         }
-        fn clear_sidecars(
-            &mut self,
-            authority: &Authority,
-            written: &[ObjectKey],
-        ) -> Result<Sidecars> {
-            self.there()?.clear_sidecars(authority, written)
-        }
         fn flush(&mut self) -> Result<()> {
             self.there()?.flush()
         }
         fn close(mut self: Box<Self>, how: Close) -> Result<()> {
             self.inner.take().map_or(Ok(()), |inner| inner.close(how))
+        }
+        fn mounted(&mut self) -> Option<&mut dyn MountedStorage> {
+            Some(self)
+        }
+        fn play_log(&mut self) -> Option<&mut dyn PlayLogSource> {
+            Some(self)
+        }
+    }
+
+    impl MountedStorage for Session {
+        fn clear_sidecars(
+            &mut self,
+            authority: &Authority,
+            written: &[ObjectKey],
+        ) -> Result<Sidecars> {
+            let mounted = self.there()?.mounted().ok_or(DeviceError::Unsupported)?;
+            mounted.clear_sidecars(authority, written)
+        }
+    }
+
+    impl PlayLogSource for Session {
+        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
+            let source = self.there()?.play_log().ok_or(DeviceError::Unsupported)?;
+            source.play_logs()
+        }
+        fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.logs.fetch_add(1, Ordering::SeqCst);
+            let source = self.there()?.play_log().ok_or(DeviceError::Unsupported)?;
+            source.read_play_log(name, offset, len)
         }
     }
 }
@@ -5918,9 +5934,9 @@ async fn unverified_storage_does_not_ingest_play_log_before_or_after_begin_again
         rig.until(device, "away", |found| !found.device.connection.attached)
             .await;
         let _ = std::fs::remove_dir_all(root.join("Music"));
-        let foreign = ritornel_device::RootMarker {
-            target: ritornel_device::Token([0x99; 16]),
-            root: ritornel_device::Token([0x88; 16]),
+        let foreign = ritornel_sync::device::RootMarker {
+            target: ritornel_sync::device::Token([0x99; 16]),
+            root: ritornel_sync::device::Token([0x88; 16]),
             epoch: 1,
             run: None,
         };
@@ -6180,9 +6196,9 @@ async fn begin_again_with_read_plays_off_baselines_logs_and_refuses_oversized() 
         rig.until(device, "away", |found| !found.device.connection.attached)
             .await;
         let _ = std::fs::remove_dir_all(root.join("Music"));
-        let foreign = ritornel_device::RootMarker {
-            target: ritornel_device::Token([0x99; 16]),
-            root: ritornel_device::Token([0x77; 16]),
+        let foreign = ritornel_sync::device::RootMarker {
+            target: ritornel_sync::device::Token([0x99; 16]),
+            root: ritornel_sync::device::Token([0x77; 16]),
             epoch: 1,
             run: None,
         };
@@ -6263,10 +6279,10 @@ async fn begin_again_with_read_plays_off_baselines_logs_and_refuses_oversized() 
 }
 
 mod persistent {
-    use ritornel_device::{
+    use ritornel_sync::device::{
         Authority, Close, Description, DeviceDriver, DeviceError, DeviceSession, Digest, Expected,
         InventoryPage, InventoryScope, Marker, MetadataMode, Object, ObjectKey, ObjectKeyKind,
-        PlayLog, PlaySource, Probe, Progress, Put, Result, Signature, Storage, Token, Volume,
+        PlaySource, Probe, Progress, Put, Result, Signature, Storage, Token, Volume,
     };
 
     use super::*;
@@ -6483,14 +6499,6 @@ mod persistent {
                 .get(id)
                 .map(|(_, expected, _)| *expected)
                 .ok_or(DeviceError::NotFound)
-        }
-
-        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
-            Ok(Vec::new())
-        }
-
-        fn read_play_log(&mut self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
-            Err(DeviceError::NotFound)
         }
 
         fn storage(&mut self) -> Result<Storage> {
@@ -6931,13 +6939,13 @@ mod zune_mtp {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use ritornel_device::{
+    use ritornel_server::MtpHost;
+    use ritornel_sync::device::{
         Authority, Close, Description, DeviceDriver, DeviceError, DeviceSession, Expected,
         InventoryPage, InventoryScope, Logging, Marker, MetadataMode, MtpEndpoint, Object,
-        ObjectKey, ObjectKeyKind, ObjectUsage, PlayLog, PlaySource, Probe, Progress, Put, Result,
-        Signature, Storage, Token, TrackMetadata,
+        ObjectDbStorage, ObjectKey, ObjectKeyKind, ObjectUsage, PlayCounterSource, PlaySource,
+        Probe, Progress, Put, Result, Signature, Storage, Token, TrackMetadata,
     };
-    use ritornel_server::MtpHost;
 
     pub(super) const ZUNE_VID: u16 = 0x045e;
     pub(super) const ZUNE_PID: u16 = 0x0710;
@@ -7267,30 +7275,6 @@ mod zune_mtp {
                 .ok_or(DeviceError::NotFound)
         }
 
-        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
-            Ok(Vec::new())
-        }
-
-        fn read_play_log(&mut self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
-            Err(DeviceError::Unsupported)
-        }
-
-        fn read_usage(&mut self) -> Result<Vec<ObjectUsage>> {
-            let state = self.state.lock().unwrap();
-            if state.fail_read_usage {
-                return Err(DeviceError::Io(std::io::Error::other("usage read failed")));
-            }
-            Ok(state
-                .objects
-                .iter()
-                .map(|(id, track)| ObjectUsage {
-                    key: ObjectKey::Persistent(*id),
-                    play_count: track.play_count,
-                    rating: track.rating,
-                })
-                .collect())
-        }
-
         fn storage(&mut self) -> Result<Storage> {
             let used: u64 = self
                 .state
@@ -7378,29 +7362,6 @@ mod zune_mtp {
             Ok(object)
         }
 
-        fn retag(
-            &mut self,
-            authority: &Authority,
-            key: &ObjectKey,
-            signature: Signature,
-            metadata: &TrackMetadata,
-        ) -> Result<()> {
-            self.check(authority)?;
-            let ObjectKey::Persistent(id) = key else {
-                return Err(DeviceError::Unsupported);
-            };
-            let mut state = self.state.lock().unwrap();
-            match state.objects.get_mut(id) {
-                Some(track) if track.expected.signature == signature => {
-                    track.metadata = Some(metadata.clone());
-                    state.retag_count += 1;
-                    Ok(())
-                }
-                Some(track) => Err(DeviceError::Conflict(Some(track.expected.signature))),
-                None => Err(DeviceError::NotFound),
-            }
-        }
-
         fn delete(
             &mut self,
             authority: &Authority,
@@ -7444,6 +7405,57 @@ mod zune_mtp {
 
         fn close(self: Box<Self>, _: Close) -> Result<()> {
             Ok(())
+        }
+
+        fn object_db(&mut self) -> Option<&mut dyn ObjectDbStorage> {
+            Some(self)
+        }
+
+        fn play_counters(&mut self) -> Option<&mut dyn PlayCounterSource> {
+            Some(self)
+        }
+    }
+
+    impl ObjectDbStorage for Session {
+        fn retag(
+            &mut self,
+            authority: &Authority,
+            key: &ObjectKey,
+            signature: Signature,
+            metadata: &TrackMetadata,
+        ) -> Result<()> {
+            self.check(authority)?;
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let mut state = self.state.lock().unwrap();
+            match state.objects.get_mut(id) {
+                Some(track) if track.expected.signature == signature => {
+                    track.metadata = Some(metadata.clone());
+                    state.retag_count += 1;
+                    Ok(())
+                }
+                Some(track) => Err(DeviceError::Conflict(Some(track.expected.signature))),
+                None => Err(DeviceError::NotFound),
+            }
+        }
+    }
+
+    impl PlayCounterSource for Session {
+        fn read_usage(&mut self) -> Result<Vec<ObjectUsage>> {
+            let state = self.state.lock().unwrap();
+            if state.fail_read_usage {
+                return Err(DeviceError::Io(std::io::Error::other("usage read failed")));
+            }
+            Ok(state
+                .objects
+                .iter()
+                .map(|(id, track)| ObjectUsage {
+                    key: ObjectKey::Persistent(*id),
+                    play_count: track.play_count,
+                    rating: track.rating,
+                })
+                .collect())
         }
     }
 }

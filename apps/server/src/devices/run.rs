@@ -20,11 +20,6 @@ use ritornel_contract::{
     SyncDeviceRunError, SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceStepName,
     SyncDeviceWhenFull,
 };
-use ritornel_device::{
-    Authority, CarryUsage, DeviceError, Expected, Marker, MetadataMode, Object, ObjectKey,
-    ObjectKeyKind, PlaySource, Progress as DeviceProgress, Put, Replaces, RootMarker, Token,
-    TrackMetadata, mounted,
-};
 use ritornel_engine::sync::{
     Action, Destination, FrozenAction, FrozenRun, Issue, Issued, IssuedKind, Master, OpenRun,
     Settled, SyncInputs, WindowResult, check_adopt, delete_first, settle,
@@ -35,6 +30,11 @@ use ritornel_engine::transcode::{
 };
 use ritornel_engine::{
     Command, Error, Fingerprint, Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command,
+};
+use ritornel_sync::device::{
+    Authority, CarryUsage, DeviceError, Expected, Marker, MetadataMode, Object, ObjectKey,
+    ObjectKeyKind, PlaySource, Progress as DeviceProgress, Put, Replaces, RootMarker, Sidecars,
+    Token, TrackMetadata, mounted,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
@@ -908,7 +908,11 @@ impl<'a> Run<'a> {
         done: &Copied,
     ) -> Result<SyncDeviceOutcome, Ended> {
         open.session.flush()?;
-        match open.session.clear_sidecars(authority, &done.written) {
+        let mounted = open.session.mounted();
+        let cleared = mounted.map_or(Ok(Sidecars::default()), |files| {
+            files.clear_sidecars(authority, &done.written)
+        });
+        match cleared {
             Ok(sidecars) if sidecars.left > 0 => {
                 info!(device = %self.device.id, left = sidecars.left, "sidecar files are left on a device");
             }
@@ -1018,7 +1022,7 @@ type WindowAction = Result<Asked, (Todo, Arc<Error>)>;
 
 /// Where a [`Copying::put`] failure happened.
 enum PutError {
-    /// Failed before [`ritornel_device::DeviceSession::put`] was called, so
+    /// Failed before [`ritornel_sync::device::DeviceSession::put`] was called, so
     /// nothing on the device could have changed.
     PreCall(DeviceError),
     /// Returned by the device session itself.
@@ -1665,7 +1669,9 @@ impl<'r, 'a> Copying<'r, 'a> {
             ));
         };
         if self.live_usage.is_none() {
-            let fetched = match self.open.session.read_usage() {
+            let counters = self.open.session.play_counters();
+            let usage = counters.map_or(Err(DeviceError::Unsupported), |c| c.read_usage());
+            let fetched = match usage {
                 Ok(list) => Some(
                     list.into_iter()
                         .map(|usage| {
@@ -1888,9 +1894,10 @@ impl<'r, 'a> Copying<'r, 'a> {
         let Some(metadata) = metadata else {
             return Err(PutError::PreCall(DeviceError::NotAuthorised));
         };
-        self.open
-            .session
-            .retag(&self.authority, key, old, metadata)
+        let Some(db) = self.open.session.object_db() else {
+            return Err(PutError::PreCall(DeviceError::Unsupported));
+        };
+        db.retag(&self.authority, key, old, metadata)
             .map_err(PutError::Session)?;
         Ok(key.clone())
     }

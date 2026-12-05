@@ -40,14 +40,14 @@ pub(crate) fn is_hidden_removable(_: &Path) -> bool {
 
 /// Every drive that can be taken away and holds a volume.
 #[cfg(feature = "portable-sync")]
-pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
+pub(crate) fn volumes() -> Vec<ritornel_sync::device::Volume> {
     use ritornel_windows::volume;
     volume::letters_of(volume::letters())
         .filter_map(|letter| {
             let drive = volume::describe(letter)?;
             let root = PathBuf::from(format!("{letter}:\\"));
-            Some(ritornel_device::Volume {
-                identity: ritornel_device::VolumeIdentity {
+            Some(ritornel_sync::device::Volume {
+                identity: ritornel_sync::device::VolumeIdentity {
                     serial: drive.serial,
                     bytes: disk_space(&root).map(|(_, total)| total),
                     partition: drive.volume,
@@ -55,11 +55,13 @@ pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
                 root,
                 filesystem: drive.filesystem,
                 removable: true,
-                usb: drive.usb.map(|(vendor, product)| ritornel_device::Usb {
-                    vendor,
-                    product,
-                    ..ritornel_device::Usb::default()
-                }),
+                usb: drive
+                    .usb
+                    .map(|(vendor, product)| ritornel_sync::device::Usb {
+                        vendor,
+                        product,
+                        ..ritornel_sync::device::Usb::default()
+                    }),
             })
         })
         .collect()
@@ -67,7 +69,7 @@ pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
 
 /// The letter a volume is at.
 #[cfg(feature = "portable-sync")]
-fn letter_of(volume: &ritornel_device::Volume) -> Option<char> {
+fn letter_of(volume: &ritornel_sync::device::Volume) -> Option<char> {
     let root = plain_path(&volume.root);
     let mut name = root.to_str()?.chars();
     let letter = name.next().filter(char::is_ascii_alphabetic)?;
@@ -76,7 +78,7 @@ fn letter_of(volume: &ritornel_device::Volume) -> Option<char> {
 
 /// What tells the disk a volume is on from every other.
 #[cfg(feature = "portable-sync")]
-pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<String> {
+pub(crate) fn disk_of(volume: &ritornel_sync::device::Volume) -> std::io::Result<String> {
     let letter =
         letter_of(volume).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
     let (kind, number) = ritornel_windows::volume::disk(letter)?;
@@ -85,7 +87,7 @@ pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<Strin
 
 /// Dismounts every volume of the disk a drive is on and ejects it.
 #[cfg(feature = "portable-sync")]
-pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
+pub(crate) fn eject_volume(volume: &ritornel_sync::device::Volume) -> std::io::Result<()> {
     let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
     let letter = letter_of(volume).ok_or_else(gone)?;
     // Another card may be in it now.
@@ -344,9 +346,9 @@ mod tests {
     #[test]
     fn a_volume_is_at_its_letter_however_its_root_is_written() {
         let at = |root: &str| {
-            letter_of(&ritornel_device::Volume {
+            letter_of(&ritornel_sync::device::Volume {
                 root: PathBuf::from(root),
-                identity: ritornel_device::VolumeIdentity::default(),
+                identity: ritornel_sync::device::VolumeIdentity::default(),
                 filesystem: None,
                 removable: true,
                 usb: None,

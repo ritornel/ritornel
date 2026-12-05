@@ -33,12 +33,12 @@ use ritornel_contract::{
     SyncDeviceProblemReason, SyncDeviceRun, SyncDeviceRunState, SyncDeviceStep, SyncDeviceStepName,
     SyncDeviceStepState, SyncDeviceTrackRow, SyncDevicesEvent,
 };
-use ritornel_device::mounted::Eject;
-use ritornel_device::{
-    Attachment, DeviceDriver, DeviceSession, MtpEndpoint, Token, Volume, VolumeIdentity,
-};
 use ritornel_engine::sync::SyncTarget;
 use ritornel_engine::{Error, SendingTo, ServerStore};
+use ritornel_sync::device::mounted::Eject;
+use ritornel_sync::device::{
+    Attachment, DeviceDriver, DeviceSession, MtpEndpoint, Token, Volume, VolumeIdentity,
+};
 use tracing::{error, warn};
 
 use crate::dispatch::{Core, lock};
@@ -134,7 +134,7 @@ impl MtpHost for SystemMtp {
         if usb_ids.is_empty() {
             return Ok(Vec::new());
         }
-        ritornel_device_zune::list_mtp_endpoints(usb_ids).map_err(|error| error.to_string())
+        ritornel_sync::list_mtp_endpoints(usb_ids).map_err(|error| error.to_string())
     }
 
     fn watch(
@@ -145,7 +145,7 @@ impl MtpHost for SystemMtp {
         if usb_ids.is_empty() {
             return None;
         }
-        ritornel_device_zune::watch_mtp_endpoints(usb_ids, wake)
+        ritornel_sync::watch_mtp_endpoints(usb_ids, wake)
     }
 }
 
@@ -788,21 +788,8 @@ impl Devices {
     }
 
     fn families(&self) -> Vec<Arc<dyn DeviceDriver>> {
-        match self.run().families.clone() {
-            Some(families) => families,
-            None => {
-                #[cfg(feature = "mtp")]
-                let families: Vec<Arc<dyn DeviceDriver>> = vec![
-                    Arc::new(ritornel_device_rockbox::RockboxDriver::new(self.eject())),
-                    Arc::new(ritornel_device_zune::ZuneDriver),
-                ];
-                #[cfg(not(feature = "mtp"))]
-                let families: Vec<Arc<dyn DeviceDriver>> = vec![Arc::new(
-                    ritornel_device_rockbox::RockboxDriver::new(self.eject()),
-                )];
-                families
-            }
-        }
+        let families = self.run().families.clone();
+        families.unwrap_or_else(|| ritornel_sync::families(self.eject()))
     }
 
     /// USB `(vendor_id, product_id)` pairs claimed by registered MTP families.
