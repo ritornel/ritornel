@@ -52,7 +52,9 @@ fn modal_tag() -> Option<FocusHandle> {
     MODAL_BUILD.with(|cell| cell.borrow().clone())
 }
 
-fn modal_allows(tag: &Option<FocusHandle>, window: &Window, cx: &App) -> bool {
+/// Returns `true` when `window`'s active modal scope matches `tag` (`&None` for
+/// background controls, or `Some(scope)` for controls inside that modal).
+pub fn modal_allows(tag: &Option<FocusHandle>, window: &Window, cx: &App) -> bool {
     let id = window.window_handle().window_id();
     let active = cx
         .try_global::<ModalState>()

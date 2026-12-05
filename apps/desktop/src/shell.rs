@@ -624,7 +624,6 @@ impl Shell {
             return;
         }
         self.search.update(cx, |s, cx| s.close(window, cx));
-        crate::drawn::dismiss(cx);
         let lean =
             cx.new(|cx| crate::lean::LeanBack::new(self.link.clone(), self.player.clone(), cx));
         let lean_focus = lean.read(cx).focus.clone();
@@ -632,12 +631,11 @@ impl Shell {
         // so Tab and AccessKit cannot reach background controls behind the modal.
         window.focus(&lean_focus, cx);
         ritornel_ui::set_modal(Some(lean_focus.clone()), window, cx);
-        let focus_guard = cx.on_focus_out(&lean_focus, window, |shell, _, window, cx| {
-            shell.confine_lean(window, cx);
-        });
-        let active_guard = cx.observe_window_activation(window, |shell, window, cx| {
-            shell.confine_lean(window, cx);
-        });
+        // Defer so `drawn::dismiss` runs outside this window update; `lean_focus`
+        // already holds focus so closing any open popup won't restore old focus.
+        cx.defer(crate::drawn::dismiss);
+        let focus_guard = cx.on_focus_out(&lean_focus, window, |s, _, w, cx| s.confine_lean(w, cx));
+        let active_guard = cx.observe_window_activation(window, |s, w, cx| s.confine_lean(w, cx));
         let win = window.window_handle();
         let modal_target = lean_focus.clone();
         let key_guard = cx.intercept_keystrokes(move |_, window, cx| {
@@ -2325,6 +2323,7 @@ impl Render for Shell {
         if flying_card {
             window.request_animation_frame();
         }
+        let toast_priority = if self.lean.is_some() { 3 } else { 0 };
         let toast = self
             .notices
             .read(cx)
@@ -2382,7 +2381,7 @@ impl Render for Shell {
             .children(flying)
             .children(card)
             .children(self.lean.as_ref().map(|(lean, _)| lean.clone()))
-            .children(toast.map(|t| gpui::deferred(t).with_priority(3)))
+            .children(toast.map(|t| gpui::deferred(t).with_priority(toast_priority)))
             .children(crate::drawn::layer(window, cx))
     }
 }

@@ -327,7 +327,10 @@ impl DevicesPage {
                 .border_1()
                 .border_color(theme::acc())
                 .text_size(px(13.))
-                .on_mouse_down_out(cx.listener(move |page, _, _, cx| {
+                .on_mouse_down_out(cx.listener(move |page, _, window, cx| {
+                    if !ritornel_ui::modal_allows(&None, window, cx) {
+                        return;
+                    }
                     // A name is kept as the Finder keeps one, by clicking
                     // elsewhere; anything else is put away.
                     if typing == Typing::Name {

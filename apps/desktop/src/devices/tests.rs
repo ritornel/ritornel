@@ -2196,6 +2196,27 @@ fn a_device_is_renamed_where_its_name_is(cx: &mut TestAppContext) {
     open.settle();
     assert!(open.drawn("device-field"));
     open.cx.simulate_input("Pocket");
+    // A click outside while a modal dialog (e.g. Lean back) is active must not
+    // commit the rename RPC behind the modal.
+    let modal = open.cx.update(|window, cx| {
+        let h = cx.focus_handle();
+        ritornel_ui::set_modal(Some(h.clone()), window, cx);
+        h
+    });
+    open.cx.simulate_mouse_down(
+        gpui::point(px(2.), px(2.)),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    open.settle();
+    assert!(
+        open.fake.asked("devices.set").is_empty(),
+        "outside click while modal is active must not send rename RPC"
+    );
+    assert!(open.drawn("device-field"));
+    drop(modal);
+    open.cx
+        .update(|window, cx| ritornel_ui::set_modal(None, window, cx));
     page.update(open.cx, DevicesPage::entered);
     open.settle();
     assert_eq!(open.fake.last("devices.set")["name"], json!("Pocket"));
