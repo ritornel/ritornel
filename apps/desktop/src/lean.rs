@@ -618,6 +618,14 @@ impl LeanBack {
         matches!(self.stage, Stage::Leaving { .. })
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_leaving(&mut self) {
+        self.stage = Stage::Leaving {
+            start: Instant::now(),
+            from: self.cover_at.unwrap_or_default(),
+        };
+    }
+
     /// Whether it covers the window whole, so that nothing under it need be drawn.
     pub(crate) fn covers(&self) -> bool {
         matches!(self.stage, Stage::Open)

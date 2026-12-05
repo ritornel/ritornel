@@ -358,7 +358,7 @@ impl Render for MainWindow {
             .on_action(
                 window.listener_for(&self.shell, |s, _: &crate::frame::Find, w, cx| {
                     s.places.update(cx, |p, cx| p.close_picker(cx));
-                    s.close_lean(cx);
+                    s.clear_lean(w, cx);
                     s.search.update(cx, |search, cx| search.find(w, cx));
                 }),
             )
@@ -504,20 +504,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mods = event.keystroke.modifiers;
-        let plain_tab = event.keystroke.key == "tab"
-            && !mods.platform
-            && !mods.control
-            && !mods.alt
-            && !mods.function;
-        if plain_tab
-            && self.lean.as_ref().is_some_and(|(l, _)| {
-                l.read(cx).leaving() && self.search.read(cx).focused(window, cx)
-            })
-        {
-            cx.stop_propagation();
-            return;
-        }
         let scope = self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone());
         if ritornel_ui::handle_tab_navigation(event, scope.as_ref(), window, cx) {
             cx.stop_propagation();
@@ -648,9 +634,7 @@ impl Shell {
         window.focus(&lean_focus, cx);
         ritornel_ui::set_modal(Some(lean_focus.clone()), window, cx);
         let focus_guard = cx.on_focus_out(&lean_focus, window, |shell, _, window, cx| {
-            if let Some((lean, _)) = &shell.lean
-                && !(lean.read(cx).leaving() && shell.search.read(cx).focused(window, cx))
-            {
+            if let Some((lean, _)) = &shell.lean {
                 let target = lean.read(cx).focus.clone();
                 if !target.contains_focused(window, cx) {
                     window.focus(&target, cx);
@@ -669,18 +653,23 @@ impl Shell {
                             cx.notify();
                         });
                     }
-                    crate::lean::LeanEvent::Gone => {
-                        shell.lean = None;
-                        ritornel_ui::set_modal(None, window, cx);
-                        shell.bar.update(cx, |bar, cx| {
-                            bar.cover_away = false;
-                            cx.notify();
-                        });
-                        cx.notify();
-                    }
+                    crate::lean::LeanEvent::Gone => shell.clear_lean(window, cx),
                 },
             );
         self.lean = Some((lean, [heard, focus_guard]));
+        cx.notify();
+    }
+
+    /// Removes Lean back immediately, clearing its modal scope and bar cover lock.
+    fn clear_lean(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.lean.take().is_none() {
+            return;
+        }
+        ritornel_ui::set_modal(None, window, cx);
+        self.bar.update(cx, |bar, cx| {
+            bar.cover_away = false;
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -3667,21 +3656,52 @@ mod scrub_isolation_tests {
             cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
             "focus must not escape Lean back while modal is open"
         );
-        // Find starts Lean back's closing fade and moves focus to Search; Tab
-        // while Lean back is still fading stays in Search instead of reaching
-        // background buttons.
-        cx.dispatch_action(crate::frame::Find);
+        // Even during Lean back's closing fade (`Stage::Leaving`), focus and Tab
+        // stay confined inside the modal until it is actually dismissed.
+        shell.update(cx, |s, cx| {
+            if let Some((lean, _)) = &s.lean {
+                lean.update(cx, |lean, _| lean.start_leaving());
+            }
+        });
+        assert!(
+            shell.read_with(cx, |s, cx| {
+                s.lean.as_ref().is_some_and(|(l, _)| l.read(cx).leaving())
+            }),
+            "Lean back must be in Stage::Leaving for fade confinement check"
+        );
+        cx.update(|window, cx| {
+            search.update(cx, |s, cx| s.find(window, cx));
+        });
+        assert!(cx.refresh().is_ok());
+        cx.run_until_parked();
         assert!(cx.refresh().is_ok());
         assert!(
-            cx.update(|window, cx| shell.read(cx).search.read(cx).focused(window, cx)),
-            "Find moves focus to Search while Lean back fades out"
+            cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
+            "focus must stay inside Lean back during Stage::Leaving"
         );
         press(cx, "tab");
         assert!(
+            cx.update(|window, cx| lean_focus.contains_focused(window, cx)),
+            "Tab must stay trapped inside Lean back during Stage::Leaving"
+        );
+        // Find dismisses Lean back immediately (clearing modal state) and moves
+        // focus cleanly to Search regardless of Reduce Motion.
+        cx.dispatch_action(crate::frame::Find);
+        assert!(cx.refresh().is_ok());
+        assert!(
+            shell.read_with(cx, |s, _| s.lean.is_none()),
+            "Find immediately dismisses Lean back"
+        );
+        assert!(
             cx.update(|window, cx| shell.read(cx).search.read(cx).focused(window, cx)),
-            "Tab from Search during Lean back closing fade must not escape to background controls"
+            "Find moves focus to Search after dismissing Lean back"
         );
         press(cx, "escape");
         assert!(cx.refresh().is_ok());
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone()),
+            "Escape leaves Search and returns focus to shell root"
+        );
     }
 }
