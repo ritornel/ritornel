@@ -218,12 +218,21 @@ pub fn preview_between(
 ) -> Preview {
     let before = crate::resolve(now, policy);
     let after = crate::resolve(after, policy);
-    let touched = touched.clone();
+    preview_resolutions(&before, &after, touched)
+}
+
+/// Computes a [`Preview`] directly from pre-resolved `before` and `after`
+/// [`Resolution`]s (full or dirty-cluster scoped).
+pub fn preview_resolutions(
+    before: &Resolution,
+    after: &Resolution,
+    touched: &BTreeSet<SourceItemKey>,
+) -> Preview {
     // Every file on an album a touched file is on, now or after.
     let mut files = touched.clone();
-    for resolution in [&before, &after] {
+    for resolution in [before, after] {
         let placed = placed(resolution);
-        let groups = groups_of(resolution, &placed, &touched);
+        let groups = groups_of(resolution, &placed, touched);
         files.extend(
             resolution
                 .items
@@ -237,10 +246,10 @@ pub fn preview_between(
         );
     }
     Preview {
-        now: shapes(&before, &files),
-        after: shapes(&after, &files),
-        songs_joined: songs_merged(&before, &after),
-        songs_parted: songs_merged(&after, &before),
+        now: shapes(before, &files),
+        after: shapes(after, &files),
+        songs_joined: songs_merged(before, after),
+        songs_parted: songs_merged(after, before),
     }
 }
 

@@ -188,6 +188,30 @@ impl Policy {
         core_with_fullwidth(text, self.version >= 3)
     }
 
+    pub(crate) fn matching_key(&self, key: String) -> String {
+        if self.fold_accents {
+            fold_accents(&key)
+        } else {
+            key
+        }
+    }
+
+    pub(crate) fn matching_core(&self, title: &str) -> String {
+        self.matching_key(self.title_core(title))
+    }
+
+    pub(crate) fn duration_penalty(&self, apart_ms: Option<i64>) -> f64 {
+        apart_ms.map_or(1.0, |apart| {
+            let beyond = apart - self.duration_grace_ms;
+            (beyond as f64 / self.duration_span_ms as f64).clamp(0.0, 1.0)
+        })
+    }
+
+    pub(crate) fn distance(&self, title: f64, artist: f64, duration: f64, album: f64) -> f64 {
+        let [t, a, d, l] = self.weights;
+        (t * title + a * artist + d * duration + l * album) / (t + a + d + l)
+    }
+
     /// The named policy of this number, if there is one.
     pub fn of_version(version: i64) -> Option<Self> {
         match version {
@@ -246,7 +270,7 @@ impl Policy {
         }
     }
 
-    fn uses_eligible_runner_up(&self) -> bool {
+    pub(crate) fn uses_eligible_runner_up(&self) -> bool {
         self.version >= 3
     }
 
@@ -290,6 +314,7 @@ pub(crate) struct Bound {
 
 #[derive(Debug)]
 pub(crate) struct Folded {
+    pub(crate) learned: AliasPairs,
     pub(crate) recs: Vec<RecKey>,
     pub(crate) items: Vec<Bound>,
 }
@@ -455,18 +480,13 @@ impl Ev {
         policy: &Policy,
         on_release: Option<&String>,
     ) -> Self {
-        let key = |key: String| {
-            if policy.fold_accents {
-                fold_accents(&key)
-            } else {
-                key
-            }
-        };
+        let key = |s| policy.matching_key(s);
         let raw_title = facts.title.clone();
         let raw_artist = facts.artist_text();
         let norm_title = raw_title.as_deref().map(normalize);
         let norm_artist = raw_artist.as_deref().map(normalize);
         let full = norm_title.clone().map(key);
+        let core = raw_title.as_deref().map(|t| policy.matching_core(t));
         let artist = norm_artist.clone().map(key);
         let album_full = facts.album.as_deref().map(normalize).map(key);
         Self {
@@ -476,17 +496,12 @@ impl Ev {
             raw_artist,
             norm_title,
             norm_artist,
-            core: facts
-                .title
-                .as_deref()
-                .map(|text| policy.title_core(text))
-                .map(key),
+            core,
             artist,
             album_core: facts
                 .album
                 .as_deref()
-                .map(|text| policy.title_core(text))
-                .map(key),
+                .map(|text| policy.matching_core(text)),
             album_artist: facts.album_artist_text().as_deref().map(normalize).map(key),
             release: facts.release_mbid.clone(),
             release_group: facts.release_group_mbid.clone(),
@@ -525,6 +540,11 @@ struct Rec {
     first_ev: Option<usize>,
 }
 
+/// An alias learned outside a slice, with the local position where it becomes visible.
+pub(crate) type TimedAlias = (usize, Kind, String, String);
+
+pub(crate) type AliasPairs = HashMap<SourceItemKey, BTreeSet<(Kind, String, String)>>;
+
 type Aliases = HashMap<String, BTreeSet<String>>;
 
 struct Fold<'a> {
@@ -551,6 +571,7 @@ struct Fold<'a> {
     by_full: HashMap<String, Vec<usize>>,
     title_alias: Aliases,
     artist_alias: Aliases,
+    learned: Option<AliasPairs>,
     excluded: HashMap<SourceItemKey, HashSet<RecordingKey>>,
     /// Set when an exclusion takes a candidate away from the item being
     /// decided.
@@ -685,6 +706,7 @@ impl<'a> Fold<'a> {
             by_full: HashMap::new(),
             title_alias,
             artist_alias,
+            learned: None,
             excluded,
             blocked: Cell::new(false),
             releases: if policy.tracks_of_one_release_differ {
@@ -789,23 +811,15 @@ impl<'a> Fold<'a> {
             (Some(a), Some(b)) => difference(a, b),
             _ => 1.0,
         };
-        let duration = match (probe.duration, ev.duration) {
-            (Some(a), Some(b)) => {
-                let beyond = (a - b).abs() - policy.duration_grace_ms;
-                (beyond as f64 / policy.duration_span_ms as f64).clamp(0.0, 1.0)
-            }
-            _ => 1.0,
-        };
+        let duration =
+            policy.duration_penalty(probe.duration.zip(ev.duration).map(|(a, b)| (a - b).abs()));
         let album = match (&probe.album_full, &ev.album_full) {
             (None, None) => 0.0,
             (Some(a), Some(b)) if a == b || probe.album_core == ev.album_core => 0.0,
             (Some(_), Some(_)) => 1.0,
             _ => 0.5,
         };
-        let [w_title, w_artist, w_duration, w_album] = policy.weights;
-        let mut distance =
-            (w_title * title + w_artist * artist + w_duration * duration + w_album * album)
-                / (w_title + w_artist + w_duration + w_album);
+        let mut distance = policy.distance(title, artist, duration, album);
         // An ISRC or an AcoustID in common lowers the distance, and never
         // binds alone.
         let shared_identifier = probe.ids.iter().any(|id| ev.ids.contains(id));
@@ -860,7 +874,7 @@ impl<'a> Fold<'a> {
             if let (Some(fa), Some(fb)) = (folded_a, folded_b)
                 && fa != fb
             {
-                learned.push((kind, fa.to_owned(), fb.to_owned()));
+                learned.push((kind, fa.min(fb).to_owned(), fa.max(fb).to_owned()));
             }
             // Persisted alias observations store unfolded `normalize()` keys
             // alongside the raw spellings (earlier rows at v2 without spellings
@@ -891,6 +905,11 @@ impl<'a> Fold<'a> {
                 Kind::Recording => learn(&mut self.title_alias, a, b),
                 _ => learn(&mut self.artist_alias, a, b),
             }
+        }
+        if !learned.is_empty()
+            && let Some(by_item) = &mut self.learned
+        {
+            by_item.insert(probe.item, learned.into_iter().collect());
         }
         pairs
     }
@@ -1222,10 +1241,17 @@ impl<'a> Fold<'a> {
         self.evs.push(ev);
     }
 
-    fn run(&mut self) -> Vec<Bound> {
+    fn run(&mut self, external: &[TimedAlias]) -> Vec<Bound> {
+        let mut external = external.iter().peekable();
         let library = self.library;
         let mut bounds = Vec::with_capacity(library.items.len());
         for (index, item) in library.items.iter().enumerate() {
+            while let Some((_, kind, a, b)) = external.next_if(|event| event.0 <= index) {
+                match kind {
+                    Kind::Recording => learn(&mut self.title_alias, a, b),
+                    _ => learn(&mut self.artist_alias, a, b),
+                }
+            }
             let probe = Ev::of(
                 item.id,
                 &item.facts,
@@ -1318,10 +1344,17 @@ impl<'a> Fold<'a> {
     }
 }
 
-pub(crate) fn fold(library: &Library, policy: &Policy) -> Folded {
+pub(crate) fn fold(
+    library: &Library,
+    policy: &Policy,
+    collect_aliases: bool,
+    external: &[TimedAlias],
+) -> Folded {
     let mut fold = Fold::new(library, policy);
-    let items = fold.run();
+    fold.learned = collect_aliases.then(HashMap::new);
+    let items = fold.run(external);
     Folded {
+        learned: fold.learned.unwrap_or_default(),
         recs: fold.recs.iter().map(|rec| rec.key).collect(),
         items,
     }
@@ -1370,7 +1403,7 @@ pub fn judge_replacements(
     }
     let implied = crate::discs::apply_with_probes(library, policy, &mut probes, &keeps);
     let mut fold = Fold::new(implied.as_ref().unwrap_or(library), policy);
-    let bounds = fold.run();
+    let bounds = fold.run(&[]);
     replacements
         .iter()
         .zip(probes)
