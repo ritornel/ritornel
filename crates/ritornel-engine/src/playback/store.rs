@@ -627,6 +627,12 @@ impl ServerStore {
         self.read(|connection| session(connection, player))
     }
 
+    /// The player's committed queue revision (0 when no session row exists).
+    pub fn playback_queue_revision(&self, player: Id) -> Result<i64, Error> {
+        self.playback_session(player)
+            .map(|session| session.queue_revision)
+    }
+
     /// The players besides `own` that have been used, and so have a session.
     pub fn other_players(&self, own: Id) -> Result<Vec<Id>, Error> {
         self.read(|connection| {

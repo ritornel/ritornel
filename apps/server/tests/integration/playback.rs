@@ -8,22 +8,25 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     AlbumGet, HistoryRecent, LibraryCreate, ListClose, ListOpen, PlaybackGet, PlaybackPause,
-    PlaybackPlay, PlaybackSet, PlaybackSkip, QueueAdd, QueueClear, QueueRemove, QueueWindow,
-    RatingsSet, ScanStart, SourcesAdd, SourcesTracks,
+    PlaybackPlay, PlaybackResume, PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear,
+    QueueRemove, QueueWindow, RatingsSet, ScanStart, SourcesAdd, SourcesTracks,
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumRef, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams,
-    HistoryRecentParams, Id, LibraryCreateParams, ListKind, ListOpenParams, PlaySource,
-    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSetParams,
+    HistoryRecentParams, Id, LibraryCreateParams, ListKind, ListOpenParams, OutputProblemReason,
+    PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSetParams,
     PlaybackSkipParams, PlaybackStatus, Query, QueueAddParams, QueueClearParams, QueueOrder,
     QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams, Repeat, Row,
     ScanStartParams, SkipDirection, SongRow, SourcesAddParams, SourcesTracksParams, TokenRole,
     Topic, ViewParams, Window, capability,
 };
+use ritornel_engine::playback::{AudioRenderer, OutputOpener, RenderError};
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server};
 
@@ -857,6 +860,791 @@ async fn a_command_from_a_view_sent_again_after_the_view_ended_is_answered_from_
         // The view has ended: what was done with it is still answered.
         assert_eq!(client.call::<PlaybackPlay>(&play).await.unwrap(), played);
         assert_eq!(client.call::<QueueAdd>(&add).await.unwrap(), added);
+        server.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn songs(client: &Client) -> Vec<SongRow> {
+    let opened = client
+        .call::<ListOpen>(&ListOpenParams {
+            kind: ListKind::Songs,
+            query: Query::default(),
+            window: Some(Window {
+                offset: 0,
+                limit: 100,
+            }),
+            replaces: None,
+        })
+        .await
+        .unwrap();
+    opened
+        .rows
+        .into_iter()
+        .filter_map(|row| match row {
+            Row::Song(song) => Some(song),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn server_with_playback(scratch: &Scratch, playback: PlaybackRun) -> (Server, Client) {
+    let run = Run {
+        playback,
+        ..Run::default()
+    };
+    let server = Server::start_run(
+        HeldDir::take(scratch.0.join("data")).unwrap(),
+        Listen::on_port(0),
+        Arc::new(SystemClock),
+        Arc::new(OsEntropy),
+        Bounds::default(),
+        run,
+    )
+    .await
+    .unwrap();
+    let (outgoing, incoming) = server.connect_in_memory(TokenRole::Owner);
+    let client = Client::over_memory(outgoing, incoming);
+    client
+        .hello(&HelloParams {
+            presence: None,
+            name: "playback-hung-test".to_owned(),
+            kind: ClientKind::Cli,
+            version: "1".to_owned(),
+            contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+        })
+        .await
+        .unwrap();
+    (server, client)
+}
+
+#[tokio::test]
+async fn stalled_audio_open_does_not_block_reads_or_library_writes_and_cancels_on_stop() {
+    tokio::time::timeout(WAIT, async {
+        let scratch = scratch();
+        let hang = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (hang_op, entered_op) = (Arc::clone(&hang), Arc::clone(&entered));
+        let opener = OutputOpener::new(move |output, curve, cancel| {
+            if hang_op.load(Ordering::SeqCst) {
+                entered_op.notify_waiters();
+                if cancel.wait_timeout(Duration::from_secs(30)) {
+                    return Err(RenderError::cancelled());
+                }
+                return Err(RenderError::output(
+                    OutputProblemReason::Unreachable,
+                    None,
+                    "opening timed out",
+                ));
+            }
+            AudioRenderer::open_with_curve(output, curve)
+        });
+        let (server, mut client) = server_with_playback(
+            &scratch,
+            PlaybackRun {
+                output: Some(Output::Null { speed: 100 }),
+                opener: Some(opener),
+                ..PlaybackRun::default()
+            },
+        )
+        .await;
+        let folder = album(&scratch);
+        scanned(&mut client, &folder).await;
+        let tracks = songs(&client).await;
+        let recording = tracks[0].recording_id;
+        let appearance = tracks[0].appearance_id;
+
+        // Open a second in-memory client so we can issue concurrent calls while
+        // the first client's `playback.play` is stalled inside the audio opener.
+        let (out2, in2) = server.connect_in_memory(TokenRole::Owner);
+        let other = Client::over_memory(out2, in2);
+        other
+            .hello(&HelloParams {
+                presence: None,
+                name: "playback-hung-observer".to_owned(),
+                kind: ClientKind::Cli,
+                version: "1".to_owned(),
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            })
+            .await
+            .unwrap();
+
+        let arrived = entered.notified();
+        let play_task = tokio::spawn(async move {
+            client
+                .call::<PlaybackPlay>(&PlaybackPlayParams {
+                    player: None,
+                    idempotency_key: key(),
+                    source: PlaySource::Tracks {
+                        ids: vec![appearance],
+                    },
+                    start: None,
+                    context: None,
+                    shuffle: None,
+                })
+                .await
+                .unwrap();
+            client
+        });
+        arrived.await;
+
+        // While the audio device open is stalled for 30 s:
+        // 1. playback.get returns immediately in Buffering state.
+        let state = tokio::time::timeout(
+            Duration::from_secs(2),
+            other.call::<PlaybackGet>(&PlaybackGetParams::default()),
+        )
+        .await
+        .expect("playback.get must not block on stalled open")
+        .unwrap();
+        assert_eq!(state.status, PlaybackStatus::Buffering);
+
+        // 2. A library write (ratings.set) commits immediately unblocked.
+        let rated = tokio::time::timeout(
+            Duration::from_secs(2),
+            other.call::<RatingsSet>(&RatingSetParams {
+                idempotency_key: key(),
+                recording_id: recording,
+                rating: Some(90),
+            }),
+        )
+        .await
+        .expect("ratings.set must not block on stalled open")
+        .unwrap();
+        assert_eq!(rated.rating, Some(90));
+
+        // 3. playback.stop cancels the stalled open immediately instead of waiting 30 s.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            other.call::<PlaybackStop>(&PlaybackCommandParams {
+                player: None,
+                idempotency_key: key(),
+            }),
+        )
+        .await
+        .expect("playback.stop must cancel a stalled open immediately")
+        .unwrap();
+        let client = play_task.await.unwrap();
+        let stopped = other
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(stopped.status, PlaybackStatus::Stopped);
+
+        // 4. Once the audio output is healthy again, playback opens and plays.
+        hang.store(false, Ordering::SeqCst);
+        client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks {
+                    ids: vec![appearance],
+                },
+                start: None,
+                context: None,
+                shuffle: None,
+            })
+            .await
+            .unwrap();
+        let playing = other
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(playing.status, PlaybackStatus::Playing);
+        assert_eq!(playing.track.as_ref().unwrap().rating, Some(90));
+        server.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn open_timeout_reports_unreachable_and_recovers_on_resume() {
+    tokio::time::timeout(WAIT, async {
+        let scratch = scratch();
+        let hang = Arc::new(AtomicBool::new(true));
+        let hang_op = Arc::clone(&hang);
+        let opener = OutputOpener::new(move |output, curve, cancel| {
+            if hang_op.load(Ordering::SeqCst) {
+                if cancel.wait_timeout(Duration::from_millis(80)) {
+                    return Err(RenderError::cancelled());
+                }
+                return Err(RenderError::output(
+                    OutputProblemReason::Unreachable,
+                    None,
+                    "opening the audio output timed out",
+                ));
+            }
+            AudioRenderer::open_with_curve(output, curve)
+        });
+        let (server, mut client) = server_with_playback(
+            &scratch,
+            PlaybackRun {
+                output: Some(Output::Null { speed: 100 }),
+                opener: Some(opener),
+                ..PlaybackRun::default()
+            },
+        )
+        .await;
+        let folder = album(&scratch);
+        scanned(&mut client, &folder).await;
+        let tracks = songs(&client).await;
+
+        client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks {
+                    ids: vec![tracks[0].appearance_id],
+                },
+                start: None,
+                context: None,
+                shuffle: None,
+            })
+            .await
+            .unwrap();
+        let failed = client
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(failed.status, PlaybackStatus::Paused);
+        assert_eq!(
+            failed.output.problem.as_ref().and_then(|p| p.reason),
+            Some(OutputProblemReason::Unreachable)
+        );
+
+        // Once the device comes back, playback.resume clears the fault and plays.
+        hang.store(false, Ordering::SeqCst);
+        client
+            .call::<PlaybackResume>(&PlaybackCommandParams {
+                player: None,
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
+        let resumed = client
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(resumed.status, PlaybackStatus::Playing);
+        assert!(resumed.output.problem.is_none());
+        server.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn server_stop_cancels_stalled_audio_open_immediately() {
+    tokio::time::timeout(WAIT, async {
+        let scratch = scratch();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_op = Arc::clone(&entered);
+        let opener = OutputOpener::new(move |_, _, cancel| {
+            entered_op.notify_waiters();
+            if cancel.wait_timeout(Duration::from_secs(30)) {
+                return Err(RenderError::cancelled());
+            }
+            Err(RenderError::output(
+                OutputProblemReason::Unreachable,
+                None,
+                "opening timed out",
+            ))
+        });
+        let (server, mut client) = server_with_playback(
+            &scratch,
+            PlaybackRun {
+                output: Some(Output::Null { speed: 100 }),
+                opener: Some(opener),
+                ..PlaybackRun::default()
+            },
+        )
+        .await;
+        let folder = album(&scratch);
+        scanned(&mut client, &folder).await;
+        let tracks = songs(&client).await;
+
+        let arrived = entered.notified();
+        let _play_task = tokio::spawn(async move {
+            let _ = client
+                .call::<PlaybackPlay>(&PlaybackPlayParams {
+                    player: None,
+                    idempotency_key: key(),
+                    source: PlaySource::Tracks {
+                        ids: vec![tracks[0].appearance_id],
+                    },
+                    start: None,
+                    context: None,
+                    shuffle: None,
+                })
+                .await;
+        });
+        arrived.await;
+
+        tokio::time::timeout(Duration::from_secs(3), server.stop())
+            .await
+            .expect("server.stop must cancel stalled audio open immediately")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replayed_stop_does_not_cancel_newer_stalled_audio_open() {
+    tokio::time::timeout(WAIT, async {
+        let scratch = scratch();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (entered_op, gate_op, cancelled_op) = (
+            Arc::clone(&entered),
+            Arc::clone(&gate),
+            Arc::clone(&cancelled),
+        );
+        let opener = OutputOpener::new(move |output, curve, scope| {
+            entered_op.notify_waiters();
+            let (lock, cv) = &*gate_op;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                if scope.is_cancelled() {
+                    cancelled_op.store(true, Ordering::SeqCst);
+                    return Err(RenderError::cancelled());
+                }
+                released = cv
+                    .wait_timeout(released, Duration::from_millis(10))
+                    .unwrap()
+                    .0;
+            }
+            if scope.is_cancelled() {
+                cancelled_op.store(true, Ordering::SeqCst);
+                return Err(RenderError::cancelled());
+            }
+            AudioRenderer::open_with_curve(output, curve)
+        });
+        let (server, mut client) = server_with_playback(
+            &scratch,
+            PlaybackRun {
+                output: Some(Output::Null { speed: 100 }),
+                opener: Some(opener),
+                ..PlaybackRun::default()
+            },
+        )
+        .await;
+        let folder = album(&scratch);
+        scanned(&mut client, &folder).await;
+        let tracks = songs(&client).await;
+
+        let (out2, in2) = server.connect_in_memory(TokenRole::Owner);
+        let other = Client::over_memory(out2, in2);
+        other
+            .hello(&HelloParams {
+                presence: None,
+                name: "replay-observer".to_owned(),
+                kind: ClientKind::Cli,
+                version: "1".to_owned(),
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            })
+            .await
+            .unwrap();
+
+        // Execute and record a stop command with key `stop_key`.
+        let stop_key = key();
+        let first_stop = other
+            .call::<PlaybackStop>(&PlaybackCommandParams {
+                player: None,
+                idempotency_key: stop_key,
+            })
+            .await
+            .unwrap();
+
+        // Start playback whose audio open waits on `gate`.
+        let arrived = entered.notified();
+        let appearance = tracks[0].appearance_id;
+        let play_task = tokio::spawn(async move {
+            client
+                .call::<PlaybackPlay>(&PlaybackPlayParams {
+                    player: None,
+                    idempotency_key: key(),
+                    source: PlaySource::Tracks {
+                        ids: vec![appearance],
+                    },
+                    start: None,
+                    context: None,
+                    shuffle: None,
+                })
+                .await
+                .unwrap();
+        });
+        arrived.await;
+
+        // Replaying the earlier stop command must return the stored receipt
+        // without cancelling the newer in-flight open.
+        let replayed = tokio::time::timeout(
+            Duration::from_secs(2),
+            other.call::<PlaybackStop>(&PlaybackCommandParams {
+                player: None,
+                idempotency_key: stop_key,
+            }),
+        )
+        .await
+        .expect("replayed stop must return immediately")
+        .unwrap();
+        assert_eq!(replayed.receipt.command_id, first_stop.receipt.command_id);
+
+        let during = other
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(during.status, PlaybackStatus::Buffering);
+
+        // Release the gate and confirm the open succeeded uncancelled.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        play_task.await.unwrap();
+        assert!(!cancelled.load(Ordering::SeqCst));
+        let playing = other
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(playing.status, PlaybackStatus::Playing);
+        server.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn skip_and_queue_remove_during_slow_open_leave_playback_playing() {
+    tokio::time::timeout(WAIT, async {
+        let scratch = scratch();
+        let fail_first = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (fail_op, entered_op, gate_op, cancelled_op) = (
+            Arc::clone(&fail_first),
+            Arc::clone(&entered),
+            Arc::clone(&gate),
+            Arc::clone(&cancelled),
+        );
+        let opener = OutputOpener::new(move |output, curve, scope| {
+            if fail_op.swap(false, Ordering::SeqCst) {
+                return Err(RenderError::output(
+                    OutputProblemReason::Unreachable,
+                    None,
+                    "output unavailable on initial load",
+                ));
+            }
+            entered_op.notify_waiters();
+            let (lock, cv) = &*gate_op;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                if scope.is_cancelled() {
+                    cancelled_op.store(true, Ordering::SeqCst);
+                    return Err(RenderError::cancelled());
+                }
+                released = cv
+                    .wait_timeout(released, Duration::from_millis(10))
+                    .unwrap()
+                    .0;
+            }
+            if scope.is_cancelled() {
+                cancelled_op.store(true, Ordering::SeqCst);
+                return Err(RenderError::cancelled());
+            }
+            AudioRenderer::open_with_curve(output, curve)
+        });
+        let (server, mut client) = server_with_playback(
+            &scratch,
+            PlaybackRun {
+                output: Some(Output::Null { speed: 1 }),
+                opener: Some(opener),
+                ..PlaybackRun::default()
+            },
+        )
+        .await;
+        let folder = album(&scratch);
+        scanned(&mut client, &folder).await;
+        let tracks = songs(&client).await;
+        let track = tracks[0].appearance_id;
+
+        // Seed three entries via playback.play while the first open fails,
+        // leaving the player paused with an unopened output and known entry IDs.
+        client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks {
+                    ids: vec![track, track, track],
+                },
+                start: None,
+                context: None,
+                shuffle: None,
+            })
+            .await
+            .unwrap();
+        let window = client
+            .call::<QueueWindow>(&QueueWindowParams {
+                player: None,
+                order: Some(QueueOrder::Queue),
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .unwrap();
+        let entry0 = window.entries[0].entry_id;
+        let entry1 = window.entries[1].entry_id;
+        let entry2 = window.entries[2].entry_id;
+
+        let make_client = async |name: &str| {
+            let (out, inc) = server.connect_in_memory(TokenRole::Owner);
+            let c = Client::over_memory(out, inc);
+            c.hello(&HelloParams {
+                presence: None,
+                name: name.to_owned(),
+                kind: ClientKind::Cli,
+                version: "1".to_owned(),
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            })
+            .await
+            .unwrap();
+            c
+        };
+        let remover = make_client("remover").await;
+        let skipper = make_client("skipper").await;
+        let observer = make_client("observer").await;
+
+        let arrived = entered.notified();
+        let resume_task = tokio::spawn(async move {
+            client
+                .call::<PlaybackResume>(&PlaybackCommandParams {
+                    player: None,
+                    idempotency_key: key(),
+                })
+                .await
+                .unwrap();
+        });
+        arrived.await;
+
+        // Enqueue both an unrelated queue.remove and a skip while the first
+        // open is in flight; neither may cancel the open into a paused state.
+        let remove_task = tokio::spawn(async move {
+            remover
+                .call::<QueueRemove>(&QueueRemoveParams {
+                    player: None,
+                    idempotency_key: key(),
+                    entry_ids: vec![entry2],
+                    expected_revision: None,
+                })
+                .await
+                .unwrap();
+        });
+        let skip_task = tokio::spawn(async move {
+            skipper
+                .call::<PlaybackSkip>(&PlaybackSkipParams {
+                    player: None,
+                    idempotency_key: key(),
+                    from_entry_id: entry0,
+                    direction: SkipDirection::Next,
+                })
+                .await
+                .unwrap();
+            skipper
+        });
+        // Confirm the open is still active (Buffering) and uncancelled while
+        // remove and skip are queued against the server.
+        let during = observer
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(during.status, PlaybackStatus::Buffering);
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        resume_task.await.unwrap();
+        remove_task.await.unwrap();
+        let skipper = skip_task.await.unwrap();
+
+        assert!(!cancelled.load(Ordering::SeqCst));
+        let state = skipper
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(state.status, PlaybackStatus::Playing);
+        assert_eq!(state.entry_id, Some(entry1));
+        assert_eq!(state.queue_length, 2);
+        server.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dropping_active_server_without_stop_releases_data_dir_and_recovers() {
+    tokio::time::timeout(WAIT, async {
+        let scratch = scratch();
+        let (server, mut client) = server_at(&scratch, 1).await;
+        let folder = album(&scratch);
+        scanned(&mut client, &folder).await;
+        let tracks = songs(&client).await;
+
+        client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks {
+                    ids: vec![tracks[0].appearance_id],
+                },
+                start: None,
+                context: None,
+                shuffle: None,
+            })
+            .await
+            .unwrap();
+        let playing = client
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(playing.status, PlaybackStatus::Playing);
+
+        // Drop without calling `server.stop()`; the actor task must exit and
+        // release the data directory immediately so a fresh run can start.
+        drop(client);
+        drop(server);
+
+        let (restarted, client2) = server_at(&scratch, 1).await;
+        let restored = client2
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(restored.status, PlaybackStatus::Paused);
+        restarted.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_queue_clear_during_stalled_open_returns_conflict_without_cancelling() {
+    tokio::time::timeout(WAIT, async {
+        let scratch = scratch();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (entered_op, gate_op, cancelled_op) = (
+            Arc::clone(&entered),
+            Arc::clone(&gate),
+            Arc::clone(&cancelled),
+        );
+        let opener = OutputOpener::new(move |output, curve, scope| {
+            entered_op.notify_waiters();
+            let (lock, cv) = &*gate_op;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                if scope.is_cancelled() {
+                    cancelled_op.store(true, Ordering::SeqCst);
+                    return Err(RenderError::cancelled());
+                }
+                released = cv
+                    .wait_timeout(released, Duration::from_millis(10))
+                    .unwrap()
+                    .0;
+            }
+            if scope.is_cancelled() {
+                cancelled_op.store(true, Ordering::SeqCst);
+                return Err(RenderError::cancelled());
+            }
+            AudioRenderer::open_with_curve(output, curve)
+        });
+        let (server, mut client) = server_with_playback(
+            &scratch,
+            PlaybackRun {
+                output: Some(Output::Null { speed: 1 }),
+                opener: Some(opener),
+                ..PlaybackRun::default()
+            },
+        )
+        .await;
+        let folder = album(&scratch);
+        scanned(&mut client, &folder).await;
+        let tracks = songs(&client).await;
+        let track = tracks[0].appearance_id;
+
+        let (out, inc) = server.connect_in_memory(TokenRole::Owner);
+        let other = Client::over_memory(out, inc);
+        other
+            .hello(&HelloParams {
+                presence: None,
+                name: "other".to_owned(),
+                kind: ClientKind::Cli,
+                version: "1".to_owned(),
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            })
+            .await
+            .unwrap();
+
+        let arrived = entered.notified();
+        let play_task = tokio::spawn(async move {
+            client
+                .call::<PlaybackPlay>(&PlaybackPlayParams {
+                    player: None,
+                    idempotency_key: key(),
+                    source: PlaySource::Tracks { ids: vec![track] },
+                    start: None,
+                    context: None,
+                    shuffle: None,
+                })
+                .await
+                .unwrap();
+        });
+        arrived.await;
+
+        // A stale expected_revision must fail fast with Conflict without
+        // cancelling the in-flight audio open.
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            other.call::<QueueClear>(&QueueClearParams {
+                player: None,
+                idempotency_key: key(),
+                expected_revision: Some(999_999),
+            }),
+        )
+        .await
+        .expect("stale queue.clear must fail immediately")
+        .expect_err("stale queue.clear must return Conflict");
+        assert!(
+            matches!(
+                err,
+                ritornel_client::Error::Call(ref e) if e.data.code == ErrorCode::Conflict
+            ),
+            "expected Conflict, got {err:?}"
+        );
+        assert!(!cancelled.load(Ordering::SeqCst));
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        play_task.await.unwrap();
+        assert!(!cancelled.load(Ordering::SeqCst));
+        let playing = other
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(playing.status, PlaybackStatus::Playing);
         server.stop().await.unwrap();
     })
     .await

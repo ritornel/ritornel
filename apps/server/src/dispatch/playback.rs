@@ -6,8 +6,8 @@
 //! with `unsupported` ("Audio pipeline" in docs/internals/playback.md).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{
     Method, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
@@ -15,7 +15,7 @@ use ritornel_contract::methods::{
 };
 use ritornel_contract::{
     ContextKind, CopyInUse, ErrorCode, Id, LinkPlayerEvent, ListKind, OutputInfo, OutputMode,
-    OutputProblem, PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent,
+    OutputProblem, PlayContext, PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent,
     PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
     PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent, QueueAddParams,
     QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
@@ -31,9 +31,9 @@ use tracing::{error, warn};
 
 use crate::hub_catalog::{FetchFailure, HubCatalog, LocalHubCatalog};
 
-use super::external::{External, Slot};
+use super::external::{External, LiveView, PlayerGuard, Slot};
 use super::lists::expired;
-use super::{Core, Stores, fingerprint};
+use super::{Core, StoreHandles, Stores, fingerprint};
 use crate::session::Session;
 
 /// What the player reads the library through while the player lock is held:
@@ -180,6 +180,18 @@ fn bare(appearance: Id) -> TrackSummary {
     }
 }
 
+/// Closes a player for shutdown and logs any persistence failure.
+pub(super) fn shutdown_and_log(id: Option<Id>, player: &mut Player, server: &ServerStore) {
+    match player.shutdown(server) {
+        Err(error) => error!(%error, player = ?id, "the player could not save where it was"),
+        Ok(_) => {
+            if let Some(error) = player.save_failing() {
+                error!(%error, player = ?id, "the player could not save its listens");
+            }
+        }
+    }
+}
+
 impl Core {
     /// Gives the server its player.
     pub(crate) fn set_player(&self, mut player: Player) {
@@ -190,10 +202,85 @@ impl Core {
         {
             player.show(appearance, track);
         }
+        player.set_open_cancel(Arc::clone(&self.own.open));
         self.player_state_changed(&self.playback_state(&self.own, &player.state()));
-        *self.own.lock() = Some(player);
+        self.refresh_live(&self.own, &player);
+        *self.own.lock_player() = Some(player);
+        if let Some(rt) = self.runtime.as_ref() {
+            Slot::start_actor(&self.own, rt, std::sync::Weak::clone(&self.me));
+        }
         self.has_player.store(true, Ordering::SeqCst);
-        self.ticks.wake();
+    }
+
+    /// Cancels any active local audio open and blocks new opens until dropped.
+    pub(crate) fn begin_local_cancel(&self) -> engine::CancelGuard<'_> {
+        self.own.open.begin_cancel()
+    }
+
+    /// Refreshes `on`'s cached snapshot so non-blocking reads stay current
+    /// even when a subsequent audio open stalls.
+    pub(super) fn refresh_live(&self, on: &Slot, player: &Player) {
+        let (output_runtime, output_failing, _) = player.output_runtime();
+        *super::lock(&on.live) = Some(LiveView {
+            state: self.playback_state(on, &player.state()),
+            progress_playing: player.progress_playing(),
+            output_runtime,
+            output_failing,
+        });
+    }
+
+    /// Refreshes `on`'s cached snapshot and emits a single `State` event.
+    fn publish_state(&self, on: &Slot, player: &Player) {
+        self.refresh_live(on, player);
+        let state = player.state();
+        self.publish_player(on, vec![PlayerEvent::State], Some(state));
+    }
+
+    /// Applies any deferred local-library rating refresh recorded while
+    /// `on.player` was busy. Leaves `rating_dirty` intact on satellites so
+    /// `tick_slot` can fetch via the hub.
+    fn drain_rating_dirty(
+        &self,
+        on: &Slot,
+        player: &mut Player,
+        library: Option<&LibraryStore>,
+    ) -> bool {
+        let Some(library) = library else {
+            return false;
+        };
+        if !on.rating_dirty.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        match player.said_again(library) {
+            Ok(changed) => changed,
+            Err(failed) => {
+                warn!(error = %failed, "the playing song's rating could not be read");
+                false
+            }
+        }
+    }
+
+    /// Fetches updated rating metadata from the hub on a satellite and applies
+    /// it without blocking on an active open (deferring via `rating_dirty` on
+    /// lock contention).
+    fn apply_satellite_rating(&self, on: &Slot, mut display: TrackDisplay) {
+        let Some(hub) = self.hub_catalog().filter(|_| !self.is_stopping()) else {
+            return;
+        };
+        if let Err(failed) = hub.said_again(&mut display) {
+            warn!(error = %failed, "the playing song's rating could not be read");
+            return;
+        }
+        if let Some(mut guard) = on.try_lock_player() {
+            if let Some(player) = guard.as_mut()
+                && player.apply_said_again(display.appearance, display.rating, display.loved)
+            {
+                self.publish_state(on, player);
+            }
+        } else {
+            on.rating_dirty.store(true, Ordering::Release);
+            on.wake.notify_one();
+        }
     }
 
     /// Whether the server has a player.
@@ -327,10 +414,12 @@ impl Core {
         }
     }
 
-    /// Runs `work` on the player with the stores, and sends what changed.
+    /// Runs `work` on the locked player with cloned store handles (holding no
+    /// shared store locks), updates its cached snapshot, and sends what changed.
     pub(super) fn with_player<T>(
         &self,
-        stores: &Stores,
+        mut guard: PlayerGuard<'_>,
+        handles: &StoreHandles,
         on: &Slot,
         work: impl FnOnce(
             &mut Player,
@@ -338,88 +427,153 @@ impl Core {
             Option<&dyn Catalog>,
         ) -> Result<(T, Vec<PlayerEvent>), ritornel_engine::Error>,
     ) -> Result<T, RpcError> {
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut player = on.lock();
         // Read with the player held, as unlinking ends the link with it held:
         // nothing is played from a hub this server has left.
         let hub = self.hub_catalog().map(|hub| hub.local());
-        let player = player.as_mut().ok_or_else(|| on.empty())?;
+        let player = guard.as_mut().ok_or_else(|| on.empty())?;
         let worked = work(
             player,
-            &stores.server,
-            local_catalog(library.as_ref(), hub.as_ref()),
+            &handles.server,
+            local_catalog(handles.library.as_deref(), hub.as_ref()),
         );
         // Kept with the player held, whatever the call came to: a call that
         // failed may still have changed it.
         self.note_sounding(on, player);
-        let (done, events) = worked.map_err(refused)?;
+        let rating_changed = self.drain_rating_dirty(on, player, handles.library.as_deref());
+        self.refresh_live(on, player);
+        let wake_actor = (player.needs_tick() && !on.ticking.load(Ordering::Acquire))
+            || on.rating_dirty.load(Ordering::Acquire);
+        let (done, mut events) = match worked {
+            Ok(done) => done,
+            Err(error) => {
+                if rating_changed {
+                    let state = player.state();
+                    self.publish_player(on, vec![PlayerEvent::State], Some(state));
+                }
+                drop(guard);
+                if wake_actor {
+                    on.wake.notify_one();
+                }
+                return Err(refused(error));
+            }
+        };
+        if rating_changed && !events.contains(&PlayerEvent::State) {
+            events.push(PlayerEvent::State);
+        }
         let state = player.state();
         // On a satellite, a master it may have left is let go of too.
         let wants = player.wanted().is_some() || hub.is_some();
-        drop(library);
         self.publish_player(on, events, Some(state));
+        drop(guard);
+        if wake_actor {
+            on.wake.notify_one();
+        }
         if wants {
             self.pulls.wake();
         }
         Ok(done)
     }
 
-    /// One tick of the player: what the renderer played, checkpoints, and
-    /// the end of a track. `Err(FailPoint)` is the crash test's.
+    /// Runs one actor tick on `on` (and drains any deferred rating refresh).
+    /// Returns `false` once the slot, server, or stores have shut down.
+    pub(super) fn tick_slot(&self, on: &Slot) -> bool {
+        if self.is_stopping() {
+            return false;
+        }
+        let Some(handles) = self.store_handles() else {
+            return false;
+        };
+        let mut guard = on.lock_player();
+        if self.is_stopping() {
+            return false;
+        }
+        let Some(player) = guard.as_mut() else {
+            return false;
+        };
+        let ticked = self.tick_borrowed(on, player, &handles);
+        let satellite_display = if handles.library.is_some() {
+            if self.drain_rating_dirty(on, player, handles.library.as_deref()) {
+                self.publish_state(on, player);
+            }
+            None
+        } else if on.external.is_none() && on.rating_dirty.swap(false, Ordering::AcqRel) {
+            player.current_display()
+        } else {
+            None
+        };
+        drop(guard);
+        if let Some(display) = satellite_display {
+            self.apply_satellite_rating(on, display);
+        }
+        match ticked {
+            Ok(()) => {}
+            Err(ritornel_engine::Error::FailPoint) => {
+                warn!("stopping at a fail point, as a crash would");
+                std::process::abort();
+            }
+            Err(failed) => error!(error = %failed, "the player's tick failed"),
+        }
+        true
+    }
+
+    /// One tick of a locked player without holding any store locks: what
+    /// the renderer played, checkpoints, and the end of a track.
+    /// `Err(FailPoint)` is the crash test's.
     ///
     /// What the tick did is sent before the player is let go, as a
     /// command's is, so that a command carried out just after cannot be
     /// sent first and then be overtaken by the older state.
+    pub(super) fn tick_borrowed(
+        &self,
+        on: &Slot,
+        player: &mut Player,
+        handles: &StoreHandles,
+    ) -> Result<(), ritornel_engine::Error> {
+        let hub = self.hub_catalog().map(|hub| hub.local());
+        let ticked = player.tick(
+            &handles.server,
+            local_catalog(handles.library.as_deref(), hub.as_ref()),
+        );
+        self.note_sounding(on, player);
+        self.refresh_live(on, player);
+        // The record's sign follows the player's saves, and nothing
+        // else a tick can fail at.
+        match player.save_failing() {
+            Some(why) => self.listen_unsaved(on.id, why.to_owned()),
+            None => self.listen_saved(on.id),
+        }
+        let events = ticked?;
+        let state = (!events.is_empty()).then(|| player.state());
+        // On a satellite, a master it may have left is let go of too.
+        let wants =
+            player.wanted().is_some() || (hub.is_some() && events.contains(&PlayerEvent::State));
+        self.publish_player(on, events, state);
+        if wants {
+            self.pulls.wake();
+        }
+        Ok(())
+    }
+
+    /// One tick of the player: what the renderer played, checkpoints, and
+    /// the end of a track. `Err(FailPoint)` is the crash test's.
+    #[cfg(test)]
     pub(crate) fn tick_player(&self, on: &Slot) -> Result<(), ritornel_engine::Error> {
-        let ticked = self.with_stores(|stores| {
-            let library = stores
-                .library
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut player = on.lock();
-            let hub = self.hub_catalog().map(|hub| hub.local());
-            let Some(player) = player.as_mut() else {
-                return Ok(());
-            };
-            let ticked = player.tick(
-                &stores.server,
-                local_catalog(library.as_ref(), hub.as_ref()),
-            );
-            self.note_sounding(on, player);
-            // The record's sign follows the player's saves, and nothing
-            // else a tick can fail at.
-            match player.save_failing() {
-                Some(why) => self.listen_unsaved(on.id, why.to_owned()),
-                None => self.listen_saved(on.id),
-            }
-            let events = ticked?;
-            let state = (!events.is_empty()).then(|| player.state());
-            // On a satellite, a master it may have left is let go of too.
-            let wants = player.wanted().is_some()
-                || (hub.is_some() && events.contains(&PlayerEvent::State));
-            drop(library);
-            self.publish_player(on, events, state);
-            if wants {
-                self.pulls.wake();
-            }
-            Ok(())
-        });
-        ticked.unwrap_or(Ok(()))
+        let Some(handles) = self.store_handles() else {
+            return Ok(());
+        };
+        let mut guard = on.lock_player();
+        let Some(player) = guard.as_mut() else {
+            return Ok(());
+        };
+        self.tick_borrowed(on, player, &handles)
     }
 
     /// Tidies a satellite's cache of pulled masters against [`Self::cache_bytes`],
     /// keeping the masters currently held by the local player. Called once as
     /// the server starts, before anything is pulled.
-    pub(crate) fn tidy_audio_cache(&self) {
+    pub(crate) fn tidy_audio_cache(&self, player: Option<&Player>) {
         let cache = self.audio_cache();
-        let keep = self
-            .own
-            .lock()
-            .as_ref()
-            .map_or_else(Vec::new, |player| self.playing_masters(player));
+        let keep = player.map_or_else(Vec::new, |player| self.playing_masters(player));
         crate::hub_catalog::tidy(&cache, self.cache_bytes(), &keep);
         self.hub_cache.prune_missing(&cache);
     }
@@ -444,7 +598,11 @@ impl Core {
         let Some(hub) = self.hub_catalog() else {
             return;
         };
-        let Some(appearance) = self.own.lock().as_ref().and_then(Player::unshown) else {
+        let Some(appearance) = self
+            .own
+            .lock_unless_opening()
+            .and_then(|guard| guard.as_ref().and_then(Player::unshown))
+        else {
             return;
         };
         let kept = hub.local().track(appearance);
@@ -456,7 +614,9 @@ impl Core {
                 .and_then(|tracks| tracks.into_iter().flatten().next()),
         };
         let Some(track) = track else { return };
-        let mut player = self.own.lock();
+        let Some(mut player) = self.own.lock_unless_opening() else {
+            return;
+        };
         // Read through a link that has ended or been made again meanwhile.
         if !self.uplink().is_some_and(|held| hub.is_through(&held)) {
             return;
@@ -464,8 +624,7 @@ impl Core {
         if let Some(player) = player.as_mut()
             && player.show(appearance, track)
         {
-            let state = player.state();
-            self.publish_player(&self.own, vec![PlayerEvent::State], Some(state));
+            self.publish_state(&self.own, player);
         }
     }
 
@@ -500,16 +659,18 @@ impl Core {
     /// let go before the pull, so it answers meanwhile.
     pub(crate) fn wanted_master(&self) -> Option<(Fetch, HubCatalog)> {
         let hub = self.hub_catalog()?;
-        let fetch = self.own.lock().as_ref()?.wanted()?;
+        let fetch = self.own.lock_unless_opening()?.as_ref()?.wanted()?;
         Some((fetch, hub))
     }
 
-    /// Whether the player still waits for `fetch`.
+    /// Whether the player still waits for `fetch`. While an audio open is in
+    /// flight, assume the pull is still wanted so transient stalls do not abort
+    /// in-flight transfers.
     pub(crate) fn awaits(&self, fetch: Fetch) -> bool {
-        self.own
-            .lock()
-            .as_ref()
-            .is_some_and(|player| player.awaits(fetch))
+        match self.own.lock_unless_opening() {
+            Some(guard) => guard.as_ref().is_some_and(|player| player.awaits(fetch)),
+            None => true,
+        }
     }
 
     /// The masters on their way from the hub.
@@ -522,20 +683,25 @@ impl Core {
     /// it last was: with the player held, so that nothing it is opening can be
     /// let go meanwhile.
     pub(crate) fn tend_masters(&self) {
-        let awaited = self
+        let Some(awaited) = self
             .own
-            .lock()
-            .as_ref()
-            .map_or_else(Vec::new, Player::awaited);
+            .lock_unless_opening()
+            .map(|guard| guard.as_ref().map_or_else(Vec::new, Player::awaited))
+        else {
+            return;
+        };
         self.masters.let_go_left(&awaited);
         self.masters.go_on(&self.hub_cache);
-        let whole = self.masters.take_whole();
-        if whole.is_empty() {
-            return;
-        }
         {
-            let player = self.own.lock();
-            let mut keep = whole;
+            // Acquire the player lock before draining `take_whole` so an open
+            // starting concurrently never discards a pending cache trim.
+            let Some(player) = self.own.lock_unless_opening() else {
+                return;
+            };
+            let mut keep = self.masters.take_whole();
+            if keep.is_empty() {
+                return;
+            }
             if let Some(player) = player.as_ref() {
                 keep.extend(self.playing_masters(player));
             }
@@ -556,8 +722,14 @@ impl Core {
         outcome: Result<engine::Copy, String>,
     ) {
         let failure_kind = self.hub_cache.take_fetch_failure(fetch.appearance);
-        let handed = self.with_stores(|stores| {
-            self.with_player(stores, &self.own, |player, server, library| match outcome {
+        let Some(handles) = self.store_handles() else {
+            return;
+        };
+        let handed = self.with_player(
+            self.own.lock_player(),
+            &handles,
+            &self.own,
+            |player, server, library| match outcome {
                 _ if !self.uplink().is_some_and(|held| through.is_through(&held)) => {
                     Ok(((), Vec::new()))
                 }
@@ -566,12 +738,12 @@ impl Core {
                     Ok(((), player.fetched_unreachable(fetch, why, server)?))
                 }
                 Err(why) => Ok(((), player.fetched(fetch, Err(why), server, library)?)),
-            })
-        });
-        if let Some(Err(error)) = handed {
+            },
+        );
+        if let Err(error) = handed {
             error!(%error, "a pulled master could not be handed to the player");
             // What it came to is said all the same.
-            let player = self.own.lock();
+            let player = self.own.lock_player();
             let state = player.as_ref().map(Player::state);
             self.publish_player(&self.own, vec![PlayerEvent::State], state);
         }
@@ -599,16 +771,11 @@ impl Core {
     /// Ensures a satellite has a listener recorded before taking the player
     /// lock, so player commands never issue a `link.tracks` RPC while holding
     /// `self.player`.
-    pub(super) fn ensure_satellite_listener(&self, stores: &Stores) -> Result<(), RpcError> {
-        let has_library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some();
-        if has_library {
+    pub(super) fn ensure_satellite_listener(&self, handles: &StoreHandles) -> Result<(), RpcError> {
+        if handles.library.is_some() {
             return Ok(());
         }
-        if self.take_known_listener(stores, &mut self.own.lock())? {
+        if self.take_known_listener(handles, self.own.lock_player().as_mut())? {
             return Ok(());
         }
         let Some(uplink) = self.uplink() else {
@@ -621,16 +788,16 @@ impl Core {
         // Re-check under the player lock so a concurrent handoff that set
         // another listener while `first_listener` was in flight is never
         // overwritten on disk or in memory.
-        let mut player = self.own.lock();
+        let mut player = self.own.lock_player();
         // The link this listener was read through has ended meanwhile, with
         // the player held: it is not the player's to take.
         if !self.follows(&uplink) {
             return Ok(());
         }
-        if self.take_known_listener(stores, &mut player)? {
+        if self.take_known_listener(handles, player.as_mut())? {
             return Ok(());
         }
-        stores
+        handles
             .server
             .set_listener(self.server_id, listener)
             .map_err(refused)?;
@@ -644,10 +811,10 @@ impl Core {
     /// keeps one. Whether it did.
     fn take_known_listener(
         &self,
-        stores: &Stores,
-        player: &mut Option<Player>,
+        handles: &StoreHandles,
+        player: Option<&mut Player>,
     ) -> Result<bool, RpcError> {
-        let Some(known) = stores
+        let Some(known) = handles
             .server
             .playback_listener(self.server_id)
             .map_err(refused)?
@@ -665,13 +832,12 @@ impl Core {
     /// taking the player lock and warms `HubCache` with their summaries.
     /// Returns `true` when validation was performed so `Player` skips
     /// `unknown_appearance` under the lock.
-    fn validate_satellite_tracks(&self, stores: &Stores, tracks: &[Id]) -> Result<bool, RpcError> {
-        let has_library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some();
-        if has_library || tracks.is_empty() {
+    fn validate_satellite_tracks(
+        &self,
+        handles: &StoreHandles,
+        tracks: &[Id],
+    ) -> Result<bool, RpcError> {
+        if handles.library.is_some() || tracks.is_empty() {
             return Ok(false);
         }
         let Some(hub) = self.hub_catalog() else {
@@ -692,8 +858,8 @@ impl Core {
         library: Id,
         unlink: impl FnOnce() -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
-        let mut player = self.own.lock();
-        self.stop_player(stores, &mut player, Some(library))?;
+        let mut player = self.own.cancel_and_lock_player();
+        self.stop_player(stores, player.as_mut(), Some(library))?;
         unlink()
     }
 
@@ -707,12 +873,12 @@ impl Core {
         link: impl FnOnce() -> Result<bool, RpcError>,
         follow: impl FnOnce(),
     ) -> Result<bool, RpcError> {
-        let mut player = self.own.lock();
+        let mut player = self.own.cancel_and_lock_player();
         if !link()? {
             return Ok(false);
         }
         // The link is made, whatever becomes of this.
-        if let Err(error) = self.stop_player(stores, &mut player, None) {
+        if let Err(error) = self.stop_player(stores, player.as_mut(), None) {
             error!(error = %error.message, "the player could not be stopped as its library changed");
         }
         self.forget_hub_library();
@@ -724,7 +890,7 @@ impl Core {
     fn stop_player(
         &self,
         stores: &Stores,
-        player: &mut Option<Player>,
+        player: Option<&mut Player>,
         library: Option<Id>,
     ) -> Result<(), RpcError> {
         if let Some(player) = player {
@@ -732,6 +898,7 @@ impl Core {
                 .leave_library(&stores.server, library)
                 .map_err(refused)?;
             self.note_sounding(&self.own, player);
+            self.refresh_live(&self.own, player);
             self.publish_player(&self.own, events, Some(player.state()));
         }
         Ok(())
@@ -807,34 +974,30 @@ impl Core {
     }
 
     /// Stops the player for a clean shutdown: the open listen is closed as
-    /// `shutdown` and the position saved.
-    pub(crate) fn shutdown_player(&self) {
+    /// `shutdown` and the position saved. Returns the player actor task handle
+    /// so the caller can await its exit before closing stores.
+    pub(crate) fn shutdown_player(&self) -> Option<tokio::task::JoinHandle<()>> {
         #[cfg(feature = "lastfm")]
         if let Some(lastfm) = self.lastfm() {
             lastfm.cancel_now_playing(self.server_id);
         }
+        let actor = self.own.stop_actor();
         let mut current = None;
-        let done = self.with_stores(|stores| {
-            let mut player = self.own.lock().take()?;
-            let res = player
-                .shutdown(&stores.server)
-                .map(|_| player.save_failing().map(str::to_owned));
-            current = player.current_appearance();
-            Some(res)
-        });
+        if let Some(handles) = self.store_handles() {
+            let mut guard = self.own.cancel_and_lock_player();
+            if let Some(mut player) = guard.take() {
+                drop(guard);
+                shutdown_and_log(None, &mut player, &handles.server);
+                current = player.current_appearance();
+            }
+        }
+        self.own.open.close();
+        *super::lock(&self.own.live) = None;
         self.has_player.store(false, Ordering::SeqCst);
         if self.hub_catalog().is_some() {
             self.hub_cache.keep_shown(current);
         }
-        match done {
-            Some(Some(Err(failed))) => {
-                error!(error = %failed, "the player could not save where it was");
-            }
-            Some(Some(Ok(Some(why)))) => {
-                error!(error = %why, "the player could not save its listens");
-            }
-            _ => {}
-        }
+        actor
     }
 
     /// A request for the player: the command, and how its answer is
@@ -883,41 +1046,70 @@ impl Core {
         Vec<LinkPlayerEvent>,
         tokio::sync::broadcast::Receiver<(Id, LinkPlayerEvent)>,
     ) {
-        let player = self.own.lock();
-        let mut snapshot = Vec::new();
-        if let Some(player) = player.as_ref() {
-            let state = self.playback_state(&self.own, &player.state());
-            let queue_revision = state.queue_revision;
-            let progress = state.entry_id.map(|entry_id| ProgressEvent {
-                player: None,
-                entry_id,
-                position_ms: state.position_ms,
-                playing: player.progress_playing(),
-            });
-            snapshot.push(LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
+        // Either read the live state and subscribe under `own.player`, or
+        // subscribe while holding `own.live` and observing an active open so
+        // `refresh_live` + `publish_player` cannot reorder revisions across the
+        // snapshot/stream boundary or drop an open's state event. Serve the
+        // last published state (not synthetic `Buffering`) so a silent
+        // same-output reopen cannot strand subscribers in `Buffering`.
+        let (snapshot, rx) = loop {
+            if let Some(player) = self.own.lock_unless_opening() {
+                let s = player.as_ref().map(|p| {
+                    (
+                        self.playback_state(&self.own, &p.state()),
+                        p.progress_playing(),
+                    )
+                });
+                break (s, self.player_events());
+            }
+            let live = super::lock(&self.own.live);
+            if !self.own.open.is_opening() {
+                continue;
+            }
+            let s = live.as_ref().map(|l| (l.state.clone(), l.progress_playing));
+            break (s, self.player_events());
+        };
+        let Some((state, playing)) = snapshot else {
+            return (Vec::new(), rx);
+        };
+        let queue_revision = state.queue_revision;
+        let progress = state.entry_id.map(|entry_id| ProgressEvent {
+            player: None,
+            entry_id,
+            position_ms: state.position_ms,
+            playing,
+        });
+        let mut events = vec![
+            LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
                 player: None,
                 state,
-            })));
-            snapshot.push(LinkPlayerEvent::Queue(QueueEvent {
+            })),
+            LinkPlayerEvent::Queue(QueueEvent {
                 player: None,
                 queue_revision,
-            }));
-            snapshot.extend(progress.map(LinkPlayerEvent::Progress));
-        }
-        (snapshot, self.player_events())
+            }),
+        ];
+        events.extend(progress.map(LinkPlayerEvent::Progress));
+        (events, rx)
     }
 
     pub(super) fn playback_get(&self, on: &Slot) -> Result<PlaybackState, RpcError> {
-        let player = on.lock();
-        let player = player.as_ref().ok_or_else(|| on.empty())?;
-        Ok(self.playback_state(on, &player.state()))
+        if let Some(player) = on.lock_unless_opening() {
+            let player = player.as_ref().ok_or_else(|| on.empty())?;
+            return Ok(self.playback_state(on, &player.state()));
+        }
+        if let Some(mut state) = super::lock(&on.live).as_ref().map(|l| l.state.clone()) {
+            state.status = PlaybackStatus::Buffering;
+            return Ok(state);
+        }
+        Err(on.empty())
     }
 
     /// What a command carried out before answered, read before anything it
     /// names is resolved, as the view it played from may have ended since.
     /// The write checks again, for one sent twice at once.
     fn answered_before<M: Method>(
-        stores: &Stores,
+        handles: &StoreHandles,
         key: Id,
         params: &M::Params,
     ) -> Result<Option<PlaybackChanged>, RpcError> {
@@ -925,7 +1117,7 @@ impl Core {
             id: key,
             fingerprint: fingerprint::<M>(params)?,
         };
-        let Some(stored) = stores.server.stored_result(command).map_err(refused)? else {
+        let Some(stored) = handles.server.stored_result(command).map_err(refused)? else {
             return Ok(None);
         };
         serde_json::from_str(&stored).map(Some).map_err(|error| {
@@ -943,7 +1135,7 @@ impl Core {
     /// are left out, and the start moves with them.
     fn source_tracks(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         session: &Session,
         source: &PlaySource,
         start: Option<u32>,
@@ -952,15 +1144,10 @@ impl Core {
         match source {
             PlaySource::Tracks { ids } => Ok((ids.clone(), (ContextKind::Manual, None), start)),
             PlaySource::Release { id } => {
-                let local = {
-                    let library = stores
-                        .library
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    library
-                        .as_ref()
-                        .map(|library| library.release_tracks(*id).map_err(refused))
-                };
+                let local = handles
+                    .library
+                    .as_deref()
+                    .map(|library| library.release_tracks(*id).map_err(refused));
                 let tracks = match local {
                     Some(result) => result?,
                     None => self
@@ -981,7 +1168,9 @@ impl Core {
                 let ids = self.view_from_hub(session, view)?;
                 Self::resolve_view_ids(ids, start)
             }
-            PlaySource::View { view } => Self::songs_from_view(stores, session, view, start, None),
+            PlaySource::View { view } => {
+                Self::songs_from_view(handles.library.as_deref(), session, view, start, None)
+            }
         }
     }
 
@@ -1002,7 +1191,7 @@ impl Core {
     }
 
     pub(super) fn songs_from_view(
-        stores: &Stores,
+        library: Option<&LibraryStore>,
         session: &Session,
         view: &str,
         start: Option<usize>,
@@ -1023,169 +1212,182 @@ impl Core {
                 format!("a remote player accepts at most {max} view rows"),
             ));
         }
-        let ids = Self::library(stores, |library| {
-            library.song_ids(&resolved.ids).map_err(refused)
-        })?;
+        let library = library.ok_or_else(|| refused(ritornel_engine::Error::NoLibrary))?;
+        let ids = library.song_ids(&resolved.ids).map_err(refused)?;
         Self::resolve_view_ids(ids, start)
+    }
+
+    /// Resolves tracks, context, start index, and satellite validation before
+    /// acquiring the player lock for `playback.play` and `queue.add`.
+    fn resolve_tracks(
+        &self,
+        handles: &StoreHandles,
+        session: &Session,
+        source: &PlaySource,
+        start: Option<u32>,
+        context: Option<PlayContext>,
+        tracks_known: bool,
+    ) -> Result<(Resolved, bool), RpcError> {
+        let (tracks, default_context, start) =
+            self.source_tracks(handles, session, source, start)?;
+        let already_known =
+            tracks_known || matches!(source, PlaySource::View { .. } | PlaySource::Release { .. });
+        let validated = !already_known && self.validate_satellite_tracks(handles, &tracks)?;
+        if !tracks.is_empty() {
+            self.ensure_satellite_listener(handles)?;
+        }
+        let context = context.map_or(default_context, |c| (c.kind, c.reference));
+        Ok(((tracks, context, start), already_known || validated))
+    }
+
+    fn precheck_player<M: Method>(
+        &self,
+        handles: &StoreHandles,
+        on: &Slot,
+        key: Id,
+        params: &M::Params,
+    ) -> Result<Option<PlaybackChanged>, RpcError> {
+        if on.external.is_none() && !self.has_player() {
+            return Err(no_player());
+        }
+        Self::answered_before::<M>(handles, key, params)
     }
 
     pub(super) fn playback_play(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         session: &Session,
         params: &PlaybackPlayParams,
         tracks_known: bool,
     ) -> Result<PlaybackChanged, RpcError> {
-        if on.external.is_none() && !self.has_player() {
-            return Err(no_player());
-        }
         if let Some(answer) =
-            Self::answered_before::<PlaybackPlay>(stores, params.idempotency_key, params)?
+            self.precheck_player::<PlaybackPlay>(handles, on, params.idempotency_key, params)?
         {
             return Ok(answer);
         }
-        let (tracks, default_context, start) =
-            self.source_tracks(stores, session, &params.source, params.start)?;
-        let already_known = tracks_known
-            || matches!(
-                params.source,
-                PlaySource::View { .. } | PlaySource::Release { .. }
-            );
-        let validated = if !already_known {
-            self.validate_satellite_tracks(stores, &tracks)?
-        } else {
-            false
-        };
-        if !tracks.is_empty() {
-            self.ensure_satellite_listener(stores)?;
-        }
-        let context = params
-            .context
-            .map_or(default_context, |context| (context.kind, context.reference));
+        let ((tracks, context, start), known) = self.resolve_tracks(
+            handles,
+            session,
+            &params.source,
+            params.start,
+            params.context,
+            tracks_known,
+        )?;
         let what = PlayTracks {
             tracks,
             start,
             context: (context_kind(context.0), context.1),
             actor: session.public_id(),
             shuffle: params.shuffle,
-            known: already_known || validated,
+            known,
         };
-        let request = self.request::<PlaybackPlay>(params.idempotency_key, params)?;
-        let done = self.with_player(stores, on, |player, server, library| {
-            let done = player.play(request, what, server, library)?;
-            let events = done.events.clone();
-            Ok((done, events))
-        })?;
-        Self::answer_of::<PlaybackPlay>(&done)
-    }
-
-    fn transport<M>(
-        &self,
-        stores: &Stores,
-        on: &Slot,
-        params: &PlaybackCommandParams,
-        act: impl FnOnce(
-            &mut Player,
-            Request,
-            &ServerStore,
-            Option<&dyn Catalog>,
-        ) -> Result<Done, ritornel_engine::Error>,
-    ) -> Result<PlaybackChanged, RpcError>
-    where
-        M: Method<Params = PlaybackCommandParams>,
-    {
-        let request = self.request::<M>(params.idempotency_key, params)?;
-        let done = self.with_player(stores, on, |player, server, library| {
-            let done = act(player, request, server, library)?;
-            let events = done.events.clone();
-            Ok((done, events))
-        })?;
-        Self::answer_of::<M>(&done)
+        self.command::<PlaybackPlay>(
+            handles,
+            on,
+            params.idempotency_key,
+            params,
+            |player, request, server, library| player.play(request, what, server, library),
+        )
     }
 
     pub(super) fn playback_pause(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
-        self.transport::<PlaybackPause>(stores, on, params, |player, request, server, _| {
-            player.pause(request, server)
-        })
+        self.cancel_command::<PlaybackPause>(
+            handles,
+            on,
+            params.idempotency_key,
+            params,
+            None,
+            |player, request, server, _| player.pause(request, server),
+        )
     }
 
     pub(super) fn playback_resume(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
-        if on.external.is_none() && !self.has_player() {
-            return Err(no_player());
-        }
         if let Some(answer) =
-            Self::answered_before::<PlaybackResume>(stores, params.idempotency_key, params)?
+            self.precheck_player::<PlaybackResume>(handles, on, params.idempotency_key, params)?
         {
             return Ok(answer);
         }
-        self.ensure_satellite_listener(stores)?;
-        self.transport::<PlaybackResume>(stores, on, params, |player, request, server, library| {
-            player.resume(request, server, library)
-        })
+        self.ensure_satellite_listener(handles)?;
+        self.command::<PlaybackResume>(
+            handles,
+            on,
+            params.idempotency_key,
+            params,
+            |player, request, server, library| player.resume(request, server, library),
+        )
     }
 
     pub(super) fn playback_stop(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
-        self.transport::<PlaybackStop>(stores, on, params, |player, request, server, _| {
-            player.stop(request, server)
-        })
+        self.cancel_command::<PlaybackStop>(
+            handles,
+            on,
+            params.idempotency_key,
+            params,
+            None,
+            |player, request, server, _| player.stop(request, server),
+        )
     }
 
     pub(super) fn playback_seek(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &PlaybackSeekParams,
     ) -> Result<PlaybackChanged, RpcError> {
-        let request = self.request::<PlaybackSeek>(params.idempotency_key, params)?;
         let position = i64::try_from(params.position_ms).unwrap_or(i64::MAX);
         let entry = params.entry_id;
-        let done = self.with_player(stores, on, |player, server, library| {
-            let done = player.seek(request, entry, position, server, library)?;
-            let events = done.events.clone();
-            Ok((done, events))
-        })?;
-        Self::answer_of::<PlaybackSeek>(&done)
+        self.command::<PlaybackSeek>(
+            handles,
+            on,
+            params.idempotency_key,
+            params,
+            |player, request, server, library| {
+                player.seek(request, entry, position, server, library)
+            },
+        )
     }
 
     pub(super) fn playback_skip(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &PlaybackSkipParams,
     ) -> Result<PlaybackChanged, RpcError> {
-        let request = self.request::<PlaybackSkip>(params.idempotency_key, params)?;
         let direction = match params.direction {
             SkipDirection::Next => Direction::Next,
             SkipDirection::Previous => Direction::Previous,
         };
         let from = params.from_entry_id;
-        let done = self.with_player(stores, on, |player, server, library| {
-            let done = player.skip(request, from, direction, server, library)?;
-            let events = done.events.clone();
-            Ok((done, events))
-        })?;
-        Self::answer_of::<PlaybackSkip>(&done)
+        self.command::<PlaybackSkip>(
+            handles,
+            on,
+            params.idempotency_key,
+            params,
+            |player, request, server, library| {
+                player.skip(request, from, direction, server, library)
+            },
+        )
     }
 
     pub(super) fn queue_window(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &QueueWindowParams,
     ) -> Result<QueueWindow, RpcError> {
@@ -1197,7 +1399,7 @@ impl Core {
         let limit = usize::try_from(params.limit.unwrap_or(100).min(MAX_WINDOW)).unwrap_or(0);
         let offset = usize::try_from(params.offset).unwrap_or(usize::MAX);
         let (page, revision) = {
-            let player = on.lock();
+            let player = on.lock_player();
             let player = player.as_ref().ok_or_else(|| on.empty())?;
             (
                 player.window(order, offset, limit),
@@ -1209,15 +1411,10 @@ impl Core {
             .iter()
             .map(|(_, appearance, _)| *appearance)
             .collect();
-        let local = {
-            let library = stores
-                .library
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            library
-                .as_ref()
-                .map(|library| library.tracks(&appearances).map_err(refused))
-        };
+        let local = handles
+            .library
+            .as_deref()
+            .map(|library| library.tracks(&appearances).map_err(refused));
         let shown = match local {
             Some(result) => result?,
             None => match self.hub_catalog() {
@@ -1255,7 +1452,7 @@ impl Core {
     /// Runs a command of the player's and answers with where it is after.
     fn command<M: Method>(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         key: Id,
         params: &M::Params,
@@ -1266,11 +1463,65 @@ impl Core {
             Option<&dyn Catalog>,
         ) -> Result<Done, ritornel_engine::Error>,
     ) -> Result<PlaybackChanged, RpcError> {
-        if on.external.is_none() && !self.has_player() {
-            return Err(no_player());
-        }
         let request = self.request::<M>(key, params)?;
-        let done = self.with_player(stores, on, |player, server, library| {
+        let done = self.with_player(on.lock_player(), handles, on, |player, server, library| {
+            let done = act(player, request, server, library)?;
+            let events = done.events.clone();
+            Ok((done, events))
+        })?;
+        Self::answer_of::<M>(&done)
+    }
+
+    /// Runs a cancelling command (`pause`, `stop`, `clear`), serializing under
+    /// `on.cancel_gate` and validating idempotency and optional queue revision
+    /// before interrupting an active audio open. When `expected_queue_rev` is
+    /// set, cancels only an open epoch observed while the stored queue revision
+    /// still matches `expected`, so a stale clear can never cancel a newer
+    /// `playback.play`.
+    fn cancel_command<M: Method>(
+        &self,
+        handles: &StoreHandles,
+        on: &Slot,
+        key: Id,
+        params: &M::Params,
+        expected_queue_rev: Option<i64>,
+        act: impl FnOnce(
+            &mut Player,
+            Request,
+            &ServerStore,
+            Option<&dyn Catalog>,
+        ) -> Result<Done, ritornel_engine::Error>,
+    ) -> Result<PlaybackChanged, RpcError> {
+        let _gate = super::lock(&on.cancel_gate);
+        let guard = if let Some(expected) = expected_queue_rev {
+            loop {
+                if let Some(answer) = self.precheck_player::<M>(handles, on, key, params)? {
+                    return Ok(answer);
+                }
+                let ep = on.open.active_epoch();
+                let current = handles
+                    .server
+                    .playback_queue_revision(on.id)
+                    .map_err(refused)?;
+                if current != expected {
+                    return Err(refused(ritornel_engine::Error::StaleQueue { current }));
+                }
+                if let Some(ep) = ep {
+                    on.open.cancel_and_wait_epoch(ep);
+                    continue;
+                }
+                if let Some(guard) = on.lock_unless_opening() {
+                    break guard;
+                }
+            }
+        } else {
+            if let Some(answer) = self.precheck_player::<M>(handles, on, key, params)? {
+                return Ok(answer);
+            }
+            on.cancel_and_lock_player()
+        };
+        let request = self.request::<M>(key, params)?;
+        let done = self.with_player(guard, handles, on, |player, server, library| {
             let done = act(player, request, server, library)?;
             let events = done.events.clone();
             Ok((done, events))
@@ -1282,14 +1533,14 @@ impl Core {
     /// call makes that player. A set answered before is answered again.
     pub(super) fn fixed_volume_answer(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         external: Option<Id>,
         params: &PlaybackSetParams,
     ) -> Result<Option<PlaybackChanged>, RpcError> {
         if params.volume.is_none() || !external.is_some_and(|id| self.has_fixed_volume(id)) {
             return Ok(None);
         }
-        let answer = Self::answered_before::<PlaybackSet>(stores, params.idempotency_key, params)?;
+        let answer = Self::answered_before::<PlaybackSet>(handles, params.idempotency_key, params)?;
         answer.map(Some).ok_or_else(|| {
             RpcError::new(ErrorCode::Invalid, "this player has fixed volume output")
                 .with_detail("reason", "fixed_volume")
@@ -1298,7 +1549,7 @@ impl Core {
 
     pub(super) fn playback_set(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &PlaybackSetParams,
     ) -> Result<PlaybackChanged, RpcError> {
@@ -1309,7 +1560,7 @@ impl Core {
             repeat: params.repeat.map(repeat_of),
         };
         self.command::<PlaybackSet>(
-            stores,
+            handles,
             on,
             params.idempotency_key,
             params,
@@ -1319,13 +1570,13 @@ impl Core {
 
     pub(super) fn playback_jump(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &PlaybackJumpParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let entry = params.entry_id;
         self.command::<PlaybackJump>(
-            stores,
+            handles,
             on,
             params.idempotency_key,
             params,
@@ -1335,40 +1586,27 @@ impl Core {
 
     pub(super) fn queue_add(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         session: &Session,
         params: &QueueAddParams,
         tracks_known: bool,
     ) -> Result<PlaybackChanged, RpcError> {
-        if on.external.is_none() && !self.has_player() {
-            return Err(no_player());
-        }
         if let Some(answer) =
-            Self::answered_before::<QueueAdd>(stores, params.idempotency_key, params)?
+            self.precheck_player::<QueueAdd>(handles, on, params.idempotency_key, params)?
         {
             return Ok(answer);
         }
-        let (tracks, default_context, _) =
-            self.source_tracks(stores, session, &params.source, None)?;
-        let already_known = tracks_known
-            || matches!(
-                params.source,
-                PlaySource::View { .. } | PlaySource::Release { .. }
-            );
-        let validated = if !already_known {
-            self.validate_satellite_tracks(stores, &tracks)?
-        } else {
-            false
-        };
-        if !tracks.is_empty() {
-            self.ensure_satellite_listener(stores)?;
-        }
-        let context = params
-            .context
-            .map_or(default_context, |context| (context.kind, context.reference));
+        let ((tracks, context, _), known) = self.resolve_tracks(
+            handles,
+            session,
+            &params.source,
+            None,
+            params.context,
+            tracks_known,
+        )?;
         let what = AddTracks {
-            known: already_known || validated,
+            known,
             tracks,
             place: match params.place {
                 QueuePlace::Next => Place::Next,
@@ -1381,7 +1619,7 @@ impl Core {
         };
         let expected = params.expected_revision.map(signed);
         self.command::<QueueAdd>(
-            stores,
+            handles,
             on,
             params.idempotency_key,
             params,
@@ -1391,14 +1629,14 @@ impl Core {
 
     pub(super) fn queue_remove(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &QueueRemoveParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
         let entries = params.entry_ids.clone();
         self.command::<QueueRemove>(
-            stores,
+            handles,
             on,
             params.idempotency_key,
             params,
@@ -1410,7 +1648,7 @@ impl Core {
 
     pub(super) fn queue_move(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &QueueMoveParams,
     ) -> Result<PlaybackChanged, RpcError> {
@@ -1422,7 +1660,7 @@ impl Core {
             QueuePlace::After { entry_id } => Place::After(entry_id),
         };
         self.command::<QueueMove>(
-            stores,
+            handles,
             on,
             params.idempotency_key,
             params,
@@ -1434,63 +1672,39 @@ impl Core {
 
     pub(super) fn queue_clear(
         &self,
-        stores: &Stores,
+        handles: &StoreHandles,
         on: &Slot,
         params: &QueueClearParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
-        self.command::<QueueClear>(
-            stores,
+        self.cancel_command::<QueueClear>(
+            handles,
             on,
             params.idempotency_key,
             params,
+            expected,
             |player, request, server, _| player.clear(request, expected, server),
         )
     }
 
-    /// Reads again what the listener said of the playing song, after a
-    /// rating was set, and tells the clients if it changed.
+    /// Reads again what the listener said of the playing song, after a local
+    /// hub rating write, and tells the clients if it changed. Never blocks on a
+    /// stalled audio open.
     pub(super) fn said_again(&self, stores: &Stores) {
-        {
-            let library = stores
-                .library
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(library) = library.as_ref() {
-                for on in self.players_here() {
-                    let mut player = on.lock();
-                    let Some(player) = player.as_mut() else {
-                        continue;
-                    };
-                    match player.said_again(library) {
-                        Ok(true) => {
-                            self.publish_player(&on, vec![PlayerEvent::State], Some(player.state()))
-                        }
-                        Ok(false) => {}
-                        Err(failed) => {
-                            warn!(error = %failed, "the playing song's rating could not be read");
-                        }
-                    }
+        let Some(library) = stores.library_read().clone() else {
+            return;
+        };
+        for on in self.players_here() {
+            on.rating_dirty.store(true, Ordering::Release);
+            if let Some(mut guard) = on.try_lock_player() {
+                if let Some(player) = guard.as_mut()
+                    && self.drain_rating_dirty(&on, player, Some(&*library))
+                {
+                    self.publish_state(&on, player);
                 }
-                return;
+            } else {
+                on.wake.notify_one();
             }
-        }
-        let Some(hub) = self.hub_catalog() else {
-            return;
-        };
-        let Some(mut display) = self.own.lock().as_ref().and_then(Player::current_display) else {
-            return;
-        };
-        if let Err(failed) = hub.said_again(&mut display) {
-            warn!(error = %failed, "the playing song's rating could not be read");
-            return;
-        }
-        let mut player = self.own.lock();
-        let Some(player) = player.as_mut() else {
-            return;
-        };
-        if player.apply_said_again(display.appearance, display.rating, display.loved) {
-            self.publish_player(&self.own, vec![PlayerEvent::State], Some(player.state()));
         }
     }
 

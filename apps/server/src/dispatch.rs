@@ -33,6 +33,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::credential::Verifier;
 use crate::data_dir::DataDir;
+#[cfg(feature = "upnp")]
 use crate::external::discovery::Devices as ExternalDevices;
 use crate::hub_catalog::DEFAULT_CACHE_BYTES;
 use crate::media::{CoverPool, MediaTokens};
@@ -98,7 +99,9 @@ pub(crate) use calls::job_state;
 pub(crate) use corrections::catalogue;
 #[cfg(feature = "portable-sync")]
 pub(crate) use devices::track_row;
-pub(crate) use external::{Slot, follow_devices};
+pub(crate) use external::Slot;
+#[cfg(feature = "upnp")]
+pub(crate) use external::follow_devices;
 use lists::Fanout;
 pub use lists::NoCover;
 #[cfg(feature = "media-session")]
@@ -159,6 +162,14 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
     )
 }
 
+/// Cloned database handles released from `Core.stores` and `Stores.library`
+/// locks so per-player actors and audio opens never hold shared store locks.
+#[derive(Clone)]
+pub(super) struct StoreHandles {
+    pub(super) server: Arc<ServerStore>,
+    pub(super) library: Option<Arc<LibraryStore>>,
+}
+
 /// The databases a running server has open.
 #[derive(Debug)]
 pub(crate) struct Stores {
@@ -170,7 +181,7 @@ pub(crate) struct Stores {
     /// `library.db`, on a server that is a hub. Creating a library puts it
     /// here, and holds this for writing while it does, so that of two calls
     /// to create one the second finds the first's.
-    library: RwLock<Option<LibraryStore>>,
+    library: RwLock<Option<Arc<LibraryStore>>>,
 }
 
 impl Stores {
@@ -178,19 +189,27 @@ impl Stores {
         Self {
             server: server.into(),
             registering: Mutex::default(),
-            library: RwLock::new(library),
+            library: RwLock::new(library.map(Arc::new)),
         }
     }
 
     /// Reads the hub's library store guard, recovering from rwlock poison.
-    pub(super) fn library_read(&self) -> std::sync::RwLockReadGuard<'_, Option<LibraryStore>> {
+    pub(super) fn library_read(&self) -> std::sync::RwLockReadGuard<'_, Option<Arc<LibraryStore>>> {
         self.library.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Clones store handles so callers can drop shared store locks immediately.
+    pub(super) fn handles(&self) -> StoreHandles {
+        StoreHandles {
+            server: Arc::clone(&self.server),
+            library: self.library_read().clone(),
+        }
     }
 
     /// Runs `work` with the library, where there is one.
     fn with_library<T>(&self, work: impl FnOnce(&ServerStore, &LibraryStore) -> T) -> Option<T> {
         self.library_read()
-            .as_ref()
+            .as_deref()
             .map(|library| work(&self.server, library))
     }
 }
@@ -212,6 +231,7 @@ pub(crate) struct CoreServices {
     pub(crate) start_up: settings::StartUp,
     /// Listener endpoint and boot ID for this server run (shared by external
     /// players and portable-device sync).
+    #[cfg(any(feature = "upnp", feature = "portable-sync"))]
     pub(crate) external_start: Option<(std::net::SocketAddr, Id)>,
     pub(crate) external_players: Option<Vec<url::Url>>,
     pub(crate) keep_awake: bool,
@@ -260,11 +280,14 @@ pub(crate) struct Core {
     me: std::sync::Weak<Core>,
     shutdown: tokio_watch::Sender<bool>,
     in_flight: Arc<tokio_watch::Sender<usize>>,
+    #[cfg(feature = "upnp")]
     devices: tokio_watch::Sender<ExternalDevices>,
     /// The players and folders the library is synced to.
     #[cfg(feature = "portable-sync")]
     synced: crate::devices::Devices,
+    #[cfg(feature = "upnp")]
     discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
+    #[cfg(feature = "upnp")]
     pub(crate) stream_tokens: crate::external::StreamTokens,
     server_id: Id,
     started_at_ms: i64,
@@ -326,6 +349,7 @@ pub(crate) struct Core {
     /// This server's own player, on a server with an audio output.
     own: Arc<Slot>,
     /// The external players, on a hub.
+    #[cfg(feature = "upnp")]
     externals: external::Externals,
     /// Whether there is one, read without waiting on it.
     has_player: std::sync::atomic::AtomicBool,
@@ -335,8 +359,6 @@ pub(crate) struct Core {
     pulls: Arc<crate::playback::Wake>,
     /// On a satellite, the masters on their way from its hub.
     masters: Arc<crate::masters::Masters>,
-    /// What wakes the control loop of a server that had no player.
-    ticks: crate::playback::Wake,
     /// The runs of streams staged for a dry run.
     staging: crate::imports::Staging,
     /// Held while a satellite's link sessions change, so that `server.db` and
@@ -481,8 +503,11 @@ impl Core {
             fanout,
             #[cfg(feature = "portable-sync")]
             synced,
+            #[cfg(feature = "upnp")]
             devices: tokio_watch::channel(Default::default()).0,
+            #[cfg(feature = "upnp")]
             discovery: Default::default(),
+            #[cfg(feature = "upnp")]
             stream_tokens: Default::default(),
             media_tokens: MediaTokens::default(),
             covers,
@@ -529,12 +554,12 @@ impl Core {
             sessions: Mutex::default(),
             jobs: crate::playback::Wake::default(),
             own: Arc::new(Slot::own(identity.server_id)),
+            #[cfg(feature = "upnp")]
             externals: external::Externals::default(),
             has_player: std::sync::atomic::AtomicBool::new(false),
             deliveries: crate::playback::Wake::default(),
             masters: Arc::new(crate::masters::Masters::new(Arc::clone(&pulls))),
             pulls,
-            ticks: crate::playback::Wake::default(),
             staging,
             lookup: tokio::sync::Mutex::new(()),
             answering: Mutex::new(()),
@@ -643,19 +668,21 @@ impl Core {
         lock(&self.this).name.clone()
     }
 
+    #[cfg(feature = "upnp")]
     pub(crate) fn external_devices(&self) -> tokio_watch::Receiver<ExternalDevices> {
         self.devices.subscribe()
     }
 
     /// Construct a restored network output before its first discovery result,
     /// with the task that drives it.
+    #[cfg(feature = "upnp")]
     pub(crate) fn external_renderer(
         &self,
         id: Id,
         listener: std::net::SocketAddr,
     ) -> Result<
         (
-            crate::external::renderer::UpnpRenderer,
+            crate::external::renderer::UpnpBackend,
             tokio::task::JoinHandle<()>,
         ),
         ritornel_engine::playback::RenderError,
@@ -667,7 +694,7 @@ impl Core {
                 "the hub runtime is unavailable",
             )
         })?;
-        crate::external::renderer::UpnpRenderer::new(
+        crate::external::renderer::UpnpBackend::new(
             runtime,
             id,
             self.external_devices(),
@@ -676,24 +703,32 @@ impl Core {
             Default::default(),
         )
     }
+
     pub(crate) fn start_discovery(&self) {
-        if !self.is_hub() {
-            return;
-        }
-        let mut registry = lock(&self.discovery);
-        if registry.is_some() || self.is_stopping() || lock(&self.sessions).closed {
-            return;
-        }
-        if let (Some(manual), Some(runtime)) =
-            (&self.services.external_players, self.runtime.as_ref())
+        #[cfg(feature = "upnp")]
         {
-            let _runtime = runtime.enter();
-            *registry = crate::external::discovery::ExternalDiscovery::start_for_hub(
-                self.services.start_up.listen,
-                manual.clone(),
-                self.clock.clone(),
-                self.devices.clone(),
-            );
+            if !self.is_hub() {
+                return;
+            }
+            let mut registry = lock(&self.discovery);
+            if registry.is_some() || self.is_stopping() || lock(&self.sessions).closed {
+                return;
+            }
+            if let (Some(manual), Some(runtime)) =
+                (&self.services.external_players, self.runtime.as_ref())
+            {
+                let _runtime = runtime.enter();
+                *registry = crate::external::discovery::ExternalDiscovery::start_for_hub(
+                    self.services.start_up.listen,
+                    manual.clone(),
+                    self.clock.clone(),
+                    self.devices.clone(),
+                );
+            }
+        }
+        #[cfg(not(feature = "upnp"))]
+        if let Some([_, ..]) = self.services.external_players.as_deref() {
+            warn!("external players are configured, but this server was built without `upnp`");
         }
     }
 
@@ -878,7 +913,7 @@ impl Core {
     /// For a test: holds the player, as a call waiting on the hub does.
     #[cfg(test)]
     pub(crate) fn hold_player(&self) -> MutexGuard<'_, Option<ritornel_engine::playback::Player>> {
-        self.own.lock()
+        lock(&self.own.player)
     }
 
     /// The routes an invite offers when it is not told which, found as it
@@ -1158,12 +1193,14 @@ impl Core {
             session.close();
         }
         drop(sessions);
+        #[cfg(feature = "upnp")]
         lock(&self.discovery).take();
     }
 
     /// Stops taking calls: revokes renderer stream grants, closes every open
     /// session so transports exit, and refuses new sessions from here on.
     pub(crate) fn close_sessions(&self) {
+        #[cfg(feature = "upnp")]
         self.stream_tokens.shutdown();
         self.close_client_sessions();
     }
@@ -1179,11 +1216,12 @@ impl Core {
         lock(&self.sessions).open.clear();
     }
 
-    /// Ends every transport at once, without waiting for any. It is what
-    /// is left to do for a server that is dropped and was never stopped.
+    /// Ends every transport and player actor at once, without waiting for any.
+    /// It is what is left to do for a server that is dropped and was never stopped.
     pub(crate) fn abandon(&self) {
         self.begin_shutdown();
         self.close_sessions();
+        self.abandon_players();
         #[cfg(feature = "media-session")]
         self.abandon_media_target();
         // Dropping the set ends its tasks.
@@ -1210,7 +1248,14 @@ impl Core {
             .library
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
-            .map_or(Ok(()), |library| library.close().map_err(Error::Library));
+            .map_or(Ok(()), |library| {
+                Arc::into_inner(library)
+                    .ok_or_else(|| {
+                        Error::Runtime(std::io::Error::other("library store is still in use"))
+                    })?
+                    .close()
+                    .map_err(Error::Library)
+            });
         Arc::into_inner(stores.server)
             .ok_or_else(|| Error::Runtime(std::io::Error::other("server store is still in use")))?
             .close()?;
@@ -1645,7 +1690,14 @@ impl Core {
             match row.on_satellite {
                 OnSatellite::Local => {}
                 OnSatellite::Forward => {
-                    return self.forward_session(&uplink, session, method, params);
+                    let out = self.forward_session(&uplink, session, method, params)?;
+                    if method_id == MethodId::RatingsSet {
+                        self.own
+                            .rating_dirty
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        self.own.wake.notify_one();
+                    }
+                    return Ok(out);
                 }
                 OnSatellite::Refused(what) => {
                     return Err(
@@ -1656,11 +1708,6 @@ impl Core {
             }
         }
         let show_paths = session.has(Permission::FoldersManage);
-        // The player a call to one is carried out on, once its params are read.
-        let on = |stores: &Stores| match external {
-            Some(id) => self.external_player(stores, id),
-            None => Ok(Arc::clone(&self.own)),
-        };
         match method_id {
             // Calls handled natively async in `dispatch_request_async`.
             MethodId::CorrectionsLookup
@@ -1936,77 +1983,65 @@ impl Core {
                 })
             }
             MethodId::PlaybackGet => {
-                self.run_stored::<methods::PlaybackGet>(external, params, |stores, _| {
-                    self.playback_get(&*on(stores)?)
+                self.run_player::<methods::PlaybackGet>(external, params, |_, _, slot, _| {
+                    self.playback_get(slot)
                 })
             }
-            MethodId::PlaybackPlay => {
-                self.run_stored::<methods::PlaybackPlay>(external, params, |stores, params| {
-                    self.playback_play(stores, &*on(stores)?, session, &params, tracks_known)
-                })
-            }
+            MethodId::PlaybackPlay => self.run_player::<methods::PlaybackPlay>(
+                external,
+                params,
+                |core, handles, slot, params| {
+                    core.playback_play(handles, slot, session, params, tracks_known)
+                },
+            ),
             MethodId::PlaybackPause => {
-                self.run_stored::<methods::PlaybackPause>(external, params, |stores, params| {
-                    self.playback_pause(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::PlaybackPause>(external, params, Self::playback_pause)
             }
             MethodId::PlaybackResume => {
-                self.run_stored::<methods::PlaybackResume>(external, params, |stores, params| {
-                    self.playback_resume(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::PlaybackResume>(external, params, Self::playback_resume)
             }
             MethodId::PlaybackStop => {
-                self.run_stored::<methods::PlaybackStop>(external, params, |stores, params| {
-                    self.playback_stop(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::PlaybackStop>(external, params, Self::playback_stop)
             }
             MethodId::PlaybackSeek => {
-                self.run_stored::<methods::PlaybackSeek>(external, params, |stores, params| {
-                    self.playback_seek(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::PlaybackSeek>(external, params, Self::playback_seek)
             }
             MethodId::PlaybackSkip => {
-                self.run_stored::<methods::PlaybackSkip>(external, params, |stores, params| {
-                    self.playback_skip(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::PlaybackSkip>(external, params, Self::playback_skip)
             }
             MethodId::PlaybackJump => {
-                self.run_stored::<methods::PlaybackJump>(external, params, |stores, params| {
-                    self.playback_jump(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::PlaybackJump>(external, params, Self::playback_jump)
             }
             MethodId::PlaybackSet => {
-                self.run_stored::<methods::PlaybackSet>(external, params, |stores, params| {
-                    match self.fixed_volume_answer(stores, external, &params)? {
-                        Some(answer) => Ok(answer),
-                        None => self.playback_set(stores, &*on(stores)?, &params),
+                let handles = self.store_handles().ok_or_else(|| {
+                    RpcError::new(ErrorCode::Unavailable, "the server is stopping")
+                })?;
+                run::<methods::PlaybackSet>(params, |params| {
+                    if let Some(answer) = self.fixed_volume_answer(&handles, external, &params)? {
+                        return Ok(answer);
                     }
+                    let (_, slot) = self.player_target(external)?;
+                    self.playback_set(&handles, &slot, &params)
                 })
             }
             MethodId::QueueWindow => {
-                self.run_stored::<methods::QueueWindow>(external, params, |stores, params| {
-                    self.queue_window(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::QueueWindow>(external, params, Self::queue_window)
             }
-            MethodId::QueueAdd => {
-                self.run_stored::<methods::QueueAdd>(external, params, |stores, params| {
-                    self.queue_add(stores, &*on(stores)?, session, &params, tracks_known)
-                })
-            }
+            MethodId::QueueAdd => self.run_player::<methods::QueueAdd>(
+                external,
+                params,
+                |core, handles, slot, params| {
+                    core.queue_add(handles, slot, session, params, tracks_known)
+                },
+            ),
             MethodId::QueueRemove => {
-                self.run_stored::<methods::QueueRemove>(external, params, |stores, params| {
-                    self.queue_remove(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::QueueRemove>(external, params, Self::queue_remove)
             }
             MethodId::QueueMove => {
-                self.run_stored::<methods::QueueMove>(external, params, |stores, params| {
-                    self.queue_move(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::QueueMove>(external, params, Self::queue_move)
             }
             MethodId::QueueClear => {
-                self.run_stored::<methods::QueueClear>(external, params, |stores, params| {
-                    self.queue_clear(stores, &*on(stores)?, &params)
-                })
+                self.run_player::<methods::QueueClear>(external, params, Self::queue_clear)
             }
             MethodId::RatingsSet => {
                 self.run_stored::<methods::RatingsSet>(external, params, |stores, params| {
@@ -2225,6 +2260,51 @@ impl Core {
                 })
             }
         }
+    }
+
+    /// Clones active store handles without keeping `Core.stores` locked.
+    pub(super) fn store_handles(&self) -> Option<StoreHandles> {
+        self.with_stores(Stores::handles)
+    }
+
+    /// Resolves store handles and target player slot under a brief read lock,
+    /// releasing `Core.stores` and `Stores.library` before any player action.
+    pub(super) fn player_target(
+        &self,
+        external: Option<Id>,
+    ) -> Result<(StoreHandles, Arc<Slot>), RpcError> {
+        let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
+        let stores = stores
+            .as_ref()
+            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
+        let slot = match external {
+            Some(id) => self.external_player(stores, id)?,
+            None => Arc::clone(&self.own),
+        };
+        Ok((stores.handles(), slot))
+    }
+
+    fn run_player<M: Method>(
+        &self,
+        external: Option<Id>,
+        params: Option<Value>,
+        work: impl FnOnce(&Self, &StoreHandles, &Slot, &M::Params) -> Result<M::Result, RpcError>,
+    ) -> Result<Value, RpcError> {
+        if self.store_handles().is_none() {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the server is stopping",
+            ));
+        }
+        if let Some(id) = external
+            && let Some(answer) = self.read_unused(id, M::NAME, params.as_ref())
+        {
+            return answer;
+        }
+        run::<M>(params, |params| {
+            let (handles, slot) = self.player_target(external)?;
+            work(self, &handles, &slot, &params)
+        })
     }
 
     /// Acquires the stores lock (which shutdown waits on) and runs `work` for
@@ -2548,7 +2628,7 @@ impl Core {
                     .map_err(failed)?;
                 info!(library_id = %created.library_id(), "created a library: this server is its hub");
                 lists::hook(&created, &self.fanout);
-                *library = Some(created);
+                *library = Some(Arc::new(created));
                 let mut this = lock(&self.this);
                 this.role = ServerRole::Hub;
                 self.changed(&mut this);
@@ -4354,7 +4434,7 @@ mod tests {
             greeted(core, SessionGrant::OWNER),
         );
         // Waits until `seen` says the library's lock is as wanted.
-        let until = |seen: fn(&RwLock<Option<LibraryStore>>) -> bool, what: &str| {
+        let until = |seen: fn(&RwLock<Option<Arc<LibraryStore>>>) -> bool, what: &str| {
             let started = std::time::Instant::now();
             loop {
                 let stores = core.stores.read().unwrap();

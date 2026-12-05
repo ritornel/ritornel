@@ -4,7 +4,7 @@ use crate::external::mock::Mock;
 struct Rig {
     mock: Mock,
     devices: watch::Sender<Devices>,
-    output: UpnpRenderer,
+    output: UpnpBackend,
     actor: Actor,
     audio: tempfile::TempPath,
     facts: FileFacts,
@@ -18,7 +18,7 @@ impl Rig {
         device.fixed_volume = fixed;
         let id = device.player_id;
         let (devices, snapshot) = watch::channel(Devices::from([(id, device)]));
-        let (output, actor) = UpnpRenderer::prepare_actor(
+        let (output, actor) = UpnpBackend::prepare_actor(
             id,
             snapshot,
             "127.0.0.1:4747".parse().unwrap(),
@@ -386,7 +386,7 @@ async fn a_blocked_soap_call_does_not_delay_skip_or_republish_a_cancelled_track(
     let r = Rig::new(false).await;
     let gate = Arc::new(PlayGate::default());
     r.mock.firmware.lock().unwrap().play_gate = Some(gate.clone());
-    let (mut actor_output, _) = UpnpRenderer::new(
+    let (mut actor_output, _) = UpnpBackend::new(
         &Handle::current(),
         r.output.id,
         r.devices.subscribe(),
@@ -822,7 +822,7 @@ async fn seeking_a_paused_device_begins_the_new_span_only_on_resume() {
 async fn restore_before_discovery_tracks_reappearance_idle_volume_and_coalesces_drags() {
     let mut r = Rig::new(false).await;
     let snapshot = r.devices.send_replace(Devices::default());
-    (r.output, r.actor) = UpnpRenderer::prepare_actor(
+    (r.output, r.actor) = UpnpBackend::prepare_actor(
         r.output.id,
         r.devices.subscribe(),
         r.output.listener,
@@ -1282,7 +1282,7 @@ async fn a_device_with_no_mute_to_report_says_its_volume() {
     }];
     r.devices
         .send_replace(Devices::from([(device.player_id, device)]));
-    (r.output, r.actor) = UpnpRenderer::prepare_actor(
+    (r.output, r.actor) = UpnpBackend::prepare_actor(
         r.output.id,
         r.devices.subscribe(),
         r.output.listener,
@@ -1294,4 +1294,48 @@ async fn a_device_with_no_mute_to_report_says_its_volume() {
     assert_eq!(r.output.drain(), said);
     r.poll(0).await;
     assert_eq!(r.output.drain(), said);
+}
+
+#[tokio::test]
+async fn verify_respects_open_cancel() {
+    let mut r = Rig::new(false).await;
+    let cancel = Arc::new(ritornel_engine::playback::OpenCancel::default());
+    r.output.set_open_cancel(Arc::clone(&cancel));
+    let _guard = cancel.begin_cancel();
+    let err = r
+        .output
+        .load(&r.audio, r.facts, &r.meta, 0, 1)
+        .expect_err("cancelled open must abort file verification");
+    assert_eq!(err.reason, "cancelled");
+}
+
+#[tokio::test]
+async fn verify_in_flight_waits_for_slot_and_honors_cancel() {
+    let mut r = Rig::new(false).await;
+    let cancel = Arc::new(ritornel_engine::playback::OpenCancel::default());
+    r.output.set_open_cancel(Arc::clone(&cancel));
+    // Simulate a wedged prior verification holding the single in-flight slot.
+    let holder_cancel = Arc::new(ritornel_engine::playback::OpenCancel::default());
+    let holder_scope = holder_cancel.enter().unwrap();
+    let _held = ritornel_engine::playback::OpenGate::acquire(
+        &r.output.verify_gate,
+        &holder_cancel,
+        &holder_scope,
+        std::time::Instant::now() + Duration::from_secs(1),
+        "busy",
+    )
+    .unwrap();
+    let cancel_bg = Arc::clone(&cancel);
+    let stopper = std::thread::spawn(move || {
+        while !cancel_bg.is_opening() {
+            std::thread::yield_now();
+        }
+        cancel_bg.begin_cancel();
+    });
+    let err = r
+        .output
+        .load(&r.audio, r.facts, &r.meta, 0, 1)
+        .expect_err("waiting on wedged verify slot must abort promptly on cancel");
+    stopper.join().unwrap();
+    assert_eq!(err.reason, "cancelled");
 }

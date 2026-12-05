@@ -41,8 +41,8 @@ pub use self::output::VolumeCurve;
 use self::output::{Callback, EVENTS, Feed, Gate, Marker, Message, Shared};
 use crate::playback::arriving::{Arriving, GaveUp, Starving, Wait};
 use crate::playback::renderer::{
-    End, Event, FileFacts, Format, OutputRuntime, PendingAudioGlitches, Played, Progress,
-    RenderError, Renderer, ReplayGain, TrackMeta, ran_on,
+    End, Event, FileFacts, Format, OpenCancel, OpenScope, OutputRuntime, PendingAudioGlitches,
+    Played, Progress, RenderError, Renderer, ReplayGain, TrackMeta, ran_on,
 };
 
 /// Default timeout for opening an OS audio output device before declaring it
@@ -52,6 +52,32 @@ use crate::playback::renderer::{
     any(target_os = "macos", target_os = "ios", target_os = "linux", windows)
 ))]
 pub(super) const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+type OpenerFn =
+    dyn Fn(Output, VolumeCurve, &OpenScope<'_>) -> Result<AudioRenderer, RenderError> + Send + Sync;
+
+/// Custom audio output opener hook (used by stalled-open integration tests).
+#[derive(Clone)]
+pub struct OutputOpener(Arc<OpenerFn>);
+
+impl std::fmt::Debug for OutputOpener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutputOpener")
+    }
+}
+
+impl OutputOpener {
+    /// Wraps a closure that opens an [`AudioRenderer`] and observes `OpenScope`.
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(Output, VolumeCurve, &OpenScope<'_>) -> Result<AudioRenderer, RenderError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self(Arc::new(f))
+    }
+}
 
 /// How much audio the ring between the decode thread and the output holds.
 const RING_MS: u32 = 500;
@@ -483,6 +509,17 @@ impl AudioRenderer {
 
     /// Opens an output using `volume_curve` to scale the player's volume.
     pub fn open_with_curve(output: Output, volume_curve: VolumeCurve) -> Result<Self, RenderError> {
+        let cancel = Arc::new(OpenCancel::default());
+        let scope = cancel.enter()?;
+        Self::open_with_cancel(output, volume_curve, &cancel, &scope)
+    }
+
+    fn open_with_cancel(
+        output: Output,
+        volume_curve: VolumeCurve,
+        cancel: &Arc<OpenCancel>,
+        scope: &OpenScope<'_>,
+    ) -> Result<Self, RenderError> {
         match output {
             Output::Null { speed } => {
                 let spec = OutputSpec {
@@ -491,7 +528,9 @@ impl AudioRenderer {
                 };
                 Self::null(spec, speed, volume_curve, None, None)
             }
-            Output::Default => Self::open_device(Arc::new(Shared::default()), volume_curve),
+            Output::Default => {
+                Self::open_device(Arc::new(Shared::default()), volume_curve, cancel, scope)
+            }
         }
     }
 
@@ -559,8 +598,13 @@ impl AudioRenderer {
         feature = "audio-output",
         any(target_os = "macos", target_os = "ios", target_os = "linux", windows)
     ))]
-    fn open_device(shared: Arc<Shared>, volume_curve: VolumeCurve) -> Result<Self, RenderError> {
-        let (running, spec, ends) = device::start(&shared, queues)?;
+    fn open_device(
+        shared: Arc<Shared>,
+        volume_curve: VolumeCurve,
+        cancel: &Arc<OpenCancel>,
+        scope: &OpenScope<'_>,
+    ) -> Result<Self, RenderError> {
+        let (running, spec, ends) = device::start(&shared, queues, cancel, scope)?;
         Ok(Self::new(
             running.name(),
             spec,
@@ -575,7 +619,12 @@ impl AudioRenderer {
         feature = "audio-output",
         any(target_os = "macos", target_os = "ios", target_os = "linux", windows)
     )))]
-    fn open_device(_shared: Arc<Shared>, _volume_curve: VolumeCurve) -> Result<Self, RenderError> {
+    fn open_device(
+        _shared: Arc<Shared>,
+        _volume_curve: VolumeCurve,
+        _cancel: &Arc<OpenCancel>,
+        _scope: &OpenScope<'_>,
+    ) -> Result<Self, RenderError> {
         Err(RenderError::new(
             "output",
             "this build has no audio output: it was built without the audio-output feature, or \
@@ -1437,6 +1486,8 @@ pub struct LocalAudioBackend {
     report: Report,
     output: Output,
     volume_curve: VolumeCurve,
+    opener: Option<OutputOpener>,
+    cancel: Arc<OpenCancel>,
     opened: Option<AudioRenderer>,
     gain: ReplayGain,
     volume: f32,
@@ -1454,12 +1505,20 @@ impl LocalAudioBackend {
             output,
             report: Report::default(),
             volume_curve: VolumeCurve::default(),
+            opener: None,
+            cancel: Arc::new(OpenCancel::default()),
             opened: None,
             gain: ReplayGain::Off,
             volume: 1.0,
             said: Vec::new(),
             closed: None,
         }
+    }
+
+    /// Installs a custom output opener (for stalled-open isolation tests).
+    pub fn with_opener(mut self, opener: OutputOpener) -> Self {
+        self.opener = Some(opener);
+        self
     }
 
     /// Creates a local backend already bound to a deterministic stepped null
@@ -1474,7 +1533,7 @@ impl LocalAudioBackend {
         let (ends, callback) = queues(spec, &shared);
         let (running, driver) = null::start_stepped(callback);
         let mut backend = Self::new(Output::Null { speed: 1 });
-        backend.opened = Some(AudioRenderer::new(
+        let opened = backend.opened.insert(AudioRenderer::new(
             "null".to_owned(),
             spec,
             ends,
@@ -1482,6 +1541,9 @@ impl LocalAudioBackend {
             VolumeCurve::default(),
             Box::new(running),
         ));
+        // A stepped test output only advances when driven by `StepDriver`, so
+        // disable wall-clock stall detection.
+        opened.stall_after = Duration::MAX;
         (backend, driver)
     }
 
@@ -1519,7 +1581,16 @@ impl LocalAudioBackend {
         let opened = match self.opened.take() {
             Some(opened) => opened,
             None => {
-                let mut opened = AudioRenderer::open_with_curve(self.output, self.volume_curve)?;
+                let scope = self.cancel.enter()?;
+                let mut opened = match &self.opener {
+                    Some(opener) => (opener.0)(self.output, self.volume_curve, &scope)?,
+                    None => AudioRenderer::open_with_cancel(
+                        self.output,
+                        self.volume_curve,
+                        &self.cancel,
+                        &scope,
+                    )?,
+                };
                 opened.report = self.report.clone();
                 opened.set_volume(self.volume);
                 opened
@@ -1532,6 +1603,10 @@ impl LocalAudioBackend {
 }
 
 impl Renderer for LocalAudioBackend {
+    fn set_open_cancel(&mut self, cancel: Arc<OpenCancel>) {
+        self.cancel = cancel;
+    }
+
     fn rate(&self) -> u32 {
         match (&self.opened, &self.closed) {
             (Some(opened), _) => opened.rate(),

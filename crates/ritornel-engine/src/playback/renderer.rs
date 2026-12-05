@@ -18,12 +18,309 @@
 
 use std::fmt::Debug;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
+use std::time::{Duration, Instant};
 
 use ritornel_audio::gain::{GainTag, GainTags};
 use ritornel_contract::{Id, OutputMode, OutputProblemReason};
 
 use crate::playback::arriving::Arriving;
+
+fn output_unreachable(msg: &str) -> RenderError {
+    RenderError::output(OutputProblemReason::Unreachable, None, msg)
+}
+
+fn try_lock_recover<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct OpenState {
+    next_epoch: u64,
+    active: Option<u64>,
+    cancelled_epoch: u64,
+    pending_cancels: usize,
+}
+
+/// Coordinates audio output open / file verification state and cancellation for
+/// one player slot.
+///
+/// Tracks whether a slow open is actively running (`is_opening`), lets
+/// cancelling commands interrupt the active open without poisoning future
+/// opens, blocks new opens while a cancelling command waits for the player
+/// lock, and lets non-blocking readers acquire the player mutex without a
+/// check-then-lock race (`lock_unless_opening`).
+#[derive(Debug, Default)]
+pub struct OpenCancel {
+    opening: AtomicBool,
+    state: Mutex<OpenState>,
+    cv: Condvar,
+}
+
+/// RAII guard held by a cancelling command (`stop`, `pause`, `clear`,
+/// `shutdown`, unlink) while waiting to acquire the player lock.
+#[derive(Debug)]
+pub struct CancelGuard<'a>(&'a OpenCancel);
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.pending_cancels = s.pending_cancels.saturating_sub(1);
+    }
+}
+
+/// RAII scope representing one active audio output open or file check attempt.
+#[derive(Debug)]
+pub struct OpenScope<'a> {
+    cancel: &'a OpenCancel,
+    epoch: u64,
+}
+
+impl Drop for OpenScope<'_> {
+    fn drop(&mut self) {
+        let mut s = self.cancel.lock();
+        if s.active == Some(self.epoch) {
+            s.active = None;
+            self.cancel.opening.store(false, Ordering::Release);
+            self.cancel.cv.notify_all();
+        }
+    }
+}
+
+impl OpenScope<'_> {
+    /// Whether this open attempt has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.lock().cancelled_epoch >= self.epoch
+    }
+
+    /// Waits up to `timeout` until cancelled, returning `true` if cancelled.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        self.wait_until(timeout, || None::<()>);
+        self.is_cancelled()
+    }
+
+    /// Waits up to `timeout` until `poll` returns `Some(T)` or cancelled.
+    /// Cancellation is checked before polling so an already-cancelled waiter
+    /// never claims a shared resource or spawns work.
+    pub fn wait_until<T>(
+        &self,
+        timeout: Duration,
+        mut poll: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.cancel.lock();
+        loop {
+            if s.cancelled_epoch >= self.epoch {
+                return None;
+            }
+            if let Some(value) = poll() {
+                return Some(value);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            s = self
+                .cancel
+                .cv
+                .wait_timeout(s, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Waits up to `deadline` for a single result from `rx`, aborting early if
+    /// this open scope is cancelled.
+    pub fn recv_until<T>(
+        &self,
+        rx: &mpsc::Receiver<Result<T, RenderError>>,
+        deadline: Instant,
+        stopped_msg: &str,
+        timeout_msg: &str,
+    ) -> Result<T, RenderError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.wait_until(left, || match rx.try_recv() {
+            Ok(res) => Some(Ok(res)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        }) {
+            Some(Ok(res)) => res,
+            Some(Err(())) => Err(output_unreachable(stopped_msg)),
+            None if self.is_cancelled() => Err(RenderError::cancelled()),
+            None => Err(output_unreachable(timeout_msg)),
+        }
+    }
+}
+
+impl OpenCancel {
+    fn lock(&self) -> MutexGuard<'_, OpenState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether an audio output open or file check is actively executing now.
+    pub fn is_opening(&self) -> bool {
+        self.opening.load(Ordering::Acquire)
+    }
+
+    /// Epoch of the currently active open attempt, if any.
+    pub fn active_epoch(&self) -> Option<u64> {
+        self.lock().active
+    }
+
+    /// Cancels `epoch` (without affecting any newer open epoch) and waits until
+    /// `epoch` exits its scope.
+    pub fn cancel_and_wait_epoch(&self, epoch: u64) {
+        let mut s = self.lock();
+        if s.active == Some(epoch) {
+            s.cancelled_epoch = s.cancelled_epoch.max(epoch);
+            self.cv.notify_all();
+            while s.active == Some(epoch) {
+                s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    fn cancel_pending(&self) {
+        let mut s = self.lock();
+        s.pending_cancels = s.pending_cancels.saturating_add(1);
+        if let Some(epoch) = s.active {
+            s.cancelled_epoch = s.cancelled_epoch.max(epoch);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Cancels any active open and prevents new opens from starting until the
+    /// returned guard is dropped (once the cancelling command holds the player).
+    pub fn begin_cancel(&self) -> CancelGuard<'_> {
+        self.cancel_pending();
+        CancelGuard(self)
+    }
+
+    /// Permanently cancels any active open and rejects future opens (on
+    /// player shutdown or server abandon).
+    pub fn close(&self) {
+        self.cancel_pending();
+    }
+
+    /// Begins an audio output open or file check attempt, failing immediately
+    /// if a cancelling command is waiting for the player.
+    pub fn enter(&self) -> Result<OpenScope<'_>, RenderError> {
+        let mut s = self.lock();
+        if s.pending_cancels > 0 {
+            return Err(RenderError::cancelled());
+        }
+        s.next_epoch += 1;
+        let epoch = s.next_epoch;
+        s.active = Some(epoch);
+        self.opening.store(true, Ordering::Release);
+        // Wake any non-blocking reader waiting in `lock_unless_opening` so it
+        // serves its cached snapshot immediately instead of waiting on the open.
+        self.cv.notify_all();
+        Ok(OpenScope {
+            cancel: self,
+            epoch,
+        })
+    }
+
+    /// Acquires `mutex` unless an open is currently active (or starts while
+    /// waiting for a fast command to release `mutex`), eliminating check-then-
+    /// lock races for non-blocking reads.
+    pub fn lock_unless_opening<'a, T>(&self, mutex: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
+        if self.is_opening() {
+            return None;
+        }
+        if let Some(guard) = try_lock_recover(mutex) {
+            return Some(guard);
+        }
+        let mut s = self.lock();
+        loop {
+            if s.active.is_some() {
+                return None;
+            }
+            if let Some(guard) = try_lock_recover(mutex) {
+                return Some(guard);
+            }
+            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Wakes waiters (when a detached OS open or blocking file check finishes,
+    /// or when a player lock is released).
+    pub fn wake(&self) {
+        let _s = self.lock();
+        self.cv.notify_all();
+    }
+}
+
+#[derive(Debug, Default)]
+struct OpenGateState {
+    in_flight: bool,
+    waiters: Vec<Arc<OpenCancel>>,
+}
+
+/// Bounds detached off-thread blocking work (OS audio opens, UPnP file checks)
+/// to at most one in-flight thread while letting quick retries wait cleanly and
+/// honor [`OpenScope`] cancellation.
+#[derive(Debug, Default)]
+pub struct OpenGate(Mutex<OpenGateState>);
+
+/// RAII token releasing an [`OpenGate`] slot and waking waiting callers.
+#[derive(Debug)]
+pub struct OpenGateGuard(Arc<OpenGate>);
+
+impl Drop for OpenGateGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut gate = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+            gate.in_flight = false;
+            std::mem::take(&mut gate.waiters)
+        };
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
+}
+
+impl OpenGate {
+    /// Acquires the single in-flight slot before `deadline`, waking promptly if
+    /// `scope` is cancelled or returning an unreachable `RenderError` on timeout.
+    pub fn acquire(
+        gate: &Arc<Self>,
+        cancel: &Arc<OpenCancel>,
+        scope: &OpenScope<'_>,
+        deadline: Instant,
+        busy_msg: &str,
+    ) -> Result<OpenGateGuard, RenderError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(guard) = scope.wait_until(left, || {
+            let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.in_flight {
+                state.in_flight = true;
+                return Some(OpenGateGuard(Arc::clone(gate)));
+            }
+            if !state.waiters.iter().any(|w| Arc::ptr_eq(w, cancel)) {
+                state.waiters.push(Arc::clone(cancel));
+            }
+            None
+        }) {
+            return Ok(guard);
+        }
+        gate.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiters
+            .retain(|w| !Arc::ptr_eq(w, cancel));
+        if scope.is_cancelled() {
+            return Err(RenderError::cancelled());
+        }
+        Err(output_unreachable(busy_msg))
+    }
+}
 
 /// Audio rendered for a span: exact PCM frames at the output's sample rate
 /// for a local audio backend, or elapsed milliseconds for a remote renderer.
@@ -412,6 +709,16 @@ impl RenderError {
         self.reason == super::audio::NOT_ARRIVED
     }
 
+    /// Opening the audio output was cancelled before it completed.
+    pub fn cancelled() -> Self {
+        Self::new("cancelled", "opening the audio output was cancelled")
+    }
+
+    /// Whether opening the audio output was cancelled by a newer command.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.reason == "cancelled"
+    }
+
     /// Whether the output failed, rather than the track.
     pub(crate) fn is_output(&self) -> bool {
         self.reason == "output"
@@ -443,6 +750,8 @@ impl VolumeAsked {
 
 /// An output the player renders through.
 pub trait Renderer: Debug + Send {
+    /// Attaches a cancellation coordinator checked when opening the output.
+    fn set_open_cancel(&mut self, _cancel: Arc<OpenCancel>) {}
     /// Output frames a second.
     fn rate(&self) -> u32;
     /// What the output is, for the player's state: `default`, `null`.
@@ -683,6 +992,7 @@ pub(crate) mod fake {
         lost: bool,
         /// Whether the output cannot be opened.
         refused: bool,
+        cancel_next: bool,
         /// How long the output plays on during the next seek, before it
         /// stops answering.
         stalls: Option<u64>,
@@ -993,6 +1303,10 @@ pub(crate) mod fake {
             self.state().refused = refused;
         }
 
+        pub(crate) fn cancel_next(&self) {
+            self.state().cancel_next = true;
+        }
+
         /// The next seek plays on for `ms`, as the output did before it
         /// stopped answering, and then fails as the output's fault.
         pub(crate) fn stall_at_seek(&self, ms: u64) {
@@ -1175,6 +1489,9 @@ pub(crate) mod fake {
         ) -> Result<Format, RenderError> {
             self.plays_on();
             let mut state = self.state();
+            if std::mem::take(&mut state.cancel_next) {
+                return Err(RenderError::cancelled());
+            }
             // A file that cannot be read says so first, as one whose copy is
             // nowhere to be reached does before any output is opened.
             let length = Self::length_of(&state, path, facts)?;
@@ -1239,6 +1556,9 @@ pub(crate) mod fake {
 
         fn seek(&mut self, of: u64, position_ms: u64, span: u64) -> Result<(), RenderError> {
             self.plays_on();
+            if std::mem::take(&mut self.state().cancel_next) {
+                return Err(RenderError::cancelled());
+            }
             let stalls = self.state().stalls.take();
             if let Some(ms) = stalls {
                 self.advance(ms);
@@ -1274,7 +1594,10 @@ pub(crate) mod fake {
         }
 
         fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
-            let state = self.state();
+            let mut state = self.state();
+            if std::mem::take(&mut state.cancel_next) {
+                return Err(RenderError::cancelled());
+            }
             if state.rewritten && state.loaded.as_ref().is_some_and(|span| span.span == of) {
                 return Err(RenderError::new("file_changed", "it was written to"));
             }

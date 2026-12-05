@@ -5975,3 +5975,92 @@ async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn satellite_ratings_set_updates_playing_track_stars() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let hub = start(&scratch, "hub").await;
+        let mut hub_client = client(&scratch, "hub", &hub).await;
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
+        scan_folder(&mut hub_client, &album(&scratch.0)).await;
+        let desk = start_playing_with(&scratch, "desk", 1, None).await;
+        let mut desk_client = client(&scratch, "desk", &desk).await;
+        let invited = hub_client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![hub.endpoint().to_string()],
+                role: None,
+                permissions: Some(vec![
+                    Permission::LibraryRead,
+                    Permission::LibraryWrite,
+                    Permission::StatusRead,
+                ]),
+            })
+            .await
+            .unwrap()
+            .link;
+        join(&desk_client, &invited.into_inner()).await.unwrap();
+        desk_client.subscribe(&[Topic::Playback]).await.unwrap();
+
+        let listed = hub_client.call::<ListOpen>(&songs()).await.unwrap();
+        let Row::Song(song) = listed.rows[0].clone() else {
+            panic!("expected scanned song");
+        };
+        desk_client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks {
+                    ids: vec![song.appearance_id],
+                },
+                start: Some(0),
+                context: None,
+                shuffle: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            let state = desk_client
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap();
+            if state.status == PlaybackStatus::Playing {
+                assert_eq!(state.track.as_ref().and_then(|t| t.rating), None);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Rate the playing track through the satellite; the forwarded write must
+        // wake the satellite player actor to refresh the playing track's stars.
+        desk_client
+            .call::<RatingsSet>(&RatingSetParams {
+                idempotency_key: key(),
+                recording_id: song.recording_id,
+                rating: Some(80),
+            })
+            .await
+            .unwrap();
+        loop {
+            if let Event::Playback(ev) = desk_client.next_event().await.unwrap().unwrap()
+                && ev.state.track.as_ref().and_then(|t| t.rating) == Some(80)
+            {
+                break;
+            }
+        }
+        let after = desk_client
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(after.track.as_ref().and_then(|t| t.rating), Some(80));
+
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}

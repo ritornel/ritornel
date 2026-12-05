@@ -81,6 +81,7 @@ impl Activity {
     /// The external player `player` began to play at `now_ms`, or ceased to.
     /// One that is paused fetches the rest of its track from this hub if it
     /// is played on at the device, so the hub stays for a while after.
+    #[cfg(any(feature = "upnp", test))]
     pub(crate) fn sounds(&mut self, player: Id, sounds: bool, now_ms: i64) {
         if sounds {
             self.sounding.insert(player);

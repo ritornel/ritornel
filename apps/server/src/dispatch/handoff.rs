@@ -196,27 +196,29 @@ impl Core {
                 snapshot: Some(snapshot),
                 ..
             } if snapshot.listener.is_none()
-        ) && let Some(result) = self.with_stores(|s| self.ensure_satellite_listener(s))
+        ) && let Some(handles) = self.store_handles()
         {
-            result?;
+            self.ensure_satellite_listener(&handles)?;
         }
-        self.with_stores(|s| {
-            let slot = if on == self.server_id {
-                Arc::clone(&self.own)
-            } else if matches!(&p, LinkHandoffParams::Load { .. }) {
-                self.external_player(s, on)?
-            } else {
-                self.external_slot(on).ok_or_else(|| {
-                    RpcError::new(ErrorCode::Invalid, "nothing has been played there")
-                })?
-            };
-            self.with_player(s, &slot, |player, server, _| {
-                let mut events = Vec::new();
-                let result = player.handoff(p, server, &mut events).map_err(refused);
-                Ok((result, events))
+        let (handles, slot) = self
+            .with_stores(|s| {
+                let slot = if on == self.server_id {
+                    Arc::clone(&self.own)
+                } else if matches!(&p, LinkHandoffParams::Load { .. }) {
+                    self.external_player(s, on)?
+                } else {
+                    self.external_slot(on).ok_or_else(|| {
+                        RpcError::new(ErrorCode::Invalid, "nothing has been played there")
+                    })?
+                };
+                Ok::<_, RpcError>((s.handles(), slot))
             })
-        })
-        .ok_or_else(stopping)??
+            .ok_or_else(stopping)??;
+        self.with_player(slot.lock_player(), &handles, &slot, |player, server, _| {
+            let mut events = Vec::new();
+            let result = player.handoff(p, server, &mut events).map_err(refused);
+            Ok((result, events))
+        })?
     }
 
     fn handoff_step(

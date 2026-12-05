@@ -302,13 +302,27 @@ impl Core {
         let audio = if self.has_player() {
             // Pure in-memory read; hold the player lock across both
             // `output_runtime()` and `AudioTelemetry::snapshot()` (matching the
-            // control thread's lock order) so a concurrent diagnostics flush
-            // cannot double-count a pending glitch delta.
-            let player = self.own.lock();
-            let (runtime, failing, pending) = player
-                .as_ref()
-                .map(ritornel_engine::playback::Player::output_runtime)
-                .unwrap_or_default();
+            // actor's lock order) so a concurrent diagnostics flush cannot
+            // double-count a pending glitch delta. When a slow open is in
+            // flight, serve the cached snapshot with zero pending glitches.
+            let guard = self.own.lock_unless_opening();
+            let (runtime, failing, pending) = if let Some(guard) = guard.as_ref() {
+                guard
+                    .as_ref()
+                    .map(ritornel_engine::playback::Player::output_runtime)
+                    .unwrap_or_default()
+            } else {
+                super::lock(&self.own.live)
+                    .as_ref()
+                    .map(|v| {
+                        (
+                            v.output_runtime.clone(),
+                            v.output_failing.clone(),
+                            ritornel_engine::playback::PendingAudioGlitches::default(),
+                        )
+                    })
+                    .unwrap_or_default()
+            };
             let output = runtime.map(|rt| ActiveOutputRuntime {
                 name: rt.name,
                 sample_rate_hz: rt.sample_rate_hz,

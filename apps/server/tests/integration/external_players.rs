@@ -9,15 +9,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ritornel_client::contract::methods::{
-    LibraryCreate, ListOpen, PlaybackGet, PlayersListCall, QueueWindow, ScanStart, SourcesAdd,
+    LibraryCreate, ListOpen, PlaybackGet, PlaybackMove, PlayersListCall, QueueWindow, RatingsSet,
+    ScanStart, SourcesAdd,
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, Event, HelloParams, Id, LibraryCreateParams, ListKind,
-    ListOpenParams, NoParams, OutputMode, OutputProblemReason, PlaybackGetParams, PlaybackState,
-    PlaybackStatus, PlayerInfo, PlayerKind, Query, QueueWindowParams, Row, ScanStartParams,
-    SourcesAddParams, Topic, Window,
+    ListOpenParams, NoParams, OutputMode, OutputProblemReason, PlaybackGetParams,
+    PlaybackMoveParams, PlaybackState, PlaybackStatus, PlayerInfo, PlayerKind, Query,
+    QueueWindowParams, RatingSetParams, Row, ScanStartParams, SourcesAddParams, Topic, Window,
 };
 use ritornel_client::{Client, Credential};
+use ritornel_engine::playback::{AudioRenderer, OutputOpener, RenderError};
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server};
 use rusqlite::{Connection, OpenFlags};
@@ -878,4 +880,182 @@ async fn a_hub_that_dies_keeps_the_listen_and_comes_back_paused_and_silent() {
         drop(hub);
     })
     .await;
+}
+
+#[tokio::test]
+async fn stalled_local_audio_open_does_not_block_independent_external_player() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_op = Arc::clone(&entered);
+    let opener = OutputOpener::new(move |_, _, cancel| {
+        entered_op.notify_waiters();
+        if cancel.wait_timeout(Duration::from_secs(30)) {
+            return Err(RenderError::cancelled());
+        }
+        Err(RenderError::output(
+            OutputProblemReason::Unreachable,
+            None,
+            "stalled local dac",
+        ))
+    });
+    let hub = Hub::with(Run {
+        playback: PlaybackRun {
+            output: Some(Output::Null { speed: 1 }),
+            opener: Some(opener),
+            ..PlaybackRun::default()
+        },
+        ..Run::default()
+    })
+    .await;
+    hub.found().await;
+
+    // Start playing on the local player whose audio open stalls for 30 s.
+    let local_client = client(&hub.scratch.data_dir(), hub.server.endpoint()).await;
+    let tracks = hub.tracks;
+    let arrived = entered.notified();
+    let _local_play = tokio::spawn(async move {
+        let _ = local_client
+            .call_raw(
+                "playback.play",
+                json!({
+                    "idempotencyKey": key(),
+                    "source": { "type": "tracks", "ids": tracks },
+                }),
+            )
+            .await;
+    });
+    arrived.await;
+
+    // While the local player is stalled in Loading, the independent UPnP
+    // PlayerActor starts playing, fetches audio, and advances normally.
+    hub.play(PLAYER).await;
+    hub.heard(PLAYER).await;
+    let ext_state = state(&hub.client, PLAYER).await;
+    assert_eq!(ext_state.status, PlaybackStatus::Playing);
+
+    // Local player still reports Buffering without blocking.
+    let local_state = hub
+        .client
+        .call::<PlaybackGet>(&PlaybackGetParams::default())
+        .await
+        .unwrap();
+    assert_eq!(local_state.status, PlaybackStatus::Buffering);
+
+    // Shutdown cancels the stalled local open and stops the external player cleanly.
+    tokio::time::timeout(Duration::from_secs(5), hub.server.stop())
+        .await
+        .expect("server.stop must cancel stalled local open and stop external player")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn tick_driven_handoff_stalled_open_does_not_block_reads_or_ratings() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let (entered_op, gate_op) = (Arc::clone(&entered), Arc::clone(&gate));
+    let opener = OutputOpener::new(move |output, curve, scope| {
+        entered_op.notify_waiters();
+        let (lock, cv) = &*gate_op;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            if scope.is_cancelled() {
+                return Err(RenderError::cancelled());
+            }
+            released = cv
+                .wait_timeout(released, Duration::from_millis(10))
+                .unwrap()
+                .0;
+        }
+        AudioRenderer::open_with_curve(output, curve)
+    });
+    let hub = Hub::with(Run {
+        playback: PlaybackRun {
+            output: Some(Output::Null { speed: 1 }),
+            opener: Some(opener),
+            ..PlaybackRun::default()
+        },
+        ..Run::default()
+    })
+    .await;
+    hub.found().await;
+
+    // Start playback on the external UPnP player and look up its recording ID.
+    hub.play(PLAYER).await;
+    hub.heard(PLAYER).await;
+    let ext_state = state(&hub.client, PLAYER).await;
+    let entry_id = ext_state
+        .entry_id
+        .expect("external player has current entry");
+    let recording_id = ext_state
+        .track
+        .as_ref()
+        .and_then(|t| t.recording_id)
+        .expect("playing track has recording_id");
+
+    // Move playback from the external player to the hub's local player.
+    // Handoff load installs `start_handoff` and returns; the local PlayerActor's
+    // tick then performs the audio open without any client command holding it.
+    let arrived = entered.notified();
+    hub.client
+        .call::<PlaybackMove>(&PlaybackMoveParams {
+            idempotency_key: key(),
+            from: PLAYER,
+            to: hub.server.server_id(),
+            entry_id,
+        })
+        .await
+        .unwrap();
+    arrived.await;
+
+    // While the tick-driven open is stalled:
+    // 1. playback.get responds immediately with Buffering.
+    let local = tokio::time::timeout(
+        Duration::from_secs(2),
+        hub.client
+            .call::<PlaybackGet>(&PlaybackGetParams::default()),
+    )
+    .await
+    .expect("playback.get must not block on tick-driven stalled open")
+    .unwrap();
+    assert_eq!(local.status, PlaybackStatus::Buffering);
+
+    // 2. ratings.set commits immediately without waiting on the stalled open.
+    let rated = tokio::time::timeout(
+        Duration::from_secs(2),
+        hub.client.call::<RatingsSet>(&RatingSetParams {
+            idempotency_key: key(),
+            recording_id,
+            rating: Some(80),
+        }),
+    )
+    .await
+    .expect("ratings.set must not block on tick-driven stalled open")
+    .unwrap();
+    assert_eq!(rated.rating, Some(80));
+
+    // Release the tick-driven open; playback resumes and applies the deferred rating.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let local = hub
+            .client
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        if local.status == PlaybackStatus::Playing
+            && local.track.as_ref().and_then(|t| t.rating) == Some(80)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tick-driven open did not finish Playing with rating=80: {local:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    hub.server.stop().await.unwrap();
 }

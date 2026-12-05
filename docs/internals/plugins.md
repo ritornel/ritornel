@@ -21,7 +21,7 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - `ritornel-lastfm` depends only on `ritornel-source` among workspace crates and never links `rusqlite`.
 - `ritornel-engine` never depends on `ritornel-lastfm` or `scrobl`.
 - `ritornel-musicbrainz` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it or on `reqwest`.
-- `ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats`, the hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
+- `ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats`, the headless hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `mdns-sd`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
 
 ## Traits and storage boundary
 
@@ -101,7 +101,7 @@ An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or
 
 `Lastfm` inside `ritornel-lastfm` and `MusicBrainz` inside `ritornel-musicbrainz` drive their async HTTP clients directly on the caller's Tokio runtime, with no nested runtimes or plugin-owned threads. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
 
-Alongside `lastfm`, `mtp`, and `musicbrainz`, `ritornel-server` gates `audio-output`, `media-session`, `portable-sync`, and `extra-image-formats` as default features so a headless hub (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) builds with no audio, D-Bus, USB MTP, or Last.fm dependencies. `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
+Alongside `lastfm`, `mtp`, and `musicbrainz`, `ritornel-server` gates `audio-output`, `media-session`, `portable-sync`, `extra-image-formats`, and `upnp` as default features so a headless hub (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) builds with no audio, D-Bus, USB MTP, UPnP/mDNS, or Last.fm dependencies (adding `upnp` restores external network renderers without any system library). `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
 
 ## Decisions
 

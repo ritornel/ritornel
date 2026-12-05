@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["audio-output", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats"]
+default = ["audio-output", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "upnp"]
 # The system's audio output, through the engine: CoreAudio on macOS and iOS,
 # WASAPI on Windows, and ALSA on Linux, where it needs ALSA's development
 # files to build. The
@@ -15,7 +15,7 @@ default = ["audio-output", "lastfm", "media-session", "mtp", "musicbrainz", "por
 # player unless `--output null` asks for one. See docs/internals/platforms.md.
 audio-output = ["ritornel-engine/audio-output"]
 # Mounted players and folder targets, including their platform volume watchers.
-portable-sync = ["dep:ritornel-device", "dep:ritornel-device-rockbox", "ritornel-engine/portable-sync"]
+portable-sync = ["dep:ritornel-device", "dep:ritornel-device-rockbox", "dep:roxmltree", "ritornel-engine/portable-sync"]
 # Additional cover formats for collections with BMP, GIF or WebP artwork.
 extra-image-formats = ["ritornel-engine/extra-image-formats"]
 # Last.fm: the import of a history, loved tracks, and scrobbling, through
@@ -36,6 +36,9 @@ musicbrainz = ["dep:ritornel-musicbrainz"]
 # on Linux, and the system's media transport controls on Windows. The hub is built without it. See "OS integration" in
 # docs/internals/playback.md.
 media-session = ["dep:souvlaki", "dep:objc2-core-foundation", "dep:zbus", "ritornel-windows/media"]
+# External UPnP/DLNA renderers: LAN discovery, SOAP AVTransport/RenderingControl,
+# and LAN HTTP audio streaming. Compiled out of headless hubs and iOS builds.
+upnp = ["dep:mdns-sd", "dep:roxmltree", "dep:sha1", "dep:getrandom"]
 
 [build-dependencies]
 ritornel-build.workspace = true
@@ -102,12 +105,12 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # standard library cannot list a machine's addresses.
 if-addrs = "0.15.0"
 # LAN discovery and renderer control. Plain HTTP goes directly to the device.
-mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
+mdns-sd = { version = "0.22", default-features = false, features = ["async"], optional = true }
 socket2 = "0.6.5"
-roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
+roxmltree = { version = "0.21.2", default-features = false, features = ["std"], optional = true }
 url = "2.5.9"
-sha1 = "0.10.7"
-getrandom = "0.4.3"
+sha1 = { version = "0.10.7", optional = true }
+getrandom = { version = "0.4.3", optional = true }
 # Stages a background service's definition: on Unix a replacement for the
 # unit or agent, beside it, and on Windows the task schtasks reads.
 tempfile = "3.27.0"
@@ -146,6 +149,8 @@ tokio = { version = "1.54.1", features = ["test-util"] }
 ritornel-lastfm = { workspace = true, features = ["fake"] }
 # The fake MusicBrainz the lookup tests run against.
 ritornel-musicbrainz = { workspace = true, features = ["fake"] }
+# Deterministic stepped null audio output for playback tests.
+ritornel-engine = { workspace = true, default-features = false, features = ["test-support"] }
 # The contract tests talk to a server through the client, as every program
 # does.
 ritornel-client.workspace = true

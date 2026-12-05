@@ -6,44 +6,122 @@
 //! more. Its player is made by the first command sent to it, and at start
 //! for one that has a session.
 
-use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::time::Duration;
 
-use ritornel_contract::methods::{Method, PlaybackGet, QueueWindow};
-use ritornel_contract::{
-    DeviceKind, ErrorCode, Event, Id, OutputInfo, OutputMode, PlaybackState, PlaybackStatus,
-    PlayedVia, PlayerInfo, PlayerKind, PlayerSummary, Repeat, RpcError,
-};
-use ritornel_engine::playback::{
-    CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, Catalog, Player, PlayerSetup,
-};
-use ritornel_engine::{Error as EngineError, SystemTimekeeper};
+use ritornel_contract::{ErrorCode, Id, PlaybackState, PlayerInfo, RpcError};
+use ritornel_engine::playback::{OpenCancel, OutputFailing, OutputRuntime, Player};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::error;
 
-use super::playback::{no_player, refused};
-use super::players::{clean_optional_text, summary_of, unreachable};
-use super::{Core, Stores, lock, run};
-use crate::external::discovery::{Device, Devices};
-use crate::external::renderer::stream_endpoint;
+use super::playback::no_player;
+use super::{Core, Stores, lock};
+
+#[cfg(feature = "upnp")]
+use {
+    super::playback::{refused, shutdown_and_log},
+    super::players::{clean_optional_text, summary_of, unreachable},
+    super::run,
+    crate::external::discovery::{Device, Devices},
+    crate::external::renderer::stream_endpoint,
+    ritornel_contract::methods::{Method, PlaybackGet, QueueWindow},
+    ritornel_contract::{
+        DeviceKind, Event, OutputInfo, OutputMode, PlaybackStatus, PlayedVia, PlayerKind,
+        PlayerSummary, Repeat,
+    },
+    ritornel_engine::Error as EngineError,
+    ritornel_engine::SystemTimekeeper,
+    ritornel_engine::playback::{CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, Catalog, PlayerSetup},
+    std::collections::BTreeMap,
+    tokio::sync::watch,
+    tracing::{info, warn},
+};
+
+/// How often an active per-player actor polls renderer progress and checkpoints.
+const ACTOR_TICK: Duration = Duration::from_millis(50);
 
 /// What a device that gives no name is called.
+#[cfg(feature = "upnp")]
 const UNNAMED: &str = "Network player";
 
-/// A player this server runs, held while a call or a tick changes it.
+/// Cached snapshot served without waiting on a stalled audio output open.
+#[derive(Debug, Clone)]
+pub(super) struct LiveView {
+    pub(super) state: PlaybackState,
+    pub(super) progress_playing: bool,
+    pub(super) output_runtime: Option<OutputRuntime>,
+    pub(super) output_failing: Option<OutputFailing>,
+}
+
+/// Running per-player async `PlayerActor` tick task.
+#[derive(Debug)]
+struct ActorTask {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+struct WakeOnDrop<'a>(&'a OpenCancel);
+
+impl Drop for WakeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.wake();
+    }
+}
+
+/// Exclusive guard over a [`Slot`]'s [`Player`] that wakes any reader waiting
+/// in [`OpenCancel::lock_unless_opening`] as soon as the mutex is released.
+pub(super) struct PlayerGuard<'a> {
+    // Field drop order is load-bearing: `guard` releases the mutex before
+    // `_wake` notifies waiting readers.
+    guard: MutexGuard<'a, Option<Player>>,
+    _wake: WakeOnDrop<'a>,
+}
+
+impl Deref for PlayerGuard<'_> {
+    type Target = Option<Player>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for PlayerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+/// A player this server runs, driven by an independent per-player async
+/// `PlayerActor` task when a Tokio runtime is present.
 #[derive(Debug)]
 pub(crate) struct Slot {
     pub(super) id: Id,
-    player: Mutex<Option<Player>>,
+    pub(super) player: Mutex<Option<Player>>,
+    /// Serializes cancelling commands (`pause`, `stop`, `clear`) across their
+    /// receipt/precondition check and receipt commit so neither a stale check
+    /// nor a racing duplicate can cancel a newer open.
+    pub(super) cancel_gate: Mutex<()>,
+    pub(super) open: Arc<OpenCancel>,
+    pub(super) live: Mutex<Option<LiveView>>,
     /// Whether it plays, or is about to, as the last call or tick left it.
     pub(super) sounding: AtomicBool,
+    /// Set when a rating write arrives while an open holds the player lock.
+    pub(super) rating_dirty: AtomicBool,
+    /// Whether the actor is currently scheduled to poll on [`ACTOR_TICK`].
+    pub(super) ticking: AtomicBool,
+    /// Wakes the player's actor on idle-to-active transitions, rating updates,
+    /// or remote renderer events.
+    pub(super) wake: Arc<Notify>,
+    actor: Mutex<Option<ActorTask>>,
     pub(super) external: Option<External>,
 }
 
 /// What a slot knows of the device its player drives.
+#[cfg(feature = "upnp")]
 #[derive(Debug)]
 pub(super) struct External {
     seen: Mutex<Seen>,
@@ -52,7 +130,19 @@ pub(super) struct External {
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[cfg(not(feature = "upnp"))]
+#[derive(Debug)]
+pub(super) struct External(());
+
+#[cfg(not(feature = "upnp"))]
+impl External {
+    pub(super) fn name(&self) -> String {
+        String::new()
+    }
+}
+
 /// The device as it was last discovered.
+#[cfg(feature = "upnp")]
 #[derive(Debug, Clone)]
 struct Seen {
     name: String,
@@ -60,6 +150,7 @@ struct Seen {
     since_ms: i64,
 }
 
+#[cfg(feature = "upnp")]
 impl Seen {
     fn of(device: &Device) -> Self {
         Self {
@@ -70,6 +161,7 @@ impl Seen {
     }
 }
 
+#[cfg(feature = "upnp")]
 impl External {
     pub(super) fn name(&self) -> String {
         lock(&self.seen).name.clone()
@@ -77,18 +169,112 @@ impl External {
 }
 
 impl Slot {
-    /// This server's own, which has no player until it is given one.
-    pub(super) fn own(id: Id) -> Self {
+    fn new(id: Id, open: Arc<OpenCancel>, wake: Arc<Notify>, external: Option<External>) -> Self {
         Self {
             id,
             player: Mutex::new(None),
+            cancel_gate: Mutex::new(()),
+            open,
+            live: Mutex::new(None),
             sounding: AtomicBool::new(false),
-            external: None,
+            rating_dirty: AtomicBool::new(false),
+            ticking: AtomicBool::new(false),
+            wake,
+            actor: Mutex::new(None),
+            external,
         }
     }
 
-    pub(super) fn lock(&self) -> MutexGuard<'_, Option<Player>> {
-        lock(&self.player)
+    /// This server's own, which has no player until it is given one.
+    pub(super) fn own(id: Id) -> Self {
+        Self::new(
+            id,
+            Arc::new(OpenCancel::default()),
+            Arc::new(Notify::new()),
+            None,
+        )
+    }
+
+    fn guard<'a>(&'a self, guard: MutexGuard<'a, Option<Player>>) -> PlayerGuard<'a> {
+        PlayerGuard {
+            guard,
+            _wake: WakeOnDrop(&self.open),
+        }
+    }
+
+    /// Acquires exclusive access to this slot's player, waking non-blocking
+    /// readers when released.
+    pub(super) fn lock_player(&self) -> PlayerGuard<'_> {
+        self.guard(lock(&self.player))
+    }
+
+    /// Cancels any active open on this slot and acquires exclusive access to
+    /// its player.
+    pub(super) fn cancel_and_lock_player(&self) -> PlayerGuard<'_> {
+        let _cancel = self.open.begin_cancel();
+        self.lock_player()
+    }
+
+    /// Acquires the player mutex only if no open is active (or starts while
+    /// waiting for a fast holder), returning `None` immediately when opening.
+    pub(super) fn lock_unless_opening(&self) -> Option<PlayerGuard<'_>> {
+        self.open
+            .lock_unless_opening(&self.player)
+            .map(|g| self.guard(g))
+    }
+
+    /// Non-blocking `try_lock` over the player mutex (recovering from poison),
+    /// waking waiters on drop.
+    pub(super) fn try_lock_player(&self) -> Option<PlayerGuard<'_>> {
+        match self.player.try_lock() {
+            Ok(guard) => Some(self.guard(guard)),
+            Err(TryLockError::Poisoned(poisoned)) => Some(self.guard(poisoned.into_inner())),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Spawns this slot's independent async `PlayerActor` tick task on `runtime`.
+    pub(super) fn start_actor(
+        slot: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+        core: Weak<Core>,
+    ) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = runtime.spawn(run_player_actor(
+            core,
+            Arc::downgrade(slot),
+            Arc::clone(&stop),
+            Arc::clone(&slot.wake),
+        ));
+        if let Some(prev) = slot.stop_actor() {
+            prev.abort();
+        }
+        *lock(&slot.actor) = Some(ActorTask { stop, handle });
+    }
+
+    /// Signals this slot's `PlayerActor` task to exit and returns its handle.
+    pub(super) fn stop_actor(&self) -> Option<JoinHandle<()>> {
+        let task = lock(&self.actor).take()?;
+        task.stop.store(true, Ordering::Release);
+        self.wake.notify_one();
+        Some(task.handle)
+    }
+
+    /// Cancels any active open, aborts the actor (and device task), and drops
+    /// the player after draining any in-flight blocking tick before `HeldDir`
+    /// releases the data directory.
+    pub(super) fn abandon_actor(&self) {
+        self.open.close();
+        if let Some(handle) = self.stop_actor() {
+            handle.abort();
+        }
+        let taken = self.lock_player().take();
+        drop(taken);
+        *lock(&self.live) = None;
+        #[cfg(feature = "upnp")]
+        if let Some(task) = self.external.as_ref().and_then(|e| lock(&e.task).take()) {
+            task.abort();
+        }
     }
 
     #[cfg(test)]
@@ -105,7 +291,68 @@ impl Slot {
     }
 }
 
+/// Independent per-player async actor loop. Never takes a blocking lock on a
+/// Tokio worker thread and holds only weak references while sleeping so
+/// dropping a `Server` without `Server::stop` never leaks `Core`.
+async fn run_player_actor(
+    core: Weak<Core>,
+    slot: Weak<Slot>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+) {
+    let mut woken = false;
+    while !stop.load(Ordering::Acquire) {
+        let (Some(core_arc), Some(slot_arc)) = (core.upgrade(), slot.upgrade()) else {
+            break;
+        };
+        let peek = (!slot_arc.open.is_opening())
+            .then(|| slot_arc.try_lock_player())
+            .flatten()
+            .map(|guard| {
+                guard.as_ref().map(|player| {
+                    let needs = player.needs_tick();
+                    slot_arc.ticking.store(needs, Ordering::Release);
+                    (needs, slot_arc.rating_dirty.load(Ordering::Acquire))
+                })
+            });
+        let sleep_for = match peek {
+            Some(None) => break,
+            Some(Some((_, dirty))) if woken || dirty => {
+                woken = false;
+                let id = slot_arc.id;
+                match tokio::task::spawn_blocking(move || core_arc.tick_slot(&slot_arc)).await {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(error) => {
+                        error!(player = %id, %error, "player actor tick task panicked; continuing");
+                        continue;
+                    }
+                }
+            }
+            Some(Some((needs, _))) => needs.then_some(ACTOR_TICK),
+            None => Some(ACTOR_TICK),
+        };
+        let busy = peek.is_none();
+        drop(core_arc);
+        drop(slot_arc);
+        tokio::select! {
+            () = wake.notified() => woken = true,
+            () = async {
+                match sleep_for {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if !busy {
+                    woken = true;
+                }
+            }
+        }
+    }
+}
+
 /// The external players this hub runs.
+#[cfg(feature = "upnp")]
 #[derive(Debug, Default)]
 pub(super) struct Externals {
     slots: Mutex<BTreeMap<Id, Arc<Slot>>>,
@@ -118,11 +365,13 @@ fn stopping() -> RpcError {
     RpcError::new(ErrorCode::Unavailable, "the server is stopping")
 }
 
+#[cfg(feature = "upnp")]
 fn name_of(device: &Device) -> String {
     clean_optional_text(&device.control.device.friendly_name).unwrap_or_else(|| UNNAMED.to_owned())
 }
 
 /// The output of a device nothing is loaded on.
+#[cfg(feature = "upnp")]
 fn output_of(device: &Device) -> OutputInfo {
     OutputInfo {
         name: name_of(device),
@@ -134,6 +383,7 @@ fn output_of(device: &Device) -> OutputInfo {
 }
 
 /// The state of a device that has not been played to.
+#[cfg(feature = "upnp")]
 fn unused(device: &Device) -> PlaybackState {
     PlaybackState {
         revision: 0,
@@ -156,6 +406,7 @@ fn unused(device: &Device) -> PlaybackState {
 
 /// Whether a device's player is one to show once the device has gone: it
 /// plays, or says what is wrong.
+#[cfg(feature = "upnp")]
 fn stays(summary: &PlayerSummary) -> bool {
     match summary.status {
         PlaybackStatus::Playing | PlaybackStatus::Buffering => true,
@@ -167,6 +418,72 @@ fn stays(summary: &PlayerSummary) -> bool {
     }
 }
 
+impl Core {
+    /// The players this server runs now.
+    pub(crate) fn players_here(&self) -> Vec<Arc<Slot>> {
+        let own = self.has_player().then(|| Arc::clone(&self.own));
+        #[cfg(feature = "upnp")]
+        return own
+            .into_iter()
+            .chain(lock(&self.externals.slots).values().cloned())
+            .collect();
+        #[cfg(not(feature = "upnp"))]
+        own.into_iter().collect()
+    }
+
+    /// Cancels active opens and aborts every player actor when a server is
+    /// dropped without calling [`Server::stop`](crate::Server::stop).
+    pub(super) fn abandon_players(&self) {
+        self.own.abandon_actor();
+        #[cfg(feature = "upnp")]
+        {
+            let slots: Vec<Arc<Slot>> = lock(&self.externals.slots).values().cloned().collect();
+            for slot in slots {
+                slot.abandon_actor();
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "upnp"))]
+impl Core {
+    pub(crate) fn start_external_players(&self) -> Result<(), crate::Error> {
+        Ok(())
+    }
+    pub(super) fn is_external(&self, _id: Id) -> bool {
+        false
+    }
+    pub(super) fn has_fixed_volume(&self, _id: Id) -> bool {
+        false
+    }
+    pub(super) fn external_slot(&self, _id: Id) -> Option<Arc<Slot>> {
+        None
+    }
+    pub(super) fn read_unused(
+        &self,
+        _id: Id,
+        _method: &str,
+        _params: Option<&Value>,
+    ) -> Option<Result<Value, RpcError>> {
+        None
+    }
+    pub(super) fn external_player(&self, _stores: &Stores, _id: Id) -> Result<Arc<Slot>, RpcError> {
+        Err(no_player())
+    }
+    pub(super) fn require_reachable_device(&self, _id: Id) -> Result<(), RpcError> {
+        Err(no_player())
+    }
+    pub(super) fn external_state_changed(&self, _slot: &Slot, _playback: &PlaybackState) {}
+    pub(super) fn external_sounds(&self, _id: Id, _sounds: bool) {}
+    pub(super) fn external_rows(&self) -> Vec<PlayerInfo> {
+        Vec::new()
+    }
+    pub(crate) fn stop_external_players(&self) -> (Vec<JoinHandle<()>>, Vec<JoinHandle<()>>) {
+        (Vec::new(), Vec::new())
+    }
+}
+
+#[cfg(feature = "upnp")]
 impl Core {
     /// Brings back the external players of earlier runs, paused, and lets
     /// others be made from here on. Their devices fetch audio from the
@@ -203,6 +520,7 @@ impl Core {
         let (renderer, task) = self
             .external_renderer(id, listener)
             .map_err(|error| EngineError::Playback(error.to_string()))?;
+        let wake = renderer.wake();
         let setup = PlayerSetup {
             server_id: self.server_id,
             player_id: id,
@@ -217,20 +535,22 @@ impl Core {
             fail_saves_after_ms: None,
         };
         let library = stores.library_read();
-        let (player, _) = Player::restore(
+        let open = Arc::new(OpenCancel::default());
+        let (mut player, _) = Player::restore(
             setup,
             Box::new(renderer),
             &stores.server,
-            library.as_ref().map(|library| library as &dyn Catalog),
+            library.as_deref().map(|library| library as &dyn Catalog),
         )?;
+        player.set_open_cancel(Arc::clone(&open));
         drop(library);
         let state = player.state();
         info!(player = %id, name = %seen.name, "an external player is ready");
-        let slot = Slot {
+        let slot = Arc::new(Slot::new(
             id,
-            player: Mutex::new(Some(player)),
-            sounding: AtomicBool::new(false),
-            external: Some(External {
+            open,
+            wake,
+            Some(External {
                 seen: Mutex::new(seen),
                 summary: Mutex::new(PlayerSummary {
                     status: PlaybackStatus::Stopped,
@@ -239,9 +559,14 @@ impl Core {
                 }),
                 task: Mutex::new(Some(task)),
             }),
-        };
+        ));
         self.external_state_changed(&slot, &self.playback_state(&slot, &state));
-        Ok(Arc::new(slot))
+        self.refresh_live(&slot, &player);
+        *slot.lock_player() = Some(player);
+        if let Some(rt) = self.runtime.as_ref() {
+            Slot::start_actor(&slot, rt, Weak::clone(&self.me));
+        }
+        Ok(slot)
     }
 
     /// Whether `id` is a device this hub has found or one it has played to.
@@ -261,18 +586,6 @@ impl Core {
 
     pub(super) fn external_slot(&self, id: Id) -> Option<Arc<Slot>> {
         lock(&self.externals.slots).get(&id).cloned()
-    }
-
-    /// The players this server runs now.
-    pub(crate) fn players_here(&self) -> Vec<Arc<Slot>> {
-        let own = self.has_player().then(|| Arc::clone(&self.own));
-        let externals = lock(&self.externals.slots);
-        own.into_iter().chain(externals.values().cloned()).collect()
-    }
-
-    /// What wakes the control loop of a server that had no player.
-    pub(crate) fn ticks(&self) -> &crate::playback::Wake {
-        &self.ticks
     }
 
     /// What a call that only reads answers for a device not played to yet,
@@ -323,7 +636,6 @@ impl Core {
         })?;
         let slot = self.make_player(stores, id, seen).map_err(refused)?;
         lock(&self.externals.slots).insert(id, Arc::clone(&slot));
-        self.ticks.wake();
         Ok(slot)
     }
 
@@ -481,29 +793,28 @@ impl Core {
 
     /// Closes every external player for a clean shutdown, as
     /// [`shutdown_player`](Self::shutdown_player) does this server's own, and
-    /// makes no more. Each lets its stream go at once and tells its device to
-    /// stop. Returns the tasks that do, to be waited for.
-    pub(crate) fn stop_external_players(&self) -> Vec<JoinHandle<()>> {
+    /// makes no more. Each saves its place and closes its listen synchronously,
+    /// lets its stream go at once, and tells its device to stop. Returns the
+    /// actor tasks (which exit immediately) and the device stop tasks (which
+    /// wait for the network up to the stop grace).
+    pub(crate) fn stop_external_players(&self) -> (Vec<JoinHandle<()>>, Vec<JoinHandle<()>>) {
         *lock(&self.externals.stopped) = true;
         // The slots stay, empty, so that a move still owed one is kept for
         // the next run.
         let slots = lock(&self.externals.slots).clone();
-        let mut tasks = Vec::new();
+        let (mut actors, mut devices) = (Vec::new(), Vec::new());
         for (id, slot) in slots {
-            let done = self.with_stores(|stores| {
-                let mut player = slot.lock().take()?;
-                let saved = player.shutdown(&stores.server);
-                Some(saved.map(|_| player.save_failing().map(str::to_owned)))
-            });
-            match done.flatten() {
-                Some(Err(error)) => {
-                    error!(%error, player = %id, "an external player could not save where it was");
+            let _cancel = slot.open.begin_cancel();
+            actors.extend(slot.stop_actor());
+            let taken = slot.lock_player().take();
+            slot.open.close();
+            if let Some(mut player) = taken {
+                if let Some(handles) = self.store_handles() {
+                    shutdown_and_log(Some(id), &mut player, &handles.server);
                 }
-                Some(Ok(Some(error))) => {
-                    error!(%error, player = %id, "an external player could not save its listens");
-                }
-                _ => {}
+                drop(player);
             }
+            *lock(&slot.live) = None;
             // Emptied, it says nothing more.
             #[cfg(feature = "lastfm")]
             if let Some(lastfm) = self.lastfm() {
@@ -512,18 +823,19 @@ impl Core {
             if slot.sounding.swap(false, Ordering::Relaxed) {
                 self.external_sounds(id, false);
             }
-            tasks.extend(slot.external.as_ref().and_then(|e| lock(&e.task).take()));
+            devices.extend(slot.external.as_ref().and_then(|e| lock(&e.task).take()));
         }
-        tasks
+        (actors, devices)
     }
 
     #[cfg(test)]
-    pub(crate) fn hold_external_stop(&self) -> MutexGuard<'_, bool> {
+    pub(crate) fn hold_external_stop(&self) -> std::sync::MutexGuard<'_, bool> {
         lock(&self.externals.stopped)
     }
 }
 
 /// Follows what discovery finds for as long as the server runs.
+#[cfg(feature = "upnp")]
 pub(crate) async fn follow_devices(core: Arc<Core>) {
     let mut devices: watch::Receiver<Devices> = core.external_devices();
     let mut stop = core.shutdown_signal();
@@ -548,6 +860,7 @@ pub(crate) async fn follow_devices(core: Arc<Core>) {
 }
 
 #[cfg(test)]
+#[cfg(feature = "upnp")]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::{Duration, Instant};
@@ -908,7 +1221,8 @@ mod tests {
     async fn a_stop_empties_each_player_and_makes_no_more() {
         let hub = Hub::new().await;
         hub.mute(3).await;
-        for task in hub.core.stop_external_players() {
+        let (actors, devices) = hub.core.stop_external_players();
+        for task in actors.into_iter().chain(devices) {
             task.await.unwrap();
         }
         let id = hub.device.player_id;
@@ -920,5 +1234,207 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
         assert_eq!(refused.kind(), ErrorCode::Unavailable);
+    }
+
+    #[test]
+    fn slot_try_lock_player_recovers_poisoned_mutex() {
+        let slot = Arc::new(Slot::own(Id::from_bytes([9; 16])));
+        let poisoned = Arc::clone(&slot);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock_player();
+            panic!("poison slot player mutex");
+        })
+        .join();
+        assert!(slot.try_lock_player().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_clear_after_revision_read_does_not_cancel_newer_play_open() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac", "b.flac"])
+            })
+            .await
+            .unwrap();
+        }
+        let rev_before = hub.call("playback.get", json!({})).await["queueRevision"]
+            .as_u64()
+            .unwrap();
+
+        let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+        tokio::task::spawn_blocking(move || {
+            // Hold `own.player` to simulate a newer `playback.play` (rev_before + 1)
+            // before it commits or opens. Spawn `queue.clear(expectedRevision = rev_before)`:
+            // it passes its initial revision check and waits in `lock_unless_opening`.
+            let mut held = core.hold_player();
+            let (core_clear, session_clear) = (Arc::clone(&core), Arc::clone(&session));
+            let clear_thread = std::thread::spawn(move || {
+                core_clear.call(
+                    &session_clear,
+                    "queue.clear",
+                    Some(json!({
+                        "idempotencyKey": key(41),
+                        "expectedRevision": rev_before,
+                    })),
+                )
+            });
+
+            // Wait until `queue.clear` has entered `cancel_command` (holding
+            // `cancel_gate`) before committing the newer revision and opening.
+            while core.own.cancel_gate.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            // Commit a newer queue revision while still holding `own.player`, then
+            // open a fresh `OpenScope` (just as a newer `playback.play` does).
+            // `queue.clear` must wake from `lock_unless_opening`, re-read the new
+            // revision, return Conflict, and NEVER cancel the newer open scope.
+            let handles = core.store_handles().unwrap();
+            let req = ritornel_engine::playback::Request {
+                command: ritornel_engine::Command {
+                    id: Id::from_bytes([42; 16]),
+                    fingerprint: ritornel_engine::Fingerprint::of("queue.clear", b"{}"),
+                },
+                method: "queue.clear",
+                answer: Box::new(|_| "{}".to_owned()),
+            };
+            held.as_mut()
+                .unwrap()
+                .clear(req, Some(rev_before as i64), &handles.server)
+                .unwrap();
+            let scope = core.own.open.enter().unwrap();
+            let err = clear_thread
+                .join()
+                .unwrap()
+                .expect_err("stale queue.clear must return Conflict");
+            assert_eq!(err.kind(), ErrorCode::Conflict);
+            assert!(
+                !scope.is_cancelled(),
+                "stale queue.clear must never cancel a newer play open"
+            );
+            drop(scope);
+            drop(held);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn player_feed_during_same_output_reopen_keeps_last_published_state() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        let (_step, track_id) = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
+                // Install a stepped null backend so the 500 ms fixture never
+                // drains on wall-clock time while this test subscribes and pauses.
+                let (renderer, step) =
+                    ritornel_engine::playback::LocalAudioBackend::stepped(44_100, 2);
+                let player = core
+                    .with_stores(|stores| {
+                        let setup = ritornel_engine::playback::PlayerSetup {
+                            server_id: core.server_id(),
+                            player_id: core.server_id(),
+                            device: None,
+                            run: Id::from_bytes([0xb1; 16]),
+                            clock: Arc::new(ritornel_engine::SystemClock),
+                            timekeeper: Arc::new(ritornel_engine::SystemTimekeeper),
+                            entropy: Arc::new(ritornel_engine::OsEntropy),
+                            checkpoint_every_ms: ritornel_engine::playback::CHECKPOINT_EVERY_MS,
+                            close_output_after_ms: ritornel_engine::playback::CLOSE_OUTPUT_AFTER_MS,
+                            fail_at_position_ms: None,
+                            fail_saves_after_ms: None,
+                        };
+                        Player::restore(setup, Box::new(renderer), stores.server(), None)
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                core.set_player(player);
+                let tracks = core
+                    .call(
+                        &session,
+                        "sources.tracks",
+                        Some(json!({ "path": path.join("music").display().to_string() })),
+                    )
+                    .unwrap();
+                (step, tracks["tracks"][0]["appearanceId"].clone())
+            })
+            .await
+            .unwrap()
+        };
+        // Stop the background actor so ticks and wall-clock stall detection
+        // only happen under explicit test control.
+        if let Some(actor) = hub.core.own.stop_actor() {
+            let _ = actor.await;
+        }
+        let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+        tokio::task::spawn_blocking(move || {
+            core.call(
+                &session,
+                "playback.play",
+                Some(json!({
+                    "idempotencyKey": key(42),
+                    "source": { "type": "tracks", "ids": [track_id] },
+                })),
+            )
+            .unwrap();
+            // Simulate an in-flight same-output stale reopen: `own.player` is
+            // held and `own.open` is active, while `live` still reflects the
+            // last published `Playing` state.
+            let held = core.hold_player();
+            let scope = core.own.open.enter().unwrap();
+
+            // `playback.get` still reports Buffering during the active open.
+            let during = core.playback_get(&core.own).unwrap();
+            assert_eq!(during.status, PlaybackStatus::Buffering);
+
+            // `player_feed` serves the last published state (`Playing`) rather
+            // than a synthetic `Buffering` that a silent same-output reopen
+            // would never overwrite.
+            let (snapshot, mut rx) = core.player_feed();
+            let playback = snapshot.iter().find_map(|ev| match ev {
+                ritornel_contract::LinkPlayerEvent::Playback(pb) => Some(pb),
+                _ => None,
+            });
+            assert_eq!(playback.unwrap().state.status, PlaybackStatus::Playing);
+            let progress = snapshot.iter().find_map(|ev| match ev {
+                ritornel_contract::LinkPlayerEvent::Progress(p) => Some(p),
+                _ => None,
+            });
+            assert!(progress.unwrap().playing);
+
+            // Same-output reopen completes without emitting `PlayerEvent::State`.
+            drop(scope);
+            drop(held);
+            core.tick_player(&core.own).unwrap();
+
+            // Subsequent state transitions still arrive on the subscribed feed.
+            core.call(
+                &session,
+                "playback.pause",
+                Some(json!({ "idempotencyKey": key(43) })),
+            )
+            .unwrap();
+            let mut saw_paused = false;
+            while let Ok((_, ev)) = rx.try_recv() {
+                if let ritornel_contract::LinkPlayerEvent::Playback(pb) = ev
+                    && pb.state.status == PlaybackStatus::Paused
+                {
+                    saw_paused = true;
+                }
+            }
+            assert!(
+                saw_paused,
+                "feed must still deliver post-reopen transitions"
+            );
+        })
+        .await
+        .unwrap();
     }
 }

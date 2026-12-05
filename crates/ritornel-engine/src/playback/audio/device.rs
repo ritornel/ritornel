@@ -7,17 +7,17 @@
 //! that changes, is not followed while the stream is open; the player
 //! closes an idle or stale output, and play opens the default again.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use ritornel_contract::OutputProblemReason;
 
 use super::decode::OutputSpec;
 use super::output::{Callback, Shared};
 use super::{Ends, Running};
-use crate::playback::renderer::RenderError;
+use crate::playback::renderer::{OpenCancel, OpenGate, OpenScope, RenderError};
 
 /// The running device. Dropping it stops the stream.
 #[derive(Debug)]
@@ -111,39 +111,48 @@ type Queues = (Ends, Callback);
 /// The device running, what it takes, and the control side's queues.
 type Started = (DeviceOutput, OutputSpec, Ends);
 
-/// Guards against piling up wedged OS audio open threads when repeated play
-/// attempts hit a hung driver.
-static OPEN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Guards against piling up wedged OS audio open threads while letting a quick
+/// reopen wait cleanly for a just-cancelled device thread to finish.
+static OPEN_GATE: OnceLock<Arc<OpenGate>> = OnceLock::new();
 
-struct OpenGuard;
-impl Drop for OpenGuard {
+struct WakeOnDrop(Arc<OpenCancel>);
+impl Drop for WakeOnDrop {
     fn drop(&mut self) {
-        OPEN_IN_FLIGHT.store(false, Ordering::Release);
+        self.0.wake();
     }
 }
 
 /// Opens the default output device and starts its stream within
-/// [`super::OPEN_TIMEOUT`]. On timeout, a wedged OS audio thread is detached
-/// so callers never block, any late stream is dropped immediately, and new
-/// open attempts are refused until that wedged open finishes.
+/// [`super::OPEN_TIMEOUT`], stopping early if `scope` is cancelled. On timeout
+/// or cancel, a wedged OS audio thread is detached so callers never block, any
+/// late stream is dropped immediately, and new opens wait cleanly rather than
+/// piling up detached OS threads.
 pub(super) fn start(
     shared: &Arc<Shared>,
     queues: fn(OutputSpec, &Arc<Shared>) -> Queues,
+    cancel: &Arc<OpenCancel>,
+    scope: &OpenScope<'_>,
 ) -> Result<Started, RenderError> {
-    if OPEN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        return Err(RenderError::output(
-            OutputProblemReason::Unreachable,
-            None,
-            "a previous audio output open is still waiting on the system driver",
-        ));
+    if scope.is_cancelled() {
+        return Err(RenderError::cancelled());
     }
+    let deadline = Instant::now() + super::OPEN_TIMEOUT;
+    let guard = OpenGate::acquire(
+        OPEN_GATE.get_or_init(Default::default),
+        cancel,
+        scope,
+        deadline,
+        "a previous audio output open is still waiting on the system driver",
+    )?;
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(OutputSpec, String, Ends), RenderError>>();
     let (stop, stopped) = mpsc::channel::<()>();
     let errors = Arc::clone(shared);
+    let wake = Arc::clone(cancel);
     let thread = std::thread::Builder::new()
         .name("ritornel-output".to_owned())
         .spawn(move || {
-            let guard = OpenGuard;
+            let guard = guard;
+            let wake = WakeOnDrop(wake);
             let open = || -> Result<(cpal::Stream, OutputSpec, String, Ends), RenderError> {
                 let device = cpal::default_host()
                     .default_output_device()
@@ -188,7 +197,9 @@ pub(super) fn start(
             drop(guard);
             match opened {
                 Ok((stream, spec, name, ends)) => {
-                    if ready_tx.send(Ok((spec, name, ends))).is_ok() {
+                    let sent = ready_tx.send(Ok((spec, name, ends))).is_ok();
+                    drop(wake);
+                    if sent {
                         let _ = stopped.recv();
                     }
                     drop(stream);
@@ -198,23 +209,13 @@ pub(super) fn start(
                 }
             }
         })
-        .map_err(|error| {
-            OPEN_IN_FLIGHT.store(false, Ordering::Release);
-            output_error(error)
-        })?;
-    let (spec, name, ends) = match ready_rx.recv_timeout(super::OPEN_TIMEOUT) {
-        Ok(result) => result?,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            return Err(RenderError::output(
-                OutputProblemReason::Unreachable,
-                None,
-                "opening the audio output timed out",
-            ));
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err(output_error("the output thread stopped"));
-        }
-    };
+        .map_err(output_error)?;
+    let (spec, name, ends) = scope.recv_until(
+        &ready_rx,
+        deadline,
+        "the output thread stopped",
+        "opening the audio output timed out",
+    )?;
     let output = DeviceOutput {
         name,
         stop: Some(stop),
