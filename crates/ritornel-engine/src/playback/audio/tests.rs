@@ -230,10 +230,10 @@ fn ended(said: &[Event], span: u64) -> Option<(u64, End)> {
     said.iter().find_map(|event| match event {
         Event::Ended {
             span: ended,
-            frames,
+            played,
             end,
             ..
-        } if *ended == span => Some((*frames, end.clone())),
+        } if *ended == span => Some((played.count(), end.clone())),
         _ => None,
     })
 }
@@ -267,8 +267,8 @@ fn heard(renderer: &AudioRenderer) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let progress = renderer.progress();
-        if progress.frames > 0 {
-            return progress.frames;
+        if progress.played.is_nonzero() {
+            return progress.played.count();
         }
         assert!(Instant::now() < deadline, "nothing was heard");
         // sleep: between looks; the deadline bounds them.
@@ -299,7 +299,7 @@ fn the_null_output_plays_a_track_to_its_end_and_counts_every_frame_it_was_handed
     );
     assert_eq!(format.duration_ms, Some(500));
     // Loaded and not playing: nothing is heard.
-    assert_eq!(renderer.progress().frames, 0);
+    assert_eq!(renderer.progress().played.count(), 0);
     renderer.play();
     let mut said = Vec::new();
     until(&mut renderer, &mut said, |said| ended(said, 1).is_some());
@@ -346,7 +346,7 @@ fn a_seek_ends_the_span_with_its_count_and_the_next_plays_the_rest() {
         renderer.progress(),
         Progress {
             span: 3,
-            frames: 0,
+            played: crate::playback::Played::frames(0, renderer.rate()),
             waiting: false,
             starved: false,
             lost: None
@@ -404,12 +404,15 @@ fn a_seek_that_cannot_open_the_file_leaves_the_span_in_hand_playing_and_counted(
     assert!(renderer.seek(1, 400, 2).is_err());
     // The span in hand plays on, counted, to the end of what it had.
     let progress = renderer.progress();
-    assert!(progress.span == 1 && progress.frames > 0, "{progress:?}");
+    assert!(
+        progress.span == 1 && progress.played.is_nonzero(),
+        "{progress:?}"
+    );
     let mut said = Vec::new();
     until(&mut renderer, &mut said, |said| ended(said, 1).is_some());
     let (frames, end) = ended(&said, 1).unwrap();
     assert!(
-        frames >= progress.frames && end != End::Replaced,
+        frames >= progress.played.count() && end != End::Replaced,
         "{said:?}"
     );
 }
@@ -457,7 +460,7 @@ fn a_file_is_played_only_while_it_is_the_one_the_library_read_and_a_seek_reads_t
         .and_then(|mut file| std::io::Write::write_all(&mut file, b"more"))
         .unwrap();
     assert_eq!(renderer.seek(4, 400, 5).unwrap_err().reason, "file_changed");
-    assert!(renderer.progress().frames > 0);
+    assert!(renderer.progress().played.is_nonzero());
 }
 
 /// The tones of every fixture are mono at 16 kHz.
@@ -1127,8 +1130,8 @@ fn the_volume_scales_what_is_handed_to_the_output_from_the_first_frame() {
 #[test]
 fn on_demand_keeps_its_volume_curve_when_opened_and_reopened() {
     let track = fixture("a.flac");
-    let mut renderer =
-        super::OnDemand::new(Output::Null { speed: 50 }).with_volume_curve(super::VolumeCurve::Log);
+    let mut renderer = super::LocalAudioBackend::new(Output::Null { speed: 50 })
+        .with_volume_curve(super::VolumeCurve::Log);
     renderer
         .load(&track, facts(&track), &NO_META, 0, 1)
         .unwrap();
@@ -1287,7 +1290,7 @@ fn a_ten_ms_track_resampled_takes_a_next_track_before_it_plays() {
         unstarted(&renderer),
         "a track loaded paused is not yet decoded"
     );
-    assert_eq!(renderer.progress().frames, 0);
+    assert_eq!(renderer.progress().played.count(), 0);
     let next = fixture("g2.flac");
     assert!(
         renderer
@@ -1514,13 +1517,14 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
             for event in said.get(seen..).unwrap_or_default().to_vec() {
                 let Event::Ended {
                     span: ended,
-                    frames,
+                    played,
                     end,
                     ..
                 } = event
                 else {
                     continue;
                 };
+                let frames = played.count();
                 assert!(!matches!(end, End::Failed(_)), "seed {seed}: {end:?}");
                 if ended != current || end == End::Replaced {
                     continue;
@@ -1931,9 +1935,9 @@ fn an_output_that_goes_away_mid_track_saves_where_it_was_heard_and_play_goes_on_
     };
     let (opened, _, hold) = AudioRenderer::held(spec, 2, 24_000).unwrap();
     let device = Arc::clone(&opened.shared);
-    let renderer = super::OnDemand {
+    let renderer = super::LocalAudioBackend {
         opened: Some(opened),
-        ..super::OnDemand::new(output)
+        ..super::LocalAudioBackend::new(output)
     };
     let mut rig = Pipeline::new(&[2_000], Box::new(renderer));
     rig.play();
@@ -1977,15 +1981,15 @@ fn on_demand_held(
     at_ms: u64,
     stall_after: Duration,
 ) -> (
-    super::OnDemand,
+    super::LocalAudioBackend,
     super::null::Tap,
     std::sync::Arc<super::null::Hold>,
 ) {
     let (mut held, tap, hold) = AudioRenderer::held(AS_IS, 1, at_ms * 16).unwrap();
     held.stall_after = stall_after;
-    let renderer = super::OnDemand {
+    let renderer = super::LocalAudioBackend {
         opened: Some(held),
-        ..super::OnDemand::new(Output::Null { speed: 4 })
+        ..super::LocalAudioBackend::new(Output::Null { speed: 4 })
     };
     (renderer, tap, hold)
 }
@@ -2153,9 +2157,9 @@ fn an_output_closed_while_paused_is_let_go_and_play_carries_the_listen_on_throug
     // counted across two rates.
     let (opened, _tap, hold) = AudioRenderer::held(AS_IS, 4, 8_000).unwrap();
     let device = Arc::clone(&opened.shared);
-    let renderer = super::OnDemand {
+    let renderer = super::LocalAudioBackend {
         opened: Some(opened),
-        ..super::OnDemand::new(Output::Null { speed: 4 })
+        ..super::LocalAudioBackend::new(Output::Null { speed: 4 })
     };
     let mut rig = Pipeline::closing_after(&[2_000], Box::new(renderer), 0);
     rig.play();
@@ -2212,7 +2216,7 @@ fn an_output_told_to_play_is_stale_only_if_it_has_not_asked_once_since() {
     playing.load(&track, facts(&track), &NO_META, 0, 1).unwrap();
     playing.play();
     eventually("a quarter of a second played", || {
-        playing.progress().frames >= 4_000
+        playing.progress().played.count() >= 4_000
     });
     assert!(!playing.stale());
     // Held, it asks for nothing more: played again, it is stale once it
@@ -2242,9 +2246,9 @@ fn a_stale_output_with_nothing_loaded_is_let_go_and_a_load_opens_a_fresh_one() {
     let (mut held, _, _hold) = AudioRenderer::held(AS_IS, 1, 0).unwrap();
     held.stale_after = Duration::from_millis(100);
     let device = Arc::clone(&held.shared);
-    let mut renderer = super::OnDemand {
+    let mut renderer = super::LocalAudioBackend {
         opened: Some(held),
-        ..super::OnDemand::new(Output::Null { speed: 4 })
+        ..super::LocalAudioBackend::new(Output::Null { speed: 4 })
     };
     eventually("the output going stale", || renderer.stale());
     let track = fixture("g1.flac");
@@ -2253,7 +2257,7 @@ fn a_stale_output_with_nothing_loaded_is_let_go_and_a_load_opens_a_fresh_one() {
         .unwrap();
     assert_eq!(Arc::strong_count(&device), 1);
     renderer.play();
-    eventually("a frame played", || renderer.progress().frames > 0);
+    eventually("a frame played", || renderer.progress().played.is_nonzero());
 }
 
 #[test]
@@ -2632,4 +2636,38 @@ fn a_track_still_arriving_is_joined_to_the_one_before_it() {
     let begins = heard.iter().position(|sample| *sample != 0.0).unwrap()
         - first.iter().position(|sample| *sample != 0.0).unwrap();
     assert!(heard[begins..begins + first.len()] == first);
+}
+
+#[test]
+fn stepped_null_output_handles_paused_control_commands_without_advancing_frames() {
+    let (mut backend, driver) = super::LocalAudioBackend::stepped(16_000, 1);
+    let path = fixture("a.flac");
+    backend.load(&path, facts(&path), &NO_META, 0, 1).unwrap();
+    assert_eq!(backend.progress().span, 1);
+    assert_eq!(
+        backend.progress().played,
+        crate::playback::Played::Frames {
+            count: 0,
+            rate_hz: 16_000,
+        }
+    );
+
+    // Control commands while paused complete immediately without stepping audio.
+    backend.set_output_volume(0.4, false, crate::playback::VolumeAsked::BOTH);
+    backend.pause();
+    backend.seek(1, 100, 2).unwrap();
+    assert_eq!(backend.progress().span, 2);
+    assert_eq!(
+        backend.progress().played,
+        crate::playback::Played::Frames {
+            count: 0,
+            rate_hz: 16_000,
+        }
+    );
+
+    // Unload and drop complete immediately without stepping audio.
+    backend.unload();
+    assert_eq!(backend.progress().span, 0);
+    let mut buf = [0.0_f32; 64];
+    assert_eq!(driver.render_into(&mut buf), 0);
 }

@@ -7,7 +7,7 @@ use super::{
 };
 use ritornel_contract::{OutputMode, OutputProblemReason};
 use ritornel_engine::playback::{
-    End, Event, FileFacts, Format, Progress, RenderError, Renderer, TrackMeta, VolumeAsked,
+    End, Event, FileFacts, Format, Played, Progress, RenderError, Renderer, TrackMeta, VolumeAsked,
 };
 use std::{
     fmt,
@@ -224,7 +224,7 @@ impl UpnpRenderer {
             meta: meta.clone(),
             began: false,
             priming: !next,
-            frames: 0,
+            heard_ms: 0,
             sampled: None,
         };
         let action = track.set_uri(next);
@@ -286,7 +286,7 @@ fn control_error(error: upnp::Error) -> RenderError {
 
 impl Renderer for UpnpRenderer {
     fn rate(&self) -> u32 {
-        1000
+        0
     }
     fn name(&self) -> String {
         self.devices.borrow().get(&self.id).map_or_else(
@@ -416,7 +416,7 @@ impl Renderer for UpnpRenderer {
         track.span = span;
         track.start = ms;
         track.position = ms;
-        track.frames = 0;
+        track.heard_ms = 0;
         track.sampled = None;
         let seek_now = !restarting && (track.began || seek_in_flight);
         track.began = false;

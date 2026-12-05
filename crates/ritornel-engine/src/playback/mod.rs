@@ -25,8 +25,11 @@ pub(crate) mod store;
 pub(crate) mod tests;
 
 pub use arriving::Arriving;
+#[cfg(any(test, feature = "test-support"))]
+pub use audio::StepDriver;
 pub use audio::{
-    AudioDiagnostic, AudioRenderer, CallbackGlitches, OnDemand, Output, Readied, VolumeCurve, ready,
+    AudioDiagnostic, AudioRenderer, CallbackGlitches, LocalAudioBackend, Output, Readied,
+    VolumeCurve, ready,
 };
 pub use catalog::{Catalog, Copy, TrackDisplay};
 pub use move_store::PendingMove;
@@ -41,8 +44,8 @@ pub use player::{
 };
 pub use queue::Repeat;
 pub use renderer::{
-    End, Event, FileFacts, Format, OutputFault, OutputRuntime, PendingAudioGlitches, Progress,
-    RenderError, Renderer, TrackMeta, VolumeAsked,
+    End, Event, FileFacts, Format, OutputFault, OutputRuntime, PendingAudioGlitches, Played,
+    Progress, RenderError, Renderer, TrackMeta, VolumeAsked,
 };
 /// Why a track was queued, which every listen of it records.
 pub use ritornel_domain::history::ContextKind;

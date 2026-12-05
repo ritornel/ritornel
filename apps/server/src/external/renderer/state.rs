@@ -18,7 +18,7 @@ pub(super) struct Track {
     /// True after a fresh load, seek or relocation until the device's clock
     /// advances; false across a gapless join so the playhead keeps gliding.
     pub(super) priming: bool,
-    pub(super) frames: u64,
+    pub(super) heard_ms: u64,
     pub(super) sampled: Option<Instant>,
 }
 
@@ -58,7 +58,7 @@ impl Track {
     pub(super) fn end(&self, at: u64, end: End) -> Event {
         Event::Ended {
             span: self.span,
-            frames: self.frames,
+            played: Played::Millis(self.heard_ms),
             at,
             end,
         }
@@ -77,7 +77,7 @@ impl Track {
         if remaining > self.elapsed_ms(now).saturating_add(CLOCK_SLACK_MS) {
             return false;
         }
-        self.frames = self.frames.saturating_add(remaining);
+        self.heard_ms = self.heard_ms.saturating_add(remaining);
         self.position = end;
         true
     }
@@ -105,7 +105,7 @@ impl Track {
         let jumped = self.position.saturating_sub(position) > CLOCK_SLACK_MS
             || advance > available.saturating_add(CLOCK_SLACK_MS);
         let heard = advance.min(available);
-        self.frames = self.frames.saturating_add(heard);
+        self.heard_ms = self.heard_ms.saturating_add(heard);
         if heard > 0 || jumped {
             self.priming = false;
         }
@@ -113,7 +113,7 @@ impl Track {
             self.position = position;
             Some(Event::RemoteSeek {
                 span: self.span,
-                frames: self.frames,
+                played: Played::Millis(self.heard_ms),
                 position_ms: position,
             })
         } else {
@@ -215,22 +215,22 @@ impl State {
         u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
     pub(super) fn progress(&self) -> Progress {
-        let (span, frames, waiting) = match (&self.current, &self.failed_end) {
+        let (span, played, waiting) = match (&self.current, &self.failed_end) {
             (Some(track), _) => (
                 track.span,
-                track.frames,
+                Played::Millis(track.heard_ms),
                 !track.began
                     || !self.playing
                     || self.restart_at.is_some()
                     || self.settling.is_some()
                     || track.priming,
             ),
-            (_, Some(Event::Ended { span, frames, .. })) => (*span, *frames, false),
-            _ => (0, 0, false),
+            (_, Some(Event::Ended { span, played, .. })) => (*span, *played, false),
+            _ => (0, Played::default(), false),
         };
         Progress {
             span,
-            frames,
+            played,
             waiting,
             starved: false,
             lost: self

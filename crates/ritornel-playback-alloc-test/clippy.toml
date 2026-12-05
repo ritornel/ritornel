@@ -1,0 +1,18 @@
+# Canonical Clippy ban template for Ritornel crates (protected by .github/CODEOWNERS).
+#
+# Clippy does not merge crate-level clippy.toml files with a workspace-root file,
+# so `scripts/check-clippy-config.py` verifies every strict crate carries every
+# root ban listed here plus any layer-specific bans for that crate.
+
+disallowed-methods = [
+    { path = "tokio::runtime::Runtime::new", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },
+    { path = "tokio::runtime::Builder::new_multi_thread", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },
+    { path = "tokio::runtime::Builder::new_current_thread", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "use bounded channels so slow consumers apply backpressure" },
+    { path = "std::sync::mpsc::channel", reason = "use bounded sync_channel or bounded async channels" },
+    { path = "tokio::task::spawn_blocking", reason = "route blocking work through the dedicated store or worker pool" },
+    { path = "tokio::spawn", reason = "route background tasks through a tracked TaskTracker or worker pool" },
+    { path = "std::thread::spawn", reason = "route background threads through tracked worker pools" },
+    { path = "std::sync::PoisonError::into_inner", reason = "do not silently recover poisoned mutex state" },
+    { path = "std::sync::Arc::try_unwrap", reason = "do not rely on exclusive Arc teardown; use explicit ownership" },
+]

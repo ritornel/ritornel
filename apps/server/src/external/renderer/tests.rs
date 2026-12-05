@@ -117,7 +117,7 @@ async fn startup_eof_is_ignored_and_initial_seek_samples_settle() {
     assert!(r.live(&r.uri()));
     r.poll(800).await;
     assert!(r.output.drain().is_empty());
-    assert_eq!(r.output.progress().frames, 0);
+    assert_eq!(r.output.progress().played, Played::Millis(0));
     r.playing().await;
     assert_eq!(r.calls("Seek", "Target"), ["00:00:20"]);
     assert!(matches!(
@@ -126,10 +126,10 @@ async fn startup_eof_is_ignored_and_initial_seek_samples_settle() {
     ));
     r.mock.set("RelTime", "00:01:00");
     r.poll(1000).await;
-    assert_eq!(r.output.progress().frames, 0);
+    assert_eq!(r.output.progress().played, Played::Millis(0));
     r.mock.set("RelTime", "00:00:22");
     r.poll(1000).await;
-    assert_eq!(r.output.progress().frames, 2000);
+    assert_eq!(r.output.progress().played, Played::Millis(2000));
     let next = r.queue().await;
     r.output.seek(1, 10000, 3).unwrap();
     assert!(!r.live(&next));
@@ -142,10 +142,10 @@ async fn startup_eof_is_ignored_and_initial_seek_samples_settle() {
     // The ordinary seek's settling window starts with its control response.
     r.clock = Instant::now();
     r.poll(500).await;
-    assert_eq!(r.output.progress().frames, 0);
+    assert_eq!(r.output.progress().played, Played::Millis(0));
     r.mock.set("RelTime", "00:00:12");
     r.poll(1500).await;
-    assert_eq!(r.output.progress().frames, 2000);
+    assert_eq!(r.output.progress().played, Played::Millis(2000));
     let metadata = r
         .calls("SetAVTransportURI", "CurrentURIMetaData")
         .pop()
@@ -209,7 +209,7 @@ async fn queued_uri_is_live_for_prefetch_and_changes_spans_before_its_clock_rese
         [
             Event::Ended {
                 span: 1,
-                frames: 60000,
+                played: Played::Millis(60000),
                 end: End::Joined { next: 2 },
                 ..
             },
@@ -218,10 +218,10 @@ async fn queued_uri_is_live_for_prefetch_and_changes_spans_before_its_clock_rese
     ));
     assert!(!r.live(&first));
     assert!(r.live(&next));
-    assert_eq!(r.output.progress().frames, 0);
+    assert_eq!(r.output.progress().played, Played::Millis(0));
     r.mock.set("RelTime", "00:00:01");
     r.poll(1000).await;
-    assert_eq!(r.output.progress().frames, 1000);
+    assert_eq!(r.output.progress().played, Played::Millis(1000));
     // Some devices reset RelTime on Stop. The last playing sample still proves EOF.
     r.mock.set("RelTime", "00:00:59");
     r.poll(59000).await;
@@ -232,7 +232,7 @@ async fn queued_uri_is_live_for_prefetch_and_changes_spans_before_its_clock_rese
         r.output.drain().as_slice(),
         [Event::Ended {
             span: 2,
-            frames: 60000,
+            played: Played::Millis(60000),
             end: End::Drained,
             ..
         }]
@@ -265,7 +265,7 @@ async fn takeover_releases_both_tracks_without_stopping_the_new_source() {
         assert_eq!(fault.source.as_deref(), source);
         assert!(!r.live(&first));
         assert!(!r.live(&next));
-        assert_eq!(r.output.progress().frames, 3000);
+        assert_eq!(r.output.progress().played, Played::Millis(3000));
         assert!(matches!(
             r.output.drain().as_slice(),
             [Event::Ended { span: 2, .. }]
@@ -275,7 +275,7 @@ async fn takeover_releases_both_tracks_without_stopping_the_new_source() {
             r.output.drain().as_slice(),
             [Event::Ended {
                 span: 1,
-                frames: 3000,
+                played: Played::Millis(3000),
                 ..
             }]
         ));
@@ -503,13 +503,13 @@ async fn prepared_track_is_advertised_after_playing_and_a_missed_join_drains() {
         [
             Event::Ended {
                 span: 1,
-                frames: 60000,
+                played: Played::Millis(60000),
                 end: End::Drained,
                 ..
             },
             Event::Ended {
                 span: 2,
-                frames: 0,
+                played: Played::Millis(0),
                 end: End::Replaced,
                 ..
             }
@@ -608,7 +608,7 @@ async fn nonfatal_control_faults_reconcile_and_a_failed_clear_cannot_abort_a_see
         e,
         Event::Ended {
             span: 2,
-            frames: 0,
+            played: Played::Millis(0),
             end: End::Replaced,
             ..
         }
@@ -687,7 +687,7 @@ async fn a_remote_skip_never_credits_the_unheard_tail_and_carry_expires() {
         [
             Event::Ended {
                 span: 1,
-                frames: 5000,
+                played: Played::Millis(5000),
                 end: End::Skipped { next: 2 },
                 ..
             },
@@ -696,9 +696,9 @@ async fn a_remote_skip_never_credits_the_unheard_tail_and_carry_expires() {
     ));
     r.mock.set("RelTime", "00:00:06");
     r.poll(2000).await;
-    assert_eq!(r.output.progress().frames, 0);
+    assert_eq!(r.output.progress().played, Played::Millis(0));
     r.poll(4000).await;
-    assert_eq!(r.output.progress().frames, 6000);
+    assert_eq!(r.output.progress().played, Played::Millis(6000));
 }
 
 #[tokio::test]
@@ -709,12 +709,12 @@ async fn remote_seeks_move_the_cursor_without_counting_unheard_audio() {
     r.output.drain();
     r.mock.set("RelTime", "00:00:59");
     r.poll(1000).await;
-    assert_eq!(r.output.progress().frames, 1000);
+    assert_eq!(r.output.progress().played, Played::Millis(1000));
     assert_eq!(
         r.output.drain(),
         [Event::RemoteSeek {
             span: 1,
-            frames: 1000,
+            played: Played::Millis(1000),
             position_ms: 59000
         }]
     );
@@ -724,13 +724,13 @@ async fn remote_seeks_move_the_cursor_without_counting_unheard_audio() {
         r.output.drain(),
         [Event::RemoteSeek {
             span: 1,
-            frames: 1000,
+            played: Played::Millis(1000),
             position_ms: 5000
         }]
     );
     r.mock.set("RelTime", "00:00:06");
     r.poll(1000).await;
-    assert_eq!(r.output.progress().frames, 2000);
+    assert_eq!(r.output.progress().played, Played::Millis(2000));
     r.mock.set("CurrentTransportState", "STOPPED");
     r.poll(0).await;
     assert_eq!(
@@ -774,7 +774,7 @@ async fn each_unheard_prepared_span_ends_once() {
                     e,
                     Event::Ended {
                         span: 2,
-                        frames: 0,
+                        played: Played::Millis(0),
                         end: End::Replaced,
                         ..
                     }
@@ -900,7 +900,7 @@ async fn a_device_address_change_reissues_both_grants_and_resumes_the_same_span(
     assert_ne!(next, second);
     assert!(r.live(&next));
     assert_eq!(r.calls("Seek", "Target"), ["00:00:05"]);
-    assert_eq!(r.output.progress().frames, 5000);
+    assert_eq!(r.output.progress().played, Played::Millis(5000));
     assert!(r.output.drain().is_empty());
 }
 
@@ -931,7 +931,7 @@ async fn the_first_second_after_a_hub_resume_is_heard_without_a_seek() {
     r.mock.set("CurrentTransportState", "PLAYING");
     r.mock.set("RelTime", "00:00:01");
     r.poll(1000).await;
-    assert_eq!(r.output.progress().frames, 1000);
+    assert_eq!(r.output.progress().played, Played::Millis(1000));
     assert!(r.output.drain().is_empty());
 }
 
@@ -948,10 +948,10 @@ async fn fractional_initial_and_explicit_seeks_accept_the_rounded_device_clock()
         assert_eq!(r.calls("Seek", "Target"), ["00:00:20"]);
         r.mock.set("RelTime", "00:00:20");
         r.poll(2000).await;
-        assert_eq!(r.output.progress().frames, 0);
+        assert_eq!(r.output.progress().played, Played::Millis(0));
         r.mock.set("RelTime", "00:00:21");
         r.poll(1000).await;
-        assert_eq!(r.output.progress().frames, 300);
+        assert_eq!(r.output.progress().played, Played::Millis(300));
         assert!(
             !r.output
                 .drain()
@@ -974,9 +974,9 @@ async fn a_natural_join_can_cross_a_poll_gap_or_a_rounded_catalogue_duration() {
         r.mock.set("TrackURI", &next);
         r.poll(60000u64.saturating_sub(elapsed)).await;
         assert!(matches!(r.output.drain().as_slice(), [
-            Event::Ended { span: 1, frames, end: End::Joined {next: 2}, .. },
+            Event::Ended { span: 1, played, end: End::Joined {next: 2}, .. },
             Event::Began {span: 2, ..}
-        ] if *frames == expected));
+        ] if *played == Played::Millis(expected)));
     }
 }
 
@@ -1017,13 +1017,13 @@ async fn a_rejected_seek_follows_the_device_position_and_keeps_the_grant() {
             e,
             Event::RemoteSeek {
                 position_ms: 1000,
-                frames: 0,
+                played: Played::Millis(0),
                 ..
             }
         )));
         r.mock.set("RelTime", "00:00:02");
         r.poll(1000).await;
-        assert_eq!(r.output.progress().frames, 1000);
+        assert_eq!(r.output.progress().played, Played::Millis(1000));
     }
 }
 
@@ -1059,7 +1059,7 @@ async fn sticky_spotify_active_does_not_block_dlna_or_mask_airplay() {
     r.mock.set("RelTime", "00:00:01");
     r.poll(1000).await;
     assert!(r.output.lost().is_none());
-    assert_eq!(r.output.progress().frames, 1000);
+    assert_eq!(r.output.progress().played, Played::Millis(1000));
 
     // When AirPlay actually takes over while SpotifyActive is still set,
     // PlayMedium wins and reports AirPlay rather than Spotify.
@@ -1101,15 +1101,15 @@ async fn progress_waits_through_startup_priming_and_slow_seek_and_handles_jitter
     r.poll(1000).await;
     let p = r.output.progress();
     assert!(!p.waiting);
-    assert_eq!(p.frames, 1000);
+    assert_eq!(p.played, Played::Millis(1000));
 
     // Whole-second boundary jitter (same RelTime across 1 s, then +2 s on the
     // next poll) credits both seconds without falling behind.
     r.poll(1000).await;
-    assert_eq!(r.output.progress().frames, 1000);
+    assert_eq!(r.output.progress().played, Played::Millis(1000));
     r.mock.set("RelTime", "00:00:03");
     r.poll(1000).await;
-    assert_eq!(r.output.progress().frames, 3000);
+    assert_eq!(r.output.progress().played, Played::Millis(3000));
 
     // A slow seek holds waiting and tolerates stale RelTime up to 3 s,
     // settling early as soon as RelTime reaches the target.
@@ -1129,7 +1129,7 @@ async fn progress_waits_through_startup_priming_and_slow_seek_and_handles_jitter
     r.mock.set("RelTime", "00:00:31");
     r.poll(500).await;
     assert!(!r.output.progress().waiting);
-    assert_eq!(r.output.progress().frames, 1000);
+    assert_eq!(r.output.progress().played, Played::Millis(1000));
 
     // A backward seek with RelTime frozen at the old position does not settle early.
     r.mock.set("RelTime", "00:00:40");

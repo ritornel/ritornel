@@ -568,7 +568,7 @@ fn remote_seeks_move_the_playhead_and_preserve_only_the_heard_ranges() {
         let progress = device.fake.renderer().progress();
         device.fake.remote(Event::RemoteSeek {
             span: progress.span,
-            frames: progress.frames,
+            played: progress.played,
             position_ms,
         });
         device.tick(&rig);

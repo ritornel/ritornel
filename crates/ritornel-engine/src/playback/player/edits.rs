@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use ritornel_domain::history::{ContextKind, EndReason, StartReason};
 
-use super::{Done, Player, PlayerEvent, Request, Status, Summary, no_library};
+use super::{Done, Phase, Player, PlayerEvent, Request, Summary, no_library};
 use crate::id::new_ids;
 use crate::playback::catalog::Catalog;
 use crate::playback::queue::{Queue, QueueWrite, Random, Repeat, Where};
@@ -234,7 +234,7 @@ impl Player {
         match self.queue.first() {
             Some(first) => self.go_to(first, reason, server, library, events),
             None => {
-                self.status = Status::Stopped;
+                self.phase = Phase::Stopped;
                 Ok(())
             }
         }
@@ -556,12 +556,12 @@ impl Player {
             self.resume_listen = None;
             self.start_reason = StartReason::UserPick;
             match (self.current, library) {
-                (Some(_), Some(library)) if self.status.wants_sound() => {
+                (Some(_), Some(library)) if self.status().wants_sound() => {
                     self.start(server, library, &mut events)?;
                 }
                 (Some(_), library) => self.display = self.read_display(library),
                 (None, _) => {
-                    self.status = Status::Stopped;
+                    self.phase = Phase::Stopped;
                     self.display = None;
                 }
             }
@@ -685,7 +685,7 @@ impl Player {
             Ok(answer) => answer,
             Err(done) => return Ok(done),
         };
-        self.status = Status::Stopped;
+        self.phase = Phase::Stopped;
         self.position_ms = 0;
         self.resume_listen = None;
         self.display = None;

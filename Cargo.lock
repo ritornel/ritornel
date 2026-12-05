@@ -2556,6 +2556,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-playback-alloc-test"
+version = "0.1.0"
+dependencies = [
+ "ritornel-engine",
+]
+
+[[package]]
 name = "ritornel-server"
 version = "0.1.0"
 dependencies = [

@@ -119,7 +119,7 @@ impl Player {
     }
 
     fn still_taken(&self, s: &HandoffSnapshot) -> bool {
-        self.status == Status::Paused
+        self.status() == Status::Paused
             && !self.went_on
             && u64::try_from(self.queue_revision).ok() == Some(s.queue_revision)
             && self.entry().is_some_and(|e| e.entry_id == s.entry_id)
@@ -132,8 +132,8 @@ impl Player {
         server: &ServerStore,
         events: &mut Vec<PlayerEvent>,
     ) -> Result<HandoffResult, Error> {
-        if self.ran_out.is_some()
-            || self.status == Status::Stopped
+        if self.phase.active().is_some_and(|a| a.ran_out.is_some())
+            || self.status() == Status::Stopped
             || self.entry().is_none_or(|e| e.entry_id != m.entry_id)
         {
             return Err(Error::Invalid(
@@ -171,7 +171,7 @@ impl Player {
             entries,
             entry_id: m.entry_id,
             position_ms: self.position().unsigned_abs(),
-            playing: self.status != Status::Paused,
+            playing: self.status() != Status::Paused,
             shuffle: self.queue.shuffled(),
             repeat: match self.repeat {
                 Repeat::Off => WireRepeat::Off,
@@ -288,17 +288,21 @@ impl Player {
         self.resume_listen = s.listen;
         self.position_ms = position;
         self.display = None;
-        self.fetching = None;
         self.fetched.clear();
         self.start_reason = StartReason::Resume;
         self.failures_in_a_row = 0;
-        self.paused_buffering = !s.playing;
-        self.status = if s.playing {
-            Status::Buffering
+        self.phase = if s.playing {
+            Phase::Buffering {
+                fetching: None,
+                unfetched: None,
+                start_handoff: true,
+            }
         } else {
-            Status::Paused
+            Phase::Paused(PausedTrack::Buffering {
+                fetching: None,
+                start_handoff: true,
+            })
         };
-        self.start_handoff = true;
         events.push(PlayerEvent::Queue(self.queue_revision));
         self.changed(events);
         Ok(())

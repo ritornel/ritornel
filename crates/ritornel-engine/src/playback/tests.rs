@@ -1672,25 +1672,26 @@ fn whether_the_heard_ranges_are_approximate_is_a_fact_kept_through_staging_and_d
         rig.play(0);
         rig.pass(1_000);
         let started = rig.staged()[0].started.clone();
-        let mut listen = Listen::new(started.clone(), super::renderer::fake::RATE);
+        let mut listen = Listen::new(started.clone());
+        let rate = super::renderer::fake::RATE;
         for at in 0..ranges {
             listen.seek(at * 30);
-            listen.heard(10);
+            listen.heard(super::Played::frames(10, rate));
         }
         if heard_whole {
             listen.seek(0);
-            listen.heard(200_000);
+            listen.heard(super::Played::frames(200_000, rate));
         }
         let ended = Ended {
-            end_position_ms: listen.position_ms(0),
+            end_position_ms: listen.position_ms(super::Played::frames(0, rate)),
             end_reason: ritornel_domain::history::EndReason::Stopped,
             ended_at_ms: rig.clock.now_ms(),
             ended_mono_ms: Some(2_000_000),
         };
         let saved = Saved {
             started,
-            heard: listen.snapshot(0),
-            position_ms: listen.position_ms(0),
+            heard: listen.snapshot(super::Played::frames(0, rate)),
+            position_ms: listen.position_ms(super::Played::frames(0, rate)),
             ended: Some(ended),
         };
         rig.server
@@ -3460,19 +3461,15 @@ impl Rig {
     fn listens_hold(&self, ran: &Ran) {
         let (said, given) = self.fake.timeline();
         let staged = self.staged();
-        let heard: u64 = said
+        let heard: i64 = said
             .iter()
             .map(|event| match event {
-                super::Event::Ended { frames, .. } => *frames,
+                super::Event::Ended { played, .. } => played.to_ms(),
                 _ => 0,
             })
             .sum();
         let kept: i64 = staged.iter().map(|listen| listen.heard.ms_played).sum();
-        assert_eq!(
-            kept,
-            i64::try_from(heard).unwrap(),
-            "frames heard and kept differ"
-        );
+        assert_eq!(kept, heard, "frames heard and kept differ");
         let mono = |at: &u64| i64::try_from(at / 1_000_000).unwrap();
         let mut before = i64::MIN;
         for listen in &staged {
@@ -4981,7 +4978,9 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
     };
     let (mut player, _) = super::Player::restore(
         setup,
-        Box::new(super::OnDemand::new(super::Output::Null { speed: 1 })),
+        Box::new(super::LocalAudioBackend::new(super::Output::Null {
+            speed: 1,
+        })),
         &rig.server,
         Some(&rig.library),
     )
@@ -5282,4 +5281,364 @@ fn a_master_fetched_as_its_track_is_left_is_not_held_when_it_is_handed_over() {
     assert!(rig.hand_back_arriving(wanted, 60_000).upgrade().is_some());
     rig.resume();
     assert_eq!(rig.player.state().status, Status::Playing);
+}
+
+#[test]
+fn reopen_error_on_missing_file_leaves_player_paused_so_stop_closes_held_listen() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(5_000);
+    let held = rig.player.open_listen().unwrap();
+    rig.pause();
+    // Idle-close holds the listen open while dropping the renderer's file.
+    rig.wait(super::CLOSE_OUTPUT_AFTER_MS);
+    rig.tick();
+    assert_eq!(rig.player.open_listen(), Some(held));
+
+    // When reopening finds the file missing and no catalog is passed, resume
+    // fails with NoLibrary and must remain Paused (not Stopped) so stop()
+    // closes the held listen immediately.
+    rig.fake.broken(file(0), "missing");
+    let req = rig.request("playback.resume");
+    assert!(rig.player.resume(req, &rig.server, None).is_err());
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert_eq!(rig.player.open_listen(), Some(held));
+
+    rig.stop();
+    assert_eq!(rig.player.open_listen(), None);
+}
+
+#[test]
+fn transient_tick_error_keeps_loaded_handoff_retryable() {
+    use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
+
+    let mut src = Rig::new();
+    let mut dst = Rig::new();
+    src.play(0);
+    src.pass(2_000);
+    let entry_id = src.player.state().current.unwrap().entry_id;
+    let movement = PlaybackMoveParams {
+        from: src.player.player_id(),
+        to: dst.player.player_id(),
+        entry_id,
+        idempotency_key: id(0xd1),
+    };
+    let HandoffResult::Taken { snapshot } = src
+        .player
+        .handoff(
+            LinkHandoffParams::Take { movement },
+            &src.server,
+            &mut Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Taken");
+    };
+    dst.player
+        .handoff(
+            LinkHandoffParams::Load {
+                movement,
+                attempt: id(0xd2),
+                snapshot: Some(snapshot),
+            },
+            &dst.server,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(dst.player.status(), Status::Buffering);
+
+    // First tick without a catalog fails, but must retain start_handoff so the
+    // next tick with the catalog starts playing instead of stranding in Buffering.
+    assert!(dst.player.tick(&dst.server, None).is_err());
+    assert_eq!(dst.player.status(), Status::Buffering);
+    dst.tick();
+    assert_eq!(dst.player.status(), Status::Playing);
+}
+
+struct FailSecondTrack<'a> {
+    inner: &'a crate::LibraryStore,
+    fail_appearance: Id,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl super::Catalog for FailSecondTrack<'_> {
+    fn track(&self, appearance: Id) -> Result<Option<super::TrackDisplay>, crate::Error> {
+        if appearance == self.fail_appearance && self.fail.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::Error::Playback(
+                "transient lookahead error".to_owned(),
+            ));
+        }
+        self.inner.track(appearance)
+    }
+    fn tracks(&self, appearances: &[Id]) -> Result<Vec<Option<super::TrackDisplay>>, crate::Error> {
+        self.inner.tracks(appearances)
+    }
+    fn copies(&self, appearance: Id, server: Id) -> Result<Vec<super::Copy>, crate::Error> {
+        self.inner.copies(appearance, server)
+    }
+    fn first_listener(&self) -> Result<Option<Id>, crate::Error> {
+        self.inner.first_listener()
+    }
+    fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, crate::Error> {
+        self.inner.unknown_appearance(appearances)
+    }
+    fn said_again(&self, track: &mut super::TrackDisplay) -> Result<(), crate::Error> {
+        self.inner.said_again(track)
+    }
+    fn release_tracks(
+        &self,
+        release: Id,
+    ) -> Result<Option<Vec<super::TrackDisplay>>, crate::Error> {
+        self.inner.release_tracks(release)
+    }
+}
+
+#[test]
+fn prepare_next_error_during_start_still_plays_commits_and_prepares_on_next_tick() {
+    let mut rig = Rig::new();
+    let req = rig.request("playback.play");
+    let what = super::PlayTracks {
+        tracks: vec![rig.tracks[0], rig.tracks[1]],
+        start: Some(0),
+        context: (ContextKind::Manual, None),
+        actor: None,
+        shuffle: None,
+        known: true,
+    };
+    let done = {
+        let catalog = FailSecondTrack {
+            inner: &rig.library,
+            fail_appearance: rig.tracks[1],
+            fail: std::sync::atomic::AtomicBool::new(true),
+        };
+        rig.player
+            .play(req, what, &rig.server, Some(&catalog))
+            .expect("lookahead failure must not fail playback.play once track 0 started")
+    };
+    assert!(!done.replayed);
+    assert!(done.events.contains(&super::PlayerEvent::State));
+    assert_eq!(rig.player.status(), Status::Playing);
+    assert!(rig.fake.playing());
+    rig.pass(1_000);
+    assert!(rig.player.state().position_ms > 0);
+    rig.tick();
+    assert_eq!(rig.player.status(), Status::Playing);
+}
+
+#[test]
+fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
+    use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
+
+    let mut src = Rig::new();
+    let mut dst = Rig::new();
+    src.play(0);
+    src.pass(1_000);
+    let entry_id = src.player.state().current.unwrap().entry_id;
+    let movement = PlaybackMoveParams {
+        from: src.player.player_id(),
+        to: dst.player.player_id(),
+        entry_id,
+        idempotency_key: id(0xd3),
+    };
+    let HandoffResult::Taken { snapshot } = src
+        .player
+        .handoff(
+            LinkHandoffParams::Take { movement },
+            &src.server,
+            &mut Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Taken");
+    };
+    dst.player
+        .handoff(
+            LinkHandoffParams::Load {
+                movement,
+                attempt: id(0xd4),
+                snapshot: Some(snapshot),
+            },
+            &dst.server,
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+    // First destination tick loads track 0 and hits a transient lookahead error
+    // on track 1; track 0 must still begin playing and emit its state transition.
+    let events = {
+        let catalog = FailSecondTrack {
+            inner: &dst.library,
+            fail_appearance: dst.tracks[1],
+            fail: std::sync::atomic::AtomicBool::new(true),
+        };
+        dst.player
+            .tick(&dst.server, Some(&catalog))
+            .expect("lookahead failure must not suppress playing handoff start")
+    };
+    assert!(events.contains(&super::PlayerEvent::State));
+    assert_eq!(dst.player.status(), Status::Playing);
+    assert!(dst.fake.playing());
+    dst.pass(1_000);
+    assert!(dst.player.state().position_ms > 1_000);
+    dst.tick();
+    assert_eq!(dst.player.status(), Status::Playing);
+}
+
+#[test]
+fn fetched_starts_playing_and_stops_cleanly_when_lookahead_prepare_fails() {
+    struct ElsewhereFirst<'a> {
+        inner: &'a crate::LibraryStore,
+        track_a: Id,
+        track_b: Id,
+        fail_b: std::sync::atomic::AtomicBool,
+    }
+    impl super::Catalog for ElsewhereFirst<'_> {
+        fn track(&self, appearance: Id) -> Result<Option<super::TrackDisplay>, crate::Error> {
+            if appearance == self.track_b && self.fail_b.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::Error::Playback(
+                    "transient lookahead error".to_owned(),
+                ));
+            }
+            self.inner.track(appearance)
+        }
+        fn tracks(
+            &self,
+            appearances: &[Id],
+        ) -> Result<Vec<Option<super::TrackDisplay>>, crate::Error> {
+            self.inner.tracks(appearances)
+        }
+        fn copies(&self, appearance: Id, server: Id) -> Result<Vec<super::Copy>, crate::Error> {
+            if appearance == self.track_a {
+                return Ok(self
+                    .inner
+                    .copies(appearance, server)?
+                    .into_iter()
+                    .map(|c| {
+                        super::Copy::elsewhere(c.source_item, c.revision_no, c.asset, c.duration_ms)
+                    })
+                    .collect());
+            }
+            self.inner.copies(appearance, server)
+        }
+        fn first_listener(&self) -> Result<Option<Id>, crate::Error> {
+            self.inner.first_listener()
+        }
+        fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, crate::Error> {
+            self.inner.unknown_appearance(appearances)
+        }
+        fn said_again(&self, track: &mut super::TrackDisplay) -> Result<(), crate::Error> {
+            self.inner.said_again(track)
+        }
+        fn release_tracks(
+            &self,
+            release: Id,
+        ) -> Result<Option<Vec<super::TrackDisplay>>, crate::Error> {
+            self.inner.release_tracks(release)
+        }
+    }
+
+    let mut rig = Rig::new();
+    let local_copy = rig
+        .library
+        .copies(rig.tracks[0], rig.player.player_id())
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let req = rig.request("playback.play");
+    let what = super::PlayTracks {
+        tracks: vec![rig.tracks[0], rig.tracks[1]],
+        start: Some(0),
+        context: (ContextKind::Manual, None),
+        actor: None,
+        shuffle: None,
+        known: true,
+    };
+    let catalog = ElsewhereFirst {
+        inner: &rig.library,
+        track_a: rig.tracks[0],
+        track_b: rig.tracks[1],
+        fail_b: std::sync::atomic::AtomicBool::new(true),
+    };
+    rig.player
+        .play(req, what, &rig.server, Some(&catalog))
+        .unwrap();
+    assert_eq!(rig.player.status(), Status::Buffering);
+    let fetch = rig.player.wanted().expect("track A must be requested");
+
+    let events = rig
+        .player
+        .fetched(fetch, Ok(local_copy), &rig.server, Some(&catalog))
+        .expect("lookahead failure must not discard fetched playing track");
+    assert!(events.contains(&super::PlayerEvent::State));
+    assert_eq!(rig.player.status(), Status::Playing);
+    assert!(rig.fake.playing());
+
+    // Advance so a listen opens, then stop and verify both rendering and
+    // listen accounting stop cleanly.
+    rig.pass(1_000);
+    let stop_req = rig.request("playback.stop");
+    rig.player.stop(stop_req, &rig.server).unwrap();
+    assert_eq!(rig.player.status(), Status::Stopped);
+    assert!(!rig.fake.playing());
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+        "stopped"
+    );
+}
+
+#[test]
+fn pausing_loaded_handoff_before_first_tick_still_reads_track_display() {
+    use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
+
+    let mut src = Rig::new();
+    let mut dst = Rig::new();
+    src.play(0);
+    src.pass(1_000);
+    let entry_id = src.player.state().current.unwrap().entry_id;
+    let movement = PlaybackMoveParams {
+        from: src.player.player_id(),
+        to: dst.player.player_id(),
+        entry_id,
+        idempotency_key: id(0xd7),
+    };
+    let HandoffResult::Taken { snapshot } = src
+        .player
+        .handoff(
+            LinkHandoffParams::Take { movement },
+            &src.server,
+            &mut Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Taken");
+    };
+    dst.player
+        .handoff(
+            LinkHandoffParams::Load {
+                movement,
+                attempt: id(0xd8),
+                snapshot: Some(snapshot),
+            },
+            &dst.server,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(dst.player.status(), Status::Buffering);
+    assert!(dst.player.state().current.unwrap().track.is_none());
+
+    // Pausing before the first tick must preserve the pending handoff display
+    // lookup so the next tick populates the track metadata while staying Paused.
+    dst.pause();
+    assert_eq!(dst.player.status(), Status::Paused);
+    dst.tick();
+    assert_eq!(dst.player.status(), Status::Paused);
+    assert!(!dst.fake.playing());
+    assert!(
+        dst.player.state().current.unwrap().track.is_some(),
+        "paused handoff must still populate track display on its first tick"
+    );
 }
