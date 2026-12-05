@@ -2521,6 +2521,7 @@ version = "0.1.0"
 dependencies = [
  "ritornel-store",
  "rusqlite",
+ "serde_json",
  "tempfile",
 ]
 

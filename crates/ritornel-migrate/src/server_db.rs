@@ -8,11 +8,11 @@
 //! `transcode_entry`, and the `local_credential_session_id` setting into
 //! `session.is_local_owner`. A hub's sync skip choices and device ejections
 //! go to its `library.db`; the rest of what `v0.1` kept here, previews and
-//! receipts that are made again as they are needed, is dropped.
+//! pins that are made again as they are needed, is dropped.
 
 use std::path::Path;
 
-use ritornel_store::{SystemClock, migrate};
+use ritornel_store::{Id, SystemClock, migrate};
 use rusqlite::types::{FromSql, Value};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params_from_iter};
 
@@ -150,6 +150,15 @@ const COPIES: &[Copy] = &[
         select: "SELECT 'sync', root_pid, path, created_at_ms, updated_at_ms
                  FROM sync_root ORDER BY id",
     },
+    // Every receipt: `v0.2` keeps some for good, such as those of handoffs
+    // under way, and expires the rest itself when it starts.
+    Copy {
+        from: "command_receipt",
+        into: "command_receipt",
+        columns: "id, command_uuid, request_fingerprint, method, result_json, created_at_ms",
+        select: "SELECT id, command_id, request_fingerprint, method, result_json, created_at_ms
+                 FROM command_receipt ORDER BY id",
+    },
     Copy {
         from: "job",
         into: "job",
@@ -271,11 +280,6 @@ const COUNTED: &[(&str, Option<&str>, &str)] = &[
         "outbox",
         Some("observation_outbox"),
         "SELECT count(*) FROM outbox",
-    ),
-    (
-        "command_receipt",
-        None,
-        "SELECT count(*) FROM command_receipt",
     ),
     // A hint for a file that is cached again: the file has the true size.
     (
@@ -460,6 +464,28 @@ impl V01Server {
                 "this server.db does not have v0.1's tables, so it was changed after v0.1 \
                  made it",
             ));
+        }
+        // `v0.2` will not start with a handoff marker that names no command.
+        let mut statement = self.connection.prepare(
+            "SELECT key, value_json FROM server_setting
+             WHERE key GLOB 'handoff.load.*' ORDER BY key",
+        )?;
+        let markers = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Value>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (key, value) in markers {
+            let Value::Text(json) = value else {
+                return Err(unnamed(&key));
+            };
+            if serde_json::from_str::<String>(&json)
+                .ok()
+                .and_then(|id| id.parse::<Id>().ok())
+                .is_none()
+            {
+                return Err(unnamed(&key));
+            }
         }
         let unended: i64 = self.scalar(
             "SELECT count(*) FROM job WHERE state IN ('queued', 'running', 'cancelling')",
@@ -653,6 +679,13 @@ fn immutable(path: &str) -> String {
     }
     uri.push_str("?immutable=1");
     uri
+}
+
+fn unnamed(key: &str) -> Error {
+    refused(format!(
+        "the setting {key} names no command, and v0.2 does not start with it: the database is \
+         damaged"
+    ))
 }
 
 fn refused(why: impl Into<String>) -> Error {

@@ -172,8 +172,9 @@ fn satellite() -> (TempDir, PathBuf, Connection) {
     db.execute(
         "INSERT INTO command_receipt
            (command_id, request_fingerprint, method, result_json, created_at_ms)
-         VALUES (?1, x'00', 'queue.add', '{}', 1000)",
-        [uuid(30)],
+         VALUES (?1, x'00', 'link.handoff.load', '\"loaded\"', 1000),
+                (?2, x'00', 'queue.add', '{}', 1000)",
+        params![uuid(30), uuid(33)],
     )
     .unwrap();
     db.execute(
@@ -617,7 +618,6 @@ fn ledger_counts_dropped_rows() {
     let (_, ledger) = imported(dir.path(), &source);
     for (table, rows) in [
         ("schema_migration", 6),
-        ("command_receipt", 1),
         ("transcode_pin", 1),
         ("sync_plan", 1),
         ("sync_plan_action", 1),
@@ -809,6 +809,36 @@ fn imports_read_only_source() {
     let (_, imported) = import(out.path(), &source);
     read_only(0o700);
     imported.unwrap();
+}
+
+/// The receipt a handoff marker names outlives startup's sweep of old
+/// receipts, and the rest do not.
+#[test]
+fn keeps_handoff_receipt() {
+    let (dir, source, _db) = satellite();
+    let (destination, ledger) = imported(dir.path(), &source);
+    assert_eq!(ledger.rows("command_receipt", Some("command_receipt")), 2);
+    let store =
+        ServerStore::open(&destination, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+    store.prune_receipts().unwrap();
+    store.close().unwrap();
+    let db = Connection::open(&destination).unwrap();
+    let kept: Vec<([u8; 16], String)> =
+        all(&db, "SELECT command_uuid, method FROM command_receipt");
+    assert_eq!(kept, [(uuid(30), "link.handoff.load".to_owned())]);
+}
+
+#[test]
+fn refuses_unnamed_handoff() {
+    let (dir, source, db) = satellite();
+    db.execute(
+        "UPDATE server_setting SET value_json = 'null' WHERE key GLOB 'handoff.load.*'",
+        [],
+    )
+    .unwrap();
+    assert!(refusal(dir.path(), &source).starts_with(
+        "the setting handoff.load.01010101-0101-0101-0101-010101010101 names no command"
+    ));
 }
 
 #[test]
