@@ -1808,9 +1808,6 @@ fn server_row(connection: &Connection, server: Id) -> Result<Option<i64>, Error>
         .optional()?)
 }
 
-/// Stores one listen, in the transaction of `write`, and derives its play.
-/// `received_at_ms` is when the hub took it in, before it waited for the
-/// writer.
 /// Whether `stored`, a listen's record as this library holds it, is `record`,
 /// written as `payload`: the same listen sent again, though its fields be
 /// written in another order, as a library imported from an older one holds
@@ -1820,6 +1817,9 @@ fn same_listen(stored: &str, payload: &str, record: &ListenRecord) -> bool {
         || serde_json::from_str::<ListenRecord>(stored).is_ok_and(|stored| stored == *record)
 }
 
+/// Stores one listen, in the transaction of `write`, and derives its play.
+/// `received_at_ms` is when the hub took it in, before it waited for the
+/// writer.
 fn ingest(
     write: &Write<'_>,
     record: &ListenRecord,
@@ -2131,7 +2131,7 @@ impl crate::History<'_> {
     ) -> Result<IngestOutcome, Error> {
         match observations {
             Observations::Listen { record, stamps } => Ok(IngestOutcome::Listen(
-                self.ingest_listen_with(record, stamps, PlayRule::CURRENT, client, cancel)?,
+                self.ingest_listen_with(record, stamps, PlayRule::CURRENT, client, cancel, true)?,
             )),
             Observations::Imports {
                 account,
@@ -2228,7 +2228,20 @@ impl crate::History<'_> {
         stamps: SendStamps,
         rule: PlayRule,
     ) -> Result<Ingested, Error> {
-        self.ingest_listen_with(record, stamps, rule, None, None)
+        self.ingest_listen_with(record, stamps, rule, None, None, true)
+    }
+
+    /// As [`ingest_listen_by`](Self::ingest_listen_by), for a listen sent
+    /// again that raced past the read answering it.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    pub fn ingest_listen_unread(
+        &self,
+        record: &ListenRecord,
+        stamps: SendStamps,
+        rule: PlayRule,
+    ) -> Result<Ingested, Error> {
+        self.ingest_listen_with(record, stamps, rule, None, None, false)
     }
 
     /// The payload this library holds of the listen `record` is of.
@@ -2263,6 +2276,7 @@ impl crate::History<'_> {
         rule: PlayRule,
         client: Option<Client>,
         cancel: Option<crate::JobCancel>,
+        read_first: bool,
     ) -> Result<Ingested, Error> {
         if let Some(cancel) = &cancel {
             cancel.check()?;
@@ -2274,9 +2288,10 @@ impl crate::History<'_> {
         let payload = serde_json::to_string(record)?;
         // Sent again as it was: answered from a read, so that no library
         // revision is taken for nothing.
-        if self
-            .stored_payload(record)?
-            .is_some_and(|stored| same_listen(&stored, &payload, record))
+        if read_first
+            && self
+                .stored_payload(record)?
+                .is_some_and(|stored| same_listen(&stored, &payload, record))
         {
             return Ok(Ingested::Duplicate);
         }
@@ -2293,16 +2308,20 @@ impl crate::History<'_> {
                 let ingested = ingest(write, &record, stamps, received_at_ms, &payload, rule)?;
                 Ok(match ingested {
                     Ingested::Stored(_) => "stored",
-                    Ingested::Duplicate => "duplicate",
                     Ingested::Conflict => "conflict",
+                    // Sent again since the read: rolled back, as it was.
+                    Ingested::Duplicate => return Err(Error::Unchanged),
                 }
                 .to_owned())
             },
-        )?;
+        );
+        let written = match written {
+            Err(Error::Unchanged) => return Ok(Ingested::Duplicate),
+            written => written?,
+        };
         Ok(match written.result_json.as_str() {
             "stored" => Ingested::Stored(written.revision),
-            "conflict" => Ingested::Conflict,
-            _ => Ingested::Duplicate,
+            _ => Ingested::Conflict,
         })
     }
 
@@ -2331,6 +2350,20 @@ impl crate::History<'_> {
         receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
     ) -> Result<String, Error> {
         self.rebuild_history_with_rule(request, dry_run, rule, receipt)
+    }
+
+    /// As [`rebuild_history_by`](Self::rebuild_history_by), kept, running
+    /// `between` after each attempt's snapshot.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    pub fn rebuild_history_between(
+        &self,
+        request: WriteRequest,
+        rule: PlayRule,
+        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
+        between: impl Fn(&Self, usize) -> Result<(), Error>,
+    ) -> Result<String, Error> {
+        self.project_history(request, rule, receipt, between)
     }
 
     fn rebuild_history_with_rule(

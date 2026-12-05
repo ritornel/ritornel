@@ -756,27 +756,18 @@ pub(crate) fn catalog_changed(connection: &Connection, rev: i64) -> Result<bool,
 }
 
 /// Makes every row the History lists from what its links say, as a rebuild
-/// leaves them: a row nothing links to goes, and a name is spelled as its
-/// plays spell it most, as [`Linker::finish`] does for the rows it touched.
+/// leaves them: a row nothing links to goes, a name is spelled as its plays
+/// spell it most, as [`Linker::finish`] does for the rows it touched, and
+/// every name is found again by what the catalog holds now.
 pub(crate) fn mend(connection: &Connection, rev: i64) -> Result<(), Error> {
     // Albums first, whose going may leave their artist's name unlinked.
-    let mut library_gone = false;
-    for gone in [
+    connection.execute_batch(
         "DELETE FROM heard_album
-         WHERE NOT EXISTS (SELECT 1 FROM play_event_album WHERE heard_album_id = heard_album.id)
-         RETURNING release_group_id IS NOT NULL",
-        "DELETE FROM heard_artist
+         WHERE NOT EXISTS (SELECT 1 FROM play_event_album WHERE heard_album_id = heard_album.id);
+         DELETE FROM heard_artist
          WHERE NOT EXISTS (SELECT 1 FROM play_event_artist WHERE heard_artist_id = heard_artist.id)
-           AND NOT EXISTS (SELECT 1 FROM heard_album WHERE heard_artist_id = heard_artist.id)
-         RETURNING artist_id IS NOT NULL",
-    ] {
-        for library in connection
-            .prepare(gone)?
-            .query_map([], |row| row.get::<_, bool>(0))?
-        {
-            library_gone |= library?;
-        }
-    }
+           AND NOT EXISTS (SELECT 1 FROM heard_album WHERE heard_artist_id = heard_artist.id);",
+    )?;
     for (table, links, link) in [
         ("heard_artist", "play_event_artist", "heard_artist_id"),
         ("heard_album", "play_event_album", "heard_album_id"),
@@ -795,11 +786,7 @@ pub(crate) fn mend(connection: &Connection, rev: i64) -> Result<(), Error> {
             ))?
             .execute([rev])?;
     }
-    // A row of the library's that went can change what any name is.
-    if library_gone {
-        find_names(connection, rev, &mut Catalog::new(connection), None)?;
-    }
-    Ok(())
+    find_names(connection, rev, &mut Catalog::new(connection), None)
 }
 
 /// Finds every name again by what the catalog holds now: after a file is

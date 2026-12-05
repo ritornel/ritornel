@@ -107,7 +107,7 @@ fn pending(library: &LibraryStore) -> String {
 }
 
 /// Rebuilds by `rule` for `command`, running `between` after each
-/// attempt's batches, and says how many plays there were, are and changed.
+/// attempt's snapshot, and says how many plays there were, are and changed.
 fn rebuild(
     library: &LibraryStore,
     rule: PlayRule,
@@ -278,8 +278,13 @@ fn batch_leaves_plays_stored_since_its_snapshot() {
     scrobble(&library, PLAYS..PLAYS + 2);
     let written = History::new(&library)
         .write(request("test.batch"), move |write| {
-            let changes =
-                super::commit_batch(write, None, None, &snapshot.stored, &snapshot.plays)?;
+            let changes = super::commit_batch(
+                write,
+                None,
+                None,
+                (&snapshot.stored, snapshot.last_observation),
+                &snapshot.plays,
+            )?;
             Ok(changes.len().to_string())
         })
         .unwrap();

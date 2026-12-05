@@ -13,8 +13,9 @@
 //! stored, and derives every play from what that snapshot holds. Each batch
 //! then replaces, in a write of its own, the plays stored then whose IDs
 //! fall in its range with the derived ones that differ, and links each of
-//! them again, so that a link gone astray is mended too. A play stored since
-//! is left to the last write. The last write looks at the revision again:
+//! them again, so that a link gone astray is mended too. A play stored
+//! since, or one an observation stored since joined, is left to the last
+//! write. The last write looks at the revision again:
 //! when something besides new observations changed what plays derive from,
 //! the rebuild begins again from a new snapshot, and the last attempt
 //! derives every play inside that write instead. Otherwise it derives the
@@ -192,19 +193,44 @@ fn bounds(ids: BTreeSet<&Vec<u8>>) -> Vec<Option<Vec<u8>>> {
     bounds
 }
 
+/// The plays that hold an observation stored after `last`.
+const LIVE: &str = "WHERE pe.id IN (
+    SELECT play_event_id FROM play_event_observation WHERE observation_id > ?1)";
+
 /// Makes the stored plays whose IDs are above `after` and at most `upto`
 /// the `derived` ones of that range, writing only the plays that differ and
 /// linking every one again, and returns the plays it changed. A play stored
 /// since the snapshot, neither `known` then nor derived, is left to the last
-/// write.
+/// write, as is one holding an observation stored after `last`, the newest
+/// then, and a derived play any of whose observations such a play holds.
 fn commit_batch(
     write: &Write<'_>,
     after: Option<&[u8]>,
     upto: Option<&[u8]>,
-    known: &BTreeSet<Vec<u8>>,
+    (known, last): (&BTreeSet<Vec<u8>>, i64),
     derived: &BTreeMap<Vec<u8>, PlayRows>,
 ) -> Result<Vec<Change>, Error> {
     let connection = write.connection();
+    let (mut live, mut held) = (BTreeSet::new(), BTreeSet::new());
+    for row in connection
+        .prepare_cached(&format!(
+            "SELECT pe.public_id, o.observation_id FROM play_event pe
+             JOIN play_event_observation o ON o.play_event_id = pe.id {LIVE}"
+        ))?
+        .query_map([last], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?
+    {
+        let (id, observation) = row?;
+        live.insert(id);
+        held.insert(observation);
+    }
+    live.extend(
+        derived
+            .iter()
+            .filter(|(_, rows)| rows.observations.iter().any(|(at, ..)| held.contains(at)))
+            .map(|(id, _)| id.clone()),
+    );
     let (clause, bounds) = range(after, upto);
     let params: Vec<&dyn ToSql> = bounds.iter().map(|bound| bound as &dyn ToSql).collect();
     let before = derived_where(connection, clause, &params)?;
@@ -218,6 +244,7 @@ fn commit_batch(
     let mut kept = BTreeMap::new();
     for (play, id) in stored {
         match derived.get(id.as_slice()) {
+            _ if live.contains(&id) => {}
             Some(rows) if same(&stored_rows(connection, play)?, rows) => {
                 kept.insert(id, play);
             }
@@ -237,7 +264,7 @@ fn commit_batch(
             .prepare_cached("DELETE FROM play_event WHERE id = ?1")?
             .execute([play])?;
     }
-    for (id, rows) in derived {
+    for (id, rows) in derived.iter().filter(|(id, _)| !live.contains(*id)) {
         match kept.get(id) {
             Some(&event) => link_play(rows, event, &mut heard)?,
             None => insert_play(write, rows, &mut heard)?,
@@ -252,16 +279,15 @@ fn commit_batch(
 
 /// Finishes a rebuild from a snapshot at `(revision, last)`, the input
 /// revision and newest observation then, in its last write, and returns how
-/// many plays it changed, `counted` before. When something besides new
+/// many plays it changed, `changed` before. When something besides new
 /// observations changed what plays derive from since, it derives every play
-/// here if `so_far` holds the changes made before, and refuses as stale if
-/// not.
+/// here if this is the `last_attempt`, and refuses as stale if not.
 fn finish(
     write: &Write<'_>,
     (revision, last): (i64, i64),
     rule: PlayRule,
-    so_far: Option<Changed>,
-    counted: i64,
+    mut changed: Changed,
+    last_attempt: bool,
 ) -> Result<i64, Error> {
     write.mark_non_catalog();
     write.touch(InvalidationSet::STATS);
@@ -271,31 +297,33 @@ fn finish(
         [],
         |row| row.get(0),
     )?;
-    let changed = match so_far {
-        _ if now == revision => {
-            // What was stored since the snapshot, as its ingest did.
-            let since: BTreeSet<i64> = connection
-                .prepare(
-                    "SELECT id FROM history_observation
-                     WHERE id > ?1 AND kind <> 'correction'",
-                )?
-                .query_map([last], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            rederive_new(write, &since, rule)?;
-            counted
-        }
-        None => return Err(Error::PlanStale),
-        Some(mut changed) => {
-            let was = derived(connection)?;
-            derive_every_play_by(write, rule)?;
-            note(&mut changed, changes_between(was, derived(connection)?));
-            count(&changed)
-        }
-    };
+    if now == revision {
+        // What was stored since the snapshot, as its ingest did, and the
+        // plays holding it, which the batches left.
+        let since: BTreeSet<i64> = connection
+            .prepare(
+                "SELECT id FROM history_observation
+                 WHERE id > ?1 AND kind <> 'correction'",
+            )?
+            .query_map([last], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let was = derived_where(connection, LIVE, &[&last])?;
+        rederive_new(write, &since, rule)?;
+        note(
+            &mut changed,
+            changes_between(was, derived_where(connection, LIVE, &[&last])?),
+        );
+    } else if last_attempt {
+        let was = derived(connection)?;
+        derive_every_play_by(write, rule)?;
+        note(&mut changed, changes_between(was, derived(connection)?));
+    } else {
+        return Err(Error::PlanStale);
+    }
     // A row the History lists that no play's link mends.
     mend(connection, write.rev())?;
     mark(write, false)?;
-    Ok(changed)
+    Ok(count(&changed))
 }
 
 /// Marks or clears that a rebuild is under way.
@@ -311,7 +339,7 @@ impl crate::History<'_> {
     /// Derives every play again by `rule`, in batches, and finishes in a
     /// write made for `request`, whose result `receipt` makes. A command
     /// carried out before is answered from its receipt. `between` runs after
-    /// each attempt's batches, before its last write: a test changes there
+    /// each attempt's snapshot, before its batches: a test changes there
     /// what plays derive from.
     pub(crate) fn project_history(
         &self,
@@ -351,6 +379,7 @@ impl crate::History<'_> {
         let mut changed = Changed::new();
         for attempt in 1..=ATTEMPTS {
             let snapshot = self.read_snapshot(move |connection| snapshot(connection, rule))?;
+            between(self, attempt)?;
             before = before.or(Some(snapshot.stored.len() as i64));
             let (revision, last) = (snapshot.revision, snapshot.last_observation);
             let bounds = bounds(
@@ -388,8 +417,13 @@ impl crate::History<'_> {
                 let written = self.write(quiet, move |write| {
                     write.mark_non_catalog();
                     write.changes_nothing_shown();
-                    let changes =
-                        commit_batch(write, from.as_deref(), to.as_deref(), &known, &batch)?;
+                    let changes = commit_batch(
+                        write,
+                        from.as_deref(),
+                        to.as_deref(),
+                        (&known, last),
+                        &batch,
+                    )?;
                     if changes.is_empty() {
                         return Err(Error::Unchanged);
                     }
@@ -402,14 +436,10 @@ impl crate::History<'_> {
                 }
                 after = upto;
             }
-            between(self, attempt)?;
-            let counted = count(&changed);
-            // Only the last attempt needs every change, to count those it
-            // makes in its last write with them.
-            let so_far = (attempt == ATTEMPTS).then(|| std::mem::take(&mut changed));
+            let (so_far, last_attempt) = (changed.clone(), attempt == ATTEMPTS);
             let receipt = Arc::clone(&receipt);
             let finished = self.write(request, move |write| {
-                let changed = finish(write, (revision, last), rule, so_far, counted)?;
+                let changed = finish(write, (revision, last), rule, so_far, last_attempt)?;
                 let after: i64 =
                     write
                         .connection()
@@ -428,7 +458,7 @@ impl crate::History<'_> {
                 // the key does.
                 Err(Error::CommandMismatch { .. }) | Ok(Written { replayed: true, .. }) => {
                     self.write(quiet, move |write| {
-                        finish(write, (revision, last), rule, Some(Changed::new()), 0)?;
+                        finish(write, (revision, last), rule, Changed::new(), true)?;
                         Ok(String::new())
                     })?;
                     return Ok(finished?.result_json);

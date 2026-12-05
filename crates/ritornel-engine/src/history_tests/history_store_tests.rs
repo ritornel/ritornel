@@ -182,20 +182,32 @@ impl Library {
         }
     }
 
-    fn send(&self, record: &ListenRecord, rule: PlayRule) -> Ingested {
+    /// The stamps of `record` sent a minute after it ended, then.
+    fn stamps(&self, record: &ListenRecord) -> SendStamps {
         let sent_at = record.ended_at_ms + MINUTE;
         self.clock.set(sent_at);
+        SendStamps {
+            sent_at_ms: sent_at,
+            sent_mono_ms: record.started_mono_ms + (sent_at - record.started_at_ms),
+            sent_boot: BOOT,
+        }
+    }
+
+    fn send(&self, record: &ListenRecord, rule: PlayRule) -> Ingested {
+        let stamps = self.stamps(record);
         self.library
             .history()
-            .ingest_listen_by(
-                record,
-                SendStamps {
-                    sent_at_ms: sent_at,
-                    sent_mono_ms: record.started_mono_ms + (sent_at - record.started_at_ms),
-                    sent_boot: BOOT,
-                },
-                rule,
-            )
+            .ingest_listen_by(record, stamps, rule)
+            .unwrap()
+    }
+
+    /// As [`send`](Self::send), racing past the read that answers a listen
+    /// sent again.
+    fn send_unread(&self, record: &ListenRecord) -> Ingested {
+        let stamps = self.stamps(record);
+        self.library
+            .history()
+            .ingest_listen_unread(record, stamps, PlayRule::CURRENT)
             .unwrap()
     }
 
@@ -422,8 +434,10 @@ fn a_listen_sent_again_writes_once_and_one_with_another_payload_is_kept_as_a_con
         Ingested::Stored(_)
     ));
     let revision = at.library.meta().unwrap().revision;
-    // Stamped afresh, the same listen is the same listen.
+    // Stamped afresh, the same listen is the same listen, and one that raced
+    // past the read is rolled back.
     assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
+    assert_eq!(at.send_unread(&listen), Ingested::Duplicate);
     assert_eq!(at.library.meta().unwrap().revision, revision);
     let mut other = listen.clone();
     other.ms_played = 1;
@@ -661,6 +675,7 @@ fn listen_sent_again_is_duplicate_whatever_order_its_record_keeps() {
     // is another record to forget.
     let revision = at.library.meta().unwrap().revision;
     assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
+    assert_eq!(at.send_unread(&listen), Ingested::Duplicate);
     assert_eq!(at.library.meta().unwrap().revision, revision);
     assert!(!at.library.history().holds_another_record(&listen).unwrap());
     assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
@@ -3261,6 +3276,57 @@ fn migrating_a_saved_schema_1_library_preserves_rows_and_enables_recording_corre
         .parse()
         .unwrap();
     assert_eq!(dry, 0);
+}
+
+#[test]
+fn rebuild_leaves_play_continued_after_its_snapshot_to_its_last_write() {
+    // Under the rule in force, the play is as the rebuild found it; under
+    // another, the rebuild changes it once.
+    let other = PlayRule {
+        version: PlayRule::CURRENT.version + 1,
+        ..PlayRule::CURRENT
+    };
+    for (rule, changed) in [(PlayRule::CURRENT, 0), (other, 1)] {
+        let at = library();
+        let (previous, resumed) = continued_listens(&at, T0 + 10 * MINUTE, false);
+        at.send(&previous, PlayRule::CURRENT);
+        let play = "SELECT hex(public_id) || '/' || play_rule_version || '/'
+                           || (SELECT count(*) FROM play_event_observation)
+                    FROM play_event";
+        let text = |at: &Library| -> String {
+            at.library
+                .read(move |connection| Ok(connection.query_row(play, [], |row| row.get(0))?))
+                .unwrap()
+        };
+        let id = text(&at).split('/').next().unwrap().to_owned();
+        let revision = at.library.meta().unwrap().revision;
+        // The resumed half arrives after the rebuild's snapshot, before its
+        // batches.
+        let rebuilt = at
+            .library
+            .history()
+            .rebuild_history_between(
+                WriteRequest {
+                    method: "history.rebuild",
+                    command: None,
+                    client: None,
+                },
+                rule,
+                |rebuilt| rebuilt.changed.to_string(),
+                |_, attempt| {
+                    if attempt == 1 {
+                        at.send(&resumed, PlayRule::CURRENT);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(rebuilt, changed.to_string(), "{rule:?}");
+        assert_eq!(text(&at), format!("{id}/{}/2", rule.version));
+        // The mark, the listen and the last write: no batch wrote.
+        assert_eq!(at.library.meta().unwrap().revision, revision + 3);
+        assert_eq!(at.rebuild(rule, true).changed, 0);
+    }
 }
 
 /// Both a local recovery and a move can deliver the second half first.
