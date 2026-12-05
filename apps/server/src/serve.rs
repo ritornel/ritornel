@@ -255,6 +255,7 @@ fn playback(output: Option<&str>, volume_curve: VolumeCurve, env: Env<'_>) -> Pl
     PlaybackRun {
         output,
         volume_curve,
+        opener: None,
         fail_at_position_ms: number("RITORNEL_TEST_FAIL_AT_POSITION_MS"),
         fail_saves_after_ms: number("RITORNEL_TEST_FAIL_SAVES_AFTER_MS"),
         fail_after_ingest: env("RITORNEL_TEST_FAIL_AFTER_INGEST").is_some(),

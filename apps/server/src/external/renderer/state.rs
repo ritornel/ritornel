@@ -152,6 +152,7 @@ pub(super) struct State {
     pub(super) timing: Timing,
     pub(super) endpoint: SocketAddr,
     origin: Instant,
+    wake: Arc<Notify>,
     pub(super) current: Option<Track>,
     pub(super) next: Option<Track>,
     pub(super) deferred_next: Option<Action>,
@@ -180,11 +181,12 @@ pub(super) struct State {
     pub(super) pending_volume: Option<(Option<u8>, Option<bool>)>,
 }
 impl State {
-    pub(super) fn new(endpoint: SocketAddr, timing: Timing) -> Self {
+    pub(super) fn new(endpoint: SocketAddr, timing: Timing, wake: Arc<Notify>) -> Self {
         Self {
             endpoint,
             timing,
             origin: Instant::now(),
+            wake,
             current: None,
             next: None,
             deferred_next: None,
@@ -239,12 +241,17 @@ impl State {
                 .then_some("external renderer unavailable"),
         }
     }
+    pub(super) fn emit(&mut self, event: Event) {
+        self.events.push(event);
+        self.wake.notify_one();
+    }
     pub(super) fn discard_next(&mut self) -> bool {
         let deferred = self.deferred_next.take().is_some();
         let Some(next) = self.next.take() else {
             return false;
         };
-        self.events.push(next.end(self.now(), End::Replaced));
+        let ended = next.end(self.now(), End::Replaced);
+        self.emit(ended);
         !deferred
     }
     pub(super) fn reset(&mut self) {
@@ -283,6 +290,7 @@ impl State {
         }
         self.failed_end = ended;
         self.lost = Some(error);
+        self.wake.notify_one();
     }
     pub(super) fn startup_failed(&mut self, now: Instant) -> bool {
         let Some(at) = self.loading else { return false };
@@ -367,9 +375,10 @@ impl State {
             && let Some(v) = self.volume.value
         {
             // A device may have no mute to report.
-            self.events.push(Event::RemoteVolume {
+            let muted = self.muted.value.unwrap_or(false);
+            self.emit(Event::RemoteVolume {
                 volume: f32::from(v) / 100.,
-                muted: self.muted.value.unwrap_or(false),
+                muted,
             });
         }
     }
@@ -412,11 +421,13 @@ impl State {
             } else {
                 End::Joined { next: new.span }
             };
-            self.events.push(old.end(at, end));
-            self.previous = Some((old.span, old.file, old.meta));
-            self.events.push(Event::Began { span: new.span, at });
+            let ended = old.end(at, end);
+            let new_span = new.span;
             new.began = true;
             new.sampled = Some(now);
+            self.previous = Some((old.span, old.file, old.meta));
+            self.emit(ended);
+            self.emit(Event::Began { span: new_span, at });
             self.carry = Some((prior, now + self.timing.carry_settle));
             self.settling = None;
             self.seek_sent = false;
@@ -428,19 +439,19 @@ impl State {
             track.meta.duration_ms = info.duration_ms.filter(|ms| *ms > 0);
         }
         let starting = !track.began && playing;
+        let started = starting.then_some(track.span);
         if starting {
-            self.events.push(Event::Began {
-                span: track.span,
-                at,
-            });
             track.began = true;
             track.sampled.get_or_insert(now);
+        }
+        if let Some(span) = started {
+            self.emit(Event::Began { span, at });
         }
         if playing || paused {
             self.loading = None;
             self.playing = playing;
             if self.transport.observe(Some(playing), now) {
-                self.events.push(if playing {
+                self.emit(if playing {
                     Event::RemoteResumed
                 } else {
                     Event::RemotePaused
@@ -450,7 +461,7 @@ impl State {
         let seek = self
             .restart_at
             .take()
-            .or_else(|| (starting && !self.seek_sent).then_some(track.start));
+            .or_else(|| (starting && !self.seek_sent).then_some(self.current.as_ref()?.start));
         if let Some(ms) = seek.filter(|ms| *ms >= 1000) {
             self.seek_sent = true;
             self.settling = Some(now + self.timing.seek_settle);
@@ -492,12 +503,16 @@ impl State {
                 && self.playing
                 && let Some(end) = end
             {
-                if !track.finish_if_reached(end, now)
-                    && let Some(event) = track.sample(end, now, true, false)
-                {
-                    self.events.push(event);
+                let sampled = if !track.finish_if_reached(end, now) {
+                    track.sample(end, now, true, false)
+                } else {
+                    None
+                };
+                let drained = track.end(at, End::Drained);
+                if let Some(event) = sampled {
+                    self.emit(event);
                 }
-                self.events.push(track.end(at, End::Drained));
+                self.emit(drained);
                 self.current = None;
                 self.discard_next();
             } else {
@@ -522,8 +537,13 @@ impl State {
             }
             self.carry = None;
             self.last_rel = Some(p);
-            if let Some(event) = track.sample(p, now, was_playing || playing, playing) {
-                self.events.push(event);
+            let before = track.heard_ms;
+            let event = track.sample(p, now, was_playing || playing, playing);
+            let advanced = track.heard_ms > before;
+            if let Some(event) = event {
+                self.emit(event);
+            } else if advanced {
+                self.wake.notify_one();
             }
         }
         None

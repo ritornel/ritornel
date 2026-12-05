@@ -80,7 +80,7 @@ pub struct Server {
     transcodes: Arc<Transcodes>,
     /// The worker that runs jobs.
     worker: Worker,
-    /// The player's control loop and the delivery of listens.
+    /// The satellite master puller and outbox listen delivery worker.
     playback: playback::Workers,
     /// The task that scrobbles.
     scrobbler: crate::lastfm::Scrobbler,
@@ -319,7 +319,7 @@ impl Server {
         let player = playback::restore(
             &store,
             library.as_ref(),
-            run.playback,
+            &run.playback,
             identity.server_id,
             boot_id,
             &clock,
@@ -371,6 +371,7 @@ impl Server {
                     log_level: run.log_level.unwrap_or(tracing::Level::INFO),
                     origins: run.origins,
                 },
+                #[cfg(any(feature = "upnp", feature = "portable-sync"))]
                 external_start: Some((endpoint, boot_id)),
                 external_players: run.external_players,
                 keep_awake: run.keep_awake,
@@ -378,10 +379,10 @@ impl Server {
                 devices: run.devices,
             },
         )?;
+        core.tidy_audio_cache(player.as_ref());
         if let Some(player) = player {
             core.set_player(player);
         }
-        core.tidy_audio_cache();
         // Before a move left unfinished is taken up again: it may be theirs.
         core.start_external_players()?;
         let mut background = JoinSet::new();
@@ -401,11 +402,13 @@ impl Server {
         #[cfg(feature = "portable-sync")]
         let synced = crate::devices::Tending::start(Arc::clone(&core)).map_err(Error::Runtime)?;
         let worker = Worker::start(Arc::clone(&core), boot_id, run.scan).map_err(Error::Runtime)?;
-        let playback = playback::Workers::start(Arc::clone(&core), run.playback, boot_id)
-            .map_err(Error::Runtime)?;
+        let playback =
+            playback::Workers::start(Arc::clone(&core), run.playback.fail_after_ingest, boot_id)
+                .map_err(Error::Runtime)?;
         let scrobbler = crate::lastfm::Scrobbler::start(Arc::clone(&core));
         let watcher = crate::watch::Watcher::start(Arc::clone(&core));
         background.spawn(crate::uplink::follow(Arc::clone(&core)));
+        #[cfg(feature = "upnp")]
         background.spawn(crate::dispatch::follow_devices(Arc::clone(&core)));
         background.spawn(crate::awake::check(Arc::clone(&core)));
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
@@ -605,7 +608,14 @@ impl Server {
         self.core.begin_shutdown();
         self.core.close_client_sessions();
         let core = Arc::clone(&self.core);
-        let external = run_blocking(move || core.stop_external_players()).await?;
+        let (external_actors, external_devices) =
+            run_blocking(move || core.stop_external_players()).await?;
+        for mut task in external_actors {
+            if tokio::time::timeout_at(stop_by, &mut task).await.is_err() {
+                warn!("an external player actor did not exit in time and was aborted");
+                task.abort();
+            }
+        }
         self.core.close_sessions();
         self.listening.stop().await;
         // Share one remaining stop-grace budget across transports, media
@@ -616,7 +626,6 @@ impl Server {
         self.core.end_transports(remaining()).await;
         #[cfg(feature = "media-session")]
         self.core.stop_media_target(remaining()).await;
-        drop(self.transports);
 
         // Phase 2 — Control & background work: join server-owned async loops,
         // pause playback before jobs so quit silences audio at once, finish
@@ -626,16 +635,24 @@ impl Server {
             warn!("a background server task did not end in time and was aborted");
         }
         // The player pauses, saves where it is, and closes its listen as a
-        // shutdown, and what that closed is delivered. It goes before the
-        // jobs so a quit silences the music at once.
-        run_blocking(move || self.playback.stop()).await?;
+        // shutdown. It goes before the jobs so a quit silences the music at once.
+        let (run_id, local_actor) = run_blocking(move || self.playback.stop()).await?;
+        if let Some(mut task) = local_actor
+            && tokio::time::timeout_at(stop_by, &mut task).await.is_err()
+        {
+            warn!("the local player actor did not exit in time and was aborted");
+            task.abort();
+        }
+        drop(self.transports);
         // What tells each device to stop has had the same grace from phase 1.
-        for mut task in external {
+        for mut task in external_devices {
             if tokio::time::timeout_at(stop_by, &mut task).await.is_err() {
                 warn!("a device did not answer its stop in time");
                 task.abort();
             }
         }
+        let core = Arc::clone(&self.core);
+        run_blocking(move || playback::deliver_final(&core, run_id)).await?;
         // A media session served from the runtime (MPRIS) leaves the
         // session bus while the runtime still runs, and Windows' controls
         // are let go while the hidden window they are tied to is open. On
@@ -1338,6 +1355,35 @@ mod tests {
     }
 
     #[test]
+    fn a_server_with_a_player_dropped_without_a_stop_leaves_no_actor_running() {
+        watched(|| async {
+            let scratch = Scratch::new();
+            let before = alive();
+            let server = Server::start_run(
+                HeldDir::take(scratch.path().join("data")).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                Bounds::default(),
+                Run {
+                    playback: crate::PlaybackRun {
+                        output: Some(crate::Output::Null { speed: 1 }),
+                        ..crate::PlaybackRun::default()
+                    },
+                    ..Run::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(alive() > before);
+            drop(server);
+            while alive() > before {
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+
+    #[test]
     fn a_stop_waits_for_in_flight_work_before_closing_transcodes_and_stores() {
         watched(|| async {
             let scratch = Scratch::new();
@@ -1362,6 +1408,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "upnp")]
     #[test]
     fn a_stop_closes_ingress_before_external_player_teardown() {
         watched(|| async {

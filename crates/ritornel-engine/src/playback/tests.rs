@@ -5642,3 +5642,154 @@ fn pausing_loaded_handoff_before_first_tick_still_reads_track_display() {
         "paused handoff must still populate track display on its first tick"
     );
 }
+
+#[test]
+fn paused_held_listen_stops_needing_ticks_after_idle_close() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(1_000);
+    rig.pause();
+    assert!(rig.player.needs_tick());
+    // Once the idle output closes, a clean held listen needs no periodic
+    // actor polling until the listener resumes or another command arrives.
+    rig.wait(super::CLOSE_OUTPUT_AFTER_MS);
+    assert!(!rig.player.needs_tick());
+}
+
+#[test]
+fn open_scope_wait_until_checks_cancel_before_polling() {
+    let cancel = super::OpenCancel::default();
+    let scope = cancel.enter().unwrap();
+    let _guard = cancel.begin_cancel();
+    let mut polled = false;
+    let out = scope.wait_until(std::time::Duration::from_secs(1), || {
+        polled = true;
+        Some(1_u8)
+    });
+    assert_eq!(out, None);
+    assert!(!polled);
+}
+
+#[test]
+fn open_cancel_lock_unless_opening_recovers_poisoned_mutex() {
+    let cancel = super::OpenCancel::default();
+    let mutex = std::sync::Arc::new(std::sync::Mutex::new(7_u8));
+    let poisoned = std::sync::Arc::clone(&mutex);
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned.lock().unwrap();
+        panic!("poison mutex");
+    })
+    .join();
+    let guard = cancel
+        .lock_unless_opening(&mutex)
+        .expect("poisoned unlocked mutex must be recovered without blocking");
+    assert_eq!(*guard, 7);
+}
+
+#[test]
+fn cancelled_seek_preserves_playing_so_pause_silences_renderer() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(2_000);
+    let entry_id = rig.player.state().current.unwrap().entry_id;
+    rig.fake.cancel_next();
+
+    let seek_req = rig.request("playback.seek");
+    rig.player
+        .seek(seek_req, entry_id, 10_000, &rig.server, Some(&rig.library))
+        .unwrap();
+    // Seek aborted before changing transport, so the renderer is still playing
+    // and the player must stay Playing so the pending pause silences it.
+    assert_eq!(rig.player.status(), Status::Playing);
+    assert!(rig.fake.playing());
+
+    rig.pause();
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert!(!rig.fake.playing());
+    let stop_req = rig.request("playback.stop");
+    rig.player.stop(stop_req, &rig.server).unwrap();
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].heard.pause_count, 1);
+}
+
+#[test]
+fn cancelled_resume_check_unchanged_stays_paused() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(2_000);
+    rig.pause();
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert!(!rig.fake.playing());
+
+    rig.fake.cancel_next();
+    let resume_req = rig.request("playback.resume");
+    rig.player
+        .resume(resume_req, &rig.server, Some(&rig.library))
+        .unwrap();
+    // Resume's file check was cancelled before calling `renderer.play()`, so
+    // the player must roll back to Paused rather than claiming Playing.
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert!(!rig.fake.playing());
+}
+
+#[test]
+fn cancelled_auto_advance_load_preserves_auto_advance_start_reason_on_resume() {
+    use super::{Repeat, Settings};
+    use ritornel_domain::history::StartReason;
+
+    let mut rig = Rig::new();
+    let req = rig.request("playback.set");
+    rig.player
+        .set(
+            req,
+            Settings {
+                shuffle: Some(true),
+                repeat: Some(Repeat::All),
+                ..Settings::default()
+            },
+            &rig.server,
+        )
+        .unwrap();
+    rig.play(0);
+    // Advance to the final track in the shuffled queue so its end wraps with
+    // `Repeat::All` and selects the next entry as `AutoAdvance`.
+    for _ in 0..rig.tracks.len() - 1 {
+        let entry_id = rig.player.state().current.unwrap().entry_id;
+        let skip = rig.request("playback.skip");
+        rig.player
+            .skip(
+                skip,
+                entry_id,
+                Direction::Next,
+                &rig.server,
+                Some(&rig.library),
+            )
+            .unwrap();
+    }
+    let duration = rig.player.state().duration_ms.unwrap();
+    rig.fake.cancel_next();
+    rig.pass(duration + 1_000);
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert!(!rig.fake.playing());
+
+    // Pause arrives right after cancelling the open, then the user resumes.
+    rig.pause();
+    assert_eq!(rig.player.status(), Status::Paused);
+
+    let resume_req = rig.request("playback.resume");
+    rig.player
+        .resume(resume_req, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.status(), Status::Playing);
+    assert!(rig.fake.playing());
+
+    rig.pass(2_000);
+    let stop_req = rig.request("playback.stop");
+    rig.player.stop(stop_req, &rig.server).unwrap();
+    let staged = rig.staged();
+    assert_eq!(
+        staged.last().unwrap().started.start_reason,
+        StartReason::AutoAdvance
+    );
+}

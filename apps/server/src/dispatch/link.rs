@@ -1210,7 +1210,7 @@ impl Core {
         Ok(LinkTracks {
             tracks,
             release,
-            listener: Catalog::first_listener(library).map_err(internal)?,
+            listener: Catalog::first_listener(library.as_ref()).map_err(internal)?,
         })
     }
 
@@ -1226,7 +1226,7 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner);
         let library = library.as_ref().ok_or_else(not_a_hub)?;
         let roots = roots(stores)?;
-        let copies = Catalog::copies(library, params.appearance, self.server_id)
+        let copies = Catalog::copies(library.as_ref(), params.appearance, self.server_id)
             .map_err(internal)?
             .into_iter()
             .filter_map(|copy| {
@@ -1265,7 +1265,7 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner);
         let library = library.as_ref()?;
         let roots = roots(stores).ok()?;
-        let copy = Catalog::copies(library, appearance, self.server_id)
+        let copy = Catalog::copies(library.as_ref(), appearance, self.server_id)
             .ok()?
             .into_iter()
             .find(|copy| copy.source_item() == source_item && copy.revision_no() == revision)?;

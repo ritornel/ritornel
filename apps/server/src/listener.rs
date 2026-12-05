@@ -443,9 +443,10 @@ async fn serve_http<S>(
 }
 
 fn router(core: Arc<Core>, tickets: Arc<Tickets>) -> Router {
-    Router::new()
-        .route(route::DESCRIPTOR, get(descriptor))
-        .route(STREAM_ROUTE, get(stream_file))
+    let router = Router::new().route(route::DESCRIPTOR, get(descriptor));
+    #[cfg(feature = "upnp")]
+    let router = router.route(STREAM_ROUTE, get(stream_file));
+    router
         .route(route::HEALTH, get(health))
         .route(route::TICKET, post(ticket))
         .route(route::LINK, post(join))
@@ -739,6 +740,7 @@ const STREAM_ROUTE: &str = "/v1/stream/{token}/{name}";
 
 /// The accept loop already checked the TCP peer against Listen::admits. Only the
 /// renderer may fetch audio. A companion on the same LAN may display the cover.
+#[cfg(feature = "upnp")]
 pub(crate) async fn stream_file(
     State(core): State<Arc<Core>>,
     transport: Transport,

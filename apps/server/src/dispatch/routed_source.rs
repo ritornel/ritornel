@@ -123,7 +123,7 @@ impl Core {
                 let (tracks, _, moved) = self
                     .with_stores(|stores| {
                         Self::songs_from_view(
-                            stores,
+                            stores.library_read().as_deref(),
                             session,
                             &view,
                             start.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),

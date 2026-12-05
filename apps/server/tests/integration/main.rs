@@ -17,6 +17,7 @@ mod conformance_record;
 mod contract;
 #[cfg(feature = "portable-sync")]
 mod devices;
+#[cfg(feature = "upnp")]
 mod external_players;
 mod launch;
 mod link;
@@ -28,6 +29,7 @@ mod pages;
 mod playback;
 mod process;
 mod ticket;
+#[cfg(any(feature = "upnp", feature = "lastfm"))]
 #[path = "../../../../fixtures/support/tone.rs"]
 mod tone;
 mod watch;

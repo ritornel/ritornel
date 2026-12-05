@@ -272,6 +272,11 @@ impl Recorder {
         self.open.as_ref()
     }
 
+    /// Whether any closed listen or uncommitted state change waits to be saved.
+    pub(crate) fn has_pending_save(&self) -> bool {
+        !self.closed.is_empty() || self.changed
+    }
+
     /// The listen closed last, and why.
     pub(crate) fn last_closed(&self) -> Option<(Id, EndReason)> {
         self.last

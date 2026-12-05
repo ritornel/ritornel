@@ -874,6 +874,7 @@ mod plain_off_loopback {
         assert!(method_not_allowed.header("allow").is_some());
     }
 
+    #[cfg(feature = "upnp")]
     #[tokio::test]
     async fn admits_stream_route_without_bearer() {
         let fixture = Fixture::new().await;
@@ -898,6 +899,20 @@ mod plain_off_loopback {
         )
         .await;
         assert_eq!(with_bearer.status, 403);
+    }
+
+    #[cfg(not(feature = "upnp"))]
+    #[tokio::test]
+    async fn rejects_unregistered_stream_route_without_upnp() {
+        let fixture = Fixture::new().await;
+        let path = format!("/v1/stream/{}/track.flac", "a".repeat(64));
+
+        // Without `upnp`, `/v1/stream/*` is unregistered and rejected like any
+        // other unknown path over plain HTTP off loopback.
+        for method in ["GET", "HEAD"] {
+            let response = send(fixture.router.clone(), LAN_PEER, false, method, &path, &[]).await;
+            assert_eq!(response.status, 403, "{method}");
+        }
     }
 }
 

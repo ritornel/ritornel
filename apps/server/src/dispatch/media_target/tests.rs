@@ -436,6 +436,7 @@ async fn a_player_followed_is_shown_and_takes_the_keys() {
     speaker.until_asked("playback.resume").await;
 }
 
+#[cfg(feature = "upnp")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_player_of_this_hub_takes_the_keys_until_it_has_gone() {
     use crate::external::discovery::Devices;

@@ -131,7 +131,7 @@ def server_built_with(*features: str) -> list[str]:
 # The headless hub has no Last.fm code, no media session and no audio output, so
 # on Linux it builds with no ALSA or D-Bus library installed.
 hub = server_built_with("--features", "musicbrainz,portable-sync,extra-image-formats")
-for crate in ("ritornel-lastfm", "scrobl", "ritornel-device-zune", "mtp-rs", "souvlaki", "zbus", "windows", "cpal", "alsa", "alsa-sys"):
+for crate in ("ritornel-lastfm", "scrobl", "ritornel-device-zune", "mtp-rs", "souvlaki", "zbus", "windows", "cpal", "alsa", "alsa-sys", "mdns-sd"):
     if crate in hub:
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
         failed = True

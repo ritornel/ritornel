@@ -50,8 +50,8 @@ use crate::playback::catalog::{Catalog, Copy, TrackDisplay};
 use crate::playback::listen::{Recorder, Span};
 use crate::playback::queue::{Queue, Random, Repeat};
 use crate::playback::renderer::{
-    End, Event, FileFacts, Format, OutputRuntime, Played, Progress, RenderError, Renderer,
-    ReplayGain, TrackMeta, VolumeAsked, mime_of,
+    End, Event, FileFacts, Format, OpenCancel, OutputRuntime, Played, Progress, RenderError,
+    Renderer, ReplayGain, TrackMeta, VolumeAsked, mime_of,
 };
 use crate::playback::store::{Change, Entry, Started, Wrote};
 use crate::timekeeping::Timekeeper;
@@ -715,6 +715,30 @@ impl Player {
         Ok((player, crashed))
     }
 
+    /// Attaches a cancellation coordinator checked when opening the output.
+    pub fn set_open_cancel(&mut self, cancel: Arc<OpenCancel>) {
+        self.renderer.set_open_cancel(cancel);
+    }
+
+    /// Whether this player needs periodic ticks (playing, buffering, open
+    /// output awaiting idle-close, unsaved listen, or pending paused handoff
+    /// display lookup). Idle players — including restored players and paused
+    /// players with a saved held listen after idle-close — sleep on their
+    /// actor notifier with zero polling.
+    pub fn needs_tick(&self) -> bool {
+        self.status().wants_sound()
+            || (!self.output_closed && self.span > 0)
+            || self.recorder.has_pending_save()
+            || self.save_failing.is_some()
+            || matches!(
+                self.phase,
+                Phase::Paused(PausedTrack::Buffering {
+                    start_handoff: true,
+                    ..
+                })
+            )
+    }
+
     fn read_display(&self, library: Option<&dyn Catalog>) -> Option<TrackDisplay> {
         let entry = self.entry()?;
         library?.track(entry.appearance).ok().flatten()
@@ -1376,6 +1400,10 @@ impl Player {
                     self.last_progress_mono = self.setup.timekeeper.mono_ms();
                     return Ok(());
                 }
+                Opened::Failed(failure) if failure.is_cancelled() => {
+                    self.phase = Phase::paused_buffering(None, false);
+                    return server.save_place(self.setup.player_id, self.waits_at());
+                }
                 // A listen held across a closed output ends as one the
                 // output lost, and play continues it.
                 Opened::Failed(failure)
@@ -1534,8 +1562,10 @@ impl Player {
                         began_unsaid: continues.is_some(),
                     });
                 }
-                // No other copy opens on an output that does not.
-                Err(error) if error.is_output() => return Ok(Opened::Failed(error)),
+                // No other copy opens on an output that does not (or was cancelled).
+                Err(error) if error.is_output() || error.is_cancelled() => {
+                    return Ok(Opened::Failed(error));
+                }
                 // Fetched for another place in it: what this takes is not here
                 // yet, and is fetched first.
                 Err(error) if error.is_not_arrived() => {
@@ -1799,6 +1829,9 @@ impl Player {
                 } else if let Err(failure) = self.renderer.check_unchanged(span) {
                     self.fail_track(server, library, &failure, &mut events)
                         .inspect_err(|_| self.phase.pause_playing())?;
+                    if failure.is_cancelled() {
+                        self.phase.pause_playing();
+                    }
                     self.changed(&mut events);
                     return self.receipt(server, request, events);
                 }
@@ -2331,6 +2364,11 @@ impl Player {
         };
         match opened {
             Ok(_) => {}
+            Err(failure) if failure.is_cancelled() => {
+                self.output_closed = true;
+                self.phase.pause_playing();
+                return Ok(false);
+            }
             Err(failure) if failure.is_output() => {
                 self.lose_output(server, &failure, events)?;
                 return Ok(false);
@@ -2470,6 +2508,12 @@ impl Player {
         failure: &RenderError,
         events: &mut Vec<PlayerEvent>,
     ) -> Result<(), Error> {
+        if failure.is_cancelled() {
+            // Cancelled before changing transport (e.g. UPnP file check on
+            // seek): preserve the current Playing/Paused phase so the
+            // cancelling command (`pause`, `stop`, `clear`) acts on real state.
+            return Ok(());
+        }
         if failure.is_output() {
             return self.lose_output(server, failure, events);
         }
@@ -2699,7 +2743,7 @@ impl Player {
                     break;
                 }
                 // Its turn tries every copy again and marks the entry.
-                Err(error) if error.is_output() => {
+                Err(error) if error.is_output() || error.is_cancelled() => {
                     declined = true;
                     break;
                 }

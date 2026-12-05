@@ -7,18 +7,19 @@ use super::{
 };
 use ritornel_contract::{OutputMode, OutputProblemReason};
 use ritornel_engine::playback::{
-    End, Event, FileFacts, Format, Played, Progress, RenderError, Renderer, TrackMeta, VolumeAsked,
+    End, Event, FileFacts, Format, OpenCancel, OpenGate, Played, Progress, RenderError, Renderer,
+    TrackMeta, VolumeAsked,
 };
 use std::{
     fmt,
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicU64},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicU64, mpsc as std_mpsc},
     time::Duration,
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
     task::JoinHandle,
     time::Instant,
 };
@@ -76,25 +77,32 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(crate) struct UpnpRenderer {
+/// Maximum wait for an off-thread file metadata check on a UPnP track before
+/// reporting the output unreachable instead of hanging commands or shutdown.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct UpnpBackend {
     id: ritornel_contract::Id,
     devices: watch::Receiver<Devices>,
     listener: SocketAddr,
     tokens: StreamTokens,
     shared: Shared,
+    wake: Arc<Notify>,
+    cancel: Arc<OpenCancel>,
+    verify_gate: Arc<OpenGate>,
     commands: mpsc::UnboundedSender<Command>,
 }
-impl fmt::Debug for UpnpRenderer {
+impl fmt::Debug for UpnpBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UpnpRenderer")
+        f.debug_struct("UpnpBackend")
             .field("id", &self.id)
             .finish_non_exhaustive()
     }
 }
-impl UpnpRenderer {
+impl UpnpBackend {
     /// The bound listener supplies its actual port. Routing selects the address
     /// reachable on the device's interface even on a multihomed hub. The task
-    /// returned ends once the renderer is dropped and its last command is sent.
+    /// returned ends once the backend is dropped and its last command is sent.
     pub(crate) fn new(
         runtime: &Handle,
         id: ritornel_contract::Id,
@@ -103,9 +111,15 @@ impl UpnpRenderer {
         tokens: StreamTokens,
         timing: Timing,
     ) -> Result<(Self, JoinHandle<()>), RenderError> {
-        let (renderer, actor) = Self::prepare_actor(id, devices, listener, tokens, timing)?;
-        Ok((renderer, runtime.spawn(actor.run())))
+        let (backend, actor) = Self::prepare_actor(id, devices, listener, tokens, timing)?;
+        Ok((backend, runtime.spawn(actor.run())))
     }
+
+    /// Wake signal notified whenever the UPnP actor records a new observation.
+    pub(crate) fn wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
     fn prepare_actor(
         id: ritornel_contract::Id,
         devices: watch::Receiver<Devices>,
@@ -116,12 +130,13 @@ impl UpnpRenderer {
         if timing.poll.is_zero() {
             return Err(unreachable("the renderer poll interval must be positive"));
         }
-        let mut state = State::new(listener, timing);
+        let wake = Arc::new(Notify::new());
+        let mut state = State::new(listener, timing, Arc::clone(&wake));
         // The player shows the device's own volume from its first command on.
         if let Some(device) = devices.borrow().get(&id)
             && let Some(volume) = device.volume
         {
-            state.events.push(Event::RemoteVolume {
+            state.emit(Event::RemoteVolume {
                 volume: f32::from(volume) / 100.,
                 muted: device.muted.unwrap_or(false),
             });
@@ -144,10 +159,46 @@ impl UpnpRenderer {
                 listener,
                 tokens,
                 shared,
+                wake,
+                cancel: Arc::new(OpenCancel::default()),
+                verify_gate: Arc::new(OpenGate::default()),
                 commands,
             },
             actor,
         ))
+    }
+
+    /// Verifies `path` against `facts` on a bounded dedicated OS thread inside
+    /// an `OpenCancel` scope (at most one in-flight check per backend) so a
+    /// stalled network mount never hangs shutdown, non-blocking reads, or
+    /// Tokio's shared blocking pool.
+    fn verify_file(&self, path: &Path, facts: FileFacts) -> Result<(), RenderError> {
+        let scope = self.cancel.enter()?;
+        let deadline = std::time::Instant::now() + VERIFY_TIMEOUT;
+        let guard = OpenGate::acquire(
+            &self.verify_gate,
+            &self.cancel,
+            &scope,
+            deadline,
+            "a previous file check is still waiting on storage",
+        )?;
+        let path = path.to_path_buf();
+        let cancel = Arc::clone(&self.cancel);
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("ritornel-upnp-verify".to_owned())
+            .spawn(move || {
+                let _guard = guard;
+                let _ = tx.send(verify(&path, facts));
+                cancel.wake();
+            })
+            .map_err(|error| unreachable(format!("could not spawn file check: {error}")))?;
+        scope.recv_until(
+            &rx,
+            deadline,
+            "the file check thread stopped",
+            "checking the audio file timed out",
+        )
     }
     fn device(&self) -> Result<Device, RenderError> {
         self.devices
@@ -183,7 +234,7 @@ impl UpnpRenderer {
         let device = self.device()?;
         let ip = device.control.device.renderer_ip;
         let endpoint = stream_endpoint(self.listener, ip)?;
-        verify(path, facts)?;
+        self.verify_file(path, facts)?;
         let mime = meta
             .mime
             .clone()
@@ -284,7 +335,7 @@ fn control_error(error: upnp::Error) -> RenderError {
     RenderError::output(reason, None, error.to_string())
 }
 
-impl Renderer for UpnpRenderer {
+impl Renderer for UpnpBackend {
     fn rate(&self) -> u32 {
         0
     }
@@ -380,7 +431,7 @@ impl Renderer for UpnpRenderer {
                 return Err(unreachable("the requested span is no longer loaded"));
             }
         };
-        verify(&file.path, file.facts)?;
+        self.verify_file(&file.path, file.facts)?;
         let mut s = lock(&self.shared);
         if s.previous.as_ref().is_some_and(|(old, _, _)| *old == of) {
             drop(s);
@@ -526,6 +577,9 @@ impl Renderer for UpnpRenderer {
             });
         }
     }
+    fn set_open_cancel(&mut self, cancel: Arc<OpenCancel>) {
+        self.cancel = cancel;
+    }
     fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
         let s = lock(&self.shared);
         let Some(t) = s.current.as_ref().filter(|t| t.span == of) else {
@@ -533,10 +587,10 @@ impl Renderer for UpnpRenderer {
         };
         let file = t.file.clone();
         drop(s);
-        verify(&file.path, file.facts)
+        self.verify_file(&file.path, file.facts)
     }
 }
-impl Drop for UpnpRenderer {
+impl Drop for UpnpBackend {
     fn drop(&mut self) {
         self.unload();
     }

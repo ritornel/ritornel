@@ -36,6 +36,7 @@ mod data_dir;
 pub(crate) mod devices;
 mod dispatch;
 mod error;
+#[cfg(feature = "upnp")]
 pub(crate) mod external;
 mod hub_catalog;
 mod imports;

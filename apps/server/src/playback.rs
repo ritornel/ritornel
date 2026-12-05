@@ -1,9 +1,9 @@
-//! The players' threads: the control loop, which ticks each player of this
-//! server a few times a second; the effect worker, which delivers finished listens from
-//! the outbox to history; and on a satellite, the puller, which pulls the
-//! masters the player waits for. See "Audio pipeline" and "Recording a
-//! listen" in docs/internals/playback.md, and "Jobs and outbox" in
-//! docs/internals/server.md.
+//! Playback background workers: the effect worker, which delivers finished
+//! listens from the outbox to history; and on a satellite, the puller, which
+//! pulls the masters the player waits for. Each player itself runs on an
+//! independent per-player `PlayerActor` task. See "Audio pipeline" and
+//! "Recording a listen" in docs/internals/playback.md, and "Jobs and outbox"
+//! in docs/internals/server.md.
 //!
 //! Neither depends on a connected client: closing every window changes
 //! nothing for either.
@@ -17,8 +17,8 @@ use std::time::Duration;
 use ritornel_contract::{ActiveOutputRuntime, AudioRuntime, OutputProblem, RuntimeCounter};
 use ritornel_engine::playback::{
     AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches,
-    LocalAudioBackend, Output, PendingAudioGlitches, Player, PlayerSetup, VolumeCurve,
-    deliver_listens, forget_superseded_resumes,
+    LocalAudioBackend, Output, OutputOpener, PendingAudioGlitches, Player, PlayerSetup,
+    VolumeCurve, deliver_listens, forget_superseded_resumes,
 };
 use ritornel_engine::{
     Clock, Entropy, Error as EngineError, Id, LibraryStore, SendStamps, ServerStore,
@@ -28,20 +28,18 @@ use tracing::{debug, error, info, warn};
 
 use crate::dispatch::{Core, lock};
 
-/// How often the control loop reads what the output has played.
-const TICK: Duration = Duration::from_millis(50);
-
-/// The longest the effect worker sleeps with nothing due, and the control
-/// loop with no player.
+/// The longest the effect worker sleeps with nothing due.
 const IDLE: Duration = Duration::from_secs(60);
 
 /// How this run plays, with what the crash tests ask of it.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PlaybackRun {
     /// The output, or `None` for a server with no player.
     pub output: Option<Output>,
     /// How the player's `0..=1` volume maps to linear output amplitude.
     pub volume_curve: VolumeCurve,
+    /// Custom audio output opener hook (for deterministic stalled-open tests).
+    pub opener: Option<OutputOpener>,
     /// For the crash test alone: the server aborts once the playing track
     /// passes this position, without saving anything.
     pub fail_at_position_ms: Option<i64>,
@@ -258,7 +256,7 @@ impl AudioTelemetry {
 pub(crate) fn restore(
     server: &ServerStore,
     library: Option<&LibraryStore>,
-    run: PlaybackRun,
+    run: &PlaybackRun,
     server_id: Id,
     run_id: Id,
     clock: &Arc<dyn Clock>,
@@ -291,12 +289,15 @@ pub(crate) fn restore(
     // The output is opened when the first track is, so a server restored
     // paused opens no device until it is asked to play.
     let diag_clock = Arc::clone(clock);
-    let renderer = LocalAudioBackend::new(output)
+    let mut renderer = LocalAudioBackend::new(output)
         .with_volume_curve(run.volume_curve)
         .with_diagnostics(move |report| {
             telemetry.record(&report, diag_clock.now_ms());
             log_audio(report);
         });
+    if let Some(opener) = &run.opener {
+        renderer = renderer.with_opener(opener.clone());
+    }
     match SystemTimekeeper.boot() {
         Some(boot) => debug!(%boot, "listens are stamped with the machine's boot"),
         None => warn!(
@@ -440,15 +441,18 @@ pub(crate) struct Workers {
     /// This run of the server, the boot ID of last resort.
     run_id: Id,
     stop: Arc<AtomicBool>,
-    ticker: Option<JoinHandle<()>>,
     puller: Option<JoinHandle<()>>,
     deliverer: Option<JoinHandle<()>>,
 }
 
 impl Workers {
-    /// Starts the control loop, the puller, if this server has a player of
-    /// its own, and the effect worker.
-    pub(crate) fn start(core: Arc<Core>, run: PlaybackRun, run_id: Id) -> std::io::Result<Self> {
+    /// Starts the puller, if this server has a player of its own, and the
+    /// effect worker. Each player runs its own async `PlayerActor` task.
+    pub(crate) fn start(
+        core: Arc<Core>,
+        fail_after_ingest: bool,
+        run_id: Id,
+    ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let puller = if core.has_player() {
             let (pulling, stop_pulling) = (Arc::clone(&core), Arc::clone(&stop));
@@ -459,18 +463,11 @@ impl Workers {
         } else {
             None
         };
-        // A hub with no output of its own may come to have external players.
-        let ticker = {
-            let (core, stop) = (Arc::clone(&core), Arc::clone(&stop));
-            std::thread::Builder::new()
-                .name("ritornel-player".to_owned())
-                .spawn(move || tick(&core, &stop))?
-        };
         let deliverer = {
             let (core, stop) = (Arc::clone(&core), Arc::clone(&stop));
             std::thread::Builder::new()
                 .name("ritornel-outbox".to_owned())
-                .spawn(move || deliver(&core, &stop, run_id, run.fail_after_ingest))?
+                .spawn(move || deliver(&core, &stop, run_id, fail_after_ingest))?
         };
         // Whatever the last run left is waiting.
         core.deliveries().wake();
@@ -478,25 +475,21 @@ impl Workers {
             core,
             run_id,
             stop,
-            ticker: Some(ticker),
             puller,
             deliverer: Some(deliverer),
         })
     }
 
-    /// Stops the threads and waits for them, then shuts the player down
-    /// cleanly and delivers what that closed. A pull under way is ended,
-    /// and its partial file removed, before this returns, so nothing of
-    /// the server writes to its data directory afterwards.
-    pub(crate) fn stop(mut self) {
+    /// Stops the threads and waits for them, then shuts the local player down
+    /// cleanly and returns the run ID and local player actor handle so the
+    /// caller can await the actor and flush final listens once external players
+    /// have also finished closing theirs.
+    pub(crate) fn stop(mut self) -> (Id, Option<tokio::task::JoinHandle<()>>) {
         self.signal();
-        for thread in [
-            self.ticker.take(),
-            self.puller.take(),
-            self.deliverer.take(),
-        ]
-        .into_iter()
-        .flatten()
+        let _cancel = self.core.begin_local_cancel();
+        for thread in [self.puller.take(), self.deliverer.take()]
+            .into_iter()
+            .flatten()
         {
             let worker = thread.thread().clone();
             if thread.join().is_err() {
@@ -506,19 +499,22 @@ impl Workers {
                 );
             }
         }
-        self.core.shutdown_player();
-        let (clock, run_id) = (ritornel_engine::SystemClock, self.run_id);
-        let delivered = deliver_now(&self.core, &clock, run_id, &|| Ok(()));
-        if let Some(Err(failed)) = delivered {
-            warn!(error = %failed, "listens could not be delivered before the stop; the next run will");
-        }
+        let actor = self.core.shutdown_player();
+        (self.run_id, actor)
     }
 
     fn signal(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.core.deliveries().wake();
-        self.core.ticks().wake();
         self.core.pulls().wake();
+    }
+}
+
+/// Flushes listens closed during shutdown into history or to the hub.
+pub(crate) fn deliver_final(core: &Core, run_id: Id) {
+    let clock = ritornel_engine::SystemClock;
+    if let Some(Err(failed)) = deliver_now(core, &clock, run_id, &|| Ok(())) {
+        warn!(error = %failed, "listens could not be delivered before the stop; the next run will");
     }
 }
 
@@ -551,30 +547,6 @@ fn deliver_now(
         deliver_listens(server, library, clock, &stamps, after_ingest)
     })
     .or_else(|| core.deliver_to_hub(clock, &stamps, after_ingest))
-}
-
-/// Ticks every player of this server. One that fails holds up no other.
-fn tick(core: &Core, stop: &AtomicBool) {
-    while !stop.load(Ordering::SeqCst) {
-        let players = core.players_here();
-        if players.is_empty() {
-            core.ticks().wait(IDLE);
-            continue;
-        }
-        for player in players {
-            match core.tick_player(&player) {
-                Ok(()) => {}
-                Err(EngineError::FailPoint) => {
-                    // The crash test asked for the server to die here, with the
-                    // listen open and its last checkpoint saved.
-                    warn!("stopping at a fail point, as a crash would");
-                    std::process::abort();
-                }
-                Err(failed) => error!(error = %failed, "the player's tick failed"),
-            }
-        }
-        std::thread::sleep(TICK);
-    }
 }
 
 /// Reads what the current entry shows and fetches what the player waits for,
