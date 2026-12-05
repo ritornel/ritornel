@@ -1451,7 +1451,7 @@ fn a_file_moved_onto_another_files_path_keeps_its_item_and_retires_the_other() {
     );
     assert_eq!(
         rig.rows(
-            "SELECT si.id, si.provider_key, si.missing_since_ms IS NULL, a.source_item_id
+            "SELECT si.id, si.provider_key, si.missing_since_ms IS NULL, a.track_id
              FROM source_item si JOIN placement a ON a.source_item_id = si.id
              WHERE si.retired_at_ms IS NOT NULL"
         ),
