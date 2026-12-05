@@ -68,7 +68,7 @@ fn confirm(rig: &Rig, byte: u8, confirmations: Vec<Confirmation>) -> Result<Vec<
                 .collect();
             serde_json::json!({ "answers": ids, "moved": moved }).to_string()
         })?;
-    let result: serde_json::Value = serde_json::from_str(&written.result_json).unwrap();
+    let result: serde_json::Value = serde_json::from_str(&written.written.result_json).unwrap();
     Ok(result["answers"]
         .as_array()
         .unwrap()
@@ -152,7 +152,17 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
 
     let answers = confirm(&rig, 1, group(&rig)).unwrap();
     assert_eq!(answers.len(), 2);
-    assert_eq!(rig.revision(), revision + 1, "one revision");
+    // One durable curation_decision revision + one async catalog projection revision.
+    assert_eq!(rig.revision(), revision + 2, "decision + projection");
+    assert_eq!(
+        rig.one("SELECT catalog_revision FROM library_meta WHERE id = 1"),
+        (revision + 1).to_string(),
+        "decision catalog revision"
+    );
+    assert_eq!(
+        rig.one("SELECT projected_catalog_revision FROM library_meta WHERE id = 1"),
+        (revision + 1).to_string(),
+    );
     assert_eq!(releases(&rig), ["Tin Weather|2|5"]);
     assert_eq!(
         rig.one(
@@ -188,7 +198,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
     // The same key again: the stored answer, and nothing written.
     let again = confirm(&rig, 1, vec![]).unwrap();
     assert_eq!(again, answers);
-    assert_eq!(rig.revision(), revision + 1);
+    assert_eq!(rig.revision(), revision + 2);
 
     undo(&rig, 2, answers.clone()).unwrap();
     assert_eq!(
@@ -641,18 +651,20 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
                 rec["values"].as_array_mut().unwrap().extend(extras);
                 conn.execute_batch("DROP TRIGGER curation_decision_no_update;")?;
                 conn.execute(
-                    "UPDATE curation_decision SET record = ?1 WHERE id = ?2",
-                    (rec.to_string(), id),
+                    "UPDATE curation_decision SET record = ?1, rev = ?2 WHERE id = ?3",
+                    (rec.to_string(), write.rev(), id),
                 )?;
                 conn.execute_batch(
                     "CREATE TRIGGER curation_decision_no_update
                      BEFORE UPDATE ON curation_decision
                      BEGIN SELECT RAISE(ABORT, 'curation_decision is immutable'); END;",
                 )?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
         .unwrap();
+    rig.library.catch_up_catalog().unwrap();
     let bonus = group(&rig)
         .into_iter()
         .find(|one| one.proposal_id == bonus_id)
@@ -704,7 +716,7 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
             .to_string()
         })
         .unwrap();
-    let undone: Vec<String> = serde_json::from_str(&undone.result_json).unwrap();
+    let undone: Vec<String> = serde_json::from_str(&undone.written.result_json).unwrap();
     assert_eq!(
         undone,
         [main_answer[0].to_string(), bonus_answer[0].to_string()],
@@ -973,7 +985,7 @@ fn edit_each(rig: &Rig, kind: &'static str, field: &'static str, values: &'stati
                 } else {
                     "release_group"
                 };
-                let rows: Vec<i64> = crate::resolve_store::rows(
+                let rows: Vec<i64> = crate::resolver_task::rows(
                     write.connection(),
                     &format!("SELECT id FROM {table} ORDER BY id"),
                     |row| row.get(0),
@@ -1157,8 +1169,10 @@ fn a_yes_undone_from_a_batch_takes_its_part_of_the_albums_join_and_a_retag_stays
     let read = |sql: &str| rig.one(sql).parse::<u32>().unwrap_or(0);
     assert!(
         read(
-            "SELECT count(*) FROM source_item si JOIN identifier_claim c ON c.source_item_id = si.id
-             WHERE si.provider_key LIKE 'Moss Arcade/Tin Weather Bonus/%' AND si.retired_at_ms IS NULL"
+            "SELECT count(*) FROM source_item si
+             JOIN source_item_facts f ON f.revision_id = si.current_revision_id
+             WHERE si.provider_key LIKE 'Moss Arcade/Tin Weather Bonus/%'
+               AND si.retired_at_ms IS NULL AND f.has_mbid = 1"
         ) > 0,
         "the retag is read"
     );
@@ -1314,10 +1328,14 @@ fn files_asked_no_more_about_are_in_no_proposal_until_the_no_is_undone() {
     let main = discs(&rig).0.unwrap();
     let no = decline(&rig, 1, &main, true);
     let about_main = |rig: &Rig| {
-        rig.one(
-            "SELECT count(*) FROM proposal_item pi JOIN source_item si ON si.id = pi.source_item_id
-             WHERE si.provider_key LIKE 'Moss Arcade/Tin Weather/%'",
-        )
+        rig.library
+            .proposals()
+            .unwrap()
+            .proposals
+            .iter()
+            .filter(|p| p.folder == "Moss Arcade/Tin Weather")
+            .count()
+            .to_string()
     };
     assert_eq!(about_main(&rig), "0");
     // Opened to what it said, a stop names no candidate.
@@ -1361,7 +1379,7 @@ fn two_albums_kept_apart_are_never_joined_and_the_no_is_undone() {
             answer.to_string()
         })
         .unwrap();
-    let apart: Id = written.result_json.parse().unwrap();
+    let apart: Id = written.written.result_json.parse().unwrap();
     // The bonus disc is proposed as the album alone, joining nothing, and
     // the two are no one release.
     let proposals = rig.library.proposals().unwrap().proposals;
@@ -1716,7 +1734,9 @@ fn a_resolution_a_stopped_scan_still_owes_is_made_before_a_yes_and_is_not_its_ow
         .finish_job(job.id, JobState::Cancelled, None)
         .unwrap();
     assert_eq!(
-        rig.one("SELECT count(*) FROM library_setting WHERE key = 'identity.resolution_pending'"),
+        rig.one(
+            "SELECT projected_catalog_revision < catalog_revision FROM library_meta WHERE id = 1"
+        ),
         "1",
         "a resolution is owed"
     );
@@ -2071,7 +2091,9 @@ fn a_resolution_owed_that_changes_nothing_is_settled_by_the_answer() {
         .finish_job(job.id, JobState::Cancelled, None)
         .unwrap();
     let pending = |rig: &Rig| {
-        rig.one("SELECT count(*) FROM library_setting WHERE key = 'identity.resolution_pending'")
+        rig.one(
+            "SELECT projected_catalog_revision < catalog_revision FROM library_meta WHERE id = 1",
+        )
     };
     assert_eq!(pending(&rig), "1", "a resolution is owed");
     // Two releases already apart kept apart: an answer that moves nothing.
@@ -2230,6 +2252,45 @@ fn an_edition_s_candidate_is_said_no_to_by_its_release_alone() {
 fn confirmation_batch_dependencies_do_not_depend_on_request_order() {
     for reverse in [false, true] {
         let rig = album();
+        // Drop the `album` claim on one main-disc file so the main disc's
+        // candidate supplies `album = "Tin Weather"` (as when a file lacks an
+        // album tag), making the bonus disc's `origin = "library"` values
+        // depend on the main disc's decision within the same batch.
+        rig.library
+            .write(
+                WriteRequest {
+                    method: "test.mainAlbumValue",
+                    command: None,
+                    client: None,
+                },
+                move |write| {
+                    let conn = write.connection();
+                    let rev_id: i64 = conn.query_row(
+                        "SELECT current_revision_id FROM source_item
+                         WHERE provider_key = 'Moss Arcade/Tin Weather/02 Low Tide.aiff'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let mut claims = crate::resolver_task::claims_for_revision(conn, rev_id)?;
+                    claims.retain(|c| !(!c.identifier && c.name == "album"));
+                    conn.execute(
+                        "UPDATE source_item_facts
+                         SET claims_json = ?1, extractor_version = ?2, rev = ?3
+                         WHERE revision_id = ?4",
+                        (
+                            serde_json::to_string(&claims)?,
+                            ritornel_domain::EXTRACTOR_VERSION,
+                            write.rev(),
+                            rev_id,
+                        ),
+                    )?;
+                    write.advance_catalog_revision();
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        rig.library.catch_up_catalog().unwrap();
+
         let shown = group(&rig);
         let is_bonus = |confirmation: &Confirmation| {
             rig.library
@@ -2241,50 +2302,6 @@ fn confirmation_batch_dependencies_do_not_depend_on_request_order() {
         };
         let main = shown.iter().find(|one| !is_bonus(one)).unwrap().clone();
         let bonus = shown.iter().find(|one| is_bonus(one)).unwrap().clone();
-        let main_pid = main.proposal_id;
-        // Make the main disc's album candidate supply `album` too (as when its
-        // files lack an album tag) so the bonus disc's `origin = "library"`
-        // values depend on the main disc's decision within the same batch.
-        rig.library
-            .write(
-                WriteRequest {
-                    method: "test.mainAlbumValue",
-                    command: None,
-                    client: None,
-                },
-                move |write| {
-                    let conn = write.connection();
-                    let (cand_id, raw): (i64, String) = conn.query_row(
-                        "SELECT pc.id, pc.values_json
-                         FROM proposal_candidate pc
-                         JOIN proposal p ON p.id = pc.proposal_id
-                         WHERE p.public_id = ?1 AND pc.release_group_mbid = ?2",
-                        (main_pid.as_bytes(), GROUP),
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    let mut values: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
-                    let extras: Vec<serde_json::Value> = values
-                        .iter()
-                        .filter(|v| v["field"] == "mb_release_group")
-                        .map(|v| {
-                            serde_json::json!({
-                                "item": v["item"],
-                                "field": "album",
-                                "ordinal": 0,
-                                "value": "Tin Weather",
-                                "origin": "catalogue",
-                            })
-                        })
-                        .collect();
-                    values.extend(extras);
-                    conn.execute(
-                        "UPDATE proposal_candidate SET values_json = ?1 WHERE id = ?2",
-                        (serde_json::to_string(&values)?, cand_id),
-                    )?;
-                    Ok(String::new())
-                },
-            )
-            .unwrap();
 
         let batch = if reverse {
             vec![bonus, main]

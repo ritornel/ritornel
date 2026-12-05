@@ -125,6 +125,13 @@ pub const LIBRARY: &[Migration] = &[
             "../../ritornel-engine/migrations/library/0015_member_anchored_identity_and_curation_decision.sql"
         ),
     },
+    Migration {
+        version: 16,
+        name: "0016_resolver_task_and_catalog_revisions",
+        sql: include_str!(
+            "../../ritornel-engine/migrations/library/0016_resolver_task_and_catalog_revisions.sql"
+        ),
+    },
 ];
 
 /// What a run did.
@@ -950,7 +957,7 @@ mod tests {
             )
             .unwrap();
 
-        let migrated = run(&mut connection, LIBRARY, &FixedClock::at(3_000)).unwrap();
+        let migrated = run(&mut connection, &LIBRARY[..15], &FixedClock::at(3_000)).unwrap();
         assert_eq!((migrated.applied, migrated.version), (1, 15));
 
         let sound: String = connection
@@ -1370,5 +1377,416 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version, 14);
+    }
+
+    #[test]
+    fn migration_16_adds_catalog_revisions_facts_and_drops_legacy_tables() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        at_schema_nine(&mut connection);
+        run(&mut connection, &LIBRARY[..15], &FixedClock::at(2_000)).unwrap();
+        let migrated = run(&mut connection, LIBRARY, &FixedClock::at(3_000)).unwrap();
+        assert_eq!((migrated.applied, migrated.version), (1, 16));
+
+        let sound: String = connection
+            .query_row("PRAGMA integrity_check", [], sql_row::scalar)
+            .unwrap();
+        assert_eq!(sound, "ok");
+        let dangling: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(dangling, 0);
+
+        let rev: i64 = connection
+            .query_row(
+                "SELECT rev FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let cat_rev: i64 = connection
+            .query_row(
+                "SELECT catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let proj_rev: i64 = connection
+            .query_row(
+                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(cat_rev, rev);
+        assert_eq!(proj_rev, 0);
+
+        let present = tables(&connection);
+        for legacy in [
+            "proposal_evidence",
+            "proposal_candidate",
+            "proposal_item",
+            "proposal",
+            "evidence_claim",
+            "evidence_disc_item",
+            "evidence_disc",
+            "metadata_claim",
+            "identifier_claim",
+            "metadata_source",
+        ] {
+            assert!(!present.iter().any(|t| t == legacy), "still has {legacy}");
+        }
+        assert!(present.iter().any(|t| t == "source_item_facts"));
+
+        assert!(
+            connection
+                .execute("DELETE FROM schema_migration WHERE version = 16", [])
+                .is_err()
+        );
+        assert!(
+            connection
+                .execute(
+                    "UPDATE schema_migration SET name = 'tampered' WHERE version = 16",
+                    [],
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn migration_16_backfills_only_file_tags_and_inferred_claims_matching_extract() {
+        use ritornel_domain::extract::{Claim, EXTRACTOR_VERSION, extract};
+        use ritornel_domain::payload::{Audio, PAYLOAD_VERSION, Payload, Tag};
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        at_schema_nine(&mut connection);
+        run(&mut connection, &LIBRARY[..15], &FixedClock::at(2_000)).unwrap();
+
+        let source_id: i64 = connection
+            .query_row(
+                "SELECT id FROM source_instance ORDER BY id LIMIT 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        let rev: i64 = connection
+            .query_row(
+                "SELECT rev FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        for (kind, prec) in [
+            ("file_tags", 40),
+            ("inferred", 60),
+            ("musicbrainz", 20),
+            ("user", 10),
+        ] {
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO metadata_source (kind, precedence, rev)
+                     VALUES (?1, ?2, ?3)",
+                    (kind, prec, rev),
+                )
+                .unwrap();
+        }
+        let src_of = |conn: &Connection, kind: &str| -> i64 {
+            conn.query_row(
+                "SELECT id FROM metadata_source WHERE kind = ?1",
+                [kind],
+                sql_row::scalar,
+            )
+            .unwrap()
+        };
+        let (ms_file, ms_inf, ms_mb, ms_user) = (
+            src_of(&connection, "file_tags"),
+            src_of(&connection, "inferred"),
+            src_of(&connection, "musicbrainz"),
+            src_of(&connection, "user"),
+        );
+
+        let tag = |k: &str, v: &str| Tag {
+            key: k.to_owned(),
+            block: Some("vorbis".to_owned()),
+            sub: None,
+            values: vec![v.to_owned()],
+            binary_len: None,
+        };
+        let payload_one = Payload {
+            v: PAYLOAD_VERSION,
+            path: "Artist/Album/01 - Track One.flac".to_owned(),
+            size: 100_000,
+            mtime_ms: 1_000,
+            container: Some("flac".to_owned()),
+            audio: Some(Audio {
+                hash_scheme: 1,
+                hash: "11".repeat(32),
+                codec: "flac".to_owned(),
+                sample_rate: Some(44_100),
+                channels: Some(2),
+                bits: Some(16),
+                duration_ms: 180_000,
+                packets: 10,
+                payload_bytes: 99_000,
+                flac_md5: None,
+                opus_output_gain_q8: None,
+            }),
+            tags: vec![
+                tag("ARTIST", "Amber"),
+                tag("ALBUM", "Field"),
+                tag("ORIGINALDATE", "1999-05-01"),
+                tag(
+                    "MUSICBRAINZ_TRACKID",
+                    "11111111-1111-1111-1111-111111111111",
+                ),
+            ],
+            pictures: Vec::new(),
+            folder_images: Vec::new(),
+            error: None,
+        };
+        let expected_claims = extract(&payload_one);
+        assert!(
+            expected_claims
+                .iter()
+                .any(|c| c.identifier && c.name == "mb_recording")
+        );
+        assert!(
+            expected_claims
+                .iter()
+                .any(|c| c.source == ritornel_domain::Source::Inferred)
+        );
+
+        let make_item = |pid: [u8; 16], key: &str, hash: [u8; 32], payload: &str| -> (i64, i64) {
+            connection
+                .execute(
+                    "INSERT INTO source_item
+                       (public_id, source_instance_id, item_kind, provider_key,
+                        first_seen_at_ms, rev)
+                     VALUES (?1, ?2, 'file', ?3, 1000, ?4)",
+                    (pid, source_id, key, rev),
+                )
+                .unwrap();
+            let item = connection.last_insert_rowid();
+            connection
+                .execute(
+                    "INSERT INTO source_item_revision
+                       (source_item_id, revision_no, payload_hash, payload_json,
+                        observed_at_ms, rev)
+                     VALUES (?1, 1, ?2, ?3, 1000, ?4)",
+                    (item, hash, payload, rev),
+                )
+                .unwrap();
+            let rev_id = connection.last_insert_rowid();
+            connection
+                .execute(
+                    "UPDATE source_item SET current_revision_id = ?1 WHERE id = ?2",
+                    (rev_id, item),
+                )
+                .unwrap();
+            (item, rev_id)
+        };
+
+        let (item1, rev1) = make_item(
+            [0xA1; 16],
+            &payload_one.path,
+            [0xB1; 32],
+            &serde_json::to_string(&payload_one).unwrap(),
+        );
+        for c in &expected_claims {
+            let ms = match c.source {
+                ritornel_domain::Source::FileTags => ms_file,
+                ritornel_domain::Source::Inferred => ms_inf,
+            };
+            if c.identifier {
+                connection
+                    .execute(
+                        "INSERT INTO identifier_claim
+                           (source_item_id, revision_id, extractor_version, scope, namespace,
+                            value, ordinal, metadata_source_id, rev)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        (
+                            item1,
+                            rev1,
+                            EXTRACTOR_VERSION,
+                            c.scope.as_str(),
+                            &c.name,
+                            &c.value,
+                            c.ordinal,
+                            ms,
+                            rev,
+                        ),
+                    )
+                    .unwrap();
+            } else {
+                connection
+                    .execute(
+                        "INSERT INTO metadata_claim
+                           (source_item_id, revision_id, extractor_version, scope, field,
+                            value, ordinal, metadata_source_id, rev)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        (
+                            item1,
+                            rev1,
+                            EXTRACTOR_VERSION,
+                            c.scope.as_str(),
+                            &c.name,
+                            &c.value,
+                            c.ordinal,
+                            ms,
+                            rev,
+                        ),
+                    )
+                    .unwrap();
+            }
+        }
+        // Seed non-file sources on rev1 that migration 0016 must skip.
+        for (ms, field, val) in [
+            (ms_mb, "title", "MB Override"),
+            (ms_user, "album", "User Note"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO metadata_claim
+                       (source_item_id, revision_id, extractor_version, scope, field,
+                        value, ordinal, metadata_source_id, rev)
+                     VALUES (?1, ?2, ?3, 'track_appearance', ?4, ?5, 0, ?6, ?7)",
+                    (item1, rev1, EXTRACTOR_VERSION, field, val, ms, rev),
+                )
+                .unwrap();
+        }
+        // Seed rev2 with an `mbx` identifier (must NOT match literal `mb_`) and a
+        // `musicbrainz` claim (must be excluded).
+        let (item2, rev2) = make_item([0xA2; 16], "Artist/Album/02.flac", [0xB2; 32], "{}");
+        connection
+            .execute(
+                "INSERT INTO identifier_claim
+                   (source_item_id, revision_id, extractor_version, scope, namespace,
+                    value, ordinal, metadata_source_id, rev)
+                 VALUES (?1, ?2, ?3, 'recording', 'mbx', 'not-an-mbid', 0, ?4, ?5)",
+                (item2, rev2, EXTRACTOR_VERSION, ms_file, rev),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO metadata_claim
+                   (source_item_id, revision_id, extractor_version, scope, field,
+                    value, ordinal, metadata_source_id, rev)
+                 VALUES (?1, ?2, ?3, 'release', 'original_date', '2001', 0, ?4, ?5)",
+                (item2, rev2, EXTRACTOR_VERSION, ms_mb, rev),
+            )
+            .unwrap();
+        // Seed mixed legacy `library_command` rows (a catalog write followed by
+        // two later non-catalog commands) to verify `catalog_revision = rev`
+        // upper-bound backfill stays <= `library_meta.catalog_revision`.
+        let cmd_cat_rev_seed = rev;
+        let cmd_non_cat_1 = rev + 1;
+        let cmd_non_cat_2 = rev + 2;
+        for (r, method) in [
+            (cmd_non_cat_1, "history.import"),
+            (cmd_non_cat_2, "ratings.set"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO library_revision (rev, method, committed_at_ms)
+                     VALUES (?1, ?2, 1000)",
+                    (r, method),
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "UPDATE library_meta SET rev = ?1 WHERE id = 1",
+                [cmd_non_cat_2],
+            )
+            .unwrap();
+        for (cmd_id, fp, method, cmd_rev) in [
+            (
+                [0xC1; 16],
+                [0xD1; 32],
+                "corrections.confirm",
+                cmd_cat_rev_seed,
+            ),
+            ([0xC2; 16], [0xD2; 32], "history.import", cmd_non_cat_1),
+            ([0xC3; 16], [0xD3; 32], "ratings.set", cmd_non_cat_2),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO library_command
+                       (command_id, request_fingerprint, method, result_json, rev, created_at_ms)
+                     VALUES (?1, ?2, ?3, '{}', ?4, 1000)",
+                    (cmd_id, fp, method, cmd_rev),
+                )
+                .unwrap();
+        }
+
+        run(&mut connection, LIBRARY, &FixedClock::at(3_000)).unwrap();
+
+        sql_row! {
+            struct FactsRow {
+                claims_json: String,
+                has_mbid: i64,
+                has_original_date_year: i64,
+            }
+        }
+        let row1 = FactsRow::query_one(
+            &connection,
+            "FROM source_item_facts WHERE revision_id = ?1",
+            [rev1],
+        )
+        .unwrap();
+        assert_eq!((row1.has_mbid, row1.has_original_date_year), (1, 1));
+        let mut migrated1: Vec<Claim> = serde_json::from_str(&row1.claims_json).unwrap();
+        let mut expected_sorted = expected_claims;
+        let sort_key = |c: &Claim| {
+            (
+                c.identifier,
+                c.scope.as_str().to_owned(),
+                c.name.clone(),
+                c.ordinal,
+                c.source.as_str().to_owned(),
+                c.value.clone(),
+            )
+        };
+        migrated1.sort_by_key(sort_key);
+        expected_sorted.sort_by_key(sort_key);
+        assert_eq!(migrated1, expected_sorted);
+
+        let row2 = FactsRow::query_one(
+            &connection,
+            "FROM source_item_facts WHERE revision_id = ?1",
+            [rev2],
+        )
+        .unwrap();
+        assert_eq!((row2.has_mbid, row2.has_original_date_year), (0, 0));
+        let migrated2: Vec<Claim> = serde_json::from_str(&row2.claims_json).unwrap();
+        assert_eq!(migrated2.len(), 1);
+        assert_eq!(migrated2[0].name, "mbx");
+
+        let meta_cat_rev: i64 = connection
+            .query_row(
+                "SELECT catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(meta_cat_rev, cmd_non_cat_2);
+        for (cmd_id, expected_rev) in [
+            ([0xC1; 16], cmd_cat_rev_seed),
+            ([0xC2; 16], cmd_non_cat_1),
+            ([0xC3; 16], cmd_non_cat_2),
+        ] {
+            let cmd_cat_rev: i64 = connection
+                .query_row(
+                    "SELECT catalog_revision FROM library_command WHERE command_id = ?1",
+                    [cmd_id],
+                    sql_row::scalar,
+                )
+                .unwrap();
+            assert_eq!(cmd_cat_rev, expected_rev);
+            assert!(cmd_cat_rev <= meta_cat_rev);
+        }
     }
 }

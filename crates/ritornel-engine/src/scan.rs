@@ -17,7 +17,7 @@
 //! before a crash, and whose number was never saved, is found by its
 //! command ID and counted as done, and its counters are read from what it
 //! stored as its result ([`StepResult`]). Once the resolver's step has
-//! committed, nothing is walked again, and once the disc layouts' step has,
+//! committed, nothing is walked again, and once imported tracks are matched,
 //! the scan is finished.
 //!
 //! The resolver runs once, at the end, over the whole library, and only if
@@ -26,9 +26,9 @@
 //!
 //! The sidecars found with the audio, such as rip logs and CUE sheets, are
 //! read after the audio and before the resolver, and recorded in steps of
-//! their own, which do not make the resolver run. The disc layouts are
-//! derived from them last, when a write since the last derivation said they
-//! were due (docs/internals/corrections.md, "Disc layouts").
+//! their own, which do not make the resolver run. Disc layouts are derived
+//! on demand in memory from stored sidecars (docs/internals/corrections.md,
+//! "Disc layouts").
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -41,10 +41,9 @@ use ritornel_domain::payload::{FolderImage, Payload, Tag};
 use ritornel_domain::{Facts, Policy, Replacement, extract, judge_replacements};
 use serde::{Deserialize, Serialize};
 
-use crate::evidence_store::{KnownSidecar, LAYOUTS_METHOD, SIDECARS_METHOD, SidecarOp};
 use crate::jobs::{Job, Progress, step_command};
 use crate::media::{UNAVAILABLE, read_file, read_folder_image};
-use crate::scan_store::{Known, RecordOp, Source};
+use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
 use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Command, Error, Fingerprint, LibraryStore, Resolved, ServerStore, WriteRequest};
 
@@ -84,9 +83,14 @@ impl Default for ScanSettings {
 struct Checkpoint {
     #[serde(default)]
     summary: ScanSummary,
-    /// Whether the job has recorded something the resolver has not seen.
+    /// Whether the job has recorded file changes whose resolution or
+    /// post-resolve import matching has not yet finished.
     #[serde(default)]
     dirty: bool,
+    /// Whether all root reads and resolution have finished and only
+    /// `Phase::Match` remains.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    matching: bool,
     /// What was judged of replaced audio and is not recorded yet, by item.
     /// The files are judged together, so a scan taken up again keeps what
     /// was judged rather than judge the rest without those recorded.
@@ -123,7 +127,7 @@ impl Verdict {
 #[derive(Debug, Serialize, Deserialize)]
 struct StepResult {
     checkpoint: Checkpoint,
-    /// Whether the step is the scan's last: the disc layouts'.
+    /// Legacy pre-v0.2 flag retained for deserializing old scan checkpoints.
     #[serde(default)]
     last: bool,
 }
@@ -138,10 +142,10 @@ enum Phase {
     Sidecars,
     Resolve,
     /// The tracks other services named are judged against what the scan
-    /// made: after a resolve that wrote anything, and after a scan taken up
+    /// made: after a resolve that wrote anything, when the scan recorded file
+    /// changes already projected in the background, and after a scan taken up
     /// again whose resolve had committed.
     Match,
-    Layouts,
     Done,
 }
 
@@ -468,11 +472,17 @@ impl ScanRun {
         // found by its command ID, and is not done again. What it counted
         // is in what it stored. A step an older build wrote stored only how
         // many rows it wrote, and its counts are not known.
-        let (mut step, mut summary, mut dirty) = (job.step, checkpoint.summary, checkpoint.dirty);
+        let (mut step, mut summary, mut dirty, mut matching) = (
+            job.step,
+            checkpoint.summary,
+            checkpoint.dirty,
+            checkpoint.matching,
+        );
         let mut verdicts = checkpoint.verdicts;
         while let Some(result) = library.command_result(step_command(job.public_id, step + 1))? {
             step += 1;
             dirty = true;
+            matching = false;
             if let Ok(stored) = serde_json::from_str::<StepResult>(&result) {
                 summary = stored.checkpoint.summary;
                 dirty = stored.checkpoint.dirty;
@@ -483,11 +493,10 @@ impl ScanRun {
                 summary.releases += resolved.releases;
             }
         }
-        // Everything that needs the root is done before the resolver's step,
-        // and the layouts' is the scan's last. Once the resolver's has
-        // committed, nothing is walked again: a root that is offline now
-        // does not fail a scan that was done. Once the layouts' has, the
-        // scan is finished.
+        // Everything that needs the root is done before the resolver's step.
+        // Once the resolver's step has committed, nothing is walked again: a
+        // root that is offline now does not fail a scan that was done. A
+        // legacy pre-v0.2 final step receipt (`last = true`) is already done.
         let last = match step {
             0 => None,
             _ => library.command_result(step_command(job.public_id, step))?,
@@ -507,12 +516,14 @@ impl ScanRun {
             source,
             root,
             settings,
-            // A scan whose resolve committed may have stopped before it
-            // judged the tracks; judging them again changes nothing if it
-            // did not. One whose layouts' step committed is finished.
+            // A scan whose resolve committed (or whose changes were already
+            // projected before `Phase::Resolve`) may have stopped before it
+            // judged the tracks; resume directly in `Phase::Match` without
+            // walking the root again. A legacy pre-v0.2 final step receipt is
+            // already done.
             phase: if finished {
                 Phase::Done
-            } else if resolved {
+            } else if resolved || matching {
                 Phase::Match
             } else {
                 Phase::Walk
@@ -554,6 +565,11 @@ impl ScanRun {
     /// The job this run is of.
     pub fn job(&self) -> &Job {
         &self.job
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_match_phase(&self) -> bool {
+        self.phase == Phase::Match
     }
 
     /// The half of a step that touches files and no database: the walk, or
@@ -683,7 +699,7 @@ impl ScanRun {
     /// What a step of the scan's own stores as its result: the checkpoint
     /// once it has committed, with `summary` as its counters.
     fn step_result(&self, summary: ScanSummary) -> Result<String, Error> {
-        stored(summary, true, &self.verdicts, false)
+        stored(summary, true, &self.verdicts)
     }
 
     /// What follows every library commit of the job that the resolver
@@ -756,7 +772,7 @@ impl ScanRun {
                 if !ops.is_empty() {
                     self.verify_root()?;
                     let request = self.next_step_as(SIDECARS_METHOD);
-                    let receipt = stored(self.summary, self.dirty, &self.verdicts, false)?;
+                    let receipt = stored(self.summary, self.dirty, &self.verdicts)?;
                     library.record_sidecars(
                         request,
                         self.source.row,
@@ -770,32 +786,40 @@ impl ScanRun {
             Phase::Resolve => {
                 if self.dirty || library.needs_resolving()? {
                     self.label = Some("resolving".to_owned());
-                    if library.claims_are_stale()? {
-                        let request = self.next_step();
-                        library.rebuild_claims(request, self.cancel.clone())?;
-                        self.committed()?;
-                    }
                     let request = self.next_step();
                     match library.resolve_with(request, self.cancel.clone())? {
                         Some((_, resolved)) => {
                             self.summary.assignments += resolved.assignments;
                             self.summary.recordings += resolved.recordings;
                             self.summary.releases += resolved.releases;
-                            self.committed()?;
+                            self.dirty = false;
+                            self.fail_point()?;
                             // What the library holds changed: the tracks other
                             // services named are judged again next, so that
                             // a record bought has its plays at once.
                             self.phase = Phase::Match;
                         }
-                        // Nothing was written, so the step was not taken.
+                        // Nothing was written by explicit resolve (for example,
+                        // background projection or startup catch-up already
+                        // projected this scan's committed batches). Still run
+                        // the matcher whenever this scan committed file changes,
+                        // keeping `dirty` set until `Phase::Match` finishes so a
+                        // restart before matching cannot skip it.
                         None => {
                             self.step -= 1;
-                            self.phase = Phase::Layouts;
+                            self.label = None;
+                            if self.dirty {
+                                self.phase = Phase::Match;
+                            } else {
+                                self.phase = Phase::Done;
+                                return Ok(Some(self.summary));
+                            }
                         }
                     }
-                    self.dirty = false;
                 } else {
-                    self.phase = Phase::Layouts;
+                    self.phase = Phase::Done;
+                    self.label = None;
+                    return Ok(Some(self.summary));
                 }
                 self.label = None;
             }
@@ -803,18 +827,7 @@ impl ScanRun {
                 // A write of its own, which writes nothing when no binding
                 // moves, and so is safe to repeat.
                 library.match_library_with(self.cancel.clone())?;
-                self.phase = Phase::Layouts;
-            }
-            Phase::Layouts => {
-                // Due whenever a write since the last derivation said so,
-                // in this job or one that stopped before it got here.
-                if library.layouts_are_stale()? {
-                    self.label = Some("reading disc layouts".to_owned());
-                    let request = self.next_step_as(LAYOUTS_METHOD);
-                    let receipt = stored(self.summary, self.dirty, &self.verdicts, true)?;
-                    library.derive_layouts(request, receipt, self.cancel.clone())?;
-                    self.fail_point()?;
-                }
+                self.dirty = false;
                 self.phase = Phase::Done;
                 self.label = None;
                 return Ok(Some(self.summary));
@@ -1323,6 +1336,7 @@ impl ScanRun {
         let checkpoint = Checkpoint {
             summary: self.summary,
             dirty: self.dirty,
+            matching: self.phase == Phase::Match,
             verdicts: self.verdicts.clone(),
         };
         let signed = |number: u64| i64::try_from(number).unwrap_or(i64::MAX);
@@ -1356,22 +1370,21 @@ impl ScanRun {
 }
 
 /// What a step stores as its result ([`StepResult`]): the checkpoint, with
-/// `summary` as its counters and `dirty` as it is once the step has
-/// committed, the verdicts left to record, and whether the step is the
-/// scan's last.
+/// `summary` as its counters, `dirty` as it is once the step has committed,
+/// and the verdicts left to record.
 fn stored(
     summary: ScanSummary,
     dirty: bool,
     verdicts: &BTreeMap<i64, Verdict>,
-    last: bool,
 ) -> Result<String, Error> {
     Ok(serde_json::to_string(&StepResult {
         checkpoint: Checkpoint {
             summary,
             dirty,
+            matching: false,
             verdicts: verdicts.clone(),
         },
-        last,
+        last: false,
     })?)
 }
 

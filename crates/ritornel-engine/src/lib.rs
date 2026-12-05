@@ -43,7 +43,6 @@ mod delivery_store;
 mod device_counter;
 #[cfg(feature = "portable-sync")]
 mod device_log;
-mod evidence_store;
 #[cfg(test)]
 mod evidence_tests;
 mod export;
@@ -67,13 +66,12 @@ mod media;
 mod media_fixtures;
 mod platform;
 pub mod playback;
-mod proposal_store;
 #[cfg(test)]
 mod proposal_tests;
 mod ratings;
 mod record_health;
 mod replay_gain;
-mod resolve_store;
+mod resolver_task;
 mod scan;
 mod scan_store;
 #[cfg(test)]
@@ -120,7 +118,6 @@ pub use device_counter::{
 };
 #[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
-pub use evidence_store::{LAYOUTS_METHOD, SIDECARS_METHOD};
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
 pub use history_pages::Today;
 pub use history_store::{
@@ -136,10 +133,10 @@ pub use inspect::{
     InspectTableError, LibraryConflicts, LibraryQueueDepths, ServerOutboxPage, ServerQueueDepths,
 };
 pub use list::{ListError, View};
-pub use lookup_store::{Asked, FACTS_METHOD, KeptReply, reads_as_disc_reply};
+pub use lookup_store::{Asked, KeptReply, reads_as_disc_reply};
 pub use ratings::Said;
 pub use record_health::{Dismissal, Failing, LostScrobbles};
-pub use resolve_store::Resolved;
+pub use resolver_task::{CATALOG_PROJECT_METHOD, ProjectedWrite, ProjectionWait, Resolved};
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.
 pub use ritornel_contract::Id;
@@ -154,7 +151,7 @@ pub use ritornel_store::{
     SubjectKind, SystemClock, WriteRequest, Written, new_id, step_command, verify_signature,
 };
 pub use scan::{ScanRun, ScanSettings, run_scan, scan_summary};
-pub use scan_store::Source;
+pub use scan_store::{SIDECARS_METHOD, Source};
 pub use store_bridge::{LibraryStore, ServerStore};
 pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
 

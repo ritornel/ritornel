@@ -42,11 +42,10 @@ fn plan(connection: &Connection, sql: &str) -> Vec<String> {
 fn a_files_claims_and_an_accounts_loves_are_found_without_reading_every_row() {
     let mut connection = Connection::open_in_memory().unwrap();
     migrate::run(&mut connection, migrate::LIBRARY, &FixedClock::at(0)).unwrap();
-    // A rescan clears each changed file's claims before it writes them
-    // again, and an import of loves reads the newest of each.
+    // Reading a revision's cached facts uses its primary key, and an import of
+    // loves reads the newest of each.
     for sql in [
-        "DELETE FROM metadata_claim WHERE source_item_id = ?1",
-        "DELETE FROM identifier_claim WHERE source_item_id = ?1",
+        "SELECT claims_json FROM source_item_facts WHERE revision_id = ?1",
         crate::import_store::LOVED_NOW,
     ] {
         let plan = plan(&connection, sql);

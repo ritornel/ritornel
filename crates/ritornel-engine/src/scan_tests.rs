@@ -331,12 +331,18 @@ fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
     // Claims are this extractor's, and the embedded picture is the cover.
     assert_eq!(
         rig.one(
-            "SELECT count(DISTINCT extractor_version), min(extractor_version) FROM metadata_claim"
+            "SELECT count(DISTINCT extractor_version), min(extractor_version)
+             FROM source_item_facts",
         ),
         format!("1|{}", ritornel_domain::EXTRACTOR_VERSION)
     );
     assert_eq!(
-        rig.rows("SELECT namespace, value FROM identifier_claim WHERE scope = 'release_group'"),
+        rig.rows(
+            "SELECT json_extract(c.value, '$.name'), json_extract(c.value, '$.value')
+             FROM source_item_facts f, json_each(f.claims_json) c
+             WHERE json_extract(c.value, '$.identifier') = 1
+               AND json_extract(c.value, '$.scope') = 'ReleaseGroup'"
+        ),
         ["mb_release_group|99999999-8888-4777-8666-555555555555"]
     );
     assert_eq!(
@@ -594,16 +600,24 @@ fn a_retagged_file_keeps_its_item_and_asset_and_shows_its_new_tags() {
     // follows them.
     assert_eq!(
         rig.rows(&format!(
-            "SELECT c.value, c.revision_id = si.current_revision_id FROM metadata_claim c
-             JOIN source_item si ON si.id = c.source_item_id
-             JOIN metadata_source s ON s.id = c.metadata_source_id
-             WHERE c.source_item_id = {item} AND c.field = 'title' AND s.kind = 'file_tags'"
+            "SELECT json_extract(c.value, '$.value'), f.revision_id = si.current_revision_id
+             FROM source_item_facts f
+             JOIN source_item si ON si.current_revision_id = f.revision_id
+             JOIN json_each(f.claims_json) c
+             WHERE si.id = {item}
+               AND json_extract(c.value, '$.identifier') = 0
+               AND json_extract(c.value, '$.name') = 'title'
+               AND json_extract(c.value, '$.source') = 'FileTags'"
         )),
         ["Another Name Entirely|1"]
     );
     assert_eq!(
         rig.one(&format!(
-            "SELECT count(*) FROM identifier_claim WHERE source_item_id = {item}"
+            "SELECT count(*)
+             FROM source_item_facts f
+             JOIN source_item si ON si.current_revision_id = f.revision_id
+             JOIN json_each(f.claims_json) c
+             WHERE si.id = {item} AND json_extract(c.value, '$.identifier') = 1"
         )),
         "0"
     );

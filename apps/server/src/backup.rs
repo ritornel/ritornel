@@ -1170,7 +1170,6 @@ mod tests {
                  INSERT INTO library_revision SELECT * FROM cur.library_revision;
                  INSERT INTO listener SELECT * FROM cur.listener;
                  INSERT INTO history_endpoint SELECT * FROM cur.history_endpoint;
-                 INSERT INTO metadata_source SELECT * FROM cur.metadata_source;
                  DETACH DATABASE cur;",
             )
             .unwrap();
@@ -1275,7 +1274,9 @@ mod tests {
         let library = rusqlite::Connection::open(dir.library_db()).unwrap();
         library
             .execute_batch(
-                "CREATE TEMP TABLE later_migrations AS SELECT * FROM schema_migration WHERE version > 1;
+                "DROP TRIGGER IF EXISTS schema_migration_no_delete;
+                 CREATE TEMP TABLE later_migrations AS
+                   SELECT * FROM schema_migration WHERE version > 1;
                  DELETE FROM schema_migration WHERE version > 1;
                  CREATE TRIGGER fail_migration BEFORE INSERT ON schema_migration BEGIN
                    SELECT raise(ABORT, 'migration failed');

@@ -1123,6 +1123,7 @@ impl LibraryStore {
                 client,
             },
             move |write| {
+                write.mark_non_catalog();
                 let connection = write.connection();
                 if let Some(found) = find(connection, &service, &name)? {
                     return Ok(Id::from_bytes(found).to_string());
@@ -1302,6 +1303,7 @@ impl LibraryStore {
             },
             cancel,
             move |write| {
+                write.mark_non_catalog();
                 // Before the new records go in: what the library held is
                 // what is compared.
                 let found = if full {
@@ -1396,6 +1398,7 @@ impl LibraryStore {
             },
             cancel,
             move |write| {
+                write.mark_non_catalog();
                 let connection = write.connection();
                 let rows = rows_of(connection, account)?;
                 let mut made = Vec::new();
@@ -1506,7 +1509,10 @@ impl LibraryStore {
                 client: None,
             },
             cancel,
-            move |write| Ok(serde_json::to_string(&match_in(write, scope)?)?),
+            move |write| {
+                write.mark_non_catalog();
+                Ok(serde_json::to_string(&match_in(write, scope)?)?)
+            },
         )?;
         Ok(serde_json::from_str(&written.result_json)?)
     }

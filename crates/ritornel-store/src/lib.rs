@@ -53,11 +53,16 @@ pub use id::{new_id, new_ids};
 pub use invalidation::InvalidationSet;
 pub use jobs::{Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command};
 pub use library_store::{
-    Client, Command, CommitHook, Committed, Fingerprint, HistoryInputHook, LibraryMeta,
-    LibraryStore, OWN_PLAYER, SubjectKind, Write, WriteRequest, Written, add_player_endpoint,
+    AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection,
+    CatalogProjectionCommit, Client, Command, CommitHook, Committed, Fingerprint, HistoryInputHook,
+    LibraryMeta, LibraryStore, OWN_PLAYER, SubjectKind, Write, WriteRequest, Written,
+    add_player_endpoint,
 };
 pub use link_store::{HubLink, LinkSession};
-pub use ops::{OpsTableError, SERVER_TABLES, TableManifest, server_table};
+pub use ops::{
+    LIBRARY_TABLES, LibraryTableManifest, LibraryTableRole, OpsTableError, SERVER_TABLES,
+    TableManifest, library_table, server_table,
+};
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.
 pub use ritornel_contract::Id;

@@ -90,9 +90,9 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
              WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL GROUP BY 1 ORDER BY 2 DESC, 1",
         )?,
         files_with_musicbrainz_id: one(
-            "SELECT count(DISTINCT c.source_item_id) FROM identifier_claim c
-             JOIN source_item si ON si.id = c.source_item_id
-             WHERE c.namespace LIKE 'mb\\_%' ESCAPE '\\' AND si.retired_at_ms IS NULL",
+            "SELECT count(*) FROM source_item si
+             JOIN source_item_facts f ON f.revision_id = si.current_revision_id
+             WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL AND f.has_mbid = 1",
         )?,
         unresolved: one(&format!(
             "SELECT count(*) {READABLE} AND sr.audio_asset_id IS NOT NULL AND si.current_recording_id IS NULL"
@@ -140,13 +140,13 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
         // From a tag: a file of one of its releases carries an original
         // date that holds a year.
         groups_with_first_year_from_tag: live(
-            "SELECT count(DISTINCT rel.release_group_id) FROM metadata_claim c
-             JOIN live ON live.item = c.source_item_id
+            "SELECT count(DISTINCT rel.release_group_id) FROM live
+             JOIN source_item si ON si.id = live.item
+             JOIN source_item_facts f ON f.revision_id = si.current_revision_id
              JOIN track_appearance ta ON ta.id = live.appearance
              JOIN release rel ON rel.id = ta.release_id
              JOIN release_group g ON g.id = rel.release_group_id
-             WHERE c.field = 'original_date' AND c.value GLOB '[12][0-9][0-9][0-9]*'
-               AND g.display_first_year IS NOT NULL",
+             WHERE f.has_original_date_year = 1 AND g.display_first_year IS NOT NULL",
         )?,
         pictures: one("SELECT count(*) FROM picture")?,
         releases_with_cover: live(

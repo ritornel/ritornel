@@ -216,7 +216,7 @@ Two WAL-mode SQLite files cannot commit atomically together, so state lives in t
 | `library_meta` (library ID, hub server ID, epoch, revision counter) | `library.db` | Identifies the library and the single server allowed to write it |
 | `server` (registry of known servers) | `library.db` | Referenced by roots, history endpoints, and the hub pointer |
 | `library_revision` and `library_command` | `library.db` | Revision log and command idempotency receipts must commit with the library write |
-| Library settings (policy/rule versions, metadata source ranks) | `library.db` | Must follow the library if moved to another hub |
+| Library settings (policy/rule versions, identity preferences) | `library.db` | Must follow the library if moved to another hub |
 | `server_identity` (this server's UUIDv7 and Ed25519 key), local role record, local root paths (`root`, `kind` `'library'` or `'sync'`) | `server.db` | Machine-local identity and filesystem paths |
 | Client `session` rows, `hub_link` (on satellites), `service_session` tokens | `server.db` | Local authentication, hub link credentials, and external-service credentials |
 | Each player's `queue_entry` and `playback_session` rows, plus unified `observation_outbox` staging/delivery rows, by `player_uuid` | `server.db` | Machine-local playback state and crash-safe listen delivery |

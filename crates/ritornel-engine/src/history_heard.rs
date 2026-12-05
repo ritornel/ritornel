@@ -670,7 +670,8 @@ pub(crate) fn clear(connection: &Connection) -> Result<(), Error> {
 /// write: a bound play whose song's credit or record is no longer what it
 /// is linked to is linked again, and every name is found again. A play
 /// whose binding moved is derived again before this, and linked with it.
-pub(crate) fn catalog_changed(connection: &Connection, rev: i64) -> Result<(), Error> {
+pub(crate) fn catalog_changed(connection: &Connection, rev: i64) -> Result<bool, Error> {
+    let before = connection.total_changes();
     let mut linker = Linker::new(connection, rev);
     // Each bound play, with the library's artists and record it is linked
     // to.
@@ -735,14 +736,17 @@ pub(crate) fn catalog_changed(connection: &Connection, rev: i64) -> Result<(), E
     }
     // The catalog changed, so every name is found again.
     linker.library_moved = true;
-    linker.finish()
+    linker.finish()?;
+    Ok(connection.total_changes() > before)
 }
 
 /// Finds every name again by what the catalog holds now: after a file is
 /// retired, which can leave an artist or a record of the library without
 /// one.
-pub(crate) fn find_names_again(connection: &Connection, rev: i64) -> Result<(), Error> {
-    find_names(connection, rev, &mut Catalog::new(connection), None)
+pub(crate) fn find_names_again(connection: &Connection, rev: i64) -> Result<bool, Error> {
+    let before = connection.total_changes();
+    find_names(connection, rev, &mut Catalog::new(connection), None)?;
+    Ok(connection.total_changes() > before)
 }
 
 /// How often a row was heard, and its first and last local dates.

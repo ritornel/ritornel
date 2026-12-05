@@ -668,6 +668,7 @@ impl LibraryStore {
         let (sent, report_of) = std::sync::mpsc::channel();
         let session = request.client.map(|client| client.session);
         let written = self.write_guarded(request, cancel, move |write| {
+            write.mark_non_catalog();
             if let Some(stored) = stored_run(write.connection(), run)? {
                 return Ok(serde_json::to_string(&stored)?);
             }
@@ -732,6 +733,7 @@ impl LibraryStore {
             return Ok(stored);
         }
         let written = self.write_guarded(request, cancel, move |write| {
+            write.mark_non_catalog();
             let connection = write.connection();
             let row: i64 = connection.query_row(
                 "SELECT id FROM import_run WHERE public_id = ?1",

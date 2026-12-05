@@ -1,0 +1,1275 @@
+//! Resident in-RAM catalog state, snapshot hydration, incremental sync, and
+//! post-commit state application.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use ritornel_domain::key::{
+    ArtistIdKey, AudioAssetKey, CreditKey, EntityKey, ImageKey, RecordingKey, ReleaseGroupKey,
+    ReleaseKey, SourceItemKey, TrackKey,
+};
+use ritornel_domain::library::{
+    ArtistKeyKind, Current, ExistingArtistKey, ExistingCredit, ExistingGroup, ExistingRelease,
+    Item, Kind, Library, Method, Ref,
+};
+use ritornel_domain::payload::{PAYLOAD_VERSION, Payload, Tag};
+use ritornel_domain::{
+    Claim, EXTRACTOR_VERSION, Facts, NORMALIZER_VERSION, Scope, Source, extract,
+};
+use ritornel_store::CatalogDurableDelta;
+use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
+
+use super::plan::CommittedPatch;
+use super::{Text, rows, watermarks};
+use crate::Error;
+use crate::scan_store::VERSIONS_SETTING;
+use crate::walk::folder_of;
+
+/// Cached display columns of a `release_group` row:
+/// `(primary_type, secondary_types_json, first_date, first_year,
+///   display_release_id, presentation)`.
+type GroupShown = (Text, String, Text, Option<i64>, Option<ReleaseKey>, Text);
+/// Cached display columns of a `release` row:
+/// `(release_group_id, title, artist_credit_id, date, year, picture_id)`.
+type ReleaseShown = (
+    ReleaseGroupKey,
+    Text,
+    Option<CreditKey>,
+    Text,
+    Option<i64>,
+    Option<ImageKey>,
+);
+/// Cached display columns of a `track_appearance` row:
+/// `(title, artist_credit_id, disc_number, track_number, duration_ms, added_at_ms)`.
+type AppearanceShown = (
+    Text,
+    Option<CreditKey>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+#[derive(Debug, Clone)]
+pub(crate) struct FactsUpsert {
+    pub(crate) revision_id: i64,
+    pub(crate) claims_json: String,
+    pub(crate) has_mbid: bool,
+    pub(crate) has_original_date_year: bool,
+}
+
+fn has_year_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 4
+        && matches!(bytes.first(), Some(b'1' | b'2'))
+        && bytes
+            .get(1..4)
+            .is_some_and(|r| r.iter().all(u8::is_ascii_digit))
+}
+
+pub(crate) fn facts_upsert(revision_id: i64, claims: &[Claim]) -> Result<FactsUpsert, Error> {
+    let has_mbid = claims
+        .iter()
+        .any(|c| c.identifier && c.name.starts_with("mb_"));
+    let has_original_date_year = claims
+        .iter()
+        .any(|c| !c.identifier && c.name == "original_date" && has_year_prefix(&c.value));
+    Ok(FactsUpsert {
+        revision_id,
+        claims_json: serde_json::to_string(claims)?,
+        has_mbid,
+        has_original_date_year,
+    })
+}
+
+/// Legacy pre-0016 `invent` payload format (`{"invented":true,...}`), preserved
+/// so existing invented libraries hydrate cleanly after migration `0016`.
+#[derive(Deserialize)]
+struct LegacyInventedPayload {
+    invented: bool,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+}
+
+fn extract_claims_from_payload(
+    payload_json: &str,
+    duration_ms: Option<i64>,
+) -> Result<Vec<Claim>, Error> {
+    if payload_json.trim() == "{}" {
+        return Ok(Vec::new());
+    }
+    match serde_json::from_str::<Payload>(payload_json) {
+        Ok(payload) => Ok(extract(&payload)),
+        Err(err) => {
+            if let Ok(legacy) = serde_json::from_str::<LegacyInventedPayload>(payload_json)
+                && legacy.invented
+            {
+                if legacy.path.is_empty() && legacy.tags.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let tags = legacy
+                    .tags
+                    .into_iter()
+                    .filter(|(_, value)| !value.is_empty())
+                    .map(|(key, value)| Tag {
+                        key: key.to_ascii_uppercase(),
+                        block: Some("vorbis".to_owned()),
+                        sub: None,
+                        values: vec![value],
+                        binary_len: None,
+                    })
+                    .collect();
+                let payload = Payload {
+                    v: PAYLOAD_VERSION,
+                    path: legacy.path,
+                    size: 0,
+                    mtime_ms: 0,
+                    container: None,
+                    audio: None,
+                    tags,
+                    pictures: Vec::new(),
+                    folder_images: Vec::new(),
+                    error: None,
+                };
+                let mut claims = extract(&payload);
+                if let Some(ms) = duration_ms.filter(|&ms| ms > 0) {
+                    claims.push(Claim {
+                        identifier: false,
+                        scope: Scope::TrackAppearance,
+                        name: "duration_ms".to_owned(),
+                        value: ms.to_string(),
+                        ordinal: 0,
+                        source: Source::FileTags,
+                    });
+                }
+                return Ok(claims);
+            }
+            Err(err.into())
+        }
+    }
+}
+
+/// Reads extracted claims for `revision_id` from `source_item_facts`, falling
+/// back to extracting from `source_item_revision.payload_json` if stale/missing.
+pub(crate) fn claims_for_revision(
+    connection: &Connection,
+    revision_id: i64,
+) -> Result<Vec<Claim>, Error> {
+    let cached: Option<(i64, String)> = connection
+        .prepare_cached(
+            "SELECT extractor_version, claims_json FROM source_item_facts WHERE revision_id = ?1",
+        )?
+        .query_row([revision_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    if let Some((ver, ref json)) = cached
+        && ver == EXTRACTOR_VERSION
+    {
+        return Ok(serde_json::from_str(json)?);
+    }
+    let payload: Option<(String, Option<i64>)> = connection
+        .prepare_cached(
+            "SELECT sr.payload_json, aa.duration_ms
+             FROM source_item_revision sr
+             LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+             WHERE sr.id = ?1",
+        )?
+        .query_row([revision_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    match payload {
+        Some((json, _)) if json.trim() == "{}" => match cached {
+            Some((_, saved)) => Ok(serde_json::from_str(&saved)?),
+            None => Ok(Vec::new()),
+        },
+        Some((json, duration_ms)) => extract_claims_from_payload(&json, duration_ms),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// What the derived catalog rows show now, for [`super::plan::Plan`] to diff against.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Shown {
+    pub(super) artists: HashMap<ArtistIdKey, (Text, Text, Text)>,
+    pub(super) recordings: HashMap<RecordingKey, (Text, Option<CreditKey>)>,
+    pub(super) groups: HashMap<ReleaseGroupKey, GroupShown>,
+    pub(super) releases: HashMap<ReleaseKey, ReleaseShown>,
+    pub(super) appearances: HashMap<TrackKey, AppearanceShown>,
+    pub(crate) successors: HashMap<EntityKey, EntityKey>,
+    pub(super) live_members: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
+    pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
+    pub(super) search: HashMap<TrackKey, (String, String, String)>,
+    pub(super) versions: Text,
+    pub(super) revision: i64,
+    pub(crate) catalog_revision: i64,
+    pub(crate) projected_catalog_revision: i64,
+}
+
+pub(super) type EntityMembers = HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>;
+
+/// Loads live and unrecorded-empty entity membership keyed by `(Kind, EntityKey)`.
+fn load_entity_members(
+    connection: &Connection,
+    emptied: &HashMap<(Kind, EntityKey), (i64, Vec<SourceItemKey>)>,
+) -> Result<(EntityMembers, EntityMembers), Error> {
+    let mut live: EntityMembers = HashMap::new();
+    let mut unrecorded: HashMap<(Kind, EntityKey), (i64, BTreeSet<SourceItemKey>)> = HashMap::new();
+    let mut retired = Vec::new();
+    for (item, retired_at, slots) in rows(
+        connection,
+        "SELECT a.source_item_id, si.retired_at_ms, a.recording_id, a.appearance_id,
+                ta.release_id, rel.release_group_id
+         FROM assignment a
+         JOIN source_item si ON si.id = a.source_item_id
+         LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
+         LEFT JOIN release rel ON rel.id = ta.release_id
+         WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'",
+        |row| {
+            Ok((
+                SourceItemKey::from_raw(row.get(0)?),
+                row.get::<_, Option<i64>>(1)?,
+                [
+                    Some((Kind::Recording, EntityKey::from_raw(row.get(2)?))),
+                    row.get::<_, Option<i64>>(3)?
+                        .map(|id| (Kind::TrackAppearance, EntityKey::from_raw(id))),
+                    row.get::<_, Option<i64>>(4)?
+                        .map(|id| (Kind::Release, EntityKey::from_raw(id))),
+                    row.get::<_, Option<i64>>(5)?
+                        .map(|id| (Kind::ReleaseGroup, EntityKey::from_raw(id))),
+                ],
+            ))
+        },
+    )? {
+        if let Some(at) = retired_at {
+            retired.push((item, at, slots));
+        } else {
+            for key in slots.into_iter().flatten() {
+                live.entry(key).or_default().insert(item);
+            }
+        }
+    }
+    for (item, retired_at, slots) in retired {
+        for key in slots.into_iter().flatten() {
+            if live.contains_key(&key) || emptied.contains_key(&key) {
+                continue;
+            }
+            let entry = unrecorded
+                .entry(key)
+                .or_insert_with(|| (retired_at, BTreeSet::new()));
+            if retired_at > entry.0 {
+                entry.0 = retired_at;
+                entry.1.clear();
+            }
+            if retired_at == entry.0 {
+                entry.1.insert(item);
+            }
+        }
+    }
+    Ok((
+        live,
+        unrecorded.into_iter().map(|(k, (_, s))| (k, s)).collect(),
+    ))
+}
+
+/// Shared item + cover + facts loader for both full hydration (`since = None`)
+/// and incremental durable sync (`since = Some(rev)`).
+fn load_items(
+    connection: &Connection,
+    since: Option<i64>,
+    cached_facts: Option<&HashMap<i64, (i64, String)>>,
+    pending_facts: &mut Vec<FactsUpsert>,
+) -> Result<Vec<Item>, Error> {
+    let mut item_stmt = connection.prepare_cached(
+        "SELECT si.id, si.source_instance_id, si.provider_key, si.current_revision_id,
+                sr.audio_asset_id, coalesce(aa.lossless, 0), aa.duration_ms,
+                si.retired_at_ms IS NOT NULL, si.first_seen_at_ms
+         FROM source_item si
+         LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
+         LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+         WHERE si.item_kind = 'file' AND (?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1)
+         ORDER BY si.first_seen_at_ms, si.id",
+    )?;
+    let raw_items: Vec<_> = item_stmt
+        .query_map([since], |row| {
+            Ok((
+                SourceItemKey::from_raw(row.get(0)?),
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?.map(AudioAssetKey::from_raw),
+                row.get::<_, bool>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, bool>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    drop(item_stmt);
+    if raw_items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut covers: HashMap<SourceItemKey, (u8, ImageKey)> = HashMap::new();
+    let mut cover_stmt = connection.prepare_cached(
+        "SELECT si.id, rp.picture_id, rp.source_kind = 'embedded', rp.picture_type
+         FROM revision_picture rp
+         JOIN source_item si ON si.current_revision_id = rp.revision_id
+         LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
+         WHERE si.item_kind = 'file' AND (?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1)
+         ORDER BY si.id, rp.position",
+    )?;
+    for row in cover_stmt.query_map([since], |row| {
+        Ok((
+            SourceItemKey::from_raw(row.get(0)?),
+            ImageKey::from_raw(row.get(1)?),
+            row.get::<_, bool>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))
+    })? {
+        let (item, picture, embedded, kind) = row?;
+        let rank = match (embedded, kind) {
+            (true, Some(3)) => 0,
+            (false, _) => 1,
+            (true, _) => 2,
+        };
+        let slot = covers.entry(item).or_insert((rank, picture));
+        if rank < slot.0 {
+            *slot = (rank, picture);
+        }
+    }
+    drop(cover_stmt);
+
+    let mut facts_stmt = connection.prepare_cached(
+        "SELECT extractor_version, claims_json FROM source_item_facts WHERE revision_id = ?1",
+    )?;
+    let mut payload_stmt =
+        connection.prepare_cached("SELECT payload_json FROM source_item_revision WHERE id = ?1")?;
+    let mut items = Vec::with_capacity(raw_items.len());
+    for (id, source, path, rev_id, audio, lossless, duration_ms, retired, first_seen_ms) in
+        raw_items
+    {
+        let facts = match rev_id {
+            Some(rev_id) => {
+                let cached = match cached_facts {
+                    Some(map) => map.get(&rev_id).cloned(),
+                    None => facts_stmt
+                        .query_row([rev_id], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .optional()?,
+                };
+                if let Some((ver, json)) = &cached
+                    && *ver == EXTRACTOR_VERSION
+                {
+                    let claims: Vec<Claim> = serde_json::from_str(json)?;
+                    Facts::from_claims(&claims)
+                } else {
+                    let json: String = payload_stmt.query_row([rev_id], |r| r.get(0))?;
+                    let claims = if json.trim() == "{}" {
+                        match &cached {
+                            Some((_, saved)) => serde_json::from_str(saved)?,
+                            None => Vec::new(),
+                        }
+                    } else {
+                        extract_claims_from_payload(&json, duration_ms)?
+                    };
+                    pending_facts.push(facts_upsert(rev_id, &claims)?);
+                    Facts::from_claims(&claims)
+                }
+            }
+            None => Facts::default(),
+        };
+        items.push(Item {
+            id,
+            folder: format!("{source}/{}", folder_of(&path)),
+            audio,
+            lossless,
+            retired,
+            first_seen_ms,
+            cover: covers.get(&id).map(|(_, p)| *p),
+            facts,
+            held: Vec::new(),
+            current: None,
+        });
+    }
+    Ok(items)
+}
+
+fn load_raw_curation(connection: &Connection) -> Result<Vec<(i64, String, String)>, Error> {
+    rows(
+        connection,
+        "SELECT d.id, d.kind, d.record FROM curation_decision d
+         WHERE d.kind <> 'withdraw'
+           AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
+         ORDER BY d.id ASC",
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+}
+
+struct LoadedSnapshot {
+    library: Library,
+    shown: Shown,
+    base_facts: HashMap<SourceItemKey, Facts>,
+    pending_facts: Vec<FactsUpsert>,
+    raw_curation: Vec<(i64, String, String)>,
+}
+
+/// Reads the library and derived catalog state in one read transaction.
+pub(crate) fn load_in(connection: &Connection) -> Result<(Library, Shown), Error> {
+    let loaded = load_snapshot(connection)?;
+    Ok((loaded.library, loaded.shown))
+}
+
+fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
+    let mut library = Library::default();
+    let mut shown = Shown::default();
+    let mut pending_facts = Vec::new();
+
+    let cached_facts: HashMap<i64, (i64, String)> = rows(
+        connection,
+        "SELECT revision_id, extractor_version, claims_json FROM source_item_facts",
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
+            ))
+        },
+    )?
+    .into_iter()
+    .collect();
+
+    let mut current: HashMap<SourceItemKey, Current> = HashMap::new();
+    for (item, recording, appearance, method, actor, needs_review, across_albums) in rows(
+        connection,
+        "SELECT a.source_item_id, a.recording_id, a.appearance_id, d.method, d.actor_kind,
+                d.needs_review, json_extract(d.evidence_json, '$.across_albums') IS NOT NULL
+         FROM assignment a JOIN identity_decision d ON d.id = a.decision_id
+         JOIN source_item si ON si.id = a.source_item_id
+         WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'",
+        |r| {
+            Ok((
+                SourceItemKey::from_raw(r.get(0)?),
+                RecordingKey::from_raw(r.get(1)?),
+                r.get::<_, Option<i64>>(2)?.map(TrackKey::from_raw),
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, bool>(6)?,
+            ))
+        },
+    )? {
+        current.insert(
+            item,
+            Current {
+                recording,
+                appearance,
+                method: Method::parse(&method).ok_or(Error::Corrupt("a decision's method"))?,
+                by_user: actor != "resolver",
+                needs_review,
+                across_albums,
+            },
+        );
+    }
+
+    library.items = load_items(connection, None, Some(&cached_facts), &mut pending_facts)?;
+    for item in &mut library.items {
+        item.current = current.get(&item.id).copied();
+    }
+    let mut base_facts = HashMap::new();
+
+    shown.recordings = rows(
+        connection,
+        "SELECT id, display_title, display_artist_credit_id FROM recording",
+        |r| {
+            Ok((
+                RecordingKey::from_raw(r.get(0)?),
+                (
+                    r.get(1)?,
+                    r.get::<_, Option<i64>>(2)?.map(CreditKey::from_raw),
+                ),
+            ))
+        },
+    )?
+    .into_iter()
+    .collect();
+    for (id, rec, rel, disp) in rows(
+        connection,
+        "SELECT id, recording_id, release_id, display_title, display_artist_credit_id,
+                display_disc_number, display_track_number, display_duration_ms, display_added_at_ms
+         FROM track_appearance",
+        |r| {
+            Ok((
+                TrackKey::from_raw(r.get(0)?),
+                RecordingKey::from_raw(r.get(1)?),
+                r.get::<_, Option<i64>>(2)?.map(ReleaseKey::from_raw),
+                (
+                    r.get(3)?,
+                    r.get::<_, Option<i64>>(4)?.map(CreditKey::from_raw),
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ),
+            ))
+        },
+    )? {
+        library.appearances.insert(id, (rec, rel));
+        shown.appearances.insert(id, disp);
+    }
+    for (id, group, disp) in rows(
+        connection,
+        "SELECT id, release_group_id, display_title, display_artist_credit_id,
+                display_date, display_year, display_picture_id
+         FROM release",
+        |r| {
+            let group = ReleaseGroupKey::from_raw(r.get(1)?);
+            Ok((
+                ReleaseKey::from_raw(r.get(0)?),
+                group,
+                (
+                    group,
+                    r.get(2)?,
+                    r.get::<_, Option<i64>>(3)?.map(CreditKey::from_raw),
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get::<_, Option<i64>>(6)?.map(ImageKey::from_raw),
+                ),
+            ))
+        },
+    )? {
+        library.releases.insert(
+            id,
+            ExistingRelease {
+                chosen_group: None,
+                group,
+            },
+        );
+        shown.releases.insert(id, disp);
+    }
+    for (id, disp) in rows(
+        connection,
+        "SELECT id, display_primary_type, display_secondary_types_json, display_first_date,
+                display_first_year, display_release_id, presentation
+         FROM release_group",
+        |r| {
+            Ok((
+                ReleaseGroupKey::from_raw(r.get(0)?),
+                (
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, Option<i64>>(5)?.map(ReleaseKey::from_raw),
+                    r.get(6)?,
+                ),
+            ))
+        },
+    )? {
+        library.groups.insert(id, ExistingGroup::default());
+        shown.groups.insert(id, disp);
+    }
+
+    library.artist_keys_by = connection
+        .query_row(
+            "SELECT json_extract(value_json, '$.normalizer') FROM library_setting WHERE key = ?1",
+            [VERSIONS_SETTING],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .filter(|v| *v != NORMALIZER_VERSION);
+    shown.artists = rows(
+        connection,
+        "SELECT id, display_name, display_sort_name, match_name FROM artist ORDER BY id",
+        |r| {
+            Ok((
+                ArtistIdKey::from_raw(r.get(0)?),
+                (r.get(1)?, r.get(2)?, r.get(3)?),
+            ))
+        },
+    )?
+    .into_iter()
+    .collect();
+    for (kind, value, artist, normalizer_version) in rows(
+        connection,
+        "SELECT key_kind, key_value, artist_id, normalizer_version FROM artist_key ORDER BY id",
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                ArtistIdKey::from_raw(r.get(2)?),
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        },
+    )? {
+        let kind = ArtistKeyKind::parse(&kind).ok_or(Error::Corrupt("an artist key's kind"))?;
+        library.artist_keys.push(ExistingArtistKey {
+            kind,
+            value,
+            artist,
+            normalizer_version,
+        });
+    }
+
+    let mut credits: HashMap<CreditKey, ExistingCredit> = rows(
+        connection,
+        "SELECT id, display_text FROM artist_credit",
+        |r| {
+            let id = CreditKey::from_raw(r.get(0)?);
+            Ok((
+                id,
+                ExistingCredit {
+                    id,
+                    text: r.get(1)?,
+                    names: Vec::new(),
+                },
+            ))
+        },
+    )?
+    .into_iter()
+    .collect();
+    for (credit, artist, name, join) in rows(
+        connection,
+        "SELECT artist_credit_id, artist_id, credited_name, join_phrase
+         FROM artist_credit_name ORDER BY artist_credit_id, position",
+        |r| {
+            Ok((
+                CreditKey::from_raw(r.get(0)?),
+                ArtistIdKey::from_raw(r.get(1)?),
+                r.get(2)?,
+                r.get(3)?,
+            ))
+        },
+    )? {
+        if let Some(c) = credits.get_mut(&credit) {
+            c.names.push((artist, name, join));
+        }
+    }
+    library.credits = credits.into_values().collect();
+    library.credits.sort_by_key(|c| c.id);
+
+    for (entity, kind, item) in rows(
+        connection,
+        "SELECT m.entity_id, e.kind, m.source_item_id
+         FROM entity_origin_memory m JOIN entity e ON e.id = m.entity_id
+         ORDER BY m.entity_id, m.source_item_id",
+        |r| {
+            Ok((
+                EntityKey::from_raw(r.get(0)?),
+                r.get::<_, String>(1)?,
+                SourceItemKey::from_raw(r.get(2)?),
+            ))
+        },
+    )? {
+        if let Some(kind) = Kind::parse_entity_kind(&kind) {
+            library
+                .origin_memory
+                .entry((kind, entity))
+                .or_default()
+                .push(item);
+        }
+    }
+    for (entity, kind, item, rev) in rows(
+        connection,
+        "SELECT m.entity_id, e.kind, m.source_item_id, m.rev
+         FROM entity_emptied_memory m JOIN entity e ON e.id = m.entity_id
+         ORDER BY m.entity_id, m.source_item_id",
+        |r| {
+            Ok((
+                EntityKey::from_raw(r.get(0)?),
+                r.get::<_, String>(1)?,
+                SourceItemKey::from_raw(r.get(2)?),
+                r.get::<_, i64>(3)?,
+            ))
+        },
+    )? {
+        if let Some(kind) = Kind::parse_entity_kind(&kind) {
+            let entry = library
+                .emptied_memory
+                .entry((kind, entity))
+                .or_insert_with(|| (rev, Vec::new()));
+            entry.0 = entry.0.max(rev);
+            entry.1.push(item);
+        }
+    }
+    let (live_members, unrecorded_empties) =
+        load_entity_members(connection, &library.emptied_memory)?;
+    shown.live_members = live_members;
+    shown.unrecorded_empties = unrecorded_empties;
+
+    shown.successors = rows(
+        connection,
+        "SELECT entity_id, successor_id FROM entity_successor",
+        |r| {
+            Ok((
+                EntityKey::from_raw(r.get(0)?),
+                EntityKey::from_raw(r.get(1)?),
+            ))
+        },
+    )?
+    .into_iter()
+    .collect();
+
+    let raw_curation = load_raw_curation(connection)?;
+    crate::curation_store::apply_active_decision_rows(
+        &mut library,
+        raw_curation.clone(),
+        &HashSet::new(),
+        Some(&mut base_facts),
+    )?;
+
+    shown.search = rows(
+        connection,
+        "SELECT rowid, title, artist, album FROM search_text",
+        |r| {
+            Ok((
+                TrackKey::from_raw(r.get(0)?),
+                (
+                    r.get::<_, Text>(1)?.unwrap_or_default(),
+                    r.get::<_, Text>(2)?.unwrap_or_default(),
+                    r.get::<_, Text>(3)?.unwrap_or_default(),
+                ),
+            ))
+        },
+    )?
+    .into_iter()
+    .collect();
+    let wm = watermarks(connection)?;
+    shown.revision = wm.rev;
+    shown.catalog_revision = wm.catalog_rev;
+    shown.projected_catalog_revision = wm.projected_catalog_rev;
+    shown.versions = connection
+        .query_row(
+            "SELECT value_json FROM library_setting WHERE key = ?1",
+            [VERSIONS_SETTING],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(LoadedSnapshot {
+        library,
+        shown,
+        base_facts,
+        pending_facts,
+        raw_curation,
+    })
+}
+
+pub(crate) struct ResidentCatalog {
+    pub(crate) library: Library,
+    pub(crate) shown: Shown,
+    pub(crate) base_facts: HashMap<SourceItemKey, Facts>,
+    pub(super) pending_facts: Vec<FactsUpsert>,
+    pub(crate) raw_curation: Vec<(i64, String, String)>,
+    item_pos: HashMap<SourceItemKey, usize>,
+    pub(super) hydrated_rev: i64,
+    pub(super) projected_catalog_rev: i64,
+}
+
+enum SyncDelta {
+    Rehydrate,
+    Unchanged {
+        cat_rev: i64,
+        proj_rev: i64,
+    },
+    Incremental {
+        rev: i64,
+        cat_rev: i64,
+        proj_rev: i64,
+        item_updates: Vec<Item>,
+        new_facts: Vec<FactsUpsert>,
+        new_decisions: Option<Vec<(i64, String, String)>>,
+    },
+}
+
+fn clear_answer_ledger(library: &mut Library, base_facts: &HashMap<SourceItemKey, Facts>) {
+    for item in &mut library.items {
+        if !item.held.is_empty() {
+            if let Some(base) = base_facts.get(&item.id) {
+                item.facts = base.clone();
+            }
+            item.held.clear();
+        }
+    }
+    library.answer_joins.clear();
+    library.noes = Default::default();
+}
+
+/// Resets answer-ledger curation (`confirm`, `decline`, `stop_asking`,
+/// `keep_apart`) on a `Library`, omitting decision IDs in `undone`.
+pub(crate) fn reset_answers_for_undo(
+    library: &mut Library,
+    base_facts: &HashMap<SourceItemKey, Facts>,
+    raw_curation: &[(i64, String, String)],
+    undone: &HashSet<i64>,
+) -> Result<(), Error> {
+    clear_answer_ledger(library, base_facts);
+    let answer_rows: Vec<(i64, String, String)> = raw_curation
+        .iter()
+        .filter(|(_, k, _)| {
+            matches!(
+                k.as_str(),
+                "confirm" | "decline" | "stop_asking" | "keep_apart"
+            )
+        })
+        .cloned()
+        .collect();
+    crate::curation_store::apply_active_decision_rows(library, answer_rows, undone, None)
+}
+
+impl ResidentCatalog {
+    pub(super) fn hydrate(store: &ritornel_store::LibraryStore) -> Result<Self, Error> {
+        let loaded = store.read_snapshot(load_snapshot)?;
+        let item_pos = loaded
+            .library
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, it)| (it.id, idx))
+            .collect();
+        let hydrated_rev = loaded.shown.revision;
+        let projected_catalog_rev = loaded.shown.projected_catalog_revision;
+        Ok(Self {
+            library: loaded.library,
+            shown: loaded.shown,
+            base_facts: loaded.base_facts,
+            pending_facts: loaded.pending_facts,
+            raw_curation: loaded.raw_curation,
+            item_pos,
+            hydrated_rev,
+            projected_catalog_rev,
+        })
+    }
+
+    /// Current canonical release row ID for a live item, directly from resident state.
+    pub(crate) fn canonical_release_of(&self, item: &Item) -> Option<i64> {
+        if item.retired {
+            return None;
+        }
+        let app = item.current?.appearance?;
+        let rel = self.library.appearances.get(&app)?.1?;
+        let key = EntityKey::from_raw(rel.raw());
+        Some(
+            self.shown
+                .successors
+                .get(&key)
+                .copied()
+                .map_or(rel.raw(), EntityKey::raw),
+        )
+    }
+
+    fn reset_and_apply_curation(&mut self) -> Result<(), Error> {
+        clear_answer_ledger(&mut self.library, &self.base_facts);
+        self.base_facts.clear();
+        self.library.edits.clear();
+        self.library.exclusions.clear();
+        self.library.aliases.clear();
+        self.library.artist_merges.clear();
+        self.library.recording_merges.clear();
+        self.library.release_merges.clear();
+        self.library.track_merges.clear();
+        for rel in self.library.releases.values_mut() {
+            rel.chosen_group = None;
+        }
+        for grp in self.library.groups.values_mut() {
+            grp.presentation = None;
+            grp.preferred_release = None;
+        }
+        crate::curation_store::apply_active_decision_rows(
+            &mut self.library,
+            self.raw_curation.clone(),
+            &HashSet::new(),
+            Some(&mut self.base_facts),
+        )
+    }
+
+    /// Incrementally syncs committed durable writes since `self.hydrated_rev`.
+    ///
+    /// Returns `(catalog_rev, projected_catalog_rev, rehydrated)`.
+    pub(super) fn sync_durable(
+        &mut self,
+        store: &Arc<ritornel_store::LibraryStore>,
+    ) -> Result<(i64, i64, bool), Error> {
+        let (since, expected_proj) = (self.hydrated_rev, self.projected_catalog_rev);
+        let expected_versions = self.shown.versions.clone();
+        let store_for_snap = Arc::clone(store);
+        let synced = store.read_snapshot(move |conn| {
+            // Pin the SQLite WAL snapshot FIRST, then read `write_revs_since`
+            // (recorded before `transaction.commit()` with Release ordering),
+            // so any commit visible in this snapshot is guaranteed to be
+            // reflected in `check_*`.
+            let wm = watermarks(conn)?;
+            if wm.projected_catalog_rev != expected_proj {
+                return Ok(SyncDelta::Rehydrate);
+            }
+            if wm.rev == since {
+                return Ok(SyncDelta::Unchanged {
+                    cat_rev: wm.catalog_rev,
+                    proj_rev: wm.projected_catalog_rev,
+                });
+            }
+            let (check_external, check_items, check_curation) =
+                store_for_snap.write_revs_since(since);
+            if check_external {
+                let stored_versions: Text = conn
+                    .query_row(
+                        "SELECT value_json FROM library_setting WHERE key = ?1",
+                        [VERSIONS_SETTING],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if stored_versions != expected_versions {
+                    return Ok(SyncDelta::Rehydrate);
+                }
+                let external_mutation: bool = conn.query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM assignment a
+                         JOIN source_item si ON si.id = a.source_item_id
+                         WHERE a.rev > ?1 AND si.item_kind = 'file'
+                     )
+                     OR EXISTS (SELECT 1 FROM artist_key WHERE rev > ?1)
+                     OR EXISTS (SELECT 1 FROM entity_successor WHERE rev > ?1)
+                     OR EXISTS (SELECT 1 FROM entity_origin_memory WHERE rev > ?1)
+                     OR EXISTS (SELECT 1 FROM entity_emptied_memory WHERE rev > ?1)
+                     OR EXISTS (SELECT 1 FROM source_item_facts WHERE rev > ?1)
+                     OR EXISTS (
+                         SELECT 1 FROM source_item si
+                         JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                         LEFT JOIN source_item_facts f ON f.revision_id = sr.id
+                         WHERE si.item_kind = 'file'
+                           AND (f.revision_id IS NULL OR f.extractor_version <> ?2)
+                     )",
+                    (since, EXTRACTOR_VERSION),
+                    |r| r.get(0),
+                )?;
+                if external_mutation {
+                    return Ok(SyncDelta::Rehydrate);
+                }
+            }
+            let mut new_facts = Vec::new();
+            let item_updates = if check_items {
+                load_items(conn, Some(since), None, &mut new_facts)?
+            } else {
+                Vec::new()
+            };
+            let new_decisions = if check_curation {
+                let curation_changed: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM curation_decision WHERE rev > ?1)",
+                    [since],
+                    |r| r.get(0),
+                )?;
+                curation_changed
+                    .then(|| load_raw_curation(conn))
+                    .transpose()?
+            } else {
+                None
+            };
+            Ok(SyncDelta::Incremental {
+                rev: wm.rev,
+                cat_rev: wm.catalog_rev,
+                proj_rev: wm.projected_catalog_rev,
+                item_updates,
+                new_facts,
+                new_decisions,
+            })
+        })?;
+
+        match synced {
+            SyncDelta::Rehydrate => {
+                *self = Self::hydrate(store)?;
+                Ok((
+                    self.shown.catalog_revision,
+                    self.shown.projected_catalog_revision,
+                    true,
+                ))
+            }
+            SyncDelta::Unchanged { cat_rev, proj_rev } => Ok((cat_rev, proj_rev, false)),
+            SyncDelta::Incremental {
+                rev,
+                cat_rev,
+                proj_rev,
+                item_updates,
+                new_facts,
+                new_decisions,
+            } => {
+                let items_changed = !item_updates.is_empty();
+                if items_changed {
+                    let mut resorted = false;
+                    for upd in item_updates {
+                        self.base_facts.remove(&upd.id);
+                        if let Some(&idx) = self.item_pos.get(&upd.id) {
+                            if let Some(slot) = self.library.items.get_mut(idx) {
+                                let current = slot.current;
+                                *slot = Item { current, ..upd };
+                            }
+                        } else {
+                            self.library.items.push(upd);
+                            resorted = true;
+                        }
+                    }
+                    if resorted {
+                        self.library
+                            .items
+                            .sort_by_key(|it| (it.first_seen_ms, it.id));
+                        self.item_pos = self
+                            .library
+                            .items
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, it)| (it.id, idx))
+                            .collect();
+                    }
+                }
+                self.pending_facts.extend(new_facts);
+
+                let curation_changed = new_decisions.is_some();
+                if let Some(decisions) = new_decisions {
+                    self.raw_curation = decisions;
+                }
+                if curation_changed || (items_changed && !self.raw_curation.is_empty()) {
+                    self.reset_and_apply_curation()?;
+                }
+
+                self.hydrated_rev = rev;
+                self.shown.revision = rev;
+                self.shown.catalog_revision = cat_rev;
+                self.shown.projected_catalog_revision = proj_rev;
+                Ok((cat_rev, proj_rev, false))
+            }
+        }
+    }
+
+    /// Advances resident RAM **only after** `commit_catalog_projection` commits.
+    pub(super) fn apply_committed(
+        &mut self,
+        store: &ritornel_store::LibraryStore,
+        synced_rev: i64,
+        committed_rev: i64,
+        projected_catalog_rev: i64,
+        patch: CommittedPatch,
+        delta: CatalogDurableDelta,
+    ) {
+        let res = &patch.resolution;
+        if patch.wipe_display {
+            self.shown.search.clear();
+        }
+        for (o, &id) in res.artists.iter().zip(&patch.artist_rows) {
+            self.shown.artists.insert(
+                ArtistIdKey::from_raw(id),
+                (
+                    Some(o.name.clone()),
+                    Some(o.sort_name.clone()),
+                    Some(o.match_name.clone()),
+                ),
+            );
+        }
+        for (row, key) in &patch.rekeyed {
+            if let Some(entry) = self.shown.artists.get_mut(row) {
+                entry.2 = key.clone();
+            }
+        }
+        for (artist_id, old_val) in &delta.stale_artist_key_deletes {
+            let aid = ArtistIdKey::from_raw(*artist_id);
+            self.library.artist_keys.retain(|e| {
+                !(e.kind == ArtistKeyKind::Name && e.artist == aid && e.value == *old_val)
+            });
+        }
+        for (kind_str, val, artist_id, normalizer_version) in &delta.artist_key_inserts {
+            if let Some(kind) = ArtistKeyKind::parse(kind_str) {
+                self.library.artist_keys.push(ExistingArtistKey {
+                    kind,
+                    value: val.clone(),
+                    artist: ArtistIdKey::from_raw(*artist_id),
+                    normalizer_version: *normalizer_version,
+                });
+            }
+        }
+        self.library.artist_keys_by = None;
+
+        for (o, &id) in res.credits.iter().zip(&patch.credit_rows) {
+            if o.r.row().is_none() {
+                let names = o
+                    .names
+                    .iter()
+                    .filter_map(|(i, n, j)| {
+                        Some((
+                            ArtistIdKey::from_raw(*patch.artist_rows.get(*i)?),
+                            n.clone(),
+                            j.clone(),
+                        ))
+                    })
+                    .collect();
+                self.library.credits.push(ExistingCredit {
+                    id: CreditKey::from_raw(id),
+                    text: o.text.clone(),
+                    names,
+                });
+            }
+        }
+        let credit_key = |at: Option<usize>| {
+            at.and_then(|i| patch.credit_rows.get(i).copied())
+                .map(CreditKey::from_raw)
+        };
+        let release_key = |at: Option<usize>| {
+            at.and_then(|i| patch.release_rows.get(i).copied())
+                .map(ReleaseKey::from_raw)
+        };
+
+        for (o, &id) in res.recordings.iter().zip(&patch.recording_rows) {
+            if o.r.row().is_none() || o.projected {
+                self.shown.recordings.insert(
+                    RecordingKey::from_raw(id),
+                    (o.title.clone(), credit_key(o.credit)),
+                );
+            }
+        }
+        for (o, &id) in res.groups.iter().zip(&patch.group_rows) {
+            let gid = ReleaseGroupKey::from_raw(id);
+            let marks =
+                serde_json::to_string(&o.secondary_types).unwrap_or_else(|_| "[]".to_owned());
+            self.shown.groups.insert(
+                gid,
+                (
+                    o.primary_type.clone(),
+                    marks,
+                    o.first_date.clone(),
+                    o.first_year,
+                    release_key(o.display_release),
+                    o.presentation.clone(),
+                ),
+            );
+            self.library.groups.entry(gid).or_default();
+        }
+        for (o, &id) in res.releases.iter().zip(&patch.release_rows) {
+            let rid = ReleaseKey::from_raw(id);
+            if let Some(&gid_raw) = patch.group_rows.get(o.group) {
+                let gid = ReleaseGroupKey::from_raw(gid_raw);
+                self.shown.releases.insert(
+                    rid,
+                    (
+                        gid,
+                        o.title.clone(),
+                        credit_key(o.credit),
+                        o.date.clone(),
+                        o.year,
+                        o.picture,
+                    ),
+                );
+                self.library
+                    .releases
+                    .entry(rid)
+                    .and_modify(|e| e.group = gid)
+                    .or_insert(ExistingRelease {
+                        chosen_group: None,
+                        group: gid,
+                    });
+            }
+        }
+        for (o, &id) in res.appearances.iter().zip(&patch.appearance_rows) {
+            let tid = TrackKey::from_raw(id);
+            let rec_id = match o.recording {
+                Ref::Row(r) => r,
+                Ref::New(i) => {
+                    RecordingKey::from_raw(patch.recording_rows.get(i).copied().unwrap_or_default())
+                }
+            };
+            self.library
+                .appearances
+                .insert(tid, (rec_id, release_key(o.release)));
+            self.shown.appearances.insert(
+                tid,
+                (
+                    o.title.clone(),
+                    credit_key(o.credit),
+                    o.disc,
+                    o.track,
+                    o.duration_ms,
+                    o.added_at_ms,
+                ),
+            );
+        }
+        self.shown.search.extend(patch.search_updates);
+        for row in patch.unsearchable {
+            self.shown.search.remove(&row);
+        }
+
+        if delta.align_source_items {
+            self.shown.successors.clear();
+            for (&entity, &(_, target)) in &patch.resolved_successors {
+                self.shown
+                    .successors
+                    .insert(EntityKey::from_raw(entity), EntityKey::from_raw(target));
+            }
+        }
+        for b in &delta.bindings {
+            if let Some(&idx) = self
+                .item_pos
+                .get(&SourceItemKey::from_raw(b.source_item_id))
+                && let Some(item) = self.library.items.get_mut(idx)
+                && let Some(method) = Method::parse(b.method)
+            {
+                item.current = Some(Current {
+                    recording: RecordingKey::from_raw(b.recording_id),
+                    appearance: b.appearance_id.map(TrackKey::from_raw),
+                    method,
+                    by_user: false,
+                    needs_review: b.needs_review,
+                    across_albums: b.across_albums,
+                });
+            }
+        }
+
+        self.shown.live_members = patch.after_live;
+        self.shown.unrecorded_empties.clear();
+        let push_unique = |vec: &mut Vec<SourceItemKey>, item: SourceItemKey| {
+            if !vec.contains(&item) {
+                vec.push(item);
+            }
+        };
+        for (kind_str, entity_raw, item_raw) in delta.origin_memory_inserts {
+            if let Some(kind) = Kind::parse_entity_kind(kind_str) {
+                let key = (kind, EntityKey::from_raw(entity_raw));
+                push_unique(
+                    self.library.origin_memory.entry(key).or_default(),
+                    SourceItemKey::from_raw(item_raw),
+                );
+            }
+        }
+        for (kind_str, entity_raw) in delta.emptied_memory_deletes {
+            if let Some(kind) = Kind::parse_entity_kind(kind_str) {
+                self.library
+                    .emptied_memory
+                    .remove(&(kind, EntityKey::from_raw(entity_raw)));
+            }
+        }
+        for (kind_str, entity_raw, item_raw) in delta.emptied_memory_inserts {
+            if let Some(kind) = Kind::parse_entity_kind(kind_str) {
+                let key = (kind, EntityKey::from_raw(entity_raw));
+                let entry = self
+                    .library
+                    .emptied_memory
+                    .entry(key)
+                    .or_insert_with(|| (committed_rev, Vec::new()));
+                entry.0 = entry.0.max(committed_rev);
+                push_unique(&mut entry.1, SourceItemKey::from_raw(item_raw));
+            }
+        }
+        if let Some(v) = delta.versions_json {
+            self.shown.versions = Some(v);
+        }
+        self.pending_facts.clear();
+        // Only advance `hydrated_rev` past `synced_rev` when no durable item,
+        // curation (`decline`/`stop_asking`), or arbitrary write landed since
+        // `synced_rev`; otherwise keep `synced_rev` so the next `sync_durable`
+        // picks up the intervening write.
+        let next_hydrated = if store.write_revs_since(synced_rev) == (false, false, false) {
+            committed_rev
+        } else {
+            synced_rev
+        };
+        self.hydrated_rev = next_hydrated;
+        self.projected_catalog_rev = projected_catalog_rev;
+        self.shown.revision = next_hydrated;
+        self.shown.projected_catalog_revision = projected_catalog_rev;
+    }
+}
