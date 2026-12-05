@@ -3,37 +3,42 @@
 //! keyed by play ID, a batch at a time. See "Incremental updates and
 //! rebuilds" in docs/internals/history.md.
 //!
-//! A rebuild first marks `library_meta.history_rebuild_pending`, so that a
-//! reader that decides from plays refuses until it is cleared
+//! One rebuild runs at a time in a process
+//! ([`ritornel_store::LibraryStore::rebuilding_history`]). It first marks
+//! `library_meta.history_rebuild_pending`, in a write that answers a command
+//! carried out before from its receipt instead, so that a reader that
+//! decides from plays refuses until it is cleared
 //! ([`ritornel_store::HistorySnapshotToken`]). It reads, in one snapshot,
-//! the newest observation and `history_input_revision`, and derives every
-//! play from what that snapshot holds. Each batch then replaces, in a write
-//! of its own, the stored plays whose IDs fall in its range with the
-//! derived ones that differ. The last write looks at the revision again:
-//! when something besides new observations changed what plays derive from,
-//! the rebuild begins again from a new snapshot, and the last attempt
-//! derives every play inside that write instead. Otherwise it derives the
-//! observations stored since the snapshot again, as their ingest did, and
-//! clears the mark, so that it ends where an incremental derive would. A
-//! rebuild cut off is begun again when the server starts.
+//! the newest observation, `history_input_revision` and the IDs of the plays
+//! stored, and derives every play from what that snapshot holds. Each batch
+//! then replaces, in a write of its own, the stored plays whose IDs fall in
+//! its range with the derived ones that differ, and links every play of the
+//! range again, so that a link gone astray is mended too. The last write
+//! looks at the revision again: when something besides new observations
+//! changed what plays derive from, the rebuild begins again from a new
+//! snapshot, and the last attempt derives every play inside that write
+//! instead. Otherwise it derives the observations stored since the snapshot
+//! again, as their ingest did, and clears the mark, so that it ends where an
+//! incremental derive would. A rebuild cut off is begun again when the
+//! server starts.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
 use std::sync::Arc;
 
 use ritornel_domain::history::PlayRule;
-use rusqlite::Connection;
 use rusqlite::types::Value;
+use rusqlite::{Connection, ToSql};
 
 use crate::history_heard::Linker;
 use crate::history_store::{
-    PLAY_COLUMNS, PlayRows, Rebuilt, count_changed, derive_all, derive_every_play_by, derived,
-    insert_play, play_rows_of, rederive_new,
+    PLAY_COLUMNS, PlayRows, Rebuilt, derive_all, derive_every_play_by, derived, derived_where,
+    insert_play, link_play, play_rows_of, rederive_new,
 };
 use crate::library_store::Write;
-use crate::{Error, WriteRequest};
+use crate::{Error, InvalidationSet, WriteRequest};
 
-/// How many plays one write of a rebuild compares.
+/// How many plays, derived or stored, one write of a rebuild compares at
+/// most.
 pub(crate) const BATCH: usize = 500;
 
 /// How many times a rebuild derives every play off the writer before it
@@ -46,21 +51,23 @@ struct Snapshot {
     revision: i64,
     /// The newest observation then.
     last_observation: i64,
-    /// The plays stored then.
-    stored: i64,
+    /// The IDs of the plays stored then.
+    stored: BTreeSet<Vec<u8>>,
     /// Every play, by its ID.
     plays: BTreeMap<Vec<u8>, PlayRows>,
 }
 
 fn snapshot(connection: &Connection, rule: PlayRule) -> Result<Snapshot, Error> {
-    let (revision, last_observation, stored) = connection.query_row(
-        "SELECT history_input_revision,
-                (SELECT coalesce(max(id), 0) FROM history_observation),
-                (SELECT count(*) FROM play_event)
+    let (revision, last_observation) = connection.query_row(
+        "SELECT history_input_revision, (SELECT coalesce(max(id), 0) FROM history_observation)
          FROM library_meta WHERE id = 1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let stored = connection
+        .prepare("SELECT public_id FROM play_event")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
     let mut plays = BTreeMap::new();
     for play in derive_all(connection, rule)? {
         if play.observations.is_empty() {
@@ -109,39 +116,112 @@ fn same(stored: &PlayRows, derived: &PlayRows) -> bool {
     stored.values == derived.values && sorted(stored) == sorted(derived)
 }
 
+/// A play a write changed: its ID in hex, and its line of
+/// [`derived_where`] before and after, `None` where there was no play.
+type Change = (String, Option<String>, Option<String>);
+
+/// The plays that differ between two sets of lines of [`derived_where`].
+fn changes_between(before: Vec<String>, after: Vec<String>) -> Vec<Change> {
+    let by_id = |lines: Vec<String>| -> BTreeMap<String, String> {
+        lines
+            .into_iter()
+            .map(|line| (line.split('|').next().unwrap_or_default().to_owned(), line))
+            .collect()
+    };
+    let (mut before, mut after) = (by_id(before), by_id(after));
+    let ids: BTreeSet<String> = before.keys().chain(after.keys()).cloned().collect();
+    ids.into_iter()
+        .filter_map(|id| {
+            let (was, now) = (before.remove(&id), after.remove(&id));
+            (was != now).then_some((id, was, now))
+        })
+        .collect()
+}
+
+/// Each play a rebuild changed, by its ID in hex: how it was before the
+/// rebuild first changed it, and how it is now.
+type Changed = BTreeMap<String, (Option<String>, Option<String>)>;
+
+fn note(changed: &mut Changed, changes: Vec<Change>) {
+    for (id, was, now) in changes {
+        changed.entry(id).or_insert((was, None)).1 = now;
+    }
+}
+
+/// How many plays a rebuild left other than it found them.
+fn count(changed: &Changed) -> i64 {
+    changed.values().filter(|(was, now)| was != now).count() as i64
+}
+
+/// The stored plays whose IDs are above `after` and at most `upto`, each
+/// unbounded when `None`, as a `WHERE` on `pe` that searches the index of
+/// `public_id`, and its parameters.
+pub(crate) fn range<'a>(
+    after: Option<&'a [u8]>,
+    upto: Option<&'a [u8]>,
+) -> (&'static str, Vec<&'a [u8]>) {
+    match (after, upto) {
+        (None, None) => ("", vec![]),
+        (Some(after), None) => ("WHERE pe.public_id > ?1", vec![after]),
+        (None, Some(upto)) => ("WHERE pe.public_id <= ?1", vec![upto]),
+        (Some(after), Some(upto)) => (
+            "WHERE pe.public_id > ?1 AND pe.public_id <= ?2",
+            vec![after, upto],
+        ),
+    }
+}
+
+/// Where each batch ends, of the IDs of the plays stored and derived: each
+/// reaches from the last ID of the one before to its own last, and the last
+/// batch to the end, so that every stored play falls in one, and none holds
+/// more than [`BATCH`] plays stored or derived.
+fn bounds(ids: BTreeSet<&Vec<u8>>) -> Vec<Option<Vec<u8>>> {
+    let mut bounds: Vec<Option<Vec<u8>>> = ids
+        .into_iter()
+        .collect::<Vec<_>>()
+        .chunks(BATCH)
+        .map(|chunk| chunk.last().map(|id| id.to_vec()))
+        .collect();
+    match bounds.last_mut() {
+        Some(last) => *last = None,
+        None => bounds.push(None),
+    }
+    bounds
+}
+
 /// Makes the stored plays whose IDs are above `after` and at most `upto`
-/// the `derived` ones of that range, writing only those that differ, and
-/// returns the IDs it changed.
+/// the `derived` ones of that range, writing only the plays that differ and
+/// linking every one again, and returns the plays it changed.
 fn commit_batch(
     write: &Write<'_>,
     after: Option<&[u8]>,
     upto: Option<&[u8]>,
     derived: &BTreeMap<Vec<u8>, PlayRows>,
-) -> Result<BTreeSet<Vec<u8>>, Error> {
+) -> Result<Vec<Change>, Error> {
     let connection = write.connection();
+    let (clause, bounds) = range(after, upto);
+    let params: Vec<&dyn ToSql> = bounds.iter().map(|bound| bound as &dyn ToSql).collect();
+    let before = derived_where(connection, clause, &params)?;
     let stored: Vec<(i64, Vec<u8>)> = connection
-        .prepare_cached(
-            "SELECT id, public_id FROM play_event
-             WHERE (?1 IS NULL OR public_id > ?1) AND (?2 IS NULL OR public_id <= ?2)",
-        )?
-        .query_map((after, upto), |row| Ok((row.get(0)?, row.get(1)?)))?
+        .prepare_cached(&format!(
+            "SELECT pe.id, pe.public_id FROM play_event pe {clause}"
+        ))?
+        .query_map(params.as_slice(), |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut changed = BTreeSet::new();
     let mut dropped = BTreeSet::new();
-    let mut kept = BTreeSet::new();
+    let mut kept = BTreeMap::new();
     for (play, id) in stored {
         match derived.get(id.as_slice()) {
             Some(rows) if same(&stored_rows(connection, play)?, rows) => {
-                kept.insert(id);
+                kept.insert(id, play);
             }
             _ => {
                 dropped.insert(play);
-                changed.insert(id);
             }
         }
     }
     let mut heard = Linker::new(connection, write.rev());
-    heard.unlink(&dropped)?;
+    heard.unlink(&dropped.iter().chain(kept.values()).copied().collect())?;
     for play in &dropped {
         connection
             .prepare_cached("DELETE FROM play_event_observation WHERE play_event_id = ?1")?
@@ -151,13 +231,16 @@ fn commit_batch(
             .execute([play])?;
     }
     for (id, rows) in derived {
-        if !kept.contains(id) {
-            insert_play(write, rows, &mut heard)?;
-            changed.insert(id.clone());
+        match kept.get(id) {
+            Some(&event) => link_play(rows, event, &mut heard)?,
+            None => insert_play(write, rows, &mut heard)?,
         }
     }
     heard.finish()?;
-    Ok(changed)
+    Ok(changes_between(
+        before,
+        derived_where(connection, clause, &params)?,
+    ))
 }
 
 /// Marks or clears that a rebuild is under way.
@@ -172,107 +255,125 @@ fn mark(write: &Write<'_>, pending: bool) -> Result<(), Error> {
 impl crate::History<'_> {
     /// Derives every play again by `rule`, in batches, and finishes in a
     /// write made for `request`, whose result `receipt` makes. A command
-    /// carried out before is answered from its receipt.
+    /// carried out before is answered from its receipt. `between` runs after
+    /// each attempt's batches, before its last write: a test changes there
+    /// what plays derive from.
     pub(crate) fn project_history(
         &self,
         request: WriteRequest,
         rule: PlayRule,
         receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
+        between: impl Fn(&Self, usize) -> Result<(), Error>,
     ) -> Result<String, Error> {
-        if let Some(command) = &request.command
-            && let Some(written) = self.replay(command)?
-        {
-            return Ok(written.result_json);
-        }
+        let _rebuilding = self.rebuilding_history()?;
+        let command = request.command;
         let quiet = WriteRequest {
             command: None,
             ..request
         };
-        self.write(quiet, |write| {
+        let marked = self.write(quiet, move |write| {
             write.mark_non_catalog();
+            write.changes_nothing_shown();
+            // Never marked for a command carried out before, nor for a key
+            // used before with other params, which this refuses.
+            if let Some(command) = &command
+                && write.stored_receipt(command)?.is_some()
+            {
+                return Err(Error::Unchanged);
+            }
             mark(write, true)?;
             Ok(String::new())
-        })?;
+        });
+        if let (Err(Error::Unchanged), Some(command)) = (&marked, &command) {
+            let written = self
+                .replay(command)?
+                .ok_or(Error::Corrupt("a rebuild's receipt that went"))?;
+            return Ok(written.result_json);
+        }
+        marked?;
         let receipt = Arc::new(receipt);
         let mut before = None;
-        let mut changed = BTreeSet::new();
+        let mut changed = Changed::new();
         for attempt in 1..=ATTEMPTS {
             let snapshot = self.read_snapshot(move |connection| snapshot(connection, rule))?;
-            before = before.or(Some(snapshot.stored));
-            // Each batch reaches from the last ID of the one before to its
-            // own last, and the last batch to the end, so that every stored
-            // play falls in one.
-            let mut bounds: Vec<Option<Vec<u8>>> = snapshot
-                .plays
-                .keys()
-                .collect::<Vec<_>>()
-                .chunks(BATCH)
-                .map(|chunk| chunk.last().map(|id| id.to_vec()))
-                .collect();
-            match bounds.last_mut() {
-                Some(last) => *last = None,
-                None => bounds.push(None),
-            }
+            before = before.or(Some(snapshot.stored.len() as i64));
+            let (revision, last) = (snapshot.revision, snapshot.last_observation);
+            let bounds = bounds(
+                snapshot
+                    .stored
+                    .iter()
+                    .chain(snapshot.plays.keys())
+                    .collect(),
+            );
+            let mut plays = snapshot.plays;
             let mut after: Option<Vec<u8>> = None;
             for upto in bounds {
-                let range = (
-                    after.clone().map_or(Bound::Unbounded, Bound::Excluded),
-                    upto.clone().map_or(Bound::Unbounded, Bound::Included),
-                );
-                let derived: BTreeMap<Vec<u8>, PlayRows> = snapshot
-                    .plays
-                    .range(range)
-                    .map(|(id, rows)| (id.clone(), rows.clone()))
-                    .collect();
+                let rest = match &upto {
+                    Some(upto) => {
+                        let mut rest = plays.split_off(upto);
+                        if let Some((id, rows)) = rest.remove_entry(upto) {
+                            plays.insert(id, rows);
+                        }
+                        rest
+                    }
+                    None => BTreeMap::new(),
+                };
+                let batch = std::mem::replace(&mut plays, rest);
                 let (from, to) = (after.clone(), upto.clone());
                 // A batch that changes nothing is rolled back, and takes no
                 // revision.
                 let written = self.write(quiet, move |write| {
                     write.mark_non_catalog();
-                    let changed = commit_batch(write, from.as_deref(), to.as_deref(), &derived)?;
-                    if changed.is_empty() {
+                    write.changes_nothing_shown();
+                    let changes = commit_batch(write, from.as_deref(), to.as_deref(), &batch)?;
+                    if changes.is_empty() {
                         return Err(Error::Unchanged);
                     }
-                    Ok(serde_json::to_string(&changed)?)
+                    Ok(serde_json::to_string(&changes)?)
                 });
                 match written {
-                    Ok(written) => {
-                        changed.extend(serde_json::from_str::<Vec<Vec<u8>>>(&written.result_json)?)
-                    }
+                    Ok(written) => note(&mut changed, serde_json::from_str(&written.result_json)?),
                     Err(Error::Unchanged) => {}
                     Err(error) => return Err(error),
                 }
                 after = upto;
             }
-            let (revision, last) = (snapshot.revision, snapshot.last_observation);
-            let (receipt, changed_so_far) = (Arc::clone(&receipt), changed.len() as i64);
+            between(self, attempt)?;
+            let counted = count(&changed);
+            // Only the last attempt needs every change, to count those it
+            // makes in its last write with them.
+            let so_far = (attempt == ATTEMPTS).then(|| std::mem::take(&mut changed));
+            let receipt = Arc::clone(&receipt);
             let finished = self.write(request, move |write| {
                 write.mark_non_catalog();
+                write.touch(InvalidationSet::STATS);
                 let connection = write.connection();
                 let now: i64 = connection.query_row(
                     "SELECT history_input_revision FROM library_meta WHERE id = 1",
                     [],
                     |row| row.get(0),
                 )?;
-                if now != revision && attempt < ATTEMPTS {
-                    return Err(Error::PlanStale);
-                }
-                let mut changed = changed_so_far;
-                if now == revision {
-                    // What was stored since the snapshot, as its ingest did.
-                    let since: BTreeSet<i64> = connection
-                        .prepare(
-                            "SELECT id FROM history_observation
-                             WHERE id > ?1 AND kind <> 'correction'",
-                        )?
-                        .query_map([last], |row| row.get(0))?
-                        .collect::<Result<_, _>>()?;
-                    rederive_new(write, &since, rule)?;
-                } else {
-                    let before = derived(connection)?;
-                    derive_every_play_by(write, rule)?;
-                    changed += count_changed(&before, &derived(connection)?);
-                }
+                let changed = match so_far {
+                    _ if now == revision => {
+                        // What was stored since the snapshot, as its ingest did.
+                        let since: BTreeSet<i64> = connection
+                            .prepare(
+                                "SELECT id FROM history_observation
+                                 WHERE id > ?1 AND kind <> 'correction'",
+                            )?
+                            .query_map([last], |row| row.get(0))?
+                            .collect::<Result<_, _>>()?;
+                        rederive_new(write, &since, rule)?;
+                        counted
+                    }
+                    None => return Err(Error::PlanStale),
+                    Some(mut changed) => {
+                        let was = derived(connection)?;
+                        derive_every_play_by(write, rule)?;
+                        note(&mut changed, changes_between(was, derived(connection)?));
+                        count(&changed)
+                    }
+                };
                 mark(write, false)?;
                 let after: i64 =
                     connection
@@ -292,3 +393,6 @@ impl crate::History<'_> {
         Err(Error::Corrupt("a rebuild that never finished"))
     }
 }
+
+#[cfg(test)]
+mod tests;

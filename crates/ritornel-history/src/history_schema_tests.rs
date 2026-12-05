@@ -1,10 +1,11 @@
 //! The history tables as SQLite plans them and as they are named.
 //!
-//! The plans SQLite makes for the eight lookups derivation and import make
-//! for each observation, over an invented library populated well past what
-//! a table scan costs: none reads a history table whole, none sorts in a
-//! temporary tree, and each uses the index it was made for. Checked as
-//! SQLite plans without statistics and again once `ANALYZE` has run.
+//! The plans SQLite makes for the nine lookups derivation and import make
+//! for each observation, and for a rebuild's batch, over an invented
+//! library populated well past what a table scan costs: none reads a
+//! history table whole, none sorts in a temporary tree, and each uses the
+//! index it was made for. Checked as SQLite plans without statistics and
+//! again once `ANALYZE` has run.
 
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -89,9 +90,13 @@ fn plan(connection: &Connection, sql: &str) -> Vec<String> {
 
 #[test]
 fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
-    // Each lookup, the index it must use, and what it may read whole: the
-    // endpoints, of which there are a handful, and every correction, which
-    // derivation reads by design.
+    // Each lookup, how it must use its index, and what it may read whole:
+    // the endpoints, of which there are a handful, and every correction,
+    // which derivation reads by design. A lookup in a window of time bounds
+    // its index on both sides, without statistics as with them: one that
+    // led with the observations would read every one of a kind.
+    let window =
+        "observation_time (kind=? AND endpoint_id=? AND played_at_ms>? AND played_at_ms<?)";
     let shapes: [(&str, &str, &[&str]); 9] = [
         (
             CONTINUATION[0],
@@ -99,11 +104,15 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
             &["ep"],
         ),
         (CONTINUATION[1], "observation_continuation", &[]),
-        (SCROBBLES_AT, "observation_time", &[]),
-        (IMPORTS_IN, "observation_time", &[]),
-        (STREAMS_NEAR, "observation_time", &["e"]),
-        (STREAM_CANDIDATES, "observation_time", &["e"]),
-        (LINE_NEIGHBOURS, "observation_time", &["e"]),
+        (
+            SCROBBLES_AT,
+            "observation_time (kind=? AND endpoint_id=? AND played_at_ms=?)",
+            &[],
+        ),
+        (IMPORTS_IN, window, &[]),
+        (STREAMS_NEAR, window, &["e"]),
+        (STREAM_CANDIDATES, window, &["e"]),
+        (LINE_NEIGHBOURS, window, &["e"]),
         (CORRECTIONS, "adjustment_forward", &["c"]),
         (PINNED, "adjustment_reverse", &[]),
     ];
@@ -124,6 +133,44 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
             assert!(
                 steps.iter().any(|step| step.contains(index)),
                 "{index} unused, analyzed {analyzed}: {steps:?}\n{sql}"
+            );
+        }
+    }
+}
+
+/// A batch of a rebuild finds the plays of its range of IDs by the index of
+/// `public_id`, whichever of its ends are open, and reads them in its order.
+#[test]
+fn rebuild_batch_searches_play_ids_by_range() {
+    let connection = library();
+    let id = [0_u8; 16];
+    for (after, upto) in [
+        (None, None),
+        (Some(&id[..]), None),
+        (None, Some(&id[..])),
+        (Some(&id[..]), Some(&id[..])),
+    ] {
+        let (clause, _) = crate::history_projector::range(after, upto);
+        for sql in [
+            format!("SELECT pe.id, pe.public_id FROM play_event pe {clause}"),
+            format!("SELECT pe.id FROM play_event pe {clause} ORDER BY pe.public_id"),
+        ] {
+            let steps = plan(&connection, &sql);
+            assert!(
+                steps.iter().all(|step| !step.contains("TEMP B-TREE")),
+                "{steps:?}"
+            );
+            let searched = match (after, upto) {
+                (None, None) => "SCAN pe USING COVERING INDEX sqlite_autoindex_play_event_1",
+                (Some(_), None) => "INDEX sqlite_autoindex_play_event_1 (public_id>?)",
+                (None, Some(_)) => "INDEX sqlite_autoindex_play_event_1 (public_id<?)",
+                (Some(_), Some(_)) => {
+                    "INDEX sqlite_autoindex_play_event_1 (public_id>? AND public_id<?)"
+                }
+            };
+            assert!(
+                steps.iter().any(|step| step.contains(searched)),
+                "{steps:?}\n{sql}"
             );
         }
     }
@@ -160,4 +207,14 @@ fn history_names_name_one_thing_with_no_leading_article() {
             assert!(!name.starts_with(article), "{name}");
         }
     }
+}
+
+#[test]
+fn run_holds_streams_alone() {
+    let connection = library();
+    let insert = "INSERT INTO import_run_stream (run_id, observation_id, rev)
+                  SELECT 1, id, 1 FROM history_observation WHERE kind = ?1 LIMIT 1";
+    let refused = connection.execute(insert, ["listen"]).unwrap_err();
+    assert!(refused.to_string().contains("holds streams"), "{refused}");
+    connection.execute(insert, ["stream_import"]).unwrap();
 }

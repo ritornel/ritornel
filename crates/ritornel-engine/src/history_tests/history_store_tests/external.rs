@@ -467,6 +467,8 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         context_kind: "album".to_owned(),
         context_ref: None,
         shuffle: false,
+        output_name: None,
+        platform: None,
     };
     clock.set(record.ended_at_ms);
     assert!(matches!(

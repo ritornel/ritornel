@@ -1089,6 +1089,27 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     assert!(matches!(at.inputs(), Err(ListError::Unsupported(_))));
 }
 
+#[test]
+fn plan_from_plays_waits_while_they_are_rebuilt() {
+    let at = rig();
+    at.rule(
+        1,
+        "in_order",
+        "tracks",
+        ListKind::Songs,
+        only_albums(Predicate::PlayedWithin { days: 30 }),
+        "NULL",
+    );
+    at.inputs().unwrap();
+    at.sql("UPDATE library_meta SET history_rebuild_pending = 1");
+    assert!(matches!(
+        at.inputs(),
+        Err(ListError::Engine(crate::Error::HistoryRebuilding))
+    ));
+    at.sql("UPDATE library_meta SET history_rebuild_pending = 0");
+    at.inputs().unwrap();
+}
+
 fn only_albums(predicate: Predicate) -> Query {
     Query {
         filter: Some(Filter {

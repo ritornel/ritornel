@@ -33,6 +33,7 @@ use ritornel_source::Span;
 
 use crate::history_store::{record_of, rederive_delivery, rederive_delivery_by};
 use crate::{Error, Id, WriteRequest};
+use ritornel_store::HistorySnapshotToken;
 use ritornel_store::history_record::ScrobbleRecord;
 
 /// What a write that records or settles deliveries is called.
@@ -1090,6 +1091,7 @@ impl crate::History<'_> {
     pub fn plan_deliveries(&self, account: Id, from_ms: i64) -> Result<usize, Error> {
         let from_ms = from_ms.max(self.clock_now_ms() - SEND_WITHIN_MS);
         let found = self.read(move |connection| {
+            HistorySnapshotToken::take(connection)?;
             let (endpoint, listener) = endpoint_of(connection, account)?;
             eligible(connection, endpoint, listener, from_ms)
         })?;
@@ -1105,6 +1107,8 @@ impl crate::History<'_> {
             move |write| {
                 write.mark_non_catalog();
                 let connection = write.connection();
+                // Never plan from plays a rebuild has half derived.
+                HistorySnapshotToken::take(connection)?;
                 let (endpoint, listener) = endpoint_of(connection, account)?;
                 // While a restore hold is active for this account, defer the
                 // `already_scrobbled` withdrawal check until `release_hold`
@@ -1184,6 +1188,8 @@ impl crate::History<'_> {
     ) -> Result<Vec<Due>, Error> {
         let now = self.clock_now_ms();
         let due = move |connection: &Connection| -> Result<Vec<(i64, bool)>, Error> {
+            // Never send or withdraw against plays a rebuild has half derived.
+            HistorySnapshotToken::take(connection)?;
             let (endpoint, _) = endpoint_of(connection, account)?;
             if held_of(connection, account)?.is_some() {
                 return Ok(Vec::new());
@@ -1461,6 +1467,7 @@ impl crate::History<'_> {
             move |write| {
                 write.mark_non_catalog();
                 let connection = write.connection();
+                HistorySnapshotToken::take(connection)?;
                 let mut again = 0;
                 for (delivery, rechecked) in found(connection)? {
                     match rechecked {

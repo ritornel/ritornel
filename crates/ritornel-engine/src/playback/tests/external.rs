@@ -321,9 +321,11 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
                  JOIN server s ON s.id = e.server_id
                  WHERE o.kind = 'listen'
                    AND json_extract(o.record, '$.playedOnServer') = (
-                       SELECT lower(substr(hex(s.public_id), 1, 8) || '-' || substr(hex(s.public_id), 9, 4)
-                              || '-' || substr(hex(s.public_id), 13, 4) || '-'
-                              || substr(hex(s.public_id), 17, 4) || '-' || substr(hex(s.public_id), 21))
+                       SELECT lower(substr(hex(s.public_id), 1, 8)
+                              || '-' || substr(hex(s.public_id), 9, 4)
+                              || '-' || substr(hex(s.public_id), 13, 4)
+                              || '-' || substr(hex(s.public_id), 17, 4)
+                              || '-' || substr(hex(s.public_id), 21))
                    )
                  ORDER BY 1",
             )?;

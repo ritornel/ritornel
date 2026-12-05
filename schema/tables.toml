@@ -541,4 +541,3 @@ role = "durable_immutable"
 layer = "evidence"
 backup = true
 replica = false
-

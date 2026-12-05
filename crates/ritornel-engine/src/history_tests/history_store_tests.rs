@@ -177,6 +177,8 @@ impl Library {
             context_kind: "album".to_owned(),
             context_ref: None,
             shuffle: false,
+            output_name: None,
+            platform: None,
         }
     }
 
@@ -505,17 +507,19 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                     "INSERT INTO history_observation
                        (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
                         received_at_utc_ms, zone_basis, record_version, record, rev)
-                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), x'0c', 'correction',
-                             1, 0, 0, 'none', 1, '{}', ?1)",
+                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), x'0c',
+                             'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
                     [write.rev()],
                 )?;
                 let correction = connection.last_insert_rowid();
                 connection.execute(
-                    "INSERT INTO history_adjustment (observation_id, verb, rev) VALUES (?1, 'exclude', ?2)",
+                    "INSERT INTO history_adjustment (observation_id, verb, rev)
+                     VALUES (?1, 'exclude', ?2)",
                     (correction, write.rev()),
                 )?;
                 connection.execute(
-                    "INSERT INTO history_adjustment_target (adjustment_id, target_observation_id, rev)
+                    "INSERT INTO history_adjustment_target
+                       (adjustment_id, target_observation_id, rev)
                      SELECT ?1, o.id, ?3 FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      JOIN server s ON s.id = e.server_id
@@ -593,6 +597,68 @@ fn a_listen_that_names_what_the_library_does_not_hold_is_refused_and_nothing_is_
     );
     assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 0);
+}
+
+#[test]
+fn listen_with_negative_position_length_or_count_is_refused() {
+    let at = library();
+    let negative: [fn(&mut ListenRecord); 5] = [
+        |listen| listen.start_position_ms = -1,
+        |listen| listen.track_duration_ms = -1,
+        |listen| listen.ms_played = -1,
+        |listen| listen.pause_count = -1,
+        |listen| listen.heard_ranges = vec![[-5, 10]],
+    ];
+    for make in negative {
+        let mut wrong = at.listen(1, 0, T0, 200_000);
+        make(&mut wrong);
+        let refused = at.library.history().ingest_listen(
+            &wrong,
+            SendStamps {
+                sent_at_ms: T0,
+                sent_mono_ms: 1,
+                sent_boot: BOOT,
+            },
+            None,
+        );
+        assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
+    }
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 0);
+}
+
+#[test]
+fn listen_sent_again_is_duplicate_whatever_order_its_record_keeps() {
+    let at = library();
+    let listen = at.listen(1, 0, T0, 200_000);
+    assert!(matches!(
+        at.send(&listen, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+    // Stored with its fields in another order, as an imported library may
+    // hold it.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.reorder",
+                command: None,
+                client: None,
+            },
+            |write| {
+                let connection = write.connection();
+                let record: String =
+                    connection.query_row("SELECT record FROM history_observation", [], |row| {
+                        row.get(0)
+                    })?;
+                let sorted = serde_json::from_str::<serde_json::Value>(&record)?.to_string();
+                assert_ne!(sorted, record);
+                connection.execute_batch("DROP TRIGGER history_observation_no_update")?;
+                connection.execute("UPDATE history_observation SET record = ?1", [sorted])?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
 }
 
 #[test]
@@ -704,6 +770,8 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
         context_kind: "album".to_owned(),
         context_ref: None,
         shuffle: false,
+        output_name: None,
+        platform: None,
     };
     let stamps = SendStamps {
         sent_at_ms: T0 + 1_000,
@@ -1350,7 +1418,8 @@ fn exclude_listen(at: &Library, key: Id) {
                     (correction, write.rev()),
                 )?;
                 connection.execute(
-                    "INSERT INTO history_adjustment_target (adjustment_id, target_observation_id, rev)
+                    "INSERT INTO history_adjustment_target
+                       (adjustment_id, target_observation_id, rev)
                      SELECT ?1, o.id, ?3 FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      JOIN server s ON s.id = e.server_id

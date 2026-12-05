@@ -2562,6 +2562,7 @@ dependencies = [
 name = "ritornel-migrate"
 version = "0.1.0"
 dependencies = [
+ "ritornel-contract",
  "ritornel-domain",
  "ritornel-store",
  "rusqlite",

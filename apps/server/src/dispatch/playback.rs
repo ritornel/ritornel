@@ -131,6 +131,10 @@ pub(super) fn refused(error: ritornel_engine::Error) -> RpcError {
             "the listening time zones have changed since that edit was decided: read them again",
         )
         .with_detail("currentRevision", unsigned(current)),
+        Engine::HistoryRebuilding => RpcError::new(
+            ErrorCode::Unavailable,
+            Engine::HistoryRebuilding.to_string(),
+        ),
         other => RpcError::new(ErrorCode::Internal, other.to_string()),
     }
 }

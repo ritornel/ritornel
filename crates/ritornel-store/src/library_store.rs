@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -498,6 +498,12 @@ impl Write<'_> {
         self.history_input_changed.set(true);
     }
 
+    /// The stored result of `command` if it was carried out before, read
+    /// inside this write's transaction.
+    pub fn stored_receipt(&self, command: &Command) -> Result<Option<Written>, Error> {
+        stored_receipt(self.connection, command)
+    }
+
     /// Declares that this write only mutates `curation_decision`.
     pub fn mark_curation_only(&self) {
         self.scope.set(WriteScope::CurationOnly);
@@ -511,6 +517,18 @@ impl Write<'_> {
     /// Declares that this write mutates no catalog inputs or projections.
     pub fn mark_non_catalog(&self) {
         self.scope.set(WriteScope::NonCatalog);
+    }
+}
+
+/// Leave to rebuild derived history, from
+/// [`LibraryStore::rebuilding_history`], given up when it drops, a panic
+/// included.
+#[derive(Debug)]
+pub struct HistoryRebuildGuard<'a>(&'a AtomicBool);
+
+impl Drop for HistoryRebuildGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -554,6 +572,8 @@ pub struct LibraryStore {
     on_history_input_change: HookSlot<HistoryInputHook>,
     /// Tracks narrow vs arbitrary write revisions for incremental resolver sync.
     write_revs: Arc<WriteRevs>,
+    /// Set while this process rebuilds derived history.
+    history_rebuild: AtomicBool,
 }
 
 struct HookSlot<H>(RwLock<Option<H>>);
@@ -709,6 +729,7 @@ impl LibraryStore {
             on_commit: HookSlot::default(),
             on_history_input_change: HookSlot::default(),
             write_revs: Arc::new(WriteRevs::default()),
+            history_rebuild: AtomicBool::new(false),
         };
         Ok((store, written))
     }
@@ -756,6 +777,7 @@ impl LibraryStore {
             on_commit: HookSlot::default(),
             on_history_input_change: HookSlot::default(),
             write_revs: Arc::new(WriteRevs::default()),
+            history_rebuild: AtomicBool::new(false),
         })
     }
 
@@ -1150,6 +1172,16 @@ impl LibraryStore {
     ) -> Result<T, Error> {
         self.reader
             .call(|connection| crate::sqlite::snapshot(connection, work))
+    }
+
+    /// Leave to rebuild derived history, held until it drops, or
+    /// [`Error::HistoryRebuilding`] while this process already rebuilds it.
+    /// A rebuild a crash cut off holds none, so the next one resumes it.
+    pub fn rebuilding_history(&self) -> Result<HistoryRebuildGuard<'_>, Error> {
+        if self.history_rebuild.swap(true, Ordering::AcqRel) {
+            return Err(Error::HistoryRebuilding);
+        }
+        Ok(HistoryRebuildGuard(&self.history_rebuild))
     }
 
     /// The server whose library this is: this one.

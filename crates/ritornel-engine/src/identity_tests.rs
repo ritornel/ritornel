@@ -1819,6 +1819,8 @@ fn where_edit_rating_and_play_land_after_recording_split() {
             context_kind: "album".to_owned(),
             context_ref: None,
             shuffle: false,
+            output_name: None,
+            platform: None,
         };
         rig.library
             .history()
@@ -2144,6 +2146,8 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         context_kind: "album".to_owned(),
         context_ref: None,
         shuffle: false,
+        output_name: None,
+        platform: None,
     };
     rig.library
         .history()

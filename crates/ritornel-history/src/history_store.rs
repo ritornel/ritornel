@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ritornel_contract::{DeviceKind, PlayedVia};
 use ritornel_domain::history::{
     self as derive, Binding, ContextKind, CopyKind, Correction, DeviceCounter, DeviceLine,
     EndReason, Import, Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason,
@@ -22,16 +21,16 @@ use ritornel_domain::key::{
 };
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_domain::scrobble::same_track;
+use ritornel_store::HistorySnapshotToken;
+pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
+pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
 use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord};
-
-/// The version of a listen record's shape.
-pub const LISTEN_RECORD_VERSION: u32 = 1;
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
@@ -39,105 +38,6 @@ pub const INGEST_METHOD: &str = "history.ingest";
 
 /// What a write that names an external player is called.
 const ENDPOINT_METHOD: &str = "history.endpoint";
-
-/// One finished listen, as the playing server sends it to the hub: every
-/// field `listen_staging` holds, with public IDs. It is stored verbatim as
-/// the observation's payload. See "Recording a listen" in
-/// docs/internals/playback.md.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListenRecord {
-    /// [`LISTEN_RECORD_VERSION`].
-    pub v: u32,
-    /// The listen's ID, a UUIDv7: its source key at the playing server's
-    /// endpoint.
-    pub listen_id: Id,
-    /// The listener set on the player.
-    pub listener: Id,
-    /// The client session that queued the track.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor_session: Option<Id>,
-    /// The server whose player made the sound.
-    pub played_on_server: Id,
-    /// The player that made it, where it is not that server's own, whose ID
-    /// is the server's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub player: Option<Id>,
-    /// The track appearance that was queued: a hint for display.
-    pub appearance: Id,
-    /// The asset that played.
-    pub asset: Id,
-    /// The kind of copy that played.
-    pub copy_kind: String,
-    /// The hardware the sound came out of, where the player says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_kind: Option<DeviceKind>,
-    /// How that hardware played it, where the player says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<PlayedVia>,
-    /// The source item of the master behind the copy.
-    pub source_item: Id,
-    /// Which of its revisions was heard.
-    pub source_revision: i64,
-    /// The playing server's wall clock at the first frame heard.
-    pub started_at_ms: i64,
-    /// The playing server's zone then, by its IANA name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
-    /// The playing server's monotonic clock then.
-    pub started_mono_ms: i64,
-    /// The playing server's boot then.
-    pub boot: Id,
-    /// Why it began.
-    pub start_reason: String,
-    /// The previous listen after a restart or a move between players.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continues: Option<Id>,
-    /// Where in the track it began.
-    pub start_position_ms: i64,
-    /// The track's length.
-    pub track_duration_ms: i64,
-    /// Audio actually rendered.
-    pub ms_played: i64,
-    /// The ranges of the track that were heard, merged.
-    pub heard_ranges: Vec<[i64; 2]>,
-    /// Whether neighbouring ranges were joined to keep them under the cap.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub heard_ranges_approximate: bool,
-    /// The furthest point reached.
-    pub max_position_ms: i64,
-    /// Seeks made.
-    pub seek_count: i64,
-    /// Pauses made.
-    pub pause_count: i64,
-    /// Where in the track it ended.
-    pub end_position_ms: i64,
-    /// Why it ended.
-    pub end_reason: String,
-    /// The playing server's wall clock at the end.
-    pub ended_at_ms: i64,
-    /// Its monotonic clock then, in the same boot as at the start. Left out
-    /// only by a listen staged before the clock was kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_mono_ms: Option<i64>,
-    /// The pause for a handoff whose release had not arrived at shutdown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_mono_ms: Option<i64>,
-    /// Why the track was queued.
-    pub context_kind: String,
-    /// What it was queued from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_ref: Option<Id>,
-    /// Whether it was played in a shuffled order.
-    pub shuffle: bool,
-}
-
-impl ListenRecord {
-    /// The player that made the sound.
-    pub fn played_by(&self) -> Id {
-        self.player.unwrap_or(self.played_on_server)
-    }
-}
 
 /// What the sender stamps each send with, retries included. See "Clocks and
 /// monotonic age dating" in docs/internals/history.md.
@@ -450,28 +350,6 @@ const LINE_COLUMNS: &str = concat!(
     JOIN sync_object held ON held.id = o.sync_object_id"
 );
 
-/// What a play log's line says, as its observation's record keeps it: the
-/// line as it was read, and what was read from it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct LineRecord {
-    pub(crate) log: String,
-    pub(crate) generation: i64,
-    pub(crate) offset: i64,
-    pub(crate) line: String,
-    pub(crate) order: i64,
-    /// When the play ended, as the device wrote it, in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ended_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) position_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) track_length_ms: Option<i64>,
-    pub(crate) path: String,
-    /// A line held before, whose time cannot tell a copy from a second play.
-    pub(crate) possible_repeat: bool,
-}
-
 fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
     let record: LineRecord = record_of(row, 4)?;
     let device_clock_ms: Option<i64> = row.get(7)?;
@@ -517,18 +395,6 @@ fn device_lines(
 const COUNTER_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id, o.record
     FROM history_observation o
     WHERE o.kind = 'device_counter' AND o.source_item_id IS NOT NULL";
-
-/// What a counter play's observation record says of when it was.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CounterRecord {
-    pub(crate) read_id: i64,
-    pub(crate) snapshot_id: i64,
-    pub(crate) object_key: String,
-    pub(crate) play_ordinal: i64,
-    pub(crate) not_before_ms: i64,
-    pub(crate) not_after_ms: i64,
-}
 
 fn device_counter(row: &Row<'_>) -> rusqlite::Result<DeviceCounter> {
     let record: CounterRecord = record_of(row, 4)?;
@@ -823,11 +689,11 @@ fn echoes_of(connection: &Connection, listen: i64) -> Result<Vec<i64>, Error> {
     Ok(found)
 }
 
-/// The scrobbles `endpoint` dates at `at_ms`, each with its record.
 /// The scrobbles of an endpoint at an instant.
 pub(crate) const SCROBBLES_AT: &str = "SELECT id, record FROM history_observation
     WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms = ?2";
 
+/// The scrobbles `endpoint` dates at `at_ms`, each with its record.
 pub(crate) fn scrobbles_at(
     connection: &Connection,
     endpoint: i64,
@@ -955,9 +821,10 @@ fn imports(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
 }
 
 /// What may be the same line in another log, whichever zones their clocks
-/// are read in: no two are more than a day and two hours apart.
+/// are read in: no two are more than a day and two hours apart. Endpoint by
+/// endpoint, as `STREAMS_NEAR` reads them.
 pub(crate) const LINE_NEIGHBOURS: &str = "SELECT p.id, p.record FROM history_endpoint e
-    JOIN history_observation p
+    CROSS JOIN history_observation p
       ON p.kind = 'device_log' AND p.endpoint_id = e.id
      AND p.played_at_ms BETWEEN ?2 - 93600000 AND ?2 + 93600000
     WHERE e.kind = 'device_log' AND e.id <> ?1 AND p.listener_id = ?3";
@@ -1189,10 +1056,6 @@ pub(crate) fn insert_play(
     heard: &mut crate::history_heard::Linker<'_>,
 ) -> Result<(), Error> {
     let connection = write.connection();
-    let int = |at: usize| match rows.values.get(at) {
-        Some(Value::Integer(number)) => Some(*number),
-        _ => None,
-    };
     connection
         .prepare_cached(&format!(
             "INSERT INTO play_event ({PLAY_COLUMNS}, rev)
@@ -1203,6 +1066,29 @@ pub(crate) fn insert_play(
             rows.values.iter().chain([&Value::Integer(write.rev())]),
         ))?;
     let event = connection.last_insert_rowid();
+    link_play(rows, event, heard)?;
+    for (observation, role, joined_by) in &rows.observations {
+        connection
+            .prepare_cached(
+                "INSERT INTO play_event_observation
+                   (play_event_id, observation_id, role, joined_by, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute((event, observation, role, joined_by, write.rev()))?;
+    }
+    Ok(())
+}
+
+/// Links the play stored as row `event`, whose rows are `rows`, with `heard`.
+pub(crate) fn link_play(
+    rows: &PlayRows,
+    event: i64,
+    heard: &mut crate::history_heard::Linker<'_>,
+) -> Result<(), Error> {
+    let int = |at: usize| match rows.values.get(at) {
+        Some(Value::Integer(number)) => Some(*number),
+        _ => None,
+    };
     // A play is linked by its first observation, the one its ID is of.
     let primary = rows.observations.first();
     heard.link(&crate::history_heard::ToLink {
@@ -1214,17 +1100,7 @@ pub(crate) fn insert_play(
         counted: int(21) == Some(1) && int(25) == Some(0),
         local_date: int(12),
         at_ms: int(5),
-    })?;
-    for (observation, role, joined_by) in &rows.observations {
-        connection
-            .prepare_cached(
-                "INSERT INTO play_event_observation
-                   (play_event_id, observation_id, role, joined_by, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?
-            .execute((event, observation, role, joined_by, write.rev()))?;
-    }
-    Ok(())
+    })
 }
 
 /// Writes derived plays and links them, with `heard`, which the caller
@@ -1425,11 +1301,22 @@ pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<
     insert_plays(write, &derive_all(connection, rule)?)
 }
 
-/// The derived tables, one line per play with its observations, in the
-/// order of the plays' IDs: what a rebuild is compared by. Row keys and
-/// `rev` are left out, since a rebuild writes them anew.
+/// The derived tables, one line per play with its observations and links,
+/// in the order of the plays' IDs: what a rebuild is compared by.
 pub(crate) fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
-    let mut statement = connection.prepare(
+    derived_where(connection, "", &[])
+}
+
+/// As [`derived`], of the plays `clause` (a `WHERE` on `pe`, or nothing)
+/// keeps. Each line begins with the play's ID in hex; row keys and `rev`
+/// are left out, since a rebuild writes them anew, as is how a name is
+/// spelled, which other plays move.
+pub(crate) fn derived_where(
+    connection: &Connection,
+    clause: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<String>, Error> {
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT hex(pe.public_id), pe.listener_id, pe.recording_id, pe.appearance_id,
                 pe.source_item_id, pe.event_at_utc_ms, pe.time_anchor, pe.clock_basis,
                 pe.time_precision_ms, pe.zone_name, pe.zone_basis, pe.utc_offset_minutes,
@@ -1441,11 +1328,26 @@ pub(crate) fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
                 (SELECT group_concat(observation_id || ':' || role || ':'
                                      || coalesce(joined_by, ''), ',')
                  FROM (SELECT observation_id, role, joined_by FROM play_event_observation
-                       WHERE play_event_id = pe.id ORDER BY observation_id))
-         FROM play_event pe ORDER BY pe.public_id",
-    )?;
+                       WHERE play_event_id = pe.id ORDER BY observation_id)),
+                (SELECT group_concat(link, ',' ORDER BY link)
+                 FROM (SELECT concat_ws(':', iif(h.artist_id IS NULL, 'n' || h.name_key,
+                                                 'a' || h.artist_id),
+                                        quote(l.spelling), l.listener_id, l.counted,
+                                        quote(l.local_date), quote(l.event_at_utc_ms)) AS link
+                       FROM play_event_artist l JOIN heard_artist h ON h.id = l.heard_artist_id
+                       WHERE l.play_event_id = pe.id)),
+                (SELECT concat_ws(':', iif(h.release_group_id IS NULL,
+                                           'n' || a.name_key || '/' || h.name_key,
+                                           'r' || h.release_group_id),
+                                  quote(l.spelling), l.listener_id, l.counted,
+                                  quote(l.local_date), quote(l.event_at_utc_ms))
+                 FROM play_event_album l JOIN heard_album h ON h.id = l.heard_album_id
+                 LEFT JOIN heard_artist a ON a.id = h.heard_artist_id
+                 WHERE l.play_event_id = pe.id)
+         FROM play_event pe {clause} ORDER BY pe.public_id"
+    ))?;
     let columns = statement.column_count();
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(params, |row| {
         (0..columns)
             .map(|column| {
                 Ok(match row.get_ref(column)? {
@@ -1530,6 +1432,9 @@ fn insert_correction(
     adjustment: &Adjustment<'_>,
     targets: &[i64],
 ) -> Result<i64, Error> {
+    // A correction changes what plays derive from even when no play is of
+    // it yet, such as a window a rebuild under way has not derived.
+    inputs_changed(write)?;
     let connection = write.connection();
     connection
         .prepare_cached(
@@ -1949,7 +1854,11 @@ fn ingest(
         )
         .optional()?;
     if let Some((first, stored)) = existing {
-        if stored == payload {
+        // The same listen sent again, though its fields be written in
+        // another order, as a library imported from an older one holds them.
+        if stored == payload
+            || serde_json::from_str::<ListenRecord>(&stored).is_ok_and(|stored| stored == *record)
+        {
             return Ok(Ingested::Duplicate);
         }
         connection.execute(
@@ -2000,6 +1909,24 @@ fn ingest(
     {
         return Err(Error::BadListen(
             "a reason, a context or a kind of copy it names is not one there is",
+        ));
+    }
+    let measures = [
+        record.start_position_ms,
+        record.end_position_ms,
+        record.max_position_ms,
+        record.track_duration_ms,
+        record.ms_played,
+        record.seek_count,
+        record.pause_count,
+    ];
+    if measures
+        .into_iter()
+        .chain(record.heard_ranges.iter().flatten().copied())
+        .any(|n| n < 0)
+    {
+        return Err(Error::BadListen(
+            "a position, a length or a count it gives is below zero",
         ));
     }
     // What the sender knew of its own wall clock: its zone, the offset,
@@ -2424,6 +2351,8 @@ impl crate::History<'_> {
                 ..request
             };
             let outcome = self.write(request, move |write| {
+                // Never compared with plays a rebuild has half derived.
+                HistorySnapshotToken::take(write.connection())?;
                 let (before, after) = rebuild(write)?;
                 Err(Error::RolledBack(before, after))
             });
@@ -2438,7 +2367,7 @@ impl crate::History<'_> {
                 Ok(_) => Err(Error::Corrupt("a dry run that was kept")),
             };
         }
-        self.project_history(request, rule, receipt)
+        self.project_history(request, rule, receipt, |_, _| Ok(()))
     }
 
     /// The zones `listener` was in, by date, as the library has them, with
@@ -2568,7 +2497,8 @@ impl crate::History<'_> {
     pub fn history_needs_rebuild(&self) -> Result<bool, Error> {
         self.read(|connection| {
             Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM play_event WHERE play_rule_version <> ?1 OR grouper_version <> ?2)
+                "SELECT EXISTS (SELECT 1 FROM play_event
+                                WHERE play_rule_version <> ?1 OR grouper_version <> ?2)
                    OR (SELECT history_rebuild_pending FROM library_meta WHERE id = 1)",
                 [PlayRule::CURRENT.version, derive::GROUPER_VERSION],
                 |row| row.get(0),
