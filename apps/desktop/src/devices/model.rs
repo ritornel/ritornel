@@ -529,11 +529,7 @@ impl Open {
 
     /// The run under way.
     pub(crate) fn running(&self) -> Option<&SyncDeviceRun> {
-        self.detail
-            .as_ref()?
-            .run
-            .as_ref()
-            .filter(|run| run.state != SyncDeviceRunState::Ended)
+        self.detail.as_ref().and_then(active_run)
     }
 
     /// Takes in a run as an event has it, unless what is shown is newer: an
@@ -593,16 +589,20 @@ impl Open {
     }
 }
 
+/// The active (non-ended) run on a device, if any.
+pub(crate) fn active_run(detail: &SyncDeviceDetail) -> Option<&SyncDeviceRun> {
+    detail
+        .run
+        .as_ref()
+        .filter(|run| run.state != SyncDeviceRunState::Ended)
+}
+
 /// The part a device opens on, where the work is: Changes while a run is under
 /// way, its rules before it is set up, Changes while anything is to be done,
 /// went wrong, or the plan is absent after an unfinished run, and otherwise
 /// what is on it.
 fn opens_on(detail: &SyncDeviceDetail) -> View {
-    let running = detail
-        .run
-        .as_ref()
-        .is_some_and(|run| run.state != SyncDeviceRunState::Ended);
-    if running {
+    if active_run(detail).is_some() {
         return View::Changes;
     }
     if detail.device.setup == SyncDeviceSetup::New {
@@ -664,11 +664,7 @@ impl MainButton {
     /// asked for on a plan made from the device as it is now, while nothing
     /// else is done with it.
     pub(crate) fn of(detail: &SyncDeviceDetail, doing: Option<Doing>, skip_retags: bool) -> Self {
-        let run = detail
-            .run
-            .as_ref()
-            .filter(|run| run.state != SyncDeviceRunState::Ended);
-        if let Some(run) = run {
+        if let Some(run) = active_run(detail) {
             let stopping =
                 run.state == SyncDeviceRunState::Stopping || doing == Some(Doing::Stopping);
             return Self {
@@ -725,10 +721,7 @@ pub(crate) fn may_eject(detail: &SyncDeviceDetail, doing: Option<Doing>) -> Opti
 pub(crate) fn may_let_go(detail: &SyncDeviceDetail, doing: Option<Doing>) -> bool {
     doing.is_none()
         && detail.device.activity == SyncDeviceActivity::Idle
-        && detail
-            .run
-            .as_ref()
-            .is_none_or(|run| run.state == SyncDeviceRunState::Ended)
+        && active_run(detail).is_none()
 }
 
 /// Whether an event only says how far a run already shown has come: the
@@ -884,6 +877,18 @@ impl Devices {
 
     pub(crate) fn net(&self) -> Option<&Arc<Net>> {
         self.net.as_ref()
+    }
+
+    fn device_net(&self) -> Option<Arc<Net>> {
+        self.net.clone().filter(|net| net.devices)
+    }
+
+    pub(crate) fn open_id(&self) -> Option<Id> {
+        self.open.as_ref().map(|open| open.id)
+    }
+
+    pub(crate) fn detail(&self) -> Option<&SyncDeviceDetail> {
+        self.open.as_ref().and_then(|open| open.detail.as_ref())
     }
 
     /// Whether the server syncs devices. With no session, what was last
@@ -1242,7 +1247,7 @@ impl Devices {
     // ----------------------------------------------------------- the list
 
     pub(crate) fn read_list(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.net.clone().filter(|net| net.devices) else {
+        let Some(net) = self.device_net() else {
             return;
         };
         if !self.list_reading.begins() {
@@ -1326,7 +1331,7 @@ impl Devices {
     // ----------------------------------------------------------- a device
 
     pub(crate) fn read_detail(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.net.clone().filter(|net| net.devices) else {
+        let Some(net) = self.device_net() else {
             return;
         };
         let Some(open) = &mut self.open else {
@@ -1560,7 +1565,7 @@ impl Devices {
     }
 
     pub(crate) fn read_rows(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.net.clone().filter(|net| net.devices) else {
+        let Some(net) = self.device_net() else {
             return;
         };
         let Some(open) = &mut self.open else {
@@ -1705,7 +1710,7 @@ impl Devices {
     }
 
     pub(crate) fn read_music(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.net.clone().filter(|net| net.devices) else {
+        let Some(net) = self.device_net() else {
             return;
         };
         let Some(open) = &mut self.open else {
@@ -1874,7 +1879,7 @@ impl Devices {
         T: Send + 'static,
         Fut: Future<Output = Result<(u64, Vec<T>), Error>> + Send + 'static,
     {
-        let Some(net) = self.net.clone().filter(|net| net.devices) else {
+        let Some(net) = self.device_net() else {
             return;
         };
         let Some(open) = &mut self.open else {
@@ -2325,10 +2330,7 @@ impl Devices {
 
     /// The device chosen, where this session may change it.
     fn changeable(&self) -> Option<Id> {
-        self.open
-            .as_ref()
-            .map(|open| open.id)
-            .filter(|_| self.may_change())
+        self.open_id().filter(|_| self.may_change())
     }
 
     /// Changes settings of the device chosen, shown as changed at once.
@@ -2378,10 +2380,8 @@ impl Devices {
             return;
         }
         let base_rev = self
-            .open
-            .as_ref()
-            .filter(|open| open.id == id)
-            .and_then(|open| open.detail.as_ref())
+            .detail()
+            .filter(|_| self.open_id() == Some(id))
             .map(|detail| detail.rules_revision);
         if let Some(open) = self.opened(id) {
             open.formats_epoch = open.formats_epoch.wrapping_add(1);
@@ -2406,9 +2406,7 @@ impl Devices {
     pub(crate) fn rename(&mut self, name: &str, cx: &mut Context<Self>) {
         let name = name.trim().to_owned();
         let same = self
-            .open
-            .as_ref()
-            .and_then(|open| open.detail.as_ref())
+            .detail()
             .is_none_or(|detail| self.name(&detail.device) == name);
         let Some(id) = self.changeable().filter(|_| !name.is_empty() && !same) else {
             return;
@@ -2429,9 +2427,7 @@ impl Devices {
     pub(crate) fn ignore(&mut self, ignored: bool, cx: &mut Context<Self>) {
         let doing = self.doing();
         let may = self
-            .open
-            .as_ref()
-            .and_then(|open| open.detail.as_ref())
+            .detail()
             .is_some_and(|detail| may_let_go(detail, doing));
         if let Some(id) = self.changeable().filter(|_| may) {
             self.queue(id, |params| params.ignored = Some(ignored), cx);
@@ -2543,9 +2539,7 @@ impl Devices {
 
     /// Says that the system's folder chooser failed.
     pub(crate) fn chooser_failed(&self, error: &str, cx: &mut Context<Self>) {
-        let text = format!("The folder chooser failed ({error}).");
-        self.notices
-            .update(cx, |notices, cx| notices.say_status(Status::Fail, text, cx));
+        self.say_wrong(format!("The folder chooser failed ({error})."), cx);
     }
 
     // -------------------------------------------------------------- formats
@@ -2598,7 +2592,7 @@ impl Devices {
     }
 
     fn read_formats(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.net.clone().filter(|net| net.devices) else {
+        let Some(net) = self.device_net() else {
             return;
         };
         let Some(open) = &mut self.open else {
@@ -2710,7 +2704,7 @@ impl Devices {
     /// Reads what the things rules name are called: a query holds only
     /// their IDs.
     fn read_names(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.net.clone().filter(|net| net.devices) else {
+        let Some(net) = self.device_net() else {
             return;
         };
         let rules = self.rules();

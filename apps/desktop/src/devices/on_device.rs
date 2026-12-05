@@ -5,18 +5,17 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use ritornel_contract::{
-    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceMusicGroupRow, SyncDeviceMusicRow,
-    SyncDeviceMusicTrackRow, SyncDevicePendingChange,
+    SyncDeviceDetail, SyncDeviceMusicGroupRow, SyncDeviceMusicRow, SyncDeviceMusicTrackRow,
+    SyncDevicePendingChange,
 };
-use ritornel_ui::InteractiveExt as _;
 
-use super::changes::{GROUPS, group_noun, group_pop_up, no_group, rule_of, tracks_of};
-use super::model::{Music, Open};
+use super::changes::{group_button, group_noun, group_sub, group_title};
+use super::model::{Devices, Music, Open};
 use super::rows::{self, Row};
-use super::{DevicesPage, choice, label, more, words};
+use super::{DevicesPage, words};
 use crate::icons::icon;
 use crate::settings::words::{Clock, when};
 use crate::theme;
@@ -42,36 +41,14 @@ impl DevicesPage {
                     .update(cx, |devices, cx| devices.list_other_files(other, cx));
             })
         };
-        let by = open.music.by;
         let grouped = !other
             && open
                 .music
                 .read
                 .as_ref()
                 .is_some_and(|music| music.total > 0);
-        let groups = grouped.then(|| {
-            group_pop_up(
-                "music-group",
-                by,
-                cx.listener(move |page, event: &ClickEvent, window, cx| {
-                    let entries = GROUPS
-                        .map(|one| {
-                            let devices = page.devices.clone();
-                            choice(words::group_by(one), one == by, move |_, cx| {
-                                devices.update(cx, |devices, cx| devices.group_music(one, cx));
-                            })
-                        })
-                        .into();
-                    crate::menu::popup(
-                        "music-group".to_owned(),
-                        entries,
-                        event.position(),
-                        window,
-                        cx,
-                    );
-                }),
-            )
-        });
+        let groups = grouped
+            .then(|| self.group_pop_up("music-group", open.music.by, Devices::group_music, cx));
         let view = div().flex().flex_col().child(
             rows::bar()
                 .child(rows::chip("Music", Some(detail.facts.tracks), !other).on_click(show(false)))
@@ -95,12 +72,11 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> Div {
         if let Some(problem) = &open.music.problem {
-            view = view.child(div().mb(px(8.)).child(problem.notice(
+            view = view.child(div().mb(px(8.)).child(self.problem_notice(
+                problem,
                 "The music on it could not be listed.",
-                cx.listener(|page, _, _, cx| {
-                    page.devices
-                        .update(cx, |devices, cx| devices.read_music(cx));
-                }),
+                Devices::read_music,
+                cx,
             )));
         }
         let Some(music) = &open.music.read else {
@@ -140,11 +116,12 @@ impl DevicesPage {
         }
         let left = music.total.saturating_sub(music.rows.len() as u64);
         view.child(list.when(left > 0, |list| {
-            list.child(div().pt(px(8.)).flex().child(
-                more("more-music", left, group_noun(by)).on_click(cx.listener(|page, _, _, cx| {
-                    page.devices
-                        .update(cx, |devices, cx| devices.more_music(cx));
-                })),
+            list.child(self.more_button(
+                "more-music",
+                left,
+                group_noun(by),
+                Devices::more_music,
+                cx,
             ))
         }))
     }
@@ -158,20 +135,13 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> AnyElement {
         let by = open.music.by;
-        let title = match by {
-            SyncDeviceGroupBy::Rule => rule_of(open, detail, &group.group_id),
-            _ => group.title.clone(),
-        }
-        .unwrap_or_else(|| no_group(by).to_owned());
-        let tracks = tracks_of(group.tracks, group.album_tracks);
-        let sub = match group
-            .artist
-            .as_ref()
-            .filter(|_| by == SyncDeviceGroupBy::Album)
-        {
-            Some(artist) => format!("{artist} · {tracks}"),
-            None => tracks,
-        };
+        let title = group_title(open, detail, by, &group.group_id, group.title.as_deref());
+        let sub = group_sub(
+            by,
+            group.artist.as_deref(),
+            group.tracks,
+            group.album_tracks,
+        );
         let about = group
             .pending
             .as_ref()
@@ -182,19 +152,19 @@ impl DevicesPage {
             .lead(self.thumbs.of_group(by, group.art_id))
             .sub(Some(sub))
             .about(about.unwrap_or_default())
-            .size(words::size(group.bytes))
-            .chevron(expanded);
-        pending(row, group.pending.as_ref())
-            .draw()
-            .debug_selector(|| "music-group".into())
-            .id(SharedString::from(format!("music-{id}")))
-            .keyboard_disclosure(label, expanded, theme::focus_ring())
-            .hover(theme::hovered)
-            .on_click(cx.listener(move |page, _, _, cx| {
+            .size(words::size(group.bytes));
+        group_button(
+            pending(row, group.pending.as_ref()),
+            format!("music-{id}"),
+            label,
+            expanded,
+            cx.listener(move |page, _, _, cx| {
                 page.devices
                     .update(cx, |devices, cx| devices.toggle_music_group(&id, cx));
-            }))
-            .into_any_element()
+            }),
+        )
+        .debug_selector(|| "music-group".into())
+        .into_any_element()
     }
 
     /// The files on it that are not Ritornel's, which a sync leaves alone.
@@ -203,12 +173,11 @@ impl DevicesPage {
             return view;
         };
         if let Some(problem) = &pages.problem {
-            view = view.child(div().mb(px(8.)).child(problem.notice(
+            view = view.child(div().mb(px(8.)).child(self.problem_notice(
+                problem,
                 "Those files could not be listed.",
-                cx.listener(|page, _, _, cx| {
-                    page.devices
-                        .update(cx, |devices, cx| devices.read_unmanaged(cx));
-                }),
+                Devices::read_unmanaged,
+                cx,
             )));
         }
         let Some((total, files)) = &pages.read else {
@@ -236,11 +205,12 @@ impl DevicesPage {
         }
         let left = total.saturating_sub(files.len() as u64);
         view.when(left > 0, |view| {
-            view.child(div().pt(px(8.)).flex().child(
-                more("more-unmanaged", left, "file").on_click(cx.listener(|page, _, _, cx| {
-                    page.devices
-                        .update(cx, |devices, cx| devices.more_unmanaged(cx));
-                })),
+            view.child(self.more_button(
+                "more-unmanaged",
+                left,
+                "file",
+                Devices::more_unmanaged,
+                cx,
             ))
         })
     }
@@ -284,12 +254,6 @@ fn tracks(music: &Music, group: &SyncDeviceMusicGroupRow) -> Vec<Div> {
             row.draw()
         })
         .collect();
-    let shown = tracks.rows.len() as u64;
-    if tracks.total > shown {
-        rows.push(rows::under().child(label(format!(
-            "And {}. List by track to see them all.",
-            crate::words::plural(tracks.total - shown, "more track")
-        ))));
-    }
+    rows.extend(rows::more_tracks(tracks.total, tracks.rows.len()));
     rows
 }

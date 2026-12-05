@@ -274,26 +274,18 @@ impl UpNextCard {
             .and_then(|state| state.track.as_ref())
             .and_then(|track| track.art_id);
         let read = player.up_next.clone();
-        if let Some(art) = now {
-            self.covers.protect(art);
+        let mut arts: Vec<Id> = now.into_iter().collect();
+        if let Some(read) = &read {
+            arts.extend(read.entries.iter().filter_map(|entry| entry.track.art_id));
         }
-        self.want(now.into_iter().collect(), cx);
-        let Some(read) = read else {
-            return;
-        };
-        let arts: Vec<Id> = read
-            .entries
-            .iter()
-            .filter_map(|entry| entry.track.art_id)
-            .collect();
-        let mut keep: HashSet<Id> = arts.iter().copied().collect();
-        if let Some(art) = now {
-            keep.insert(art);
-        }
-        self.covers.set_protected(keep, cx);
+        self.covers
+            .set_protected(arts.iter().copied().collect(), cx);
         // Reconcile queued covers independently of whether the queue revision
         // changed so retry timers and reconnects recover transiently failed art.
         self.want(arts, cx);
+        let Some(read) = read else {
+            return;
+        };
         if self.last_revision == Some(read.revision)
             && read.entries.len() == self.seen.len()
             && read

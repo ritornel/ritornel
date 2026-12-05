@@ -17,7 +17,7 @@ use ritornel_ui::InteractiveExt as _;
 
 use super::model::{Devices, Open, Rows, Shown, Whose};
 use super::rows::{self, Row};
-use super::{DevicesPage, choice, label, more, words};
+use super::{DevicesPage, choice, label, words};
 use crate::button::{Button, Role};
 use crate::controls;
 use crate::marks::said;
@@ -92,13 +92,9 @@ pub(super) fn filters(open: &Open, detail: &SyncDeviceDetail) -> Vec<(Shown, &'s
     let mut filters = vec![(Shown::All, "All", all)];
     for kind in KINDS {
         let label = match kind {
-            SyncDeviceActionKind::Add => "Add",
-            SyncDeviceActionKind::Remove => "Remove",
             SyncDeviceActionKind::Replace if only_retags => "Retag",
-            SyncDeviceActionKind::Replace => "Replace",
-            SyncDeviceActionKind::Retag => "Retag",
             SyncDeviceActionKind::Conflict => "Conflicts",
-            SyncDeviceActionKind::Blocked => "Can’t send",
+            kind => words::kind(kind, None),
         };
         filters.push((Shown::Kind(kind), label, counted(&counts, kind)));
     }
@@ -215,30 +211,8 @@ impl DevicesPage {
         let grouped = matches!(open.shown, Shown::All | Shown::Kind(_))
             && open.shown != Shown::Kind(SyncDeviceActionKind::Conflict)
             && open.whose().is_some();
-        let by = open.rows.by;
-        let groups = grouped.then(|| {
-            group_pop_up(
-                "device-group",
-                by,
-                cx.listener(move |page, event: &ClickEvent, window, cx| {
-                    let entries = GROUPS
-                        .map(|one| {
-                            let devices = page.devices.clone();
-                            choice(words::group_by(one), one == by, move |_, cx| {
-                                devices.update(cx, |devices, cx| devices.group(one, cx));
-                            })
-                        })
-                        .into();
-                    crate::menu::popup(
-                        "device-group".to_owned(),
-                        entries,
-                        event.position(),
-                        window,
-                        cx,
-                    );
-                }),
-            )
-        });
+        let groups =
+            grouped.then(|| self.group_pop_up("device-group", open.rows.by, Devices::group, cx));
         // Leaving retags for another day is a choice about this list: it is
         // made here, as the filters are, and kept no longer than the plan.
         let skip = (retags > 0 && !running).then(|| {
@@ -274,14 +248,15 @@ impl DevicesPage {
             );
         }
         if let Some(problem) = &open.rows.problem {
-            view = view.child(div().mb(px(8.)).child(problem.notice(
-                match open.whose() {
-                    Some(Whose::Run(_)) => "What is left of the sync could not be listed.",
-                    _ => "The changes could not be listed.",
-                },
-                cx.listener(|page, _, _, cx| {
-                    page.devices.update(cx, |devices, cx| devices.read_rows(cx));
-                }),
+            let message = match open.whose() {
+                Some(Whose::Run(_)) => "What is left of the sync could not be listed.",
+                _ => "The changes could not be listed.",
+            };
+            view = view.child(div().mb(px(8.)).child(self.problem_notice(
+                problem,
+                message,
+                Devices::read_rows,
+                cx,
             )));
         }
         let Some(rows) = rows else {
@@ -367,13 +342,7 @@ impl DevicesPage {
                             list = list
                                 .child(self.track_row(track, within, run, may_choose, clock, cx));
                         }
-                        let shown = tracks.rows.len() as u64;
-                        if tracks.total > shown {
-                            list = list.child(rows::under().child(label(format!(
-                                "And {}. List by track to see them all.",
-                                plural(tracks.total - shown, "more track")
-                            ))));
-                        }
+                        list = list.children(rows::more_tracks(tracks.total, tracks.rows.len()));
                     }
                 }
                 SyncDeviceRow::Track(track) => {
@@ -384,16 +353,7 @@ impl DevicesPage {
         let left = rows.total.saturating_sub(rows.rows.len() as u64);
         let one = group_noun(open.grouped());
         list.when(left > 0, |list| {
-            list.child(
-                div()
-                    .pt(px(8.))
-                    .flex()
-                    .child(
-                        more("more-rows", left, one).on_click(cx.listener(|page, _, _, cx| {
-                            page.devices.update(cx, |devices, cx| devices.more_rows(cx));
-                        })),
-                    ),
-            )
+            list.child(self.more_button("more-rows", left, one, Devices::more_rows, cx))
         })
     }
 
@@ -407,47 +367,67 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> AnyElement {
         let by = open.grouped();
-        let title = match by {
-            SyncDeviceGroupBy::Rule => rule_of(open, detail, &group.group_id),
-            _ => group.title.clone(),
-        }
-        .unwrap_or_else(|| no_group(by).to_owned());
-        let tracks = tracks_of(group.tracks, group.album_tracks);
-        let sub = match group
-            .artist
-            .as_ref()
-            .filter(|_| by == SyncDeviceGroupBy::Album)
-        {
-            Some(artist) => format!("{artist} · {tracks}"),
-            None => tracks,
-        };
+        let title = group_title(open, detail, by, &group.group_id, group.title.as_deref());
+        let sub = group_sub(
+            by,
+            group.artist.as_deref(),
+            group.tracks,
+            group.album_tracks,
+        );
         let (pill, tone) = rows::kind_pill(group.kind, group.reason);
         let id = group.group_id.clone();
         let label = title.clone();
         let row = Row::new(title)
             .lead(self.thumbs.of_group(by, group.art_id))
             .sub(Some(sub))
-            .pill(pill, tone)
-            .chevron(expanded);
+            .pill(pill, tone);
         let row = match bytes(group.bytes, group.kind) {
             Some(size) => row.size(size),
             None => row,
         };
         let why = group.reason.and_then(words::reason).unwrap_or_default();
-        let state = run.then(|| group_state(group.state)).flatten();
-        let row = match state {
+        let row = match run.then(|| group_state(group.state)).flatten() {
             Some(state) => row.about_with(state),
             None => row.about(why),
         };
-        row.draw()
-            .id(SharedString::from(format!("group-{id}")))
-            .keyboard_disclosure(label, expanded, theme::focus_ring())
-            .hover(theme::hovered)
-            .on_click(cx.listener(move |page, _, _, cx| {
+        group_button(
+            row,
+            format!("group-{id}"),
+            label,
+            expanded,
+            cx.listener(move |page, _, _, cx| {
                 page.devices
                     .update(cx, |devices, cx| devices.toggle_group(&id, cx));
-            }))
-            .into_any_element()
+            }),
+        )
+        .into_any_element()
+    }
+
+    /// The pop-up that switches what a list is grouped by.
+    pub(super) fn group_pop_up(
+        &self,
+        id: &'static str,
+        by: SyncDeviceGroupBy,
+        on_pick: fn(&mut Devices, SyncDeviceGroupBy, &mut Context<Devices>),
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        controls::pop_up(
+            id,
+            words::group_by(by),
+            116.,
+            cx.listener(move |page, event: &ClickEvent, window, cx| {
+                let entries = GROUPS
+                    .map(|one| {
+                        let devices = page.devices.clone();
+                        choice(words::group_by(one), one == by, move |_, cx| {
+                            devices.update(cx, |devices, cx| on_pick(devices, one, cx));
+                        })
+                    })
+                    .into();
+                crate::menu::popup(id.to_owned(), entries, event.position(), window, cx);
+            }),
+        )
+        .debug_selector(move || id.into())
     }
 
     /// A track's row. Within an open group, `within` says whether the
@@ -539,20 +519,56 @@ pub(super) fn error_detail(error: &SyncDeviceActionError) -> Option<&str> {
 }
 
 /// What rows can be grouped by, in their menu's order.
-pub(super) const GROUPS: [SyncDeviceGroupBy; 4] = [
+const GROUPS: [SyncDeviceGroupBy; 4] = [
     SyncDeviceGroupBy::Album,
     SyncDeviceGroupBy::Artist,
     SyncDeviceGroupBy::Track,
     SyncDeviceGroupBy::Rule,
 ];
 
-/// The pop-up that says what a list is grouped by.
-pub(super) fn group_pop_up(
-    id: &'static str,
+/// A group's display title, resolving rule IDs and missing-title fallbacks.
+pub(super) fn group_title(
+    open: &Open,
+    detail: &SyncDeviceDetail,
     by: SyncDeviceGroupBy,
+    id: &str,
+    title: Option<&str>,
+) -> String {
+    match by {
+        SyncDeviceGroupBy::Rule => rule_of(open, detail, id),
+        _ => title.map(str::to_owned),
+    }
+    .unwrap_or_else(|| no_group(by).to_owned())
+}
+
+/// A group's second line: artist + track count for albums, or track count alone.
+pub(super) fn group_sub(
+    by: SyncDeviceGroupBy,
+    artist: Option<&str>,
+    tracks: u64,
+    album_tracks: Option<u64>,
+) -> String {
+    let tracks = tracks_of(tracks, album_tracks);
+    match artist.filter(|_| by == SyncDeviceGroupBy::Album) {
+        Some(artist) => format!("{artist} · {tracks}"),
+        None => tracks,
+    }
+}
+
+/// Finishes an expandable group row with its chevron, keyboard disclosure, and click handler.
+pub(super) fn group_button(
+    row: Row,
+    id: String,
+    label: String,
+    expanded: bool,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
-    controls::pop_up(id, words::group_by(by), 116., on_click).debug_selector(move || id.into())
+    row.chevron(expanded)
+        .draw()
+        .id(SharedString::from(id))
+        .keyboard_disclosure(label, expanded, theme::focus_ring())
+        .hover(theme::hovered)
+        .on_click(on_click)
 }
 
 /// One of what a list is grouped by, for its button for more.

@@ -13,15 +13,16 @@ use ritornel_client::idempotency_key;
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
     AlbumRef, FILTER_VERSION, Filter, Id, ListKind, Patch, Predicate, Query, RecordType,
-    SearchParams, SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormat,
-    SyncDeviceFormatOffer, SyncDeviceKind, SyncDeviceOnLibraryChange, SyncDevicePlan,
-    SyncDeviceRole, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceUnit, SyncDeviceWhenFull,
+    SearchParams, SearchResults, SetSyncDeviceParams, Sort, SortKey, SyncDeviceDetail,
+    SyncDeviceFormat, SyncDeviceFormatOffer, SyncDeviceKind, SyncDeviceOnLibraryChange,
+    SyncDevicePlan, SyncDeviceRole, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceSettings,
+    SyncDeviceUnit, SyncDeviceWhenFull,
 };
 use ritornel_ui::InteractiveExt as _;
 
 use super::model::{Devices, Open, View};
 use super::rows::{self, Row};
-use super::{DevicesPage, PURPOSES, Typing, choice, heading, label, words};
+use super::{DevicesPage, PURPOSES, SettingApply, Typing, choice, heading, label, words};
 use crate::button::{Button, Role, icon_button};
 use crate::controls;
 use crate::menu::Entry;
@@ -72,22 +73,6 @@ pub(super) fn parse_size(text: &str) -> Option<u64> {
     (1. ..1e15).contains(&bytes).then_some(bytes as u64)
 }
 
-pub(super) fn set_reserve(devices: &mut Devices, bytes: Option<u64>, cx: &mut Context<Devices>) {
-    devices.set(
-        cx,
-        |settings| settings.reserve_bytes = bytes,
-        |params| params.reserve_bytes = Patch::from_option(bytes),
-    );
-}
-
-pub(super) fn set_limit(devices: &mut Devices, bytes: Option<u64>, cx: &mut Context<Devices>) {
-    devices.set(
-        cx,
-        |settings| settings.limit_bytes = bytes,
-        |params| params.limit_bytes = Patch::from_option(bytes),
-    );
-}
-
 fn query(is: Option<Predicate>, sort: Option<SortKey>) -> Query {
     Query {
         text: None,
@@ -110,61 +95,59 @@ struct Rule {
 
 /// The rules a menu offers, in groups, each group under its heading.
 fn rules() -> Vec<(Option<&'static str>, Vec<Rule>)> {
-    let albums = |text, is, sort, limit| Rule {
+    const RECENCY: [(&str, u32); 3] = [
+        ("In the Last 30 Days", 30),
+        ("In the Last 3 Months", 90),
+        ("In the Last Year", 365),
+    ];
+    let make = |list, text, is, sort, limit| Rule {
         text,
-        list: ListKind::Albums,
+        list,
         query: query(is, sort),
         limit,
     };
-    let songs = |text, is, sort, limit| Rule {
-        text,
-        list: ListKind::Songs,
-        query: query(is, sort),
-        limit,
-    };
-    let rated = |text, rating| songs(text, Some(Predicate::RatedAtLeast { rating }), None, None);
-    let added = |text, days| {
-        albums(
-            text,
-            Some(Predicate::AddedWithin { days }),
-            Some(SortKey::Added),
-            None,
-        )
-    };
-    let played = |text, days| {
-        albums(
-            text,
-            Some(Predicate::PlayedWithin { days }),
-            Some(SortKey::Plays),
-            None,
-        )
-    };
-    let kind = |text, kind| albums(text, Some(Predicate::OfKind { kind }), None, None);
+    let albums = |text, is, sort, limit| make(ListKind::Albums, text, is, sort, limit);
+    let songs = |text, is, sort, limit| make(ListKind::Songs, text, is, sort, limit);
     vec![
         (None, vec![albums("Everything", None, None, None)]),
         (
             Some("Rated"),
-            vec![
-                rated("★★★★★", 100),
-                rated("★★★★ or Higher", 80),
-                rated("★★★ or Higher", 60),
-            ],
+            [
+                ("★★★★★", 100),
+                ("★★★★ or Higher", 80),
+                ("★★★ or Higher", 60),
+            ]
+            .into_iter()
+            .map(|(text, rating)| songs(text, Some(Predicate::RatedAtLeast { rating }), None, None))
+            .collect(),
         ),
         (
             Some("Added"),
-            vec![
-                added("In the Last 30 Days", 30),
-                added("In the Last 3 Months", 90),
-                added("In the Last Year", 365),
-            ],
+            RECENCY
+                .into_iter()
+                .map(|(text, days)| {
+                    albums(
+                        text,
+                        Some(Predicate::AddedWithin { days }),
+                        Some(SortKey::Added),
+                        None,
+                    )
+                })
+                .collect(),
         ),
         (
             Some("Played"),
-            vec![
-                played("In the Last 30 Days", 30),
-                played("In the Last 3 Months", 90),
-                played("In the Last Year", 365),
-            ],
+            RECENCY
+                .into_iter()
+                .map(|(text, days)| {
+                    albums(
+                        text,
+                        Some(Predicate::PlayedWithin { days }),
+                        Some(SortKey::Plays),
+                        None,
+                    )
+                })
+                .collect(),
         ),
         (
             Some("Most Played"),
@@ -177,12 +160,15 @@ fn rules() -> Vec<(Option<&'static str>, Vec<Rule>)> {
         ),
         (
             Some("Kind"),
-            vec![
-                kind("Albums", RecordType::Album),
-                kind("EPs", RecordType::Ep),
-                kind("Singles", RecordType::Single),
-                kind("Broadcasts", RecordType::Broadcast),
-            ],
+            [
+                ("Albums", RecordType::Album),
+                ("EPs", RecordType::Ep),
+                ("Singles", RecordType::Single),
+                ("Broadcasts", RecordType::Broadcast),
+            ]
+            .into_iter()
+            .map(|(text, kind)| albums(text, Some(Predicate::OfKind { kind }), None, None))
+            .collect(),
         ),
     ]
 }
@@ -524,29 +510,13 @@ impl DevicesPage {
     /// What a rule's dots offer.
     pub(super) fn row_entries(&self, spec: &SyncDeviceRuleSpec) -> Vec<Option<Entry>> {
         let id = spec.rule_id;
-        let change = |text: String, checked: bool, to: fn(&mut SyncDeviceRuleSpec)| {
+        let change = |text: String, checked: bool, to: Box<dyn Fn(&mut SyncDeviceRuleSpec)>| {
             let devices = self.devices.clone();
             choice(text, checked, move |_, cx| {
                 devices.update(cx, |devices, cx| {
                     devices.set_rules(cx, |rules| {
                         if let Some(one) = rules.iter_mut().find(|one| one.rule_id == id) {
                             to(one);
-                        }
-                    });
-                });
-            })
-        };
-        let limit = |limit: Option<u32>| {
-            let devices = self.devices.clone();
-            let text = limit.map_or_else(
-                || "No Limit".to_owned(),
-                |limit| format!("The First {}", crate::words::thousands(u64::from(limit))),
-            );
-            choice(text, spec.limit == limit, move |_, cx| {
-                devices.update(cx, |devices, cx| {
-                    devices.set_rules(cx, |rules| {
-                        if let Some(one) = rules.iter_mut().find(|one| one.rule_id == id) {
-                            one.limit = limit;
                         }
                     });
                 });
@@ -572,53 +542,61 @@ impl DevicesPage {
         if spec.role != SyncDeviceRole::Exclude {
             entries.push(Some(Entry::Sub {
                 text: "Take".to_owned(),
-                items: vec![
+                items: [
+                    ("Whole Albums", SyncDeviceUnit::Albums),
+                    ("Tracks", SyncDeviceUnit::Tracks),
+                ]
+                .into_iter()
+                .map(|(text, unit)| {
                     change(
-                        "Whole Albums".to_owned(),
-                        spec.unit == SyncDeviceUnit::Albums,
-                        |one| one.unit = SyncDeviceUnit::Albums,
-                    ),
-                    change(
-                        "Tracks".to_owned(),
-                        spec.unit == SyncDeviceUnit::Tracks,
-                        |one| one.unit = SyncDeviceUnit::Tracks,
-                    ),
-                ],
+                        text.to_owned(),
+                        spec.unit == unit,
+                        Box::new(move |one| one.unit = unit),
+                    )
+                })
+                .collect(),
             }));
         }
         entries.push(Some(Entry::Sub {
             text: "Limit".to_owned(),
-            items: limits.into_iter().map(limit).collect(),
+            items: limits
+                .into_iter()
+                .map(|limit| {
+                    let text = limit.map_or_else(
+                        || "No Limit".to_owned(),
+                        |limit| format!("The First {}", crate::words::thousands(u64::from(limit))),
+                    );
+                    change(
+                        text,
+                        spec.limit == limit,
+                        Box::new(move |one| one.limit = limit),
+                    )
+                })
+                .collect(),
         }));
         entries.push(Some(Entry::Separator));
-        entries.extend([
-            change(
-                "Include in Order".to_owned(),
-                spec.role == SyncDeviceRole::InOrder,
-                |one| one.role = SyncDeviceRole::InOrder,
-            ),
-            change(
-                "Always Include".to_owned(),
-                spec.role == SyncDeviceRole::Always,
-                |one| one.role = SyncDeviceRole::Always,
-            ),
-            change(
-                "Exclude".to_owned(),
-                spec.role == SyncDeviceRole::Exclude,
-                |one| one.role = SyncDeviceRole::Exclude,
-            ),
-            Some(Entry::Separator),
-            choice("Remove", false, {
-                let devices = self.devices.clone();
-                move |_, cx| {
-                    devices.update(cx, |devices, cx| {
-                        devices.set_rules(cx, |rules| {
-                            rules.retain(|one| one.rule_id != id);
-                        });
+        for (text, role) in [
+            ("Include in Order", SyncDeviceRole::InOrder),
+            ("Always Include", SyncDeviceRole::Always),
+            ("Exclude", SyncDeviceRole::Exclude),
+        ] {
+            entries.push(change(
+                text.to_owned(),
+                spec.role == role,
+                Box::new(move |one| one.role = role),
+            ));
+        }
+        entries.push(Some(Entry::Separator));
+        entries.push(choice("Remove", false, {
+            let devices = self.devices.clone();
+            move |_, cx| {
+                devices.update(cx, |devices, cx| {
+                    devices.set_rules(cx, |rules| {
+                        rules.retain(|one| one.rule_id != id);
                     });
-                }
-            }),
-        ]);
+                });
+            }
+        }));
         entries
     }
 
@@ -729,6 +707,11 @@ impl DevicesPage {
                         .child(hit.about.clone()),
                 )
         });
+        let note = match (&found.failed, none) {
+            (Some(why), _) => Some((why.clone(), theme::fail_text())),
+            (None, true) => Some((format!("Nothing is called “{}”.", found.text), theme::dim())),
+            (None, false) => None,
+        };
         Some(
             div()
                 .mb(px(6.))
@@ -748,23 +731,13 @@ impl DevicesPage {
                         ),
                 )
                 .children(rows)
-                .when(none, |list| {
-                    list.child(
-                        div()
-                            .px(px(10.))
-                            .py(px(6.))
-                            .text_size(px(13.))
-                            .text_color(theme::dim())
-                            .child(format!("Nothing is called “{}”.", found.text)),
-                    )
-                })
-                .children(found.failed.as_ref().map(|why| {
+                .children(note.map(|(text, color)| {
                     div()
                         .px(px(10.))
                         .py(px(6.))
                         .text_size(px(13.))
-                        .text_color(theme::fail_text())
-                        .child(why.clone())
+                        .text_color(color)
+                        .child(text)
                 })),
         )
     }
@@ -826,72 +799,39 @@ impl DevicesPage {
             sizes.push(cover);
         }
         let embedded_art = detail.capabilities.embedded_cover;
-        let covers = controls::pop_up(
+        let covers = self.menu_pop_up(
             "device-covers",
             words::cover(cover, embedded_art),
             172.,
-            cx.listener(move |page, event: &ClickEvent, window, cx| {
-                if !may_change {
-                    return;
-                }
-                let entries = sizes
-                    .iter()
-                    .map(|size| {
-                        let (devices, size) = (page.devices.clone(), *size);
-                        choice(
-                            words::cover(size, embedded_art),
-                            size == cover,
-                            move |_, cx| {
-                                devices.update(cx, |devices, cx| {
-                                    devices.set(
-                                        cx,
-                                        |settings| settings.cover_px = size,
-                                        |params| params.cover_px = Patch::from_option(size),
-                                    );
-                                });
-                            },
-                        )
-                    })
-                    .collect();
-                crate::menu::popup(
-                    "device-covers".to_owned(),
-                    entries,
-                    event.position(),
-                    window,
-                    cx,
-                );
-            }),
+            may_change,
+            move |page, _| {
+                setting_entries(
+                    &page.devices,
+                    &sizes,
+                    Some(cover),
+                    |size| words::cover(size, embedded_art),
+                    |s, v| s.cover_px = v,
+                    |p, v| p.cover_px = Patch::from_option(v),
+                )
+            },
+            cx,
         );
-        let fulls = controls::pop_up(
+        let fulls = self.menu_pop_up(
             "device-full",
             words::when_full(full),
             146.,
-            cx.listener(move |page, event: &ClickEvent, window, cx| {
-                if !may_change {
-                    return;
-                }
-                let entries = [SyncDeviceWhenFull::Ask, SyncDeviceWhenFull::Fill]
-                    .map(|one| {
-                        let devices = page.devices.clone();
-                        choice(words::when_full(one), one == full, move |_, cx| {
-                            devices.update(cx, |devices, cx| {
-                                devices.set(
-                                    cx,
-                                    |settings| settings.when_full = one,
-                                    |params| params.when_full = Some(one),
-                                );
-                            });
-                        })
-                    })
-                    .into();
-                crate::menu::popup(
-                    "device-full".to_owned(),
-                    entries,
-                    event.position(),
-                    window,
-                    cx,
-                );
-            }),
+            may_change,
+            move |page, _| {
+                setting_entries(
+                    &page.devices,
+                    &[SyncDeviceWhenFull::Ask, SyncDeviceWhenFull::Fill],
+                    Some(full),
+                    |one| words::when_full(one).to_owned(),
+                    |s, v| s.when_full = v,
+                    |p, v| p.when_full = Some(v),
+                )
+            },
+            cx,
         );
         let reserve = self.room_choice(
             Typing::Reserve,
@@ -913,86 +853,53 @@ impl DevicesPage {
         });
         // A folder that is always here is synced as the library changes.
         let on_change = on_change.map(|now| {
-            controls::pop_up(
+            self.menu_pop_up(
                 "device-on-change",
                 words::on_library_change(now),
                 112.,
-                cx.listener(move |page, event: &ClickEvent, window, cx| {
-                    if !may_change {
-                        return;
-                    }
-                    let entries = [
-                        SyncDeviceOnLibraryChange::Nothing,
-                        SyncDeviceOnLibraryChange::Sync,
-                    ]
-                    .map(|one| {
-                        let devices = page.devices.clone();
-                        choice(words::on_library_change(one), one == now, move |_, cx| {
-                            devices.update(cx, |devices, cx| {
-                                devices.set(
-                                    cx,
-                                    |settings| settings.on_library_change = Some(one),
-                                    |params| params.on_library_change = Some(one),
-                                );
-                            });
-                        })
-                    })
-                    .into();
-                    crate::menu::popup(
-                        "device-on-change".to_owned(),
-                        entries,
-                        event.position(),
-                        window,
-                        cx,
-                    );
-                }),
+                may_change,
+                move |page, _| {
+                    setting_entries(
+                        &page.devices,
+                        &[
+                            SyncDeviceOnLibraryChange::Nothing,
+                            SyncDeviceOnLibraryChange::Sync,
+                        ],
+                        Some(now),
+                        |one| words::on_library_change(one).to_owned(),
+                        |s, v| s.on_library_change = Some(v),
+                        |p, v| p.on_library_change = Some(v),
+                    )
+                },
+                cx,
             )
-            .debug_selector(|| "device-on-change".into())
         });
         // What a folder is made for sets its format and covers to begin
         // with, so it is chosen beside them.
         let made_for = (detail.device.kind == SyncDeviceKind::Folder).then(|| {
-            controls::pop_up(
+            self.menu_pop_up(
                 "device-purpose",
                 purpose.map_or("Nothing in particular", words::purpose),
                 if purpose.is_some() { 138. } else { 190. },
-                cx.listener(move |page, event: &ClickEvent, window, cx| {
-                    if !may_change {
-                        return;
-                    }
-                    let mut entries: Vec<Option<Entry>> = vec![
-                        Some(Entry::Action {
-                            text: "Also sets format and album art".to_owned(),
-                            enabled: false,
-                            checked: false,
-                            run: Box::new(|_, _| {}),
-                        }),
+                may_change,
+                move |page, _| {
+                    let mut entries = vec![
+                        super::menu_note("Also sets format and album art"),
                         Some(Entry::Separator),
                     ];
-                    entries.extend(PURPOSES.map(|(one, _)| {
-                        let devices = page.devices.clone();
-                        choice(words::purpose(one), purpose == Some(one), move |_, cx| {
-                            devices.update(cx, |devices, cx| {
-                                // It brings a format and a cover size,
-                                // which are then read.
-                                devices.set(
-                                    cx,
-                                    |settings| settings.folder_purpose = Some(one),
-                                    |params| params.folder_purpose = Some(one),
-                                );
-                            });
-                        })
-                    }));
-                    crate::menu::popup(
-                        "device-purpose".to_owned(),
-                        entries,
-                        event.position(),
-                        window,
-                        cx,
-                    );
-                }),
+                    let options = PURPOSES.map(|(one, _)| one);
+                    entries.extend(setting_entries(
+                        &page.devices,
+                        &options,
+                        purpose,
+                        |one| words::purpose(one).to_owned(),
+                        |s, v| s.folder_purpose = Some(v),
+                        |p, v| p.folder_purpose = Some(v),
+                    ));
+                    entries
+                },
+                cx,
             )
-            .debug_selector(|| "device-purpose".into())
         });
         let id3 = (detail.capabilities.id3v1 && (id3v1 || words::makes_mp3(&format))).then(|| {
             controls::toggle(
@@ -1058,6 +965,30 @@ impl DevicesPage {
             )
     }
 
+    /// A pop-up whose menu is built lazily when clicked while `may_change` holds.
+    fn menu_pop_up(
+        &self,
+        id: &'static str,
+        text: impl Into<SharedString>,
+        width: f32,
+        may_change: bool,
+        build: impl Fn(&mut Self, &mut Context<Self>) -> Vec<Option<Entry>> + 'static,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        controls::pop_up(
+            id,
+            text,
+            width,
+            cx.listener(move |page, event: &ClickEvent, window, cx| {
+                if may_change {
+                    let entries = build(page, cx);
+                    crate::menu::popup(id.to_owned(), entries, event.position(), window, cx);
+                }
+            }),
+        )
+        .debug_selector(move || id.into())
+    }
+
     /// A size that is set from a few, or typed.
     fn room_choice(
         &self,
@@ -1082,35 +1013,32 @@ impl DevicesPage {
         if !offered.contains(&now) {
             offered.push(now);
         }
-        let id = if typing == Typing::Reserve {
-            "device-reserve"
+        let (id, apply): (&'static str, SettingApply<Option<u64>>) = if typing == Typing::Reserve {
+            (
+                "device-reserve",
+                (
+                    |s, v| s.reserve_bytes = v,
+                    |p, v| p.reserve_bytes = Patch::from_option(v),
+                ),
+            )
         } else {
-            "device-limit"
+            (
+                "device-limit",
+                (
+                    |s, v| s.limit_bytes = v,
+                    |p, v| p.limit_bytes = Patch::from_option(v),
+                ),
+            )
         };
         div().child(
-            controls::pop_up(
+            self.menu_pop_up(
                 id,
                 said(now),
                 142.,
-                cx.listener(move |page, event: &ClickEvent, window, cx| {
-                    if !may_change {
-                        return;
-                    }
-                    let mut entries: Vec<Option<Entry>> = offered
-                        .iter()
-                        .map(|bytes| {
-                            let (devices, bytes) = (page.devices.clone(), *bytes);
-                            choice(said(bytes), bytes == now, move |_, cx| {
-                                devices.update(cx, |devices, cx| {
-                                    if typing == Typing::Reserve {
-                                        set_reserve(devices, bytes, cx);
-                                    } else {
-                                        set_limit(devices, bytes, cx);
-                                    }
-                                });
-                            })
-                        })
-                        .collect();
+                may_change,
+                move |page, cx| {
+                    let mut entries =
+                        setting_entries(&page.devices, &offered, Some(now), said, apply.0, apply.1);
                     entries.push(Some(Entry::Separator));
                     let this = cx.entity().downgrade();
                     entries.push(choice("Other…", false, move |window, cx| {
@@ -1121,10 +1049,10 @@ impl DevicesPage {
                             page.type_into(typing, text, window, cx);
                         });
                     }));
-                    crate::menu::popup(id.to_owned(), entries, event.position(), window, cx);
-                }),
+                    entries
+                },
+                cx,
             )
-            .debug_selector(move || id.into())
             .when(!may_change, |control| control.opacity(theme::DISABLED)),
         )
     }
@@ -1149,7 +1077,13 @@ impl DevicesPage {
                             enabled,
                             checked,
                             run: Box::new(move |_, cx| {
-                                devices.update(cx, |devices, cx| set_format(devices, format, cx));
+                                devices.update(cx, |devices, cx| {
+                                    devices.set(
+                                        cx,
+                                        |settings| settings.format = format,
+                                        |params| params.format = Some(format),
+                                    );
+                                });
                             }),
                         })
                     })
@@ -1160,6 +1094,28 @@ impl DevicesPage {
             });
         });
     }
+}
+
+/// Builds checked setting menu entries for `options`.
+fn setting_entries<T: Copy + PartialEq + 'static>(
+    devices: &gpui::Entity<Devices>,
+    options: &[T],
+    current: Option<T>,
+    label: impl Fn(T) -> String,
+    shown: fn(&mut SyncDeviceSettings, T),
+    params: fn(&mut SetSyncDeviceParams, T),
+) -> Vec<Option<Entry>> {
+    options
+        .iter()
+        .map(|&one| {
+            let devices = devices.clone();
+            choice(label(one), current == Some(one), move |_, cx| {
+                devices.update(cx, |devices, cx| {
+                    devices.set(cx, |s| shown(s, one), |p| params(p, one));
+                });
+            })
+        })
+        .collect()
 }
 
 /// How wide a rule's dots are, at its row's end.
@@ -1216,18 +1172,6 @@ fn wanted(plan: &SyncDevicePlan, review: Option<Button>) -> Div {
         .child(row.draw())
 }
 
-fn set_format(
-    devices: &mut Devices,
-    format: ritornel_contract::SyncDeviceFormat,
-    cx: &mut Context<Devices>,
-) {
-    devices.set(
-        cx,
-        |settings| settings.format = format,
-        |params| params.format = Some(format),
-    );
-}
-
 /// Adds a rule after those of its role.
 fn add(devices: &mut Devices, spec: Option<SyncDeviceRuleSpec>, cx: &mut Context<Devices>) {
     if let Some(spec) = spec {
@@ -1237,7 +1181,11 @@ fn add(devices: &mut Devices, spec: Option<SyncDeviceRuleSpec>, cx: &mut Context
 
 /// What was found, the best kind first: artists, albums, then tracks.
 fn hits(results: SearchResults) -> Vec<Hit> {
-    let mut artists: Vec<Hit> = results
+    let about = |kind: &str, by: Option<String>| match by {
+        Some(by) => format!("{kind} · {by}"),
+        None => kind.to_owned(),
+    };
+    let artists: Vec<Hit> = results
         .artists
         .into_iter()
         .filter_map(|row| {
@@ -1251,15 +1199,14 @@ fn hits(results: SearchResults) -> Vec<Hit> {
             })
         })
         .collect();
-    let mut albums: Vec<Hit> = results
+    let albums: Vec<Hit> = results
         .albums
         .into_iter()
         .filter_map(|tile| {
-            let by = tile.artist_credit.map(|credit| credit.text);
             let album: AlbumRef = tile.album;
             Some(Hit {
                 name: tile.title?,
-                about: by.map_or_else(|| "Album".to_owned(), |by| format!("Album · {by}")),
+                about: about("Album", tile.artist_credit.map(|credit| credit.text)),
                 list: ListKind::Albums,
                 is: Predicate::Albums {
                     albums: vec![album],
@@ -1267,14 +1214,13 @@ fn hits(results: SearchResults) -> Vec<Hit> {
             })
         })
         .collect();
-    let mut songs: Vec<Hit> = results
+    let songs: Vec<Hit> = results
         .songs
         .into_iter()
         .filter_map(|found| {
-            let by = found.song.artist_credit.map(|credit| credit.text);
             Some(Hit {
                 name: found.song.title?,
-                about: by.map_or_else(|| "Track".to_owned(), |by| format!("Track · {by}")),
+                about: about("Track", found.song.artist_credit.map(|credit| credit.text)),
                 list: ListKind::Songs,
                 is: Predicate::Tracks {
                     appearance_ids: vec![found.song.appearance_id],
@@ -1282,23 +1228,12 @@ fn hits(results: SearchResults) -> Vec<Hit> {
             })
         })
         .collect();
-    let mut hits = Vec::new();
     match results.top {
-        Some(ListKind::Albums) => {
-            hits.append(&mut albums);
-            hits.append(&mut artists);
-            hits.append(&mut songs);
-        }
-        Some(ListKind::Songs) => {
-            hits.append(&mut songs);
-            hits.append(&mut artists);
-            hits.append(&mut albums);
-        }
-        _ => {
-            hits.append(&mut artists);
-            hits.append(&mut albums);
-            hits.append(&mut songs);
-        }
+        Some(ListKind::Albums) => [albums, artists, songs],
+        Some(ListKind::Songs) => [songs, artists, albums],
+        _ => [artists, albums, songs],
     }
-    hits
+    .into_iter()
+    .flatten()
+    .collect()
 }

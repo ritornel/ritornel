@@ -420,55 +420,37 @@ impl Loader {
         };
         async move {
             let bucket = crate::net::bucket_in(&sizes, px);
-            let key = (art, bucket);
-            let held = compressed.lock().ok().and_then(|held| held.get(key));
-            let bytes = match held {
-                Some(bytes) => bytes,
-                None => {
-                    let bytes = match http.get(art, bucket).await {
-                        Ok(bytes) => bytes,
-                        Err(NoArt::Missing) => {
-                            let _ = arrive.unbounded_send(Arrived::Missing { art });
-                            return (art, px, Read::Delivered);
-                        }
-                        // Asked for again after a while (`Retries`).
-                        Err(NoArt::Failed) => return (art, px, Read::Failed),
-                    };
-                    let bytes = Arc::new(bytes);
+            let fetch_bucket = |size| {
+                let http = Arc::clone(&http);
+                let compressed = Arc::clone(&compressed);
+                let counts = Arc::clone(&counts);
+                async move {
+                    let key = (art, size);
+                    if let Some(bytes) = compressed.lock().ok().and_then(|held| held.get(key)) {
+                        return Ok(bytes);
+                    }
+                    let bytes = Arc::new(http.get(art, size).await?);
                     if let Ok(mut held) = compressed.lock() {
                         held.put(key, Arc::clone(&bytes));
                     }
                     if let Ok(mut counts) = counts.lock() {
                         counts.fetched += 1;
                     }
-                    bytes
+                    Ok(bytes)
                 }
             };
-            // Not square, and too short once cut square: once more, larger.
-            let larger = sharper(&bytes, px, bucket, &sizes)
-                // Not if the wall has moved on meanwhile.
-                .filter(|_| still());
-            let bytes = match larger {
-                Some(larger) => {
-                    let key = (art, larger);
-                    let held = compressed.lock().ok().and_then(|held| held.get(key));
-                    match held {
-                        Some(bytes) => bytes,
-                        None => match http.get(art, larger).await {
-                            Ok(again) => {
-                                let again = Arc::new(again);
-                                if let Ok(mut held) = compressed.lock() {
-                                    held.put(key, Arc::clone(&again));
-                                }
-                                if let Ok(mut counts) = counts.lock() {
-                                    counts.fetched += 1;
-                                }
-                                again
-                            }
-                            Err(_) => bytes,
-                        },
-                    }
+            let bytes = match fetch_bucket(bucket).await {
+                Ok(bytes) => bytes,
+                Err(NoArt::Missing) => {
+                    let _ = arrive.unbounded_send(Arrived::Missing { art });
+                    return (art, px, Read::Delivered);
                 }
+                // Asked for again after a while (`Retries`).
+                Err(NoArt::Failed) => return (art, px, Read::Failed),
+            };
+            // Not square, and too short once cut square: once more, larger.
+            let bytes = match sharper(&bytes, px, bucket, &sizes).filter(|_| still()) {
+                Some(larger) => fetch_bucket(larger).await.unwrap_or(bytes),
                 None => bytes,
             };
             let Ok(permit) = Arc::clone(&decode).acquire_owned().await else {
@@ -912,6 +894,7 @@ pub(crate) struct Landed {
 /// Shared on-demand square-cover cache with in-flight deduplication, backoff or
 /// immediate retry, DPI-variant cleanup, protected-set retention, and count or
 /// byte LRU eviction.
+#[derive(Default)]
 pub(crate) struct ImageCache {
     entries: HashMap<(Id, u32), CachedImage>,
     bytes: usize,
@@ -923,8 +906,8 @@ pub(crate) struct ImageCache {
     clock: u64,
     protected: HashSet<Id>,
     sizes: Vec<u32>,
-    max_entries: usize,
-    max_bytes: usize,
+    max_entries: Option<usize>,
+    max_bytes: Option<usize>,
     frame_guard: u64,
     immediate_retry: bool,
     reject_unkept: bool,
@@ -933,37 +916,24 @@ pub(crate) struct ImageCache {
 impl ImageCache {
     /// Entry-count bounded tick-LRU cache with backoff retries.
     pub(crate) fn by_count(max_entries: usize) -> Self {
-        Self::new(max_entries, usize::MAX, 0)
+        Self {
+            max_entries: Some(max_entries),
+            ..Self::default()
+        }
     }
 
     /// Byte-budget bounded frame-LRU cache protecting recently drawn frames.
     pub(crate) fn by_bytes(max_bytes: usize, frame_guard: u64) -> Self {
-        Self::new(usize::MAX, max_bytes, frame_guard)
+        Self {
+            max_bytes: Some(max_bytes),
+            frame_guard,
+            ..Self::default()
+        }
     }
 
     /// Unbounded cache (for small fixed-size rows such as an album's More row).
     pub(crate) fn unbounded() -> Self {
-        Self::new(usize::MAX, usize::MAX, 0)
-    }
-
-    fn new(max_entries: usize, max_bytes: usize, frame_guard: u64) -> Self {
-        Self {
-            entries: HashMap::new(),
-            bytes: 0,
-            in_flight: HashSet::new(),
-            missing: HashSet::new(),
-            retries: Retries::default(),
-            fetches: FetchBag::default(),
-            generation: 0,
-            clock: 0,
-            protected: HashSet::new(),
-            sizes: Vec::new(),
-            max_entries,
-            max_bytes,
-            frame_guard,
-            immediate_retry: false,
-            reject_unkept: false,
-        }
+        Self::default()
     }
 
     /// Retries failures immediately on the next request instead of backing off.
@@ -1158,7 +1128,9 @@ impl ImageCache {
     }
 
     fn evict_excess(&mut self, evicted: &mut Vec<Arc<RenderImage>>) {
-        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+        while self.max_entries.is_some_and(|max| self.entries.len() > max)
+            || self.max_bytes.is_some_and(|max| self.bytes > max)
+        {
             let oldest = self
                 .entries
                 .iter()
@@ -1207,6 +1179,7 @@ impl ImageCache {
         for (_, old) in self.entries.drain() {
             drop_unshared(old.image, window.as_deref_mut(), cx);
         }
+        crate::platform::give_back();
         true
     }
 

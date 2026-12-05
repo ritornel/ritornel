@@ -12,8 +12,8 @@ use ritornel_contract::{
     SyncDeviceLogClock, SyncDeviceLossyTarget, SyncDeviceMode, SyncDeviceNotSent,
     SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePendingChange,
     SyncDevicePlay, SyncDeviceProbeNote, SyncDeviceProblemReason, SyncDevicePurpose,
-    SyncDeviceRuleSpec, SyncDeviceRun, SyncDeviceRunErrorCode, SyncDeviceRunState, SyncDeviceSetup,
-    SyncDeviceSpeed, SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
+    SyncDeviceRuleSpec, SyncDeviceRun, SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceSpeed,
+    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use crate::marks::Mark;
@@ -57,23 +57,25 @@ pub(crate) fn span(ms: u64) -> String {
     }
 }
 
+fn amount_parts(amount: &SyncDeviceAmount, unit: SyncDeviceUnit) -> (u64, &'static str) {
+    match unit {
+        SyncDeviceUnit::Albums if amount.albums > 0 || amount.tracks == 0 => {
+            (amount.albums, "album")
+        }
+        SyncDeviceUnit::Albums | SyncDeviceUnit::Tracks => (amount.tracks, "track"),
+    }
+}
+
 /// Albums and tracks: "12 albums", or the tracks of what is cut by tracks.
 /// Falls back to tracks when an album-unit amount contains only loose tracks.
 pub(crate) fn amount(amount: &SyncDeviceAmount, unit: SyncDeviceUnit) -> String {
-    match unit {
-        SyncDeviceUnit::Albums if amount.albums > 0 || amount.tracks == 0 => {
-            plural(amount.albums, "album")
-        }
-        SyncDeviceUnit::Albums | SyncDeviceUnit::Tracks => plural(amount.tracks, "track"),
-    }
+    let (count, noun) = amount_parts(amount, unit);
+    plural(count, noun)
 }
 
 /// Grammatical "1 album doesn’t fit" vs "3 albums don’t fit".
 pub(crate) fn doesnt_fit(cut: &SyncDeviceAmount, unit: SyncDeviceUnit) -> String {
-    let (count, noun) = match unit {
-        SyncDeviceUnit::Albums if cut.albums > 0 || cut.tracks == 0 => (cut.albums, "album"),
-        SyncDeviceUnit::Albums | SyncDeviceUnit::Tracks => (cut.tracks, "track"),
-    };
+    let (count, noun) = amount_parts(cut, unit);
     let verb = if count == 1 {
         "doesn’t fit"
     } else {
@@ -612,11 +614,8 @@ pub(crate) fn after_sync(detail: &SyncDeviceDetail, wrote: bool) -> Option<&'sta
         .probe
         .as_ref()
         .is_some_and(|probe| probe.notes.contains(&SyncDeviceProbeNote::DatabaseManual));
-    let running = detail
-        .run
-        .as_ref()
-        .is_some_and(|run| run.state != SyncDeviceRunState::Ended);
-    (manual && wrote && !running).then_some("On the player: Database → Update Now")
+    (manual && wrote && super::model::active_run(detail).is_none())
+        .then_some("On the player: Database → Update Now")
 }
 
 /// Whether the last run did not start because the plan had changed before the
@@ -995,22 +994,14 @@ pub(crate) fn pending(pending: &SyncDevicePendingChange, tracks: u64) -> Option<
     match pending.kind {
         // What is to be added to an album is not on it yet.
         Some(SyncDeviceActionKind::Add) => Some(format!("{some} to add")),
-        Some(SyncDeviceActionKind::Remove) if pending.tracks < tracks => {
-            Some(format!("{some} to remove"))
-        }
-        Some(SyncDeviceActionKind::Replace) if pending.tracks < tracks => {
-            let retag = matches!(
-                pending.reason,
-                Some(SyncDeviceActionReason::Tags | SyncDeviceActionReason::Cover)
-            );
-            Some(format!(
-                "{some} to {}",
-                if retag { "retag" } else { "replace" }
-            ))
-        }
-        Some(SyncDeviceActionKind::Retag) if pending.tracks < tracks => {
-            Some(format!("{some} to retag"))
-        }
+        Some(
+            k @ (SyncDeviceActionKind::Remove
+            | SyncDeviceActionKind::Replace
+            | SyncDeviceActionKind::Retag),
+        ) if pending.tracks < tracks => Some(format!(
+            "{some} to {}",
+            kind(k, pending.reason).to_lowercase()
+        )),
         None => Some(format!("{} to change", plural(pending.tracks, "track"))),
         Some(_) => pending.reason.and_then(reason).map(str::to_owned),
     }
