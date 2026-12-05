@@ -344,7 +344,7 @@ fn proposals_are_derived_deterministically_in_ram_after_cache_invalidation() {
         .map(|p| (p.proposal_id, p.fingerprint))
         .collect();
     assert!(!before.is_empty());
-    rig.library.resolver().clear_evidence_cache();
+    rig.library.clear_evidence_cache();
     let after: Vec<(Id, String)> = rig
         .library
         .proposals()
@@ -446,27 +446,4 @@ pub(crate) fn aiff_for_tests(
             ("TRCK", track),
         ],
     )
-}
-
-#[test]
-fn a_field_of_one_value_has_it_once_and_a_credit_as_many_as_it_names() {
-    use crate::resolver_task::{now_of, values_of};
-    let facts = ritornel_domain::Facts {
-        album: Some("Tin Weather".to_owned()),
-        album_artist: vec!["Moss Arcade".to_owned(), "Salt Road".to_owned()],
-        release_group_mbid: Some(GROUP.to_owned()),
-        ..ritornel_domain::Facts::default()
-    };
-    // Past the first, a field of one value has none: what reads a field
-    // value by value comes to its end.
-    for field in ["album", "mb_release_group", "disc_number"] {
-        assert_eq!(now_of(&facts, field, 1), None, "{field}");
-        assert!(values_of(&facts, field) <= 1, "{field}");
-    }
-    assert_eq!(values_of(&facts, "album_artist"), 2);
-    assert_eq!(
-        now_of(&facts, "album_artist", 1).as_deref(),
-        Some("Salt Road")
-    );
-    assert_eq!(now_of(&facts, "album_artist", 2), None);
 }

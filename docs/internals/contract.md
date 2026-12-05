@@ -132,7 +132,7 @@ Clients address library entities by opaque IDs, never file paths (paths appear o
 
 ## Large lists
 
-Browsing `artists`, `albums`, and `songs` (`ListKind`) uses server-held immutable **views** (`crates/ritornel-contract/src/list.rs`, `apps/server/src/views.rs`, `crates/ritornel-engine/src/list/`):
+Browsing `artists`, `albums`, and `songs` (`ListKind`) uses server-held immutable **views** (`crates/ritornel-contract/src/list.rs`, `apps/server/src/views.rs`, `crates/ritornel-catalog/src/list/`):
 
 1. **Open (`list.open`):** Resolves `Query` (`text`, `filter`, `sort`) once inside a short SQLite read transaction into an ordered `Vec<i64>` of internal keys and precomputed `sections`, returning `{ view, total, libraryRevision, offset, rows, anchorIndex }`. Because only keys are frozen (not a long-lived SQLite read transaction), WAL checkpointing is never blocked and scrollbars have an exact `total`.
 2. **Window (`list.window`):** Reads up to `MAX_WINDOW_ROWS` (500) rows at `[offset, offset + limit)` fresh from `library.db`. A row removed since the view opened returns `{"type": "gone", "gone": true}` at its original index.

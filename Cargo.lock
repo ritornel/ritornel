@@ -2369,6 +2369,27 @@ name = "ritornel-build"
 version = "0.1.0"
 
 [[package]]
+name = "ritornel-catalog"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "image",
+ "ritornel-audio",
+ "ritornel-contract",
+ "ritornel-domain",
+ "ritornel-store",
+ "ritornel-windows",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tempfile",
+ "tracing",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "ritornel-client"
 version = "0.1.0"
 dependencies = [
@@ -2481,6 +2502,7 @@ dependencies = [
  "lofty",
  "opus1",
  "ritornel-audio",
+ "ritornel-catalog",
  "ritornel-contract",
  "ritornel-device",
  "ritornel-device-rockbox",

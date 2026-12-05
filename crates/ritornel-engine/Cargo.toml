@@ -1,6 +1,6 @@
 [package]
 name = "ritornel-engine"
-description = "Store extensions, outbox, scanner, playback and sync over ritornel-store."
+description = "Playback, backups and sync with catalog and history services over the stores."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,7 @@ tempfile = "3.27.0"
 ritornel-contract.workspace = true
 ritornel-domain.workspace = true
 ritornel-audio.workspace = true
+ritornel-catalog.workspace = true
 ritornel-store.workspace = true
 ritornel-history = { workspace = true, default-features = false }
 # What a history source hands over: import records, a cursor and loves.
@@ -56,11 +57,9 @@ sha2 = "0.11.1"
 symphonia = { workspace = true, features = ["all", "opt-simd"] }
 # Decodes Ogg Opus packets demuxed by Symphonia, including on the null output.
 opus1 = { version = "=0.3.0", default-features = false, features = ["std", "heap"] }
-# Covers: decodes a picture in any format covers come in, scales it to a
-# served size and writes it as a JPEG.
+# Draws covers for invented libraries.
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
-# Decomposes text so that a list can be ordered and searched ignoring accents.
-# The version the domain's normaliser pins.
+# Normalizes portable filenames using the same Unicode tables as the catalog.
 unicode-normalization = "=0.1.25"
 # Writes projected tags and pictures into a staged audio copy.
 lofty = "=0.25.5"
@@ -69,15 +68,11 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 # The monotonic clock that keeps counting while the machine sleeps, which
 # every listen is stamped with: the standard library's does not on macOS.
-# The server builds it already. `fs` opens a picture folder's files one
-# component at a time, following no link and waiting on no pipe. `process`
-# lowers an encoder's priority.
+# The server builds it already. `process` lowers an encoder's priority.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["fs", "process", "time"] }
+rustix = { version = "1.1.6", features = ["process", "time"] }
 
-# The same on Windows, where the standard library cannot ask: the time
-# since boot, a folder's volume and file index, and where an open file
-# really is.
+# The interrupt clock that keeps counting on Windows.
 [target.'cfg(windows)'.dependencies]
 ritornel-windows.workspace = true
 # The system's audio output, WASAPI, as on macOS and Linux below; with
@@ -103,8 +98,8 @@ sysctl = "0.7.1"
 
 [features]
 default = ["audio-output", "extra-image-formats", "portable-sync"]
-extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
-portable-sync = ["dep:ritornel-device", "ritornel-history/portable-sync"]
+extra-image-formats = ["ritornel-catalog/extra-image-formats"]
+portable-sync = ["ritornel-catalog/portable-sync", "dep:ritornel-device", "ritornel-history/portable-sync"]
 # Plays through the system's default output where the platform has one
 # (macOS, iOS, Linux and Windows). Without it, a server can still play into the null
 # output, which discards what it is given.
@@ -113,6 +108,7 @@ audio-output = ["dep:cpal"]
 test-support = []
 
 [dev-dependencies]
+ritornel-catalog = { workspace = true, features = ["test-helpers"] }
 ritornel-store = { workspace = true, features = ["test-helpers"] }
 ritornel-history = { workspace = true, features = ["test-helpers"] }
 tokio = { version = "1.54.1", features = ["rt"] }

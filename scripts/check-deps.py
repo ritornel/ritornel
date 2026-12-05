@@ -63,10 +63,10 @@ def only(package: str, *allowed: str, direct: bool = False) -> None:
 
 
 # Clients do not link the engine, history layer, storage layer, audio reader, or SQLite.
-forbid("ritornelctl", "ritornel-engine", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite")
-forbid("ritornel-client", "ritornel-engine", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite")
-forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
-forbid("ritornel-ui", "ritornel-engine", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite", "ritornel-client", manifest="apps/desktop/Cargo.toml")
+forbid("ritornelctl", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite")
+forbid("ritornel-client", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite")
+forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-ui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite", "ritornel-client", manifest="apps/desktop/Cargo.toml")
 
 # Domain itself reaches contract. Audio must only reach contract through domain.
 # Store is pure SQLite over domain and contract; history sits on store with no
@@ -75,6 +75,7 @@ only("ritornel-audio", "ritornel-domain", direct=True)
 forbid("ritornel-audio", "rusqlite", "tokio", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows")
 only("ritornel-store", "ritornel-domain", "ritornel-contract")
 forbid("ritornel-store", "tokio", "ritornel-audio", "symphonia", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
+only("ritornel-catalog", "ritornel-store", "ritornel-domain", "ritornel-contract", "ritornel-audio", "ritornel-source", "ritornel-windows")
 only("ritornel-history", "ritornel-store", "ritornel-domain", "ritornel-contract", "ritornel-source", "ritornel-device", "ritornel-windows")
 forbid("ritornel-history", "ritornel-engine", "ritornel-audio", "tokio", "symphonia", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-build")

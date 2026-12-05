@@ -1,0 +1,86 @@
+//! Scanning, artwork, catalog queries, curation and resident catalog projection.
+
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+pub mod artist_pictures;
+pub mod covers;
+pub mod curation_store;
+pub mod list;
+pub mod lookup_store;
+pub mod media;
+pub mod platform;
+pub mod replay_gain;
+pub mod resolver_task;
+pub mod scan;
+pub mod scan_store;
+pub mod stats;
+pub mod walk;
+
+use std::ops::Deref;
+use std::sync::Arc;
+
+pub use resolver_task::Resolved;
+use ritornel_store::{
+    Command, Error, Fingerprint, Id, InvalidationSet, JobCancel, ServerStore, WriteRequest,
+    Written, jobs, library_store,
+};
+
+/// Catalog operations over one open library and its resident resolver.
+#[derive(Debug)]
+pub struct Catalog {
+    resolver: resolver_task::ResolverHandle,
+    inner: Arc<ritornel_store::LibraryStore>,
+    match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,
+    find_names_again: fn(&rusqlite::Connection, i64) -> Result<bool, Error>,
+}
+
+impl Catalog {
+    /// Starts the resolver. The scan invokes the supplied history operations
+    /// after projection and in the transaction that retires a file, respectively.
+    pub fn new(
+        store: ritornel_store::LibraryStore,
+        match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,
+        find_names_again: fn(&rusqlite::Connection, i64) -> Result<bool, Error>,
+    ) -> Self {
+        let inner = Arc::new(store);
+        let resolver = resolver_task::ResolverHandle::start(Arc::clone(&inner));
+        Self {
+            resolver,
+            inner,
+            match_imports,
+            find_names_again,
+        }
+    }
+
+    /// Stops the resolver before draining the writer and closing the library.
+    pub fn close(self) -> Result<(), Error> {
+        drop(self.resolver);
+        match Arc::into_inner(self.inner) {
+            Some(inner) => inner.close(),
+            None => Err(Error::Io(std::io::Error::other(
+                "library store still has active references",
+            ))),
+        }
+    }
+}
+
+impl Deref for Catalog {
+    type Target = ritornel_store::LibraryStore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[cfg(test)]
+fn fixtures() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio")
+}

@@ -1,0 +1,719 @@
+//! Background `ResolverTask` worker thread, control state, waiters, and
+//! explicit resolution scheduling.
+
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
+use std::time::{Duration, Instant};
+
+use ritornel_domain::Policy;
+
+use super::evidence::{EvidenceCache, build_evidence_cache, evidence_key};
+use super::plan::Plan;
+use super::resident::ResidentCatalog;
+use super::{CATALOG_PROJECT_METHOD, ProjectionWait, Resolved, unsigned, versions, watermarks};
+use crate::{Error, WriteRequest, Written};
+
+/// Default timeout interactive writers wait for `ResolverTask` to project.
+pub(super) const INTERACTIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum retries to pair a SQLite snapshot with a consistent resident catalog.
+const CONSISTENCY_ATTEMPTS: usize = 4;
+
+/// Snapshot phase result for [`ResolverHandle::with_consistent_resident`].
+pub(super) enum SnapState<S, T> {
+    /// Snapshot alone answered the query; no resident lock needed.
+    Done(T),
+    /// Snapshot must be paired with a resident catalog matching these revisions.
+    NeedResident {
+        rev: i64,
+        cat_rev: i64,
+        proj_rev: i64,
+        snap: S,
+    },
+}
+
+fn revs_catalog_consistent(store: &ritornel_store::LibraryStore, rev_a: i64, rev_b: i64) -> bool {
+    rev_a == rev_b
+        || (rev_a > rev_b && store.write_revs_since(rev_b) == (false, false, false))
+        || (rev_b > rev_a && store.write_revs_since(rev_a) == (false, false, false))
+}
+
+pub(super) enum ExplicitMode {
+    Resolve,
+    RebuildDisplay,
+}
+
+struct ExplicitJob {
+    request: WriteRequest,
+    cancel: Option<crate::JobCancel>,
+    mode: ExplicitMode,
+    reply: mpsc::SyncSender<Result<Option<(Written, Resolved)>, Error>>,
+}
+
+#[cfg(feature = "test-helpers")]
+#[derive(Default)]
+struct TestHooks {
+    fail_next_projections: usize,
+    before_projection: Option<fn()>,
+    pause_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    post_sync_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    stale_retries: usize,
+    rehydrate_count: usize,
+}
+
+#[derive(Default)]
+struct Control {
+    shutdown: bool,
+    worker_alive: bool,
+    requested_catalog_rev: i64,
+    force_pass: bool,
+    explicit: VecDeque<ExplicitJob>,
+    projected_catalog_rev: i64,
+    cycle: u64,
+    last_succeeded_cycle: u64,
+    last_failed_cycle: u64,
+    paused_for_failure: bool,
+    last_resolved: Resolved,
+    #[cfg(feature = "test-helpers")]
+    test_hooks: TestHooks,
+}
+
+struct WorkerAliveGuard(Arc<ResolverShared>);
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        let mut ctrl = self.0.ctrl();
+        ctrl.worker_alive = false;
+        while let Some(job) = ctrl.explicit.pop_front() {
+            let _ = job.reply.send(Err(Error::WriterStopped));
+        }
+        self.0.wake_waiters.notify_all();
+    }
+}
+
+struct ResolverShared {
+    store: Arc<ritornel_store::LibraryStore>,
+    resident: Mutex<Option<ResidentCatalog>>,
+    control: Mutex<Control>,
+    wake_worker: Condvar,
+    wake_waiters: Condvar,
+    evidence_cache: RwLock<Option<Arc<EvidenceCache>>>,
+}
+
+// Shutdown still needs the control lock to wake waiters and join the worker.
+fn recover_guard<T>(poisoned: PoisonError<T>) -> T {
+    tracing::error!("catalog resolver lock poisoned");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "poison is reported before recovering the guard"
+    )]
+    poisoned.into_inner()
+}
+
+impl ResolverShared {
+    fn ctrl(&self) -> MutexGuard<'_, Control> {
+        self.control.lock().unwrap_or_else(recover_guard)
+    }
+
+    fn resident(&self) -> MutexGuard<'_, Option<ResidentCatalog>> {
+        self.resident.lock().unwrap_or_else(recover_guard)
+    }
+}
+
+/// Handle owning the resident `"catalog-resolver"` worker thread and in-RAM evidence cache.
+pub(crate) struct ResolverHandle {
+    shared: Arc<ResolverShared>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for ResolverHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolverHandle").finish_non_exhaustive()
+    }
+}
+
+impl ResolverHandle {
+    pub(crate) fn start(store: Arc<ritornel_store::LibraryStore>) -> Self {
+        let wm = store.read(watermarks).unwrap_or_default();
+        let shared = Arc::new(ResolverShared {
+            store,
+            resident: Mutex::new(None),
+            control: Mutex::new(Control {
+                worker_alive: true,
+                // Opening writes nothing: a backlog that a migration or a
+                // crash left waits until a caller asks for a projection, as
+                // the server's catch-up at startup does.
+                requested_catalog_rev: wm.projected_catalog_rev,
+                projected_catalog_rev: wm.projected_catalog_rev,
+                ..Control::default()
+            }),
+            wake_worker: Condvar::new(),
+            wake_waiters: Condvar::new(),
+            evidence_cache: RwLock::new(None),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let handle = match std::thread::Builder::new()
+            .name("catalog-resolver".to_owned())
+            .spawn(move || resolver_worker_loop(worker_shared))
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::error!(%err, "failed to start catalog-resolver worker thread");
+                shared.ctrl().worker_alive = false;
+                None
+            }
+        };
+        Self {
+            shared,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        {
+            let mut ctrl = self.shared.ctrl();
+            ctrl.shutdown = true;
+            self.shared.wake_worker.notify_all();
+            self.shared.wake_waiters.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(recover_guard).take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub(super) fn store(&self) -> &Arc<ritornel_store::LibraryStore> {
+        &self.shared.store
+    }
+
+    /// Runs `work` against the synced resident catalog without reloading from SQLite.
+    pub(crate) fn with_resident<T>(
+        &self,
+        work: impl FnOnce(&ResidentCatalog) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut guard = self.shared.resident();
+        work(sync_resident(&self.shared, &mut guard)?)
+    }
+
+    /// Pairs a SQLite snapshot with a synced resident catalog, retrying up to
+    /// [`CONSISTENCY_ATTEMPTS`] times when concurrent catalog or curation writes
+    /// land in between. Never falls through mismatched; returns
+    /// [`Error::PlanStale`] if consistency is not reached.
+    pub(super) fn with_consistent_resident<S, T>(
+        &self,
+        mut read_snap: impl FnMut() -> Result<SnapState<S, T>, Error>,
+        mut compute: impl FnMut(S, &ResidentCatalog) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        for _ in 0..CONSISTENCY_ATTEMPTS {
+            let (rev, cat_rev, proj_rev, snap) = match read_snap()? {
+                SnapState::Done(done) => return Ok(done),
+                SnapState::NeedResident {
+                    rev,
+                    cat_rev,
+                    proj_rev,
+                    snap,
+                } => (rev, cat_rev, proj_rev, snap),
+            };
+            let mut guard = self.shared.resident();
+            let state = sync_resident(&self.shared, &mut guard)?;
+            if state.shown.catalog_revision == cat_rev
+                && state.shown.projected_catalog_revision == proj_rev
+                && revs_catalog_consistent(&self.shared.store, rev, state.hydrated_rev)
+            {
+                return compute(snap, state);
+            }
+        }
+        Err(Error::PlanStale)
+    }
+
+    pub(crate) fn request_and_wait(
+        &self,
+        target_catalog_rev: i64,
+        force_pass: bool,
+        timeout: Option<Duration>,
+    ) -> ProjectionWait {
+        let failed = |c: &Control| ProjectionWait {
+            projected: false,
+            projected_catalog_revision: c.projected_catalog_rev,
+            resolved: Resolved::default(),
+        };
+        let done_wait = |c: &Control| ProjectionWait {
+            projected: true,
+            projected_catalog_revision: c.projected_catalog_rev,
+            resolved: c.last_resolved,
+        };
+        let mut ctrl = self.shared.ctrl();
+        ctrl.requested_catalog_rev = ctrl.requested_catalog_rev.max(target_catalog_rev);
+        if force_pass {
+            ctrl.force_pass = true;
+        }
+        if !force_pass && ctrl.projected_catalog_rev >= target_catalog_rev {
+            return done_wait(&ctrl);
+        }
+        if ctrl.shutdown || !ctrl.worker_alive {
+            return failed(&ctrl);
+        }
+        ctrl.paused_for_failure = false;
+        let start_cycle = ctrl.cycle;
+        self.shared.wake_worker.notify_one();
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let is_done = |c: &Control| {
+            c.projected_catalog_rev >= target_catalog_rev
+                && (!force_pass || c.last_succeeded_cycle > start_cycle)
+        };
+        loop {
+            if is_done(&ctrl) {
+                return done_wait(&ctrl);
+            }
+            if ctrl.shutdown || !ctrl.worker_alive || ctrl.last_failed_cycle > start_cycle {
+                return failed(&ctrl);
+            }
+            ctrl = match deadline {
+                Some(deadline) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return failed(&ctrl);
+                    };
+                    let (guard, waited) = self
+                        .shared
+                        .wake_waiters
+                        .wait_timeout(ctrl, remaining)
+                        .unwrap_or_else(recover_guard);
+                    if waited.timed_out() && !is_done(&guard) {
+                        return failed(&guard);
+                    }
+                    guard
+                }
+                None => self
+                    .shared
+                    .wake_waiters
+                    .wait(ctrl)
+                    .unwrap_or_else(recover_guard),
+            };
+        }
+    }
+
+    pub(super) fn run_explicit(
+        &self,
+        request: WriteRequest,
+        cancel: Option<crate::JobCancel>,
+        mode: ExplicitMode,
+    ) -> Result<Option<(Written, Resolved)>, Error> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        {
+            let mut ctrl = self.shared.ctrl();
+            if ctrl.shutdown || !ctrl.worker_alive {
+                return Err(Error::WriterStopped);
+            }
+            ctrl.explicit.push_back(ExplicitJob {
+                request,
+                cancel,
+                mode,
+                reply,
+            });
+            self.shared.wake_worker.notify_one();
+        }
+        rx.recv().map_err(|_| Error::WriterStopped)?
+    }
+
+    pub(crate) fn evidence(&self) -> Result<(u64, Arc<EvidenceCache>), Error> {
+        let (rev, key) = self.shared.store.read(evidence_key)?;
+        if let Ok(guard) = self.shared.evidence_cache.read()
+            && let Some(cache) = guard.as_ref()
+            && cache.key == key
+        {
+            return Ok((unsigned(rev), Arc::clone(cache)));
+        }
+        let (built_rev, built) = build_evidence_cache(self)?;
+        let built = Arc::new(built);
+        if let Ok(mut guard) = self.shared.evidence_cache.write() {
+            *guard = Some(Arc::clone(&built));
+        }
+        Ok((unsigned(built_rev), built))
+    }
+
+    /// Pairs an [`EvidenceCache`] snapshot with a SQLite read verified against
+    /// the same [`evidence_key`], retrying up to [`CONSISTENCY_ATTEMPTS`] times
+    /// and returning [`Error::PlanStale`] if concurrent writes prevent a match.
+    pub(crate) fn evidence_with<T>(
+        &self,
+        mut query: impl FnMut(&rusqlite::Connection) -> Result<T, Error>,
+    ) -> Result<(u64, Arc<EvidenceCache>, T), Error> {
+        for _ in 0..CONSISTENCY_ATTEMPTS {
+            let (_, cache) = self.evidence()?;
+            let matched = self.shared.store.read_snapshot(|conn| {
+                let (rev, key) = evidence_key(conn)?;
+                if key != cache.key {
+                    return Ok(None);
+                }
+                Ok(Some((unsigned(rev), query(conn)?)))
+            })?;
+            if let Some((rev, value)) = matched {
+                return Ok((rev, cache, value));
+            }
+        }
+        Err(Error::PlanStale)
+    }
+}
+
+#[cfg(feature = "test-helpers")]
+impl crate::Catalog {
+    pub fn stop_resolver(&self) {
+        self.resolver.shutdown();
+    }
+
+    /// Holds the cache allocation so tests can compare its identity across writes.
+    pub fn evidence_snapshot(&self) -> Result<(u64, Arc<impl Send + Sync>), Error> {
+        self.resolver.evidence()
+    }
+
+    pub fn clear_evidence_cache(&self) {
+        if let Ok(mut guard) = self.resolver.shared.evidence_cache.write() {
+            *guard = None;
+        }
+    }
+
+    pub fn fail_next_catalog_projections(&self, count: usize) {
+        self.resolver.shared.ctrl().test_hooks.fail_next_projections = count;
+    }
+
+    pub fn on_next_catalog_projection(&self, hook: fn()) {
+        self.resolver.shared.ctrl().test_hooks.before_projection = Some(hook);
+    }
+
+    pub fn install_catalog_pause_gate(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        self.resolver.shared.ctrl().test_hooks.pause_gate = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub fn install_post_sync_gate(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        self.resolver.shared.ctrl().test_hooks.post_sync_gate = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub fn resident_rehydrate_count(&self) -> usize {
+        self.resolver.shared.ctrl().test_hooks.rehydrate_count
+    }
+}
+
+impl Drop for ResolverHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn sync_resident<'a>(
+    shared: &ResolverShared,
+    guard: &'a mut Option<ResidentCatalog>,
+) -> Result<&'a mut ResidentCatalog, Error> {
+    match guard {
+        None => Ok(guard.insert(ResidentCatalog::hydrate(&shared.store)?)),
+        Some(state) => {
+            let (_, _, rehydrated) = state.sync_durable(&shared.store)?;
+            #[cfg(feature = "test-helpers")]
+            if rehydrated {
+                shared.ctrl().test_hooks.rehydrate_count += 1;
+            }
+            #[cfg(not(feature = "test-helpers"))]
+            let _ = rehydrated;
+            Ok(state)
+        }
+    }
+}
+
+struct CycleJob {
+    request: WriteRequest,
+    cancel: Option<crate::JobCancel>,
+    wipe_display: bool,
+    explicit: bool,
+}
+
+fn resolver_worker_loop(shared: Arc<ResolverShared>) {
+    let _alive = WorkerAliveGuard(Arc::clone(&shared));
+    let policy = Policy::current();
+    loop {
+        let (explicit, cycle_requested) = {
+            let mut ctrl = shared.ctrl();
+            loop {
+                if ctrl.shutdown {
+                    return;
+                }
+                if let Some(job) = ctrl.explicit.pop_front() {
+                    ctrl.force_pass = false;
+                    ctrl.paused_for_failure = false;
+                    break (Some(job), ctrl.requested_catalog_rev);
+                }
+                if ctrl.force_pass
+                    || (ctrl.requested_catalog_rev > ctrl.projected_catalog_rev
+                        && !ctrl.paused_for_failure)
+                {
+                    ctrl.force_pass = false;
+                    break (None, ctrl.requested_catalog_rev);
+                }
+                ctrl = shared.wake_worker.wait(ctrl).unwrap_or_else(recover_guard);
+            }
+        };
+
+        #[cfg(feature = "test-helpers")]
+        {
+            let gate = shared.ctrl().test_hooks.pause_gate.take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+                if shared.ctrl().shutdown {
+                    if let Some(job) = explicit {
+                        let _ = job.reply.send(Err(Error::WriterStopped));
+                    }
+                    return;
+                }
+            }
+            let fail = {
+                let mut ctrl = shared.ctrl();
+                if ctrl.test_hooks.fail_next_projections > 0 {
+                    ctrl.test_hooks.fail_next_projections -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail {
+                if let Some(job) = explicit {
+                    let _ = job.reply.send(Err(Error::FailPoint));
+                }
+                let mut ctrl = shared.ctrl();
+                ctrl.cycle += 1;
+                ctrl.last_failed_cycle = ctrl.cycle;
+                ctrl.paused_for_failure = true;
+                shared.wake_waiters.notify_all();
+                continue;
+            }
+        }
+
+        let (reply, job) = match explicit {
+            Some(job) => (
+                Some(job.reply),
+                CycleJob {
+                    request: job.request,
+                    cancel: job.cancel,
+                    wipe_display: matches!(job.mode, ExplicitMode::RebuildDisplay),
+                    explicit: true,
+                },
+            ),
+            None => (
+                None,
+                CycleJob {
+                    request: WriteRequest {
+                        method: CATALOG_PROJECT_METHOD,
+                        command: None,
+                        client: None,
+                    },
+                    cancel: None,
+                    wipe_display: false,
+                    explicit: false,
+                },
+            ),
+        };
+        let (result, new_proj_rev) = {
+            let mut resident = shared.resident();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(feature = "test-helpers")]
+                let hook = shared.ctrl().test_hooks.before_projection.take();
+                #[cfg(feature = "test-helpers")]
+                if let Some(hook) = hook {
+                    hook();
+                }
+                run_projection_cycle(&shared, &mut resident, &policy, job)
+            }));
+            match outcome {
+                Ok(res) => {
+                    let proj = resident.as_ref().map(|r| r.projected_catalog_rev);
+                    (res, proj)
+                }
+                Err(_) => {
+                    *resident = None;
+                    tracing::error!(
+                        "catalog resolver worker panicked during projection; reset resident state"
+                    );
+                    (Err(Error::WriterPanicked), None)
+                }
+            }
+        };
+        {
+            let mut ctrl = shared.ctrl();
+            ctrl.cycle += 1;
+            match &result {
+                Ok(outcome) => {
+                    if let Some(proj) = new_proj_rev {
+                        ctrl.projected_catalog_rev = proj;
+                        if outcome.is_none()
+                            && ctrl.requested_catalog_rev == cycle_requested
+                            && ctrl.requested_catalog_rev > proj
+                        {
+                            ctrl.requested_catalog_rev = proj;
+                        }
+                    }
+                    ctrl.last_succeeded_cycle = ctrl.cycle;
+                    ctrl.paused_for_failure = false;
+                    ctrl.last_resolved = outcome.as_ref().map_or(Resolved::default(), |(_, r)| *r);
+                }
+                Err(err) => {
+                    if reply.is_none() {
+                        tracing::error!(%err, "background catalog projection failed");
+                    }
+                    ctrl.last_failed_cycle = ctrl.cycle;
+                    ctrl.paused_for_failure = true;
+                }
+            }
+            shared.wake_waiters.notify_all();
+        }
+        if let Some(tx) = reply {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+fn run_projection_cycle(
+    shared: &ResolverShared,
+    resident: &mut Option<ResidentCatalog>,
+    policy: &Policy,
+    job: CycleJob,
+) -> Result<Option<(Written, Resolved)>, Error> {
+    let mut tries = 0usize;
+    loop {
+        if let Some(cancel) = &job.cancel {
+            cancel.check()?;
+        }
+        let state = sync_resident(shared, resident)?;
+        let (target_cat_rev, db_proj_rev) = (
+            state.shown.catalog_revision,
+            state.shown.projected_catalog_revision,
+        );
+        let synced_rev = state.hydrated_rev;
+        #[cfg(feature = "test-helpers")]
+        {
+            let gate = shared.ctrl().test_hooks.post_sync_gate.take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
+        let versions_stale = state
+            .shown
+            .versions
+            .as_ref()
+            .is_some_and(|v| *v != versions(policy.version));
+        let behind = db_proj_rev < target_cat_rev;
+        let has_unbound = state
+            .library
+            .items
+            .iter()
+            .any(|it| !it.retired && it.audio.is_some() && it.current.is_none());
+        if !job.wipe_display
+            && !behind
+            && !versions_stale
+            && !has_unbound
+            && state.pending_facts.is_empty()
+            && !job.explicit
+        {
+            return Ok(None);
+        }
+
+        let resolution = ritornel_domain::resolve(&state.library, policy);
+        let plan = Plan::build(
+            resolution,
+            &state.library,
+            &state.shown,
+            policy.version,
+            state.pending_facts.clone(),
+            job.wipe_display,
+        );
+        if plan.is_empty() && !behind && !job.wipe_display {
+            return Ok(None);
+        }
+        let new_entities = plan.new_entities();
+        match shared.store.commit_catalog_projection(
+            job.request,
+            target_cat_rev,
+            new_entities,
+            job.cancel.clone(),
+            move |projection, allocated| plan.project(projection, allocated),
+        ) {
+            Ok(commit) => {
+                if let (Some(patch), Some(delta)) = (commit.output, commit.delta) {
+                    let done = patch.resolved;
+                    state.apply_committed(
+                        &shared.store,
+                        synced_rev,
+                        commit.written.revision,
+                        commit.projected_catalog_revision,
+                        patch,
+                        delta,
+                    );
+                    return Ok(Some((commit.written, done)));
+                }
+                *resident = None;
+                let done: Resolved = serde_json::from_str(&commit.written.result_json)?;
+                return Ok(Some((commit.written, done)));
+            }
+            Err(Error::PlanStale) if tries < 5 => {
+                tries += 1;
+                #[cfg(feature = "test-helpers")]
+                {
+                    shared.ctrl().test_hooks.stale_retries += 1;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consistency_exhaustion_returns_plan_stale_instead_of_mismatched_read() {
+        let clock = Arc::new(ritornel_store::SystemClock);
+        let entropy = Arc::new(ritornel_store::OsEntropy);
+        let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+        let (hub, _) = server.ensure_identity("desk").unwrap();
+        let create = WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (store, _) = ritornel_store::LibraryStore::create_in_memory(
+            &hub,
+            create,
+            |_| String::new(),
+            clock,
+            entropy,
+        )
+        .unwrap();
+        let resolver = ResolverHandle::start(Arc::new(store));
+        let mut snap_calls = 0usize;
+        let mut compute_calls = 0usize;
+        let res: Result<(), Error> = resolver.with_consistent_resident(
+            || {
+                snap_calls += 1;
+                let wm = resolver.store().read(watermarks)?;
+                Ok(SnapState::NeedResident {
+                    rev: wm.rev,
+                    cat_rev: wm.catalog_rev + 99,
+                    proj_rev: wm.projected_catalog_rev,
+                    snap: (),
+                })
+            },
+            |_, _| {
+                compute_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(Error::PlanStale)));
+        assert_eq!(snap_calls, 4);
+        assert_eq!(compute_calls, 0);
+    }
+}

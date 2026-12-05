@@ -34,10 +34,11 @@
 
 #[cfg(test)]
 mod answer_tests;
-mod artist_pictures;
+#[cfg(test)]
+mod artist_pictures_tests;
 pub mod backup;
-pub mod covers;
-mod curation_store;
+#[cfg(test)]
+mod covers_tests;
 #[cfg(test)]
 mod evidence_tests;
 #[cfg(test)]
@@ -48,24 +49,22 @@ mod history_tests;
 mod identity_tests;
 mod inspect;
 pub mod invent;
-mod list;
-mod lookup_store;
-mod media;
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod media_fixtures;
 mod platform;
 pub mod playback;
 #[cfg(test)]
 mod proposal_tests;
-mod replay_gain;
-mod resolver_task;
-mod scan;
-mod scan_store;
+#[cfg(test)]
+mod replay_gain_tests;
+#[cfg(test)]
+mod resolver_task_tests;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]
 mod schema_snapshot;
-mod stats;
 mod store_bridge;
 #[cfg(test)]
 mod store_tests;
@@ -77,7 +76,13 @@ mod sync_schema_tests;
 mod testing;
 mod timekeeping;
 pub mod transcode;
-mod walk;
+
+pub use ritornel_catalog::covers;
+use ritornel_catalog::scan;
+pub(crate) use ritornel_catalog::{
+    artist_pictures, curation_store, list, lookup_store, media, replay_gain, resolver_task,
+    scan_store, walk,
+};
 
 pub(crate) use ritornel_store::{
     id, jobs, library_store, link_store, migrate, service_session, sqlite,

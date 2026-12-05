@@ -371,7 +371,7 @@ fn with_said<'a>(
         .iter()
         .filter_map(|track| track.recording_key)
         .collect();
-    let said = ritornel_history::ratings::said(connection, &keys)?;
+    let said = ritornel_store::ratings::said(connection, &keys)?;
     for track in tracks {
         if let Some(found) = track.recording_key.and_then(|key| said.get(&key)) {
             track.rating = found.rating;
@@ -474,7 +474,7 @@ impl LibraryStore {
                  LEFT JOIN entity_successor sx ON sx.entity_id = x.id
                  JOIN track_appearance ta ON ta.id = coalesce(sx.successor_id, x.id)
                  WHERE x.public_id = ?1 AND {}",
-                crate::list::REACHED_TA
+                ritornel_store::REACHED_TA
             ))?;
             for appearance in appearances {
                 if !statement.exists([appearance.as_bytes()])? {
@@ -613,7 +613,7 @@ impl LibraryStore {
                  WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
                    AND coalesce(srel.successor_id, ta.release_id) = ?1
                    AND {}",
-                crate::list::REACHED_TA
+                ritornel_store::REACHED_TA
             ))?;
             let mut tracks: Vec<(TrackDisplay, String)> = statement
                 .query_map([canonical], display)?

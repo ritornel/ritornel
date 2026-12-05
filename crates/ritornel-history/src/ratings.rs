@@ -4,95 +4,11 @@
 //! is said here names a recording, and what a service reports names a
 //! source item and reaches a recording through its current assignment.
 
-use std::collections::{HashMap, HashSet};
+use rusqlite::OptionalExtension;
 
-use rusqlite::{Connection, OptionalExtension};
+pub use ritornel_store::ratings::{Said, rated_at_least, said};
 
 use crate::{Error, Id, WriteRequest, Written};
-
-/// What stands for one recording.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Said {
-    /// The listener's stars, said here: 0 to 100, ten to the half star.
-    pub rating: Option<i64>,
-    /// Whether some source's newest love of it stands.
-    pub loved: bool,
-}
-
-/// What stands for each of `recordings`, by their canonical keys. One
-/// nothing is said of is left out.
-pub fn said(connection: &Connection, recordings: &[i64]) -> Result<HashMap<i64, Said>, Error> {
-    let wanted: HashSet<i64> = recordings.iter().copied().collect();
-    if wanted.is_empty() {
-        return Ok(HashMap::new());
-    }
-    said_where(connection, |recording| wanted.contains(&recording))
-}
-
-/// The recordings, by their canonical keys, whose stars are at least
-/// `rating`.
-pub fn rated_at_least(connection: &Connection, rating: i64) -> Result<Vec<i64>, Error> {
-    Ok(said_where(connection, |_| true)?
-        .into_iter()
-        .filter(|(_, said)| said.rating.is_some_and(|stars| stars >= rating))
-        .map(|(recording, _)| recording)
-        .collect())
-}
-
-/// What stands for each recording that is wanted.
-fn said_where(
-    connection: &Connection,
-    wanted: impl Fn(i64) -> bool,
-) -> Result<HashMap<i64, Said>, Error> {
-    let mut found: HashMap<i64, Said> = HashMap::new();
-    // Every row of the listener's that reaches a recording, in the order
-    // they were said, so that the last seen of each source and subject is
-    // its answer. The table is small: one row for each thing said.
-    let mut statement = connection.prepare_cached(
-        "SELECT lr.kind,
-                coalesce(sra.successor_id, a.recording_id, srr.successor_id, lr.recording_id),
-                coalesce(lr.endpoint_id, -1),
-                coalesce(lr.source_item_id, -lr.recording_id), lr.value, lr.cleared
-         FROM listener_rating lr
-         LEFT JOIN assignment a ON a.source_item_id = lr.source_item_id
-                               AND a.superseded_at_ms IS NULL
-         LEFT JOIN entity_successor sra ON sra.entity_id = a.recording_id
-         LEFT JOIN entity_successor srr ON srr.entity_id = lr.recording_id
-         WHERE lr.listener_id = (SELECT min(id) FROM listener)
-         ORDER BY lr.id",
-    )?;
-    let mut rows = statement.query([])?;
-    let mut loves: HashMap<(i64, i64, i64), bool> = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let Some(recording) = row.get::<_, Option<i64>>(1)? else {
-            continue;
-        };
-        if !wanted(recording) {
-            continue;
-        }
-        let kind: String = row.get(0)?;
-        let (source, subject): (i64, i64) = (row.get(2)?, row.get(3)?);
-        let cleared: bool = row.get(5)?;
-        match kind.as_str() {
-            // Stars are said here, of the song: the newest of them, on the
-            // recording or on one merged into it, stands.
-            "rating" if source < 0 => {
-                let value: Option<i64> = row.get(4)?;
-                found.entry(recording).or_default().rating = value.filter(|_| !cleared);
-            }
-            "love" => {
-                loves.insert((recording, source, subject), cleared);
-            }
-            _ => {}
-        }
-    }
-    for ((recording, _, _), cleared) in loves {
-        if !cleared {
-            found.entry(recording).or_default().loved = true;
-        }
-    }
-    Ok(found)
-}
 
 impl crate::History<'_> {
     /// Gives a recording the listener's stars, or takes them away: a new
