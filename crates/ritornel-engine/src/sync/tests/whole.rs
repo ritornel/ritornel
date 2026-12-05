@@ -73,12 +73,12 @@ fn rig() -> Rig {
         inventories: 0,
     };
     // As a scan leaves it: whole hashes, the container, and ReplayGain read.
+    rig.library.read_replay_gain().unwrap();
     rig.sql(
         "UPDATE audio_asset SET audio_hash = unhex(hex(audio_hash) || hex(audio_hash));
          DROP TRIGGER IF EXISTS source_item_revision_no_update;
-         UPDATE source_item_revision SET payload_json = '{\"container\":\"flac\"}';
-         INSERT INTO revision_replay_gain (revision_id, track_gain_db, rev)
-           SELECT id, -6.5, rev FROM source_item_revision;",
+         UPDATE source_item_revision SET container = 'flac';
+         UPDATE source_item_facts SET gain_read = 1, track_gain_db = -6.5;",
     );
     for track in &ALBUM {
         let path = rig.master(track.file);
@@ -1248,7 +1248,7 @@ fn a_plan_waits_for_replay_gain_and_refuses_a_format_the_device_does_not_play() 
     let inputs = plays(PLAYS).unwrap();
     assert_eq!(inputs.tracks[&a0].file, Err(Unmade::NoFormat));
     assert_eq!(inputs.tracks[&a1].file, Err(Unmade::NoMaster));
-    at.sql("DELETE FROM revision_replay_gain WHERE revision_id = 3");
+    at.sql("UPDATE source_item_facts SET gain_read = 0 WHERE revision_id = 3");
     assert!(plays(PLAYS).is_err());
 }
 

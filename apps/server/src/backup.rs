@@ -1659,7 +1659,9 @@ mod tests {
         );
         let copied_library = rusqlite::Connection::open(taken.path.join("library.db")).unwrap();
         let name: String = copied_library
-            .query_row("SELECT name FROM library_root", [], |row| row.get(0))
+            .query_row("SELECT name FROM source WHERE role = 'root'", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(name, "music");
     }

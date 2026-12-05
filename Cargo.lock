@@ -2610,6 +2610,7 @@ dependencies = [
  "ritornel-migrate",
  "ritornel-musicbrainz",
  "ritornel-source",
+ "ritornel-store",
  "ritornel-sync",
  "ritornel-windows",
  "roxmltree",

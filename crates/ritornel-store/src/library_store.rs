@@ -2774,7 +2774,7 @@ mod tests {
                             );
                         }
                         assert!(
-                            durable_checked >= 53,
+                            durable_checked >= 49,
                             "checked {durable_checked} durable tables"
                         );
                         assert!(

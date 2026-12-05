@@ -394,7 +394,7 @@ fn table_columns_schema(
 
     Ok(TableInfoRow::query_all(
         connection,
-        &format!("FROM pragma_table_info('{table}')"),
+        &format!("FROM pragma_table_xinfo('{table}') WHERE hidden <> 1"),
         [],
     )?
     .into_iter()

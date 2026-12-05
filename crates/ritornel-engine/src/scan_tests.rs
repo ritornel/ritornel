@@ -320,11 +320,14 @@ fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
     // A file that cannot be read stays, with the error in its payload.
     assert_eq!(
         rig.rows(
-            "SELECT si.provider_key, json_extract(sr.payload_json, '$.error.kind'), sr.audio_asset_id
+            "SELECT si.provider_key, sr.scan_error_kind, sr.audio_asset_id
              FROM source_item si JOIN source_item_revision sr ON sr.id = si.current_revision_id
              WHERE sr.audio_asset_id IS NULL ORDER BY 1"
         ),
-        ["Elsewhere/broken.m4a|malformed|-", "Elsewhere/not-audio.flac|unsupported|-"]
+        [
+            "Elsewhere/broken.m4a|malformed|-",
+            "Elsewhere/not-audio.flac|unsupported|-"
+        ]
     );
     // Claims are this extractor's, and the embedded picture is the cover.
     assert_eq!(
@@ -489,7 +492,9 @@ fn a_moved_file_keeps_its_item_and_its_binding() {
     );
     assert_eq!(rig.one("SELECT count(*) FROM source_item"), "5");
     assert_eq!(
-        rig.rows("SELECT revision_no, json_extract(payload_json, '$.path') FROM source_item_revision
+        rig.rows("SELECT revision_no,
+                         json_extract(CAST(zstd_decompress(payload_zstd) AS TEXT), '$.path')
+                  FROM source_item_revision
                   WHERE source_item_id = (SELECT id FROM source_item WHERE provider_key LIKE 'Sorted%') ORDER BY 1"),
         ["1|Moss Arcade/Tin Weather/copy.mp3", "2|Sorted/Moss Arcade/02.mp3"]
     );
@@ -519,7 +524,7 @@ fn a_file_moved_to_another_root_is_a_new_item_bound_by_the_same_audio() {
     // recording, by the same audio, and the asset is one.
     let moved_recording = rig.one(
         "SELECT a.recording_id FROM source_item si
-         JOIN source_instance src ON src.id = si.source_instance_id
+         JOIN source src ON src.id = si.source_instance_id
          JOIN placement a ON a.source_item_id = si.id
          WHERE src.name = 'main' AND si.provider_key LIKE '%02%.flac'",
     );
@@ -527,7 +532,7 @@ fn a_file_moved_to_another_root_is_a_new_item_bound_by_the_same_audio() {
         rig.rows(
             "SELECT src.name, si.missing_since_ms IS NOT NULL, a.method, a.recording_id,
                     sr.audio_asset_id
-             FROM source_item si JOIN source_instance src ON src.id = si.source_instance_id
+             FROM source_item si JOIN source src ON src.id = si.source_instance_id
              JOIN placement a ON a.source_item_id = si.id
              JOIN source_item_revision sr ON sr.id = si.current_revision_id
              WHERE si.provider_key LIKE '%02%.flac' ORDER BY si.id"
@@ -549,11 +554,19 @@ fn a_copy_is_a_new_item_with_the_same_asset_and_a_second_location() {
     assert_eq!((summary.new, summary.moved, summary.unchanged), (1, 0, 5));
     assert_eq!(
         rig.rows(
-            "SELECT rel_path, missing_since_ms FROM asset_location
-             WHERE audio_asset_id = (SELECT audio_asset_id FROM asset_location WHERE rel_path LIKE 'Backup%')
+            "WITH locations AS (
+               SELECT si.provider_key, si.missing_since_ms, sr.audio_asset_id FROM source_item si
+               JOIN source_item_revision sr ON sr.id = si.current_revision_id
+               WHERE si.retired_at_ms IS NULL
+             )
+             SELECT provider_key, missing_since_ms FROM locations WHERE audio_asset_id =
+               (SELECT audio_asset_id FROM locations WHERE provider_key LIKE 'Backup%')
              ORDER BY 1"
         ),
-        ["Backup/02 Paper Kites.flac|-", "Moss Arcade/Tin Weather/02 Paper Kites.flac|-"]
+        [
+            "Backup/02 Paper Kites.flac|-",
+            "Moss Arcade/Tin Weather/02 Paper Kites.flac|-"
+        ]
     );
     assert_eq!(
         rig.one("SELECT a.method FROM placement a
@@ -672,8 +685,12 @@ fn the_same_song_encoded_again_keeps_its_item_with_a_new_asset() {
     );
     // Only this path's location left the old asset.
     assert_eq!(
-        rig.rows("SELECT aa.codec, (SELECT count(*) FROM asset_location l WHERE l.audio_asset_id = aa.id)
-                  FROM audio_asset aa ORDER BY aa.id"),
+        rig.rows(
+            "SELECT aa.codec, (SELECT count(*) FROM source_item si
+                    JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                    WHERE si.retired_at_ms IS NULL AND sr.audio_asset_id = aa.id)
+                  FROM audio_asset aa ORDER BY aa.id"
+        ),
         ["flac|0", "flac|1", "aac|1"]
     );
     assert_eq!(
@@ -715,7 +732,14 @@ fn a_different_song_saved_over_an_old_file_name_gets_a_new_source_item() {
         ),
         old
     );
-    assert_eq!(rig.one("SELECT count(*) FROM asset_location"), "1");
+    assert_eq!(
+        rig.one(
+            "SELECT count(*) FROM source_item si
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                 WHERE si.retired_at_ms IS NULL AND sr.audio_asset_id IS NOT NULL"
+        ),
+        "1"
+    );
     // And then nothing: the next scan is quiet.
     let revision = rig.revision();
     rig.scan();
@@ -756,7 +780,8 @@ fn a_moved_file_keeps_its_item_when_other_audio_takes_its_old_path() {
     );
     assert_eq!(
         rig.rows(
-            "SELECT si.id, sr.revision_no, json_extract(sr.payload_json, '$.path')
+            "SELECT si.id, sr.revision_no,
+                    json_extract(CAST(zstd_decompress(sr.payload_zstd) AS TEXT), '$.path')
              FROM source_item_revision sr JOIN source_item si ON si.id = sr.source_item_id
              ORDER BY si.id, sr.revision_no"
         ),

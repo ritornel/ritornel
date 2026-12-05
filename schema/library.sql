@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  c6417b7a780d1c239db506566c13a7792b9b8c03d0e89768e149ce5ea7730738
+--   0001_initial  ea0a03b064dc2eccb3277d2b6a038005d393861dcd491cfe9f39534ca328eb51
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -73,14 +73,31 @@ CREATE TABLE artist_credit_name (
   UNIQUE (artist_credit_id, position)
 ) STRICT;
 
-CREATE TABLE picture_folder (
+CREATE TABLE source (
   id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  server_id         INTEGER NOT NULL REFERENCES server(id),
+  public_id         BLOB NOT NULL CHECK (length(public_id) = 16),
+  kind              TEXT NOT NULL,
   name              TEXT NOT NULL,
+  server_id         INTEGER REFERENCES server(id),
+  root_id           INTEGER UNIQUE REFERENCES source(root_key),
+  manage_tags       INTEGER NOT NULL DEFAULT 0 CHECK (manage_tags IN (0, 1)),
+  manage_layout     INTEGER NOT NULL DEFAULT 0 CHECK (manage_layout IN (0, 1)),
   created_at_ms     INTEGER NOT NULL,
   rev               INTEGER NOT NULL,
-  UNIQUE (server_id, name)
+  -- Roots, picture folders and providers each have their own public and local IDs.
+  root_key          INTEGER UNIQUE,
+  picture_key       INTEGER UNIQUE,
+  role              TEXT AS (CASE WHEN root_key IS NOT NULL THEN 'root'
+                                  WHEN picture_key IS NOT NULL THEN 'pictures' ELSE 'items' END),
+  item_key          INTEGER AS (CASE WHEN role = 'items' THEN id END) UNIQUE,
+  UNIQUE (role, public_id),
+  UNIQUE (role, server_id, name),
+  CHECK (root_key IS NULL OR picture_key IS NULL),
+  CHECK ((role = 'items') = (server_id IS NULL)),
+  CHECK (role <> 'root' OR kind IN ('master', 'cache')),
+  CHECK (role <> 'pictures' OR kind = 'pictures'),
+  CHECK ((role = 'items' AND kind = 'folder') = (root_id IS NOT NULL)),
+  CHECK ((role = 'root' AND kind = 'master') OR (manage_tags = 0 AND manage_layout = 0))
 ) STRICT;
 
 CREATE TABLE artist_picture (
@@ -88,7 +105,7 @@ CREATE TABLE artist_picture (
   artist_id         INTEGER NOT NULL REFERENCES artist(id),
   kind              TEXT NOT NULL CHECK (kind IN ('portrait')),   -- the square picture for the circle and the banner
   picture_id        INTEGER NOT NULL REFERENCES picture(id),
-  folder_id         INTEGER NOT NULL REFERENCES picture_folder(id),
+  folder_id         INTEGER NOT NULL REFERENCES source(picture_key),
   path              TEXT NOT NULL,                                -- relative to the folder, such as '<mbid>/portrait.deezer.0a1b2c.jpg'
   matched_by        TEXT NOT NULL CHECK (matched_by IN ('mbid', 'name')),   -- the artist's MusicBrainz ID, or their name where they have none
   source            TEXT,                                         -- who supplied it, as the manifest says: 'theaudiodb', 'deezer', 'owner'
@@ -99,35 +116,10 @@ CREATE TABLE artist_picture (
 
 CREATE INDEX artist_picture_picture ON artist_picture (picture_id);
 
-CREATE TABLE library_root (
-  id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  server_id         INTEGER NOT NULL REFERENCES server(id),             -- the server the root is on
-  name              TEXT NOT NULL,                                      -- that server's server.db `root` maps this name to an absolute path
-  kind              TEXT NOT NULL CHECK (kind IN ('master', 'cache')),  -- a cache root is never scanned; its first rows arrive with M3
-  manage_tags       INTEGER NOT NULL DEFAULT 0 CHECK (manage_tags IN (0, 1)),     -- 1: the owner lets the server write tags into the files here
-  manage_layout     INTEGER NOT NULL DEFAULT 0 CHECK (manage_layout IN (0, 1)),   -- 1: the owner lets the server rename and move the files here
-  created_at_ms     INTEGER NOT NULL,
-  rev               INTEGER NOT NULL,
-  UNIQUE (server_id, name),
-  CHECK (kind = 'master' OR (manage_tags = 0 AND manage_layout = 0))
-) STRICT;
-
-CREATE TABLE source_instance (
-  id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- the contract's sourceId
-  kind              TEXT NOT NULL,                                         -- 'folder' and 'lastfm' in M1; later 'beets', 'device', 'musicbrainz'
-  name              TEXT NOT NULL,
-  root_id           INTEGER UNIQUE REFERENCES library_root(id),            -- a folder's root, of kind 'master'; one folder per root
-  created_at_ms     INTEGER NOT NULL,
-  rev               INTEGER NOT NULL,
-  CHECK ((kind = 'folder') = (root_id IS NOT NULL))
-) STRICT;
-
 CREATE TABLE source_item (
   id                    INTEGER PRIMARY KEY,
   public_id             BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  source_instance_id    INTEGER NOT NULL REFERENCES source_instance(id),   -- for a file, the folder, which names the root
+  source_instance_id    INTEGER NOT NULL REFERENCES source(item_key),   -- for a file, the folder, which names the root
   item_kind             TEXT NOT NULL,                              -- 'file' and 'scrobble_subject' in M1; later 'device_object'
   provider_key          TEXT NOT NULL,                              -- for a file, the path relative to the root; re-keyed when the file moves
   current_revision_id   INTEGER,                                    -- one of this item's own revisions, by the composite key below
@@ -151,7 +143,11 @@ CREATE TABLE source_item_revision (
   source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
   revision_no       INTEGER NOT NULL,                    -- counts from 1 per item; a listen names (item, revision_no)
   payload_hash      BLOB NOT NULL,
-  payload_json      TEXT NOT NULL,                       -- tags as read, path, size, times, hash and stream properties, or the read error
+  payload_zstd      BLOB NOT NULL,
+  container         TEXT,
+  scan_error_kind   TEXT,
+  scan_error_message TEXT,
+  opus_output_gain_q8 INTEGER CHECK (opus_output_gain_q8 BETWEEN -32768 AND 32767),
   audio_asset_id    INTEGER REFERENCES audio_asset(id),  -- the audio this revision held; NULL if the file could not be read as audio
   observed_at_ms    INTEGER NOT NULL,
   rev               INTEGER NOT NULL,
@@ -205,23 +201,6 @@ CREATE TABLE audio_asset (
   rev                INTEGER NOT NULL,
   UNIQUE (hash_scheme, audio_hash)
 ) STRICT;
-
-CREATE VIEW asset_location AS
-SELECT
-  si.id                AS source_item_id,
-  sr.audio_asset_id    AS audio_asset_id,
-  src.root_id          AS root_id,
-  si.provider_key      AS rel_path,
-  si.size_bytes        AS size_bytes,
-  si.mtime_ms          AS mtime_ms,
-  si.missing_since_ms  AS missing_since_ms    -- the row stays while the file is missing; readers filter on it
-FROM source_item si
-JOIN source_instance src ON src.id = si.source_instance_id
-JOIN source_item_revision sr ON sr.id = si.current_revision_id
-WHERE si.item_kind = 'file'
-  AND si.retired_at_ms IS NULL
-  AND src.root_id IS NOT NULL
-  AND sr.audio_asset_id IS NOT NULL;
 
 CREATE TABLE picture (
   id                INTEGER PRIMARY KEY,
@@ -292,7 +271,7 @@ CREATE TABLE service_account (
   account_name        TEXT NOT NULL,                                          -- as the service spells it; untrusted display text
   listener_id         INTEGER NOT NULL REFERENCES listener(id),               -- whose plays and loves these are
   endpoint_id         INTEGER NOT NULL UNIQUE REFERENCES history_endpoint(id),   -- of kind 'service': the account's plays are its observations
-  source_instance_id  INTEGER NOT NULL UNIQUE REFERENCES source_instance(id),    -- of the service's kind: what a play was of is one of its items
+  source_instance_id  INTEGER NOT NULL UNIQUE REFERENCES source(item_key),    -- of the service's kind: what a play was of is one of its items
   created_at_ms       INTEGER NOT NULL,
   rev                 INTEGER NOT NULL,
   UNIQUE (service, account_name COLLATE NOCASE)
@@ -726,48 +705,54 @@ CREATE INDEX play_event_album_heard ON play_event_album (heard_album_id, counted
 CREATE INDEX play_event_album_listed ON play_event_album (listener_id, counted, heard_album_id, local_date, event_at_utc_ms);
 
 CREATE TABLE sidecar (
-  id                    INTEGER PRIMARY KEY,
-  source_instance_id    INTEGER NOT NULL REFERENCES source_instance(id),
-  rel_path              TEXT NOT NULL,                  -- relative to the root, with '/' between its parts
-  current_revision_id   INTEGER,                        -- one of this sidecar's own revisions
-  size_bytes            INTEGER NOT NULL,
-  mtime_ms              INTEGER NOT NULL,               -- unchanged size and time let a rescan skip the file
-  missing_since_ms      INTEGER,
-  first_seen_at_ms      INTEGER NOT NULL,
-  rev                   INTEGER NOT NULL,
-  UNIQUE (source_instance_id, rel_path),
-  FOREIGN KEY (id, current_revision_id) REFERENCES sidecar_revision (sidecar_id, id)
-) STRICT;
-
-CREATE TABLE sidecar_revision (
-  id                INTEGER PRIMARY KEY,
-  sidecar_id        INTEGER NOT NULL REFERENCES sidecar(id),
-  content_hash      BLOB NOT NULL CHECK (length(content_hash) = 32),   -- BLAKE3 of content
-  content           BLOB NOT NULL,                                     -- the file's bytes, which may be UTF-16 or Windows-1252
-  observed_at_ms    INTEGER NOT NULL,
-  rev               INTEGER NOT NULL,
+  id                 INTEGER PRIMARY KEY, -- the evidence revision ID
+  source_instance_id INTEGER NOT NULL REFERENCES source(item_key),
+  rel_path           TEXT NOT NULL,
+  sidecar_id         INTEGER NOT NULL, -- stable across revisions of this path
+  current            INTEGER NOT NULL CHECK (current IN (0, 1)),
+  content_hash       BLOB CHECK (length(content_hash) = 32),
+  content_zstd       BLOB,
+  observed_at_ms     INTEGER,
+  content_rev        INTEGER,
+  size_bytes         INTEGER NOT NULL,
+  mtime_ms           INTEGER NOT NULL,
+  missing_since_ms   INTEGER,
+  first_seen_at_ms   INTEGER NOT NULL,
+  rev                INTEGER NOT NULL,
   UNIQUE (sidecar_id, content_hash),
-  UNIQUE (sidecar_id, id)
+  UNIQUE (source_instance_id, rel_path, content_hash),
+  CHECK ((content_zstd IS NULL) = (content_hash IS NULL)
+     AND (content_zstd IS NULL) = (observed_at_ms IS NULL)
+     AND (content_zstd IS NULL) = (content_rev IS NULL))
 ) STRICT;
 
-CREATE TRIGGER sidecar_revision_no_update
-BEFORE UPDATE ON sidecar_revision
+CREATE UNIQUE INDEX sidecar_current_path ON sidecar (source_instance_id, rel_path) WHERE current = 1;
+
+CREATE TRIGGER sidecar_content_no_update
+BEFORE UPDATE OF id, source_instance_id, rel_path, sidecar_id, content_hash, content_zstd,
+                 observed_at_ms, content_rev, first_seen_at_ms ON sidecar
 BEGIN
-  SELECT RAISE(ABORT, 'sidecar_revision is immutable');
+  SELECT RAISE(ABORT, 'sidecar evidence is immutable');
 END;
 
-CREATE TRIGGER sidecar_revision_no_delete
-BEFORE DELETE ON sidecar_revision
+CREATE TRIGGER sidecar_no_delete
+BEFORE DELETE ON sidecar
 BEGIN
-  SELECT RAISE(ABORT, 'sidecar_revision is immutable');
+  SELECT RAISE(ABORT, 'sidecar evidence is immutable');
 END;
 
-CREATE TRIGGER sidecar_revision_no_replace
-BEFORE INSERT ON sidecar_revision
-WHEN EXISTS (SELECT 1 FROM sidecar_revision
-             WHERE id = NEW.id OR (sidecar_id = NEW.sidecar_id AND content_hash = NEW.content_hash))
+CREATE TRIGGER sidecar_no_replace
+BEFORE INSERT ON sidecar
+WHEN EXISTS (SELECT 1 FROM sidecar WHERE id = NEW.id)
+  OR EXISTS (SELECT 1 FROM sidecar WHERE sidecar_id = NEW.sidecar_id
+             AND (source_instance_id <> NEW.source_instance_id OR rel_path <> NEW.rel_path
+                  OR content_hash = NEW.content_hash))
+  OR EXISTS (SELECT 1 FROM sidecar
+             WHERE source_instance_id = NEW.source_instance_id AND rel_path = NEW.rel_path
+               AND (sidecar_id <> NEW.sidecar_id OR first_seen_at_ms <> NEW.first_seen_at_ms
+                    OR (current AND NEW.current)))
 BEGIN
-  SELECT RAISE(ABORT, 'sidecar_revision is immutable');
+  SELECT RAISE(ABORT, 'sidecar evidence is immutable');
 END;
 
 CREATE TABLE lookup_response (
@@ -777,7 +762,7 @@ CREATE TABLE lookup_response (
   request_key       TEXT NOT NULL,                  -- the disc ID
   includes          TEXT NOT NULL,                  -- what the request asked to be included
   status            INTEGER NOT NULL CHECK (status IN (200, 404)),
-  body              TEXT NOT NULL,
+  body_zstd         BLOB NOT NULL,
   body_hash         BLOB NOT NULL CHECK (length(body_hash) = 32),   -- BLAKE3 of body
   received_at_ms    INTEGER NOT NULL,
   rev               INTEGER NOT NULL
@@ -848,15 +833,6 @@ WHEN (NEW.kind = 'player') <> (NEW.player_pid IS NOT NULL)
 BEGIN
   SELECT RAISE(ABORT, 'a player endpoint names its player, and no other does');
 END;
-
-CREATE TABLE revision_replay_gain (
-  revision_id    INTEGER PRIMARY KEY REFERENCES source_item_revision(id),
-  track_gain_db  REAL,
-  track_peak     REAL,   -- a fraction of full scale
-  album_gain_db  REAL,
-  album_peak     REAL,
-  rev            INTEGER NOT NULL
-) STRICT;
 
 CREATE TABLE sync_target (
   id                 INTEGER PRIMARY KEY,
@@ -1618,6 +1594,11 @@ CREATE TABLE source_item_facts (
   extractor_version       INTEGER NOT NULL,
   claims_json             TEXT NOT NULL CHECK (json_valid(claims_json)),
   has_mbid                INTEGER NOT NULL CHECK (has_mbid IN (0, 1)),
+  gain_read               INTEGER NOT NULL DEFAULT 0 CHECK (gain_read IN (0, 1)),
+  track_gain_db           REAL,
+  track_peak              REAL,
+  album_gain_db           REAL,
+  album_peak              REAL,
   has_original_date_year  INTEGER NOT NULL CHECK (has_original_date_year IN (0, 1)),
   rev                     INTEGER NOT NULL
 ) STRICT;

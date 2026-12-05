@@ -781,8 +781,8 @@ fn load_inspected_source_item(
                     si.current_revision_id, si.size_bytes, si.mtime_ms,
                     si.missing_since_ms, si.retired_at_ms, si.first_seen_at_ms
              FROM source_item si
-             JOIN source_instance src ON src.id = si.source_instance_id
-             LEFT JOIN library_root lr ON lr.id = src.root_id
+             JOIN source src ON src.id = si.source_instance_id
+             LEFT JOIN source lr ON lr.root_key = src.root_id
              LEFT JOIN server srv ON srv.id = lr.server_id
              WHERE si.id = ?1",
             [si_id],
