@@ -18,10 +18,10 @@ use ritornel_client::contract::{
     LibraryCreateParams, LinkInviteParams, LinkListenParams, LinkManageParams, LinkPingParams,
     LinkRequest, LinkStatus, ListKind, ListOpenParams, ListWindowParams, ListenTaken,
     MIN_CONTRACT_VERSION, NoParams, Permission, PermissionSet, PlaySource, PlaybackCommandParams,
-    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, Query, QueueWindowParams,
-    RatingSetParams, Row, ScanStartParams, SecretString, SecretUrl, ServerRole, SetBy,
-    SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, ViewParams, Window, capability,
-    hex, link_request_proof, route,
+    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, Query, QueueOrder,
+    QueueWindowParams, RatingSetParams, Row, ScanStartParams, SecretString, SecretUrl, ServerRole,
+    SetBy, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, ViewParams, Window,
+    capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -1151,11 +1151,10 @@ async fn linked_player_of(
 }
 
 /// Plays `source` on the satellite and waits until the player has stopped
-/// at the end of it. Whether it said it was buffering, waiting for a master
-/// to be pulled, on the way.
-async fn play_to_the_end(client: &mut Client, source: PlaySource) -> bool {
+/// at the end of it, having played at least one of its entries.
+async fn play_to_the_end(client: &mut Client, source: PlaySource) {
     client.subscribe(&[Topic::Playback]).await.unwrap();
-    client
+    let play = client
         .call::<PlaybackPlay>(&PlaybackPlayParams {
             player: None,
             idempotency_key: key(),
@@ -1166,18 +1165,38 @@ async fn play_to_the_end(client: &mut Client, source: PlaySource) -> bool {
         })
         .await
         .unwrap();
-    let (mut played, mut buffered) = (false, false);
+    // A session keeps only the newest of the topic's unsent events, so a
+    // short track's `Playing` may never arrive: the play has ended once the
+    // player is stopped on the queue it made.
     loop {
-        if let Event::Playback(event) = client.next_event().await.unwrap().unwrap() {
-            buffered |= event.state.status == PlaybackStatus::Buffering;
-            played |= event.state.status == PlaybackStatus::Playing;
-            if played && event.state.status == PlaybackStatus::Stopped {
-                break;
-            }
+        if let Event::Playback(event) = client.next_event().await.unwrap().unwrap()
+            && event.state.status == PlaybackStatus::Stopped
+            && event.state.queue_revision == play.queue_revision
+        {
+            break;
         }
     }
     client.unsubscribe(&[Topic::Playback]).await.unwrap();
-    buffered
+    // Stopped with every attempted entry failed is not the end of a play.
+    let queue = client
+        .call::<QueueWindow>(&QueueWindowParams {
+            player: None,
+            offset: 0,
+            limit: None,
+            order: Some(QueueOrder::Play),
+        })
+        .await
+        .unwrap();
+    assert_eq!(queue.queue_revision, play.queue_revision);
+    let reached = queue
+        .current_index
+        .expect("stopped without an active queue entry") as usize;
+    assert!(
+        queue.entries[..=reached]
+            .iter()
+            .any(|entry| entry.failed_reason.is_none()),
+        "no attempted entry played: {queue:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1506,11 +1525,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
             })
             .collect();
         assert!(!ids.is_empty());
-        // The play is answered before the first master is here, and the
-        // player waits for it, buffering.
-        let buffered =
-            play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
-        assert!(buffered);
+        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
 
         // Each master was pulled whole into the satellite's own cache.
         kept_masters(&scratch, &ids).await;

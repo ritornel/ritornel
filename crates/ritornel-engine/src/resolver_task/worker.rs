@@ -131,7 +131,10 @@ impl ResolverHandle {
             resident: Mutex::new(None),
             control: Mutex::new(Control {
                 worker_alive: true,
-                requested_catalog_rev: wm.catalog_rev,
+                // Opening writes nothing: a backlog that a migration or a
+                // crash left waits until a caller asks for a projection, as
+                // the server's catch-up at startup does.
+                requested_catalog_rev: wm.projected_catalog_rev,
                 projected_catalog_rev: wm.projected_catalog_rev,
                 ..Control::default()
             }),
