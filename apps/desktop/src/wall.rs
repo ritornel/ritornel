@@ -1974,7 +1974,7 @@ impl Wall {
             return;
         }
         let viewport = viewport_of(window).1;
-        let wheel = crate::elastic::Wheel::of(event);
+        let wheel = crate::elastic::wheel(event);
         crate::debug(format_args!(
             "scroll: {:.1} (unaccelerated {:.1}), {:?}/{:?}, stretch {}",
             wheel.dy,

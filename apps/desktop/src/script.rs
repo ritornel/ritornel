@@ -4,7 +4,8 @@
 //!
 //! - `wait <ms>`
 //! - `shot <path>`: a picture of the window alone
-//! - `jump <points>`: scroll the page by that much at once
+//! - `jump <points>`: scroll the page by that much at once (wakes the overlay
+//!   scrollbar; wait >1.2 s after a jump before `shot` if capturing an idle frame)
 //! - `pull <points>`: pull the wall with a touchpad, held; `lift`: let go
 //! - `open <index>`: click the tile of that row (it must be drawn)
 //! - `type <text>`: each character a key; `key <name>`: one key, as `down` or `cmd-down`
@@ -113,16 +114,16 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         if let Some(shell) = shell_of(root, cx) {
                             let viewport = crate::wall::viewport_of(window).1;
                             shell.read(cx).wall.clone().update(cx, |wall, cx| {
-                                use crate::elastic::{Phase, Wheel};
+                                use crate::elastic::{ScrollPhase, Wheel};
                                 let now = std::time::Instant::now();
                                 if lifting {
-                                    let wheel = Wheel::touch(0., Phase::Ended);
+                                    let wheel = Wheel::touch(0., ScrollPhase::Ended);
                                     wall.scroll_by(wheel, TouchPhase::Ended, viewport, now);
                                 } else {
-                                    let wheel = Wheel::touch(0., Phase::Began);
+                                    let wheel = Wheel::touch(0., ScrollPhase::Began);
                                     wall.scroll_by(wheel, TouchPhase::Started, viewport, now);
                                     for _ in 0..10 {
-                                        let wheel = Wheel::touch(by / 10., Phase::Changed);
+                                        let wheel = Wheel::touch(by / 10., ScrollPhase::Changed);
                                         wall.scroll_by(wheel, TouchPhase::Moved, viewport, now);
                                     }
                                 }
@@ -137,25 +138,15 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         if let Some(shell) = shell_of(root, cx) {
                             shell.update(cx, |shell, cx| {
                                 let viewport = crate::wall::viewport_of(window).1;
-                                if let Some(album) = shell.album_page() {
-                                    album.update(cx, |album, cx| {
-                                        album.jump(by, viewport);
-                                        cx.notify();
-                                    });
-                                    return;
-                                }
-                                if let Some(history) = shell.history_page() {
-                                    history.update(cx, |history, cx| {
-                                        history.jump(by, viewport);
-                                        cx.notify();
-                                    });
-                                    return;
-                                }
-                                if let Some(artist) = shell.artist_page() {
-                                    artist.update(cx, |artist, cx| {
-                                        artist.jump(by, viewport);
-                                        cx.notify();
-                                    });
+                                let scroll = if let Some(p) = shell.album_page() {
+                                    Some(p.read(cx).scroll.clone())
+                                } else if let Some(p) = shell.history_page() {
+                                    Some(p.read(cx).scroll.clone())
+                                } else {
+                                    shell.artist_page().map(|p| p.read(cx).scroll.clone())
+                                };
+                                if let Some(scroll) = scroll {
+                                    scroll.update(cx, |s, cx| s.jump(by, viewport, cx));
                                     return;
                                 }
                                 shell.wall.update(cx, |wall, cx| {

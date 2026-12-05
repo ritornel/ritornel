@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Render, RenderImage, ScrollEvent, SharedString,
+    MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
     prelude::FluentBuilder, px,
 };
@@ -40,6 +40,7 @@ use ritornel_contract::{
     PlayContext, Predicate, Query, RecordPlayed, Row, Section, Shelf, SongRow, Sort, SortKey,
     ViewParams,
 };
+use ritornel_ui::{ScrollState, ScrollView};
 
 use crate::banner::{self, Actions, Banner};
 use crate::link::{Link, LinkEvent};
@@ -296,19 +297,15 @@ pub(crate) struct Artist {
     /// How many reads of pictures are under way, for tests to wait on.
     #[cfg(test)]
     pictures_in_flight: usize,
-    pub top: f32,
-    elastic: crate::elastic::Elastic,
-    /// How tall the page was when last drawn, its top marker in window
-    /// coordinates (for scroll-invariant card bounds), the width those bounds
-    /// were measured at, and the column of history and what it stands beside.
-    head: Rc<Cell<f32>>,
+    pub(crate) scroll: Entity<ScrollState>,
+    /// The width card bounds were measured at, and the column of history and
+    /// what it stands beside.
     measured_area: f32,
-    height: Rc<Cell<f32>>,
     column: Rc<Cell<f32>>,
     beside_height: Rc<Cell<f32>>,
     /// How it shows while it arrives or leaves, as the stage moves it.
     pub look: crate::moves::Look,
-    _link: Subscription,
+    _subs: [Subscription; 2],
 }
 
 /// How far the banner's blur and the wash's spread, for the window's size.
@@ -375,6 +372,8 @@ impl Artist {
                 page.read(plays_only, cx);
             }
         });
+        let scroll = cx.new(|_| ScrollState::new());
+        let scrolled = cx.observe(&scroll, |_, _, cx| cx.notify());
         let mut page = Self {
             net,
             player: player.clone(),
@@ -421,15 +420,12 @@ impl Artist {
             stale_blurs: true,
             #[cfg(test)]
             pictures_in_flight: 0,
-            top: 0.,
-            elastic: crate::elastic::Elastic::default(),
-            head: Rc::new(Cell::new(f32::NAN)),
+            scroll,
             measured_area: 0.,
-            height: Rc::new(Cell::new(0.)),
             column: Rc::new(Cell::new(0.)),
             beside_height: Rc::new(Cell::new(0.)),
             look: crate::moves::Look::default(),
-            _link: followed,
+            _subs: [followed, scrolled],
         };
         cx.on_release(|page, cx| {
             page.release_images(cx);
@@ -1182,14 +1178,6 @@ impl Artist {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (_, viewport) = viewport_of(window);
-        let max = (self.height.get() - viewport).max(0.);
-        self.elastic
-            .scroll(&mut self.top, crate::elastic::Wheel::of(event), max);
-        cx.notify();
-    }
-
     /// Whether it is ready to be seen: what it shows read, and its picture there.
     pub(crate) fn ready(&self) -> bool {
         self.page.as_ref().is_some_and(|page| {
@@ -1218,13 +1206,6 @@ impl Artist {
             Some(art) => format!("art:{art}"),
             None => format!("artist:{}", self.artist_id),
         }
-    }
-
-    /// Scrolls the page by `dy` at once, as a script's jump does.
-    #[cfg(feature = "dev-tools")]
-    pub(crate) fn jump(&mut self, dy: f32, viewport: f32) {
-        let max = (self.height.get() - viewport).max(0.);
-        self.top = (self.top + dy).clamp(0., max);
     }
 
     /// A click on the `n`th of their records, as a script asks.
@@ -1370,10 +1351,12 @@ impl Artist {
                 }
             }
         }
-        let view_min = self.top - viewport;
-        let view_max = self.top + 2. * viewport;
-        let head = self.head.get();
-        let use_measured = head.is_finite() && (self.measured_area - area).abs() <= 1.;
+        let scroll = self.scroll.read(cx);
+        let view_min = scroll.top() - viewport;
+        let view_max = scroll.top() + 2. * viewport;
+        let head = scroll
+            .head()
+            .filter(|_| (self.measured_area - area).abs() <= 1.);
         let mut y_min = banner::HEIGHT + banner::BELOW;
         let mut y_max = banner::HEIGHT + banner::BELOW;
         let mut out = div().flex().flex_col().gap(px(PART_GAP));
@@ -1426,7 +1409,7 @@ impl Artist {
                         cards = cards.child(cards_row);
                         cards_row = div().flex().gap(px(gap));
                     }
-                    let near = if use_measured
+                    let near = if let Some(head) = head
                         && let Some(bounds) = self.landings.bounds(tile.album.id())
                     {
                         let card_top = f32::from(bounds.origin.y) - head;
@@ -1649,10 +1632,11 @@ impl Render for Artist {
         let rail = crate::upnext::rail(cx);
         let gutter = gutter(width - rail);
         let content = width - rail - 2. * gutter;
-        let max = (self.height.get() - viewport).max(0.);
-        self.top = self.top.clamp(0., max);
-        let mut animating = self.elastic.step(Instant::now());
-        let top = self.top + self.elastic.shown();
+        let frame = self
+            .scroll
+            .update(cx, |scroll, cx| scroll.frame(viewport, window, cx));
+        let mut animating = frame.animating;
+        let top = frame.shown;
 
         let mut body = div()
             .pl(px(gutter))
@@ -1711,7 +1695,7 @@ impl Render for Artist {
                 // scroll, until what it stands beside has gone by.
                 let natural = banner::HEIGHT + banner::BELOW;
                 let room = (self.beside_height.get() - self.column.get()).max(0.);
-                let stays = (self.top + STAYS_AT - natural).clamp(0., room);
+                let stays = (frame.top + STAYS_AT - natural).clamp(0., room);
                 let column_height = Rc::clone(&self.column);
                 let left_height = Rc::clone(&self.beside_height);
                 body = body.child(
@@ -1765,37 +1749,12 @@ impl Render for Artist {
             }
         }
 
-        // The page measures itself: from a mark at its head to one at its foot.
-        let height = Rc::clone(&self.height);
-        let head = Rc::clone(&self.head);
-        let start = Rc::clone(&self.head);
-        let page_area = div()
-            .absolute()
-            .left_0()
-            .top(px(-top + self.look.hop))
-            .opacity(self.look.body)
-            .w(px(width))
+        let page_content = div()
             .flex()
             .flex_col()
-            .child(
-                canvas(
-                    move |bounds, _, _| start.set(f32::from(bounds.origin.y)),
-                    |_, (), _, _| {},
-                )
-                .h(px(0.))
-                .w_full(),
-            )
             .child(div().h(px(banner::HEIGHT + banner::BELOW)).flex_none())
             .child(body)
-            .child(div().h(px(48.)).flex_none())
-            .child(
-                canvas(
-                    move |bounds, _, _| height.set(f32::from(bounds.origin.y) - head.get()),
-                    |_, (), _, _| {},
-                )
-                .h(px(0.))
-                .w_full(),
-            );
+            .child(div().h(px(48.)).flex_none());
 
         let artist = self.page.as_ref();
         let facts = artist.map_or_else(String::new, |artist| {
@@ -1838,20 +1797,25 @@ impl Render for Artist {
         if animating {
             window.request_animation_frame();
         }
-        div()
-            .id("artist")
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .on_scroll(cx.listener(Self::on_scroll))
-            .child(crate::frost::faded(self.look.body, page_area))
-            .child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .opacity(self.look.banner)
-                    .child(crate::frost::faded(self.look.banner, banner)),
-            )
+        let body_opacity = self.look.body;
+        ScrollView::new(
+            "artist",
+            self.scroll.clone(),
+            width,
+            theme::scrollbar(),
+            page_content,
+        )
+        .wheel_reader(crate::elastic::wheel)
+        .transition(self.look.hop, body_opacity)
+        .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
+        .wrap_content(move |area| crate::frost::faded(body_opacity, area).into_any_element())
+        .overlay(
+            div()
+                .absolute()
+                .size_full()
+                .opacity(self.look.banner)
+                .child(crate::frost::faded(self.look.banner, banner)),
+        )
     }
 }
 

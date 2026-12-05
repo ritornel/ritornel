@@ -4823,6 +4823,7 @@ dependencies = [
  "ritornel-build",
  "ritornel-client",
  "ritornel-contract",
+ "ritornel-ui",
  "ritornel-windows",
  "serde_json",
  "tempfile",
@@ -4831,6 +4832,13 @@ dependencies = [
  "unicode-segmentation",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ritornel-ui"
+version = "0.1.0"
+dependencies = [
+ "gpui-pre",
 ]
 
 [[package]]

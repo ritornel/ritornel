@@ -65,6 +65,7 @@ def only(package: str, *allowed: str, direct: bool = False) -> None:
 forbid("ritornelctl", "ritornel-engine", "ritornel-store", "ritornel-audio", "rusqlite")
 forbid("ritornel-client", "ritornel-engine", "ritornel-store", "ritornel-audio", "rusqlite")
 forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-ui", "ritornel-engine", "ritornel-store", "ritornel-audio", "rusqlite", "ritornel-client", manifest="apps/desktop/Cargo.toml")
 
 # Domain itself reaches contract. Audio must only reach contract through domain.
 # Store is pure SQLite over domain and contract: no async runtime, audio, or network stack.

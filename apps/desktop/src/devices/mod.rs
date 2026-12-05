@@ -231,7 +231,7 @@ impl DevicesPage {
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let max = self.most();
         self.elastic
-            .scroll(&mut self.top, crate::elastic::Wheel::of(event), max);
+            .scroll(&mut self.top, crate::elastic::wheel(event), max);
         cx.notify();
     }
 

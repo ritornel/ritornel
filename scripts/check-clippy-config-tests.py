@@ -105,5 +105,25 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     # Missing clippy.toml on a new crate fails.
     (root / "crates/ritornel-store/clippy.toml").unlink()
     expect(False, "when a new crate has no clippy.toml")
+    write(
+        root / "crates/ritornel-store/clippy.toml",
+        TEMPLATE[:-2]
+        + '    { path = "rusqlite::Row::get", reason = "use sql_row!" },\n'
+        + '    { path = "rusqlite::Row::get_ref", reason = "use sql_row!" },\n]\n',
+    )
+
+    # Nested workspace members under apps/desktop require clippy.toml too.
+    write(
+        root / "apps/desktop/Cargo.toml",
+        '[package]\nname = "desktop"\nversion = "0.1.0"\n'
+        '[workspace]\nmembers = [".", "crates/ritornel-ui"]\n',
+    )
+    write(
+        root / "apps/desktop/crates/ritornel-ui/Cargo.toml",
+        '[package]\nname = "ritornel-ui"\nversion = "0.1.0"\n',
+    )
+    expect(False, "when a nested apps/desktop workspace member has no clippy.toml")
+    write(root / "apps/desktop/crates/ritornel-ui/clippy.toml", TEMPLATE)
+    expect(True, "when a nested apps/desktop workspace member carries clippy.toml")
 
 sys.exit(1 if failed else 0)

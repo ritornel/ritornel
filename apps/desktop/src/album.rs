@@ -17,7 +17,6 @@
 //! from the 128-pixel cover (`blur.rs`); a record with no cover has its
 //! soft colours blurred instead.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -25,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, Bounds, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Pixels, Render, RenderImage, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
+    ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, size,
 };
 use ritornel_contract::methods::{AlbumGet, HistoryAlbum, ListClose, ListOpen};
@@ -36,6 +35,7 @@ use ritornel_contract::{
     ListOpenParams, PlayContext, PlaySource, Predicate, Quality, Query, Row, Sort, SortKey,
     ViewParams,
 };
+use ritornel_ui::{ScrollState, ScrollView};
 
 use crate::banner::{self, Actions, Banner, Hung};
 use crate::link::{Link, LinkEvent};
@@ -151,16 +151,12 @@ pub(crate) struct Album {
     /// The cover blurred for the wash, and for the banner.
     pub blur: crate::blur::Shown,
     banner_blur: crate::blur::Shown,
-    pub top: f32,
-    /// The stretch past either end.
-    elastic: crate::elastic::Elastic,
-    /// How tall the page was when last drawn.
-    height: Rc<Cell<f32>>,
+    pub(crate) scroll: Entity<ScrollState>,
     /// Whether the cover is somewhere else for now: travelling.
     pub cover_away: bool,
     /// How it shows while it arrives or leaves, as the stage moves it.
     pub look: crate::moves::Look,
-    _link: Subscription,
+    _subs: [Subscription; 2],
 }
 
 impl EventEmitter<AlbumEvent> for Album {}
@@ -221,6 +217,8 @@ impl Album {
                 page.read(plays_only, cx);
             }
         });
+        let scroll = cx.new(|_| ScrollState::new());
+        let scrolled = cx.observe(&scroll, |_, _, cx| cx.notify());
         let mut page = Self {
             net,
             player: player.clone(),
@@ -249,12 +247,10 @@ impl Album {
             blur_read: Default::default(),
             blur: None,
             banner_blur: None,
-            top: 0.,
-            elastic: crate::elastic::Elastic::default(),
-            height: Rc::new(Cell::new(0.)),
+            scroll,
             cover_away: false,
             look: crate::moves::Look::default(),
-            _link: followed,
+            _subs: [followed, scrolled],
         };
         cx.on_release(|page, cx| {
             page.release_images(cx);
@@ -694,14 +690,6 @@ impl Album {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (_, viewport) = viewport_of(window);
-        let max = (self.height.get() - viewport).max(0.);
-        self.elastic
-            .scroll(&mut self.top, crate::elastic::Wheel::of(event), max);
-        cx.notify();
-    }
-
     /// A click on the `n`th record of the row at the foot, as a script asks.
     #[cfg(feature = "dev-tools")]
     pub(crate) fn open_record(&mut self, n: usize, cx: &mut Context<Self>) {
@@ -718,12 +706,6 @@ impl Album {
     pub(crate) fn mark(&mut self, song: Id, cx: &mut Context<Self>) {
         self.bring = true;
         self.tracks.update(cx, |tracks, _| tracks.mark = Some(song));
-    }
-
-    #[cfg(feature = "dev-tools")]
-    pub(crate) fn jump(&mut self, dy: f32, viewport: f32) {
-        let max = (self.height.get() - viewport).max(0.);
-        self.top = (self.top + dy).clamp(0., max);
     }
 
     /// Why its songs play: as this album.
@@ -812,12 +794,12 @@ impl Album {
     /// Where the large cover is in the page area, for the cover to travel
     /// to, with the page laid out `width` points across: the window's
     /// width, less Up next's rail when the card moves the page over.
-    pub(crate) fn cover_bounds(&self, width: f32, origin_y: f32) -> Bounds<Pixels> {
+    pub(crate) fn cover_bounds(&self, width: f32, origin_y: f32, cx: &gpui::App) -> Bounds<Pixels> {
         let gutter = gutter(width);
         let content = content_width(width);
         let AlbumColumns { beside, cover } = album_columns(content);
         let side = cover as f32;
-        let top = self.top + self.elastic.shown();
+        let top = self.scroll.read(cx).shown();
         let (x, y) = if beside {
             (gutter + content - side, 30. - top)
         } else {
@@ -1090,22 +1072,29 @@ impl Render for Album {
         let AlbumColumns { beside, cover } = album_columns(content);
         let side = cover as f32;
         self.pictures(window, cx);
-        let max = (self.height.get() - viewport).max(0.);
         self.menued = crate::menu::marked(window, cx);
-        if self.bring
+        let bring_dy = if self.bring
             && let Some(row) = self.tracks.read(cx).marked.get()
         {
             self.bring = false;
             // Where the row is in the page's area, which starts under the title bar.
             let y = f32::from(row.origin.y) - crate::wall::TITLE_BAR;
             let height = f32::from(row.size.height);
-            if y + height > viewport - 24. {
-                self.top += y + height / 2. - viewport / 2.;
+            (y + height > viewport - 24.).then_some(y + height / 2. - viewport / 2.)
+        } else {
+            None
+        };
+        let frame = self.scroll.update(cx, |scroll, cx| {
+            let mut frame = scroll.frame(viewport, window, cx);
+            if let Some(dy) = bring_dy {
+                scroll.shift(dy);
+                frame.top = scroll.top();
+                frame.shown = scroll.shown();
             }
-        }
-        self.top = self.top.clamp(0., max);
-        let mut animating = self.elastic.step(Instant::now());
-        let top = self.top + self.elastic.shown();
+            frame
+        });
+        let mut animating = frame.animating;
+        let top = frame.shown;
         let scale = window.scale_factor();
 
         // The cover, the page's part of it.
@@ -1281,37 +1270,12 @@ impl Render for Album {
             };
         }
 
-        // The page measures itself: from a mark at its head to one at its foot.
-        let height = Rc::clone(&self.height);
-        let head = Rc::new(Cell::new(0f32));
-        let start = Rc::clone(&head);
-        let page_area = div()
-            .absolute()
-            .left_0()
-            .top(px(-top + self.look.hop))
-            .opacity(self.look.body)
-            .w(px(width))
+        let page_content = div()
             .flex()
             .flex_col()
-            .child(
-                canvas(
-                    move |bounds, _, _| start.set(f32::from(bounds.origin.y)),
-                    |_, (), _, _| {},
-                )
-                .h(px(0.))
-                .w_full(),
-            )
             .child(div().h(px(banner::HEIGHT + banner::BELOW)).flex_none())
             .child(body)
-            .child(div().h(px(48.)).flex_none())
-            .child(
-                canvas(
-                    move |bounds, _, _| height.set(f32::from(bounds.origin.y) - head.get()),
-                    |_, (), _, _| {},
-                )
-                .h(px(0.))
-                .w_full(),
-            );
+            .child(div().h(px(48.)).flex_none());
 
         // The banner, over the page.
         let title: SharedString = page
@@ -1362,20 +1326,25 @@ impl Render for Album {
         if animating {
             window.request_animation_frame();
         }
-        div()
-            .id("album")
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .on_scroll(cx.listener(Self::on_scroll))
-            .child(crate::frost::faded(self.look.body, page_area))
-            .child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .opacity(self.look.banner)
-                    .child(crate::frost::faded(self.look.banner, banner)),
-            )
+        let body_opacity = self.look.body;
+        ScrollView::new(
+            "album",
+            self.scroll.clone(),
+            width,
+            theme::scrollbar(),
+            page_content,
+        )
+        .wheel_reader(crate::elastic::wheel)
+        .transition(self.look.hop, body_opacity)
+        .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
+        .wrap_content(move |area| crate::frost::faded(body_opacity, area).into_any_element())
+        .overlay(
+            div()
+                .absolute()
+                .size_full()
+                .opacity(self.look.banner)
+                .child(crate::frost::faded(self.look.banner, banner)),
+        )
     }
 }
 

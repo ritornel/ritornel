@@ -149,13 +149,13 @@ case "${1:-}" in
         bash "$root/scripts/tests/wait-for-server.sh"
         bash "$root/scripts/tests/hidden-display.sh"
         bash "$root/scripts/tests/install.sh"
-        gpui fmt --check
-        gpui clippy --locked --all-targets -- -D warnings
-        gpui clippy --locked --features dev-tools --all-targets -- -D warnings
-        RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" gpui doc --locked --no-deps --document-private-items
+        gpui fmt --all -- --check
+        gpui clippy --locked --workspace --all-targets -- -D warnings
+        gpui clippy --locked --package ritornel-desktop-gpui --features dev-tools --all-targets -- -D warnings
+        RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" gpui doc --locked --workspace --no-deps --document-private-items
         test_server=$(build_test_server)
-        RITORNEL_TEST_SERVER_BIN="$test_server" cargo nextest run --locked --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
-        cargo nextest run --locked --features dev-tools --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}" -E 'test(parse_args_gates_script)'
+        RITORNEL_TEST_SERVER_BIN="$test_server" cargo nextest run --locked --workspace --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
+        cargo nextest run --locked --package ritornel-desktop-gpui --features dev-tools --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}" -E 'test(parse_args_gates_script)'
         # GPUI's Linux backend comes from Ritornel's patched copy. A
         # [patch] that no longer matches the pins is only a warning: Cargo
         # takes the published crate and records the patch as unused. So the

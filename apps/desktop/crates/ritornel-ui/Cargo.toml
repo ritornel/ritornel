@@ -1,0 +1,30 @@
+# Reusable GPUI primitives for the desktop app. Member of the `apps/desktop`
+# Cargo workspace so GPUI stays out of the root Cargo workspace and lock file.
+[package]
+name = "ritornel-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.13" }
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.13", features = ["test-support"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"

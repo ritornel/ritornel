@@ -95,6 +95,15 @@ pub(crate) fn faint() -> Rgba {
     pick(FAINT)
 }
 
+/// Overlay scrollbar palette for the active appearance.
+pub(crate) fn scrollbar() -> ritornel_ui::ScrollbarStyle {
+    ritornel_ui::ScrollbarStyle {
+        thumb: pick((0xe9e9ec4d, 0x1c223047)),
+        thumb_hover: pick((0xe9e9ec80, 0x1c223073)),
+        track_hover: pick((0xffffff0a, 0x1c22300a)),
+    }
+}
+
 // ---- Status ("Status" in docs/internals/desktop.md). A status's colour
 // says whether it is fine, being worked on, waiting on you, or wrong; its
 // shape says whether it is here (`marks::Mark`), and its words always say

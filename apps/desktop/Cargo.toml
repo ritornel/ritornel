@@ -20,6 +20,7 @@ ritornel-build = { path = "../../crates/ritornel-build" }
 [dependencies]
 ritornel-client = { path = "../../crates/ritornel-client" }
 ritornel-contract = { path = "../../crates/ritornel-contract" }
+ritornel-ui = { path = "crates/ritornel-ui" }
 
 # GPUI: a weekly snapshot of Zed's in-tree GPUI (zed@125ca86). The crates.io
 # `gpui` (0.2.2, October 2025) is a year behind Zed. The pin follows the
@@ -91,6 +92,7 @@ tempfile = "3.27.0"
 gpui = { package = "gpui-pre", version = "=0.3.13", features = ["test-support", "bench-support"] }
 
 [workspace]
+members = [".", "crates/ritornel-ui"]
 
 # GPUI's Linux backend, patched so that a touchpad's scroll on Wayland has
 # phases and coasts when the fingers lift: Ritornel's copy of the published
