@@ -633,20 +633,7 @@ impl SoftCache {
     /// Takes evicted pictures that nothing else still holds, so they can be
     /// removed from the sprite atlas without disturbing a copy still in flight.
     fn take_unshared_evicted(&mut self) -> Vec<std::sync::Arc<gpui::RenderImage>> {
-        let mut ready = Vec::new();
-        let mut i = 0;
-        while i < self.evicted.len() {
-            let unshared = self
-                .evicted
-                .get(i)
-                .is_some_and(|image| std::sync::Arc::strong_count(image) == 1);
-            if unshared {
-                ready.push(self.evicted.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        ready
+        crate::covers::take_unshared(&mut self.evicted)
     }
 }
 

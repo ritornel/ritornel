@@ -450,7 +450,6 @@ impl PlayerBar {
         // through the session before is let go.
         let session = cx.subscribe(&link, |bar: &mut Self, _, event: &LinkEvent, cx| {
             if let LinkEvent::Connected(_) = event {
-                bar.covers.cancel();
                 bar.covers.reset_session();
                 cx.notify();
             }
@@ -467,7 +466,7 @@ impl PlayerBar {
             scrub,
             scrub_slot: None,
             inline_scrub: false,
-            covers: crate::covers::ImageCache::by_count(1).reject_unkept(),
+            covers: crate::covers::ImageCache::prune_over(1).reject_unkept(),
             arrived: None,
             star: None,
             album_hovered: false,

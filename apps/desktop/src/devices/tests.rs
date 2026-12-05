@@ -1106,8 +1106,8 @@ fn rows_of_a_plan_that_moved_are_read_of_the_new_one_without_a_failure(cx: &mut 
     let (whose, problem) = open.look(|devices| {
         let open = devices.open.as_ref();
         (
-            open.and_then(|open| open.rows.read.as_ref())
-                .map(|rows| rows.meta),
+            open.and_then(|open| open.rows.data.as_ref())
+                .map(|rows| rows.whose()),
             open.is_some_and(|open| open.rows.problem.is_some()),
         )
     });
@@ -1158,8 +1158,8 @@ fn a_run_takes_the_bar_s_place_stops_and_lists_what_is_left_once_it_has_settled_
             devices
                 .open
                 .as_ref()
-                .and_then(|open| open.rows.read.as_ref())
-                .map(|rows| rows.meta)
+                .and_then(|open| open.rows.data.as_ref())
+                .map(|rows| rows.whose())
         })
     };
     assert_eq!(whose(&open), Some(Whose::Plan(7)), "the plan's until then");
@@ -1171,7 +1171,7 @@ fn a_run_takes_the_bar_s_place_stops_and_lists_what_is_left_once_it_has_settled_
     // What the run has done is left out of what is listed, and counted out.
     let asked = open.fake.last("devices.actions");
     assert_eq!(asked["excludeDone"], json!(true));
-    let total = open.look(|devices| Some(devices.open.as_ref()?.rows.read.as_ref()?.total));
+    let total = open.look(|devices| Some(devices.open.as_ref()?.rows.data.as_ref()?.total));
     assert_eq!(total, Some(1));
     assert!(open.drawn("changes-count") && !open.drawn("filter-Add"));
     // Nothing under the bar has moved, at either step.
@@ -1228,8 +1228,8 @@ fn a_sync_that_failed_in_part_says_how_many_and_lists_why_for_each(cx: &mut Test
     assert!(open.drawn("row-error") && !open.drawn("state-card"));
     let rows = open.look(|devices| {
         let open = devices.open.as_ref()?;
-        let rows = open.rows.read.as_ref()?;
-        Some((open.shown, rows.meta, rows.total))
+        let rows = open.rows.data.as_ref()?;
+        Some((open.shown, rows.whose(), rows.total))
     });
     assert_eq!(
         rows,
@@ -2170,7 +2170,7 @@ fn a_group_opens_to_its_tracks_and_a_filter_lists_one_kind(cx: &mut TestAppConte
     let mut open = open(fake, net, cx);
     open.act(|devices, cx| devices.toggle_group("album:one", cx));
     let tracks = open.look(|devices| {
-        let rows = devices.open.as_ref()?.rows.read.as_ref()?;
+        let rows = devices.open.as_ref()?.rows.data.as_ref()?;
         Some(rows.groups.get("album:one")?.rows.len())
     });
     assert_eq!(tracks, Some(3));
@@ -2619,7 +2619,7 @@ fn a_sync_that_begins_lists_everything_and_not_what_was_filtered(cx: &mut TestAp
     open.click("filter-Remove");
     open.act(|devices, cx| devices.group(SyncDeviceGroupBy::Track, cx));
     let total =
-        |open: &Open| open.look(|devices| Some(devices.open.as_ref()?.rows.read.as_ref()?.total));
+        |open: &Open| open.look(|devices| Some(devices.open.as_ref()?.rows.data.as_ref()?.total));
     assert_eq!(total(&open), Some(1));
     // It is still the plan's rows that are there as it reads the device.
     open.fake.hold("devices.get", true);
@@ -3409,7 +3409,7 @@ fn the_music_on_it_is_read_once_it_is_looked_at_and_grouped_opened_and_paged(
     let music = |open: &Open| {
         open.look(|devices| {
             let open = devices.open.as_ref()?;
-            let music = open.music.read.as_ref()?;
+            let music = open.music.data.as_ref()?;
             Some((
                 music.total,
                 music.rows.len(),
@@ -4645,7 +4645,7 @@ fn music_on_device_discards_drifted_pages_and_rereads_coherently(cx: &mut TestAp
             devices
                 .open
                 .as_ref()
-                .and_then(|open| open.music.read.as_ref())
+                .and_then(|open| open.music.data.as_ref())
                 .and_then(|music| music.groups.get("album:one"))
                 .map(|group| group.rows.len())
         }),
@@ -4676,7 +4676,7 @@ fn returning_to_changes_during_a_copy_refreshes_run_rows_after_missed_actions(
             devices
                 .open
                 .as_ref()
-                .and_then(|open| open.rows.read.as_ref())
+                .and_then(|open| open.rows.data.as_ref())
                 .and_then(|rows| rows.rows.first())
                 .map(|row| match row {
                     SyncDeviceRow::Group(group) => group.tracks,
@@ -4699,7 +4699,7 @@ fn returning_to_changes_during_a_copy_refreshes_run_rows_after_missed_actions(
             devices
                 .open
                 .as_ref()
-                .and_then(|open| open.rows.read.as_ref())
+                .and_then(|open| open.rows.data.as_ref())
                 .and_then(|rows| rows.rows.first())
                 .map(|row| match row {
                     SyncDeviceRow::Group(group) => group.tracks,

@@ -6,23 +6,22 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Point, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use ritornel_client::idempotency_key;
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
     AlbumRef, FILTER_VERSION, Filter, Id, ListKind, Patch, Predicate, Query, RecordType,
-    SearchParams, SearchResults, SetSyncDeviceParams, Sort, SortKey, SyncDeviceDetail,
-    SyncDeviceFormat, SyncDeviceFormatOffer, SyncDeviceKind, SyncDeviceOnLibraryChange,
-    SyncDevicePlan, SyncDeviceRole, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceSettings,
-    SyncDeviceUnit, SyncDeviceWhenFull,
+    SearchParams, SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormat,
+    SyncDeviceFormatOffer, SyncDeviceKind, SyncDeviceOnLibraryChange, SyncDevicePlan,
+    SyncDeviceRole, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 use ritornel_ui::InteractiveExt as _;
 
 use super::model::{Devices, Open, View};
 use super::rows::{self, Row};
-use super::{DevicesPage, PURPOSES, SettingApply, Typing, choice, heading, label, words};
+use super::{DevicesPage, PURPOSES, Typing, choice, heading, label, setting_entries, words};
 use crate::button::{Button, Role, icon_button};
 use crate::controls;
 use crate::menu::Entry;
@@ -382,10 +381,7 @@ impl DevicesPage {
             .icon("plus")
             .compact()
             .disabled(!may_change)
-            .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
-                let entries = page.rule_entries(role, cx);
-                crate::menu::popup(id.to_owned(), entries, event.position(), window, cx);
-            }))
+            .on_click(self.popup_click(id, move |page, cx| page.rule_entries(role, cx), cx))
     }
 
     /// What can be added as a rule: something found by its name, or a built-in rule.
@@ -475,10 +471,11 @@ impl DevicesPage {
         let more_id: SharedString = format!("more-{id}").into();
         let dots = icon_button(more_id, "dots", "Rule actions")
             .enabled(may_change)
-            .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
-                let entries = page.row_entries(&kept);
-                crate::menu::popup(format!("rule-{id}"), entries, event.position(), window, cx);
-            }));
+            .on_click(self.popup_click(
+                format!("rule-{id}"),
+                move |page, _| page.row_entries(&kept),
+                cx,
+            ));
         let row = Row::new(words::rule(spec, name))
             .sub(amount)
             .in_pill_column(div().flex().children(step(true)).children(step(false)))
@@ -758,26 +755,18 @@ impl DevicesPage {
             return div();
         };
         let format = settings.format;
-        let (cover, reserve, limit, full, id3v1, purpose, on_change) = (
-            settings.cover_px,
-            settings.reserve_bytes,
-            settings.limit_bytes,
-            settings.when_full,
-            settings.id3v1,
-            settings.folder_purpose,
-            settings.on_library_change,
-        );
-        let field = |text: &'static str, control: Div| {
+        let cover = settings.cover_px;
+        let full = settings.when_full;
+        let id3v1 = settings.id3v1;
+        let purpose = settings.folder_purpose;
+        fn field(text: &'static str, control: impl IntoElement) -> Div {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
                 .child(label(text))
                 .child(control)
-        };
-        let faded = |control: gpui::Stateful<Div>, enabled: bool| {
-            div().child(control.when(!enabled, |control| control.opacity(theme::DISABLED)))
-        };
+        }
         let formats = controls::pop_up(
             "device-format",
             if open.formats_awaited() {
@@ -792,7 +781,8 @@ impl DevicesPage {
                 }
             }),
         )
-        .debug_selector(|| "device-format".into());
+        .debug_selector(|| "device-format".into())
+        .when(!may_change, |control| control.opacity(theme::DISABLED));
         let mut sizes: Vec<Option<u32>> = vec![None];
         sizes.extend(detail.capabilities.cover_sizes.iter().copied().map(Some));
         if !sizes.contains(&cover) {
@@ -809,9 +799,15 @@ impl DevicesPage {
                     &page.devices,
                     &sizes,
                     Some(cover),
+                    true,
                     |size| words::cover(size, embedded_art),
-                    |s, v| s.cover_px = v,
-                    |p, v| p.cover_px = Patch::from_option(v),
+                    |d, v, cx| {
+                        d.set(
+                            cx,
+                            |s| s.cover_px = v,
+                            |p| p.cover_px = Patch::from_option(v),
+                        )
+                    },
                 )
             },
             cx,
@@ -826,16 +822,16 @@ impl DevicesPage {
                     &page.devices,
                     &[SyncDeviceWhenFull::Ask, SyncDeviceWhenFull::Fill],
                     Some(full),
+                    true,
                     |one| words::when_full(one).to_owned(),
-                    |s, v| s.when_full = v,
-                    |p, v| p.when_full = Some(v),
+                    |d, v, cx| d.set(cx, |s| s.when_full = v, |p| p.when_full = Some(v)),
                 )
             },
             cx,
         );
         let reserve = self.room_choice(
             Typing::Reserve,
-            reserve,
+            settings.reserve_bytes,
             "1%, or 256 MB",
             &[GB / 2, GB, 5 * GB, 10 * GB, 20 * GB],
             may_change,
@@ -844,7 +840,7 @@ impl DevicesPage {
         let limit = (!detail.capabilities.removable).then(|| {
             self.room_choice(
                 Typing::Limit,
-                limit,
+                settings.limit_bytes,
                 "No limit",
                 &[8 * GB, 16 * GB, 32 * GB, 64 * GB, 128 * GB, 256 * GB],
                 may_change,
@@ -852,7 +848,7 @@ impl DevicesPage {
             )
         });
         // A folder that is always here is synced as the library changes.
-        let on_change = on_change.map(|now| {
+        let on_change = settings.on_library_change.map(|now| {
             self.menu_pop_up(
                 "device-on-change",
                 words::on_library_change(now),
@@ -866,9 +862,15 @@ impl DevicesPage {
                             SyncDeviceOnLibraryChange::Sync,
                         ],
                         Some(now),
+                        true,
                         |one| words::on_library_change(one).to_owned(),
-                        |s, v| s.on_library_change = Some(v),
-                        |p, v| p.on_library_change = Some(v),
+                        |d, v, cx| {
+                            d.set(
+                                cx,
+                                |s| s.on_library_change = Some(v),
+                                |p| p.on_library_change = Some(v),
+                            );
+                        },
                     )
                 },
                 cx,
@@ -892,9 +894,15 @@ impl DevicesPage {
                         &page.devices,
                         &options,
                         purpose,
+                        true,
                         |one| words::purpose(one).to_owned(),
-                        |s, v| s.folder_purpose = Some(v),
-                        |p, v| p.folder_purpose = Some(v),
+                        |d, v, cx| {
+                            d.set(
+                                cx,
+                                |s| s.folder_purpose = Some(v),
+                                |p| p.folder_purpose = Some(v),
+                            );
+                        },
                     ));
                     entries
                 },
@@ -902,20 +910,13 @@ impl DevicesPage {
             )
         });
         let id3 = (detail.capabilities.id3v1 && (id3v1 || words::makes_mp3(&format))).then(|| {
-            controls::toggle(
+            self.setting_toggle(
                 "device-id3v1",
                 "ID3v1 tags too, for older players",
                 id3v1,
                 may_change,
-                cx.listener(move |page, _, _, cx| {
-                    page.devices.update(cx, |devices, cx| {
-                        devices.set(
-                            cx,
-                            |settings| settings.id3v1 = !id3v1,
-                            |params| params.id3v1 = Some(!id3v1),
-                        );
-                    });
-                }),
+                move |d, cx| d.set(cx, |s| s.id3v1 = !id3v1, |p| p.id3v1 = Some(!id3v1)),
+                cx,
             )
             .text_size(px(13.))
         });
@@ -943,11 +944,9 @@ impl DevicesPage {
             )
             .child(
                 row()
-                    .children(
-                        made_for.map(|made_for| field("Made for", faded(made_for, may_change))),
-                    )
-                    .child(field("Format", faded(formats, may_change)))
-                    .child(field("Album art", faded(covers, may_change)))
+                    .children(made_for.map(|c| field("Made for", c)))
+                    .child(field("Format", formats))
+                    .child(field("Album art", covers))
                     .children(
                         id3.map(|toggle| div().h(px(30.)).flex().items_center().child(toggle)),
                     ),
@@ -955,18 +954,14 @@ impl DevicesPage {
             .child(
                 row()
                     .child(field("Keep free", reserve))
-                    .children(limit.map(|limit| field("Limit", limit)))
-                    .child(field("When space runs out", faded(fulls, may_change)))
-                    .children(
-                        on_change.map(|control| {
-                            field("When library changes", faded(control, may_change))
-                        }),
-                    ),
+                    .children(limit.map(|c| field("Limit", c)))
+                    .child(field("When space runs out", fulls))
+                    .children(on_change.map(|c| field("When library changes", c))),
             )
     }
 
     /// A pop-up whose menu is built lazily when clicked while `may_change` holds.
-    fn menu_pop_up(
+    pub(super) fn menu_pop_up(
         &self,
         id: &'static str,
         text: impl Into<SharedString>,
@@ -987,6 +982,7 @@ impl DevicesPage {
             }),
         )
         .debug_selector(move || id.into())
+        .when(!may_change, |control| control.opacity(theme::DISABLED))
     }
 
     /// A size that is set from a few, or typed.
@@ -1013,48 +1009,38 @@ impl DevicesPage {
         if !offered.contains(&now) {
             offered.push(now);
         }
-        let (id, apply): (&'static str, SettingApply<Option<u64>>) = if typing == Typing::Reserve {
-            (
-                "device-reserve",
-                (
-                    |s, v| s.reserve_bytes = v,
-                    |p, v| p.reserve_bytes = Patch::from_option(v),
-                ),
-            )
+        let id = if typing == Typing::Reserve {
+            "device-reserve"
         } else {
-            (
-                "device-limit",
-                (
-                    |s, v| s.limit_bytes = v,
-                    |p, v| p.limit_bytes = Patch::from_option(v),
-                ),
-            )
+            "device-limit"
         };
-        div().child(
-            self.menu_pop_up(
-                id,
-                said(now),
-                142.,
-                may_change,
-                move |page, cx| {
-                    let mut entries =
-                        setting_entries(&page.devices, &offered, Some(now), said, apply.0, apply.1);
-                    entries.push(Some(Entry::Separator));
-                    let this = cx.entity().downgrade();
-                    entries.push(choice("Other…", false, move |window, cx| {
-                        let text = now.map_or_else(String::new, |bytes| {
-                            (bytes as f64 / GB as f64).to_string()
-                        });
-                        let _ = this.update(cx, |page, cx| {
-                            page.type_into(typing, text, window, cx);
-                        });
-                    }));
-                    entries
-                },
-                cx,
-            )
-            .when(!may_change, |control| control.opacity(theme::DISABLED)),
-        )
+        div().child(self.menu_pop_up(
+            id,
+            said(now),
+            142.,
+            may_change,
+            move |page, cx| {
+                let mut entries = setting_entries(
+                    &page.devices,
+                    &offered,
+                    Some(now),
+                    true,
+                    said,
+                    move |d, v, cx| d.set_room_bound(typing == Typing::Reserve, v, cx),
+                );
+                entries.push(Some(Entry::Separator));
+                let this = cx.entity().downgrade();
+                entries.push(choice("Other…", false, move |window, cx| {
+                    let text = now
+                        .map_or_else(String::new, |bytes| (bytes as f64 / GB as f64).to_string());
+                    let _ = this.update(cx, |page, cx| {
+                        page.type_into(typing, text, window, cx);
+                    });
+                }));
+                entries
+            },
+            cx,
+        ))
     }
 
     /// Opens the menu of formats, each with what it would come to: at once
@@ -1094,28 +1080,6 @@ impl DevicesPage {
             });
         });
     }
-}
-
-/// Builds checked setting menu entries for `options`.
-fn setting_entries<T: Copy + PartialEq + 'static>(
-    devices: &gpui::Entity<Devices>,
-    options: &[T],
-    current: Option<T>,
-    label: impl Fn(T) -> String,
-    shown: fn(&mut SyncDeviceSettings, T),
-    params: fn(&mut SetSyncDeviceParams, T),
-) -> Vec<Option<Entry>> {
-    options
-        .iter()
-        .map(|&one| {
-            let devices = devices.clone();
-            choice(label(one), current == Some(one), move |_, cx| {
-                devices.update(cx, |devices, cx| {
-                    devices.set(cx, |s| shown(s, one), |p| params(p, one));
-                });
-            })
-        })
-        .collect()
 }
 
 /// How wide a rule's dots are, at its row's end.

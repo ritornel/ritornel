@@ -236,7 +236,7 @@ impl UpNextCard {
         let mut card = Self {
             link,
             player,
-            covers: crate::covers::ImageCache::by_count(MAX_PICTURES).reject_unkept(),
+            covers: crate::covers::ImageCache::prune_over(MAX_PICTURES).reject_unkept(),
             snapshot: None,
             seen: HashSet::new(),
             last_revision: None,
@@ -1186,7 +1186,7 @@ mod tests {
 
     #[test]
     fn pruning_drops_stale_covers_handles_late_completions_and_large_queues() {
-        let mut covers = crate::covers::ImageCache::by_count(MAX_PICTURES).reject_unkept();
+        let mut covers = crate::covers::ImageCache::prune_over(MAX_PICTURES).reject_unkept();
         let kept = Id::from_bytes([1; 16]);
         let late = Id::from_bytes([250; 16]);
         let now = Instant::now();
@@ -1201,17 +1201,17 @@ mod tests {
         covers.set_protected_raw(initial_keep.clone());
         for &id in &initial_keep {
             let g = covers.want(id, 88, now).unwrap_or_else(|| unreachable!());
-            assert!(covers.land_raw(id, 88, g, Ok((make(), 4)), now).notify);
+            assert!(covers.land(id, 88, g, Ok((make(), 4)), now).notify);
         }
         let evicted = covers.set_protected_raw(HashSet::from([kept]));
-        assert_eq!(evicted.len(), 10);
-        assert_eq!(covers.len(), MAX_PICTURES);
+        assert_eq!(evicted.len(), MAX_PICTURES + 9);
+        assert_eq!(covers.len(), 1);
         assert!(covers.contains(kept, 88));
 
         // A late completion for an art ID no longer in the queue is rejected
         // and returned for atlas cleanup instead of repopulating `covers`.
         let g = covers.want(late, 88, now).unwrap_or_else(|| unreachable!());
-        let rejected = covers.land_raw(late, 88, g, Ok((make(), 4)), now).evicted;
+        let rejected = covers.land(late, 88, g, Ok((make(), 4)), now).evicted;
         assert_eq!(rejected.len(), 1);
         assert!(!covers.contains(late, 88));
 
@@ -1224,7 +1224,7 @@ mod tests {
             if let Some(g) = covers.want(id, 88, now) {
                 assert!(
                     covers
-                        .land_raw(id, 88, g, Ok((make(), 4)), now)
+                        .land(id, 88, g, Ok((make(), 4)), now)
                         .evicted
                         .is_empty()
                 );

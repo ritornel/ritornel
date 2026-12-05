@@ -504,6 +504,25 @@ struct PendingDrops {
     images: Vec<Arc<RenderImage>>,
 }
 
+/// Removes and returns images from `images` whose last remaining strong
+/// reference lives in `images`, so they can be dropped from the sprite atlas
+/// without disturbing clones still borrowed elsewhere.
+pub(crate) fn take_unshared(images: &mut Vec<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < images.len() {
+        let unshared = images
+            .get(i)
+            .is_some_and(|image| Arc::strong_count(image) == 1);
+        if unshared {
+            ready.push(images.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    ready
+}
+
 impl PendingDrops {
     fn push(&mut self, image: Arc<RenderImage>) {
         if !self.images.iter().any(|held| Arc::ptr_eq(held, &image)) {
@@ -512,20 +531,7 @@ impl PendingDrops {
     }
 
     fn take_unshared(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut ready = Vec::new();
-        let mut i = 0;
-        while i < self.images.len() {
-            let unshared = self
-                .images
-                .get(i)
-                .is_some_and(|image| Arc::strong_count(image) == 1);
-            if unshared {
-                ready.push(self.images.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        ready
+        take_unshared(&mut self.images)
     }
 }
 
@@ -885,55 +891,69 @@ struct CachedImage {
 }
 
 /// Outcome of landing a completed fetch into [`ImageCache`].
+#[derive(Default)]
 pub(crate) struct Landed {
     pub(crate) evicted: Vec<Arc<RenderImage>>,
     pub(crate) retry_after: Option<Duration>,
     pub(crate) notify: bool,
 }
 
-/// Shared on-demand square-cover cache with in-flight deduplication, backoff or
-/// immediate retry, DPI-variant cleanup, protected-set retention, and count or
-/// byte LRU eviction.
+#[derive(Default)]
+enum Bound {
+    #[default]
+    None,
+    /// Tick-LRU keeping up to `max` entries, never evicting protected arts.
+    LruCount(usize),
+    /// When entries exceed `max`, drops every entry outside `protected` in one pass.
+    PruneUnprotected(usize),
+    /// Frame-LRU keeping decoded bytes within `max`, never evicting protected
+    /// arts or entries drawn within the last `guard` frames.
+    Bytes { max: usize, guard: u64 },
+}
+
+/// Shared on-demand square-cover cache with per-request in-flight tokens,
+/// backoff or immediate retry, DPI-variant cleanup, protected-set retention,
+/// and explicit eviction bounds.
 #[derive(Default)]
 pub(crate) struct ImageCache {
     entries: HashMap<(Id, u32), CachedImage>,
     bytes: usize,
-    in_flight: HashSet<(Id, u32)>,
+    in_flight: HashMap<(Id, u32), u64>,
     missing: HashSet<Id>,
     retries: Retries,
     fetches: FetchBag,
-    generation: u64,
+    next_token: u64,
     clock: u64,
     protected: HashSet<Id>,
     sizes: Vec<u32>,
-    max_entries: Option<usize>,
-    max_bytes: Option<usize>,
-    frame_guard: u64,
+    bound: Bound,
     immediate_retry: bool,
     reject_unkept: bool,
 }
 
 impl ImageCache {
     /// Entry-count bounded tick-LRU cache with backoff retries.
-    pub(crate) fn by_count(max_entries: usize) -> Self {
+    pub(crate) fn lru_count(max_entries: usize) -> Self {
         Self {
-            max_entries: Some(max_entries),
+            bound: Bound::LruCount(max_entries),
+            ..Self::default()
+        }
+    }
+
+    /// Cache that drops all unprotected entries in one pass once count exceeds `max_entries`.
+    pub(crate) fn prune_over(max_entries: usize) -> Self {
+        Self {
+            bound: Bound::PruneUnprotected(max_entries),
             ..Self::default()
         }
     }
 
     /// Byte-budget bounded frame-LRU cache protecting recently drawn frames.
-    pub(crate) fn by_bytes(max_bytes: usize, frame_guard: u64) -> Self {
+    pub(crate) fn by_bytes(max: usize, guard: u64) -> Self {
         Self {
-            max_bytes: Some(max_bytes),
-            frame_guard,
+            bound: Bound::Bytes { max, guard },
             ..Self::default()
         }
-    }
-
-    /// Unbounded cache (for small fixed-size rows such as an album's More row).
-    pub(crate) fn unbounded() -> Self {
-        Self::default()
     }
 
     /// Retries failures immediately on the next request instead of backing off.
@@ -958,7 +978,8 @@ impl ImageCache {
         if self.sizes.as_slice() != sizes {
             self.sizes.clear();
             self.sizes.extend_from_slice(sizes);
-            self.in_flight.retain(|&(_, px)| self.sizes.contains(&px));
+            self.in_flight
+                .retain(|&(_, px), _| self.sizes.contains(&px));
         }
     }
 
@@ -970,7 +991,16 @@ impl ImageCache {
         self.protected.insert(art);
     }
 
-    /// Replaces the protected set and returns any newly eligible evicted images.
+    pub(crate) fn set_protected(&mut self, keep: HashSet<Id>, cx: &mut App) {
+        self.protected = keep;
+        let mut evicted = Vec::new();
+        self.evict_excess(&mut evicted);
+        for old in evicted {
+            drop_unshared(old, None, cx);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_protected_raw(&mut self, keep: HashSet<Id>) -> Vec<Arc<RenderImage>> {
         self.protected = keep;
         let mut evicted = Vec::new();
@@ -978,18 +1008,12 @@ impl ImageCache {
         evicted
     }
 
-    pub(crate) fn set_protected(&mut self, keep: HashSet<Id>, cx: &mut App) {
-        for old in self.set_protected_raw(keep) {
-            drop_unshared(old, None, cx);
-        }
-    }
-
     pub(crate) fn is_protected(&self, art: Id) -> bool {
         self.protected.contains(&art)
     }
 
     pub(crate) fn get(&mut self, art: Id, px: u32) -> Option<Arc<RenderImage>> {
-        if self.frame_guard == 0 {
+        if matches!(self.bound, Bound::LruCount(_)) {
             self.clock = self.clock.wrapping_add(1);
         }
         let entry = self.entries.get_mut(&(art, px))?;
@@ -1031,40 +1055,37 @@ impl ImageCache {
         !self.in_flight.is_empty()
     }
 
-    /// Marks `(art, px)` as in-flight if it should be fetched now, returning the
-    /// current fetch generation for staleness checks on completion.
+    /// Marks `(art, px)` as in-flight if it should be fetched now, returning a
+    /// unique per-request token for completion checks.
     pub(crate) fn want(&mut self, art: Id, px: u32, now: Instant) -> Option<u64> {
         if self.entries.contains_key(&(art, px))
             || self.missing.contains(&art)
             || self.retries.waits(art, now)
-            || !self.in_flight.insert((art, px))
+            || self.in_flight.contains_key(&(art, px))
         {
             return None;
         }
-        Some(self.generation)
+        self.next_token = self.next_token.wrapping_add(1);
+        let token = self.next_token;
+        self.in_flight.insert((art, px), token);
+        Some(token)
     }
 
     /// Applies a fetch outcome, updating cache/retry state and returning any
     /// evicted images for atlas cleanup.
-    pub(crate) fn land_raw(
+    pub(crate) fn land(
         &mut self,
         art: Id,
         px: u32,
-        generation: u64,
+        token: u64,
         result: Result<(Arc<RenderImage>, usize), NoArt>,
         now: Instant,
     ) -> Landed {
-        let mut out = Landed {
-            evicted: Vec::new(),
-            retry_after: None,
-            notify: false,
-        };
-        if generation != self.generation || !self.in_flight.remove(&(art, px)) {
+        let mut out = Landed::default();
+        if self.in_flight.get(&(art, px)).copied() != Some(token) {
             return out;
         }
-        if !self.sizes.is_empty() && !self.sizes.contains(&px) {
-            return out;
-        }
+        self.in_flight.remove(&(art, px));
         match result {
             Ok((image, bytes)) => {
                 self.retries.read(art);
@@ -1072,7 +1093,7 @@ impl ImageCache {
                     out.evicted.push(image);
                     return out;
                 }
-                self.insert_raw(art, px, image, bytes, &mut out.evicted);
+                self.insert(art, px, image, bytes, &mut out.evicted);
                 out.notify = true;
             }
             Err(NoArt::Missing) if !self.immediate_retry => {
@@ -1089,7 +1110,14 @@ impl ImageCache {
         out
     }
 
-    fn insert_raw(
+    fn remove_entry(&mut self, key: (Id, u32), evicted: &mut Vec<Arc<RenderImage>>) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+            evicted.push(old.image);
+        }
+    }
+
+    fn insert(
         &mut self,
         art: Id,
         px: u32,
@@ -1105,13 +1133,10 @@ impl ImageCache {
                 .filter(|&(id, size)| id == art && size != px && !self.sizes.contains(&size))
                 .collect();
             for key in stale {
-                if let Some(old) = self.entries.remove(&key) {
-                    self.bytes = self.bytes.saturating_sub(old.bytes);
-                    evicted.push(old.image);
-                }
+                self.remove_entry(key, evicted);
             }
         }
-        if self.frame_guard == 0 {
+        if matches!(self.bound, Bound::LruCount(_)) {
             self.clock = self.clock.wrapping_add(1);
         }
         let entry = CachedImage {
@@ -1128,32 +1153,47 @@ impl ImageCache {
     }
 
     fn evict_excess(&mut self, evicted: &mut Vec<Arc<RenderImage>>) {
-        while self.max_entries.is_some_and(|max| self.entries.len() > max)
-            || self.max_bytes.is_some_and(|max| self.bytes > max)
-        {
-            let oldest = self
+        if let Bound::PruneUnprotected(max) = self.bound {
+            if self.entries.len() > max {
+                let keys: Vec<(Id, u32)> = self
+                    .entries
+                    .keys()
+                    .copied()
+                    .filter(|(id, _)| !self.protected.contains(id))
+                    .collect();
+                for key in keys {
+                    self.remove_entry(key, evicted);
+                }
+            }
+            return;
+        }
+        let guard = match self.bound {
+            Bound::Bytes { guard, .. } => guard,
+            _ => 0,
+        };
+        while match self.bound {
+            Bound::LruCount(max) => self.entries.len() > max,
+            Bound::Bytes { max, .. } => self.bytes > max,
+            Bound::None | Bound::PruneUnprotected(_) => false,
+        } {
+            let Some(key) = self
                 .entries
                 .iter()
                 .filter(|((id, _), entry)| {
                     !self.protected.contains(id)
-                        && (self.frame_guard == 0
-                            || entry.used.saturating_add(self.frame_guard) < self.clock)
+                        && (guard == 0 || entry.used.saturating_add(guard) < self.clock)
                 })
                 .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| *key);
-            let Some(key) = oldest else {
+                .map(|(key, _)| *key)
+            else {
                 break;
             };
-            if let Some(old) = self.entries.remove(&key) {
-                self.bytes = self.bytes.saturating_sub(old.bytes);
-                evicted.push(old.image);
-            }
+            self.remove_entry(key, evicted);
         }
     }
 
     /// Cancels all in-flight fetches without dropping cached images.
     pub(crate) fn cancel(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
         self.fetches.clear();
         self.in_flight.clear();
     }
@@ -1163,8 +1203,9 @@ impl ImageCache {
         self.retries = Retries::default();
     }
 
-    /// Clears both missing markers and retry backoff timers (new session).
+    /// Cancels prior-session fetches and clears missing/retry state (new session).
     pub(crate) fn reset_session(&mut self) {
+        self.cancel();
         self.missing.clear();
         self.retries = Retries::default();
     }
@@ -1216,7 +1257,7 @@ impl ImageCache {
         cache: fn(&mut T) -> &mut Self,
         on_retry: fn(&mut T, Duration, &mut gpui::Context<T>),
     ) {
-        let Some(generation) = self.want(art, px, Instant::now()) else {
+        let Some(token) = self.want(art, px, Instant::now()) else {
             return;
         };
         let http = Arc::clone(&net.art);
@@ -1229,16 +1270,16 @@ impl ImageCache {
             let result = read.await;
             this.update(cx, |view, cx| {
                 let landed = match result {
-                    Ok(res) => cache(view).land_raw(
+                    Ok(res) => cache(view).land(
                         art,
                         px,
-                        generation,
+                        token,
                         res.map(|(image, _, bytes)| (Arc::new(image), bytes)),
                         Instant::now(),
                     ),
                     Err(_) => {
                         let c = cache(view);
-                        if c.generation == generation {
+                        if c.in_flight.get(&(art, px)).copied() == Some(token) {
                             c.in_flight.remove(&(art, px));
                         }
                         return;
@@ -1286,7 +1327,7 @@ mod image_cache_tests {
 
     #[test]
     fn count_lru_evicts_oldest_unprotected_and_respects_reject_unkept() {
-        let mut cache = ImageCache::by_count(2).reject_unkept();
+        let mut cache = ImageCache::lru_count(2).reject_unkept();
         let (a, b, c, late) = (
             Id::from_bytes([1; 16]),
             Id::from_bytes([2; 16]),
@@ -1296,22 +1337,83 @@ mod image_cache_tests {
         let now = Instant::now();
         cache.set_protected_raw([a, b].into_iter().collect());
         let g = cache.want(a, 60, now).unwrap_or_else(|| unreachable!());
-        assert!(cache.land_raw(a, 60, g, Ok((tiny(), 4)), now).notify);
+        assert!(cache.land(a, 60, g, Ok((tiny(), 4)), now).notify);
         let g = cache.want(b, 60, now).unwrap_or_else(|| unreachable!());
-        assert!(cache.land_raw(b, 60, g, Ok((tiny(), 4)), now).notify);
+        assert!(cache.land(b, 60, g, Ok((tiny(), 4)), now).notify);
         // Touch `a` so `b` is older once both become unprotected.
         assert!(cache.get(a, 60).is_some());
         cache.set_protected_raw([c].into_iter().collect());
         let g_late = cache.want(late, 60, now).unwrap_or_else(|| unreachable!());
         let g_c = cache.want(c, 60, now).unwrap_or_else(|| unreachable!());
-        let landed_c = cache.land_raw(c, 60, g_c, Ok((tiny(), 4)), now);
+        let landed_c = cache.land(c, 60, g_c, Ok((tiny(), 4)), now);
         assert_eq!(landed_c.evicted.len(), 1);
         assert!(cache.contains(a, 60) && cache.contains(c, 60) && !cache.contains(b, 60));
         // Late arrival for an art no longer protected is rejected and returned for cleanup.
-        let landed_late = cache.land_raw(late, 60, g_late, Ok((tiny(), 4)), now);
+        let landed_late = cache.land(late, 60, g_late, Ok((tiny(), 4)), now);
         assert!(!landed_late.notify);
         assert_eq!(landed_late.evicted.len(), 1);
         assert!(!cache.contains(late, 60));
+    }
+
+    #[test]
+    fn dpi_round_trip_obsolete_missing_does_not_discard_current_fetch() {
+        let mut cache = ImageCache::default();
+        let art = Id::from_bytes([7; 16]);
+        let now = Instant::now();
+        cache.set_sizes(&[100]);
+        let first = cache.want(art, 100, now).unwrap_or_else(|| unreachable!());
+        cache.set_sizes(&[200]);
+        cache.set_sizes(&[100]);
+        let second = cache.want(art, 100, now).unwrap_or_else(|| unreachable!());
+        assert_ne!(first, second);
+        // Obsolete first fetch returning Missing must neither claim `second`'s slot
+        // nor mark `art` missing.
+        let stale = cache.land(art, 100, first, Err(NoArt::Missing), now);
+        assert!(!stale.notify);
+        assert!(cache.has_in_flight());
+        // Current fetch lands cleanly and is stored.
+        let current = cache.land(art, 100, second, Ok((tiny(), 4)), now);
+        assert!(current.notify);
+        assert!(cache.contains(art, 100));
+        assert!(!cache.has_in_flight());
+    }
+
+    #[test]
+    fn reset_session_invalidates_prior_session_in_flight_missing() {
+        let mut cache = ImageCache::default();
+        let art = Id::from_bytes([8; 16]);
+        let now = Instant::now();
+        let session_a = cache.want(art, 100, now).unwrap_or_else(|| unreachable!());
+        // Reconnect: cancels Session A's in-flight request so Session B can start immediately.
+        cache.reset_session();
+        let session_b = cache.want(art, 100, now).unwrap_or_else(|| unreachable!());
+        // Session A's late 404 must not poison Session B's negative cache or block B's success.
+        let stale = cache.land(art, 100, session_a, Err(NoArt::Missing), now);
+        assert!(!stale.notify);
+        let landed = cache.land(art, 100, session_b, Ok((tiny(), 4)), now);
+        assert!(landed.notify);
+        assert!(cache.contains(art, 100));
+    }
+
+    #[test]
+    fn prune_over_drops_all_unprotected_entries_in_one_pass() {
+        let mut cache = ImageCache::prune_over(2);
+        let (a, b, c) = (
+            Id::from_bytes([1; 16]),
+            Id::from_bytes([2; 16]),
+            Id::from_bytes([3; 16]),
+        );
+        let now = Instant::now();
+        cache.set_protected_raw([a, b, c].into_iter().collect());
+        for art in [a, b, c] {
+            let t = cache.want(art, 60, now).unwrap_or_else(|| unreachable!());
+            assert!(cache.land(art, 60, t, Ok((tiny(), 4)), now).notify);
+        }
+        assert_eq!(cache.len(), 3);
+        let evicted = cache.set_protected_raw([a].into_iter().collect());
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains(a, 60));
     }
 
     #[test]
@@ -1326,12 +1428,12 @@ mod image_cache_tests {
         cache.set_sizes(&[100]);
         cache.begin_frame();
         let g1 = cache.want(a, 100, now).unwrap_or_else(|| unreachable!());
-        assert!(cache.land_raw(a, 100, g1, Ok((tiny(), 60)), now).notify);
+        assert!(cache.land(a, 100, g1, Ok((tiny(), 60)), now).notify);
         // Scale changes: 100 stays as fallback via get_any until 200 lands, then evicts 100.
         cache.set_sizes(&[200]);
         assert!(cache.get_any(a).is_some());
         let g2 = cache.want(a, 200, now).unwrap_or_else(|| unreachable!());
-        let landed = cache.land_raw(a, 200, g2, Ok((tiny(), 60)), now);
+        let landed = cache.land(a, 200, g2, Ok((tiny(), 60)), now);
         assert_eq!(landed.evicted.len(), 1);
         assert!(!cache.contains(a, 100) && cache.contains(a, 200));
         assert_eq!(cache.bytes(), 60);
@@ -1339,12 +1441,12 @@ mod image_cache_tests {
         cache.begin_frame();
         cache.begin_frame();
         let gb = cache.want(b, 200, now).unwrap_or_else(|| unreachable!());
-        let landed_b = cache.land_raw(b, 200, gb, Ok((tiny(), 60)), now);
+        let landed_b = cache.land(b, 200, gb, Ok((tiny(), 60)), now);
         assert_eq!(landed_b.evicted.len(), 1);
         assert!(!cache.contains(a, 200) && cache.contains(b, 200));
         let gc = cache.want(c, 200, now).unwrap_or_else(|| unreachable!());
         // `b` was drawn on the current frame, so frame_guard protects it from immediate eviction.
-        let landed_c = cache.land_raw(c, 200, gc, Ok((tiny(), 60)), now);
+        let landed_c = cache.land(c, 200, gc, Ok((tiny(), 60)), now);
         assert!(landed_c.evicted.is_empty());
         assert!(cache.contains(b, 200) && cache.contains(c, 200));
     }

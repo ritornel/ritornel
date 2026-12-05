@@ -44,7 +44,7 @@ impl DevicesPage {
         let grouped = !other
             && open
                 .music
-                .read
+                .data
                 .as_ref()
                 .is_some_and(|music| music.total > 0);
         let groups = grouped
@@ -79,7 +79,7 @@ impl DevicesPage {
                 cx,
             )));
         }
-        let Some(music) = &open.music.read else {
+        let Some(music) = &open.music.data else {
             return view;
         };
         if music.rows.is_empty() {

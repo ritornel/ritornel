@@ -66,6 +66,11 @@ const STAYS_AT: f32 = 76.;
 const PART_GAP: f32 = 44.;
 /// Byte budget for shelf covers kept on one artist page.
 const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
+/// Logical cover sizes (points) fetched on an artist page.
+const SMALL_COVER: f32 = 30.;
+const SHELF_COVER: f32 = 140.;
+const FEATURED_COVER: f32 = 220.;
+const COVER_PTS: [f32; 3] = [SMALL_COVER, SHELF_COVER, FEATURED_COVER];
 
 /// What the page asks of the window.
 pub(crate) enum ArtistEvent {
@@ -421,29 +426,32 @@ impl Artist {
         page
     }
 
+    fn drop_images(&mut self, reset_covers: bool, cx: &mut gpui::App) {
+        let drained = if reset_covers {
+            self.covers.reset(None, cx)
+        } else {
+            self.covers.drain(None, cx)
+        };
+        let mut released = false;
+        let images = [
+            self.face.take(),
+            self.melted.take().map(|(_, image, _)| image),
+            self.blur.take().map(|(image, _)| image),
+            self.banner_blur.take().map(|(image, _)| image),
+        ];
+        for image in images.into_iter().flatten() {
+            crate::covers::drop_unshared(image, None, cx);
+            released = true;
+        }
+        if released && !drained {
+            crate::platform::give_back();
+        }
+    }
+
     /// Drops every picture this page owns from the sprite atlas when the page
     /// is released.
     fn release_images(&mut self, cx: &mut gpui::App) {
-        let mut released = self.covers.drain(None, cx);
-        let mut drop_one = |image: Arc<RenderImage>| {
-            released = true;
-            crate::covers::drop_unshared(image, None, cx);
-        };
-        if let Some(image) = self.face.take() {
-            drop_one(image);
-        }
-        if let Some((_, image, _)) = self.melted.take() {
-            drop_one(image);
-        }
-        if let Some((image, _)) = self.blur.take() {
-            drop_one(image);
-        }
-        if let Some((image, _)) = self.banner_blur.take() {
-            drop_one(image);
-        }
-        if released {
-            crate::platform::give_back();
-        }
+        self.drop_images(false, cx);
     }
 
     /// Releases cached pictures when this page sits deep in back history,
@@ -452,8 +460,7 @@ impl Artist {
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.fetches.clear();
         self.in_flight_pictures = Unread::default();
-        self.release_images(cx);
-        self.covers.reset(None, cx);
+        self.drop_images(true, cx);
         self.portrait = None;
         self.melting = false;
         self.pictured_for = None;
@@ -1134,7 +1141,11 @@ impl Artist {
             // Cards far outside the viewport keep no image reference so their
             // covers age out and stay inside the page's cover byte budget.
             Some(art) if fetch => {
-                let read_at = if side > CARD { 220. } else { 140. };
+                let read_at = if side > CARD {
+                    FEATURED_COVER
+                } else {
+                    SHELF_COVER
+                };
                 let px = (read_at * scale).ceil() as u32;
                 self.want(art, px, cx)
             }
@@ -1371,7 +1382,7 @@ impl Artist {
             let tile = &played.tile;
             let title = tile.title.clone().unwrap_or_else(|| "Untitled".to_owned());
             let picture = match tile.art_id {
-                Some(art) => self.want(art, (30. * scale).ceil() as u32, cx),
+                Some(art) => self.want(art, (SMALL_COVER * scale).ceil() as u32, cx),
                 None => Some(theme::soft_cached(
                     &format!(
                         "{title}{}",
@@ -1379,7 +1390,7 @@ impl Artist {
                             .as_ref()
                             .map_or("", |credit| credit.text.as_str())
                     ),
-                    (30. * scale).ceil() as u32,
+                    (SMALL_COVER * scale).ceil() as u32,
                 )),
             };
             let row = Arc::new(TileRow::of_album(tile.clone()));
@@ -1471,11 +1482,8 @@ impl Render for Artist {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.covers.begin_frame();
         let pixels = window.scale_factor();
-        self.covers.set_sizes(&[
-            (30. * pixels).ceil() as u32,
-            (140. * pixels).ceil() as u32,
-            (220. * pixels).ceil() as u32,
-        ]);
+        let sizes = COVER_PTS.map(|pt| (pt * pixels).ceil() as u32);
+        self.covers.set_sizes(&sizes);
         crate::waits::frame("artist");
         self.pictures(window, cx);
         self.menued = crate::menu::marked(window, cx);
@@ -2133,7 +2141,7 @@ mod tests {
                 };
                 let landed = page
                     .covers
-                    .land_raw(art, 280, generation, Ok((make(), chunk)), now);
+                    .land(art, 280, generation, Ok((make(), chunk)), now);
                 for old in landed.evicted {
                     crate::covers::drop_unshared(old, None, cx);
                 }

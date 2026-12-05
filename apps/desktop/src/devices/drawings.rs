@@ -434,7 +434,7 @@ pub(crate) fn groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)>
         .collect()
 }
 
-pub(crate) use crate::layout::Step;
+use crate::layout::Step;
 
 /// The drawing beside `from` in the picker, where each group stands in
 /// rows of `across` under its heading: left and right go through them all

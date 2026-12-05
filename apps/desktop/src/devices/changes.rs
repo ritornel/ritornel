@@ -17,9 +17,8 @@ use ritornel_ui::InteractiveExt as _;
 
 use super::model::{Devices, Open, Rows, Shown, Whose};
 use super::rows::{self, Row};
-use super::{DevicesPage, choice, label, words};
+use super::{DevicesPage, label, words};
 use crate::button::{Button, Role};
-use crate::controls;
 use crate::marks::said;
 use crate::settings::words::{Clock, when};
 use crate::theme::{self, Status};
@@ -228,7 +227,7 @@ impl DevicesPage {
                 })
                 .child(div().text_color(theme::dim()).child(words::size(bytes)))
         });
-        let rows = open.rows.read.as_ref();
+        let rows = open.rows.data.as_ref();
         let none = rows.is_none_or(|rows| rows.rows.is_empty());
         if !none || chips.is_some() || skip.is_some() {
             // One kind of change is counted, with nothing to choose between.
@@ -283,7 +282,7 @@ impl DevicesPage {
     /// One choice for every conflict.
     fn for_all(&self, model: &Devices, rows: &Rows, cx: &Context<Self>) -> Div {
         let may = model.may_change() && model.doing().is_none();
-        let plan = matches!(rows.meta, Whose::Plan(_));
+        let plan = matches!(rows.whose(), Whose::Plan(_));
         let one = |id: &'static str, text: &'static str, made: SyncDeviceChoice| {
             Button::new(id, text, Role::Secondary)
                 .compact()
@@ -322,7 +321,7 @@ impl DevicesPage {
         clock: &Clock,
         cx: &Context<Self>,
     ) -> Div {
-        let run = matches!(rows.meta, Whose::Run(_));
+        let run = matches!(rows.whose(), Whose::Run(_));
         let may_choose =
             model.may_change() && model.doing().is_none() && !run && open.running().is_none();
         let mut list = div().flex().flex_col();
@@ -411,23 +410,23 @@ impl DevicesPage {
         on_pick: fn(&mut Devices, SyncDeviceGroupBy, &mut Context<Devices>),
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
-        controls::pop_up(
+        self.menu_pop_up(
             id,
             words::group_by(by),
             116.,
-            cx.listener(move |page, event: &ClickEvent, window, cx| {
-                let entries = GROUPS
-                    .map(|one| {
-                        let devices = page.devices.clone();
-                        choice(words::group_by(one), one == by, move |_, cx| {
-                            devices.update(cx, |devices, cx| on_pick(devices, one, cx));
-                        })
-                    })
-                    .into();
-                crate::menu::popup(id.to_owned(), entries, event.position(), window, cx);
-            }),
+            true,
+            move |page, _| {
+                super::setting_entries(
+                    &page.devices,
+                    &GROUPS,
+                    Some(by),
+                    true,
+                    |one| words::group_by(one).to_owned(),
+                    on_pick,
+                )
+            },
+            cx,
         )
-        .debug_selector(move || id.into())
     }
 
     /// A track's row. Within an open group, `within` says whether the
@@ -506,14 +505,40 @@ impl DevicesPage {
     }
 }
 
+/// The wire name of an action error code, to detect details that merely repeat
+/// the code without allocating per draw.
+fn error_code_id(code: SyncDeviceActionErrorCode) -> &'static str {
+    use SyncDeviceActionErrorCode as Code;
+    match code {
+        Code::Undecided => "undecided",
+        Code::Blocked => "blocked",
+        Code::SkipRetags => "skip_retags",
+        Code::NoSpace => "no_space",
+        Code::PathTaken => "path_taken",
+        Code::ChangedOnDevice => "changed_on_device",
+        Code::MasterGone => "master_gone",
+        Code::MasterUnavailable => "master_unavailable",
+        Code::NoEncoder => "no_encoder",
+        Code::CoverUnavailable => "cover_unavailable",
+        Code::PrepareFailed => "prepare_failed",
+        Code::ReadFailed => "read_failed",
+        Code::WriteFailed => "write_failed",
+        Code::DigestMismatch => "digest_mismatch",
+        Code::Stopped => "stopped",
+        Code::CutOff => "cut_off",
+        Code::NotAuthorised => "not_authorised",
+        Code::NoTrack => "no_track",
+        Code::EpochEnded => "epoch_ended",
+    }
+}
+
 /// What the server said of why an action was not done, where that says more
 /// than its code does. Of a file that changed on the device it is the file's
 /// signature, which says nothing to a person.
 pub(super) fn error_detail(error: &SyncDeviceActionError) -> Option<&str> {
     let detail = error.detail.trim();
-    let code = serde_json::to_string(&error.code).unwrap_or_default();
     let said = !detail.is_empty()
-        && detail != code.trim_matches('"')
+        && detail != error_code_id(error.code)
         && error.code != SyncDeviceActionErrorCode::ChangedOnDevice;
     said.then_some(detail)
 }

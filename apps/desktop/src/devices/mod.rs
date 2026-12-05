@@ -35,10 +35,9 @@ use gpui::{
     Subscription, Task, Window, canvas, deferred, div, px, relative,
 };
 use ritornel_contract::{
-    Id, Patch, SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState,
-    SyncDeviceActivity, SyncDeviceAttentionCode, SyncDeviceDetail, SyncDeviceKind,
-    SyncDeviceOnConnect, SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole,
-    SyncDeviceSettings, SyncDeviceSetup, SyncDeviceUnit,
+    Id, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState, SyncDeviceActivity,
+    SyncDeviceAttentionCode, SyncDeviceDetail, SyncDeviceKind, SyncDeviceOnConnect,
+    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceSetup, SyncDeviceUnit,
 };
 use ritornel_ui::{InteractiveExt as _, step_focus};
 
@@ -49,6 +48,8 @@ use crate::blank::Blank;
 use crate::button::{Button, Role, icon_button};
 use crate::icons::icon;
 use crate::input::{Field, FieldEvent};
+use crate::layout::Step;
+use crate::link::LinkEvent;
 use crate::marks::{Mark, SAID, said};
 use crate::menu::{Entry, item};
 use crate::settings::words::Clock;
@@ -130,6 +131,7 @@ pub(crate) struct DevicesPage {
     safe: Option<(i64, Task<()>)>,
     _devices: Subscription,
     _field: Subscription,
+    _link: Subscription,
 }
 
 impl DevicesPage {
@@ -145,6 +147,21 @@ impl DevicesPage {
             },
         );
         let heard = cx.observe(&devices, |_, _, cx| cx.notify());
+        let link = devices.read(cx).link().clone();
+        let session = cx.subscribe(
+            &link,
+            |page: &mut Self, _, event: &LinkEvent, cx| match event {
+                LinkEvent::Connected(_) => {
+                    page.thumbs.reset_session();
+                    cx.notify();
+                }
+                LinkEvent::Restated(_) => {
+                    page.thumbs.reset_retries();
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         devices.update(cx, |devices, cx| devices.watch(true, cx));
         cx.on_release(|page, cx| page.thumbs.drain(cx)).detach();
         Self {
@@ -169,6 +186,7 @@ impl DevicesPage {
             safe: None,
             _devices: heard,
             _field: typed,
+            _link: session,
         }
     }
 
@@ -287,19 +305,7 @@ impl DevicesPage {
                     return;
                 };
                 self.devices.update(cx, |devices, cx| {
-                    if typing == Typing::Reserve {
-                        devices.set(
-                            cx,
-                            |s| s.reserve_bytes = Some(bytes),
-                            |p| p.reserve_bytes = Patch::Set(bytes),
-                        );
-                    } else {
-                        devices.set(
-                            cx,
-                            |s| s.limit_bytes = Some(bytes),
-                            |p| p.limit_bytes = Patch::Set(bytes),
-                        );
-                    }
+                    devices.set_room_bound(typing == Typing::Reserve, Some(bytes), cx);
                 });
             }
             Typing::Find(_) => return self.add_first_found(cx),
@@ -432,33 +438,42 @@ impl DevicesPage {
         let settings = devices.settings();
         // What a player does as it is plugged in. A folder that is always
         // here has no such moment.
-        let connected = settings.and_then(|s| s.on_connect).map(|now| {
-            setting_sub(
+        let connected = settings.and_then(|s| s.on_connect).map(|now| Entry::Sub {
+            text: "When Connected".to_owned(),
+            items: setting_entries(
                 &self.devices,
-                (id, change),
-                "When Connected",
                 &[
                     SyncDeviceOnConnect::Nothing,
                     SyncDeviceOnConnect::Ask,
                     SyncDeviceOnConnect::Sync,
                 ],
-                now,
-                words::on_connect,
-                (|s, v| s.on_connect = Some(v), |p, v| p.on_connect = Some(v)),
-            )
+                Some(now),
+                change,
+                |one| words::on_connect(one).to_owned(),
+                move |d, v, cx| {
+                    d.set_on(
+                        id,
+                        cx,
+                        |s| s.on_connect = Some(v),
+                        |p| p.on_connect = Some(v),
+                    );
+                },
+            ),
         });
         // The clock a player writes its play log in: rarely changed, tucked
         // into the device menu so History stays focused on plays.
-        let log_clock = settings.and_then(|s| s.log_clock).map(|now| {
-            setting_sub(
+        let log_clock = settings.and_then(|s| s.log_clock).map(|now| Entry::Sub {
+            text: "Play Log Clock".to_owned(),
+            items: setting_entries(
                 &self.devices,
-                (id, change),
-                "Play Log Clock",
                 &history::LOG_CLOCKS,
-                now,
-                words::log_clock,
-                (|s, v| s.log_clock = Some(v), |p, v| p.log_clock = Some(v)),
-            )
+                Some(now),
+                change,
+                |one| words::log_clock(one).to_owned(),
+                move |d, v, cx| {
+                    d.set_on(id, cx, |s| s.log_clock = Some(v), |p| p.log_clock = Some(v));
+                },
+            ),
         });
         let mut entries = vec![
             act("Rename", change, |page, window, cx| page.rename(window, cx)),
@@ -545,17 +560,10 @@ impl DevicesPage {
         let may_add = self.devices.read(cx).may_add();
         column.when(may_add, |column| {
             column.child(div().mt(px(8.)).pl(px(6.)).child(
-                icon_button("add-device", "plus", "Add device").on_click(cx.listener(
-                    |page, event: &ClickEvent, window, cx| {
-                        let entries = page.add_entries(cx);
-                        crate::menu::popup(
-                            "add-device".to_owned(),
-                            entries,
-                            event.position(),
-                            window,
-                            cx,
-                        );
-                    },
+                icon_button("add-device", "plus", "Add device").on_click(self.popup_click(
+                    "add-device",
+                    |page, cx| page.add_entries(cx),
+                    cx,
                 )),
             ))
         })
@@ -706,28 +714,17 @@ impl DevicesPage {
         .disabled(!main.enabled || !may_change)
         .on_click(cx.listener(|page, _, _, cx| {
             page.top = 0.;
-            page.devices.update(cx, |devices, cx| devices.press(cx));
+            page.devices.update(cx, Devices::press);
         }));
         let eject = eject.map(|may| {
             Button::new("device-eject", "Eject", Role::Secondary)
                 .busy(doing == Some(Doing::Ejecting))
                 .disabled(!may || !may_change)
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.devices.update(cx, |devices, cx| devices.eject(cx));
-                }))
+                .on_click(cx.listener(|page, _, _, cx| page.devices.update(cx, Devices::eject)))
         });
         let more = icon_button("device-more", "dots", "Device actions")
             .size(36.)
-            .on_click(cx.listener(|page, event: &ClickEvent, window, cx| {
-                let entries = page.device_entries(cx);
-                crate::menu::popup(
-                    "device-more".to_owned(),
-                    entries,
-                    event.position(),
-                    window,
-                    cx,
-                );
-            }));
+            .on_click(self.popup_click("device-more", |page, cx| page.device_entries(cx), cx));
         let asked = self.asked(open, detail, clock, cx);
         let card = match self
             .card
@@ -1012,10 +1009,10 @@ impl DevicesPage {
             return false;
         };
         let step = match keystroke.key.as_str() {
-            "left" => drawings::Step::Left,
-            "right" => drawings::Step::Right,
-            "up" => drawings::Step::Up,
-            "down" => drawings::Step::Down,
+            "left" => Step::Left,
+            "right" => Step::Right,
+            "up" => Step::Up,
+            "down" => Step::Down,
             "enter" | "space" => {
                 // Until the keys have moved, the one it has: nothing to send.
                 match self.marked.filter(|marked| *marked != now) {
@@ -1212,13 +1209,16 @@ impl DevicesPage {
                 && detail.device.kind == SyncDeviceKind::Folder
                 && may_add)
                 .then(|| self.choose_again("find-folder", cx));
-            asked.push(asked_item(
-                "connection-problem".to_owned(),
-                Status::Need,
-                what.to_owned(),
-                then.to_owned(),
-                find.into_iter().collect(),
-            ));
+            asked.push(
+                Asked {
+                    name: "connection-problem".to_owned(),
+                    status: Status::Need,
+                    what: what.to_owned(),
+                    then: then.to_owned(),
+                    actions: find.into_iter().collect(),
+                }
+                .draw(),
+            );
         }
         for one in &detail.device.attention.reasons {
             // Said above, as a problem of the connection.
@@ -1245,25 +1245,40 @@ impl DevicesPage {
                     self.way_out(one.reason, open, cx).into_iter().collect(),
                 ),
             };
-            asked.push(asked_item(name, status, what, then, actions));
+            asked.push(
+                Asked {
+                    name,
+                    status,
+                    what,
+                    then,
+                    actions,
+                }
+                .draw(),
+            );
         }
         for (name, status, what, then) in history::warnings(detail, devices.settings(), clock) {
-            asked.push(asked_item(
-                format!("attention-{name}"),
-                status,
-                what,
-                then,
-                Vec::new(),
-            ));
+            asked.push(
+                Asked {
+                    name: format!("attention-{name}"),
+                    status,
+                    what,
+                    then,
+                    actions: Vec::new(),
+                }
+                .draw(),
+            );
         }
         for (at, note) in changes::notes(detail).into_iter().enumerate() {
-            asked.push(asked_item(
-                format!("note-{at}"),
-                Status::Quiet,
-                String::new(),
-                note,
-                Vec::new(),
-            ));
+            asked.push(
+                Asked {
+                    name: format!("note-{at}"),
+                    status: Status::Quiet,
+                    what: String::new(),
+                    then: note,
+                    actions: Vec::new(),
+                }
+                .draw(),
+            );
         }
         asked
     }
@@ -1284,6 +1299,41 @@ impl DevicesPage {
         )
     }
 
+    /// Click handler that lazily builds and opens a popup menu at the click point.
+    pub(super) fn popup_click(
+        &self,
+        id: impl Into<String>,
+        build: impl Fn(&mut Self, &mut Context<Self>) -> Vec<Option<Entry>> + 'static,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let id = id.into();
+        cx.listener(move |page, event: &ClickEvent, window, cx| {
+            let entries = build(page, cx);
+            crate::menu::popup(id.clone(), entries, event.position(), window, cx);
+        })
+    }
+
+    /// A checkbox toggle that updates a boolean device setting.
+    pub(super) fn setting_toggle(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        on: bool,
+        enabled: bool,
+        apply: impl Fn(&mut Devices, &mut Context<Devices>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        crate::controls::toggle(
+            id,
+            text,
+            on,
+            enabled,
+            cx.listener(move |page, _, _, cx| {
+                page.devices.update(cx, |devices, cx| apply(devices, cx));
+            }),
+        )
+    }
+
     /// A quiet "Show N more" button below a paged list.
     pub(super) fn more_button(
         &self,
@@ -1293,13 +1343,19 @@ impl DevicesPage {
         load: fn(&mut Devices, &mut Context<Devices>),
         cx: &Context<Self>,
     ) -> Div {
+        let text = format!(
+            "Show {} more",
+            crate::words::plural(left.min(model::PAGE), one)
+        );
         div()
             .pt(px(8.))
             .flex()
             .child(
-                more(id, left, one).on_click(cx.listener(move |page, _, _, cx| {
-                    page.devices.update(cx, load);
-                })),
+                Button::new(id, text, Role::Quiet)
+                    .compact()
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.devices.update(cx, load);
+                    })),
             )
     }
 
@@ -1363,49 +1419,30 @@ impl DevicesPage {
         use SyncDeviceAttentionCode as Code;
         // Several reasons may have one at once.
         let id = SharedString::from(format!("way-out-{}", words::attention_id(reason)));
-        let list = |label: &'static str, shown: Shown, cx: &Context<Self>| {
-            Button::new(id.clone(), label, Role::Secondary)
-                .compact()
-                .on_click(cx.listener(move |page, _, _, cx| {
-                    page.close_card();
-                    page.top = 0.;
-                    page.devices
-                        .update(cx, |devices, cx| devices.filter(shown, cx));
-                }))
+        let btn = |label: &'static str| Button::new(id.clone(), label, Role::Secondary).compact();
+        let list = |label, shown| {
+            Some(btn(label).on_click(cx.listener(move |page, _, _, cx| {
+                page.close_card();
+                page.top = 0.;
+                page.devices
+                    .update(cx, |devices, cx| devices.filter(shown, cx));
+            })))
         };
-        let show = |label: &'static str, view: View, cx: &Context<Self>| {
-            Button::new(id.clone(), label, Role::Secondary)
-                .compact()
-                .on_click(cx.listener(move |page, _, _, cx| page.show(view, cx)))
+        let show = |label, view| {
+            (open.view() != view).then(|| {
+                btn(label).on_click(cx.listener(move |page, _, _, cx| page.show(view, cx)))
+            })
         };
         match reason {
-            Code::Conflict => Some(list(
-                "Review",
-                Shown::Kind(SyncDeviceActionKind::Conflict),
-                cx,
-            )),
-            Code::PathsBlocked => Some(list(
-                "Show blocked",
-                Shown::Kind(SyncDeviceActionKind::Blocked),
-                cx,
-            )),
+            Code::Conflict => list("Review", Shown::Kind(SyncDeviceActionKind::Conflict)),
+            Code::PathsBlocked => list("Show blocked", Shown::Kind(SyncDeviceActionKind::Blocked)),
             Code::SyncFailedInPart | Code::SyncFailed | Code::SyncCutOff => {
                 open.left.filter(|left| left.failed > 0)?;
-                Some(list(
-                    "Show failed",
-                    Shown::State(SyncDeviceActionState::Failed),
-                    cx,
-                ))
+                list("Show failed", Shown::State(SyncDeviceActionState::Failed))
             }
-            Code::ManyChanges | Code::AskToSync if open.view() != View::Changes => {
-                Some(show("Show changes", View::Changes, cx))
-            }
-            Code::BadRule if open.view() != View::Rules => {
-                Some(show("Show rules", View::Rules, cx))
-            }
-            Code::LogTooLong if open.view() != View::History => {
-                Some(show("Show history", View::History, cx))
-            }
+            Code::ManyChanges | Code::AskToSync => show("Show changes", View::Changes),
+            Code::BadRule => show("Show rules", View::Rules),
+            Code::LogTooLong => show("Show history", View::History),
             Code::RootUnbound if self.devices.read(cx).may_add() => Some(self.choose_again(id, cx)),
             _ => None,
         }
@@ -1675,47 +1712,52 @@ fn bounds_of(kept: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
 
 /// One thing a device's state asks for or says, in its card: what it is,
 /// since when and what to do about it, and the buttons that do it.
-fn asked_item(
+struct Asked {
     name: String,
     status: Status,
     what: String,
     then: String,
     actions: Vec<Button>,
-) -> Div {
-    let mark = match status {
-        Status::Quiet => theme::faint(),
-        status => status.text(),
-    };
-    div()
-        .debug_selector(move || name.clone())
-        .flex()
-        .gap(px(8.))
-        .child(
-            // In the middle of the first line.
-            div()
-                .flex_none()
-                .mt(px((19. - SAID) / 2.))
-                .child(Mark::here(status).draw_in(SAID, mark)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .when(!what.is_empty(), |words| {
-                    words.child(div().font_weight(FontWeight(600.)).child(what))
-                })
-                .child(div().text_color(theme::dim()).child(then))
-                .when(!actions.is_empty(), |words| {
-                    words.child(
-                        div()
-                            .mt(px(10.))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .children(actions),
-                    )
-                }),
-        )
+}
+
+impl Asked {
+    fn draw(self) -> Div {
+        let name = self.name;
+        let mark = match self.status {
+            Status::Quiet => theme::faint(),
+            status => status.text(),
+        };
+        div()
+            .debug_selector(move || name.clone())
+            .flex()
+            .gap(px(8.))
+            .child(
+                // In the middle of the first line.
+                div()
+                    .flex_none()
+                    .mt(px((19. - SAID) / 2.))
+                    .child(Mark::here(self.status).draw_in(SAID, mark)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(!self.what.is_empty(), |words| {
+                        words.child(div().font_weight(FontWeight(600.)).child(self.what))
+                    })
+                    .child(div().text_color(theme::dim()).child(self.then))
+                    .when(!self.actions.is_empty(), |words| {
+                        words.child(
+                            div()
+                                .mt(px(10.))
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .children(self.actions),
+                        )
+                    }),
+            )
+    }
 }
 
 /// What is known of a device, each fact beside what it is a fact of.
@@ -1880,27 +1922,11 @@ impl Render for DevicesPage {
                         .px(px(rows::REACH))
                         .flex()
                         .flex_col()
-                        .child(
-                            canvas(
-                                move |bounds, _, _| from.set(f32::from(bounds.origin.y)),
-                                |_, (), _, _| {},
-                            )
-                            .h(px(0.))
-                            .w_full(),
-                        )
+                        .child(measure_y(move |y| from.set(y)))
                         .child(div().h(px(BODY_TOP)).flex_none())
                         .child(body)
                         .child(div().h(px(48.)).flex_none())
-                        .child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    height.set(f32::from(bounds.origin.y) - start.get());
-                                },
-                                |_, (), _, _| {},
-                            )
-                            .h(px(0.))
-                            .w_full(),
-                        ),
+                        .child(measure_y(move |y| height.set(y - start.get()))),
                 )
         });
         let page = ritornel_ui::tab_group(
@@ -2067,17 +2093,14 @@ fn heading(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// A quiet line with a button for more of the same list.
-fn more(id: &'static str, left: u64, one: &str) -> Button {
-    Button::new(
-        id,
-        format!(
-            "Show {} more",
-            crate::words::plural(left.min(model::PAGE), one)
-        ),
-        Role::Quiet,
+/// Zero-height marker element reporting its Y origin during prepaint.
+fn measure_y(report: impl Fn(f32) + 'static) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| report(f32::from(bounds.origin.y)),
+        |_, (), _, _| {},
     )
-    .compact()
+    .h(px(0.))
+    .w_full()
 }
 
 /// A chevron that points at what it opens.
@@ -2085,42 +2108,27 @@ fn chevron(open: bool) -> gpui::Svg {
     icon(if open { "down" } else { "right" }, 12., theme::dim())
 }
 
-/// Optimistic UI update and RPC parameter patch for one device setting value.
-pub(super) type SettingApply<T> = (
-    fn(&mut SyncDeviceSettings, T),
-    fn(&mut SetSyncDeviceParams, T),
-);
-
-/// Builds a submenu of exclusive device-setting choices for `target = (id, enabled)`.
-fn setting_sub<T: Copy + PartialEq + 'static>(
+/// Builds checked setting menu entries for `options`.
+pub(super) fn setting_entries<T: Copy + PartialEq + 'static>(
     devices: &Entity<Devices>,
-    target: (Id, bool),
-    title: &'static str,
     options: &[T],
-    now: T,
-    label: fn(T) -> &'static str,
-    apply: SettingApply<T>,
-) -> Entry {
-    let (id, enabled) = target;
-    let (shown, params) = apply;
-    let items = options
+    current: Option<T>,
+    enabled: bool,
+    label: impl Fn(T) -> String,
+    apply: impl Fn(&mut Devices, T, &mut Context<Devices>) + Copy + 'static,
+) -> Vec<Option<Entry>> {
+    options
         .iter()
         .map(|&one| {
             let devices = devices.clone();
             Some(Entry::Action {
-                text: label(one).to_owned(),
+                text: label(one),
                 enabled,
-                checked: one == now,
+                checked: current == Some(one),
                 run: Box::new(move |_, cx| {
-                    devices.update(cx, |devices, cx| {
-                        devices.set_on(id, cx, |s| shown(s, one), |p| params(p, one));
-                    });
+                    devices.update(cx, |devices, cx| apply(devices, one, cx));
                 }),
             })
         })
-        .collect();
-    Entry::Sub {
-        text: title.to_owned(),
-        items,
-    }
+        .collect()
 }

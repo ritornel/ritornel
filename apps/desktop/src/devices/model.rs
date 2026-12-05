@@ -126,15 +126,32 @@ pub(crate) struct GroupData<R, T, M = ()> {
     pub(crate) groups: BTreeMap<String, Group<T>>,
 }
 
+impl<R, T, M> GroupData<R, T, M> {
+    fn empty(meta: M) -> Self {
+        Self {
+            meta,
+            total: 0,
+            rows: Vec::new(),
+            groups: BTreeMap::new(),
+        }
+    }
+}
+
 /// The actions listed, as last read.
 pub(crate) type Rows = GroupData<SyncDeviceRow, SyncDeviceTrackRow, Whose>;
+
+impl Rows {
+    pub(crate) fn whose(&self) -> Whose {
+        self.meta
+    }
+}
 
 /// The music on a device, as last read.
 pub(crate) type Music = GroupData<SyncDeviceMusicRow, SyncDeviceMusicTrackRow>;
 
 /// A grouped list read a page at a time, with expandable groups.
 pub(crate) struct Grouped<R, T, M = ()> {
-    pub(crate) read: Option<GroupData<R, T, M>>,
+    pub(crate) data: Option<GroupData<R, T, M>>,
     pub(crate) problem: Option<Problem>,
     reading: Reading,
     pub(crate) by: SyncDeviceGroupBy,
@@ -145,7 +162,7 @@ pub(crate) struct Grouped<R, T, M = ()> {
 impl<R, T, M> Default for Grouped<R, T, M> {
     fn default() -> Self {
         Self {
-            read: None,
+            data: None,
             problem: None,
             reading: Reading::default(),
             by: SyncDeviceGroupBy::Album,
@@ -156,12 +173,20 @@ impl<R, T, M> Default for Grouped<R, T, M> {
 }
 
 impl<R, T, M> Grouped<R, T, M> {
-    fn reset(&mut self) {
-        self.read = None;
-        self.problem = None;
-        self.reading = Reading::default();
+    fn clear_list(&mut self) {
+        self.data = None;
         self.want = PAGE;
         self.expanded.clear();
+    }
+
+    fn reset(&mut self) {
+        self.clear_list();
+        self.problem = None;
+        self.reading = Reading::default();
+    }
+
+    fn needs_read(&self) -> bool {
+        self.data.is_none() && self.problem.is_none() && self.reading.under_way.is_none()
     }
 
     fn toggle(&mut self, group: &str) -> bool {
@@ -180,7 +205,7 @@ impl<R, T, M> Grouped<R, T, M> {
                 .iter()
                 .any(|row| group_id(row) == Some(group.as_str()))
         });
-        self.read = Some(data);
+        self.data = Some(data);
         self.problem = None;
     }
 }
@@ -228,6 +253,12 @@ impl<T> Default for Pages<T> {
             want: PAGE,
             reading: Reading::default(),
         }
+    }
+}
+
+impl<T> Pages<T> {
+    fn needs_read(&self) -> bool {
+        self.read.is_none() && self.problem.is_none() && self.reading.under_way.is_none()
     }
 }
 
@@ -883,6 +914,12 @@ impl Devices {
         self.net.clone().filter(|net| net.devices)
     }
 
+    fn open_net(&mut self) -> Option<(Arc<Net>, &mut Open)> {
+        let net = self.device_net()?;
+        let open = self.open.as_mut()?;
+        Some((net, open))
+    }
+
     pub(crate) fn open_id(&self) -> Option<Id> {
         self.open.as_ref().map(|open| open.id)
     }
@@ -1180,16 +1217,21 @@ impl Devices {
         if plays {
             self.read_plays_if_seen(cx);
         }
-        if plan
-            && self
-                .open
-                .as_ref()
-                .is_some_and(|open| open.unmanaged.is_some())
-        {
-            self.read_unmanaged(cx);
+        if plan {
+            self.read_unmanaged_if_seen(cx);
         }
         if !progress {
             self.read_detail(cx);
+        }
+    }
+
+    fn read_unmanaged_if_seen(&mut self, cx: &mut Context<Self>) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.unmanaged.is_some())
+        {
+            self.read_unmanaged(cx);
         }
     }
 
@@ -1211,13 +1253,7 @@ impl Devices {
         }
         self.read_music_if_seen(cx);
         self.read_plays_if_seen(cx);
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.unmanaged.is_some())
-        {
-            self.read_unmanaged(cx);
-        }
+        self.read_unmanaged_if_seen(cx);
     }
 
     /// The page shown, or put behind another.
@@ -1303,7 +1339,7 @@ impl Devices {
         for device in &list {
             note_written(&mut self.written, device);
         }
-        let chosen = self.open.as_ref().map(|open| open.id);
+        let chosen = self.open_id();
         let kept = chosen.filter(|id| list.iter().any(|device| device.device_id == *id));
         let first = in_order(&list).first().map(|device| device.device_id);
         self.list = Some(list);
@@ -1317,7 +1353,7 @@ impl Devices {
 
     /// Opens a device's page.
     pub(crate) fn choose(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.open.as_ref().is_some_and(|open| open.id == id) {
+        if self.open_id() == Some(id) {
             return;
         }
         self.open = Some(Open::new(id));
@@ -1331,10 +1367,7 @@ impl Devices {
     // ----------------------------------------------------------- a device
 
     pub(crate) fn read_detail(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.device_net() else {
-            return;
-        };
-        let Some(open) = &mut self.open else {
+        let Some((net, open)) = self.open_net() else {
             return;
         };
         if !open.reading.begins() {
@@ -1432,9 +1465,7 @@ impl Devices {
             let gone = left.is_none_or(|left| left.counted && left.of(state) == 0);
             if gone {
                 open.shown = Shown::All;
-                open.rows.read = None;
-                open.rows.expanded.clear();
-                open.rows.want = PAGE;
+                open.rows.clear_list();
             }
         }
         if open.detail.as_ref().is_some_and(|prev| {
@@ -1451,12 +1482,12 @@ impl Devices {
         open.settle();
         let whose = open.whose();
         let stale = open.rows.problem.is_some()
-            || match &open.rows.read {
-                Some(rows) => whose.is_some_and(|whose| whose != rows.meta),
+            || match &open.rows.data {
+                Some(rows) => whose.is_some_and(|whose| whose != rows.whose()),
                 None => true,
             };
         if whose.is_none() {
-            open.rows.read = None;
+            open.rows.data = None;
         }
         if stale {
             self.read_rows(cx);
@@ -1484,9 +1515,7 @@ impl Devices {
         };
         match open.view() {
             View::OnDevice => {
-                let music = open.music.read.is_none()
-                    && open.music.problem.is_none()
-                    && open.music.reading.under_way.is_none();
+                let music = open.music.needs_read();
                 // How many files are not Ritornel's is said beside the
                 // music, so they are read with it.
                 let files = open.unmanaged.is_none();
@@ -1500,13 +1529,7 @@ impl Devices {
                     self.read_unmanaged(cx);
                 }
             }
-            View::History
-                if open.plays.read.is_none()
-                    && open.plays.problem.is_none()
-                    && open.plays.reading.under_way.is_none() =>
-            {
-                self.read_plays(cx);
-            }
+            View::History if open.plays.needs_read() => self.read_plays(cx),
             View::Changes | View::Rules | View::History => {}
         }
     }
@@ -1565,10 +1588,7 @@ impl Devices {
     }
 
     pub(crate) fn read_rows(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.device_net() else {
-            return;
-        };
-        let Some(open) = &mut self.open else {
+        let Some((net, open)) = self.open_net() else {
             return;
         };
         let Some(whose) = open.whose() else {
@@ -1581,28 +1601,13 @@ impl Devices {
         }
         retrying(&mut open.rows.problem);
         let id = open.id;
-        let (plan_revision, run_id) = match whose {
-            Whose::Plan(revision) => (Some(revision), None),
-            Whose::Run(run) => (None, Some(run)),
-        };
-        let (kind, state) = match open.shown {
-            Shown::All => (None, None),
-            Shown::Kind(kind) => (Some(kind), None),
-            Shown::State(state) => (None, Some(state)),
-        };
-        let base = SyncDeviceActionsParams {
-            device_id: id,
-            plan_revision,
-            run_id,
-            kind,
-            state,
-            exclude_done: open.leaves_out_done(),
-            rule_id: None,
-            group_by: Some(open.grouped()),
-            parent_id: None,
-            offset: 0,
-            limit: 0,
-        };
+        let base = action_params(
+            id,
+            whose,
+            open.shown,
+            open.leaves_out_done(),
+            open.grouped(),
+        );
         let want = open.rows.want;
         let expanded: Vec<String> = open.rows.expanded.iter().cloned().collect();
         let client = Arc::clone(&net.client);
@@ -1621,7 +1626,7 @@ impl Devices {
                     };
                     async move {
                         let page = client.call::<DevicesActions>(&params).await?;
-                        Ok((page.total, None, page.rows))
+                        Ok(Page::new(page.total, None, page.rows))
                     }
                 },
                 |row| match row {
@@ -1630,12 +1635,7 @@ impl Devices {
                 },
             )
             .await?
-            .unwrap_or_else(|| GroupData {
-                meta: whose,
-                total: 0,
-                rows: Vec::new(),
-                groups: BTreeMap::new(),
-            });
+            .unwrap_or_else(|| GroupData::empty(whose));
             Ok::<_, Error>(rows)
         });
         self.follow(
@@ -1684,7 +1684,7 @@ impl Devices {
                 if matches!(open.shown, Shown::State(_)) {
                     open.shown = Shown::All;
                     open.left = None;
-                    open.rows.read = None;
+                    open.rows.data = None;
                     open.rows.reading.again = true;
                 }
             }
@@ -1703,17 +1703,14 @@ impl Devices {
         if self
             .open
             .as_ref()
-            .is_some_and(|open| open.music.read.is_some() || open.view() == View::OnDevice)
+            .is_some_and(|open| open.music.data.is_some() || open.view() == View::OnDevice)
         {
             self.read_music(cx);
         }
     }
 
     pub(crate) fn read_music(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.device_net() else {
-            return;
-        };
-        let Some(open) = &mut self.open else {
+        let Some((net, open)) = self.open_net() else {
             return;
         };
         if !open.music.reading.begins() {
@@ -1741,7 +1738,7 @@ impl Devices {
                     };
                     async move {
                         let page = client.call::<DevicesMusic>(&params).await?;
-                        Ok((page.total, Some(page.device_revision), page.rows))
+                        Ok(Page::new(page.total, Some(page.device_revision), page.rows))
                     }
                 },
                 |row| match row {
@@ -1879,10 +1876,7 @@ impl Devices {
         T: Send + 'static,
         Fut: Future<Output = Result<(u64, Vec<T>), Error>> + Send + 'static,
     {
-        let Some(net) = self.device_net() else {
-            return;
-        };
-        let Some(open) = &mut self.open else {
+        let Some((net, open)) = self.open_net() else {
             return;
         };
         let id = open.id;
@@ -1896,7 +1890,7 @@ impl Devices {
         let want = list.want;
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
-            let (total, _, rows) = fetch_pages(want, move |offset, limit| {
+            let page = fetch_pages(want, move |offset, limit| {
                 let client = Arc::clone(&client);
                 let params = SyncDevicePageParams {
                     device_id: id,
@@ -1904,13 +1898,13 @@ impl Devices {
                     limit,
                 };
                 async move {
-                    let (total, batch) = call(client, params).await?;
-                    Ok((total, None, batch))
+                    let (total, rows) = call(client, params).await?;
+                    Ok(Page::new(total, None, rows))
                 }
             })
             .await?
-            .unwrap_or_default();
-            Ok::<_, Error>((total, rows))
+            .unwrap_or_else(|| Page::new(0, None, Vec::new()));
+            Ok::<_, Error>((page.total, page.rows))
         });
         self.follow(
             cx,
@@ -2283,7 +2277,7 @@ impl Devices {
         };
         // The plan the rows on screen are of, so that a choice reaches what
         // the person saw and nothing else.
-        let Some(Whose::Plan(plan_revision)) = open.rows.read.as_ref().map(|rows| rows.meta) else {
+        let Some(Whose::Plan(plan_revision)) = open.rows.data.as_ref().map(Rows::whose) else {
             return;
         };
         let id = open.id;
@@ -2357,8 +2351,30 @@ impl Devices {
         shown: impl FnOnce(&mut SyncDeviceSettings),
         change: impl FnOnce(&mut SetSyncDeviceParams),
     ) {
-        if self.open.as_ref().is_some_and(|open| open.id == id) {
+        if self.open_id() == Some(id) {
             self.set(cx, shown, change);
+        }
+    }
+
+    /// Sets the chosen device's reserve or space limit (`reserve = true` for keep-free).
+    pub(crate) fn set_room_bound(
+        &mut self,
+        reserve: bool,
+        bytes: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if reserve {
+            self.set(
+                cx,
+                |s| s.reserve_bytes = bytes,
+                |p| p.reserve_bytes = Patch::from_option(bytes),
+            );
+        } else {
+            self.set(
+                cx,
+                |s| s.limit_bytes = bytes,
+                |p| p.limit_bytes = Patch::from_option(bytes),
+            );
         }
     }
 
@@ -2368,8 +2384,7 @@ impl Devices {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Vec<SyncDeviceRuleSpec>),
     ) {
-        let read = self.open.as_ref().is_some_and(|open| open.detail.is_some());
-        let Some(id) = self.changeable().filter(|_| read) else {
+        let Some(id) = self.changeable().filter(|_| self.detail().is_some()) else {
             return;
         };
         let before: Vec<SyncDeviceRuleSpec> =
@@ -2379,10 +2394,7 @@ impl Devices {
         if rules == before {
             return;
         }
-        let base_rev = self
-            .detail()
-            .filter(|_| self.open_id() == Some(id))
-            .map(|detail| detail.rules_revision);
+        let base_rev = self.detail().map(|detail| detail.rules_revision);
         if let Some(open) = self.opened(id) {
             open.formats_epoch = open.formats_epoch.wrapping_add(1);
         }
@@ -2592,10 +2604,7 @@ impl Devices {
     }
 
     fn read_formats(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.device_net() else {
-            return;
-        };
-        let Some(open) = &mut self.open else {
+        let Some((net, open)) = self.open_net() else {
             return;
         };
         if !open.formats_reading.begins() {
@@ -2675,7 +2684,7 @@ impl Devices {
         cx: &mut Context<Self>,
         then: impl FnOnce(Vec<SyncDeviceFormatOffer>, &mut gpui::AsyncApp) + 'static,
     ) {
-        let Some(id) = self.open.as_ref().map(|open| open.id) else {
+        let Some(id) = self.open_id() else {
             return;
         };
         let settled = self.formats_settled(id);
@@ -2784,30 +2793,84 @@ fn changes(device_id: Id) -> SetSyncDeviceParams {
     }
 }
 
+/// One page returned by a paged device RPC, with an optional device revision
+/// that must remain stable across multi-page reads.
+struct Page<R> {
+    total: u64,
+    revision: Option<u64>,
+    rows: Vec<R>,
+}
+
+impl<R> Page<R> {
+    fn new(total: u64, revision: Option<u64>, rows: Vec<R>) -> Self {
+        Self {
+            total,
+            revision,
+            rows,
+        }
+    }
+}
+
+/// Builds a `devices.actions` parameter set from UI filter/scope state.
+fn action_params(
+    device_id: Id,
+    whose: Whose,
+    shown: Shown,
+    exclude_done: bool,
+    group_by: SyncDeviceGroupBy,
+) -> SyncDeviceActionsParams {
+    let (plan_revision, run_id) = match whose {
+        Whose::Plan(revision) => (Some(revision), None),
+        Whose::Run(run) => (None, Some(run)),
+    };
+    let (kind, state) = match shown {
+        Shown::All => (None, None),
+        Shown::Kind(kind) => (Some(kind), None),
+        Shown::State(state) => (None, Some(state)),
+    };
+    SyncDeviceActionsParams {
+        device_id,
+        plan_revision,
+        run_id,
+        kind,
+        state,
+        exclude_done,
+        rule_id: None,
+        group_by: Some(group_by),
+        parent_id: None,
+        offset: 0,
+        limit: 0,
+    }
+}
+
 /// Fetches pages of rows from offset 0 until `want` or `total` is reached,
 /// returning `Ok(None)` when a revisioned list moves between calls.
 async fn fetch_pages<R, Fut>(
     want: u64,
     mut page: impl FnMut(u64, u64) -> Fut,
-) -> Result<Option<(u64, Option<u64>, Vec<R>)>, Error>
+) -> Result<Option<Page<R>>, Error>
 where
-    Fut: Future<Output = Result<(u64, Option<u64>, Vec<R>), Error>>,
+    Fut: Future<Output = Result<Page<R>, Error>>,
 {
     let mut rows = Vec::new();
     let mut pinned: Option<u64> = None;
     loop {
         let offset = rows.len() as u64;
-        let (total, revision, batch) = page(offset, (want - offset).min(MOST)).await?;
-        if let Some(revision) = revision {
+        let next = page(offset, (want - offset).min(MOST)).await?;
+        if let Some(revision) = next.revision {
             if pinned.is_some_and(|first| first != revision) {
                 return Ok(None);
             }
             pinned = Some(revision);
         }
-        let empty = batch.is_empty();
-        rows.extend(batch);
-        if empty || rows.len() as u64 >= want.min(total) {
-            return Ok(Some((total, pinned, rows)));
+        let empty = next.rows.is_empty();
+        rows.extend(next.rows);
+        if empty || rows.len() as u64 >= want.min(next.total) {
+            return Ok(Some(Page {
+                total: next.total,
+                revision: pinned,
+                rows,
+            }));
         }
     }
 }
@@ -2821,33 +2884,31 @@ async fn fetch_grouped<R, T, M, Fut>(
     track: fn(R) -> Option<T>,
 ) -> Result<Option<GroupData<R, T, M>>, Error>
 where
-    Fut: Future<Output = Result<(u64, Option<u64>, Vec<R>), Error>>,
+    Fut: Future<Output = Result<Page<R>, Error>>,
 {
-    let Some((total, pinned, rows)) =
-        fetch_pages(want, |offset, limit| page(None, offset, limit)).await?
-    else {
+    let Some(top) = fetch_pages(want, |offset, limit| page(None, offset, limit)).await? else {
         return Ok(None);
     };
     let mut groups = BTreeMap::new();
     for group in expanded {
-        let (group_total, revision, batch) = page(Some(group.clone()), 0, MOST).await?;
-        if let Some(revision) = revision
-            && pinned.is_some_and(|first| first != revision)
+        let next = page(Some(group.clone()), 0, MOST).await?;
+        if let Some(revision) = next.revision
+            && top.revision.is_some_and(|first| first != revision)
         {
             return Ok(None);
         }
         groups.insert(
             group,
             Group {
-                rows: batch.into_iter().filter_map(track).collect(),
-                total: group_total,
+                rows: next.rows.into_iter().filter_map(track).collect(),
+                total: next.total,
             },
         );
     }
     Ok(Some(GroupData {
         meta,
-        total,
-        rows,
+        total: top.total,
+        rows: top.rows,
         groups,
     }))
 }
@@ -2871,17 +2932,14 @@ async fn left_by(client: &Client, detail: &SyncDeviceDetail, before: Option<Left
     }
     let count = async |state| {
         let params = SyncDeviceActionsParams {
-            device_id: detail.device.device_id,
-            plan_revision: None,
-            run_id: Some(run.run_id),
-            kind: None,
-            state: Some(state),
-            exclude_done: false,
-            rule_id: None,
-            group_by: Some(SyncDeviceGroupBy::Track),
-            parent_id: None,
-            offset: 0,
             limit: 1,
+            ..action_params(
+                detail.device.device_id,
+                Whose::Run(run.run_id),
+                Shown::State(state),
+                false,
+                SyncDeviceGroupBy::Track,
+            )
         };
         match client.call::<DevicesActions>(&params).await {
             Ok(page) => Some(page.total),

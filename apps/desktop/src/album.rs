@@ -230,7 +230,7 @@ impl Album {
             page: None,
             history: None,
             more: Vec::new(),
-            more_covers: crate::covers::ImageCache::unbounded(),
+            more_covers: crate::covers::ImageCache::default(),
             fetches: crate::covers::FetchBag::default(),
             revision: 0,
             freshness: crate::stage::Freshness::default(),
@@ -266,13 +266,10 @@ impl Album {
         self.blur_read.reset();
     }
 
-    /// Drops every picture this page owns from the sprite atlas when the page
-    /// is released. `small` is left alone because it belongs to the wall or a
-    /// shared soft-colour cache.
+    /// Drops every picture this page owns from the sprite atlas. `small` is
+    /// left alone because it belongs to the wall or a shared soft-colour cache.
     fn release_images(&mut self, cx: &mut gpui::App) {
-        self.release_cover(cx);
-        self.more_covers.drain(None, cx);
-        crate::platform::give_back();
+        self.drop_images(false, cx);
     }
 
     /// Releases cached pictures when this page sits deep in back history,
@@ -282,23 +279,37 @@ impl Album {
         self.tracks.update(cx, |tracks, _| {
             tracks.art = None;
         });
-        self.release_images(cx);
+        self.drop_images(true, cx);
         self.small = None;
         self.pictured_scale = 0.;
         self.reset_picture_reads();
-        self.more_covers.reset(None, cx);
     }
 
-    fn release_cover(&mut self, cx: &mut gpui::App) {
+    fn drop_images(&mut self, reset_more: bool, cx: &mut gpui::App) {
+        let dropped = self.release_cover(cx);
+        let drained = if reset_more {
+            self.more_covers.reset(None, cx)
+        } else {
+            self.more_covers.drain(None, cx)
+        };
+        if dropped && !drained {
+            crate::platform::give_back();
+        }
+    }
+
+    fn release_cover(&mut self, cx: &mut gpui::App) -> bool {
         let images = [
             self.large.take().map(|pair| pair.0),
             self.face.take(),
             self.blur.take().map(|pair| pair.0),
             self.banner_blur.take().map(|pair| pair.0),
         ];
+        let mut dropped = false;
         for image in images.into_iter().flatten() {
             crate::covers::drop_unshared(image, None, cx);
+            dropped = true;
         }
+        dropped
     }
 
     /// The page shown again, or put behind another: what changed while it
@@ -474,15 +485,19 @@ impl Album {
         }
     }
 
-    /// Reads a cover at `px` pixels, and gives it to `took`, or why it
-    /// could not be read.
-    fn fetch_opt(
+    /// Reads a hero/strip cover tracked by `slot` at `px` pixels and passes
+    /// successful arrivals to `apply`.
+    fn fetch_picture(
         &mut self,
+        slot: fn(&mut Self) -> &mut PictureRead,
         art: Id,
         px: u32,
         cx: &mut Context<Self>,
-        took: impl FnOnce(&mut Self, Result<Arc<RenderImage>, NoArt>, &mut Context<Self>) + 'static,
+        apply: impl FnOnce(&mut Self, Arc<RenderImage>, &mut Context<Self>) + 'static,
     ) {
+        let Some(request) = slot(self).ask(art, Instant::now()) else {
+            return;
+        };
         let http = Arc::clone(&self.net.art);
         let sizes = self.net.art_sizes.clone();
         let read = self
@@ -496,7 +511,16 @@ impl Album {
                 .unwrap_or(Err(NoArt::Failed))
                 .map(|(image, _, _)| Arc::new(image));
             this.update(cx, |page, cx| {
-                took(page, image, cx);
+                let state = slot(page);
+                if state.request != request {
+                    return;
+                }
+                if let Some(wait) = state.finish(art, &image, Instant::now()) {
+                    crate::covers::notify_after(wait, cx);
+                }
+                if let Ok(image) = image {
+                    apply(page, image, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -578,42 +602,29 @@ impl Album {
     /// The large cover and the face, read for the display's `scale`. Each
     /// shown is kept until the one read for it comes, without fading in again.
     fn sharp_pictures(&mut self, art: Id, side: f32, scale: f32, cx: &mut Context<Self>) {
-        let px = (side * scale).ceil() as u32;
-        if let Some(request) = self.large_read.ask(art, Instant::now()) {
-            self.fetch_opt(art, px, cx, move |page, image, cx| {
-                if page.large_read.request != request {
-                    return;
-                }
-                if let Some(wait) = page.large_read.finish(art, &image, Instant::now()) {
-                    crate::covers::notify_after(wait, cx);
-                }
-                if let Ok(image) = image {
-                    let at = page
-                        .large
-                        .as_ref()
-                        .map_or_else(Instant::now, |large| large.1);
-                    if let Some((old, _)) = page.large.replace((image, at)) {
-                        crate::covers::drop_unshared(old, None, cx);
-                    }
-                }
-            });
-        }
-        let px = (28. * scale).ceil() as u32;
-        if let Some(request) = self.face_read.ask(art, Instant::now()) {
-            self.fetch_opt(art, px, cx, move |page, image, cx| {
-                if page.face_read.request != request {
-                    return;
-                }
-                if let Some(wait) = page.face_read.finish(art, &image, Instant::now()) {
-                    crate::covers::notify_after(wait, cx);
-                }
-                if let Ok(image) = image
-                    && let Some(old) = page.face.replace(image)
-                {
+        self.fetch_picture(
+            |page| &mut page.large_read,
+            art,
+            (side * scale).ceil() as u32,
+            cx,
+            |page, image, cx| {
+                let at = page.large.as_ref().map_or_else(Instant::now, |l| l.1);
+                if let Some((old, _)) = page.large.replace((image, at)) {
                     crate::covers::drop_unshared(old, None, cx);
                 }
-            });
-        }
+            },
+        );
+        self.fetch_picture(
+            |page| &mut page.face_read,
+            art,
+            (28. * scale).ceil() as u32,
+            cx,
+            |page, image, cx| {
+                if let Some(old) = page.face.replace(image) {
+                    crate::covers::drop_unshared(old, None, cx);
+                }
+            },
+        );
     }
 
     /// Shows the record's soft colours until a cover is available.
@@ -1372,7 +1383,7 @@ mod tests {
 
     #[test]
     fn a_cover_read_for_a_size_the_row_has_left_is_not_kept() {
-        let mut more = crate::covers::ImageCache::unbounded();
+        let mut more = crate::covers::ImageCache::default();
         let art = Id::from_bytes([1; 16]);
         let now = Instant::now();
         // Asked at one scale, then at another before the first came.
@@ -1381,10 +1392,10 @@ mod tests {
         more.set_sizes(&[200]);
         let g2 = more.want(art, 200, now).unwrap_or_else(|| unreachable!());
         let sharp = tiny();
-        let landed = more.land_raw(art, 200, g2, Ok((Arc::clone(&sharp), 4)), now);
+        let landed = more.land(art, 200, g2, Ok((Arc::clone(&sharp), 4)), now);
         assert!(landed.evicted.is_empty());
         // The read at the size the row has left comes last.
-        let stale = more.land_raw(art, 100, g1, Ok((tiny(), 4)), now);
+        let stale = more.land(art, 100, g1, Ok((tiny(), 4)), now);
         assert!(!stale.notify);
         assert!(
             more.get_any(art)
@@ -1394,24 +1405,24 @@ mod tests {
 
     #[test]
     fn a_cover_replaced_at_a_new_size_is_handed_back_to_be_let_go() {
-        let mut more = crate::covers::ImageCache::unbounded();
+        let mut more = crate::covers::ImageCache::default();
         let art = Id::from_bytes([2; 16]);
         let now = Instant::now();
         more.set_sizes(&[100]);
         let g1 = more.want(art, 100, now).unwrap_or_else(|| unreachable!());
         let first = tiny();
-        let landed = more.land_raw(art, 100, g1, Ok((Arc::clone(&first), 4)), now);
+        let landed = more.land(art, 100, g1, Ok((Arc::clone(&first), 4)), now);
         assert!(landed.evicted.is_empty());
         more.set_sizes(&[200]);
         let g2 = more.want(art, 200, now).unwrap_or_else(|| unreachable!());
-        let gone = more.land_raw(art, 200, g2, Ok((tiny(), 4)), now).evicted;
+        let gone = more.land(art, 200, g2, Ok((tiny(), 4)), now).evicted;
         assert_eq!(gone.len(), 1);
         assert!(gone.first().is_some_and(|old| Arc::ptr_eq(old, &first)));
     }
 
     #[test]
     fn a_cover_that_could_not_be_read_is_asked_for_again_after_a_wait_and_a_missing_one_never() {
-        let mut more = crate::covers::ImageCache::unbounded();
+        let mut more = crate::covers::ImageCache::default();
         let (failing, missing) = (Id::from_bytes([3; 16]), Id::from_bytes([4; 16]));
         let now = Instant::now();
         more.set_sizes(&[100]);
@@ -1422,9 +1433,9 @@ mod tests {
             .want(missing, 100, now)
             .unwrap_or_else(|| unreachable!());
         // Drawn again at once, as a failure draws the page: neither is asked.
-        let landed = more.land_raw(failing, 100, g_fail, Err(NoArt::Failed), now);
+        let landed = more.land(failing, 100, g_fail, Err(NoArt::Failed), now);
         assert_eq!(landed.retry_after, Some(Duration::from_secs(2)));
-        more.land_raw(missing, 100, g_miss, Err(NoArt::Missing), now);
+        more.land(missing, 100, g_miss, Err(NoArt::Missing), now);
         assert!(more.want(failing, 100, now).is_none());
         assert!(more.want(missing, 100, now).is_none());
         // After the wait the one that failed is asked again; the missing
@@ -1436,7 +1447,7 @@ mod tests {
         assert!(more.want(missing, 100, later).is_none());
         // A new session asks at once.
         assert!(
-            more.land_raw(failing, 100, g_fail, Err(NoArt::Failed), later)
+            more.land(failing, 100, g_fail, Err(NoArt::Failed), later)
                 .retry_after
                 .is_some()
         );
@@ -1448,7 +1459,7 @@ mod tests {
         // read for it does not end the wait at the size it has now.
         more.set_sizes(&[200]);
         assert_eq!(
-            more.land_raw(failing, 100, g_old, Err(NoArt::Failed), later)
+            more.land(failing, 100, g_old, Err(NoArt::Failed), later)
                 .retry_after,
             None
         );
@@ -1456,13 +1467,13 @@ mod tests {
             .want(failing, 200, later)
             .unwrap_or_else(|| unreachable!());
         assert!(
-            more.land_raw(failing, 200, g_new, Err(NoArt::Failed), later)
+            more.land(failing, 200, g_new, Err(NoArt::Failed), later)
                 .retry_after
                 .is_some()
         );
         assert!(
             !more
-                .land_raw(failing, 100, g_old, Ok((tiny(), 4)), later)
+                .land(failing, 100, g_old, Ok((tiny(), 4)), later)
                 .notify
         );
         assert!(more.want(failing, 200, later).is_none());

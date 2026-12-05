@@ -24,7 +24,7 @@ pub(crate) struct Thumbs(ImageCache);
 
 impl Default for Thumbs {
     fn default() -> Self {
-        Self(ImageCache::by_count(MOST))
+        Self(ImageCache::prune_over(MOST))
     }
 }
 
@@ -80,6 +80,14 @@ impl Thumbs {
     /// Lets every picture go.
     pub(crate) fn drain(&mut self, cx: &mut App) {
         self.0.drain(None, cx);
+    }
+
+    pub(crate) fn reset_session(&mut self) {
+        self.0.reset_session();
+    }
+
+    pub(crate) fn reset_retries(&mut self) {
+        self.0.reset_retries();
     }
 }
 

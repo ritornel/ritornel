@@ -11,7 +11,7 @@
 //! its album with the song marked, or plays when it is on no record.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -187,7 +187,7 @@ impl SearchBox {
             asked: 0,
             asking: None,
             dropped: None,
-            pictures: crate::covers::ImageCache::by_count(MAX_PICTURES).immediate_retry(),
+            pictures: crate::covers::ImageCache::lru_count(MAX_PICTURES).immediate_retry(),
             arts: Rc::default(),
             drop_bounds: Rc::default(),
             hovered_song: None,
@@ -300,7 +300,7 @@ impl SearchBox {
         let Some(net) = self.link.read(cx).net() else {
             return;
         };
-        let keep: HashSet<Id> = self
+        let arts: Vec<Id> = self
             .view
             .hits
             .iter()
@@ -310,9 +310,12 @@ impl SearchBox {
                 Hit::Song(song) => song.art_id,
             })
             .collect();
-        self.pictures.set_protected(keep, cx);
         self.pictures
-            .fetch_protected(&net, THUMB_PX, cx, |search| &mut search.pictures);
+            .set_protected(arts.iter().copied().collect(), cx);
+        for art in arts {
+            self.pictures
+                .fetch(&net, art, THUMB_PX, cx, |search| &mut search.pictures);
+        }
     }
 
     /// The arrows: moves the choice, staying within the results.
@@ -1046,30 +1049,30 @@ mod tests {
 
     #[test]
     fn search_pictures_stay_bounded_protect_active_hits_and_retry_failures() {
-        let mut cache = crate::covers::ImageCache::by_count(MAX_PICTURES).immediate_retry();
+        let mut cache = crate::covers::ImageCache::lru_count(MAX_PICTURES).immediate_retry();
         let active = Id::from_bytes([1; 16]);
         let evictable = Id::from_bytes([2; 16]);
         let failed = Id::from_bytes([250; 16]);
         let now = Instant::now();
-        cache.set_protected_raw(HashSet::from([active]));
+        cache.set_protected_raw(std::collections::HashSet::from([active]));
 
         // Failed requests clear in_flight so a later search can retry.
         let g = cache
             .want(failed, THUMB_PX, now)
             .unwrap_or_else(|| unreachable!());
         assert!(cache.want(failed, THUMB_PX, now).is_none());
-        let _ = cache.land_raw(failed, THUMB_PX, g, Err(crate::net::NoArt::Failed), now);
+        let _ = cache.land(failed, THUMB_PX, g, Err(crate::net::NoArt::Failed), now);
         let g = cache
             .want(failed, THUMB_PX, now)
             .unwrap_or_else(|| unreachable!());
-        let _ = cache.land_raw(failed, THUMB_PX, g, Err(crate::net::NoArt::Missing), now);
+        let _ = cache.land(failed, THUMB_PX, g, Err(crate::net::NoArt::Missing), now);
 
         let g = cache
             .want(active, THUMB_PX, now)
             .unwrap_or_else(|| unreachable!());
         assert!(
             cache
-                .land_raw(active, THUMB_PX, g, Ok((tiny_image(), 4)), now)
+                .land(active, THUMB_PX, g, Ok((tiny_image(), 4)), now)
                 .evicted
                 .is_empty()
         );
@@ -1078,7 +1081,7 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         assert!(
             cache
-                .land_raw(evictable, THUMB_PX, g, Ok((tiny_image(), 4)), now)
+                .land(evictable, THUMB_PX, g, Ok((tiny_image(), 4)), now)
                 .evicted
                 .is_empty()
         );
@@ -1088,7 +1091,7 @@ mod tests {
                 .want(id, THUMB_PX, now)
                 .unwrap_or_else(|| unreachable!());
             let evicted = cache
-                .land_raw(id, THUMB_PX, g, Ok((tiny_image(), 4)), now)
+                .land(id, THUMB_PX, g, Ok((tiny_image(), 4)), now)
                 .evicted;
             if i > MAX_PICTURES {
                 assert_eq!(evicted.len(), 1);

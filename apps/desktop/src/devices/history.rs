@@ -2,8 +2,7 @@
 //! became of sending each to Last.fm, under the settings for importing and
 //! scrobbling its plays.
 
-use gpui::prelude::FluentBuilder as _;
-use gpui::{ClickEvent, Context, Div, InteractiveElement, ParentElement, Styled, div, px};
+use gpui::{Context, Div, InteractiveElement, ParentElement, Styled, div, px};
 use ritornel_contract::{
     Patch, SyncDeviceAttentionCode, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceLogClock,
     SyncDeviceLogging, SyncDeviceNotSent, SyncDevicePlay, SyncDeviceSettings,
@@ -11,8 +10,7 @@ use ritornel_contract::{
 
 use super::model::{Devices, Open};
 use super::rows::{self, Row};
-use super::{DevicesPage, choice, label, more, words};
-use crate::controls;
+use super::{DevicesPage, label, setting_entries, words};
 use crate::marks::said;
 use crate::settings::words::Clock;
 use crate::theme::{self, Status};
@@ -95,11 +93,9 @@ impl DevicesPage {
         // A menu stays open while the device chosen may become another, and
         // its choice is this one's alone.
         let id = open.id;
-        let (import, scrobble, remind_after) = (
-            settings.read_plays,
-            settings.scrobble_plays,
-            settings.remind_after_days,
-        );
+        let import = settings.read_plays;
+        let scrobble = settings.scrobble_plays;
+        let remind_after = settings.remind_after_days;
         view = view.child(
             div()
                 .debug_selector(|| "play-settings".into())
@@ -110,79 +106,68 @@ impl DevicesPage {
                 .gap_x(px(24.))
                 .gap_y(px(10.))
                 .text_size(px(13.))
-                .child(controls::toggle(
+                .child(self.setting_toggle(
                     "read-plays",
                     "Import plays",
                     import,
                     may_change,
-                    cx.listener(move |page, _, _, cx| {
-                        page.devices.update(cx, |devices, cx| {
-                            devices.set(
-                                cx,
-                                |settings| settings.read_plays = !import,
-                                |params| params.read_plays = Some(!import),
-                            );
-                        });
-                    }),
+                    move |d, cx| {
+                        d.set(
+                            cx,
+                            |s| s.read_plays = !import,
+                            |p| p.read_plays = Some(!import),
+                        )
+                    },
+                    cx,
                 ))
                 .children(detail.capabilities.scrobble.then(|| {
-                    controls::toggle(
+                    self.setting_toggle(
                         "scrobble-plays",
                         "Scrobble to Last.fm",
                         scrobble,
                         // There are none to send where none are imported.
                         may_change && import,
-                        cx.listener(move |page, _, _, cx| {
-                            page.devices.update(cx, |devices, cx| {
-                                devices.set(
-                                    cx,
-                                    |settings| settings.scrobble_plays = !scrobble,
-                                    |params| params.scrobble_plays = Some(!scrobble),
-                                );
-                            });
-                        }),
+                        move |d, cx| {
+                            d.set(
+                                cx,
+                                |s| s.scrobble_plays = !scrobble,
+                                |p| p.scrobble_plays = Some(!scrobble),
+                            );
+                        },
+                        cx,
                     )
                 }))
-                .child(setting(
-                    "Remind to connect",
-                    controls::pop_up(
-                        "device-remind",
-                        remind(remind_after),
-                        138.,
-                        cx.listener(move |page, event: &ClickEvent, window, cx| {
-                            if !may_change {
-                                return;
-                            }
-                            let entries = reminders(remind_after)
-                                .into_iter()
-                                .map(|days| {
-                                    let devices = page.devices.clone();
-                                    choice(remind(days), days == remind_after, move |_, cx| {
-                                        devices.update(cx, |devices, cx| {
-                                            devices.set_on(
-                                                id,
-                                                cx,
-                                                |settings| settings.remind_after_days = days,
-                                                |params| {
-                                                    params.remind_after_days =
-                                                        Patch::from_option(days)
-                                                },
-                                            );
-                                        });
-                                    })
-                                })
-                                .collect();
-                            crate::menu::popup(
-                                "device-remind".to_owned(),
-                                entries,
-                                event.position(),
-                                window,
-                                cx,
-                            );
-                        }),
-                    ),
-                    may_change,
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(label("Remind to connect"))
+                        .child(self.menu_pop_up(
+                            "device-remind",
+                            remind(remind_after),
+                            138.,
+                            may_change,
+                            move |page, _| {
+                                setting_entries(
+                                    &page.devices,
+                                    &reminders(remind_after),
+                                    Some(remind_after),
+                                    true,
+                                    remind,
+                                    move |d, days, cx| {
+                                        d.set_on(
+                                            id,
+                                            cx,
+                                            |s| s.remind_after_days = days,
+                                            |p| p.remind_after_days = Patch::from_option(days),
+                                        );
+                                    },
+                                )
+                            },
+                            cx,
+                        )),
+                ),
         );
         let scrobble_capable = detail.capabilities.scrobble;
         if !scrobble_capable && import {
@@ -197,14 +182,7 @@ impl DevicesPage {
             .plays
             .iter()
             .flat_map(|plays| &plays.deliveries)
-            .filter(|one| {
-                one.count > 0
-                    && (scrobble_capable
-                        || one.delivery
-                            != SyncDeviceDelivery::NotSent {
-                                why: SyncDeviceNotSent::Undated,
-                            })
-            })
+            .filter(|one| one.count > 0 && (scrobble_capable || !is_undated(one.delivery)))
             .map(|one| {
                 let (_, status) = words::delivery(one.delivery);
                 said(status.into(), words::delivered(one.delivery, one.count)).flex_none()
@@ -222,12 +200,11 @@ impl DevicesPage {
             );
         }
         if let Some(problem) = &open.plays.problem {
-            view = view.child(div().mb(px(8.)).child(problem.notice(
+            view = view.child(div().mb(px(8.)).child(self.problem_notice(
+                problem,
                 "Its plays could not be read.",
-                cx.listener(|page, _, _, cx| {
-                    page.devices
-                        .update(cx, |devices, cx| devices.read_plays(cx));
-                }),
+                Devices::read_plays,
+                cx,
             )));
         }
         let Some((total, plays)) = &open.plays.read else {
@@ -255,12 +232,8 @@ impl DevicesPage {
         }
         let left = total.saturating_sub(plays.len() as u64);
         if left > 0 {
-            list = list.child(div().pt(px(8.)).flex().child(
-                more("more-plays", left, "play").on_click(cx.listener(|page, _, _, cx| {
-                    page.devices
-                        .update(cx, |devices, cx| devices.more_plays(cx));
-                })),
-            ));
+            list =
+                list.child(self.more_button("more-plays", left, "play", Devices::more_plays, cx));
         }
         view.child(list)
     }
@@ -291,11 +264,7 @@ impl DevicesPage {
         // Only exceptions are said on a row: undated plays are normal on a
         // counter player, and accepted plays are counted above the list.
         let expected = play.delivery == SyncDeviceDelivery::Accepted
-            || (!scrobble_capable
-                && play.delivery
-                    == SyncDeviceDelivery::NotSent {
-                        why: SyncDeviceNotSent::Undated,
-                    });
+            || (!scrobble_capable && is_undated(play.delivery));
         let row = if expected {
             row
         } else {
@@ -316,15 +285,12 @@ impl DevicesPage {
     }
 }
 
-/// A setting that is one of several: its label, then the pop-up that says
-/// which, faded where the session may not change it.
-fn setting(text: &'static str, control: gpui::Stateful<Div>, may_change: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(label(text))
-        .child(control.when(!may_change, |control| control.opacity(theme::DISABLED)))
+/// Whether a play was withheld solely because the player writes undated counts.
+fn is_undated(delivery: SyncDeviceDelivery) -> bool {
+    delivery
+        == SyncDeviceDelivery::NotSent {
+            why: SyncDeviceNotSent::Undated,
+        }
 }
 
 /// What a player's own state keeps from its history, each as a warning for
