@@ -18,6 +18,13 @@ pub const RECORD_VERSION: i64 = 1;
 /// The zstd level raw replies are kept at.
 const RAW_LEVEL: i32 = 3;
 
+/// What a correction's record says: why an exclusion was made, if it says.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CorrectionRecord {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// What a history service said of one play, as the `record` of an `import`
 /// observation. The reply it came in is kept apart, in
 /// `history_observation_raw`.
@@ -187,8 +194,15 @@ pub struct CounterRecord {
     pub not_after_ms: i64,
 }
 
-/// `raw` as `history_observation_raw.raw_zstd` keeps it.
+/// `raw` as `history_observation_raw.raw_zstd` keeps it. More than
+/// [`MAX_RAW_BYTES`], which [`unpack_raw`] would refuse, is refused.
 pub fn pack_raw(raw: &[u8]) -> Result<Vec<u8>, Error> {
+    if raw.len() as u64 > MAX_RAW_BYTES {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "a raw reply larger than any kept",
+        )));
+    }
     zstd::bulk::compress(raw, RAW_LEVEL).map_err(Error::Io)
 }
 
@@ -253,7 +267,9 @@ mod tests {
     #[test]
     fn raw_reply_too_large_or_empty_is_refused() {
         let huge = vec![b'a'; usize::try_from(MAX_RAW_BYTES).unwrap() + 1];
-        assert!(unpack_raw(&pack_raw(&huge).unwrap()).is_err());
+        assert!(pack_raw(&huge).is_err());
+        let packed = zstd::bulk::compress(&huge, RAW_LEVEL).unwrap();
+        assert!(unpack_raw(&packed).is_err());
         assert!(unpack_raw(&[]).is_err());
     }
 }

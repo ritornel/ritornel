@@ -28,9 +28,9 @@ use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_domain::scrobble::same_track;
 use ritornel_store::HistorySnapshotToken;
+use ritornel_store::history_record::{CorrectionRecord, RECORD_VERSION, ScrobbleRecord};
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
 pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
-use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
@@ -713,13 +713,6 @@ const IMPORT_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_
 /// paged read names.
 pub(crate) const SHIFTED_READ: &str = "shifted_read";
 
-/// Why an exclusion was made, as its record says.
-#[derive(Deserialize)]
-struct Excluded {
-    #[serde(default)]
-    reason: Option<String>,
-}
-
 /// The `exclude` corrections whose record names `reason`, revoked or not.
 pub(crate) fn excluded_for(connection: &Connection, reason: &str) -> Result<BTreeSet<i64>, Error> {
     let mut statement = connection.prepare_cached(
@@ -729,7 +722,10 @@ pub(crate) fn excluded_for(connection: &Connection, reason: &str) -> Result<BTre
     )?;
     let mut found = BTreeSet::new();
     for row in statement.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, record_of::<Excluded>(row, 1)?))
+        Ok((
+            row.get::<_, i64>(0)?,
+            record_of::<CorrectionRecord>(row, 1)?,
+        ))
     })? {
         let (id, record) = row?;
         if record.reason.as_deref() == Some(reason) {
@@ -1815,6 +1811,15 @@ fn server_row(connection: &Connection, server: Id) -> Result<Option<i64>, Error>
 /// Stores one listen, in the transaction of `write`, and derives its play.
 /// `received_at_ms` is when the hub took it in, before it waited for the
 /// writer.
+/// Whether `stored`, a listen's record as this library holds it, is `record`,
+/// written as `payload`: the same listen sent again, though its fields be
+/// written in another order, as a library imported from an older one holds
+/// them.
+fn same_listen(stored: &str, payload: &str, record: &ListenRecord) -> bool {
+    stored == payload
+        || serde_json::from_str::<ListenRecord>(stored).is_ok_and(|stored| stored == *record)
+}
+
 fn ingest(
     write: &Write<'_>,
     record: &ListenRecord,
@@ -1854,11 +1859,7 @@ fn ingest(
         )
         .optional()?;
     if let Some((first, stored)) = existing {
-        // The same listen sent again, though its fields be written in
-        // another order, as a library imported from an older one holds them.
-        if stored == payload
-            || serde_json::from_str::<ListenRecord>(&stored).is_ok_and(|stored| stored == *record)
-        {
+        if same_listen(&stored, payload, record) {
             return Ok(Ingested::Duplicate);
         }
         connection.execute(
@@ -2252,7 +2253,7 @@ impl crate::History<'_> {
         let payload = serde_json::to_string(record)?;
         Ok(self
             .stored_payload(record)?
-            .is_some_and(|stored| stored != payload))
+            .is_some_and(|stored| !same_listen(&stored, &payload, record)))
     }
 
     fn ingest_listen_with(
@@ -2273,7 +2274,10 @@ impl crate::History<'_> {
         let payload = serde_json::to_string(record)?;
         // Sent again as it was: answered from a read, so that no library
         // revision is taken for nothing.
-        if self.stored_payload(record)?.as_deref() == Some(payload.as_str()) {
+        if self
+            .stored_payload(record)?
+            .is_some_and(|stored| same_listen(&stored, &payload, record))
+        {
             return Ok(Ingested::Duplicate);
         }
         let record = record.clone();

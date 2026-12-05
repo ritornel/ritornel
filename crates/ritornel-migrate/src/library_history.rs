@@ -14,7 +14,8 @@
 
 use ritornel_contract::{Id, SpotifyStream};
 use ritornel_store::history_record::{
-    CounterRecord, LineRecord, ListenRecord, RECORD_VERSION, ScrobbleRecord, pack_raw,
+    CorrectionRecord, CounterRecord, LineRecord, ListenRecord, RECORD_VERSION, ScrobbleRecord,
+    pack_raw,
 };
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Row, Transaction};
@@ -200,11 +201,26 @@ fn detail(transaction: &Transaction<'_>, row: &Row<'_>) -> Result<Detail, Error>
                 device_kind: None,
                 via: None,
             };
-            // The payload was written from the same stream as the rows.
+            // The payload was written from the same stream as the rows: a
+            // field the rows leave out, it leaves out or holds null.
             let kept = serde_json::to_value(&stream).map_err(std::io::Error::from)?;
-            let agrees = kept
-                .as_object()
-                .is_some_and(|kept| kept.iter().all(|(key, value)| said.get(key) == Some(value)));
+            let left_out = [
+                "album",
+                "reasonStart",
+                "reasonEnd",
+                "shuffle",
+                "skipped",
+                "offline",
+                "offlineTimestamp",
+                "incognito",
+            ];
+            let agrees = kept.as_object().is_some_and(|kept| {
+                kept.iter().all(|(key, value)| said.get(key) == Some(value))
+                    && left_out.iter().all(|key| {
+                        kept.contains_key(*key)
+                            || said.get(*key).is_none_or(serde_json::Value::is_null)
+                    })
+            });
             if !agrees {
                 return Err(damaged("stream"));
             }
@@ -306,14 +322,14 @@ fn detail(transaction: &Transaction<'_>, row: &Row<'_>) -> Result<Detail, Error>
         "stream_import" => serde_json::from_str::<SpotifyStream>(&detail.record).map(drop),
         "device_log" => serde_json::from_str::<LineRecord>(&detail.record).map(drop),
         "device_counter" => serde_json::from_str::<CounterRecord>(&detail.record).map(drop),
-        _ => Ok(()),
+        _ => serde_json::from_str::<CorrectionRecord>(&detail.record).map(drop),
     };
     read.map_err(|error| refused(format!("observation {id} makes a record unread: {error}")))?;
     Ok(detail)
 }
 
 /// Whether listen `id` has a detail row, and it says what `record` does in
-/// every field it holds.
+/// every field it holds, the track and the copy it names among them.
 fn listen_agrees(
     transaction: &Transaction<'_>,
     id: i64,
@@ -348,6 +364,8 @@ fn listen_agrees(
         Value::from(record.shuffle),
         Value::from(record.device_kind.map(|kind| kind.as_str().to_owned())),
         Value::from(record.via.map(|via| via.as_str().to_owned())),
+        Value::from(true),
+        Value::from(true),
     ];
     let typed: Option<Vec<Value>> = transaction
         .prepare_cached(
@@ -357,11 +375,17 @@ fn listen_agrees(
                     l.end_position_ms, l.max_position_ms, l.track_duration_ms, l.ms_played,
                     json(l.heard_ranges_json), l.heard_ranges_approximate, l.seek_count,
                     l.pause_count, l.end_reason, l.context_kind, l.context_ref, l.shuffle,
-                    l.device_kind, l.via
+                    l.device_kind, l.via,
+                    l.queued_appearance_id
+                      IS (SELECT id FROM v01.track_appearance WHERE public_id = ?2),
+                    l.audio_asset_id IS (SELECT id FROM v01.audio_asset WHERE public_id = ?3)
              FROM v01.observation_listen l JOIN v01.server s ON s.id = l.played_on_server_id
              WHERE l.observation_id = ?1",
         )?
-        .query_row([id], |row| (0..said.len()).map(|at| row.get(at)).collect())
+        .query_row(
+            (id, record.appearance.as_bytes(), record.asset.as_bytes()),
+            |row| (0..said.len()).map(|at| row.get(at)).collect(),
+        )
         .optional()?;
     Ok(typed == Some(said))
 }
