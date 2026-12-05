@@ -2482,6 +2482,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "clap",
+ "ritornel-history",
  "ritornel-migrate",
  "ritornel-store",
  "rusqlite",

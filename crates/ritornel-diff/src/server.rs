@@ -76,12 +76,13 @@ fn source(table: &str, layout: &Layout) -> String {
 }
 
 pub(crate) fn compare(
-    old: &Connection,
+    old: &mut Connection,
     new: &Connection,
     reference: &Connection,
     tables: &Tables,
     report: &mut Report,
 ) -> Result<()> {
+    let coverage = crate::coverage::Coverage::start(old, "main")?;
     for name in tables.keys().filter(|t| *t != "schema_migration") {
         let layout = Layout::new(reference, name)?;
         report.compare(
@@ -121,6 +122,26 @@ pub(crate) fn compare(
     ] {
         report.count(old, &format!("server.{label}"), from)?;
     }
+    let skips = old.query_row(
+        "SELECT count(*) FROM sync_choice WHERE choice='skip'",
+        [],
+        |r| r.get(0),
+    )?;
+    coverage.transferred(
+        "sync_choice",
+        "target_pid action_pid sync_object_id signature updated_at_ms",
+        "library.device_skip_choice",
+        skips,
+        report,
+    )?;
+    let ejects = old.query_row("SELECT count(*) FROM sync_eject", [], |r| r.get(0))?;
+    coverage.transferred(
+        "sync_eject",
+        "target_pid ejected_at_ms",
+        "library.sync_target",
+        ejects,
+        report,
+    )?;
     let unpaired: i64 = old.query_row(
         "SELECT (SELECT count(*) FROM outbox o
          LEFT JOIN listen_staging l ON l.listen_id=o.dedupe_key
@@ -133,5 +154,32 @@ pub(crate) fn compare(
     report
         .checks
         .insert("server.outbox paired".into(), unpaired == 0);
-    Ok(())
+    coverage.finish(
+        old,
+        "server",
+        &[
+            ("schema_migration", "version name checksum applied_at_ms"),
+            ("outbox", "id"),
+            ("session", "kind"),
+            (
+                "transcode_pin",
+                "boot_id created_at_ms entry_id id owner_kind pin_id",
+            ),
+            (
+                "sync_plan",
+                "basis fits id inputs_hash library_revision made_at_ms summary_json target_pid",
+            ),
+            (
+                "sync_plan_action",
+                "action_pid album_pid appearance_pid bytes detail_json exact id kind
+            object_key ordinal plan_id projection_key reason rule_pid",
+            ),
+            ("sync_eject_open", "command_id target_pid"),
+            (
+                "sync_target_cache",
+                "room_json target_pid updated_at_ms wanted_json",
+            ),
+        ],
+        report,
+    )
 }

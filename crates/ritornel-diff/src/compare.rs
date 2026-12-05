@@ -157,8 +157,7 @@ impl Report {
         key: &[usize],
     ) -> Result<()> {
         let read = |(db, sql)| {
-            snapshot(db, sql, key)
-                .map_err(|_| format!("unable to compare {table}: invalid schema or row"))
+            snapshot(db, sql, key).map_err(|error| format!("unable to compare {table}: {error}"))
         };
         let (expected, left) = read(expected)?;
         let (actual, right) = read(actual)?;
@@ -204,6 +203,40 @@ impl fmt::Display for Comparison {
                 self.actual.rows, self.actual.digest, self.mismatched_keys
             )?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_distinguishes_sqlite_storage_classes() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let mut digests = BTreeSet::new();
+        for value in ["1", "1.0", "'1'", "x'31'", "NULL"] {
+            let (summary, _) = snapshot(&db, &format!("SELECT {value}"), &[])?;
+            assert!(digests.insert(summary.digest), "{value}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn digest_preserves_field_boundaries() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let hash = |sql| snapshot(&db, sql, &[]).map(|(s, _)| s.digest);
+        assert_ne!(hash("SELECT 'ab','c'")?, hash("SELECT 'a','bc'")?);
+        Ok(())
+    }
+
+    #[test]
+    fn digest_preserves_row_multiplicity() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let (single, _) = snapshot(&db, "SELECT 1", &[0])?;
+        let (twice, _) = snapshot(&db, "SELECT 1 UNION ALL SELECT 1", &[0])?;
+        assert_eq!(twice.rows, 2);
+        assert_ne!(single.digest, twice.digest);
         Ok(())
     }
 }

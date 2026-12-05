@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,8 @@ use url::Url;
 
 use crate::{Report, Result};
 
+type SchemaObject = (String, String, String, Option<String>);
+
 pub(crate) struct Input {
     uri: Url,
     pub(crate) clean: bool,
@@ -18,7 +20,7 @@ impl Input {
     pub(crate) fn inspect(
         path: &Path,
         label: &str,
-        mode: bool,
+        _check_mode: bool,
         report: &mut Report,
     ) -> Result<Self> {
         let canonical = path.canonicalize()?;
@@ -43,15 +45,13 @@ impl Input {
                 .insert(format!("{label} {name}{suffix} absent"), absent);
             clean &= absent;
         }
-        if mode {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let ok = fs::metadata(&canonical)?.permissions().mode() & 0o7777 == 0o600;
-                report
-                    .checks
-                    .insert(format!("{label} {name} mode 0600"), ok);
-            }
+        #[cfg(unix)]
+        if _check_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let ok = fs::metadata(&canonical)?.permissions().mode() & 0o7777 == 0o600;
+            report
+                .checks
+                .insert(format!("{label} {name} mode 0600"), ok);
         }
         Ok(Self { uri, clean })
     }
@@ -65,8 +65,8 @@ impl Input {
         Ok(db)
     }
 
-    pub(crate) fn attach(&self, scratch: &Connection) -> Result<()> {
-        scratch.execute("ATTACH ?1 AS hub", [self.uri.as_str()])?;
+    pub(crate) fn attach(&self, scratch: &Connection, schema: &str) -> Result<()> {
+        scratch.execute("ATTACH ?1 AS ?2", [self.uri.as_str(), schema])?;
         Ok(())
     }
 }
@@ -107,27 +107,52 @@ impl Database {
         report: &mut Report,
         tables: &crate::Tables,
     ) -> Result<()> {
-        // Use table-valued pragmas so input identifiers never become executable SQL.
-        let columns = |db: &Connection| -> rusqlite::Result<BTreeMap<String, String>> {
+        let objects = |db: &Connection| -> rusqlite::Result<BTreeSet<SchemaObject>> {
             db.prepare(
-                "SELECT t.name, json_group_array(json_array(c.name,c.type,c.pk)
-                        ORDER BY c.cid) FROM pragma_table_list t JOIN pragma_table_xinfo(t.name) c
-                        WHERE t.schema='main' AND t.type IN ('table','virtual')
-                        AND t.name NOT GLOB 'sqlite_*' GROUP BY t.name",
+                "SELECT type,name,tbl_name,sql FROM sqlite_schema
+                WHERE name NOT GLOB 'sqlite_autoindex_*' AND name <> 'sqlite_sequence'",
             )?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect()
         };
-        let actual = columns(db)?;
-        let mut expected = columns(reference)?;
+        let actual = objects(db)?;
+        let mut expected = objects(reference)?;
         if label == "backup" {
-            expected.retain(|name, _| {
-                actual.contains_key(name) || tables.get(name).is_some_and(|table| table.backup)
+            let present: BTreeSet<_> = actual
+                .iter()
+                .filter(|o| o.0 == "table" || o.0 == "view")
+                .map(|o| o.1.as_str())
+                .collect();
+            expected.retain(|(_, _, owner, _)| {
+                let owner = if owner.starts_with("search_text_") {
+                    "search_text"
+                } else {
+                    owner
+                };
+                present.contains(owner) || tables.get(owner).is_some_and(|t| t.backup)
             });
         }
+        for (kind, name, _, _) in expected.symmetric_difference(&actual) {
+            report.checks.insert(
+                format!("{label} {} {kind} {name} schema", self.name()),
+                false,
+            );
+        }
         report.checks.insert(
-            format!("{label} {} table columns", self.name()),
+            format!("{label} {} schema", self.name()),
             actual == expected,
+        );
+        // Every application table in the current reference must have a comparison rule.
+        let names: BTreeSet<String> = reference
+            .prepare(
+                "SELECT name FROM pragma_table_list
+            WHERE schema='main' AND type IN ('table','virtual') AND name NOT GLOB 'sqlite_*'",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        report.checks.insert(
+            format!("{} manifest coverage", self.name()),
+            names.iter().eq(tables.keys()),
         );
         let prefix = format!("{label} {}", self.name());
         let ok: bool = db.query_row("PRAGMA integrity_check", [], |r| {
@@ -160,4 +185,13 @@ pub(crate) fn sidecars(dir: &Path, label: &str, report: &mut Report) -> Result<(
         .checks
         .insert(format!("{label} directory free of sidecars"), clean);
     Ok(())
+}
+
+pub(super) fn fields(db: &Connection) -> rusqlite::Result<BTreeSet<(String, String)>> {
+    db.prepare(
+        "SELECT t.name,c.name FROM pragma_table_list t JOIN pragma_table_xinfo(t.name) c
+        WHERE t.schema='main' AND t.name NOT GLOB 'sqlite_*'",
+    )?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
 }

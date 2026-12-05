@@ -28,6 +28,10 @@ struct Hub {
 
 impl Hub {
     fn new() -> Self {
+        Self::at(13)
+    }
+
+    fn at(schema: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("v1 #%");
         let new = dir.path().join("v2");
@@ -49,7 +53,13 @@ impl Hub {
             in_place(&mut library, version).unwrap();
             library.execute_batch(sql).unwrap();
         }
-        in_place(&mut library, 13).unwrap();
+        if schema >= 13 {
+            in_place(&mut library, 13).unwrap();
+            library
+                .execute_batch("INSERT INTO device_counter_observed VALUES(1,42,8)")
+                .unwrap();
+        }
+        in_place(&mut library, schema).unwrap();
         drop(library);
         let server = Connection::open(old.join("server.db")).unwrap();
         server.execute_batch(fixture!("v01_server.sql")).unwrap();
@@ -226,71 +236,182 @@ fn credit_ids_may_be_reallocated() {
     assert!(output(hub.run(&[]), false).contains("mismatched keys"));
 }
 
-#[test]
-fn restore_checks_both_durable_legs_and_rebuilt_rows() {
-    let root = tempfile::tempdir().unwrap();
-    let [source, backup, restored] = ["source", "backup", "restored"].map(|s| root.path().join(s));
-    for dir in [&source, &backup, &restored] {
-        fs::create_dir(dir).unwrap();
-    }
-    for (file, migrations) in [
-        ("library.db", migrate::LIBRARY),
-        ("server.db", migrate::SERVER),
-    ] {
-        let path = source.join(file);
-        tempfile::NamedTempFile::new_in(&source)
-            .unwrap()
-            .persist(&path)
-            .unwrap();
-        let mut db = Connection::open(&path).unwrap();
-        migrate::run(&mut db, migrations, &SystemClock).unwrap();
-        if file == "server.db" {
-            db.execute_batch("INSERT INTO server_setting VALUES (1,'test','1');")
+struct Restore {
+    _root: TempDir,
+    source: PathBuf,
+    backup: PathBuf,
+    restored: PathBuf,
+}
+
+impl Restore {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let [source, backup, restored] =
+            ["source", "backup", "restored"].map(|s| root.path().join(s));
+        for dir in [&source, &backup, &restored] {
+            fs::create_dir(dir).unwrap();
+        }
+        for (file, migrations) in [
+            ("library.db", migrate::LIBRARY),
+            ("server.db", migrate::SERVER),
+        ] {
+            let path = source.join(file);
+            tempfile::NamedTempFile::new_in(&source)
+                .unwrap()
+                .persist(&path)
+                .unwrap();
+            let mut db = Connection::open(&path).unwrap();
+            migrate::run(&mut db, migrations, &SystemClock).unwrap();
+            if file == "server.db" {
+                db.execute_batch(
+                    "INSERT INTO server_setting VALUES (1,'test','1');
+                    INSERT INTO service_session VALUES
+                    (1,'lastfm',zeroblob(16),'listener','synthetic-key',0,10,20,0)",
+                )
+                .unwrap();
+            } else {
+                db.execute_batch(
+                    r#"INSERT INTO library_revision(rev,method,committed_at_ms)
+                    VALUES(7,'test',10);
+                    INSERT INTO listener VALUES(1,zeroblob(16),'Listener',7,0);
+                    INSERT INTO history_endpoint(id,public_id,kind,name,rev)
+                    VALUES(2,zeroblob(16),'service','Last.fm',7);
+                    INSERT INTO source_instance VALUES(3,zeroblob(16),'lastfm','Account',NULL,10,7);
+                    INSERT INTO history_observation (id,endpoint_id,source_key,kind,listener_id,
+                        captured_at_utc_ms,received_at_utc_ms,zone_basis,payload_json,rev)
+                    VALUES(4,2,zeroblob(16),'import',1,10,11,'none','{}',7);
+                    INSERT INTO history_delivery (id,observation_id,endpoint_id,state,
+                        sent_timestamp_s,artist,title,detail,next_attempt_at_ms,created_at_ms,
+                        updated_at_ms,rev)
+                    VALUES(5,4,2,'unknown',1,'Artist','Title',
+                        'an import found that the service does not have it',20,10,10,6);
+                    INSERT INTO service_account VALUES
+                    (1,zeroblob(16),'lastfm','Account',1,2,3,10,7);
+                    INSERT INTO library_setting VALUES(4,'scrobbling.restored.old','{}',6);
+                    INSERT INTO library_setting VALUES
+                    (5,'scrobbling.held_until_import','{"takenAtMs":80,"sinceMs":90}',6);"#,
+                )
+                .unwrap();
+            }
+            drop(db);
+            fs::copy(&path, backup.join(file)).unwrap();
+            let copy = Connection::open(backup.join(file)).unwrap();
+            if file == "library.db" {
+                ritornel_history::delivery_store::hold_sending(&copy, 100).unwrap();
+            } else {
+                ritornel_store::service_session::unbind_copy(&copy).unwrap();
+            }
+            drop(copy);
+            fs::copy(backup.join(file), restored.join(file)).unwrap();
+        }
+        fs::write(backup.join("backup.json"), br#"{"takenAtMs":100}"#).unwrap();
+        for dir in [&source, &restored] {
+            Connection::open(dir.join("library.db"))
+                .unwrap()
+                .execute_batch("INSERT INTO artist_credit VALUES(7,'Invented',1)")
                 .unwrap();
         }
-        drop(db);
-        for dir in [&backup, &restored] {
-            fs::copy(&path, dir.join(file)).unwrap();
+        Self {
+            _root: root,
+            source,
+            backup,
+            restored,
         }
     }
-    for dir in [&source, &restored] {
-        Connection::open(dir.join("library.db"))
-            .unwrap()
-            .execute_batch("INSERT INTO artist_credit VALUES(7,'Invented',1)")
-            .unwrap();
-    }
-    let check = || {
-        Command::new(env!("CARGO_BIN_EXE_ritornel-diff"))
-            .arg("restore")
+    fn check(&self, expected: Option<&Path>) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ritornel-diff"));
+        cmd.arg("restore")
             .arg("--source")
-            .arg(&source)
+            .arg(&self.source)
             .arg("--backup")
-            .arg(&backup)
+            .arg(&self.backup)
             .arg("--restored")
-            .arg(&restored)
-            .output()
-            .unwrap()
-    };
-    output(check(), true);
-    Connection::open(backup.join("server.db"))
+            .arg(&self.restored);
+        if let Some(expected) = expected {
+            cmd.arg("--expected").arg(expected);
+        }
+        cmd.output().unwrap()
+    }
+}
+
+#[test]
+fn restore_accepts_protected_backup() {
+    output(Restore::new().check(None), true);
+}
+
+#[test]
+fn restore_requires_per_account_hold() {
+    let r = Restore::new();
+    Connection::open(r.backup.join("library.db"))
         .unwrap()
-        .execute_batch("UPDATE server_setting SET value_json='2'")
+        .execute(
+            "DELETE FROM library_setting WHERE key GLOB 'scrobbling.held_until_import.*'",
+            [],
+        )
         .unwrap();
-    Connection::open(restored.join("library.db"))
+    let out = output(r.check(None), false);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("source/backup library.library_setting:")
+                && l.contains("mismatched keys"))
+    );
+}
+
+#[test]
+fn restore_requires_unbound_session() {
+    let r = Restore::new();
+    Connection::open(r.backup.join("server.db"))
         .unwrap()
-        .execute_batch("UPDATE artist_credit SET display_text='Changed'")
+        .execute("UPDATE service_session SET scrobble_from_ms=20", [])
         .unwrap();
-    let out = output(check(), false);
-    for label in [
-        "source/backup server.server_setting",
-        "backup/restored server.server_setting",
-        "expected/restored library.artist_credit",
-    ] {
+    assert!(
+        output(r.check(None), false)
+            .lines()
+            .any(|l| l.starts_with("source/backup server.service_session:")
+                && l.contains("mismatched keys"))
+    );
+}
+
+#[test]
+fn restore_checks_unrelated_durable_values() {
+    let r = Restore::new();
+    Connection::open(r.backup.join("server.db"))
+        .unwrap()
+        .execute(
+            "UPDATE server_setting SET value_json='2' WHERE key='test'",
+            [],
+        )
+        .unwrap();
+    let out = output(r.check(None), false);
+    for leg in ["source/backup", "backup/restored"] {
         assert!(
             out.lines()
-                .any(|s| s.starts_with(label) && s.contains("mismatched keys"))
+                .any(|l| l.starts_with(&format!("{leg} server.server_setting:"))
+                    && l.contains("mismatched keys"))
         );
     }
+}
+
+#[test]
+fn restore_uses_expected_projection_snapshot() {
+    let r = Restore::new();
+    let expected = r._root.path().join("post-protection");
+    fs::create_dir(&expected).unwrap();
+    for file in ["server.db", "library.db"] {
+        fs::copy(r.source.join(file), expected.join(file)).unwrap();
+    }
+    for dir in [&expected, &r.restored] {
+        Connection::open(dir.join("library.db"))
+            .unwrap()
+            .execute("UPDATE artist_credit SET display_text='Changed'", [])
+            .unwrap();
+    }
+    let out = output(r.check(None), false);
+    assert!(out.lines().any(
+        |l| l.starts_with("expected/restored library.artist_credit:")
+            && l.contains("mismatched keys")
+    ));
+    output(r.check(Some(&expected)), true);
 }
 
 #[test]
@@ -323,6 +444,69 @@ fn single_file_commands_verify_standalone_imports() {
 fn reports_readable_target_mode() {
     use std::os::unix::fs::PermissionsExt;
     let hub = Hub::new();
+    fs::set_permissions(hub.old.join("server.db"), fs::Permissions::from_mode(0o644)).unwrap();
+    output(hub.run(&[]), true);
     fs::set_permissions(hub.new.join("server.db"), fs::Permissions::from_mode(0o644)).unwrap();
     assert!(output(hub.run(&[]), false).contains("v2 server.db mode 0600: failed"));
+}
+
+#[test]
+fn compares_each_accepted_legacy_layout() {
+    for schema in [12, 14, 15, 16] {
+        output(Hub::at(schema).run(&[]), true);
+    }
+}
+
+#[test]
+fn raw_sync_rows_survive_import() {
+    let hub = Hub::new();
+    // A verifier that reruns 0016 on its own copy would lose this row on both sides.
+    Connection::open(hub.old.join("library.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER lose_sync AFTER UPDATE OF projected_catalog_revision ON library_meta
+         BEGIN DELETE FROM sync_unmanaged; END;",
+        )
+        .unwrap();
+    hub.change(
+        "library.db",
+        "DELETE FROM sync_unmanaged;
+        UPDATE sync_object SET last_observed_at_ms=coalesce(last_observed_at_ms,0)+1;",
+    );
+    let out = output(hub.run(&[]), false);
+    for table in ["library.sync_unmanaged:", "library.sync_object:"] {
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with(table) && l.contains("mismatched keys"))
+        );
+    }
+}
+
+#[test]
+fn unaccounted_source_fields_fail_even_on_empty_tables() {
+    let hub = Hub::new();
+    for (db, sql) in [
+        ("library.db", "ALTER TABLE proposal ADD COLUMN lost TEXT"),
+        ("server.db", "CREATE TABLE omitted(extra BLOB)"),
+    ] {
+        Connection::open(hub.old.join(db))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+    let out = output(hub.run(&[]), false);
+    assert!(out.contains("library.proposal.lost unaccounted"));
+    assert!(out.contains("server.omitted.extra unaccounted"));
+}
+
+#[test]
+fn missing_schema_objects_are_named() {
+    let hub = Hub::new();
+    hub.change(
+        "library.db",
+        "DROP TRIGGER entity_no_update; DROP INDEX artist_picture_picture",
+    );
+    let out = output(hub.run(&[]), false);
+    assert!(out.contains("trigger entity_no_update schema: failed"));
+    assert!(out.contains("index artist_picture_picture schema: failed"));
 }

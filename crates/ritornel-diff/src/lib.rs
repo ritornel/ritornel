@@ -2,15 +2,22 @@
 //!
 //! Supply stopped, sidecar-free snapshots. Hub verification checks both databases together,
 //! including skip choices and device ejections carried from the old server into the library.
-//! Restore uses the supplied source as the expected projection snapshot. Backed-up tables
-//! must agree across all three directories. Excluded caches start empty.
+//! Library parity reads the v0.1 rows directly. Earlier schemas are normalized in memory
+//! through v0.1 migration 13. Reference queries derive entity membership from bindings and
+//! pre-answer snapshots, curation decisions from answers and edits, and item facts from claims.
+//! No reference query executes the importer’s schema 14–16 migrations.
+//!
+//! Restore applies the backup timestamp and account protections to expected durable rows.
+//! Rebuilt projections use the supplied expected snapshot or, by default, the source.
 //!
 //! Each table report contains multiset digests and up to twenty mismatched keys. Non-integer
 //! keys are fingerprinted. The verifier reads secret fields into the digest only.
 
 mod compare;
+mod coverage;
 mod database;
 mod library;
+mod protection;
 mod server;
 
 use std::collections::BTreeMap;
@@ -113,19 +120,21 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
             _ => {}
         }
         let path = |dir: &Path| if hub { db.path(dir) } else { dir.into() };
-        let source = Input::inspect(&path(v1), "v1", hub, &mut report)?;
+        let source = Input::inspect(&path(v1), "v1", false, &mut report)?;
         let target = Input::inspect(&path(v2), "v2", hub, &mut report)?;
         if !(source.clean && target.clean) {
             continue;
         }
-        let target = target.open()?;
+        let mut target = target.open()?;
         let reference = db.reference()?;
         let tables = manifest.get(db.name()).ok_or("missing table manifest")?;
         db.verify(&target, &reference, "v2", &mut report, tables)?;
+        let target_coverage = coverage::Coverage::start(&mut target, "main")?;
         match db {
             Database::Library => {
                 let server = if hub {
-                    let input = Input::inspect(&Database::Server.path(v1), "v1", hub, &mut report)?;
+                    let input =
+                        Input::inspect(&Database::Server.path(v1), "v1", false, &mut report)?;
                     if !input.clean {
                         continue;
                     }
@@ -134,7 +143,7 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
                     None
                 };
                 library::compare(
-                    &source.open()?,
+                    &source,
                     server.as_ref(),
                     &target,
                     &reference,
@@ -143,7 +152,13 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
                 )?;
             }
             Database::Server => {
-                server::compare(&source.open()?, &target, &reference, tables, &mut report)?;
+                server::compare(
+                    &mut source.open()?,
+                    &target,
+                    &reference,
+                    tables,
+                    &mut report,
+                )?;
             }
         }
         // The target records the time its own schema was applied.
@@ -154,14 +169,36 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
             (&target, sql),
             &[0],
         )?;
+        target_coverage.finish(
+            &target,
+            &format!("v2.{}", db.name()),
+            &[
+                ("schema_migration", "applied_at_ms"),
+                ("artist_credit_name", "id"),
+            ],
+            &mut report,
+        )?;
     }
     Ok(report)
 }
 
 /// Compare backed-up rows on both legs, then rebuilt projections against the source snapshot.
 pub fn restore(source: &Path, backup: &Path, restored: &Path) -> Result<Report> {
+    restore_expected(source, backup, restored, None)
+}
+
+/// Use a separate post-protection snapshot as the reference for rebuilt projections.
+pub fn restore_expected(
+    source: &Path,
+    backup: &Path,
+    restored: &Path,
+    expected: Option<&Path>,
+) -> Result<Report> {
     let manifest = manifest()?;
     let mut report = Report::default();
+    if let Some(dir) = expected {
+        database::sidecars(dir, "expected", &mut report)?;
+    }
     let inputs = [
         (source, "source"),
         (backup, "backup"),
@@ -175,43 +212,57 @@ pub fn restore(source: &Path, backup: &Path, restored: &Path) -> Result<Report> 
         let reference = db.reference()?;
         let mut connections = Vec::new();
         for (dir, label) in inputs {
-            let input = Input::inspect(&db.path(dir), label, true, &mut report)?;
+            let input = Input::inspect(&db.path(dir), label, label != "source", &mut report)?;
             if input.clean {
                 let conn = input.open()?;
                 db.verify(&conn, &reference, label, &mut report, tables)?;
-                connections.push(conn);
+                connections.push((input, conn));
             }
         }
-        let [source, backup, restored] = connections.as_slice() else {
+        let [(source_input, source), (_, backup_db), (_, restored)] = connections.as_slice() else {
             continue;
+        };
+        let protected = protection::Protection::new(db, source_input, backup)?;
+        let projected = if let Some(dir) = expected {
+            let input = Input::inspect(&db.path(dir), "expected", false, &mut report)?;
+            if !input.clean {
+                continue;
+            }
+            let conn = input.open()?;
+            db.verify(&conn, &reference, "expected", &mut report, tables)?;
+            Some(conn)
+        } else {
+            None
         };
         for (table, rule) in tables {
             let mut layout = Layout::new(&reference, table)?;
             let sql = if matches!(db, Database::Library) && rule.role.starts_with("derived_") {
-                library::projection(table, &mut layout, false, false)
+                library::projection(table, &mut layout, None, false)?
             } else {
                 layout.select(table)
             };
-            let mut compare = |leg, left, right| -> Result<()> {
-                report.compare(
-                    format!("{leg} {}.{table}", db.name()),
-                    (left, &sql),
-                    (right, &sql),
-                    &layout.key,
-                )
-            };
             if rule.backup {
-                compare("source/backup", source, backup)?;
-                compare("backup/restored", backup, restored)?;
+                report.compare(
+                    format!("source/backup {}.{table}", db.name()),
+                    (&protected.db, &protected.select(table, &layout)),
+                    (backup_db, &sql),
+                    &layout.key,
+                )?;
+                report.compare(
+                    format!("backup/restored {}.{table}", db.name()),
+                    (backup_db, &sql),
+                    (restored, &sql),
+                    &layout.key,
+                )?;
             } else {
-                let exists: bool = backup.query_row(
+                let exists: bool = backup_db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
                     [table],
                     |r| r.get(0),
                 )?;
                 if exists {
                     let count: i64 =
-                        backup.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                        backup_db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
                             r.get(0)
                         })?;
                     report
@@ -219,7 +270,7 @@ pub fn restore(source: &Path, backup: &Path, restored: &Path) -> Result<Report> 
                         .insert(format!("backup {}.{table} empty", db.name()), count == 0);
                 }
                 let expected = if rule.role.starts_with("derived_") {
-                    source
+                    projected.as_ref().unwrap_or(source)
                 } else {
                     &reference
                 };

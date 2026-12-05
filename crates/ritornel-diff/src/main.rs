@@ -32,6 +32,9 @@ enum Command {
         backup: PathBuf,
         #[arg(long)]
         restored: PathBuf,
+        /// Post-protection reference for rebuilt projections (defaults to the source).
+        #[arg(long)]
+        expected: Option<PathBuf>,
     },
 }
 
@@ -63,7 +66,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             source,
             backup,
             restored,
-        } => ritornel_diff::restore(&source, &backup, &restored),
+            expected,
+        } => ritornel_diff::restore_expected(&source, &backup, &restored, expected.as_deref()),
     }?;
     let mut out = io::stdout().lock();
     match cli.format {

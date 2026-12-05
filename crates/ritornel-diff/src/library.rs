@@ -1,101 +1,389 @@
-//! The frozen in-place migrations are the v0.1 reference for library projections.
-//! Run them on a private snapshot, then compare the remaining changes independently.
+//! Independent read projections from the last v0.1 layout to the current library.
+
+use std::time::Duration;
 
 use ritornel_migrate::library_db::{IN_PLACE, in_place};
-use rusqlite::{Connection, MAIN_DB, backup::NO_PROGRESS};
+use ritornel_store::{Id, migrate};
+use rusqlite::backup::Backup;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, params};
+use serde_json::Value;
 
+use crate::coverage::Coverage;
 use crate::{Input, Layout, Report, Result, Tables};
 
-const PLACEMENT: &str = "(SELECT a.source_item_id, a.recording_id, a.appearance_id AS track_id,
-    d.method, d.actor_kind <> 'resolver' AS by_user, d.needs_review,
-    across_albums(d.evidence_json) AS across_albums, a.rev
-    FROM assignment a JOIN identity_decision d ON d.id=a.decision_id
+const RETIRED_KEYS: &str = "('identity.resolution_pending','corrections.layout_version',
+    'corrections.layouts_pending','corrections.reader_version','corrections.proposer_version')";
+
+const PLACEMENT: &str = "(SELECT a.source_item_id,a.recording_id,a.appearance_id AS track_id,
+    d.method,d.actor_kind <> 'resolver' AS by_user,d.needs_review,across_albums(d.evidence_json)
+    AS across_albums,a.rev FROM assignment a JOIN identity_decision d ON d.id=a.decision_id
     WHERE a.superseded_at_ms IS NULL)";
 
-const SKIPS: &str = "(SELECT * FROM device_skip_choice UNION ALL
-    SELECT (SELECT coalesce(max(id),0) FROM device_skip_choice) +
-           row_number() OVER (ORDER BY c.target_pid, c.action_pid),
-           t.id, c.action_pid, c.sync_object_id, c.signature, c.updated_at_ms, m.rev
-    FROM hub.sync_choice c JOIN sync_target t ON t.public_id=c.target_pid
-    CROSS JOIN library_meta m WHERE c.choice='skip')";
+const ENTITIES: &[(&str, &str, i64)] = &[
+    ("artist", "artist", 1),
+    ("recording", "recording", 2),
+    ("release_group", "release_group", 3),
+    ("release", "release", 4),
+    ("track_appearance", "track", 5),
+];
 
-pub(super) fn projection(table: &str, layout: &mut Layout, old: bool, hub: bool) -> String {
-    // Internal credit IDs can change. Replace the ID everywhere with its ordered members.
-    let credit = |id: &str| {
-        format!(
-        "(SELECT json_group_array(json_array(n.position,n.artist_id,n.credited_name,n.join_phrase)
-          ORDER BY n.position) FROM artist_credit_name n WHERE n.artist_credit_id=t.{id})")
-    };
-    let mut columns = layout.columns.clone();
-    for (i, col) in columns.iter_mut().enumerate() {
-        match (table, col.as_str()) {
-            ("artist_credit", "id") => *col = credit(col),
-            ("artist_credit_name", "id") => {
-                *col = "t.position".into();
-                layout.key = vec![i, 1];
-            }
-            ("artist_credit_name", "artist_credit_id") => *col = credit(col),
-            (_, "display_artist_credit_id") => {
-                *col = format!("CASE WHEN t.{col} IS NOT NULL THEN {} END", credit(col))
-            }
-            ("sync_target", "ejected_at_ms") if old && hub => {
-                *col = "coalesce(t.ejected_at_ms,e.ejected_at_ms)".into()
-            }
-            ("sync_target", "rev") if old && hub => {
-                *col = "CASE WHEN t.ejected_at_ms IS NULL
-                AND e.ejected_at_ms IS NOT NULL THEN (SELECT rev FROM library_meta)
-                ELSE t.rev END"
-                    .into()
-            }
-            _ => *col = format!("t.{col}"),
+// The negative intermediate IDs used by the UNIQUE remaps disappear in the second pass.
+// For heard_artist and heard_album that pass flips negative intermediate results only.
+const REMAPS: &[(&str, &str, i64, bool)] = &[
+    ("artist", "id", 1, false),
+    ("recording", "id", 2, false),
+    ("release_group", "id", 3, false),
+    ("release", "id", 4, false),
+    ("track_appearance", "id", 5, false),
+    ("release_group", "display_release_id", 4, false),
+    ("release", "release_group_id", 3, false),
+    ("track_appearance", "recording_id", 2, false),
+    ("track_appearance", "release_id", 4, false),
+    ("artist_credit_name", "artist_id", 1, false),
+    ("artist_key", "artist_id", 1, false),
+    ("artist_picture", "artist_id", 1, false),
+    ("placement", "recording_id", 2, false),
+    ("placement", "track_id", 5, false),
+    ("observation_listen", "queued_appearance_id", 5, false),
+    ("play_event", "recording_id", 2, false),
+    ("play_event", "appearance_id", 5, false),
+    ("correction_recording", "recording_id", 2, false),
+    ("correction_recording", "appearance_id", 5, false),
+    ("heard_artist", "artist_id", 1, true),
+    ("heard_artist", "library_artist_id", 1, false),
+    ("heard_album", "release_group_id", 3, true),
+    ("heard_album", "library_group_id", 3, false),
+    ("listener_rating", "recording_id", 2, false),
+    ("sync_object", "appearance_id", 5, false),
+    ("sync_action", "appearance_id", 5, false),
+    ("search_text", "rowid", 5, false),
+];
+
+const DISCARDS: &[(&str, &str)] = &[
+    ("schema_migration", "version name checksum applied_at_ms"),
+    ("source_item", "current_recording_id"),
+    ("artist_key", "decision_id"),
+    ("artist_credit_name", "id"),
+    ("assignment", "id effective_from_ms superseded_by_id"),
+    ("device_counter_observed", "rev"),
+    (
+        "identity_decision",
+        "id entity_kind entity_id target_entity_id action actor_session_pid decided_at_ms rev
+        normalizer_version penalty_vector_json rationale resolver_version
+        runner_up_gap score source_item_id",
+    ),
+    ("answer_dependency", "id rev"),
+    ("answer_join", "id rev"),
+    ("answer_redirect", "id rev"),
+    ("answer_rule", "kind rev withdrawn_by_answer_id"),
+    ("answer_rule_item", "id rev"),
+    ("answer_value", "rev withdrawn_by_answer_id"),
+    ("metadata_edit", "ordinal"),
+    ("metadata_source", "precedence rev"),
+    ("metadata_claim", "id source_item_id"),
+    ("identifier_claim", "id source_item_id"),
+    (
+        "proposal",
+        "anchor_item_id fingerprint folder group_public_id id kind proposer_version
+        public_id rev source_instance_id",
+    ),
+    ("proposal_item", "id proposal_id rev source_item_id"),
+    (
+        "proposal_candidate",
+        "artist change country first_date id media onto_json ordinal primary_type
+        proposal_id release_group_mbid release_mbid releases rev title values_json",
+    ),
+    (
+        "proposal_evidence",
+        "disc_id id lookup_response_id proposal_id rev role",
+    ),
+    (
+        "evidence_claim",
+        "field id lookup_response_id ordinal reader_version release_mbid rev value",
+    ),
+    (
+        "evidence_disc",
+        "disc_id folder found_json id layout_version lead_out provisional rev
+        source_instance_id track_offsets_json whole_file",
+    ),
+    (
+        "evidence_disc_item",
+        "evidence_disc_id id position rev source_item_id",
+    ),
+];
+
+fn identity_helpers(db: &Connection) -> Result<()> {
+    let rows = ENTITIES
+        .iter()
+        .map(|(table, kind, tag)| {
+            let (redirect, canonical) = if *tag == 3 {
+                ("NULL", "id")
+            } else {
+                ("redirect_to_id", "canonical_id")
+            };
+            format!(
+                "SELECT '{kind}' AS kind,'{table}' AS old_kind,id AS old_id,
+            id*8+{tag} AS entity_id,{redirect} AS old_redirect,{redirect}*8+{tag} AS redirect_id,
+            {canonical}*8+{tag} AS successor_id,public_id AS public_uuid,rev FROM {table}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    db.execute_batch(&format!(
+        "CREATE TEMP VIEW catalog_entities AS {rows};
+        CREATE TEMP VIEW expected_entity AS SELECT entity_id AS id,kind,public_uuid,rev
+            FROM catalog_entities;
+        CREATE TEMP TABLE expected_entity_successor AS SELECT entity_id,kind,successor_id,rev
+            FROM catalog_entities WHERE old_redirect IS NOT NULL AND entity_id<>successor_id;
+        CREATE UNIQUE INDEX temp.successor_entity ON expected_entity_successor(entity_id);
+        CREATE TEMP TABLE before_answer(item,recording,track,album,album_group,rev,ended);"
+    ))?;
+    let mut read =
+        db.prepare("SELECT before_json,rev,answered_at_ms FROM answer WHERE verb<>'undo'")?;
+    let mut answers = read.query([])?;
+    let mut insert = db.prepare("INSERT INTO before_answer VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+    while let Some(row) = answers.next()? {
+        let record: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        for item in record
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let id = |key: &str| item.get(key).and_then(Value::as_i64);
+            let entity = |key, tag| id(key).and_then(|n| n.checked_mul(8)?.checked_add(tag));
+            insert.execute(params![
+                id("item"),
+                entity("recording", 2),
+                entity("appearance", 5),
+                entity("release", 4),
+                entity("group", 3),
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?
+            ])?;
         }
     }
-    let from = match (table, old) {
-        ("placement", true) => PLACEMENT,
-        ("device_skip_choice", true) if hub => SKIPS,
-        _ => table,
-    };
-    let join = if table == "sync_target" && old && hub {
-        " LEFT JOIN hub.sync_eject e ON e.target_pid=t.public_id"
-    } else {
-        ""
-    };
-    format!("SELECT {} FROM {from} t{join}", columns.join(", "))
+    db.execute_batch(include_str!("projections/membership.sql"))?;
+    db.execute_batch(include_str!("projections/curation.sql"))?;
+    Ok(())
 }
 
-pub(crate) fn compare(
-    source: &Connection,
+fn skips(has_choices: bool, hub: bool) -> String {
+    let cols = "id,target_id,action_uuid,sync_object_id,signature,updated_at_ms,rev";
+    let existing = if has_choices {
+        format!("SELECT {cols} FROM device_skip_choice")
+    } else {
+        "SELECT NULL AS id,NULL AS target_id,NULL AS action_uuid,NULL AS sync_object_id,
+            NULL AS signature,NULL AS updated_at_ms,NULL AS rev WHERE 0"
+            .into()
+    };
+    if !hub {
+        return format!("({existing})");
+    }
+    format!(
+        "(WITH existing AS ({existing}) SELECT {cols} FROM existing UNION ALL
+        SELECT (SELECT coalesce(max(id),0) FROM existing)
+            + row_number() OVER (ORDER BY c.target_pid,c.action_pid),t.id,c.action_pid,
+            c.sync_object_id,c.signature,c.updated_at_ms,m.rev FROM hub.sync_choice c
+        JOIN sync_target t ON t.public_id=c.target_pid CROSS JOIN library_meta m
+        WHERE c.choice='skip')"
+    )
+}
+
+pub(super) fn projection(
+    table: &str,
+    layout: &mut Layout,
+    version: Option<usize>,
+    hub: bool,
+) -> Result<String> {
+    let before = |n| version.is_some_and(|v| v < n);
+    let legacy = before(15);
+    let artist = if legacy {
+        "n.artist_id*8+1"
+    } else {
+        "n.artist_id"
+    };
+    let credit = |id: &str| {
+        format!(
+            "(SELECT json_group_array(json_array(n.position,{artist},
+        n.credited_name,n.join_phrase) ORDER BY n.position) FROM artist_credit_name n
+        WHERE n.artist_credit_id=t.{id})"
+        )
+    };
+    let mut columns = Vec::new();
+    for (i, col) in layout.columns.iter().enumerate() {
+        let expression = match (table, col.as_str()) {
+            ("artist_credit", "id") | ("artist_credit_name", "artist_credit_id") => credit(col),
+            ("artist_credit_name", "id") => {
+                let parent = layout
+                    .columns
+                    .iter()
+                    .position(|c| c == "artist_credit_id")
+                    .ok_or("missing credit ID")?;
+                layout.key = vec![parent, i];
+                "t.position".into()
+            }
+            (_, "display_artist_credit_id") => format!("iif(t.{col} IS NULL,NULL,{})", credit(col)),
+            ("source_item", "current_recording_id") if legacy => {
+                "(SELECT coalesce(s.successor_id,a.recording_id*8+2) FROM assignment a
+                LEFT JOIN expected_entity_successor s ON s.entity_id=a.recording_id*8+2
+                WHERE a.source_item_id=t.id AND a.superseded_at_ms IS NULL)"
+                    .into()
+            }
+            ("sync_object", "last_observed_at_ms") if before(14) => {
+                "(SELECT observed_at_ms FROM device_counter_observed WHERE sync_object_id=t.id)"
+                    .into()
+            }
+            ("sync_target", "ejected_at_ms") if hub && !before(14) => {
+                "coalesce(t.ejected_at_ms,e.ejected_at_ms)".into()
+            }
+            ("sync_target", "ejected_at_ms") if before(14) => {
+                if hub { "e.ejected_at_ms" } else { "NULL" }.into()
+            }
+            ("sync_target", "rev") if hub => {
+                let current = if !before(14) {
+                    "t.ejected_at_ms"
+                } else {
+                    "NULL"
+                };
+                format!(
+                    "iif({current} IS NULL AND e.ejected_at_ms IS NOT NULL,
+                    (SELECT rev FROM library_meta),t.rev)"
+                )
+            }
+            ("library_meta", "history_input_revision") if legacy => "t.rev".into(),
+            ("library_meta" | "library_command", "catalog_revision") if before(16) => {
+                "t.rev".into()
+            }
+            ("library_meta", "projected_catalog_revision") if before(16) => {
+                "iif(EXISTS(SELECT 1 FROM library_setting WHERE key='identity.resolution_pending')
+                OR EXISTS(SELECT 1 FROM source_item WHERE item_kind='file' AND current_revision_id
+                IS NOT NULL),0,t.rev)"
+                    .into()
+            }
+            _ => match REMAPS
+                .iter()
+                .find(|(t, c, _, _)| legacy && t == &table && c == col)
+            {
+                Some((_, _, tag, true)) => format!("abs(t.{col}*8+{tag})"),
+                Some((_, _, tag, false)) => format!("t.{col}*8+{tag}"),
+                None => format!("t.{col}"),
+            },
+        };
+        columns.push(expression);
+    }
+    let from = match table {
+        "placement" if version.is_some() => PLACEMENT.into(),
+        "device_skip_choice" if version.is_some() => skips(!before(14), hub),
+        "source_item_facts" if before(16) => "expected_source_item_facts".into(),
+        "entity"
+        | "entity_successor"
+        | "entity_origin_memory"
+        | "entity_emptied_memory"
+        | "curation_decision"
+            if legacy =>
+        {
+            format!("expected_{table}")
+        }
+        _ => table.into(),
+    };
+    let tail = match table {
+        "sync_target" if hub => " LEFT JOIN hub.sync_eject e ON e.target_pid=t.public_id".into(),
+        "library_setting" if before(16) => format!(" WHERE t.key NOT IN {RETIRED_KEYS}"),
+        _ => String::new(),
+    };
+    Ok(format!("SELECT {} FROM {from} t{tail}", columns.join(", ")))
+}
+
+pub(super) fn compare(
+    input: &Input,
     server: Option<&Input>,
     target: &Connection,
     reference: &Connection,
     tables: &Tables,
     report: &mut Report,
 ) -> Result<()> {
-    let scratch = tempfile::NamedTempFile::new()?;
-    source.backup(MAIN_DB, scratch.path(), NO_PROGRESS)?;
-    let mut old = Connection::open(scratch.path())?;
-    old.pragma_update(None, "journal_mode", "DELETE")?;
-    // Only the private copy is writable. It holds data through the last frozen migration.
-    in_place(&mut old, IN_PLACE.len()).map_err(|_| "cannot normalize v0.1 library schema")?;
-    old.create_scalar_function(
-        "across_albums",
-        1,
-        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-        |ctx| {
-            let value: serde_json::Value = serde_json::from_str(&ctx.get::<String>(0)?)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-            Ok(value.get("across_albums").is_some_and(|v| !v.is_null()))
-        },
-    )?;
-    old.execute_batch("PRAGMA query_only=ON")?;
+    let source = input.open()?;
+    let version = migrate::check_compatible(&source, &IN_PLACE)?;
+    if version == 0 {
+        return Err("missing v0.1 library migration ledger".into());
+    }
+    let mut old = Connection::open_in_memory()?;
+    old.execute_batch("PRAGMA temp_store=MEMORY")?;
+    let schema = if version < 13 {
+        // Only pre-v12 libraries need a writable copy. No scratch files are created.
+        let mut frozen = Connection::open_in_memory()?;
+        in_place(&mut frozen, version)?;
+        let fields = crate::database::fields(&source)?;
+        if let Some((table, col)) = fields
+            .symmetric_difference(&crate::database::fields(&frozen)?)
+            .next()
+        {
+            return Err(format!("unexpected v0.1 schema difference: {table}.{col}").into());
+        }
+        Backup::new(&source, &mut old)?.run_to_completion(256, Duration::ZERO, None)?;
+        in_place(&mut old, 13)?;
+        for (table, col) in fields.difference(&crate::database::fields(&old)?) {
+            report.count(
+                &source,
+                &format!("library.{table}.{col} retired before v12"),
+                table,
+            )?;
+        }
+        "main"
+    } else {
+        input.attach(&old, "legacy")?;
+        "legacy"
+    };
     if let Some(server) = server {
-        server.attach(&old)?;
+        server.attach(&old, "hub")?;
+    }
+    let coverage = Coverage::start(&mut old, schema)?;
+    old.create_scalar_function("across_albums", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
+        let value: Value = serde_json::from_str(&ctx.get::<String>(0)?)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        Ok(value.get("across_albums").is_some_and(|v| !v.is_null()))
+    })?;
+    old.create_scalar_function("uuid_text", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
+        Ok(ctx
+            .get::<Option<[u8; 16]>>(0)?
+            .map(|id| Id::from_bytes(id).to_string()))
+    })?;
+    if version < 15 {
+        identity_helpers(&old)?;
+    }
+    if version < 16 {
+        old.execute_batch(include_str!("projections/facts.sql"))?;
+        for key in [
+            "identity.resolution_pending",
+            "corrections.layout_version",
+            "corrections.layouts_pending",
+            "corrections.reader_version",
+            "corrections.proposer_version",
+        ] {
+            report.count(
+                &old,
+                &format!("library.library_setting retired {key}"),
+                &format!("library_setting WHERE key='{key}'"),
+            )?;
+        }
+    }
+    old.execute_batch("PRAGMA query_only=ON")?;
+    if server.is_some() {
+        let conflict = if version >= 14 {
+            " OR t.ejected_at_ms<>e.ejected_at_ms"
+        } else {
+            ""
+        };
         let ok: bool = old.query_row(
-            "SELECT NOT EXISTS (
+            &format!(
+                "SELECT NOT EXISTS (
             SELECT 1 FROM hub.sync_choice c LEFT JOIN sync_target t ON t.public_id=c.target_pid
-            WHERE c.choice='skip' AND t.id IS NULL
-            UNION ALL SELECT 1 FROM hub.sync_eject e LEFT JOIN sync_target t
-            ON t.public_id=e.target_pid WHERE t.id IS NULL OR t.ejected_at_ms <> e.ejected_at_ms)",
+            WHERE c.choice='skip' AND t.id IS NULL UNION ALL
+            SELECT 1 FROM hub.sync_eject e LEFT JOIN sync_target t ON t.public_id=e.target_pid
+            WHERE t.id IS NULL{conflict})"
+            ),
             [],
             |r| r.get(0),
         )?;
@@ -110,15 +398,14 @@ pub(crate) fn compare(
     )?;
     report.count(
         &old,
-        "library.identity_decision dropped",
+        "library.identity_decision retired",
         "identity_decision",
     )?;
     report.count(
-        source,
+        &source,
         "library.schema_migration replaced",
         "schema_migration",
     )?;
-    // These projections and decisions disappear while bringing an earlier snapshot forward.
     let mut retired = source.prepare(
         "SELECT name FROM sqlite_schema WHERE type='table'
         AND name IN ('answer','answer_rule','answer_rule_item','answer_dependency','answer_join',
@@ -130,37 +417,18 @@ pub(crate) fn compare(
     )?;
     for table in retired.query_map([], |row| row.get::<_, String>(0))? {
         let table = table?;
-        report.count(source, &format!("library.{table} retired"), &table)?;
+        report.count(&source, &format!("library.{table} retired"), &table)?;
     }
-    let has_entity: bool = source.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='entity' AND type='table')",
-        [],
-        |r| r.get(0),
-    )?;
     for table in tables.keys().filter(|t| *t != "schema_migration") {
         let mut layout = Layout::new(reference, table)?;
-        let (db, expected) = if table == "entity" && !has_entity {
-            let rows = [
-                ("artist", "artist", 1),
-                ("recording", "recording", 2),
-                ("release_group", "release_group", 3),
-                ("release", "release", 4),
-                ("track_appearance", "track", 5),
-            ]
-            .map(|(from, kind, tag)| {
-                format!("SELECT id*8+{tag}, '{kind}', public_id, rev FROM {from}")
-            });
-            (source, rows.join(" UNION ALL "))
-        } else {
-            (&old, projection(table, &mut layout, true, server.is_some()))
-        };
-        let actual = projection(table, &mut layout, false, false);
+        let expected = projection(table, &mut layout, Some(version), server.is_some())?;
+        let actual = projection(table, &mut layout, None, false)?;
         report.compare(
             format!("library.{table}"),
-            (db, &expected),
+            (&old, &expected),
             (target, &actual),
             &layout.key,
         )?;
     }
-    Ok(())
+    coverage.finish(&old, "library", DISCARDS, report)
 }
