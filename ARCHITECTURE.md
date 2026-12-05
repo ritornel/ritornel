@@ -109,3 +109,4 @@ Detailed guides for shipped subsystems live under `docs/internals/`:
 - [`docs/internals/transcoding.md`](docs/internals/transcoding.md) — encoder profiles, cached encodes, tagged copies made for one transfer, scanned ReplayGain, verification commands and link-session downloads.
 - [`docs/internals/linking.md`](docs/internals/linking.md) — server identity, hub write guard, local owner credentials, sessions, tickets, media tokens, and listener transport bounds.
 - [`docs/internals/desktop.md`](docs/internals/desktop.md) — GPUI desktop workspace, server discovery, frame and whole-page navigation, virtualized walls and cover loading, History/Lean back views, queue, Settings, and offscreen testing.
+- [`docs/internals/cutover.md`](docs/internals/cutover.md) — `v0.1` to `v0.2` operator cutover runbook: pre-cutover drain, scrobble hold, scratch migration and offline restore verification, companion and fleet rollout ordering, and one-week rollback.
