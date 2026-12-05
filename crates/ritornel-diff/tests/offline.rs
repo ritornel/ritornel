@@ -155,6 +155,14 @@ fn migrated_hub_preserves_offline_snapshots() {
     let json = output(hub.run(&["--format", "json", "--stage", "2"]), true);
     let report: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(report["ledger"]["server.sync_choice to library"], 1);
+    let ledger = report["ledger"].as_object().unwrap();
+    assert!(ledger.contains_key("library.artist_key.decision_id discarded"));
+    assert!(ledger.contains_key("server.sync_plan discarded"));
+    assert!(
+        !ledger
+            .keys()
+            .any(|key| key.starts_with("server.sync_plan."))
+    );
     assert_eq!((hashes(&hub.old), hashes(&hub.new)), before);
 }
 
@@ -448,6 +456,14 @@ fn reports_readable_target_mode() {
     output(hub.run(&[]), true);
     fs::set_permissions(hub.new.join("server.db"), fs::Permissions::from_mode(0o644)).unwrap();
     assert!(output(hub.run(&[]), false).contains("v2 server.db mode 0600: failed"));
+    let standalone = Command::new(env!("CARGO_BIN_EXE_ritornel-diff"))
+        .args(["server", "--v1"])
+        .arg(hub.old.join("server.db"))
+        .arg("--v2")
+        .arg(hub.new.join("server.db"))
+        .output()
+        .unwrap();
+    assert!(output(standalone, false).contains("v2 server.db mode 0600: failed"));
 }
 
 #[test]
@@ -509,4 +525,109 @@ fn missing_schema_objects_are_named() {
     let out = output(hub.run(&[]), false);
     assert!(out.contains("trigger entity_no_update schema: failed"));
     assert!(out.contains("index artist_picture_picture schema: failed"));
+}
+
+#[test]
+fn planner_statistics_pass_parity() {
+    let hub = Hub::new();
+    for dir in [&hub.old, &hub.new] {
+        for file in ["server.db", "library.db"] {
+            Connection::open(dir.join(file))
+                .unwrap()
+                .execute_batch("ANALYZE")
+                .unwrap();
+        }
+    }
+    output(hub.run(&[]), true);
+}
+
+#[test]
+fn item_facts_compare_the_claim_multiset() {
+    let hub = Hub::new();
+    let db = Connection::open(hub.new.join("library.db")).unwrap();
+    let claims = || {
+        db.query_row(
+            "SELECT claims_json FROM source_item_facts WHERE revision_id=1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let before = claims();
+    db.execute_batch(
+        "UPDATE source_item_facts SET claims_json=(
+        SELECT json_group_array(json(value) ORDER BY key DESC) FROM json_each(claims_json)
+    ) WHERE revision_id=1",
+    )
+    .unwrap();
+    assert_ne!(claims(), before);
+    output(hub.run(&[]), true);
+    db.execute_batch(
+        "UPDATE source_item_facts SET claims_json=json_remove(claims_json,'$[0]')
+        WHERE revision_id=1",
+    )
+    .unwrap();
+    let out = output(hub.run(&[]), false);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("library.source_item_facts:") && l.contains("mismatched keys"))
+    );
+}
+
+#[test]
+fn active_jobs_refuse_server_parity() {
+    let hub = Hub::new();
+    for (dir, uuid) in [(&hub.old, "public_id"), (&hub.new, "public_uuid")] {
+        Connection::open(dir.join("server.db"))
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO job({uuid}, kind,params_json,created_at_ms)
+            VALUES(zeroblob(16),'scan','{{}}',0)"
+            ))
+            .unwrap();
+    }
+    assert!(output(hub.run(&[]), false).contains("server.job terminal: failed"));
+}
+
+#[test]
+fn unfinished_eject_refuses_server_parity() {
+    let hub = Hub::new();
+    Connection::open(hub.old.join("server.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO sync_eject_open VALUES(zeroblob(16),zeroblob(16))")
+        .unwrap();
+    assert!(output(hub.run(&[]), false).contains("server.sync_eject_open empty: failed"));
+}
+
+#[test]
+fn backup_requires_only_durable_fk_parents() {
+    let r = Restore::new();
+    for dir in [&r.source, &r.backup, &r.restored] {
+        let db = Connection::open(dir.join("library.db")).unwrap();
+        db.execute_batch("INSERT INTO entity VALUES(10,'recording',zeroblob(16),7)")
+            .unwrap();
+        if dir == &r.backup {
+            db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE recording")
+                .unwrap();
+        } else {
+            db.execute_batch("INSERT INTO recording(id,public_id,rev) VALUES(10,zeroblob(16),7)")
+                .unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO listener_rating
+            (listener_id,recording_id,kind,actor_kind,rated_at_ms,rev)
+            VALUES(1,10,'love','person',100,7)",
+        )
+        .unwrap();
+    }
+    output(r.check(None), true);
+    Connection::open(r.backup.join("library.db"))
+        .unwrap()
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+        INSERT INTO listener_rating(listener_id,recording_id,kind,actor_kind,rated_at_ms,rev)
+        VALUES(99,10,'love','person',100,7)",
+        )
+        .unwrap();
+    assert!(output(r.check(None), false).contains("backup library foreign_key_check: failed"));
 }

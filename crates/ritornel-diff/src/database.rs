@@ -9,6 +9,16 @@ use url::Url;
 
 use crate::{Report, Result};
 
+pub(super) fn scratch() -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_URI;
+    let db = Connection::open_in_memory_with_flags(flags)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY")?;
+    crate::library::register_claim_order(&db)?;
+    Ok(db)
+}
+
 type SchemaObject = (String, String, String, Option<String>);
 
 pub(crate) struct Input {
@@ -20,7 +30,7 @@ impl Input {
     pub(crate) fn inspect(
         path: &Path,
         label: &str,
-        _check_mode: bool,
+        check_mode: bool,
         report: &mut Report,
     ) -> Result<Self> {
         let canonical = path.canonicalize()?;
@@ -45,8 +55,10 @@ impl Input {
                 .insert(format!("{label} {name}{suffix} absent"), absent);
             clean &= absent;
         }
+        #[cfg(not(unix))]
+        let _ = check_mode;
         #[cfg(unix)]
-        if _check_mode {
+        if check_mode {
             use std::os::unix::fs::PermissionsExt;
             let ok = fs::metadata(&canonical)?.permissions().mode() & 0o7777 == 0o600;
             report
@@ -62,6 +74,7 @@ impl Input {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+        crate::library::register_claim_order(&db)?;
         Ok(db)
     }
 
@@ -110,7 +123,8 @@ impl Database {
         let objects = |db: &Connection| -> rusqlite::Result<BTreeSet<SchemaObject>> {
             db.prepare(
                 "SELECT type,name,tbl_name,sql FROM sqlite_schema
-                WHERE name NOT GLOB 'sqlite_autoindex_*' AND name <> 'sqlite_sequence'",
+                WHERE name NOT GLOB 'sqlite_autoindex_*' AND name <> 'sqlite_sequence'
+                AND name NOT GLOB 'sqlite_stat*'",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect()
@@ -161,11 +175,16 @@ impl Database {
         report
             .checks
             .insert(format!("{prefix} integrity_check"), ok);
-        let ok = db
-            .prepare("PRAGMA foreign_key_check")?
-            .query([])?
-            .next()?
-            .is_none();
+        let mut fk = db.prepare("PRAGMA foreign_key_check")?;
+        let mut violations = fk.query([])?;
+        let mut ok = true;
+        while let Some(row) = violations.next()? {
+            let parent = row.get::<_, String>(2)?;
+            if label != "backup" || tables.get(&parent).is_none_or(|t| t.backup) {
+                ok = false;
+                break;
+            }
+        }
         report
             .checks
             .insert(format!("{prefix} foreign_key_check"), ok);
@@ -187,11 +206,33 @@ pub(crate) fn sidecars(dir: &Path, label: &str, report: &mut Report) -> Result<(
     Ok(())
 }
 
-pub(super) fn fields(db: &Connection) -> rusqlite::Result<BTreeSet<(String, String)>> {
+pub(super) fn fields(
+    db: &Connection,
+    schema: &str,
+) -> rusqlite::Result<BTreeSet<(String, String)>> {
     db.prepare(
-        "SELECT t.name,c.name FROM pragma_table_list t JOIN pragma_table_xinfo(t.name) c
-        WHERE t.schema='main' AND t.name NOT GLOB 'sqlite_*'",
+        "SELECT t.name,c.name FROM pragma_table_list t JOIN pragma_table_xinfo(t.name,?1) c
+        WHERE t.schema=?1 AND t.type IN ('table','virtual','shadow') AND c.hidden<>1
+        AND (t.name NOT GLOB 'sqlite_*' OR t.name='sqlite_sequence')",
     )?
-    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .query_map([schema], |r| Ok((r.get(0)?, r.get(1)?)))?
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_attaches_inputs_read_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("snapshot #1.db");
+        Connection::open(&path)?.execute_batch("CREATE TABLE sample(id INTEGER PRIMARY KEY)")?;
+        let input = Input::inspect(&path, "source", false, &mut Report::default())?;
+        let db = scratch()?;
+        input.attach(&db, "source")?;
+        assert!(db.is_readonly("source")?);
+        assert!(!db.query_row("PRAGMA trusted_schema", [], |r| r.get::<_, bool>(0))?);
+        Ok(())
+    }
 }

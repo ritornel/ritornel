@@ -14,19 +14,12 @@ type Fields = BTreeSet<(String, String)>;
 pub(super) struct Coverage {
     read: Arc<Mutex<Fields>>,
     fields: Fields,
+    schema: &'static str,
 }
 
 impl Coverage {
     pub(super) fn start(db: &mut Connection, schema: &'static str) -> Result<Self> {
-        let fields = db
-            .prepare(
-                "SELECT t.name,c.name FROM pragma_table_list t
-            JOIN pragma_table_xinfo(t.name,?1) c WHERE t.schema=?1
-            AND t.type IN ('table','virtual','shadow')
-            AND (t.name NOT GLOB 'sqlite_*' OR t.name='sqlite_sequence') AND c.hidden<>1",
-            )?
-            .query_map([schema], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let fields = crate::database::fields(db, schema)?;
         let read = Arc::new(Mutex::new(Fields::new()));
         let captured = Arc::clone(&read);
         db.authorizer(Some(move |ctx: AuthContext<'_>| {
@@ -43,7 +36,20 @@ impl Coverage {
             }
             Authorization::Allow
         }))?;
-        Ok(Self { fields, read })
+        Ok(Self {
+            fields,
+            read,
+            schema,
+        })
+    }
+
+    pub(super) fn require_fields(&self, table: &str, columns: &str) -> Result<()> {
+        for col in columns.split_whitespace() {
+            if !self.fields.contains(&(table.into(), col.into())) {
+                return Err(format!("missing source column {table}.{col}").into());
+            }
+        }
+        Ok(())
     }
 
     /// A server-only comparison has no library output. Record exactly which fields travel
@@ -56,16 +62,13 @@ impl Coverage {
         rows: i64,
         report: &mut Report,
     ) -> Result<()> {
+        self.require_fields(table, columns)?;
         let mut fields = self
             .read
             .lock()
             .map_err(|_| "column accounting interrupted")?;
         for col in columns.split_whitespace() {
-            let field = (table.to_owned(), col.to_owned());
-            if !self.fields.contains(&field) {
-                return Err(format!("missing source column {table}.{col}").into());
-            }
-            fields.insert(field);
+            fields.insert((table.into(), col.into()));
             report
                 .ledger
                 .insert(format!("server.{table}.{col} to {destination}"), rows);
@@ -85,35 +88,33 @@ impl Coverage {
             .lock()
             .map_err(|_| "column accounting interrupted")?
             .clone();
-        let mut counts = BTreeMap::new();
-        for field in &self.fields {
-            if read.contains(field) {
-                continue;
-            }
-            let (table, col) = field;
-            let discarded = discards
+        let mut discarded = BTreeMap::<_, Vec<_>>::new();
+        for (table, col) in self.fields.difference(&read) {
+            if discards
                 .iter()
                 .chain(INTERNAL)
-                .any(|(t, cs)| *t == table && cs.split_whitespace().any(|c| c == col));
-            if discarded {
-                let count = match counts.get(table) {
-                    Some(count) => *count,
-                    None => {
-                        let count =
-                            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
-                                r.get::<_, i64>(0)
-                            })?;
-                        counts.insert(table, count);
-                        count
-                    }
-                };
-                report
-                    .ledger
-                    .insert(format!("{name}.{table}.{col} discarded"), count);
+                .any(|(t, cs)| *t == table && cs.split_whitespace().any(|c| c == col))
+            {
+                discarded.entry(table).or_default().push(col);
             } else {
                 report
                     .checks
                     .insert(format!("{name}.{table}.{col} unaccounted"), false);
+            }
+        }
+        for (table, columns) in discarded {
+            let from = format!(r#""{}"."{table}""#, self.schema);
+            let total = self.fields.iter().filter(|(t, _)| t == table).count();
+            if columns.len() == total {
+                report.count(db, &format!("{name}.{table} discarded"), &from)?;
+            } else {
+                let sql = format!("SELECT count(*) FROM {from}");
+                let count = db.query_row(&sql, [], |r| r.get(0))?;
+                for col in columns {
+                    report
+                        .ledger
+                        .insert(format!("{name}.{table}.{col} discarded"), count);
+                }
             }
         }
         Ok(())

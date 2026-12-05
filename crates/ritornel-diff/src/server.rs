@@ -92,17 +92,6 @@ pub(crate) fn compare(
             &layout.key,
         )?;
     }
-    for table in [
-        "schema_migration",
-        "sqlite_sequence",
-        "sync_plan",
-        "sync_plan_action",
-        "sync_target_cache",
-        "transcode_pin",
-        "sync_eject_open",
-    ] {
-        report.count(old, &format!("server.{table} dropped"), table)?;
-    }
     for (label, from) in [
         ("sync_choice dropped", "sync_choice WHERE choice <> 'skip'"),
         (
@@ -142,6 +131,19 @@ pub(crate) fn compare(
         ejects,
         report,
     )?;
+    for (name, from) in [
+        (
+            "job terminal",
+            "job WHERE state IN ('queued','running','cancelling')",
+        ),
+        ("sync_eject_open empty", "sync_eject_open"),
+    ] {
+        let sql = format!("SELECT NOT EXISTS (SELECT 1 FROM {from})");
+        report.checks.insert(
+            format!("server.{name}"),
+            old.query_row(&sql, [], |r| r.get(0))?,
+        );
+    }
     let unpaired: i64 = old.query_row(
         "SELECT (SELECT count(*) FROM outbox o
          LEFT JOIN listen_staging l ON l.listen_id=o.dedupe_key
@@ -154,32 +156,33 @@ pub(crate) fn compare(
     report
         .checks
         .insert("server.outbox paired".into(), unpaired == 0);
-    coverage.finish(
-        old,
-        "server",
-        &[
-            ("schema_migration", "version name checksum applied_at_ms"),
-            ("outbox", "id"),
-            ("session", "kind"),
-            (
-                "transcode_pin",
-                "boot_id created_at_ms entry_id id owner_kind pin_id",
-            ),
-            (
-                "sync_plan",
-                "basis fits id inputs_hash library_revision made_at_ms summary_json target_pid",
-            ),
-            (
-                "sync_plan_action",
-                "action_pid album_pid appearance_pid bytes detail_json exact id kind
+    let discards = &[
+        ("schema_migration", "version name checksum applied_at_ms"),
+        ("outbox", "id"),
+        ("session", "kind"),
+        (
+            "transcode_pin",
+            "boot_id created_at_ms entry_id id owner_kind pin_id",
+        ),
+        (
+            "sync_plan",
+            "basis fits id inputs_hash library_revision made_at_ms summary_json target_pid",
+        ),
+        (
+            "sync_plan_action",
+            "action_pid album_pid appearance_pid bytes detail_json exact id kind
             object_key ordinal plan_id projection_key reason rule_pid",
-            ),
-            ("sync_eject_open", "command_id target_pid"),
-            (
-                "sync_target_cache",
-                "room_json target_pid updated_at_ms wanted_json",
-            ),
-        ],
-        report,
-    )
+        ),
+        ("sync_eject_open", "command_id target_pid"),
+        (
+            "sync_target_cache",
+            "room_json target_pid updated_at_ms wanted_json",
+        ),
+    ];
+    // The server has one accepted v0.1 layout. Even discarded fields must exist.
+    for &(table, cols) in discards {
+        coverage.require_fields(table, cols)?;
+    }
+    coverage.require_fields("sqlite_sequence", "name seq")?;
+    coverage.finish(old, "server", discards, report)
 }

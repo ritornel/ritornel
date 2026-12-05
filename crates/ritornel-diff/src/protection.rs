@@ -25,8 +25,7 @@ pub(super) struct Protection {
 
 impl Protection {
     pub(super) fn new(kind: Database, source: &Input, backup: &Path) -> Result<Self> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("PRAGMA temp_store=MEMORY")?;
+        let db = crate::database::scratch()?;
         source.attach(&db, "source")?;
         let taken = match kind {
             Database::Library => holds(&db, backup)?,
@@ -38,7 +37,7 @@ impl Protection {
                     SELECT id,key,value_json FROM server_setting;
                     INSERT INTO protected_server_setting(key,value_json)
                     SELECT service || '.scrobbling_place','null' FROM service_session
-                    WHERE scrobble_from_ms IS NOT NULL
+                    WHERE scrobble_from_ms IS NOT NULL ORDER BY id
                     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;",
                 )?;
                 None

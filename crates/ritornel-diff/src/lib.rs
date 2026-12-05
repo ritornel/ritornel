@@ -109,20 +109,28 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
     }
     let manifest = manifest()?;
     let mut report = Report::default();
-    if matches!(scope, Scope::Hub) {
-        database::sidecars(v1, "v1", &mut report)?;
-        database::sidecars(v2, "v2", &mut report)?;
-    }
-    for db in [Database::Library, Database::Server] {
-        let hub = matches!(scope, Scope::Hub);
-        match (scope, db) {
-            (Scope::Library, Database::Server) | (Scope::Server, Database::Library) => continue,
-            _ => {}
+    let hub = matches!(scope, Scope::Hub);
+    let databases: &[Database] = match scope {
+        Scope::Hub => {
+            database::sidecars(v1, "v1", &mut report)?;
+            database::sidecars(v2, "v2", &mut report)?;
+            &[Database::Library, Database::Server]
         }
+        Scope::Library => &[Database::Library],
+        Scope::Server => &[Database::Server],
+    };
+    let mut inputs = Vec::new();
+    for db in databases {
         let path = |dir: &Path| if hub { db.path(dir) } else { dir.into() };
         let source = Input::inspect(&path(v1), "v1", false, &mut report)?;
-        let target = Input::inspect(&path(v2), "v2", hub, &mut report)?;
-        if !(source.clean && target.clean) {
+        let target = Input::inspect(&path(v2), "v2", true, &mut report)?;
+        inputs.push((*db, source, target));
+    }
+    let server = inputs
+        .iter()
+        .find_map(|(db, source, _)| (hub && matches!(db, Database::Server)).then_some(source));
+    for (db, source, target) in &inputs {
+        if !(source.clean && target.clean) || server.is_some_and(|s| !s.clean) {
             continue;
         }
         let mut target = target.open()?;
@@ -132,24 +140,7 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
         let target_coverage = coverage::Coverage::start(&mut target, "main")?;
         match db {
             Database::Library => {
-                let server = if hub {
-                    let input =
-                        Input::inspect(&Database::Server.path(v1), "v1", false, &mut report)?;
-                    if !input.clean {
-                        continue;
-                    }
-                    Some(input)
-                } else {
-                    None
-                };
-                library::compare(
-                    &source,
-                    server.as_ref(),
-                    &target,
-                    &reference,
-                    tables,
-                    &mut report,
-                )?;
+                library::compare(source, server, &target, &reference, tables, &mut report)?;
             }
             Database::Server => {
                 server::compare(
@@ -183,12 +174,8 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
 }
 
 /// Compare backed-up rows on both legs, then rebuilt projections against the source snapshot.
-pub fn restore(source: &Path, backup: &Path, restored: &Path) -> Result<Report> {
-    restore_expected(source, backup, restored, None)
-}
-
-/// Use a separate post-protection snapshot as the reference for rebuilt projections.
-pub fn restore_expected(
+/// An optional reference supplies post-protection projections in place of the source.
+pub fn restore(
     source: &Path,
     backup: &Path,
     restored: &Path,
@@ -196,44 +183,48 @@ pub fn restore_expected(
 ) -> Result<Report> {
     let manifest = manifest()?;
     let mut report = Report::default();
-    if let Some(dir) = expected {
-        database::sidecars(dir, "expected", &mut report)?;
-    }
-    let inputs = [
+    let mut inputs = vec![
         (source, "source"),
         (backup, "backup"),
         (restored, "restored"),
     ];
-    for (dir, label) in inputs {
+    if let Some(dir) = expected {
+        inputs.push((dir, "expected"));
+    }
+    for &(dir, label) in &inputs {
         database::sidecars(dir, label, &mut report)?;
     }
     for db in [Database::Library, Database::Server] {
         let tables = manifest.get(db.name()).ok_or("missing table manifest")?;
         let reference = db.reference()?;
         let mut connections = Vec::new();
-        for (dir, label) in inputs {
-            let input = Input::inspect(&db.path(dir), label, label != "source", &mut report)?;
+        for &(dir, label) in &inputs {
+            let input = Input::inspect(
+                &db.path(dir),
+                label,
+                matches!(label, "backup" | "restored"),
+                &mut report,
+            )?;
             if input.clean {
                 let conn = input.open()?;
                 db.verify(&conn, &reference, label, &mut report, tables)?;
                 connections.push((input, conn));
             }
         }
-        let [(source_input, source), (_, backup_db), (_, restored)] = connections.as_slice() else {
+        if connections.len() != inputs.len() {
+            continue;
+        }
+        let [
+            (source_input, source),
+            (_, backup_db),
+            (_, restored),
+            expected @ ..,
+        ] = connections.as_slice()
+        else {
             continue;
         };
         let protected = protection::Protection::new(db, source_input, backup)?;
-        let projected = if let Some(dir) = expected {
-            let input = Input::inspect(&db.path(dir), "expected", false, &mut report)?;
-            if !input.clean {
-                continue;
-            }
-            let conn = input.open()?;
-            db.verify(&conn, &reference, "expected", &mut report, tables)?;
-            Some(conn)
-        } else {
-            None
-        };
+        let projected = expected.first().map_or(source, |(_, db)| db);
         for (table, rule) in tables {
             let mut layout = Layout::new(&reference, table)?;
             let sql = if matches!(db, Database::Library) && rule.role.starts_with("derived_") {
@@ -270,7 +261,7 @@ pub fn restore_expected(
                         .insert(format!("backup {}.{table} empty", db.name()), count == 0);
                 }
                 let expected = if rule.role.starts_with("derived_") {
-                    projected.as_ref().unwrap_or(source)
+                    projected
                 } else {
                     &reference
                 };

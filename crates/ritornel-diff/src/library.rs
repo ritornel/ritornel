@@ -12,8 +12,13 @@ use serde_json::Value;
 use crate::coverage::Coverage;
 use crate::{Input, Layout, Report, Result, Tables};
 
-const RETIRED_KEYS: &str = "('identity.resolution_pending','corrections.layout_version',
-    'corrections.layouts_pending','corrections.reader_version','corrections.proposer_version')";
+const RETIRED_SETTINGS: &[&str] = &[
+    "identity.resolution_pending",
+    "corrections.layout_version",
+    "corrections.layouts_pending",
+    "corrections.reader_version",
+    "corrections.proposer_version",
+];
 
 const PLACEMENT: &str = "(SELECT a.source_item_id,a.recording_id,a.appearance_id AS track_id,
     d.method,d.actor_kind <> 'resolver' AS by_user,d.needs_review,across_albums(d.evidence_json)
@@ -191,6 +196,20 @@ fn skips(has_choices: bool, hub: bool) -> String {
     )
 }
 
+/// A claim collection has no ordering. Keep each member's type, content and multiplicity.
+pub(super) fn register_claim_order(db: &Connection) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY;
+    db.create_scalar_function("ordered_claims", 1, flags, |ctx| {
+        let json = ctx.get_raw(0).as_str()?;
+        let mut claims: Vec<&serde_json::value::RawValue> = serde_json::from_str(json)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        claims.sort_unstable_by_key(|claim| claim.get());
+        serde_json::to_string(&claims).map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+    })
+}
+
 pub(super) fn projection(
     table: &str,
     layout: &mut Layout,
@@ -214,6 +233,7 @@ pub(super) fn projection(
     let mut columns = Vec::new();
     for (i, col) in layout.columns.iter().enumerate() {
         let expression = match (table, col.as_str()) {
+            ("source_item_facts", "claims_json") => "ordered_claims(t.claims_json)".into(),
             ("artist_credit", "id") | ("artist_credit_name", "artist_credit_id") => credit(col),
             ("artist_credit_name", "id") => {
                 let parent = layout
@@ -290,7 +310,9 @@ pub(super) fn projection(
     };
     let tail = match table {
         "sync_target" if hub => " LEFT JOIN hub.sync_eject e ON e.target_pid=t.public_id".into(),
-        "library_setting" if before(16) => format!(" WHERE t.key NOT IN {RETIRED_KEYS}"),
+        "library_setting" if before(16) => {
+            format!(" WHERE t.key NOT IN ('{}')", RETIRED_SETTINGS.join("','"))
+        }
         _ => String::new(),
     };
     Ok(format!("SELECT {} FROM {from} t{tail}", columns.join(", ")))
@@ -309,22 +331,21 @@ pub(super) fn compare(
     if version == 0 {
         return Err("missing v0.1 library migration ledger".into());
     }
-    let mut old = Connection::open_in_memory()?;
-    old.execute_batch("PRAGMA temp_store=MEMORY")?;
+    let mut old = crate::database::scratch()?;
     let schema = if version < 13 {
         // Only pre-v12 libraries need a writable copy. No scratch files are created.
-        let mut frozen = Connection::open_in_memory()?;
+        let mut frozen = crate::database::scratch()?;
         in_place(&mut frozen, version)?;
-        let fields = crate::database::fields(&source)?;
+        let fields = crate::database::fields(&source, "main")?;
         if let Some((table, col)) = fields
-            .symmetric_difference(&crate::database::fields(&frozen)?)
+            .symmetric_difference(&crate::database::fields(&frozen, "main")?)
             .next()
         {
             return Err(format!("unexpected v0.1 schema difference: {table}.{col}").into());
         }
         Backup::new(&source, &mut old)?.run_to_completion(256, Duration::ZERO, None)?;
         in_place(&mut old, 13)?;
-        for (table, col) in fields.difference(&crate::database::fields(&old)?) {
+        for (table, col) in fields.difference(&crate::database::fields(&old, "main")?) {
             report.count(
                 &source,
                 &format!("library.{table}.{col} retired before v12"),
@@ -355,13 +376,7 @@ pub(super) fn compare(
     }
     if version < 16 {
         old.execute_batch(include_str!("projections/facts.sql"))?;
-        for key in [
-            "identity.resolution_pending",
-            "corrections.layout_version",
-            "corrections.layouts_pending",
-            "corrections.reader_version",
-            "corrections.proposer_version",
-        ] {
+        for key in RETIRED_SETTINGS {
             report.count(
                 &old,
                 &format!("library.library_setting retired {key}"),
@@ -410,10 +425,8 @@ pub(super) fn compare(
         "SELECT name FROM sqlite_schema WHERE type='table'
         AND name IN ('answer','answer_rule','answer_rule_item','answer_dependency','answer_join',
             'answer_redirect','answer_value','metadata_edit','identity_exclusion',
-            'alias_observation','metadata_source','metadata_claim','identifier_claim','proposal',
-            'proposal_item',
-            'proposal_candidate','proposal_evidence','evidence_claim','evidence_disc',
-            'evidence_disc_item','device_counter_observed')",
+            'alias_observation','metadata_source','metadata_claim','identifier_claim',
+            'device_counter_observed')",
     )?;
     for table in retired.query_map([], |row| row.get::<_, String>(0))? {
         let table = table?;

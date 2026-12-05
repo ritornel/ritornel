@@ -67,7 +67,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             backup,
             restored,
             expected,
-        } => ritornel_diff::restore_expected(&source, &backup, &restored, expected.as_deref()),
+        } => ritornel_diff::restore(&source, &backup, &restored, expected.as_deref()),
     }?;
     let mut out = io::stdout().lock();
     match cli.format {
