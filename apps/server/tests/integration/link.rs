@@ -18,10 +18,10 @@ use ritornel_client::contract::{
     LibraryCreateParams, LinkInviteParams, LinkListenParams, LinkManageParams, LinkPingParams,
     LinkRequest, LinkStatus, ListKind, ListOpenParams, ListWindowParams, ListenTaken,
     MIN_CONTRACT_VERSION, NoParams, Permission, PermissionSet, PlaySource, PlaybackCommandParams,
-    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, Query, QueueWindowParams,
-    RatingSetParams, Row, ScanStartParams, SecretString, SecretUrl, ServerRole, SetBy,
-    SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, ViewParams, Window, capability,
-    hex, link_request_proof, route,
+    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, Query, QueueOrder,
+    QueueWindowParams, RatingSetParams, Row, ScanStartParams, SecretString, SecretUrl, ServerRole,
+    SetBy, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, ViewParams, Window,
+    capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -1169,28 +1169,31 @@ async fn play_to_the_end(client: &mut Client, source: PlaySource) {
     loop {
         if let Event::Playback(event) = client.next_event().await.unwrap().unwrap()
             && event.state.status == PlaybackStatus::Stopped
-            && event.state.queue_revision >= play.queue_revision
+            && event.state.queue_revision == play.queue_revision
         {
             break;
         }
     }
     client.unsubscribe(&[Topic::Playback]).await.unwrap();
-    // Stopped with every entry failed is not the end of a play.
+    // Stopped with every attempted entry failed is not the end of a play.
     let queue = client
         .call::<QueueWindow>(&QueueWindowParams {
             player: None,
             offset: 0,
             limit: None,
-            order: None,
+            order: Some(QueueOrder::Play),
         })
         .await
         .unwrap();
+    assert_eq!(queue.queue_revision, play.queue_revision);
+    let reached = queue
+        .current_index
+        .expect("stopped without an active queue entry") as usize;
     assert!(
-        queue
-            .entries
+        queue.entries[..=reached]
             .iter()
             .any(|entry| entry.failed_reason.is_none()),
-        "no entry played: {queue:?}"
+        "no attempted entry played: {queue:?}"
     );
 }
 
