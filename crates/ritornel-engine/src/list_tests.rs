@@ -794,9 +794,9 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     // The release no file reaches, and its song (now linked via derived
     // entity_successor to the live album its file joined).
     let reached =
-        "EXISTS (SELECT 1 FROM assignment a JOIN source_item si ON si.id = a.source_item_id
-                    WHERE a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
-                      AND si.item_kind = 'file' AND si.retired_at_ms IS NULL)";
+        "EXISTS (SELECT 1 FROM placement a JOIN source_item si ON si.id = a.source_item_id
+                    WHERE a.track_id = ta.id AND si.item_kind = 'file'
+                      AND si.retired_at_ms IS NULL)";
     let ghost = rig.one(&format!(
         "SELECT r.id, rg.public_id, ta.id FROM release r
          JOIN release_group rg ON rg.id = r.release_group_id
@@ -1235,9 +1235,9 @@ fn a_song_no_file_reaches_any_more_keeps_its_record_in_no_list() {
     };
     // Its files are another song's now, or it is merged into another.
     let retired = "UPDATE source_item SET retired_at_ms = 1 WHERE id IN (
-         SELECT asg.source_item_id FROM assignment asg
-         JOIN track_appearance ta ON ta.id = asg.appearance_id
-         WHERE asg.superseded_at_ms IS NULL AND ta.public_id = ";
+         SELECT asg.source_item_id FROM placement asg
+         JOIN track_appearance ta ON ta.id = asg.track_id
+         WHERE ta.public_id = ";
     let merged = "INSERT OR IGNORE INTO entity_successor (entity_id, kind, successor_id, rev)
          SELECT ta.id, 'track',
            (SELECT o.id FROM track_appearance o WHERE o.id <> ta.id

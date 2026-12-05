@@ -5,11 +5,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ritornel_contract::{
-    EntityProvenance, Id, InspectEntityKind, InspectedAssignment, InspectedAudioAsset,
-    InspectedDelivery, InspectedIdentifierClaim, InspectedIdentityDecision,
-    InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
-    InspectedObservation, InspectedPlayCorrection, InspectedSourceItem, InspectedSourceRevision,
-    LibraryRevisionEntry, LibraryRevisionsPage, PlayProvenance, hex,
+    EntityProvenance, Id, InspectEntityKind, InspectedAudioAsset, InspectedDelivery,
+    InspectedIdentifierClaim, InspectedIdentityExclusion, InspectedIngestConflict,
+    InspectedMetadataClaim, InspectedObservation, InspectedPlayCorrection, InspectedSourceItem,
+    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, PlayProvenance, hex,
 };
 use ritornel_store::ops::{
     clamp_limit, format_key, id_from_blob, truncate_text, unsigned, unsigned_u32,
@@ -85,7 +84,6 @@ struct EntityTarget {
     title: Option<String>,
     artist: Option<String>,
     source_item_ids: Vec<i64>,
-    entity_decision_target: Option<(&'static str, i64, i64)>,
 }
 
 impl LibraryStore {
@@ -286,7 +284,7 @@ impl LibraryStore {
                         };
                         let mut stmt = connection.prepare(
                             "SELECT DISTINCT a.source_item_id
-                             FROM assignment a
+                             FROM placement a
                              LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
                              WHERE coalesce(s.successor_id, a.recording_id) = ?1
                              ORDER BY a.source_item_id ASC
@@ -303,7 +301,6 @@ impl LibraryStore {
                             title,
                             artist,
                             source_item_ids: ids,
-                            entity_decision_target: Some(("recording", row_id, canonical_row_id)),
                         }
                     }
                     InspectEntityKind::Appearance => {
@@ -339,10 +336,10 @@ impl LibraryStore {
                         };
                         let mut stmt = connection.prepare(
                             "SELECT DISTINCT a.source_item_id
-                             FROM assignment a
-                             LEFT JOIN entity_successor s ON s.entity_id = a.appearance_id
-                             WHERE a.appearance_id IS NOT NULL
-                               AND coalesce(s.successor_id, a.appearance_id) = ?1
+                             FROM placement a
+                             LEFT JOIN entity_successor s ON s.entity_id = a.track_id
+                             WHERE a.track_id IS NOT NULL
+                               AND coalesce(s.successor_id, a.track_id) = ?1
                              ORDER BY a.source_item_id ASC
                              LIMIT ?2",
                         )?;
@@ -357,11 +354,6 @@ impl LibraryStore {
                             title,
                             artist,
                             source_item_ids: ids,
-                            entity_decision_target: Some((
-                                "track_appearance",
-                                row_id,
-                                canonical_row_id,
-                            )),
                         }
                     }
                     InspectEntityKind::Release => {
@@ -391,8 +383,8 @@ impl LibraryStore {
                         };
                         let mut stmt = connection.prepare(
                             "SELECT DISTINCT a.source_item_id
-                             FROM assignment a
-                             JOIN track_appearance ta ON ta.id = a.appearance_id
+                             FROM placement a
+                             JOIN track_appearance ta ON ta.id = a.track_id
                              LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
                              WHERE ta.release_id IS NOT NULL
                                AND coalesce(s.successor_id, ta.release_id) = ?1
@@ -410,7 +402,6 @@ impl LibraryStore {
                             title,
                             artist,
                             source_item_ids: ids,
-                            entity_decision_target: Some(("release", row_id, canonical_row_id)),
                         }
                     }
                     InspectEntityKind::SourceItem => {
@@ -429,7 +420,6 @@ impl LibraryStore {
                             title: None,
                             artist: None,
                             source_item_ids: vec![row_id],
-                            entity_decision_target: None,
                         }
                     }
                     InspectEntityKind::AudioAsset => {
@@ -458,7 +448,6 @@ impl LibraryStore {
                             title: None,
                             artist: None,
                             source_item_ids: ids,
-                            entity_decision_target: None,
                         }
                     }
                 };
@@ -467,7 +456,6 @@ impl LibraryStore {
                     title,
                     artist,
                     source_item_ids,
-                    entity_decision_target,
                 } = target;
 
                 let mut source_items = Vec::with_capacity(source_item_ids.len());
@@ -482,33 +470,6 @@ impl LibraryStore {
                     }
                 }
 
-                let entity_decisions = if let Some((entity_kind, row_id, canonical_row_id)) =
-                    entity_decision_target
-                {
-                    let mut stmt = connection.prepare(
-                        "SELECT id, action, method, resolver_version, score, runner_up_gap,
-                                needs_review, actor_kind, rationale, decided_at_ms, evidence_json,
-                                actor_session_pid
-                         FROM identity_decision
-                         WHERE entity_kind = ?1
-                           AND (entity_id IN (?2, ?3) OR target_entity_id IN (?2, ?3))
-                         ORDER BY id DESC
-                         LIMIT ?4",
-                    )?;
-                    let rows = stmt.query_map(
-                        rusqlite::params![
-                            entity_kind,
-                            row_id,
-                            canonical_row_id,
-                            MAX_PROVENANCE_CHILDREN
-                        ],
-                        map_identity_decision_row,
-                    )?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                } else {
-                    Vec::new()
-                };
-
                 Ok(Some(EntityProvenance {
                     kind,
                     id,
@@ -516,7 +477,7 @@ impl LibraryStore {
                     title,
                     artist,
                     source_items,
-                    entity_decisions,
+                    entity_decisions: Vec::new(),
                 }))
             })
         })
@@ -756,27 +717,6 @@ impl LibraryStore {
     }
 }
 
-fn map_identity_decision_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<InspectedIdentityDecision> {
-    let evidence_json: String = row.get(10)?;
-    let session_pid: Option<Vec<u8>> = row.get(11)?;
-    Ok(InspectedIdentityDecision {
-        id: row.get(0)?,
-        action: row.get(1)?,
-        method: row.get(2)?,
-        resolver_version: unsigned_u32(row.get(3)?),
-        score: row.get(4)?,
-        runner_up_gap: row.get(5)?,
-        needs_review: row.get::<_, i64>(6)? != 0,
-        actor_kind: row.get(7)?,
-        actor_session_id: session_pid.as_deref().and_then(id_from_blob),
-        rationale: row.get(8)?,
-        decided_at_ms: row.get(9)?,
-        evidence: parse_json_or_string(&evidence_json),
-    })
-}
-
 fn map_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InspectedDelivery> {
     Ok(InspectedDelivery {
         id: row.get(0)?,
@@ -958,47 +898,6 @@ fn load_inspected_source_item(
         (Vec::new(), Vec::new())
     };
 
-    let assignments = {
-        let mut stmt = connection.prepare(
-            "SELECT a.id, rec.public_id, ta.public_id, a.decision_id,
-                    a.effective_from_ms, a.superseded_at_ms
-             FROM assignment a
-             JOIN recording rec ON rec.id = a.recording_id
-             LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
-             WHERE a.source_item_id = ?1
-             ORDER BY a.id DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map([si_id, MAX_PROVENANCE_CHILDREN], |row| {
-            let app_pid: Option<Vec<u8>> = row.get(2)?;
-            let superseded_at_ms: Option<i64> = row.get(5)?;
-            Ok(InspectedAssignment {
-                id: row.get(0)?,
-                recording_id: id_from_column(row, 1)?,
-                appearance_id: app_pid.as_deref().and_then(id_from_blob),
-                decision_id: row.get(3)?,
-                effective_from_ms: row.get(4)?,
-                superseded_at_ms,
-                current: superseded_at_ms.is_none(),
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    let decisions = {
-        let mut stmt = connection.prepare(
-            "SELECT id, action, method, resolver_version, score, runner_up_gap,
-                    needs_review, actor_kind, rationale, decided_at_ms, evidence_json,
-                    actor_session_pid
-             FROM identity_decision
-             WHERE source_item_id = ?1
-             ORDER BY id DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map([si_id, MAX_PROVENANCE_CHILDREN], map_identity_decision_row)?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
     let exclusions = {
         let mut stmt = connection.prepare(
             "SELECT d.id, rec.public_id, coalesce(d.actor_kind, d.decision_origin),
@@ -1045,8 +944,8 @@ fn load_inspected_source_item(
         revisions,
         identifier_claims,
         metadata_claims,
-        assignments,
-        decisions,
+        assignments: Vec::new(),
+        decisions: Vec::new(),
         exclusions,
     }))
 }
@@ -1140,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entitys_decisions_and_exclusions_name_who_made_them_and_through_which_session() {
+    fn exclusions_identify_actor_session() {
         let scratch = crate::testing::Scratch::new();
         let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_nine);
         let clock = Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
@@ -1153,12 +1052,7 @@ mod tests {
                  VALUES (X'66666666666666666666666666666666', 'exclude', 'actor', 'server',
                          X'7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c',
                          json_object('sourceItemId', 1, 'recordingId', 2 * 8 + 2, 'reason', NULL),
-                         NULL, 1, 7);
-                 INSERT INTO identity_decision
-                   (id, action, source_item_id, method, resolver_version, normalizer_version,
-                    evidence_json, actor_kind, actor_session_pid, decided_at_ms, rev)
-                 VALUES (9, 'unbind', 1, 'user', 2, 1, '{}', 'server',
-                         X'7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c', 1, 7);",
+                         NULL, 1, 7);",
             )
             .unwrap();
         drop(connection);
@@ -1185,12 +1079,8 @@ mod tests {
             .map(|one| (one.actor_kind.as_str(), one.actor_session_id))
             .collect();
         assert_eq!(exclusions, [("server", linked), ("agent", None)]);
-        let decisions: Vec<_> = item
-            .decisions
-            .iter()
-            .map(|one| (one.id, one.actor_kind.as_str(), one.actor_session_id))
-            .collect();
-        assert_eq!(decisions, [(9, "server", linked), (1, "resolver", None)]);
+        assert!(item.assignments.is_empty());
+        assert!(item.decisions.is_empty());
 
         // The rows themselves, as `inspect.table` shows them.
         let page = library

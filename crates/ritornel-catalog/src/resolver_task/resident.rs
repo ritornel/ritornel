@@ -197,7 +197,7 @@ pub struct Shown {
     pub(super) live_members: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
     pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
     pub(super) search: HashMap<TrackKey, (String, String, String)>,
-    pub(super) versions: Text,
+    pub(crate) versions: Text,
     pub(super) revision: i64,
     pub(crate) catalog_revision: i64,
     pub(crate) projected_catalog_revision: i64,
@@ -215,13 +215,13 @@ fn load_entity_members(
     let mut retired = Vec::new();
     for (item, retired_at, slots) in rows(
         connection,
-        "SELECT a.source_item_id, si.retired_at_ms, a.recording_id, a.appearance_id,
+        "SELECT a.source_item_id, si.retired_at_ms, a.recording_id, a.track_id,
                 ta.release_id, rel.release_group_id
-         FROM assignment a
+         FROM placement a
          JOIN source_item si ON si.id = a.source_item_id
-         LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
+         LEFT JOIN track_appearance ta ON ta.id = a.track_id
          LEFT JOIN release rel ON rel.id = ta.release_id
-         WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'",
+         WHERE si.item_kind = 'file'",
         |row| {
             Ok((
                 SourceItemKey::from_raw(row.get(0)?),
@@ -437,20 +437,20 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     .collect();
 
     let mut current: HashMap<SourceItemKey, Current> = HashMap::new();
-    for (item, recording, appearance, method, actor, needs_review, across_albums) in rows(
+    for (item, recording, appearance, method, by_user, needs_review, across_albums) in rows(
         connection,
-        "SELECT a.source_item_id, a.recording_id, a.appearance_id, d.method, d.actor_kind,
-                d.needs_review, json_extract(d.evidence_json, '$.across_albums') IS NOT NULL
-         FROM assignment a JOIN identity_decision d ON d.id = a.decision_id
+        "SELECT a.source_item_id, a.recording_id, a.track_id, a.method, a.by_user,
+                a.needs_review, a.across_albums
+         FROM placement a
          JOIN source_item si ON si.id = a.source_item_id
-         WHERE a.superseded_at_ms IS NULL AND si.item_kind = 'file'",
+         WHERE si.item_kind = 'file'",
         |r| {
             Ok((
                 SourceItemKey::from_raw(r.get(0)?),
                 RecordingKey::from_raw(r.get(1)?),
                 r.get::<_, Option<i64>>(2)?.map(TrackKey::from_raw),
                 r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
+                r.get::<_, bool>(4)?,
                 r.get::<_, bool>(5)?,
                 r.get::<_, bool>(6)?,
             ))
@@ -462,7 +462,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
                 recording,
                 appearance,
                 method: Method::parse(&method).ok_or(Error::Corrupt("a decision's method"))?,
-                by_user: actor != "resolver",
+                by_user,
                 needs_review,
                 across_albums,
             },
@@ -920,9 +920,8 @@ impl ResidentCatalog {
                 }
                 let external_mutation: bool = conn.query_row(
                     "SELECT EXISTS (
-                         SELECT 1 FROM assignment a
-                         JOIN source_item si ON si.id = a.source_item_id
-                         WHERE a.rev > ?1 AND si.item_kind = 'file'
+                         SELECT 1 FROM source_item si
+                         WHERE si.rev > ?1 AND si.item_kind = 'file'
                      )
                      OR EXISTS (SELECT 1 FROM artist_key WHERE rev > ?1)
                      OR EXISTS (SELECT 1 FROM entity_successor WHERE rev > ?1)

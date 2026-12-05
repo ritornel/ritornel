@@ -29,8 +29,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::normalize::{core_with_fullwidth, difference, fold_accents, normalize};
 
-/// The version of the policy scans resolve by, [`Policy::current`]: what
-/// `identity_decision.resolver_version` records for a decision it makes.
+/// The version of the policy scans resolve by, [`Policy::current`].
 pub const RESOLVER_VERSION: i64 = 3;
 
 /// Words that mark a different version of a song. One that is in a title
@@ -108,7 +107,7 @@ const ALBUM_MARKERS: &[&str] = &[
 /// by a scan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
-    /// The policy's number: `identity_decision.resolver_version`. Values
+    /// The policy's number. Values
     /// changed for a dry run keep the number of the policy they vary.
     pub version: i64,
     /// A tags-and-duration match binds at this distance or less.

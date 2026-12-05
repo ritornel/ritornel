@@ -78,8 +78,8 @@ Key boundary rules:
 
 - **Servers own real resources.** Only `ritornel-server` touches SQLite databases, audio files, or audio output devices. One server holds an exclusive lock on a data directory at a time.
 - **Two SQLite databases.** `library.db` holds the library (catalog, evidence, file locations, listening history, ratings); `server.db` holds server-local state (server identity, sessions, persisted playback queue, jobs, listen staging, outbox). Keeping them separate lets a library move cleanly between machines.
-- **Durable vs. rebuildable.** Raw source payloads, identity decisions/exclusions/assignments, user edits, raw history observations, ratings, and corrections are durable and never overwritten in place. Extracted claims, displayed metadata, FTS search indexes, and derived play events are rebuildable projections.
-- **Insert-only bindings and append-only history.** A file's binding to a recording is superseded by a new `assignment` row rather than updated in place, and durable history rows point at a `source_item` rather than directly at a `recording`, so identity fixes re-bind history cleanly on rebuild.
+- **Durable vs. rebuildable.** Raw source payloads, owner curation decisions, raw history observations, ratings, and corrections are durable and never overwritten in place. Extracted claims, displayed metadata, FTS search indexes, and derived play events are rebuildable projections.
+- **Current placement and append-only history.** A source item has at most one placement. A change to its recording or track rebinds listening history in the same transaction. Raw observations retain their source item.
 - **Hands-off files.** Ritornel reads music files and never modifies, renames, or deletes them.
 - **Migrations are immutable.** Once a numbered migration lands on `main`, it is never edited; schema changes add a new migration file and regenerate `schema/*.sql` (`mise run schema`).
 - **Generated snapshots stay in sync.** `schema/library.sql`, `schema/server.sql`, `contract/contract.ts`, and `contract/contract.json` are generated from code and verified by tests in `mise run check`.

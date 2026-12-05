@@ -15,10 +15,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use ritornel_domain::scrobble::{
-    Appearance, Catalog, MATCHER_VERSION, Recording, Rule, Scrobbled, Verdict,
-};
-use ritornel_domain::{NORMALIZER_VERSION, ObservationKey, RecordingKey, TrackKey};
+use ritornel_domain::scrobble::{Appearance, Catalog, Recording, Scrobbled, Verdict};
+use ritornel_domain::{ObservationKey, RecordingKey, TrackKey};
 use ritornel_source::{Batch, Love, LovesStored, Stored};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -211,33 +209,14 @@ pub fn catalog_recordings(connection: &Connection) -> Result<Vec<Recording>, Err
         .collect())
 }
 
-/// What the matcher would bind a subject item to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Wanted {
-    recording: i64,
-    appearance: Option<i64>,
-    candidates: usize,
-    rule: Rule,
-}
-
-/// Why the matcher did not bind a subject item (recorded on an `unbind`
-/// decision when an earlier binding is released).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UnbindReason {
-    verdict: &'static str,
-    doubt: Option<&'static str>,
-    candidates: usize,
-}
-
-/// What the matcher says of a subject's text: either a binding or why it
-/// leaves the item unbound.
+/// Where the catalog matcher would place a subject.
 fn wanted(
     catalog: &Catalog,
     except: &HashSet<RecordingKey>,
     artist: &str,
     album: Option<&str>,
     title: &str,
-) -> Result<Wanted, UnbindReason> {
+) -> Option<Bound> {
     match catalog.judge_except(
         Scrobbled {
             artist,
@@ -249,54 +228,10 @@ fn wanted(
         Verdict::Bind {
             recording,
             appearance,
-            candidates,
-            rule,
-        } => Ok(Wanted {
-            recording: recording.raw(),
-            appearance: appearance.map(TrackKey::raw),
-            candidates,
-            rule,
-        }),
-        Verdict::Doubtful { candidates, doubt } => Err(UnbindReason {
-            verdict: "doubtful",
-            doubt: Some(doubt.as_str()),
-            candidates: candidates.len(),
-        }),
-        Verdict::Absent => Err(UnbindReason {
-            verdict: "absent",
-            doubt: None,
-            candidates: 0,
-        }),
+            ..
+        } => Some((recording.raw(), appearance.map(TrackKey::raw))),
+        Verdict::Doubtful { .. } | Verdict::Absent => None,
     }
-}
-
-/// The binding in force on an item, when the matcher made it or there is
-/// none: its assignment, and the recording and appearance it ends at
-/// through redirects. `Err` holds back an item the owner bound.
-type Current = Option<(i64, i64, Option<i64>)>;
-
-fn current(connection: &Connection, item: i64) -> Result<Result<Current, ()>, Error> {
-    let found: Option<(i64, i64, Option<i64>, String)> = connection
-        .prepare_cached(
-            "SELECT a.id, coalesce(sr.successor_id, a.recording_id),
-                    CASE WHEN a.appearance_id IS NOT NULL
-                         THEN coalesce(sta.successor_id, a.appearance_id) END,
-                    d.actor_kind
-             FROM assignment a
-             JOIN identity_decision d ON d.id = a.decision_id
-             LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-             LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
-             WHERE a.source_item_id = ?1 AND a.superseded_at_ms IS NULL",
-        )?
-        .query_row([item], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .optional()?;
-    Ok(match found {
-        Some((.., actor)) if actor != "resolver" => Err(()),
-        Some((id, recording, appearance, _)) => Ok(Some((id, recording, appearance))),
-        None => Ok(None),
-    })
 }
 
 /// The recordings the owner said each item is not, as the canonical
@@ -347,11 +282,11 @@ fn exclusions(connection: &Connection) -> Result<Exclusions, Error> {
 fn holds(
     connection: &Connection,
     now: Option<Bound>,
-    wanted: Option<Wanted>,
+    wanted: Option<Bound>,
 ) -> Result<bool, Error> {
     Ok(match (now, wanted) {
         (None, None) => true,
-        (Some((recording, appearance)), Some(wanted)) => {
+        (Some((recording, appearance)), Some((wanted_recording, wanted_track))) => {
             let canonical: i64 = connection
                 .prepare_cached(
                     "SELECT coalesce(
@@ -359,131 +294,53 @@ fn holds(
                        ?1
                      )",
                 )?
-                .query_row([wanted.recording], |row| row.get(0))?;
-            recording == canonical && appearance == wanted.appearance
+                .query_row([wanted_recording], |row| row.get(0))?;
+            recording == canonical && appearance == wanted_track
         }
         _ => false,
     })
 }
 
-/// Binds a subject item as the matcher says: a binding in force that
-/// differs is superseded, and a new one is a decision of its own, the
-/// assignment and the item's cached recording. With nothing wanted an
-/// existing binding is superseded and recorded with an `unbind` decision.
-/// Returns whether its binding changed.
-fn settle(
-    write: &Write<'_>,
-    item: i64,
-    text: (&str, Option<&str>, &str),
-    outcome: Result<Wanted, UnbindReason>,
-) -> Result<bool, Error> {
+/// Apply the matcher’s verdict unless the owner has pinned this subject.
+fn settle(write: &Write<'_>, item: i64, wanted: Option<Bound>) -> Result<bool, Error> {
     let connection = write.connection();
-    // The owner may have bound it since it was judged.
-    let Ok(now) = current(connection, item)? else {
-        return Ok(false);
-    };
-    let wanted = outcome.ok();
-    if holds(
-        connection,
-        now.map(|(_, recording, appearance)| (recording, appearance)),
-        wanted,
-    )? {
+    let current = connection
+        .prepare_cached(
+            "SELECT coalesce(r.successor_id, p.recording_id), coalesce(t.successor_id, p.track_id),
+                p.by_user
+         FROM placement p LEFT JOIN entity_successor r ON r.entity_id = p.recording_id
+         LEFT JOIN entity_successor t ON t.entity_id = p.track_id WHERE p.source_item_id = ?1",
+        )?
+        .query_row([item], |row| {
+            Ok(((row.get(0)?, row.get(1)?), row.get::<_, bool>(2)?))
+        })
+        .optional()?;
+    if current.is_some_and(|(_, pinned)| pinned) || holds(connection, current.map(|c| c.0), wanted)?
+    {
         return Ok(false);
     }
-    if let Some((old, ..)) = now {
+    if let Some((recording, track)) = wanted {
         connection
-            .prepare_cached("UPDATE assignment SET superseded_at_ms = ?2, rev = ?3 WHERE id = ?1")?
-            .execute((old, write.now_ms(), write.rev()))?;
-    }
-    let (artist, album, title) = text;
-    let wanted = match outcome {
-        Ok(wanted) => wanted,
-        Err(reason) => {
-            let evidence = serde_json::json!({
-                "matcher": MATCHER_VERSION,
-                "artist": artist,
-                "album": album,
-                "title": title,
-                "verdict": reason.verdict,
-                "doubt": reason.doubt,
-                "candidates": reason.candidates,
-            });
-            connection
-                .prepare_cached(
-                    "INSERT INTO identity_decision
-                       (action, source_item_id, method, resolver_version, normalizer_version,
-                        score, evidence_json, needs_review, actor_kind, decided_at_ms, rev)
-                     VALUES ('unbind', ?1, 'scrobble_text', ?2, ?3, NULL, ?4, 0, 'resolver', ?5, ?6)",
-                )?
-                .execute(rusqlite::params![
-                    item,
-                    MATCHER_VERSION,
-                    NORMALIZER_VERSION,
-                    evidence.to_string(),
-                    write.now_ms(),
-                    write.rev(),
-                ])?;
-            connection
-                .prepare_cached(
-                    "UPDATE source_item SET current_recording_id = NULL, rev = ?2 WHERE id = ?1",
-                )?
-                .execute((item, write.rev()))?;
-            write.advance_history_input_revision();
-            return Ok(true);
-        }
-    };
-    let evidence = serde_json::json!({
-        "matcher": MATCHER_VERSION,
-        "artist": artist,
-        "album": album,
-        "title": title,
-        "candidates": wanted.candidates,
-        "byAlbum": wanted.candidates > 1,
-        "rule": wanted.rule.as_str(),
-    });
-    connection
-        .prepare_cached(
-            "INSERT INTO identity_decision
-               (action, source_item_id, method, resolver_version, normalizer_version, score,
-                evidence_json, needs_review, actor_kind, decided_at_ms, rev)
-             VALUES ('bind', ?1, 'scrobble_text', ?2, ?3, 0, ?4, 0, 'resolver', ?5, ?6)",
-        )?
-        .execute(rusqlite::params![
-            item,
-            MATCHER_VERSION,
-            NORMALIZER_VERSION,
-            evidence.to_string(),
-            write.now_ms(),
-            write.rev(),
-        ])?;
-    let decision = connection.last_insert_rowid();
-    connection
-        .prepare_cached(
-            "INSERT INTO assignment
-               (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?
-        .execute((
-            item,
-            wanted.recording,
-            wanted.appearance,
-            decision,
-            write.now_ms(),
-            write.rev(),
-        ))?;
-    if let Some((old, ..)) = now {
+            .prepare_cached(
+                "INSERT INTO placement (source_item_id, recording_id, track_id, method)
+             VALUES (?1, ?2, ?3, 'scrobble_text')
+             ON CONFLICT(source_item_id) DO UPDATE SET recording_id = excluded.recording_id,
+               track_id = excluded.track_id, method = excluded.method, needs_review = 0,
+               across_albums = 0",
+            )?
+            .execute((item, recording, track))?;
+    } else {
         connection
-            .prepare_cached("UPDATE assignment SET superseded_by_id = ?2 WHERE id = ?1")?
-            .execute((old, connection.last_insert_rowid()))?;
+            .prepare_cached("DELETE FROM placement WHERE source_item_id = ?1")?
+            .execute([item])?;
     }
     connection
         .prepare_cached(
             "UPDATE source_item SET current_recording_id =
-               coalesce((SELECT successor_id FROM entity_successor WHERE entity_id = ?2), ?2),
-               rev = ?3
-             WHERE id = ?1",
+           coalesce((SELECT successor_id FROM entity_successor WHERE entity_id = ?2), ?2),
+           rev = ?3 WHERE id = ?1",
         )?
-        .execute((item, wanted.recording, write.rev()))?;
+        .execute((item, wanted.map(|w| w.0), write.rev()))?;
     write.advance_history_input_revision();
     Ok(true)
 }
@@ -503,7 +360,7 @@ pub(crate) enum Scope {
 
 /// A track whose binding the matcher would change: its source instance,
 /// its item with its text, and what the matcher says of it.
-type Change = (i64, Subject, Result<Wanted, UnbindReason>);
+type Change = (i64, i64, Option<Bound>);
 
 /// Every track in scope whose binding in force is not what the matcher
 /// says, the owner's own bindings left out. A track of Spotify's that no
@@ -539,16 +396,7 @@ fn changes(connection: &Connection, scope: Scope) -> Result<Vec<Change>, Error> 
     };
     for (instance, item, now) in unnamed {
         if now.is_some() {
-            let unnamed = UnbindReason {
-                verdict: "unnamed",
-                doubt: None,
-                candidates: 0,
-            };
-            found.push((
-                instance,
-                (item, String::new(), None, String::new()),
-                Err(unnamed),
-            ));
+            found.push((instance, item, None));
         }
     }
     if judged.is_empty() {
@@ -561,8 +409,8 @@ fn changes(connection: &Connection, scope: Scope) -> Result<Vec<Change>, Error> 
         let (item, artist, album, title) = &subject;
         let except = except.get(item).unwrap_or(&none);
         let wanted = wanted(&catalog, except, artist, album.as_deref(), title);
-        if !holds(connection, now, wanted.as_ref().ok().copied())? {
-            found.push((instance, subject, wanted));
+        if !holds(connection, now, wanted)? {
+            found.push((instance, *item, wanted));
         }
     }
     Ok(found)
@@ -583,8 +431,8 @@ pub(crate) fn match_in(write: &Write<'_>, scope: Scope) -> Result<BTreeMap<i64, 
 /// their plays as they are: for a write that derives every play next.
 pub(crate) fn bind_in(write: &Write<'_>, scope: Scope) -> Result<BTreeMap<i64, usize>, Error> {
     let mut changed: BTreeMap<i64, usize> = BTreeMap::new();
-    for (instance, (item, artist, album, title), outcome) in changes(write.connection(), scope)? {
-        if settle(write, item, (&artist, album.as_deref(), &title), outcome)? {
+    for (instance, item, outcome) in changes(write.connection(), scope)? {
+        if settle(write, item, outcome)? {
             *changed.entry(instance).or_default() += 1;
         }
     }
@@ -600,7 +448,7 @@ fn match_items(write: &Write<'_>, catalog: &Catalog, items: &[Subject]) -> Resul
     for (item, artist, album, title) in items {
         let except = except.get(item).unwrap_or(&none);
         let wanted = wanted(catalog, except, artist, album.as_deref(), title);
-        if settle(write, *item, (artist, album.as_deref(), title), wanted)? {
+        if settle(write, *item, wanted)? {
             changed += 1;
         }
     }
@@ -1602,15 +1450,14 @@ fn judged_subjects(
         "SELECT si.id, si.provider_key,
                 CASE WHEN a.recording_id IS NOT NULL
                      THEN coalesce(sr.successor_id, a.recording_id) END,
-                CASE WHEN a.appearance_id IS NOT NULL
-                     THEN coalesce(sta.successor_id, a.appearance_id) END
+                CASE WHEN a.track_id IS NOT NULL
+                     THEN coalesce(sta.successor_id, a.track_id) END
          FROM source_item si
-         LEFT JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-         LEFT JOIN identity_decision d ON d.id = a.decision_id
+         LEFT JOIN placement a ON a.source_item_id = si.id
          LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-         LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
          WHERE si.source_instance_id = ?1 AND si.item_kind = ?2 AND si.retired_at_ms IS NULL
-           AND (a.id IS NULL OR d.actor_kind = 'resolver')",
+           AND (a.source_item_id IS NULL OR a.by_user = 0)",
     )?;
     let rows = statement.query_map((instance, SUBJECT), |row| {
         Ok((
@@ -1652,17 +1499,16 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
          SELECT si.source_instance_id, si.id, i.artist, i.album, i.title,
                 CASE WHEN a.recording_id IS NOT NULL
                      THEN coalesce(sr.successor_id, a.recording_id) END,
-                CASE WHEN a.appearance_id IS NOT NULL
-                     THEN coalesce(sta.successor_id, a.appearance_id) END
+                CASE WHEN a.track_id IS NOT NULL
+                     THEN coalesce(sta.successor_id, a.track_id) END
            FROM newest n
            JOIN observation_import i ON i.observation_id = n.observation
            JOIN source_item si ON si.id = n.item
-           LEFT JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-           LEFT JOIN identity_decision d ON d.id = a.decision_id
+           LEFT JOIN placement a ON a.source_item_id = si.id
            LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-           LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+           LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
           WHERE n.rank = 1 AND si.item_kind = 'spotify_track' AND si.retired_at_ms IS NULL
-            AND (a.id IS NULL OR d.actor_kind = 'resolver')"
+            AND (a.source_item_id IS NULL OR a.by_user = 0)"
     ))?;
     let rows = statement.query_map([], |row| {
         let appearance: Option<i64> = row.get(6)?;
@@ -1687,13 +1533,12 @@ fn unnamed_tracks(connection: &Connection) -> Result<Vec<(i64, i64, Option<Bound
     let mut statement = connection.prepare(&format!(
         "SELECT si.source_instance_id, si.id,
                 coalesce(sr.successor_id, a.recording_id),
-                CASE WHEN a.appearance_id IS NOT NULL
-                     THEN coalesce(sta.successor_id, a.appearance_id) END
+                CASE WHEN a.track_id IS NOT NULL
+                     THEN coalesce(sta.successor_id, a.track_id) END
            FROM source_item si
-           JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-           JOIN identity_decision d ON d.id = a.decision_id AND d.actor_kind = 'resolver'
+           JOIN placement a ON a.source_item_id = si.id AND a.by_user = 0
            LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-           LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+           LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
           WHERE si.item_kind = 'spotify_track' AND si.retired_at_ms IS NULL
             AND si.id NOT IN (SELECT o.source_item_id FROM ({IN_FORCE}) f
                               JOIN history_observation o ON o.id = f.observation_id)"
@@ -1714,8 +1559,8 @@ fn unbound_subjects(connection: &Connection, instance: i64) -> Result<Vec<Subjec
     let mut statement = connection.prepare(
         "SELECT si.id, si.provider_key FROM source_item si
          WHERE si.source_instance_id = ?1 AND si.item_kind = ?2 AND si.retired_at_ms IS NULL
-           AND NOT EXISTS (SELECT 1 FROM assignment a
-                           WHERE a.source_item_id = si.id AND a.superseded_at_ms IS NULL)",
+           AND NOT EXISTS (SELECT 1 FROM placement a
+                           WHERE a.source_item_id = si.id)",
     )?;
     let rows = statement.query_map((instance, SUBJECT), |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -1775,8 +1620,8 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
     // Tracks are the items plays name; an item only a love names is not one.
     let bound: HashSet<i64> = {
         let mut statement = connection.prepare(
-            "SELECT si.id FROM source_item si JOIN assignment a
-               ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+            "SELECT si.id FROM source_item si JOIN placement a
+               ON a.source_item_id = si.id
              WHERE si.source_instance_id = ?1 AND si.item_kind = ?2",
         )?;
         statement
@@ -1891,8 +1736,7 @@ fn track_detail(connection: &Connection, appearance: Id) -> Result<Option<TrackD
                 coalesce(lr.endpoint_id, -1), coalesce(lr.source_item_id, -1),
                 lr.cleared, lr.rated_at_ms
          FROM listener_rating lr
-         LEFT JOIN assignment a ON a.source_item_id = lr.source_item_id
-                               AND a.superseded_at_ms IS NULL
+         LEFT JOIN placement a ON a.source_item_id = lr.source_item_id
          LEFT JOIN entity_successor sra ON sra.entity_id = a.recording_id
          LEFT JOIN entity_successor srr ON srr.entity_id = lr.recording_id
          LEFT JOIN service_account sa ON sa.endpoint_id = lr.endpoint_id

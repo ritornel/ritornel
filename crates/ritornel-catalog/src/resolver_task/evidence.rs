@@ -10,12 +10,13 @@ use ritornel_contract::{
 };
 use ritornel_domain::key::{SidecarRevisionKey, SourceItemKey};
 use ritornel_domain::layout::{self, AudioFile, Folder, Sidecar};
-use ritornel_domain::library::Library;
+use ritornel_domain::library::{Decision, Library};
 use ritornel_domain::propose::{self, DiscLayout, FolderDiscs, ReplyRelease, propose};
 use ritornel_domain::values::{self, Value};
 use ritornel_domain::{Facts, Policy, Source};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 use super::plan::year;
 use super::resident::{claims_for_revision, reset_answers_for_undo};
@@ -213,6 +214,7 @@ pub(crate) struct EvidenceKey {
     pub(crate) sidecar_rev: i64,
     pub(crate) lookup_id: i64,
     pub(crate) decision_id: i64,
+    versions_rev: i64,
 }
 
 pub(crate) fn evidence_key(connection: &Connection) -> Result<(i64, EvidenceKey), Error> {
@@ -220,9 +222,10 @@ pub(crate) fn evidence_key(connection: &Connection) -> Result<(i64, EvidenceKey)
         "SELECT m.rev, m.catalog_revision, m.projected_catalog_revision,
                 coalesce((SELECT max(rev) FROM sidecar), 0),
                 coalesce((SELECT max(id) FROM lookup_response), 0),
-                coalesce((SELECT max(id) FROM curation_decision), 0)
+                coalesce((SELECT max(id) FROM curation_decision), 0),
+                coalesce((SELECT rev FROM library_setting WHERE key = ?1), 0)
          FROM library_meta m WHERE m.id = 1",
-        [],
+        [crate::scan_store::VERSIONS_SETTING],
         |r| {
             Ok((
                 r.get(0)?,
@@ -232,6 +235,7 @@ pub(crate) fn evidence_key(connection: &Connection) -> Result<(i64, EvidenceKey)
                     sidecar_rev: r.get(3)?,
                     lookup_id: r.get(4)?,
                     decision_id: r.get(5)?,
+                    versions_rev: r.get(6)?,
                 },
             ))
         },
@@ -241,11 +245,33 @@ pub(crate) fn evidence_key(connection: &Connection) -> Result<(i64, EvidenceKey)
 #[derive(Debug)]
 pub(crate) struct EvidenceCache {
     pub(crate) key: EvidenceKey,
+    matches: OnceLock<HashMap<SourceItemKey, Decision>>,
     pub(crate) folders_with_audio: HashSet<(i64, String)>,
     pub(crate) discs: Vec<InRamDisc>,
     pub(crate) proposals: Vec<CachedProposal>,
     pub(crate) reply_meta: HashMap<i64, (i64, u32)>,
     pub(crate) paths: HashMap<i64, (Id, String, String)>,
+}
+
+impl EvidenceCache {
+    /// Match diagnostics for the catalog snapshot paired by `evidence_with`.
+    pub(crate) fn decision(
+        &self,
+        library: &Library,
+        policy: &Policy,
+        item: SourceItemKey,
+    ) -> Option<&Decision> {
+        self.matches
+            .get_or_init(|| {
+                ritornel_domain::resolve(library, policy)
+                    .items
+                    .into_iter()
+                    .filter(|out| !out.changed)
+                    .filter_map(|out| Some((out.item, out.decision?)))
+                    .collect()
+            })
+            .get(&item)
+    }
 }
 
 struct EvidenceSnapshot {
@@ -386,6 +412,7 @@ fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, E
     }
 
     let mut cache = EvidenceCache {
+        matches: Default::default(),
         key,
         folders_with_audio,
         discs: Vec::new(),

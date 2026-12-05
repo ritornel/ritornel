@@ -258,8 +258,8 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
                 si.provider_key, aa.hash_scheme, aa.audio_hash, si.size_bytes, si.mtime_ms,
                 rg.revision_id IS NOT NULL, rg.track_gain_db, rg.track_peak, rg.album_gain_db,
                 rg.album_peak, si.public_id, sr.id, aa.duration_ms
-         FROM assignment a
-         JOIN track_appearance ta ON ta.id = a.appearance_id
+         FROM placement a
+         JOIN track_appearance ta ON ta.id = a.track_id
          LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
          JOIN source_item si ON si.id = a.source_item_id
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
@@ -268,7 +268,7 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
          JOIN library_root lr ON lr.id = src.root_id AND lr.kind = 'master'
          JOIN server s ON s.id = lr.server_id
          LEFT JOIN revision_replay_gain rg ON rg.revision_id = sr.id
-         WHERE a.superseded_at_ms IS NULL AND si.retired_at_ms IS NULL
+         WHERE si.retired_at_ms IS NULL
            AND si.item_kind = 'file'",
     )?;
     let rows = statement.query_map([server.as_bytes()], |row| {
@@ -1117,15 +1117,15 @@ impl LibraryStore {
                 "SELECT s.public_id = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
                  FROM track_appearance asked
                  LEFT JOIN entity_successor s_asked ON s_asked.entity_id = asked.id
-                 JOIN assignment a ON a.superseded_at_ms IS NULL AND a.appearance_id IS NOT NULL
-                 LEFT JOIN entity_successor sa ON sa.entity_id = a.appearance_id
+                 JOIN placement a ON a.track_id IS NOT NULL
+                 LEFT JOIN entity_successor sa ON sa.entity_id = a.track_id
                  JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
                  JOIN source_instance src ON src.id = si.source_instance_id
                  JOIN library_root lr ON lr.id = src.root_id AND lr.kind = 'master'
                  JOIN server s ON s.id = lr.server_id
                  WHERE asked.public_id = ?1
-                   AND coalesce(sa.successor_id, a.appearance_id)
+                   AND coalesce(sa.successor_id, a.track_id)
                      = coalesce(s_asked.successor_id, asked.id)",
             )?;
             let rows = statement.query_map((appearance.as_bytes(), server.as_bytes()), |row| {

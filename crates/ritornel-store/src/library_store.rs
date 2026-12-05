@@ -37,7 +37,7 @@ use crate::{Clock, Entropy, Error, Id, ServerIdentity, new_id};
 /// rating, a playlist entry), and is on no wall, in no search and in no
 /// queue until a file reaches it again. A file that is missing still
 /// reaches what it reached. Each is one lookup by
-/// `assignment_current_appearance`, so a window of rows costs a lookup a
+/// `placement_track`, so a window of rows costs a lookup a
 /// row. Nothing redirects an appearance or a release yet; merging them,
 /// which keeps each file's assignment where it was, must follow redirects
 /// here.
@@ -45,11 +45,11 @@ use crate::{Clock, Entropy, Error, Id, ServerIdentity, new_id};
 macro_rules! reached {
     ($ta:literal) => {
         concat!(
-            "EXISTS (SELECT 1 FROM assignment asg
+            "EXISTS (SELECT 1 FROM placement asg
                JOIN source_item si ON si.id = asg.source_item_id
-              WHERE asg.appearance_id = ",
+              WHERE asg.track_id = ",
             $ta,
-            ".id AND asg.superseded_at_ms IS NULL AND si.item_kind = 'file'
+            ".id AND si.item_kind = 'file'
                 AND si.retired_at_ms IS NULL)"
         )
     };
@@ -290,21 +290,9 @@ pub struct BindingRecord {
     pub effective_recording_id: i64,
     /// Bound `track_appearance.id`, if any.
     pub appearance_id: Option<i64>,
-    /// `identity_decision.method`.
+    /// `placement.method`.
     pub method: &'static str,
-    /// `identity_decision.resolver_version`.
-    pub resolver_version: i64,
-    /// `identity_decision.normalizer_version`.
-    pub normalizer_version: i64,
-    /// `identity_decision.score`.
-    pub score: Option<f64>,
-    /// `identity_decision.runner_up_gap`.
-    pub runner_up_gap: Option<f64>,
-    /// `identity_decision.penalty_vector_json`.
-    pub penalty_vector_json: Option<String>,
-    /// `identity_decision.evidence_json`.
-    pub evidence_json: String,
-    /// `identity_decision.needs_review`.
+    /// Whether the placement needs owner review.
     pub needs_review: bool,
     /// Whether this binding crossed albums via the near-equal-duration exception.
     pub across_albums: bool,
@@ -322,7 +310,7 @@ pub struct CatalogDurableDelta {
     pub stale_artist_key_deletes: Vec<(i64, String)>,
     /// New `artist_key` rows `(key_kind, key_value, artist_id, normalizer_version)`.
     pub artist_key_inserts: Vec<(&'static str, String, i64, Option<i64>)>,
-    /// Changed item bindings (`identity_decision`, `assignment`, `source_item`).
+    /// Changed item bindings (`placement`, `source_item`).
     pub bindings: Vec<BindingRecord>,
     /// Realign all `source_item.current_recording_id` rows when successors changed.
     pub align_source_items: bool,
@@ -1007,7 +995,7 @@ impl LibraryStore {
                 project(&projection, &allocated)?
             };
 
-            apply_catalog_durable_delta(tx.conn, rev, now_ms, &delta)?;
+            apply_catalog_durable_delta(tx.conn, rev, &delta)?;
             tx.conn.execute(
                 "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
                 [current_catalog_rev],
@@ -1020,7 +1008,9 @@ impl LibraryStore {
                 nothing_shown: Cell::new(false),
                 touched: Cell::new(Some(delta.touched)),
                 catalog_changed: Cell::new(false),
-                history_input_changed: Cell::new(delta.history_input_changed),
+                history_input_changed: Cell::new(
+                    delta.history_input_changed || !delta.bindings.is_empty(),
+                ),
                 scope: Cell::new(WriteScope::NonCatalog),
             };
             flush_history_input(&write, on_history_input_change.as_ref())?;
@@ -1306,7 +1296,6 @@ fn catalog_projection_authorizer(ctx: AuthContext<'_>) -> Authorization {
 fn apply_catalog_durable_delta(
     connection: &Connection,
     rev: i64,
-    now_ms: i64,
     delta: &CatalogDurableDelta,
 ) -> Result<(), Error> {
     for (artist_id, old_value) in &delta.stale_artist_key_deletes {
@@ -1321,68 +1310,30 @@ fn apply_catalog_durable_delta(
         connection
             .prepare_cached(
                 "INSERT INTO artist_key
-                   (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
-                 VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                   (key_kind, key_value, artist_id, normalizer_version, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
             .execute((kind, value, artist_id, normalizer_version, rev))?;
     }
     for binding in &delta.bindings {
         connection
             .prepare_cached(
-                "INSERT INTO identity_decision
-                   (action, source_item_id, method, resolver_version, normalizer_version,
-                    score, runner_up_gap, penalty_vector_json, evidence_json, needs_review,
-                    actor_kind, decided_at_ms, rev)
-                 VALUES ('bind', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'resolver', ?10, ?11)",
-            )?
-            .execute((
-                binding.source_item_id,
-                binding.method,
-                binding.resolver_version,
-                binding.normalizer_version,
-                binding.score,
-                binding.runner_up_gap,
-                &binding.penalty_vector_json,
-                &binding.evidence_json,
-                binding.needs_review,
-                now_ms,
-                rev,
-            ))?;
-        let decided = connection.last_insert_rowid();
-        let superseded: Option<i64> = connection
-            .prepare_cached(
-                "SELECT id FROM assignment
-                 WHERE source_item_id = ?1 AND superseded_at_ms IS NULL",
-            )?
-            .query_row([binding.source_item_id], sql_row::scalar)
-            .optional()?;
-        if let Some(old) = superseded {
-            connection
-                .prepare_cached(
-                    "UPDATE assignment SET superseded_at_ms = ?2, rev = ?3 WHERE id = ?1",
-                )?
-                .execute((old, now_ms, rev))?;
-        }
-        connection
-            .prepare_cached(
-                "INSERT INTO assignment
-                   (source_item_id, recording_id, appearance_id, decision_id,
-                    effective_from_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO placement
+                   (source_item_id, recording_id, track_id, method, needs_review, across_albums)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(source_item_id) DO UPDATE SET
+                   recording_id = excluded.recording_id, track_id = excluded.track_id,
+                   method = excluded.method, by_user = 0, needs_review = excluded.needs_review,
+                   across_albums = excluded.across_albums",
             )?
             .execute((
                 binding.source_item_id,
                 binding.recording_id,
                 binding.appearance_id,
-                decided,
-                now_ms,
-                rev,
+                binding.method,
+                binding.needs_review,
+                binding.across_albums,
             ))?;
-        if let Some(old) = superseded {
-            connection
-                .prepare_cached("UPDATE assignment SET superseded_by_id = ?2 WHERE id = ?1")?
-                .execute((old, connection.last_insert_rowid()))?;
-        }
         connection
             .prepare_cached(
                 "UPDATE source_item SET current_recording_id = ?2, rev = ?3 WHERE id = ?1",
@@ -1394,16 +1345,15 @@ fn apply_catalog_durable_delta(
             "UPDATE source_item
              SET current_recording_id = (
                SELECT coalesce(s.successor_id, a.recording_id)
-               FROM assignment a
+               FROM placement a
                LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
-               WHERE a.source_item_id = source_item.id AND a.superseded_at_ms IS NULL
+               WHERE a.source_item_id = source_item.id
              ),
              rev = ?1
              WHERE EXISTS (
-               SELECT 1 FROM assignment a
+               SELECT 1 FROM placement a
                LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
-               WHERE a.source_item_id = source_item.id AND a.superseded_at_ms IS NULL
-                 AND source_item.current_recording_id
+               WHERE a.source_item_id = source_item.id AND source_item.current_recording_id
                      IS NOT coalesce(s.successor_id, a.recording_id)
              )",
             [rev],

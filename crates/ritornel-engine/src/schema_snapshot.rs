@@ -115,14 +115,14 @@ fn names(connection: &Connection, sql: &str) -> Vec<String> {
 
 /// The tables that do not carry the library revision they last changed at:
 /// a `rev` column that is an integer and never null. The migration ledger
-/// is exempt, because the runner writes it outside any revision. See
+/// is written outside revisions. Placements share their source item’s revision. See
 /// "Migrations" and "Testing" in docs/internals/server.md.
 fn tables_without_rev(connection: &Connection) -> Vec<String> {
     names(
         connection,
         "SELECT t.name FROM pragma_table_list AS t
          WHERE t.schema = 'main' AND t.type = 'table' AND t.name NOT LIKE 'sqlite_%'
-           AND t.name <> 'schema_migration'
+           AND t.name NOT IN ('schema_migration', 'placement')
            AND NOT EXISTS (
              SELECT 1 FROM pragma_table_info(t.name) AS c
              WHERE c.name = 'rev' AND c.type = 'INTEGER' AND (c.\"notnull\" = 1 OR c.pk = 1))

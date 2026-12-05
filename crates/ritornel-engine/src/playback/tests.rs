@@ -184,18 +184,9 @@ pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (
                     (item, revision, recording),
                 )?;
                 connection.execute(
-                    "INSERT INTO identity_decision
-                       (action, source_item_id, method, resolver_version, normalizer_version,
-                        evidence_json, actor_kind, decided_at_ms, rev)
-                     VALUES ('bind', ?1, 'new', 1, 1, '{}', 'resolver', 0, ?2)",
-                    (item, rev),
-                )?;
-                let decision = connection.last_insert_rowid();
-                connection.execute(
-                    "INSERT INTO assignment
-                       (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-                     VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-                    (item, recording, appearance, decision, rev),
+                    "INSERT INTO placement (source_item_id, recording_id, track_id, method)
+                     VALUES (?1, ?2, ?3, 'new')",
+                    (item, recording, appearance),
                 )?;
                 made.push((Id::from_bytes(<[u8; 16]>::try_from(appearance_pid).unwrap()), item));
             }

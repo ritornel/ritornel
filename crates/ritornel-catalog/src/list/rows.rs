@@ -497,7 +497,7 @@ pub(super) fn qualities(
 
 /// Hands `each` the current copy of each of these appearances that the
 /// library has read: the appearance, the server and kind of root it is in,
-/// and its format, by `assignment_current_appearance`.
+/// and its format, by `placement_track`.
 fn for_each_formats(
     connection: &Connection,
     appearances: &[i64],
@@ -505,19 +505,18 @@ fn for_each_formats(
 ) -> Result<(), Error> {
     for_each_in(
         connection,
-        "SELECT asg.appearance_id, srv.public_id, lr.kind, aa.codec, aa.lossless,
+        "SELECT asg.track_id, srv.public_id, lr.kind, aa.codec, aa.lossless,
                 aa.bit_depth, aa.sample_rate_hz, aa.bitrate_kbps
-         FROM assignment asg
+         FROM placement asg
          JOIN source_item si ON si.id = asg.source_item_id
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
          JOIN source_instance src ON src.id = si.source_instance_id
          JOIN library_root lr ON lr.id = src.root_id
          JOIN server srv ON srv.id = lr.server_id
-         WHERE asg.superseded_at_ms IS NULL
-           AND si.retired_at_ms IS NULL
+         WHERE si.retired_at_ms IS NULL
            AND si.missing_since_ms IS NULL
-           AND asg.appearance_id IN ({})",
+           AND asg.track_id IN ({})",
         appearances,
         |row| {
             let kind: String = row.get(2)?;

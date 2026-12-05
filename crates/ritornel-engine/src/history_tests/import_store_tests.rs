@@ -543,9 +543,7 @@ fn a_scrobble_binds_only_on_a_confident_match_and_the_report_lists_the_doubtful(
         "3"
     );
     assert_eq!(
-        rig.one(
-            "SELECT group_concat(method) FROM identity_decision WHERE method = 'scrobble_text'"
-        ),
+        rig.one("SELECT group_concat(method) FROM placement WHERE method = 'scrobble_text'"),
         "scrobble_text,scrobble_text"
     );
     let report = rig
@@ -736,8 +734,7 @@ fn the_loved_tracks_follow_the_list_and_show_on_the_track() {
 
 impl Rig {
     /// Binds the subject of this text to the appearance of `title`, as
-    /// another matcher or the owner did: a decision by `actor` and an
-    /// assignment, superseding the one in force.
+    /// another matcher or the owner would.
     fn force(&self, text: (&str, &str, &str), title: &str, actor: &'static str) {
         let (artist, album, scrobbled) = text;
         let key = provider_key(artist, Some(album), scrobbled);
@@ -762,40 +759,19 @@ impl Rig {
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
                     connection.execute(
-                        "INSERT INTO identity_decision
-                           (action, source_item_id, method, resolver_version, normalizer_version,
-                            evidence_json, actor_kind, decided_at_ms, rev)
-                         VALUES ('bind', ?1, ?2, 1, 1, '{}', ?3, ?4, ?5)",
+                        "INSERT OR REPLACE INTO placement
+                           (source_item_id, recording_id, track_id, method, by_user)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
                         (
                             item,
+                            recording,
+                            appearance,
                             if actor == "resolver" {
                                 "scrobble_text"
                             } else {
                                 "user"
                             },
-                            actor,
-                            write.now_ms(),
-                            write.rev(),
-                        ),
-                    )?;
-                    let decision = connection.last_insert_rowid();
-                    connection.execute(
-                        "UPDATE assignment SET superseded_at_ms = ?2, rev = ?3
-                         WHERE source_item_id = ?1 AND superseded_at_ms IS NULL",
-                        (item, write.now_ms(), write.rev()),
-                    )?;
-                    connection.execute(
-                        "INSERT INTO assignment
-                           (source_item_id, recording_id, appearance_id, decision_id,
-                            effective_from_ms, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        (
-                            item,
-                            recording,
-                            appearance,
-                            decision,
-                            write.now_ms(),
-                            write.rev(),
+                            actor != "resolver",
                         ),
                     )?;
                     connection.execute(
@@ -1029,7 +1005,12 @@ impl Rig {
                         let (one, after) = rest.split_at(end);
                         rest = &after[1..];
                         if !one.trim().is_empty() {
-                            connection.execute(one, [write.rev()])?;
+                            let mut stmt = connection.prepare(one)?;
+                            if stmt.parameter_count() == 0 {
+                                stmt.execute([])?;
+                            } else {
+                                stmt.execute([write.rev()])?;
+                            }
                         }
                     }
                     Ok(String::new())
@@ -1075,31 +1056,18 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
             first_seen_at_ms, rev)
            SELECT 900, randomblob(16), source_instance_id, 'file', 'Moss Arcade/copy.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO identity_decision
-           (id, action, source_item_id, method, resolver_version, normalizer_version,
-            evidence_json, actor_kind, decided_at_ms, rev)
-           VALUES (900, 'bind', 900, 'new', 1, 1, '{}', 'resolver', 0, ?1);
-         INSERT INTO assignment
-           (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           VALUES (900, 900, 901, 900, 0, ?1);",
+         INSERT INTO placement (source_item_id, recording_id, track_id, method)
+           VALUES (900, 900, 901, 'new');",
     );
     // The play was bound to the merged recording before the merge.
     rig.exec(
-        "INSERT INTO identity_decision
-           (id, action, source_item_id, method, resolver_version, normalizer_version,
-            evidence_json, actor_kind, decided_at_ms, rev)
-           SELECT 901, 'bind', id, 'scrobble_text', 2, 2, '{}', 'resolver', 0, ?1
-           FROM source_item WHERE item_kind = 'scrobble_subject';
-         UPDATE assignment SET superseded_at_ms = 1, rev = ?1
-           WHERE superseded_at_ms IS NULL AND source_item_id IN
-             (SELECT id FROM source_item WHERE item_kind = 'scrobble_subject');
-         INSERT INTO assignment
-           (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           SELECT source_item_id, 900, NULL, 901, 1, ?1 FROM identity_decision WHERE id = 901;",
+        "UPDATE placement SET recording_id = 900, track_id = NULL
+           WHERE source_item_id IN
+             (SELECT id FROM source_item WHERE item_kind = 'scrobble_subject');",
     );
-    let bound = "SELECT a.recording_id || ' ' || coalesce(a.appearance_id, '-') FROM assignment a
+    let bound = "SELECT a.recording_id || ' ' || coalesce(a.track_id, '-') FROM placement a
                  JOIN source_item si ON si.id = a.source_item_id
-                 WHERE si.item_kind = 'scrobble_subject' AND a.superseded_at_ms IS NULL";
+                 WHERE si.item_kind = 'scrobble_subject'";
     assert_eq!(rig.one(bound), "900 -");
     // Judged again, it is where the merge sends it: nothing is written, and
     // the binding still names the recording a merge's undo gives back.
@@ -1122,10 +1090,9 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
         "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 901, 'track', id, ?1 FROM track_appearance
            WHERE display_title = 'Paper Kites' AND id <> 901;
-         UPDATE assignment SET superseded_at_ms = 2, rev = ?1 WHERE decision_id = 901;
-         INSERT INTO assignment
-           (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           SELECT source_item_id, 900, 901, 901, 2, ?1 FROM identity_decision WHERE id = 901;",
+         UPDATE placement SET recording_id = 900, track_id = 901
+           WHERE source_item_id IN
+             (SELECT id FROM source_item WHERE item_kind = 'scrobble_subject');",
     );
     assert_eq!(
         rig.one(
@@ -1162,11 +1129,9 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 951, 'track', id, ?1 FROM track_appearance
            WHERE display_title = 'Paper Kites' AND id NOT IN (901, 951);
-         UPDATE assignment SET superseded_at_ms = 3, rev = ?1
-           WHERE decision_id = 901 AND superseded_at_ms IS NULL;
-         INSERT INTO assignment
-           (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           SELECT source_item_id, 950, 951, 901, 3, ?1 FROM identity_decision WHERE id = 901;",
+         UPDATE placement SET recording_id = 950, track_id = 951
+           WHERE source_item_id IN
+             (SELECT id FROM source_item WHERE item_kind = 'scrobble_subject');",
     );
     assert_eq!(
         rig.library
@@ -1223,21 +1188,16 @@ fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
             first_seen_at_ms, rev)
            SELECT 970, randomblob(16), source_instance_id, 'file', 'Night Drives/07.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO identity_decision
-           (id, action, source_item_id, method, resolver_version, normalizer_version,
-            evidence_json, actor_kind, decided_at_ms, rev)
-           VALUES (970, 'bind', 970, 'new', 1, 1, '{}', 'resolver', 0, ?1);
-         INSERT INTO assignment
-           (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           VALUES (970, 970, 973, 970, 0, ?1);",
+         INSERT INTO placement (source_item_id, recording_id, track_id, method)
+           VALUES (970, 970, 973, 'new');",
     );
     let mut there = record(T0 - HOUR, "Moss Arcade", "Paper Kites", 0);
     there.track.album = Some("Night Drives".to_owned());
     rig.ingest(&batch(vec![there], T0 - 2 * HOUR, T0));
     // Bound to that song, whose own recording is the one it was.
-    let bound = "SELECT a.recording_id || ' ' || coalesce(a.appearance_id, '-') FROM assignment a
+    let bound = "SELECT a.recording_id || ' ' || coalesce(a.track_id, '-') FROM placement a
                  JOIN source_item si ON si.id = a.source_item_id
-                 WHERE si.item_kind = 'scrobble_subject' AND a.superseded_at_ms IS NULL";
+                 WHERE si.item_kind = 'scrobble_subject'";
     assert_eq!(rig.one(bound), "970 973");
     assert_eq!(rig.one(PLAYED), format!("{orig_rec} 973"));
     // Judged again, by both passes, it is kept as it is.
@@ -1270,9 +1230,9 @@ fn a_play_bound_to_a_song_no_file_reaches_is_bound_again() {
         T0 - 2 * HOUR,
         T0,
     ));
-    let bound = "SELECT a.recording_id || ' ' || coalesce(a.appearance_id, '-') FROM assignment a
+    let bound = "SELECT a.recording_id || ' ' || coalesce(a.track_id, '-') FROM placement a
                  JOIN source_item si ON si.id = a.source_item_id
-                 WHERE si.item_kind = 'scrobble_subject' AND a.superseded_at_ms IS NULL";
+                 WHERE si.item_kind = 'scrobble_subject'";
     assert_eq!(rig.one(bound), format!("{orig_rec} {orig_app}"));
     // The song's file is retagged onto another copy of the record, as a
     // rescan would bind it: the song it left keeps its row, and no file
@@ -1290,28 +1250,10 @@ fn a_play_bound_to_a_song_no_file_reaches_is_bound_again() {
            (id, public_id, recording_id, release_id, display_title, rev)
            SELECT 961, X'09610961096109610961096109610961', recording_id, 960, 'Paper Kites', ?1
            FROM track_appearance WHERE display_title = 'Paper Kites';
-         INSERT INTO identity_decision
-           (id, action, source_item_id, method, resolver_version, normalizer_version,
-            evidence_json, actor_kind, decided_at_ms, rev)
-           SELECT 960, 'bind', source_item_id, 'tags_duration', 2, 2, '{}', 'resolver', 1, ?1
-           FROM assignment
-           WHERE appearance_id = (
+         UPDATE placement SET track_id = 961, method = 'tags_duration'
+           WHERE track_id = (
              SELECT id FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 961
-           )
-             AND superseded_at_ms IS NULL
-             AND source_item_id IN (SELECT id FROM source_item WHERE item_kind = 'file');
-         UPDATE assignment SET superseded_at_ms = 1, rev = ?1
-           WHERE appearance_id = (
-             SELECT id FROM track_appearance WHERE display_title = 'Paper Kites' AND id <> 961
-           )
-             AND superseded_at_ms IS NULL
-             AND source_item_id IN (SELECT id FROM source_item WHERE item_kind = 'file');
-         INSERT INTO assignment
-           (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-           SELECT id.source_item_id, ta.recording_id, 961, 960, 1, ?1
-           FROM identity_decision id
-           JOIN track_appearance ta ON ta.id = 961
-           WHERE id.id = 960;",
+           ) AND source_item_id IN (SELECT id FROM source_item WHERE item_kind = 'file');",
     );
     // At the next judgement the play follows the song to the copy a file
     // reaches, and stays on its recording.
@@ -1369,13 +1311,16 @@ fn the_matcher_never_writes_over_the_owners_binding() {
     assert_eq!(changed.result_json, "0");
     assert_eq!(rig.bound(), ["Paper Kites -> Lanternfish"]);
     assert_eq!(
-        rig.one("SELECT count(*) FROM identity_decision WHERE action = 'unbind'"),
-        "0"
+        rig.one(
+            "SELECT count(*) FROM placement p JOIN source_item si ON si.id = p.source_item_id
+             WHERE si.item_kind = 'scrobble_subject'"
+        ),
+        "1"
     );
 }
 
 #[test]
-fn releasing_a_scrobble_binding_records_an_unbind_decision() {
+fn unmatched_scrobble_loses_placement() {
     let rig = rig();
     rig.ingest(&batch(
         vec![record(T0 - HOUR, "Moss Arcade", "Paper Kites", 0)],
@@ -1384,8 +1329,11 @@ fn releasing_a_scrobble_binding_records_an_unbind_decision() {
     ));
     assert_eq!(rig.bound(), ["Paper Kites -> Paper Kites"]);
     assert_eq!(
-        rig.one("SELECT count(*) FROM identity_decision WHERE action = 'unbind'"),
-        "0"
+        rig.one(
+            "SELECT count(*) FROM placement p JOIN source_item si ON si.id = p.source_item_id
+             WHERE si.item_kind = 'scrobble_subject'"
+        ),
+        "1"
     );
 
     // Add a second distinct recording with the same artist and title so the
@@ -1411,13 +1359,8 @@ fn releasing_a_scrobble_binding_records_an_unbind_decision() {
             first_seen_at_ms, rev)
          SELECT 990, randomblob(16), source_instance_id, 'extra/paper-kites-2.flac', 'file', 990, 1, ?1
          FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO identity_decision
-           (id, action, source_item_id, method, resolver_version, normalizer_version,
-            evidence_json, actor_kind, decided_at_ms, rev)
-         VALUES (990, 'bind', 990, 'tags_duration', 2, 2, '{}', 'resolver', 1, ?1);
-         INSERT INTO assignment
-           (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-         VALUES (990, 990, 991, 990, 1, ?1);",
+         INSERT INTO placement (source_item_id, recording_id, track_id, method)
+           VALUES (990, 990, 991, 'tags_duration');",
     );
 
     assert_eq!(
@@ -1430,29 +1373,7 @@ fn releasing_a_scrobble_binding_records_an_unbind_decision() {
     assert_eq!(rig.bound(), ["Paper Kites -> -"]);
     assert_eq!(rig.one(PLAYED), "-");
 
-    let (method, score, actor_kind, evidence_json): (String, Option<f64>, String, String) = rig
-        .library
-        .read(|c| {
-            Ok(c.query_row(
-                "SELECT method, score, actor_kind, evidence_json
-                 FROM identity_decision
-                 WHERE action = 'unbind'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(method, "scrobble_text");
-    assert_eq!(score, None);
-    assert_eq!(actor_kind, "resolver");
-    let evidence: serde_json::Value = serde_json::from_str(&evidence_json).unwrap();
-    assert_eq!(evidence["verdict"], "doubtful");
-    assert_eq!(evidence["doubt"], "several");
-    assert_eq!(evidence["candidates"], 2);
-    assert_eq!(evidence["artist"], "Moss Arcade");
-    assert_eq!(evidence["title"], "Paper Kites");
-
-    // Re-running the matcher writes nothing more and adds no duplicate unbind decision.
+    // Re-running the matcher writes nothing more.
     assert_eq!(
         rig.library
             .history()
@@ -1461,8 +1382,11 @@ fn releasing_a_scrobble_binding_records_an_unbind_decision() {
         0
     );
     assert_eq!(
-        rig.one("SELECT count(*) FROM identity_decision WHERE action = 'unbind'"),
-        "1"
+        rig.one(
+            "SELECT count(*) FROM placement p JOIN source_item si ON si.id = p.source_item_id
+             WHERE si.item_kind = 'scrobble_subject'"
+        ),
+        "0"
     );
 
     // Also test an `absent` verdict unbind (recording excluded -> doubt is null, candidates is 0).
@@ -1494,12 +1418,13 @@ fn releasing_a_scrobble_binding_records_an_unbind_decision() {
     );
     assert_eq!(rig2.bound(), ["Paper Kites -> -"]);
     assert_eq!(rig2.one(PLAYED), "-");
-    let absent_json: String =
-        rig2.one("SELECT evidence_json FROM identity_decision WHERE action = 'unbind'");
-    let absent: serde_json::Value = serde_json::from_str(&absent_json).unwrap();
-    assert_eq!(absent["verdict"], "absent");
-    assert!(absent["doubt"].is_null());
-    assert_eq!(absent["candidates"], 0);
+    assert_eq!(
+        rig2.one(
+            "SELECT count(*) FROM placement p JOIN source_item si ON si.id = p.source_item_id
+             WHERE si.item_kind = 'scrobble_subject'"
+        ),
+        "0"
+    );
 }
 
 /// An invented stream of `title` on the invented album, which started at
@@ -1972,10 +1897,10 @@ fn a_tracks_names_are_its_newest_stream_in_force_and_go_with_its_runs() {
     assert_eq!(track_bound(&rig, "Paper Kites"), "0");
     assert_eq!(
         rig.one(
-            "SELECT count(*) FROM identity_decision
-             WHERE action = 'unbind' AND evidence_json LIKE '%unnamed%'"
+            "SELECT count(*) FROM placement p JOIN source_item si ON si.id = p.source_item_id
+             WHERE si.item_kind = 'spotify_track'"
         ),
-        "1"
+        "0"
     );
 }
 
@@ -2030,25 +1955,9 @@ fn the_owners_binding_of_a_track_is_never_judged_again() {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 connection.execute(
-                    "INSERT INTO identity_decision
-                       (action, source_item_id, method, resolver_version, normalizer_version,
-                        evidence_json, actor_kind, decided_at_ms, rev)
-                     VALUES ('bind', ?1, 'user', 1, 1, '{}', 'person', ?2, ?3)",
-                    (item, write.now_ms(), write.rev()),
-                )?;
-                connection.execute(
-                    "INSERT INTO assignment
-                       (source_item_id, recording_id, appearance_id, decision_id,
-                        effective_from_ms, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    (
-                        item,
-                        recording,
-                        appearance,
-                        connection.last_insert_rowid(),
-                        write.now_ms(),
-                        write.rev(),
-                    ),
+                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, by_user)
+                     VALUES (?1, ?2, ?3, 'user', 1)",
+                    (item, recording, appearance),
                 )?;
                 connection.execute(
                     "UPDATE source_item SET current_recording_id = ?2 WHERE id = ?1",

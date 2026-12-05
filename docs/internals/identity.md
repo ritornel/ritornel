@@ -2,7 +2,7 @@
 
 Ritornel resolves local audio files and imported scrobbles into canonical recordings, releases, release groups, track appearances, and artists without ever modifying, renaming, or deleting music files. Pure extraction, normalization, recording resolution, catalog projection, and scrobble matching live in `crates/ritornel-domain/src/{payload,extract,normalize,resolve,catalog,discs,scrobble,library}.rs`; stream probing, packet hashing and raw tag reading live in `ritornel-audio`; filesystem walking, scanning, persistence, resident catalog projection, diagnostics, curation, and artist portraits live in `crates/ritornel-catalog/src/resolver_task/` and `crates/ritornel-catalog/src/{walk,media,scan,scan_store,curation_store,artist_pictures}.rs` (with scrobble matching persistence in `crates/ritornel-history/src/import_store.rs`); folder watching lives in `apps/server/src/watch.rs`.
 
-See [`docs/internals/schema.md`](schema.md) for durable vs. rebuildable tables and insert-only `assignment` rules, [`docs/internals/server.md`](server.md) for scan jobs and data layout, and [`docs/internals/history.md`](history.md) for how bindings feed listening history.
+See [`docs/internals/schema.md`](schema.md) for durable vs. rebuildable tables and the `placement` table, [`docs/internals/server.md`](server.md) for scan jobs and data layout, and [`docs/internals/history.md`](history.md) for how bindings feed listening history.
 
 ## Scanning and audio hashing
 
@@ -66,7 +66,7 @@ Resolution runs on the resident `ResolverTask` worker thread (`resolve.rs`, `res
 - **Policy 3 safeguards:**
   - **Version markers:** Mismatched version markers (`VERSION_MARKERS` on titles, `ALBUM_MARKERS` on album titles, unified `CAPPELLA` spellings, and song-title part numbers like `Part II` / `Pt. 2`, while ignoring album part numbers) prevent false merges. `"remaster"` is deliberately not a blocker so remasters share a recording.
   - **Cross-album and same-release guards:** `tags_bind_across_albums = false` with an exact-master exception of `across_albums_within_ms = 20` ms; `tracks_of_one_release_differ = true` prevents two different disc/track positions on the same release from merging by tags alone; eligible runner-ups are weighed independently; fullwidth brackets are stripped when forming title cores.
-- **Audit trail and review:** Every `bind`, `unbind`, `merge`, or `unmerge` writes an immutable `identity_decision` row with `method`, `resolver_version`, `normalizer_version`, `score`, `runner_up_gap`, and `evidence_json`. Near misses (`< review_below = 0.25`) or withheld cross-album/same-release matches create a new recording marked `needs_review = 1`. Owner-taught name aliases are persisted as `alias` rows in `curation_decision` (carrying raw spellings and normalized keys so normalizer upgrades re-normalize them without mutating historical rows); resolver-learned aliases from exact audio or identifier links stay ephemeral during resolution.
+- **Placement and review.** Each bound item has one `placement` row with its recording, optional track, method, owner pin, and review and cross-album flags. The resolver’s `EvidenceCache` supplies candidate scores and explanations for a matching catalog snapshot. Near misses (`< review_below = 0.25`) or withheld cross-album/same-release matches create a new recording marked `needs_review = 1`. Owner-taught name aliases are persisted as `alias` rows in `curation_decision` (carrying raw spellings and normalized keys so normalizer upgrades re-normalize them without mutating historical rows); resolver-learned aliases from exact audio or identifier links stay ephemeral during resolution.
 - **Diagnostics (`curation_store.rs`):** `identity.dryRun` evaluates Policy 1, 2, or 3 (or custom `PolicyOverrides`) on a read-only connection without writing; `identity.review` returns flagged decisions with recomputed penalty vectors.
 
 ## Catalog projection and displayed metadata
@@ -98,4 +98,4 @@ Matching text-only imported scrobbles (`scrobble_subject` source items) to the l
 
 ## Later
 
-- `library.db` and `ritornel-domain` already support `identity_decision` actions (`merge`, `unmerge`, `unbind`), `entity_successor` resolution, and `curation_decision` kinds (`exclude`, `metadata_edit`, `alias`, `entity_merge`, `release_group_choice`, `group_presentation`, `group_preferred_release`), awaiting interactive review and correction commands.
+- `library.db` and `ritornel-domain` already support `entity_successor` resolution, and `curation_decision` kinds (`exclude`, `metadata_edit`, `alias`, `entity_merge`, `release_group_choice`, `group_presentation`, `group_preferred_release`), awaiting interactive review and correction commands.

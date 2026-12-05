@@ -510,21 +510,20 @@ impl LibraryStore {
                         aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
                         si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
                         si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
-                 FROM assignment a
-                 LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+                 FROM placement a
+                 LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
                  JOIN source_item si ON si.id = a.source_item_id
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                  JOIN source_instance src ON src.id = si.source_instance_id
                  JOIN library_root lr ON lr.id = src.root_id
                  JOIN server s ON s.id = lr.server_id
-                 WHERE a.superseded_at_ms IS NULL
-                   AND si.retired_at_ms IS NULL
+                 WHERE si.retired_at_ms IS NULL
                    AND si.item_kind = 'file'
                    AND lr.kind = 'master'
                    AND s.public_id = ?2
-                   AND a.appearance_id IS NOT NULL
-                   AND coalesce(sta.successor_id, a.appearance_id) = (
+                   AND a.track_id IS NOT NULL
+                   AND coalesce(sta.successor_id, a.track_id) = (
                      SELECT coalesce(sx.successor_id, x.id) FROM track_appearance x
                      LEFT JOIN entity_successor sx ON sx.entity_id = x.id
                      WHERE x.public_id = ?1)",
@@ -657,9 +656,9 @@ impl LibraryStore {
                  JOIN source_item si ON si.source_instance_id = src.id
                                     AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
-                 JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-                 LEFT JOIN entity_successor sq ON sq.entity_id = a.appearance_id
-                 JOIN track_appearance ta ON ta.id = coalesce(sq.successor_id, a.appearance_id)
+                 JOIN placement a ON a.source_item_id = si.id
+                 LEFT JOIN entity_successor sq ON sq.entity_id = a.track_id
+                 JOIN track_appearance ta ON ta.id = coalesce(sq.successor_id, a.track_id)
                  LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                  JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
                  LEFT JOIN release rel ON rel.id = ta.release_id

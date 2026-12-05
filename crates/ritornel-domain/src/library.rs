@@ -30,7 +30,7 @@ pub fn follow_merge<K: Copy + Eq + Hash>(merges: &HashMap<K, K>, mut key: K) -> 
     key
 }
 
-/// How a binding was decided: `identity_decision.method`.
+/// How the resolver or owner placed an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
     /// The owner made it.
@@ -385,14 +385,12 @@ pub struct Candidate {
     pub item: SourceItemKey,
     /// The distance.
     pub distance: f64,
-    /// What made the distance up. It is not stored with the decision,
-    /// whose evidence keeps the shape it has always had: a review listing
-    /// asks the resolver again.
+    /// What made the distance up, for the review listing.
     #[serde(skip)]
     pub penalties: Option<Penalties>,
 }
 
-/// What a decision rested on: `identity_decision.evidence_json`.
+/// What a resolver decision rested on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Evidence {
     /// The claims used, by field or namespace and value.
@@ -406,9 +404,8 @@ pub struct Evidence {
     /// such binding can be found again if the exception proves wrong.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub across_albums: Option<AcrossAlbums>,
-    /// A match the policy held back from binding. The writer stores it
-    /// with the recording it names as a row, so this field is not
-    /// serialised here.
+    /// A match the policy held back from binding. Its recording may refer to an entity
+    /// created in this resolution.
     #[serde(skip)]
     pub withheld: Option<Withheld>,
 }

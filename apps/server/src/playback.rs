@@ -776,19 +776,9 @@ mod tests {
             )
             .unwrap();
             lib.execute(
-                "INSERT INTO identity_decision
-                   (action, source_item_id, method, resolver_version, normalizer_version,
-                    evidence_json, actor_kind, decided_at_ms, rev)
-                 VALUES ('bind', ?1, 'new', 1, 1, '{}', 'resolver', 0, 1)",
-                [item],
-            )
-            .unwrap();
-            let decision = lib.last_insert_rowid();
-            lib.execute(
-                "INSERT INTO assignment
-                   (source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, 0, 1)",
-                (item, recording, appearance, decision),
+                "INSERT INTO placement (source_item_id, recording_id, track_id, method)
+                     VALUES (?1, ?2, ?3, 'new')",
+                (item, recording, appearance),
             )
             .unwrap();
         }

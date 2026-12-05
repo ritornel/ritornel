@@ -174,11 +174,11 @@ fn row(data_dir: &Path, table: &str) -> Id {
 fn two_releases(data_dir: &Path) -> Vec<Id> {
     let releases: Vec<Id> = library(data_dir)
         .prepare(
-            "SELECT DISTINCT rel.public_id FROM assignment a
+            "SELECT DISTINCT rel.public_id FROM placement a
              JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
-             JOIN track_appearance ta ON ta.id = a.appearance_id
+             JOIN track_appearance ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
-             WHERE a.superseded_at_ms IS NULL AND si.retired_at_ms IS NULL
+             WHERE si.retired_at_ms IS NULL
              ORDER BY rel.id LIMIT 2",
         )
         .unwrap()
