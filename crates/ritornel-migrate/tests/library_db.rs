@@ -1526,6 +1526,8 @@ fn refuses_listen_whose_detail_row_disagrees() {
         "pause_count = 3",
         "end_position_ms = 7",
         "boot_id = X'00000000000000000000000000000000'",
+        "audio_asset_id = NULL",
+        "queued_appearance_id = NULL",
     ] {
         let dir = folder();
         let source = dir.path().join("v01.db");
@@ -1602,6 +1604,34 @@ fn refuses_stream_whose_payload_disagrees() {
         why.contains("stream 910 says other than its record"),
         "{why}"
     );
+}
+
+#[test]
+fn refuses_stream_whose_payload_holds_what_its_rows_leave_out() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE history_observation
+         SET payload_json = json_set(payload_json, '$.shuffle', json('true')) WHERE id = 910",
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(
+        why.contains("stream 910 says other than its record"),
+        "{why}"
+    );
+}
+
+#[test]
+fn refuses_correction_record_its_reader_cannot_read() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        r#"UPDATE history_observation SET payload_json = '{"reason":7}' WHERE id = 3"#,
+    );
+    let why = refusal(dir.path(), &source);
+    assert!(why.contains("observation 3 makes a record unread"), "{why}");
 }
 
 #[test]

@@ -1090,7 +1090,7 @@ impl crate::History<'_> {
     /// it writes nothing.
     pub fn plan_deliveries(&self, account: Id, from_ms: i64) -> Result<usize, Error> {
         let from_ms = from_ms.max(self.clock_now_ms() - SEND_WITHIN_MS);
-        let found = self.read(move |connection| {
+        let found = self.read_snapshot(move |connection| {
             HistorySnapshotToken::take(connection)?;
             let (endpoint, listener) = endpoint_of(connection, account)?;
             eligible(connection, endpoint, listener, from_ms)
@@ -1207,7 +1207,7 @@ impl crate::History<'_> {
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
         };
-        if self.read(due)?.is_empty() {
+        if self.read_snapshot(due)?.is_empty() {
             return Ok(Vec::new());
         }
         let hub = self.hub();
@@ -1445,6 +1445,8 @@ impl crate::History<'_> {
     ) -> Result<usize, Error> {
         let now = self.clock_now_ms();
         let found = move |connection: &Connection| -> Result<Vec<(i64, Rechecked)>, Error> {
+            // Never recheck against plays a rebuild has half derived.
+            HistorySnapshotToken::take(connection)?;
             let (endpoint, _) = endpoint_of(connection, account)?;
             let sends = match (held_of(connection, account)?, from_ms) {
                 (Some(_), _) => Sends::Held,
@@ -1454,7 +1456,7 @@ impl crate::History<'_> {
             let restored = restored_at(connection, account)?;
             recheck(connection, endpoint, read, sends, restored, now)
         };
-        if self.read(move |connection| Ok(found(connection)?.is_empty()))? {
+        if self.read_snapshot(move |connection| Ok(found(connection)?.is_empty()))? {
             return Ok(0);
         }
         let written = self.write_guarded(
@@ -1467,7 +1469,6 @@ impl crate::History<'_> {
             move |write| {
                 write.mark_non_catalog();
                 let connection = write.connection();
-                HistorySnapshotToken::take(connection)?;
                 let mut again = 0;
                 for (delivery, rechecked) in found(connection)? {
                     match rechecked {
@@ -2274,6 +2275,8 @@ pub(crate) fn reconcile_late_listens(
         let Ok((endpoint, listener)) = endpoint_of(connection, account) else {
             continue;
         };
+        // Never reconcile against plays a rebuild has half derived.
+        HistorySnapshotToken::take(connection)?;
         let min_at_ms = taken_at_ms.saturating_sub(SEND_WITHIN_MS);
         let mut seen_primary = BTreeSet::new();
         let mut candidates: Vec<ReconcileCandidate> = Vec::new();
@@ -2561,6 +2564,9 @@ impl crate::History<'_> {
             },
             cancel,
             move |write| {
+                // Never reconcile against plays a rebuild has half derived:
+                // the hold stays until it can.
+                HistorySnapshotToken::take(write.connection())?;
                 expand_legacy_hold(write)?;
                 let connection = write.connection();
                 let Some(held) = held_of(connection, account)? else {

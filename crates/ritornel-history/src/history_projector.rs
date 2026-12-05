@@ -11,30 +11,33 @@
 //! ([`ritornel_store::HistorySnapshotToken`]). It reads, in one snapshot,
 //! the newest observation, `history_input_revision` and the IDs of the plays
 //! stored, and derives every play from what that snapshot holds. Each batch
-//! then replaces, in a write of its own, the stored plays whose IDs fall in
-//! its range with the derived ones that differ, and links every play of the
-//! range again, so that a link gone astray is mended too. The last write
-//! looks at the revision again: when something besides new observations
-//! changed what plays derive from, the rebuild begins again from a new
-//! snapshot, and the last attempt derives every play inside that write
-//! instead. Otherwise it derives the observations stored since the snapshot
-//! again, as their ingest did, and clears the mark, so that it ends where an
-//! incremental derive would. A rebuild cut off is begun again when the
-//! server starts.
+//! then replaces, in a write of its own, the plays stored then whose IDs
+//! fall in its range with the derived ones that differ, and links each of
+//! them again, so that a link gone astray is mended too. A play stored since
+//! is left to the last write. The last write looks at the revision again:
+//! when something besides new observations changed what plays derive from,
+//! the rebuild begins again from a new snapshot, and the last attempt
+//! derives every play inside that write instead. Otherwise it derives the
+//! observations stored since the snapshot again, as their ingest did, so
+//! that it ends where an incremental derive would. Either way it mends the
+//! rows the History lists from, which no play's link would: their names,
+//! and those none links to. Then it clears the mark. A rebuild cut off is
+//! begun again when the server starts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use ritornel_domain::history::PlayRule;
 use rusqlite::types::Value;
 use rusqlite::{Connection, ToSql};
 
-use crate::history_heard::Linker;
+use crate::history_heard::{Linker, mend};
 use crate::history_store::{
     PLAY_COLUMNS, PlayRows, Rebuilt, derive_all, derive_every_play_by, derived, derived_where,
     insert_play, link_play, play_rows_of, rederive_new,
 };
-use crate::library_store::Write;
+use crate::library_store::{Write, Written};
 use crate::{Error, InvalidationSet, WriteRequest};
 
 /// How many plays, derived or stored, one write of a rebuild compares at
@@ -191,11 +194,14 @@ fn bounds(ids: BTreeSet<&Vec<u8>>) -> Vec<Option<Vec<u8>>> {
 
 /// Makes the stored plays whose IDs are above `after` and at most `upto`
 /// the `derived` ones of that range, writing only the plays that differ and
-/// linking every one again, and returns the plays it changed.
+/// linking every one again, and returns the plays it changed. A play stored
+/// since the snapshot, neither `known` then nor derived, is left to the last
+/// write.
 fn commit_batch(
     write: &Write<'_>,
     after: Option<&[u8]>,
     upto: Option<&[u8]>,
+    known: &BTreeSet<Vec<u8>>,
     derived: &BTreeMap<Vec<u8>, PlayRows>,
 ) -> Result<Vec<Change>, Error> {
     let connection = write.connection();
@@ -215,6 +221,7 @@ fn commit_batch(
             Some(rows) if same(&stored_rows(connection, play)?, rows) => {
                 kept.insert(id, play);
             }
+            None if !known.contains(&id) => {}
             _ => {
                 dropped.insert(play);
             }
@@ -241,6 +248,54 @@ fn commit_batch(
         before,
         derived_where(connection, clause, &params)?,
     ))
+}
+
+/// Finishes a rebuild from a snapshot at `(revision, last)`, the input
+/// revision and newest observation then, in its last write, and returns how
+/// many plays it changed, `counted` before. When something besides new
+/// observations changed what plays derive from since, it derives every play
+/// here if `so_far` holds the changes made before, and refuses as stale if
+/// not.
+fn finish(
+    write: &Write<'_>,
+    (revision, last): (i64, i64),
+    rule: PlayRule,
+    so_far: Option<Changed>,
+    counted: i64,
+) -> Result<i64, Error> {
+    write.mark_non_catalog();
+    write.touch(InvalidationSet::STATS);
+    let connection = write.connection();
+    let now: i64 = connection.query_row(
+        "SELECT history_input_revision FROM library_meta WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let changed = match so_far {
+        _ if now == revision => {
+            // What was stored since the snapshot, as its ingest did.
+            let since: BTreeSet<i64> = connection
+                .prepare(
+                    "SELECT id FROM history_observation
+                     WHERE id > ?1 AND kind <> 'correction'",
+                )?
+                .query_map([last], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            rederive_new(write, &since, rule)?;
+            counted
+        }
+        None => return Err(Error::PlanStale),
+        Some(mut changed) => {
+            let was = derived(connection)?;
+            derive_every_play_by(write, rule)?;
+            note(&mut changed, changes_between(was, derived(connection)?));
+            count(&changed)
+        }
+    };
+    // A row the History lists that no play's link mends.
+    mend(connection, write.rev())?;
+    mark(write, false)?;
+    Ok(changed)
 }
 
 /// Marks or clears that a rebuild is under way.
@@ -319,13 +374,22 @@ impl crate::History<'_> {
                     None => BTreeMap::new(),
                 };
                 let batch = std::mem::replace(&mut plays, rest);
+                let known: BTreeSet<Vec<u8>> = snapshot
+                    .stored
+                    .range::<Vec<u8>, _>((
+                        after.as_ref().map_or(Bound::Unbounded, Bound::Excluded),
+                        upto.as_ref().map_or(Bound::Unbounded, Bound::Included),
+                    ))
+                    .cloned()
+                    .collect();
                 let (from, to) = (after.clone(), upto.clone());
                 // A batch that changes nothing is rolled back, and takes no
                 // revision.
                 let written = self.write(quiet, move |write| {
                     write.mark_non_catalog();
                     write.changes_nothing_shown();
-                    let changes = commit_batch(write, from.as_deref(), to.as_deref(), &batch)?;
+                    let changes =
+                        commit_batch(write, from.as_deref(), to.as_deref(), &known, &batch)?;
                     if changes.is_empty() {
                         return Err(Error::Unchanged);
                     }
@@ -345,38 +409,10 @@ impl crate::History<'_> {
             let so_far = (attempt == ATTEMPTS).then(|| std::mem::take(&mut changed));
             let receipt = Arc::clone(&receipt);
             let finished = self.write(request, move |write| {
-                write.mark_non_catalog();
-                write.touch(InvalidationSet::STATS);
-                let connection = write.connection();
-                let now: i64 = connection.query_row(
-                    "SELECT history_input_revision FROM library_meta WHERE id = 1",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let changed = match so_far {
-                    _ if now == revision => {
-                        // What was stored since the snapshot, as its ingest did.
-                        let since: BTreeSet<i64> = connection
-                            .prepare(
-                                "SELECT id FROM history_observation
-                                 WHERE id > ?1 AND kind <> 'correction'",
-                            )?
-                            .query_map([last], |row| row.get(0))?
-                            .collect::<Result<_, _>>()?;
-                        rederive_new(write, &since, rule)?;
-                        counted
-                    }
-                    None => return Err(Error::PlanStale),
-                    Some(mut changed) => {
-                        let was = derived(connection)?;
-                        derive_every_play_by(write, rule)?;
-                        note(&mut changed, changes_between(was, derived(connection)?));
-                        count(&changed)
-                    }
-                };
-                mark(write, false)?;
+                let changed = finish(write, (revision, last), rule, so_far, counted)?;
                 let after: i64 =
-                    connection
+                    write
+                        .connection()
                         .query_row("SELECT count(*) FROM play_event", [], |row| row.get(0))?;
                 Ok(receipt(Rebuilt {
                     before: before.unwrap_or_default(),
@@ -387,6 +423,16 @@ impl crate::History<'_> {
             });
             match finished {
                 Err(Error::PlanStale) => continue,
+                // Another command took the key since the mark, so the last
+                // write never ran: finish in one of its own, and answer as
+                // the key does.
+                Err(Error::CommandMismatch { .. }) | Ok(Written { replayed: true, .. }) => {
+                    self.write(quiet, move |write| {
+                        finish(write, (revision, last), rule, Some(Changed::new()), 0)?;
+                        Ok(String::new())
+                    })?;
+                    return Ok(finished?.result_json);
+                }
                 finished => return Ok(finished?.result_json),
             }
         }

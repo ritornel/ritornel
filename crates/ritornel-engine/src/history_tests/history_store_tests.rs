@@ -657,7 +657,12 @@ fn listen_sent_again_is_duplicate_whatever_order_its_record_keeps() {
             },
         )
         .unwrap();
+    // Answered from a read, taking no revision, and no staged resume of it
+    // is another record to forget.
+    let revision = at.library.meta().unwrap().revision;
     assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+    assert!(!at.library.history().holds_another_record(&listen).unwrap());
     assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
 }
 
@@ -6183,6 +6188,69 @@ fn hold(at: &Library, taken_at_ms: i64) {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn restored_deliveries_wait_for_plays_to_rebuild() {
+    let at = library();
+    let history = at.library.history();
+    let account = history
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    assert_eq!(history.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    hold(&at, start);
+    let pending = |on: bool| {
+        at.library
+            .write(
+                WriteRequest {
+                    method: "test.pending",
+                    command: None,
+                    client: None,
+                },
+                move |write| {
+                    write
+                        .connection()
+                        .execute("UPDATE library_meta SET history_rebuild_pending = ?1", [on])?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+    };
+    let ingest = |record: &ListenRecord| {
+        let sent_at = record.ended_at_ms + MINUTE;
+        at.clock.set(sent_at);
+        let stamps = SendStamps {
+            sent_at_ms: sent_at,
+            sent_mono_ms: record.started_mono_ms + (sent_at - record.started_at_ms),
+            sent_boot: BOOT,
+        };
+        history.ingest_listen_by(record, stamps, PlayRule::CURRENT)
+    };
+    pending(true);
+    let now = crate::Clock::now_ms(&*at.clock);
+    let rechecked = history.recheck_unknown_deliveries(account, fortnight(now), Some(0), None);
+    assert!(
+        matches!(rechecked, Err(Error::HistoryRebuilding)),
+        "{rechecked:?}"
+    );
+    let released = history.release_hold(account);
+    assert!(
+        matches!(released, Err(Error::HistoryRebuilding)),
+        "{released:?}"
+    );
+    assert!(history.held_for_import(account).unwrap().is_some());
+    // With no window after a restore to reconcile in, a listen is taken.
+    ingest(&at.listen(2, 1, start + 5 * MINUTE, 250_000)).unwrap();
+    pending(false);
+    assert!(history.release_hold(account).unwrap());
+    // Within that window, a late listen waits until plays are whole.
+    pending(true);
+    let late = ingest(&at.listen(3, 0, start + 10 * MINUTE, 200_000));
+    assert!(matches!(late, Err(Error::HistoryRebuilding)), "{late:?}");
+    pending(false);
+    ingest(&at.listen(3, 0, start + 10 * MINUTE, 200_000)).unwrap();
 }
 
 #[test]

@@ -40,11 +40,17 @@ fn rig() -> LibraryStore {
         entropy,
     )
     .unwrap();
-    let history = History::new(&library);
+    scrobble(&library, 0..PLAYS);
+    library
+}
+
+/// Scrobbles each of `songs`, an hour apart, each of its own song.
+fn scrobble(library: &LibraryStore, songs: std::ops::Range<i64>) {
+    let history = History::new(library);
     let account = history
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
-    let records = (0..PLAYS)
+    let records = songs
         .map(|at| {
             let (played_at_ms, title) = (T0 - (at + 1) * HOUR, format!("Song {at}"));
             let mut source_key = played_at_ms.to_be_bytes().to_vec();
@@ -77,7 +83,6 @@ fn rig() -> LibraryStore {
             full: false,
         })
         .unwrap();
-    library
 }
 
 /// Another rule than the one in force, which every play is judged by.
@@ -199,11 +204,8 @@ fn stale_attempt_begins_again_and_counts_each_play_once() {
     assert_eq!(changed.unwrap(), "3 3 3");
     assert_eq!(pending(&library), "Integer(0)");
     assert_eq!(
-        one(
-            &library,
-            "SELECT count(*) FROM play_event WHERE play_rule_version = 1"
-        ),
-        "Integer(0)"
+        one(&library, "SELECT min(play_rule_version) FROM play_event"),
+        format!("Integer({})", other().version)
     );
 }
 
@@ -264,4 +266,95 @@ fn batches_hold_at_most_a_batch_of_plays_stored_or_derived() {
         ]
     );
     assert_eq!(super::bounds(std::collections::BTreeSet::new()), vec![None]);
+}
+
+#[test]
+fn batch_leaves_plays_stored_since_its_snapshot() {
+    let library = rig();
+    let snapshot = library
+        .read_snapshot(|connection| super::snapshot(connection, other()))
+        .unwrap();
+    // Two plays arrive after the snapshot, before its batch.
+    scrobble(&library, PLAYS..PLAYS + 2);
+    let written = History::new(&library)
+        .write(request("test.batch"), move |write| {
+            let changes =
+                super::commit_batch(write, None, None, &snapshot.stored, &snapshot.plays)?;
+            Ok(changes.len().to_string())
+        })
+        .unwrap();
+    assert_eq!(written.result_json, "3");
+    assert_eq!(
+        one(
+            &library,
+            "SELECT group_concat(play_rule_version) FROM (
+               SELECT play_rule_version FROM play_event ORDER BY play_rule_version)"
+        ),
+        format!(
+            "Text(\"{0},{0},{1},{1},{1}\")",
+            PlayRule::CURRENT.version,
+            other().version
+        )
+    );
+}
+
+#[test]
+fn rebuild_mends_names_heard_and_drops_those_unheard() {
+    let library = rig();
+    let names = "SELECT group_concat(name, '/') FROM (SELECT name FROM heard_artist ORDER BY id)";
+    assert_eq!(one(&library, names), "Text(\"Calla Brandt\")");
+    library
+        .write(request("test.astray"), |write| {
+            write.connection().execute_batch(
+                "UPDATE heard_artist SET name = 'Someone Else';
+                 UPDATE heard_album SET name = 'Elsewhere';
+                 INSERT INTO heard_artist (name_key, name, rev) VALUES ('nobody', 'Nobody', 1);",
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+    assert_eq!(
+        rebuild(&library, PlayRule::CURRENT, None, |_, _| Ok(())).unwrap(),
+        "3 3 0"
+    );
+    assert_eq!(one(&library, names), "Text(\"Calla Brandt\")");
+    assert_eq!(
+        one(&library, "SELECT group_concat(name) FROM heard_album"),
+        "Text(\"Low Tide\")"
+    );
+}
+
+#[test]
+fn key_taken_during_rebuild_still_clears_its_mark() {
+    for (params, answer) in [(&b"b"[..], None), (b"a", Some("taken"))] {
+        let library = rig();
+        // Another call takes the rebuild's key before its last write.
+        let rebuilt = rebuild(
+            &library,
+            other(),
+            Some(command(b"a")),
+            |history, attempt| {
+                if attempt == 1 {
+                    let request = WriteRequest {
+                        command: Some(command(params)),
+                        ..request("history.rebuild")
+                    };
+                    history.write(request, |_| Ok("taken".to_owned()))?;
+                }
+                Ok(())
+            },
+        );
+        match answer {
+            Some(answer) => assert_eq!(rebuilt.unwrap(), answer),
+            None => assert!(
+                matches!(rebuilt, Err(Error::CommandMismatch { .. })),
+                "{rebuilt:?}"
+            ),
+        }
+        assert_eq!(pending(&library), "Integer(0)");
+        assert_eq!(
+            one(&library, "SELECT min(play_rule_version) FROM play_event"),
+            format!("Integer({})", other().version)
+        );
+    }
 }

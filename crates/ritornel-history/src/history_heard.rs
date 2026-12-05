@@ -755,6 +755,53 @@ pub(crate) fn catalog_changed(connection: &Connection, rev: i64) -> Result<bool,
     Ok(connection.total_changes() > before)
 }
 
+/// Makes every row the History lists from what its links say, as a rebuild
+/// leaves them: a row nothing links to goes, and a name is spelled as its
+/// plays spell it most, as [`Linker::finish`] does for the rows it touched.
+pub(crate) fn mend(connection: &Connection, rev: i64) -> Result<(), Error> {
+    // Albums first, whose going may leave their artist's name unlinked.
+    let mut library_gone = false;
+    for gone in [
+        "DELETE FROM heard_album
+         WHERE NOT EXISTS (SELECT 1 FROM play_event_album WHERE heard_album_id = heard_album.id)
+         RETURNING release_group_id IS NOT NULL",
+        "DELETE FROM heard_artist
+         WHERE NOT EXISTS (SELECT 1 FROM play_event_artist WHERE heard_artist_id = heard_artist.id)
+           AND NOT EXISTS (SELECT 1 FROM heard_album WHERE heard_artist_id = heard_artist.id)
+         RETURNING artist_id IS NOT NULL",
+    ] {
+        for library in connection
+            .prepare(gone)?
+            .query_map([], |row| row.get::<_, bool>(0))?
+        {
+            library_gone |= library?;
+        }
+    }
+    for (table, links, link) in [
+        ("heard_artist", "play_event_artist", "heard_artist_id"),
+        ("heard_album", "play_event_album", "heard_album_id"),
+    ] {
+        connection
+            .prepare_cached(&format!(
+                "UPDATE {table} SET name = spelled.spelling, rev = ?1
+                 FROM (SELECT {link} AS id, spelling,
+                              row_number() OVER (
+                                PARTITION BY {link}
+                                ORDER BY sum(counted) DESC, count(*) DESC, spelling) AS place
+                       FROM {links} WHERE spelling IS NOT NULL
+                       GROUP BY {link}, spelling) spelled
+                 WHERE spelled.id = {table}.id AND spelled.place = 1
+                   AND {table}.name_key IS NOT NULL AND {table}.name IS NOT spelled.spelling",
+            ))?
+            .execute([rev])?;
+    }
+    // A row of the library's that went can change what any name is.
+    if library_gone {
+        find_names(connection, rev, &mut Catalog::new(connection), None)?;
+    }
+    Ok(())
+}
+
 /// Finds every name again by what the catalog holds now: after a file is
 /// retired, which can leave an artist or a record of the library without
 /// one.
