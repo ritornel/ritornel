@@ -25,9 +25,10 @@ use rusqlite::{Connection, OptionalExtension};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::delivery_store::SEND_WITHIN_MS;
-use crate::history_store::INGEST_METHOD;
+use crate::history_store::{INGEST_METHOD, record_of};
 use crate::library_store::Write;
 use crate::{Error, Id, WriteRequest};
+use ritornel_store::history_record::RECORD_VERSION;
 
 /// One read of one log of a player.
 #[derive(Debug, Clone)]
@@ -805,7 +806,7 @@ impl ToIngest {
             done.matched += u64::from(one.resolved.lifetime.is_some());
             done.possible_repeats += u64::from(possible_repeat);
         }
-        crate::history_store::rederive(write, &observations, PlayRule::CURRENT)?;
+        crate::history_store::rederive_new(write, &observations, PlayRule::CURRENT)?;
         let batch: Vec<i64> = observations.into_iter().collect();
         crate::delivery_store::reconcile_late_listens(write, &batch, PlayRule::CURRENT)?;
         Ok(())
@@ -818,26 +819,32 @@ impl ToIngest {
         line: &PlayLine,
     ) -> Result<i64, Error> {
         let connection = write.connection();
-        let payload = serde_json::json!({
-            "log": stored.log,
-            "generation": stored.generation,
-            "offset": line.offset,
-            "line": line.text,
-            "hostZone": self.host_zone,
-        })
-        .to_string();
+        let record = crate::history_store::LineRecord {
+            log: stored.log.to_owned(),
+            generation: stored.generation,
+            offset: sql_int(line.offset),
+            line: line.text.clone(),
+            order: sql_int(stored.order),
+            ended_at: line.ended_wall_s,
+            position_ms: line.position_ms,
+            track_length_ms: line.length_ms,
+            path: line.path.clone(),
+            possible_repeat: stored.possible_repeat,
+        };
         // What the player's own clock showed, which needs no zone.
-        let local = line
+        let ended_ms = line
             .ended_wall_s
-            .and_then(|wall_s| wall_s.checked_mul(1000))
-            .and_then(|ms| derive::local_time(ms, "Etc/UTC"));
+            .and_then(|wall_s| wall_s.checked_mul(1000));
+        let local = ended_ms.and_then(|ms| derive::local_time(ms, "Etc/UTC"));
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
                    (endpoint_id, source_key, kind, source_item_id, listener_id,
                     captured_at_utc_ms, received_at_utc_ms, zone_basis, local_date, local_hour,
-                    payload_json, rev)
-                 VALUES (?1, ?2, 'device_log', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10)",
+                    played_at_ms, device_read_id, sync_object_id, host_zone, record_version,
+                    record, rev)
+                 VALUES (?1, ?2, 'device_log', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10, ?11, ?12,
+                         ?13, ?14, ?15)",
             )?
             .execute(rusqlite::params![
                 stored.endpoint,
@@ -848,33 +855,15 @@ impl ToIngest {
                 write.now_ms(),
                 local.map(|local| local.date),
                 local.map(|local| local.hour),
-                payload,
+                ended_ms,
+                stored.read,
+                stored.lifetime.map(|one| one.object),
+                self.host_zone.as_deref().filter(|zone| !zone.is_empty()),
+                RECORD_VERSION,
+                serde_json::to_string(&record)?,
                 write.rev(),
             ])?;
         let observation = connection.last_insert_rowid();
-        connection
-            .prepare_cached(
-                "INSERT INTO observation_device_log
-                   (observation_id, read_id, log_name, generation, byte_offset, line_order,
-                    device_ended_at, position_ms, track_length_ms, device_path,
-                    sync_object_id, possible_repeat, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )?
-            .execute(rusqlite::params![
-                observation,
-                stored.read,
-                stored.log,
-                stored.generation,
-                sql_int(line.offset),
-                sql_int(stored.order),
-                line.ended_wall_s,
-                line.position_ms,
-                line.length_ms,
-                line.path,
-                stored.lifetime.map(|one| one.object),
-                stored.possible_repeat,
-                write.rev(),
-            ])?;
         Ok(observation)
     }
 }
@@ -924,19 +913,16 @@ fn sql_int(number: u64) -> i64 {
 /// `?2`. A track that was skipped, by the position it reached, is no play and
 /// is left out.
 const PLAYS: &str = "FROM sync_target t
-    JOIN history_observation o ON o.endpoint_id = t.endpoint_id AND o.kind = 'device_log'
-    LEFT JOIN observation_device_log d ON d.observation_id = o.id
-    LEFT JOIN device_log_read r ON r.id = d.read_id
-    LEFT JOIN observation_device_counter c ON c.observation_id = o.id
-    LEFT JOIN device_counter_read cr ON cr.id = c.read_id
-    LEFT JOIN sync_object held ON held.id = coalesce(d.sync_object_id, c.sync_object_id)
+    JOIN history_observation o
+      ON o.endpoint_id = t.endpoint_id AND o.kind IN ('device_log', 'device_counter')
+    LEFT JOIN device_log_read r ON r.id = o.device_read_id
+    LEFT JOIN sync_object held ON held.id = o.sync_object_id
     LEFT JOIN play_event_observation peo ON peo.observation_id = o.id
     LEFT JOIN play_event pe ON pe.id = peo.play_event_id
     LEFT JOIN play_event_observation ppeo
       ON ppeo.play_event_id = pe.id AND ppeo.role = 'primary'
     LEFT JOIN history_observation po ON po.id = ppeo.observation_id
-    LEFT JOIN observation_device_log pd ON pd.observation_id = po.id
-    LEFT JOIN device_log_read pr ON pr.id = pd.read_id
+    LEFT JOIN device_log_read pr ON pr.id = po.device_read_id
     LEFT JOIN sync_target pt
       ON pt.endpoint_id = po.endpoint_id AND pt.setup <> 'forgotten'
     LEFT JOIN entity_successor s_heard
@@ -961,9 +947,7 @@ const PLAYS: &str = "FROM sync_target t
           ))
         )
       ORDER BY sent.state = 'withdrawn', sent.id LIMIT 1)
-    WHERE t.public_id = ?1
-      AND (d.observation_id IS NOT NULL OR c.observation_id IS NOT NULL)
-      AND (pe.id IS NULL OR pe.counts = 1 OR coalesce(d.possible_repeat, 0) = 1)";
+    WHERE t.public_id = ?1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClockState {
@@ -980,16 +964,19 @@ struct Sent {
     scrobbles: bool,
     state: Option<String>,
     excluded: bool,
+    listed: bool,
+    path: String,
+    bounds: Option<(i64, i64)>,
 }
 
 const SENT: &str = concat!(
-    "coalesce(d.sync_object_id, c.sync_object_id) IS NOT NULL AND pe.recording_id IS NOT NULL,
+    "o.sync_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
     CASE WHEN pe.clock_basis = 'device_wall' THEN pe.event_at_utc_ms END,
     CASE WHEN pe.id IS NOT NULL THEN pr.device_clock_ms ELSE r.device_clock_ms END,
     CASE WHEN pe.id IS NOT NULL THEN pr.host_clock_ms ELSE r.host_clock_ms END,
     CASE WHEN pe.id IS NOT NULL
-         THEN coalesce(pr.host_zone, json_extract(po.payload_json, '$.hostZone'))
-         ELSE coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone')) END,
+         THEN coalesce(pr.host_zone, po.host_zone)
+         ELSE coalesce(r.host_zone, o.host_zone) END,
     CASE WHEN pe.id IS NOT NULL
          THEN coalesce(pt.log_clock, ",
     crate::history_store::forgotten_log_clock_sql!("po.endpoint_id"),
@@ -999,7 +986,7 @@ const SENT: &str = concat!(
     CASE WHEN pe.id IS NOT NULL
          THEN coalesce(pt.scrobble_plays AND pt.read_plays AND pt.setup = 'ready', 0)
          ELSE t.scrobble_plays AND t.read_plays AND t.setup = 'ready' END,
-    del.state, coalesce(d.possible_repeat, 0), coalesce(pe.excluded, 0)"
+    del.state, coalesce(pe.excluded, 0), o.kind, o.record, pe.id IS NULL OR pe.counts = 1"
 );
 
 fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[ZonePeriod]) -> rusqlite::Result<Sent> {
@@ -1024,7 +1011,16 @@ fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[ZonePeriod]) -> rusqlite:
             None => ClockState::Uncheckable,
         },
     };
-    let possible_repeat: bool = row.get(at + 9)?;
+    // A line's record says whether it may repeat one held before, and a
+    // counter play's when it was.
+    let (possible_repeat, path, bounds) = if row.get::<_, String>(at + 10)? == "device_log" {
+        let line: crate::history_store::LineRecord = record_of(row, at + 11)?;
+        (line.possible_repeat, line.path, None)
+    } else {
+        let counter: crate::history_store::CounterRecord = record_of(row, at + 11)?;
+        let bounds = (counter.not_before_ms, counter.not_after_ms);
+        (false, counter.object_key, Some(bounds))
+    };
     Ok(Sent {
         matched: row.get::<_, Option<bool>>(at)?.unwrap_or(false),
         at_ms: row
@@ -1033,7 +1029,12 @@ fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[ZonePeriod]) -> rusqlite:
         clock_state,
         scrobbles: row.get(at + 7)?,
         state: row.get(at + 8)?,
-        excluded: row.get(at + 10)?,
+        excluded: row.get(at + 9)?,
+        // A track that was skipped, by the position it reached, is no play,
+        // unless it may be a repeat.
+        listed: row.get::<_, bool>(at + 12)? || possible_repeat,
+        path,
+        bounds,
     })
 }
 
@@ -1224,53 +1225,46 @@ impl crate::History<'_> {
             target_of(connection, target)?;
             let endpoint = account_endpoint(connection, sending)?;
             let periods = crate::history_store::zone_periods(connection)?;
-            let total: i64 = connection.query_row(
-                &format!("SELECT count(*) {PLAYS}"),
-                (target.as_bytes(), endpoint),
-                |row| row.get(0),
-            )?;
             let mut statement = connection.prepare(&format!(
                 "SELECT {SENT}, ta.public_id, coalesce(ta.display_title, rec.display_title),
-                        ac.display_text, coalesce(d.device_path, c.object_key), pic.public_id,
-                        coalesce(pe.not_before_ms, c.not_before_ms),
-                        coalesce(pe.not_after_ms, c.not_after_ms)
+                        ac.display_text, pic.public_id, pe.not_before_ms, pe.not_after_ms
                  {PLAYS}
-                 ORDER BY coalesce(pe.event_at_utc_ms, r.read_at_ms, cr.read_at_ms) DESC,
-                          coalesce(d.generation, 0) DESC,
-                          coalesce(d.byte_offset, c.play_ordinal, 0) DESC,
-                          o.id DESC
-                 LIMIT ?3 OFFSET ?4"
+                 ORDER BY coalesce(pe.event_at_utc_ms, o.captured_at_utc_ms) DESC, o.id DESC"
             ))?;
             let id = |row: &rusqlite::Row<'_>, at| -> rusqlite::Result<Option<Id>> {
                 Ok(row.get::<_, Option<[u8; 16]>>(at)?.map(Id::from_bytes))
             };
-            let rows = statement.query_map(
-                (target.as_bytes(), endpoint, sql_int(limit), sql_int(offset)),
-                |row| {
-                    let sent = sent(row, 0, &periods)?;
-                    let appearance = id(row, 11)?;
-                    let not_before_ms: Option<i64> = row.get(16)?;
-                    let not_after_ms: Option<i64> = row.get(17)?;
-                    Ok(SyncDevicePlay {
-                        appearance_id: appearance,
-                        title: row.get(12)?,
-                        artist: row.get(13)?,
-                        path: match appearance {
-                            Some(_) => None,
-                            None => Some(row.get(14)?),
-                        },
-                        art_id: id(row, 15)?,
-                        at_ms: sent.at_ms,
-                        not_before_ms: sent.at_ms.is_none().then_some(not_before_ms).flatten(),
-                        not_after_ms: sent.at_ms.is_none().then_some(not_after_ms).flatten(),
-                        delivery: sent.delivery(sending, now_ms),
-                    })
-                },
-            )?;
-            Ok((
-                u64::try_from(total).unwrap_or(0),
-                rows.collect::<Result<_, _>>()?,
-            ))
+            let rows = statement.query_map((target.as_bytes(), endpoint), |row| {
+                let sent = sent(row, 0, &periods)?;
+                let appearance = id(row, 13)?;
+                let not_before_ms: Option<i64> = row.get(17)?;
+                let not_after_ms: Option<i64> = row.get(18)?;
+                let bounds = not_before_ms.zip(not_after_ms).or(sent.bounds);
+                let undated = bounds.filter(|_| sent.at_ms.is_none());
+                let play = SyncDevicePlay {
+                    appearance_id: appearance,
+                    title: row.get(14)?,
+                    artist: row.get(15)?,
+                    path: appearance.is_none().then(|| sent.path.clone()),
+                    art_id: id(row, 16)?,
+                    at_ms: sent.at_ms,
+                    not_before_ms: undated.map(|(from, _)| from),
+                    not_after_ms: undated.map(|(_, to)| to),
+                    delivery: sent.delivery(sending, now_ms),
+                };
+                Ok(sent.listed.then_some(play))
+            })?;
+            let mut listed = Vec::new();
+            for row in rows {
+                listed.extend(row?);
+            }
+            let total = listed.len() as u64;
+            let page = listed
+                .into_iter()
+                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                .take(usize::try_from(limit).unwrap_or(usize::MAX))
+                .collect();
+            Ok((total, page))
         })
     }
 
@@ -1301,7 +1295,11 @@ impl crate::History<'_> {
                 deliveries: Vec::new(),
             };
             for row in rows {
-                let delivery = row?.delivery(sending, now_ms);
+                let sent = row?;
+                if !sent.listed {
+                    continue;
+                }
+                let delivery = sent.delivery(sending, now_ms);
                 counts.count += 1;
                 match counts
                     .deliveries

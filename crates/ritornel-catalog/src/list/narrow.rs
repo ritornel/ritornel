@@ -124,20 +124,25 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             "SELECT id, release_id FROM track_appearance WHERE display_added_at_ms >= ?1",
             &[&since(now_ms, *days)],
         ),
-        Predicate::PlayedWithin { days } => found(
-            connection,
-            concat!(
-                "SELECT ta.id, ta.release_id FROM track_appearance ta
-                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-                 WHERE coalesce(sr.successor_id, ta.recording_id) IN (
-                   SELECT recording_id FROM play_event
-                   WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1
-                     AND excluded = 0 AND event_at_utc_ms >= ?1)
-                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-                reached!("ta")
-            ),
-            &[&since(now_ms, *days)],
-        ),
+        Predicate::PlayedWithin { days } => {
+            // Never decide from plays a rebuild has half derived.
+            ritornel_store::HistorySnapshotToken::take(connection)?;
+            found(
+                connection,
+                concat!(
+                    "SELECT ta.id, ta.release_id FROM track_appearance ta
+                     LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+                     WHERE coalesce(sr.successor_id, ta.recording_id) IN (
+                       SELECT recording_id FROM play_event
+                       WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1
+                         AND excluded = 0 AND event_at_utc_ms >= ?1)
+                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+                       AND ",
+                    reached!("ta")
+                ),
+                &[&since(now_ms, *days)],
+            )
+        }
         Predicate::OfKind { kind } => found(
             connection,
             "SELECT ta.id, ta.release_id FROM track_appearance ta

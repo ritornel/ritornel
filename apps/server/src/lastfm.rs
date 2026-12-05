@@ -750,6 +750,10 @@ mod enabled {
                     info!(planned, "plays to scrobble are recorded");
                     true
                 }
+                Some(Err(error @ ritornel_engine::Error::HistoryRebuilding)) => {
+                    debug!(%error, "plays to scrobble wait for the rebuild");
+                    false
+                }
                 Some(Err(error)) => {
                     error!(%error, "plays to scrobble could not be recorded");
                     false
@@ -764,6 +768,10 @@ mod enabled {
                 .await
             {
                 Some(Ok(due)) => Some(due),
+                Some(Err(error @ ritornel_engine::Error::HistoryRebuilding)) => {
+                    debug!(%error, "plays to scrobble wait for the rebuild");
+                    None
+                }
                 Some(Err(error)) => {
                     error!(%error, "plays to scrobble could not be taken");
                     None

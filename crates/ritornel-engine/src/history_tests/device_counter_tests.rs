@@ -1536,30 +1536,22 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
         connection.execute(
             "INSERT INTO history_observation
                (endpoint_id, source_key, kind, source_item_id, listener_id,
-                captured_at_utc_ms, received_at_utc_ms, zone_basis, payload_json, rev)
-             VALUES (?1, ?2, 'device_log', ?3, ?4, ?5, ?5, 'none', '{}', ?6)",
+                captured_at_utc_ms, received_at_utc_ms, zone_basis, sync_object_id,
+                record_version, record, rev)
+             VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?5, 'none', ?6, 1, ?7, ?8)",
             params![
                 endpoint_id,
                 b"bad-source-key".as_slice(),
                 wrong_source_item, // wrong source_item_id for obj1!
                 listener_id,
                 T0 + 2 * HOUR,
-                write.rev(),
-            ],
-        )?;
-        let obs_id = connection.last_insert_rowid();
-        connection.execute(
-            "INSERT INTO observation_device_counter
-               (observation_id, read_id, snapshot_id, sync_object_id,
-                object_key, play_ordinal, not_before_ms, not_after_ms, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, 99, ?6, ?6, ?7)",
-            params![
-                obs_id,
-                read_id,
-                snapshot_id,
                 obj1,
-                key1,
-                T0 + 2 * HOUR,
+                serde_json::json!({
+                    "readId": read_id,
+                    "snapshotId": snapshot_id,
+                    "objectKey": key1,
+                })
+                .to_string(),
                 write.rev(),
             ],
         )?;
@@ -1567,7 +1559,7 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
     });
     assert!(
         bad_source.is_err(),
-        "observation_device_counter must reject history_observation with wrong source_item_id"
+        "a counter play must be of its sync_object's source item"
     );
 }
 
@@ -1795,7 +1787,7 @@ fn counter_ingest_records_plays_read_on_open_sync_run_and_rejects_closed_run() {
         })
     );
     assert_eq!(
-        at.count("SELECT count(*) FROM observation_device_counter"),
+        at.count("SELECT count(*) FROM history_observation WHERE kind = 'device_counter'"),
         3
     );
     let after_rollback: i64 = at

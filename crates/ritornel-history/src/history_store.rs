@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ritornel_contract::{DeviceKind, PlayedVia};
 use ritornel_domain::history::{
     self as derive, Binding, ContextKind, CopyKind, Correction, DeviceCounter, DeviceLine,
     EndReason, Import, Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason,
@@ -20,16 +19,18 @@ use ritornel_domain::history::{
 use ritornel_domain::key::{
     EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey,
 };
+use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_domain::scrobble::same_track;
-
-/// The version of a listen record's shape.
-pub const LISTEN_RECORD_VERSION: u32 = 1;
+use ritornel_store::HistorySnapshotToken;
+use ritornel_store::history_record::{CorrectionRecord, RECORD_VERSION, ScrobbleRecord};
+pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
+pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
@@ -37,105 +38,6 @@ pub const INGEST_METHOD: &str = "history.ingest";
 
 /// What a write that names an external player is called.
 const ENDPOINT_METHOD: &str = "history.endpoint";
-
-/// One finished listen, as the playing server sends it to the hub: every
-/// field `listen_staging` holds, with public IDs. It is stored verbatim as
-/// the observation's payload. See "Recording a listen" in
-/// docs/internals/playback.md.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListenRecord {
-    /// [`LISTEN_RECORD_VERSION`].
-    pub v: u32,
-    /// The listen's ID, a UUIDv7: its source key at the playing server's
-    /// endpoint.
-    pub listen_id: Id,
-    /// The listener set on the player.
-    pub listener: Id,
-    /// The client session that queued the track.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor_session: Option<Id>,
-    /// The server whose player made the sound.
-    pub played_on_server: Id,
-    /// The player that made it, where it is not that server's own, whose ID
-    /// is the server's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub player: Option<Id>,
-    /// The track appearance that was queued: a hint for display.
-    pub appearance: Id,
-    /// The asset that played.
-    pub asset: Id,
-    /// The kind of copy that played.
-    pub copy_kind: String,
-    /// The hardware the sound came out of, where the player says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_kind: Option<DeviceKind>,
-    /// How that hardware played it, where the player says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<PlayedVia>,
-    /// The source item of the master behind the copy.
-    pub source_item: Id,
-    /// Which of its revisions was heard.
-    pub source_revision: i64,
-    /// The playing server's wall clock at the first frame heard.
-    pub started_at_ms: i64,
-    /// The playing server's zone then, by its IANA name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
-    /// The playing server's monotonic clock then.
-    pub started_mono_ms: i64,
-    /// The playing server's boot then.
-    pub boot: Id,
-    /// Why it began.
-    pub start_reason: String,
-    /// The previous listen after a restart or a move between players.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continues: Option<Id>,
-    /// Where in the track it began.
-    pub start_position_ms: i64,
-    /// The track's length.
-    pub track_duration_ms: i64,
-    /// Audio actually rendered.
-    pub ms_played: i64,
-    /// The ranges of the track that were heard, merged.
-    pub heard_ranges: Vec<[i64; 2]>,
-    /// Whether neighbouring ranges were joined to keep them under the cap.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub heard_ranges_approximate: bool,
-    /// The furthest point reached.
-    pub max_position_ms: i64,
-    /// Seeks made.
-    pub seek_count: i64,
-    /// Pauses made.
-    pub pause_count: i64,
-    /// Where in the track it ended.
-    pub end_position_ms: i64,
-    /// Why it ended.
-    pub end_reason: String,
-    /// The playing server's wall clock at the end.
-    pub ended_at_ms: i64,
-    /// Its monotonic clock then, in the same boot as at the start. Left out
-    /// only by a listen staged before the clock was kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_mono_ms: Option<i64>,
-    /// The pause for a handoff whose release had not arrived at shutdown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_mono_ms: Option<i64>,
-    /// Why the track was queued.
-    pub context_kind: String,
-    /// What it was queued from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_ref: Option<Id>,
-    /// Whether it was played in a shuffled order.
-    pub shuffle: bool,
-}
-
-impl ListenRecord {
-    /// The player that made the sound.
-    pub fn played_by(&self) -> Id {
-        self.player.unwrap_or(self.played_on_server)
-    }
-}
 
 /// What the sender stamps each send with, retries included. See "Clocks and
 /// monotonic age dating" in docs/internals/history.md.
@@ -337,14 +239,22 @@ fn play_id(endpoint: &[u8; 16], source_key: &[u8]) -> [u8; 16] {
 }
 
 const LISTEN_COLUMNS: &str = "o.id, o.endpoint_id, o.source_key, o.listener_id, o.source_item_id,
-    o.received_at_utc_ms, o.sent_mono_ms, o.sent_boot_id, o.clock_skew_ms, o.zone_name,
-    l.started_at_utc_ms, l.ended_at_utc_ms, l.started_mono_ms, l.boot_id,
-    l.continues_source_key, l.ms_played, l.track_duration_ms, l.end_reason, l.context_kind,
-    l.context_ref, l.shuffle, l.ended_mono_ms,
-    CASE WHEN l.end_reason='shutdown' THEN json_extract(o.payload_json,'$.handoffMonoMs') END";
+    o.received_at_utc_ms, o.sent_mono_ms, o.sent_boot_id, o.clock_skew_ms, o.zone_name, o.record
+    FROM history_observation o WHERE o.kind = 'listen'";
+
+/// The record of an observation, read as its kind's type.
+pub(crate) fn record_of<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    let text: String = row.get(column)?;
+    serde_json::from_str(&text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, error.into())
+    })
+}
 
 fn listen(row: &Row<'_>) -> rusqlite::Result<Listen> {
-    let text = |column: usize| -> rusqlite::Result<String> { row.get(column) };
+    let record: ListenRecord = record_of(row, 10)?;
     Ok(Listen {
         observation: ObservationKey::from_raw(row.get(0)?),
         endpoint: EndpointKey::from_raw(row.get(1)?),
@@ -358,43 +268,37 @@ fn listen(row: &Row<'_>) -> rusqlite::Result<Listen> {
             clock_skew_ms: row.get(8)?,
         },
         zone: row.get(9)?,
-        started_at_ms: row.get(10)?,
-        ended_at_ms: row.get(11)?,
-        started_mono_ms: row.get(12)?,
-        ended_mono_ms: row.get(21)?,
-        handoff_mono_ms: row.get(22)?,
-        boot: row.get(13)?,
-        continues: row.get(14)?,
-        ms_played: row.get(15)?,
-        track_duration_ms: row.get(16)?,
-        end_reason: EndReason::parse(&text(17)?).ok_or(rusqlite::Error::InvalidQuery)?,
-        context_kind: ContextKind::parse(&text(18)?).ok_or(rusqlite::Error::InvalidQuery)?,
-        context_ref: row.get(19)?,
-        shuffle: row.get(20)?,
+        started_at_ms: record.started_at_ms,
+        ended_at_ms: record.ended_at_ms,
+        started_mono_ms: record.started_mono_ms,
+        ended_mono_ms: record.ended_mono_ms,
+        handoff_mono_ms: record
+            .handoff_mono_ms
+            .filter(|_| record.end_reason == "shutdown"),
+        boot: *record.boot.as_bytes(),
+        continues: record.continues.map(|key| key.as_bytes().to_vec()),
+        ms_played: record.ms_played,
+        track_duration_ms: record.track_duration_ms,
+        end_reason: EndReason::parse(&record.end_reason).ok_or(rusqlite::Error::InvalidQuery)?,
+        context_kind: ContextKind::parse(&record.context_kind)
+            .ok_or(rusqlite::Error::InvalidQuery)?,
+        context_ref: record.context_ref.map(|key| *key.as_bytes()),
+        shuffle: record.shuffle,
     })
 }
 
 /// The listens with these observation IDs, or every listen.
 fn listens(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<Listen>, Error> {
     let Some(only) = only else {
-        let mut statement = connection.prepare_cached(&format!(
-            "SELECT {LISTEN_COLUMNS} FROM history_observation o
-             JOIN observation_listen l ON l.observation_id = o.id
-             WHERE o.kind = 'listen' ORDER BY o.id"
-        ))?;
+        let mut statement =
+            connection.prepare_cached(&format!("SELECT {LISTEN_COLUMNS} ORDER BY o.id"))?;
         let all = statement.query_map([], listen)?;
         return Ok(all.collect::<Result<_, _>>()?);
     };
-    let mut one = connection.prepare_cached(&format!(
-        "SELECT {LISTEN_COLUMNS} FROM history_observation o
-         JOIN observation_listen l ON l.observation_id = o.id
-         WHERE o.id = ?1 AND o.kind = 'listen'"
-    ))?;
+    let mut one = connection.prepare_cached(&format!("SELECT {LISTEN_COLUMNS} AND o.id = ?1"))?;
     let mut found = Vec::with_capacity(only.len());
     for observation in only {
-        if let Some(listen) = one.query_row([observation], listen).optional()? {
-            found.push(listen);
-        }
+        found.extend(one.query_row([observation], listen).optional()?);
     }
     Ok(found)
 }
@@ -436,36 +340,35 @@ macro_rules! endpoint_log_clock_sql {
 pub(crate) use endpoint_log_clock_sql;
 
 const LINE_COLUMNS: &str = concat!(
-    "o.id, o.endpoint_id, o.listener_id, held.source_item_id,
-    d.device_ended_at, d.position_ms, d.track_length_ms, held.written_at_ms,
+    "o.id, o.endpoint_id, o.listener_id, held.source_item_id, o.record, held.written_at_ms,
     max(held.written_at_ms, min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms))),
     r.device_clock_ms, r.host_clock_ms, ",
     endpoint_log_clock_sql!("o.endpoint_id"),
-    ", d.possible_repeat, coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone'))
+    ", coalesce(r.host_zone, o.host_zone)
     FROM history_observation o
-    JOIN observation_device_log d ON d.observation_id = o.id
-    JOIN device_log_read r ON r.id = d.read_id
-    JOIN sync_object held ON held.id = d.sync_object_id"
+    JOIN device_log_read r ON r.id = o.device_read_id
+    JOIN sync_object held ON held.id = o.sync_object_id"
 );
 
 fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
-    let device_clock_ms: Option<i64> = row.get(9)?;
-    let host_clock_ms: Option<i64> = row.get(10)?;
-    let log_clock: String = row.get(11)?;
+    let record: LineRecord = record_of(row, 4)?;
+    let device_clock_ms: Option<i64> = row.get(7)?;
+    let host_clock_ms: Option<i64> = row.get(8)?;
+    let log_clock: String = row.get(9)?;
     Ok(DeviceLine {
         observation: ObservationKey::from_raw(row.get(0)?),
         endpoint: EndpointKey::from_raw(row.get(1)?),
         listener: ListenerKey::from_raw(row.get(2)?),
         source_item: SourceItemKey::from_raw(row.get(3)?),
-        ended_wall_s: row.get(4)?,
-        position_ms: row.get(5)?,
-        length_ms: row.get(6)?,
-        written_at_ms: row.get(7)?,
-        read_at_ms: row.get(8)?,
+        ended_wall_s: record.ended_at,
+        position_ms: record.position_ms,
+        length_ms: record.track_length_ms,
+        written_at_ms: row.get(5)?,
+        read_at_ms: row.get(6)?,
         log_clock: derive::LogClock::parse(&log_clock).unwrap_or(derive::LogClock::Local),
         read_clock: device_clock_ms.zip(host_clock_ms),
-        possible_repeat: row.get(12)?,
-        host_zone: row.get(13)?,
+        possible_repeat: record.possible_repeat,
+        host_zone: row.get(10)?,
     })
 }
 
@@ -489,20 +392,19 @@ fn device_lines(
     Ok(found)
 }
 
-const COUNTER_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
-    c.not_before_ms, c.not_after_ms
+const COUNTER_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id, o.record
     FROM history_observation o
-    JOIN observation_device_counter c ON c.observation_id = o.id
-    WHERE o.source_item_id IS NOT NULL";
+    WHERE o.kind = 'device_counter' AND o.source_item_id IS NOT NULL";
 
 fn device_counter(row: &Row<'_>) -> rusqlite::Result<DeviceCounter> {
+    let record: CounterRecord = record_of(row, 4)?;
     Ok(DeviceCounter {
         observation: ObservationKey::from_raw(row.get(0)?),
         endpoint: EndpointKey::from_raw(row.get(1)?),
         listener: ListenerKey::from_raw(row.get(2)?),
         source_item: SourceItemKey::from_raw(row.get(3)?),
-        not_before_ms: row.get(4)?,
-        not_after_ms: row.get(5)?,
+        not_before_ms: record.not_before_ms,
+        not_after_ms: record.not_after_ms,
     })
 }
 
@@ -590,25 +492,24 @@ pub(crate) fn bindings(
 }
 
 /// Every correction, with its targets, window and recording override.
+pub(crate) const CORRECTIONS: &str = "SELECT c.observation_id, c.verb, c.target_endpoint_id,
+        c.target_from_utc_ms, c.target_to_utc_ms, c.verb = 'set_recording',
+        coalesce(sr.successor_id, c.recording_id),
+        CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
+                  = coalesce(sr.successor_id, c.recording_id)
+             THEN ta_canon.id ELSE NULL END,
+        c.source_item_id, t.target_observation_id
+    FROM history_adjustment c
+    LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
+    LEFT JOIN entity_successor sta ON sta.entity_id = c.appearance_id
+    LEFT JOIN track_appearance ta_canon ON ta_canon.id = coalesce(sta.successor_id, c.appearance_id)
+    LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
+    LEFT JOIN history_adjustment_target t ON t.adjustment_id = c.observation_id
+    ORDER BY c.observation_id, t.target_observation_id";
+
+/// Every correction, with its targets, window and recording override.
 pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT c.observation_id, c.verb, c.target_endpoint_id, c.target_from_utc_ms,
-                c.target_to_utc_ms, cr.correction_id IS NOT NULL,
-                coalesce(sr.successor_id, cr.recording_id),
-                CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
-                          = coalesce(sr.successor_id, cr.recording_id)
-                     THEN ta_canon.id ELSE NULL END,
-                cr.source_item_id, t.target_observation_id
-         FROM observation_correction c
-         LEFT JOIN correction_recording cr ON cr.correction_id = c.observation_id
-         LEFT JOIN entity_successor sr ON sr.entity_id = cr.recording_id
-         LEFT JOIN entity_successor sta ON sta.entity_id = cr.appearance_id
-         LEFT JOIN track_appearance ta_canon
-           ON ta_canon.id = coalesce(sta.successor_id, cr.appearance_id)
-         LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
-         LEFT JOIN correction_target t ON t.correction_id = c.observation_id
-         ORDER BY c.observation_id, t.target_observation_id",
-    )?;
+    let mut statement = connection.prepare_cached(CORRECTIONS)?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -768,24 +669,14 @@ fn echoes_of(connection: &Connection, listen: i64) -> Result<Vec<i64>, Error> {
         })?
         .collect::<Result<_, _>>()?;
     let mut found = Vec::new();
-    let mut at = connection.prepare_cached(
-        "SELECT o.id, i.artist, i.title FROM observation_import i
-         JOIN history_observation o ON o.id = i.observation_id
-         WHERE i.played_at_utc_ms = ?2 AND o.endpoint_id = ?1",
-    )?;
     for (endpoint, seconds, sent_artist, sent_title, took_artist, took_title) in sent {
         let Some(at_ms) = seconds.checked_mul(1000) else {
             continue;
         };
-        let candidates: Vec<(i64, String, String)> = at
-            .query_map((endpoint, at_ms), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<Result<_, _>>()?;
-        for (import, artist, title) in candidates {
+        for (import, record) in scrobbles_at(connection, endpoint, at_ms)? {
             if matches_delivery(
-                &artist,
-                &title,
+                &record.artist,
+                &record.title,
                 &sent_artist,
                 &sent_title,
                 took_artist.as_deref(),
@@ -798,27 +689,57 @@ fn echoes_of(connection: &Connection, listen: i64) -> Result<Vec<i64>, Error> {
     Ok(found)
 }
 
-const IMPORT_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
-    i.played_at_utc_ms, i.artist, i.title, o.source_key";
+/// The scrobbles of an endpoint at an instant.
+pub(crate) const SCROBBLES_AT: &str = "SELECT id, record FROM history_observation
+    WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms = ?2";
 
-/// Leaves Spotify's streams out of the scrobbles: derivation reads the
-/// streams in force on their own (`history_streams`).
-const NOT_A_STREAM: &str =
-    "NOT EXISTS (SELECT 1 FROM observation_import_stream s WHERE s.observation_id = o.id)";
+/// The scrobbles `endpoint` dates at `at_ms`, each with its record.
+pub(crate) fn scrobbles_at(
+    connection: &Connection,
+    endpoint: i64,
+    at_ms: i64,
+) -> Result<Vec<(i64, ScrobbleRecord)>, Error> {
+    let mut at = connection.prepare_cached(SCROBBLES_AT)?;
+    let found = at.query_map((endpoint, at_ms), |row| {
+        Ok((row.get(0)?, record_of(row, 1)?))
+    })?;
+    Ok(found.collect::<Result<_, _>>()?)
+}
+
+const IMPORT_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id, o.record,
+    o.source_key FROM history_observation o WHERE o.kind = 'import'";
+
+/// The reason an exclusion of a phantom duplicate of an earlier shifted
+/// paged read names.
+pub(crate) const SHIFTED_READ: &str = "shifted_read";
+
+/// The `exclude` corrections whose record names `reason`, revoked or not.
+pub(crate) fn excluded_for(connection: &Connection, reason: &str) -> Result<BTreeSet<i64>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT o.id, o.record FROM history_adjustment c
+         JOIN history_observation o ON o.id = c.observation_id
+         WHERE c.verb = 'exclude'",
+    )?;
+    let mut found = BTreeSet::new();
+    for row in statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            record_of::<CorrectionRecord>(row, 1)?,
+        ))
+    })? {
+        let (id, record) = row?;
+        if record.reason.as_deref() == Some(reason) {
+            found.insert(id);
+        }
+    }
+    Ok(found)
+}
 
 /// Observations currently excluded by an active `shifted_read` correction
 /// (phantom duplicates from an earlier shifted paged read). These are never
 /// real echoes of a local listen and must not pair with a delivered listen.
 fn shifted_read_excluded(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT c.observation_id
-         FROM observation_correction c
-         JOIN history_observation o ON o.id = c.observation_id
-         WHERE c.verb = 'exclude' AND json_extract(o.payload_json, '$.reason') = 'shifted_read'",
-    )?;
-    let shifted_ids: BTreeSet<i64> = statement
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    let shifted_ids = excluded_for(connection, SHIFTED_READ)?;
     if shifted_ids.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -837,39 +758,29 @@ fn shifted_read_excluded(connection: &Connection) -> Result<BTreeSet<i64>, Error
 /// The imports with these observation IDs, or every import, each with the
 /// listens it may be the echo of.
 fn imports(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<Import>, Error> {
-    type Found = (i64, i64, i64, i64, i64, String, String, Vec<u8>);
+    type Found = (i64, i64, i64, i64, ScrobbleRecord, Vec<u8>);
     let row = |row: &Row<'_>| -> rusqlite::Result<Found> {
         Ok((
             row.get(0)?,
             row.get(1)?,
             row.get(2)?,
             row.get(3)?,
-            row.get(4)?,
+            record_of(row, 4)?,
             row.get(5)?,
-            row.get(6)?,
-            row.get(7)?,
         ))
     };
     let found: Vec<Found> = match only {
         None => {
-            let mut statement = connection.prepare_cached(&format!(
-                "SELECT {IMPORT_COLUMNS} FROM history_observation o
-                 JOIN observation_import i ON i.observation_id = o.id
-                 WHERE {NOT_A_STREAM} ORDER BY o.id"
-            ))?;
+            let mut statement =
+                connection.prepare_cached(&format!("SELECT {IMPORT_COLUMNS} ORDER BY o.id"))?;
             statement.query_map([], row)?.collect::<Result<_, _>>()?
         }
         Some(only) => {
-            let mut one = connection.prepare_cached(&format!(
-                "SELECT {IMPORT_COLUMNS} FROM history_observation o
-                 JOIN observation_import i ON i.observation_id = o.id
-                 WHERE o.id = ?1 AND {NOT_A_STREAM}"
-            ))?;
+            let mut one =
+                connection.prepare_cached(&format!("SELECT {IMPORT_COLUMNS} AND o.id = ?1"))?;
             let mut found = Vec::with_capacity(only.len());
             for observation in only {
-                if let Some(import) = one.query_row([observation], row).optional()? {
-                    found.push(import);
-                }
+                found.extend(one.query_row([observation], row).optional()?);
             }
             found
         }
@@ -882,27 +793,63 @@ fn imports(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
     found
         .into_iter()
         .map(
-            |(observation, endpoint, listener, source_item, played_at_ms, artist, title, key)| {
+            |(observation, endpoint, listener, source_item, record, key)| {
                 let echo_of = if shifted_excluded.contains(&observation) {
                     Vec::new()
                 } else {
-                    echo_candidates(connection, endpoint, played_at_ms, &artist, &title)?
+                    let (at, artist, title) = (record.played_at_ms, &record.artist, &record.title);
+                    echo_candidates(connection, endpoint, at, artist, title)?
                 };
                 Ok(Import {
                     observation: ObservationKey::from_raw(observation),
                     endpoint: EndpointKey::from_raw(endpoint),
                     listener: ListenerKey::from_raw(listener),
                     source_item: SourceItemKey::from_raw(source_item),
-                    played_at_ms,
+                    played_at_ms: record.played_at_ms,
                     echo_of: echo_of.into_iter().map(ObservationKey::from_raw).collect(),
                     key,
-                    artist,
-                    title,
+                    artist: record.artist,
+                    title: record.title,
                 })
             },
         )
         .collect()
 }
+
+/// What may be the same line in another log, whichever zones their clocks
+/// are read in: no two are more than a day and two hours apart. Endpoint by
+/// endpoint, as `STREAMS_NEAR` reads them.
+pub(crate) const LINE_NEIGHBOURS: &str = "SELECT p.id, p.record FROM history_endpoint e
+    CROSS JOIN history_observation p
+      ON p.kind = 'device_log' AND p.endpoint_id = e.id
+     AND p.played_at_ms BETWEEN ?2 - 93600000 AND ?2 + 93600000
+    WHERE e.kind = 'device_log' AND e.id <> ?1 AND p.listener_id = ?3";
+
+/// The listen a listen carries on, at a player, and those that carry on
+/// from it.
+pub(crate) const CONTINUATION: [&str; 2] = [
+    // Looked up by each player's key: `+` keeps the kind from choosing
+    // `observation_time`, which would read every listen.
+    "SELECT p.id FROM history_observation o
+     JOIN history_endpoint ep ON ep.kind = 'player'
+     JOIN history_observation p ON p.endpoint_id = ep.id
+                               AND p.source_key = o.continues_source_key
+                               AND +p.kind = 'listen'
+                               AND (p.endpoint_id = o.endpoint_id OR p.listener_id = o.listener_id)
+     WHERE o.id = ?1",
+    "SELECT m.id FROM history_observation o
+     JOIN history_observation m ON m.continues_source_key = o.source_key
+                               AND m.kind = 'listen'
+                               AND (m.endpoint_id = o.endpoint_id OR m.listener_id = o.listener_id)
+     WHERE o.id = ?1",
+];
+
+/// The observations a `join` pins to one with it.
+pub(crate) const PINNED: &str = "SELECT other.target_observation_id
+    FROM history_adjustment_target mine
+    JOIN history_adjustment c ON c.observation_id = mine.adjustment_id AND c.verb = 'join'
+    JOIN history_adjustment_target other ON other.adjustment_id = mine.adjustment_id
+    WHERE mine.target_observation_id = ?1";
 
 /// The observations a play of this one can depend on, one step away: a
 /// listen's, those joined to it by a `continues` link either way and the
@@ -911,72 +858,49 @@ fn imports(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
 /// observation a correction joins to it. [`rederive`] follows them as far
 /// as they go.
 fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
-    let (what, endpoint, played_at, artist, title): (
-        String,
-        i64,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-    ) = connection
-        .prepare_cached(
-            "SELECT o.kind, o.endpoint_id, i.played_at_utc_ms, i.artist, i.title
-             FROM history_observation o
-             LEFT JOIN observation_import i ON i.observation_id = o.id WHERE o.id = ?1",
-        )?
-        .query_row([at], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })?;
+    let (what, endpoint, listener, played_at, record): (String, i64, i64, Option<i64>, String) =
+        connection
+            .prepare_cached(
+                "SELECT kind, endpoint_id, listener_id, played_at_ms, record
+                 FROM history_observation WHERE id = ?1",
+            )?
+            .query_row([at], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?;
     let mut near = Vec::new();
     if what == "import" {
-        if let (Some(played_at), Some(artist), Some(title)) = (played_at, artist, title) {
-            near.extend(echo_candidates(
-                connection, endpoint, played_at, &artist, &title,
-            )?);
-        }
+        let scrobble: ScrobbleRecord = serde_json::from_str(&record)?;
+        near.extend(echo_candidates(
+            connection,
+            endpoint,
+            scrobble.played_at_ms,
+            &scrobble.artist,
+            &scrobble.title,
+        )?);
+        near.extend(crate::history_streams::neighbours(connection, at)?);
+    } else if what == "stream_import" {
         near.extend(crate::history_streams::neighbours(connection, at)?);
     } else if what == "device_log" {
-        // What may be the same line in another log, whichever zones their
-        // clocks are read in: no two are more than a day and two hours apart.
-        let joined: Vec<i64> = connection
-            .prepare_cached(
-                "SELECT other.observation_id FROM observation_device_log mine
-                 JOIN history_observation o ON o.id = mine.observation_id
-                 JOIN history_endpoint e ON e.kind = 'device_log' AND e.id <> o.endpoint_id
-                 JOIN history_observation p ON p.endpoint_id = e.id
-                                           AND p.listener_id = o.listener_id
-                 JOIN observation_device_log other
-                   ON other.observation_id = p.id
-                  AND other.device_ended_at BETWEEN mine.device_ended_at - 93600
-                                                AND mine.device_ended_at + 93600
-                  AND other.position_ms IS mine.position_ms
-                  AND other.track_length_ms IS mine.track_length_ms
-                 WHERE mine.observation_id = ?1",
-            )?
-            .query_map([at], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        near.extend(joined);
+        let mine: LineRecord = serde_json::from_str(&record)?;
+        let mut others = connection.prepare_cached(LINE_NEIGHBOURS)?;
+        for other in others.query_map((endpoint, played_at, listener), |row| {
+            Ok((row.get::<_, i64>(0)?, record_of::<LineRecord>(row, 1)?))
+        })? {
+            let (other, line) = other?;
+            if line.position_ms == mine.position_ms && line.track_length_ms == mine.track_length_ms
+            {
+                near.push(other);
+            }
+        }
         near.extend(echoes_of(connection, at)?);
-    } else {
-        for sql in [
-            "SELECT p.id FROM history_observation o
-             JOIN observation_listen l ON l.observation_id = o.id
-             JOIN history_endpoint ep ON ep.kind = 'player'
-             JOIN history_observation p ON p.endpoint_id = ep.id
-                                       AND p.kind = 'listen'
-                                       AND (p.endpoint_id = o.endpoint_id OR p.listener_id = o.listener_id)
-                                       AND p.source_key = l.continues_source_key
-             WHERE o.id = ?1",
-            "SELECT n.observation_id FROM history_observation o
-             JOIN history_observation m ON m.endpoint_id = o.endpoint_id OR m.listener_id = o.listener_id
-             JOIN observation_listen n ON n.observation_id = m.id
-             WHERE o.id = ?1 AND n.continues_source_key = o.source_key",
-        ] {
+    } else if what == "listen" {
+        for sql in CONTINUATION {
             let joined: Vec<i64> = connection
                 .prepare_cached(sql)?
                 .query_map([at], |row| row.get(0))?
@@ -984,15 +908,11 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
             near.extend(joined);
         }
         near.extend(echoes_of(connection, at)?);
+    } else {
+        near.extend(echoes_of(connection, at)?);
     }
     let pinned: Vec<i64> = connection
-        .prepare_cached(
-            "SELECT other.target_observation_id FROM correction_target mine
-             JOIN observation_correction c ON c.observation_id = mine.correction_id
-                                          AND c.verb = 'join'
-             JOIN correction_target other ON other.correction_id = mine.correction_id
-             WHERE mine.target_observation_id = ?1",
-        )?
+        .prepare_cached(PINNED)?
         .query_map([at], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     near.extend(pinned);
@@ -1047,6 +967,138 @@ fn insert_plays(write: &Write<'_>, plays: &[Play]) -> Result<(), Error> {
     heard.finish()
 }
 
+/// The columns of `play_event` a play is written with, in order, but `rev`.
+pub(crate) const PLAY_COLUMNS: &str = "public_id, listener_id, recording_id, appearance_id,
+    source_item_id, event_at_utc_ms, time_anchor, clock_basis, time_precision_ms, zone_name,
+    zone_basis, utc_offset_minutes, local_date, month_day, local_hour, local_dow, calendar_basis,
+    evidence_class, ms_played, track_duration_ms, outcome, counts, count_basis, play_rule_version,
+    grouper_version, excluded, context_kind, context_ref, shuffle, not_before_ms, not_after_ms";
+
+/// A play as its rows are written: [`PLAY_COLUMNS`] and its observations,
+/// the first first, each with its role and what joined it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlayRows {
+    pub(crate) values: Vec<Value>,
+    pub(crate) observations: Vec<(i64, String, Option<String>)>,
+}
+
+impl PlayRows {
+    /// The play's public ID.
+    pub(crate) fn id(&self) -> Option<&[u8]> {
+        match self.values.first() {
+            Some(Value::Blob(id)) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// The rows `play` is written as.
+pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayRows, Error> {
+    let head = play.observations.first().map_or(0, |&(head, _)| head.raw());
+    let (endpoint, key) = keys(connection, head)?;
+    let (time, local) = (&play.time, play.time.local);
+    let values = vec![
+        Value::Blob(play_id(&endpoint, &key).to_vec()),
+        Value::from(play.listener.raw()),
+        Value::from(play.recording.map(RecordingKey::raw)),
+        Value::from(play.appearance.map(TrackKey::raw)),
+        Value::from(play.source_item.raw()),
+        Value::from(time.event_at_ms),
+        Value::from(time.anchor.as_str().to_owned()),
+        Value::from(time.clock_basis.as_str().to_owned()),
+        Value::from(time.precision_ms),
+        Value::from(time.zone.clone()),
+        Value::from(time.zone_basis.as_str().to_owned()),
+        Value::from(local.map(|local| local.offset_minutes)),
+        Value::from(local.map(|local| local.date)),
+        Value::from(local.map(|local| local.month_day)),
+        Value::from(local.map(|local| local.hour)),
+        Value::from(local.map(|local| local.weekday)),
+        Value::from(time.calendar_basis.as_str().to_owned()),
+        Value::from("observed".to_owned()),
+        Value::from(play.ms_played),
+        Value::from(play.track_duration_ms),
+        Value::from(play.outcome.as_str().to_owned()),
+        Value::from(play.counts),
+        Value::from(play.count_basis.as_str().to_owned()),
+        Value::from(play.play_rule_version),
+        Value::from(play.grouper_version),
+        Value::from(play.excluded),
+        Value::from(play.context_kind.map(|kind| kind.as_str().to_owned())),
+        Value::from(play.context_ref.map(|id| id.to_vec())),
+        Value::from(play.shuffle),
+        Value::from(time.bounds_ms.map(|(from, _)| from)),
+        Value::from(time.bounds_ms.map(|(_, to)| to)),
+    ];
+    let joined: HashMap<ObservationKey, derive::Joined> = play.joined.iter().copied().collect();
+    let observations = play
+        .observations
+        .iter()
+        .map(|(observation, role)| {
+            let by = joined.get(observation).map(|by| by.as_str().to_owned());
+            (observation.raw(), role.as_str().to_owned(), by)
+        })
+        .collect();
+    Ok(PlayRows {
+        values,
+        observations,
+    })
+}
+
+/// Writes one play's rows and links it, with `heard`.
+pub(crate) fn insert_play(
+    write: &Write<'_>,
+    rows: &PlayRows,
+    heard: &mut crate::history_heard::Linker<'_>,
+) -> Result<(), Error> {
+    let connection = write.connection();
+    connection
+        .prepare_cached(&format!(
+            "INSERT INTO play_event ({PLAY_COLUMNS}, rev)
+             VALUES ({}?)",
+            "?, ".repeat(rows.values.len())
+        ))?
+        .execute(rusqlite::params_from_iter(
+            rows.values.iter().chain([&Value::Integer(write.rev())]),
+        ))?;
+    let event = connection.last_insert_rowid();
+    link_play(rows, event, heard)?;
+    for (observation, role, joined_by) in &rows.observations {
+        connection
+            .prepare_cached(
+                "INSERT INTO play_event_observation
+                   (play_event_id, observation_id, role, joined_by, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute((event, observation, role, joined_by, write.rev()))?;
+    }
+    Ok(())
+}
+
+/// Links the play stored as row `event`, whose rows are `rows`, with `heard`.
+pub(crate) fn link_play(
+    rows: &PlayRows,
+    event: i64,
+    heard: &mut crate::history_heard::Linker<'_>,
+) -> Result<(), Error> {
+    let int = |at: usize| match rows.values.get(at) {
+        Some(Value::Integer(number)) => Some(*number),
+        _ => None,
+    };
+    // A play is linked by its first observation, the one its ID is of.
+    let primary = rows.observations.first();
+    heard.link(&crate::history_heard::ToLink {
+        event,
+        listener: int(1).unwrap_or_default(),
+        recording: int(2),
+        appearance: int(3),
+        primary: primary.map_or(0, |(observation, ..)| *observation),
+        counted: int(21) == Some(1) && int(25) == Some(0),
+        local_date: int(12),
+        at_ms: int(5),
+    })
+}
+
 /// Writes derived plays and links them, with `heard`, which the caller
 /// finishes.
 fn link_plays(
@@ -1054,87 +1106,8 @@ fn link_plays(
     plays: &[Play],
     heard: &mut crate::history_heard::Linker<'_>,
 ) -> Result<(), Error> {
-    let connection = write.connection();
-    for play in plays {
-        let Some(&(head, _)) = play.observations.first() else {
-            continue;
-        };
-        let (endpoint, key) = keys(connection, head.raw())?;
-        let time = &play.time;
-        let local = time.local;
-        connection
-            .prepare_cached(
-                "INSERT INTO play_event
-                   (public_id, listener_id, recording_id, appearance_id, source_item_id,
-                    event_at_utc_ms, time_anchor, clock_basis, time_precision_ms, zone_name,
-                    zone_basis, utc_offset_minutes, local_date, month_day, local_hour, local_dow,
-                    calendar_basis, evidence_class, ms_played, track_duration_ms, outcome, counts,
-                    count_basis, play_rule_version, grouper_version, excluded, context_kind,
-                    context_ref, shuffle, rev, not_before_ms, not_after_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         ?17, 'observed', ?18, ?19, ?20, ?21, ?29, ?22, ?23, ?24, ?25,
-                         ?26, ?27, ?28, ?30, ?31)",
-            )?
-            .execute(rusqlite::params![
-                play_id(&endpoint, &key),
-                play.listener.raw(),
-                play.recording.map(RecordingKey::raw),
-                play.appearance.map(TrackKey::raw),
-                play.source_item.raw(),
-                time.event_at_ms,
-                time.anchor.as_str(),
-                time.clock_basis.as_str(),
-                time.precision_ms,
-                time.zone,
-                time.zone_basis.as_str(),
-                local.map(|local| local.offset_minutes),
-                local.map(|local| local.date),
-                local.map(|local| local.month_day),
-                local.map(|local| local.hour),
-                local.map(|local| local.weekday),
-                time.calendar_basis.as_str(),
-                play.ms_played,
-                play.track_duration_ms,
-                play.outcome.as_str(),
-                play.counts,
-                play.play_rule_version,
-                play.grouper_version,
-                play.excluded,
-                play.context_kind.map(ContextKind::as_str),
-                play.context_ref,
-                play.shuffle,
-                write.rev(),
-                play.count_basis.as_str(),
-                time.bounds_ms.map(|(from, _)| from),
-                time.bounds_ms.map(|(_, to)| to),
-            ])?;
-        let event = connection.last_insert_rowid();
-        heard.link(&crate::history_heard::ToLink {
-            event,
-            listener: play.listener.raw(),
-            recording: play.recording.map(RecordingKey::raw),
-            appearance: play.appearance.map(TrackKey::raw),
-            primary: head.raw(),
-            counted: play.counts && !play.excluded,
-            local_date: local.map(|local| local.date),
-            at_ms: time.event_at_ms,
-        })?;
-        let joined: HashMap<ObservationKey, derive::Joined> = play.joined.iter().copied().collect();
-        for (observation, role) in &play.observations {
-            connection
-                .prepare_cached(
-                    "INSERT INTO play_event_observation
-                       (play_event_id, observation_id, role, joined_by, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?
-                .execute((
-                    event,
-                    observation.raw(),
-                    role.as_str(),
-                    joined.get(observation).map(|joined| joined.as_str()),
-                    write.rev(),
-                ))?;
-        }
+    for play in plays.iter().filter(|play| !play.observations.is_empty()) {
+        insert_play(write, &play_rows_of(write.connection(), play)?, heard)?;
     }
     Ok(())
 }
@@ -1163,18 +1136,11 @@ pub(crate) fn rederive_delivery_by(
         .query_row([delivery], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-    let imports: Vec<i64> = connection
-        .prepare_cached(
-            "SELECT o.id FROM observation_import i
-             JOIN history_observation o ON o.id = i.observation_id
-             WHERE i.played_at_utc_ms = ?2 AND o.endpoint_id = ?1",
-        )?
-        .query_map((endpoint, seconds * 1000), |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    let imports = scrobbles_at(connection, endpoint, seconds * 1000)?;
     if imports.is_empty() {
         return Ok(());
     }
-    let mut affected: BTreeSet<i64> = imports.into_iter().collect();
+    let mut affected: BTreeSet<i64> = imports.into_iter().map(|(id, _)| id).collect();
     affected.insert(listen);
     rederive(write, &affected, rule)
 }
@@ -1189,7 +1155,7 @@ pub fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<bool,
         .connection()
         .prepare_cached(
             "SELECT id FROM history_observation
-             WHERE endpoint_id = ?1 AND kind = 'device_log'",
+             WHERE endpoint_id = ?1 AND kind IN ('device_log', 'device_counter')",
         )?
         .query_map([endpoint], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
@@ -1201,13 +1167,45 @@ pub fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<bool,
 }
 
 /// Derives again the plays of these observations, and of everything chained
-/// to them or sharing an existing play with them.
+/// to them or sharing an existing play with them, after something besides
+/// new observations changed what they derive to.
 pub(crate) fn rederive(
     write: &Write<'_>,
     observations: &BTreeSet<i64>,
     rule: PlayRule,
 ) -> Result<(), Error> {
-    let connection = write.connection();
+    inputs_changed(write)?;
+    rederive_new(write, observations, rule)
+}
+
+/// Marks that what plays derive from changed other than by new observations,
+/// so that a rebuild under way derives every play again rather than keep
+/// what it worked out before.
+pub(crate) fn inputs_changed(write: &Write<'_>) -> Result<(), Error> {
+    write
+        .connection()
+        .prepare_cached("UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1")?
+        .execute([write.rev()])?;
+    Ok(())
+}
+
+/// As [`rederive`], for observations just stored: a rebuild under way
+/// derives them again when it finishes.
+pub(crate) fn rederive_new(
+    write: &Write<'_>,
+    observations: &BTreeSet<i64>,
+    rule: PlayRule,
+) -> Result<(), Error> {
+    let around = around(write.connection(), observations)?;
+    rederive_around(write, &around, rule)
+}
+
+/// These observations, and every one chained to them or sharing a play
+/// with them: what [`rederive_new`] derives again.
+pub(crate) fn around(
+    connection: &Connection,
+    observations: &BTreeSet<i64>,
+) -> Result<BTreeSet<i64>, Error> {
     let mut around = BTreeSet::new();
     let mut todo: Vec<i64> = observations.iter().copied().collect();
     // Widen to every observation currently sharing a derived play with any
@@ -1235,15 +1233,26 @@ pub(crate) fn rederive(
             }
         }
     }
+    Ok(around)
+}
+
+/// Drops the plays of `around`, observations [`around`] returned, and
+/// derives theirs again by `rule`.
+pub(crate) fn rederive_around(
+    write: &Write<'_>,
+    around: &BTreeSet<i64>,
+    rule: PlayRule,
+) -> Result<(), Error> {
+    let connection = write.connection();
     // One linker drops the plays' links and makes the new ones, so that a
     // row the old plays and the new share is never dropped and made again.
     let mut heard = crate::history_heard::Linker::new(connection, write.rev());
-    drop_plays_of(write, &around, &mut heard)?;
-    let listens = listens(connection, Some(&around))?;
-    let imports = imports(connection, Some(&around))?;
-    let lines = device_lines(connection, Some(&around))?;
-    let counters = device_counters(connection, Some(&around))?;
-    let streams = crate::history_streams::streams(connection, Some(&around))?;
+    drop_plays_of(write, around, &mut heard)?;
+    let listens = listens(connection, Some(around))?;
+    let imports = imports(connection, Some(around))?;
+    let lines = device_lines(connection, Some(around))?;
+    let counters = device_counters(connection, Some(around))?;
+    let streams = crate::history_streams::streams(connection, Some(around))?;
     let items: BTreeSet<i64> = listens
         .iter()
         .map(|listen| listen.source_item.raw())
@@ -1299,7 +1308,8 @@ pub(crate) fn derive_every_play(write: &Write<'_>) -> Result<(), Error> {
 }
 
 /// Drops every play and derives each again by `rule`, in the write.
-fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
+pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
+    inputs_changed(write)?;
     let connection = write.connection();
     crate::history_heard::clear(connection)?;
     connection.execute("DELETE FROM play_event_observation", [])?;
@@ -1307,11 +1317,22 @@ fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> 
     insert_plays(write, &derive_all(connection, rule)?)
 }
 
-/// The derived tables, one line per play with its observations, in the
-/// order of the plays' IDs: what a rebuild is compared by. Row keys and
-/// `rev` are left out, since a rebuild writes them anew.
-fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
-    let mut statement = connection.prepare(
+/// The derived tables, one line per play with its observations and links,
+/// in the order of the plays' IDs: what a rebuild is compared by.
+pub(crate) fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
+    derived_where(connection, "", &[])
+}
+
+/// As [`derived`], of the plays `clause` (a `WHERE` on `pe`, or nothing)
+/// keeps. Each line begins with the play's ID in hex; row keys and `rev`
+/// are left out, since a rebuild writes them anew, as is how a name is
+/// spelled, which other plays move.
+pub(crate) fn derived_where(
+    connection: &Connection,
+    clause: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<String>, Error> {
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT hex(pe.public_id), pe.listener_id, pe.recording_id, pe.appearance_id,
                 pe.source_item_id, pe.event_at_utc_ms, pe.time_anchor, pe.clock_basis,
                 pe.time_precision_ms, pe.zone_name, pe.zone_basis, pe.utc_offset_minutes,
@@ -1323,11 +1344,26 @@ fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
                 (SELECT group_concat(observation_id || ':' || role || ':'
                                      || coalesce(joined_by, ''), ',')
                  FROM (SELECT observation_id, role, joined_by FROM play_event_observation
-                       WHERE play_event_id = pe.id ORDER BY observation_id))
-         FROM play_event pe ORDER BY pe.public_id",
-    )?;
+                       WHERE play_event_id = pe.id ORDER BY observation_id)),
+                (SELECT group_concat(link, ',' ORDER BY link)
+                 FROM (SELECT concat_ws(':', iif(h.artist_id IS NULL, 'n' || h.name_key,
+                                                 'a' || h.artist_id),
+                                        quote(l.spelling), l.listener_id, l.counted,
+                                        quote(l.local_date), quote(l.event_at_utc_ms)) AS link
+                       FROM play_event_artist l JOIN heard_artist h ON h.id = l.heard_artist_id
+                       WHERE l.play_event_id = pe.id)),
+                (SELECT concat_ws(':', iif(h.release_group_id IS NULL,
+                                           'n' || a.name_key || '/' || h.name_key,
+                                           'r' || h.release_group_id),
+                                  quote(l.spelling), l.listener_id, l.counted,
+                                  quote(l.local_date), quote(l.event_at_utc_ms))
+                 FROM play_event_album l JOIN heard_album h ON h.id = l.heard_album_id
+                 LEFT JOIN heard_artist a ON a.id = h.heard_artist_id
+                 WHERE l.play_event_id = pe.id)
+         FROM play_event pe {clause} ORDER BY pe.public_id"
+    ))?;
     let columns = statement.column_count();
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(params, |row| {
         (0..columns)
             .map(|column| {
                 Ok(match row.get_ref(column)? {
@@ -1370,61 +1406,100 @@ fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::typ
     (clauses.join(" AND "), params)
 }
 
-/// The observations matched by a window target on one endpoint.
+/// The observations matched by a window target on one endpoint: a listen
+/// or an import by when its source says it played; a device play, which its
+/// clock does not date, by when its play is dated, and one that is not dated
+/// by none.
 fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i64>, Error> {
-    let mut found = Vec::new();
-    let (import_where, import_params) = window_where(window, "i.played_at_utc_ms");
-    let mut imports = connection.prepare(&format!(
+    let (reported, mut params) = window_where(window, "o.played_at_ms");
+    let (dated, dated_params) = window_where(window, "pe.event_at_utc_ms");
+    params.extend(dated_params);
+    let mut statement = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
-         JOIN observation_import i ON i.observation_id = o.id
-         WHERE {import_where}"
-    ))?;
-    for id in imports.query_map(rusqlite::params_from_iter(import_params), |row| {
-        row.get::<_, i64>(0)
-    })? {
-        found.push(id?);
-    }
-    let (listen_where, listen_params) = window_where(window, "l.started_at_utc_ms");
-    let mut listens = connection.prepare(&format!(
-        "SELECT o.id FROM history_observation o
-         JOIN observation_listen l ON l.observation_id = o.id
-         WHERE {listen_where}"
-    ))?;
-    for id in listens.query_map(rusqlite::params_from_iter(listen_params), |row| {
-        row.get::<_, i64>(0)
-    })? {
-        found.push(id?);
-    }
-    // A line is at the instant its play is dated at, which is not what its
-    // clock shows, and one that is not dated is at none.
-    let (line_where, line_params) = window_where(window, "pe.event_at_utc_ms");
-    let mut lines = connection.prepare(&format!(
-        "SELECT o.id FROM history_observation o
-         JOIN observation_device_log d ON d.observation_id = o.id
+         WHERE o.kind IN ('listen', 'import', 'stream_import') AND {reported}
+         UNION ALL
+         SELECT o.id FROM history_observation o
          JOIN play_event_observation peo ON peo.observation_id = o.id
          JOIN play_event pe ON pe.id = peo.play_event_id
-         WHERE {line_where}"
+         WHERE o.kind IN ('device_log', 'device_counter') AND {dated}"
     ))?;
-    for id in lines.query_map(rusqlite::params_from_iter(line_params), |row| {
-        row.get::<_, i64>(0)
-    })? {
-        found.push(id?);
+    let found = statement.query_map(rusqlite::params_from_iter(params), |row| row.get(0))?;
+    Ok(found.collect::<Result<_, _>>()?)
+}
+
+/// What a correction says besides its record.
+#[derive(Debug, Default)]
+struct Adjustment<'a> {
+    verb: &'static str,
+    note: Option<&'a str>,
+    session: Option<Id>,
+    window: Option<Window>,
+    recording: Option<i64>,
+    appearance: Option<i64>,
+}
+
+/// Writes a correction keyed `key` on the manual endpoint `manual`, made
+/// by `listener`, with `record`, what it says and its targets, and returns
+/// its observation's row.
+fn insert_correction(
+    write: &Write<'_>,
+    (manual, key, listener): (i64, Id, i64),
+    record: &serde_json::Value,
+    adjustment: &Adjustment<'_>,
+    targets: &[i64],
+) -> Result<i64, Error> {
+    // A correction changes what plays derive from even when no play is of
+    // it yet, such as a window a rebuild under way has not derived.
+    inputs_changed(write)?;
+    let connection = write.connection();
+    connection
+        .prepare_cached(
+            "INSERT INTO history_observation
+               (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
+                received_at_utc_ms, zone_basis, record_version, record, rev)
+             VALUES (?1, ?2, 'correction', ?3, ?4, ?4, 'none', ?5, ?6, ?7)",
+        )?
+        .execute(rusqlite::params![
+            manual,
+            key.as_bytes(),
+            listener,
+            write.now_ms(),
+            RECORD_VERSION,
+            record.to_string(),
+            write.rev(),
+        ])?;
+    let correction = connection.last_insert_rowid();
+    let window = adjustment.window;
+    connection
+        .prepare_cached(
+            "INSERT INTO history_adjustment
+               (observation_id, verb, target_endpoint_id, target_from_utc_ms, target_to_utc_ms,
+                recording_id, appearance_id, source_item_id, note, actor_session_pid, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?
+        .execute(rusqlite::params![
+            correction,
+            adjustment.verb,
+            window.map(|window| window.endpoint.raw()),
+            window.and_then(|window| window.from_ms),
+            window.and_then(|window| window.to_ms),
+            adjustment.recording,
+            adjustment.appearance,
+            window.and_then(|window| window.source_item.map(SourceItemKey::raw)),
+            adjustment.note,
+            adjustment.session.as_ref().map(Id::as_bytes),
+            write.rev(),
+        ])?;
+    for target in targets {
+        connection
+            .prepare_cached(
+                "INSERT INTO history_adjustment_target
+                   (adjustment_id, target_observation_id, rev)
+                 VALUES (?1, ?2, ?3)",
+            )?
+            .execute((correction, target, write.rev()))?;
     }
-    // A counter play is undated, so only an open window matches it.
-    let (counter_where, counter_params) = window_where(window, "pe.event_at_utc_ms");
-    let mut counters = connection.prepare(&format!(
-        "SELECT o.id FROM history_observation o
-         JOIN observation_device_counter c ON c.observation_id = o.id
-         JOIN play_event_observation peo ON peo.observation_id = o.id
-         JOIN play_event pe ON pe.id = peo.play_event_id
-         WHERE {counter_where}"
-    ))?;
-    for id in counters.query_map(rusqlite::params_from_iter(counter_params), |row| {
-        row.get::<_, i64>(0)
-    })? {
-        found.push(id?);
-    }
-    Ok(found)
+    Ok(correction)
 }
 
 /// Sets aside each of `targets`, observations of the account's history,
@@ -1452,38 +1527,25 @@ pub fn exclude(
         )
         .optional()?
         .ok_or(Error::Corrupt("a library with no manual endpoint"))?;
-    let payload =
-        serde_json::json!({ "verb": "exclude", "reason": reason, "note": note }).to_string();
+    let payload = serde_json::json!({ "verb": "exclude", "reason": reason, "note": note });
     for target in targets {
         let listener: i64 = connection.query_row(
             "SELECT listener_id FROM history_observation WHERE id = ?1",
             [target],
             |row| row.get(0),
         )?;
-        connection.execute(
-            "INSERT INTO history_observation
-               (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
-                received_at_utc_ms, zone_basis, payload_json, rev)
-             VALUES (?1, ?2, 'correction', ?3, ?4, ?4, 'none', ?5, ?6)",
-            rusqlite::params![
-                manual,
-                write.new_id()?.as_bytes(),
-                listener,
-                write.now_ms(),
-                payload,
-                write.rev(),
-            ],
-        )?;
-        let correction = connection.last_insert_rowid();
-        connection.execute(
-            "INSERT INTO observation_correction (observation_id, verb, note, rev)
-             VALUES (?1, 'exclude', ?2, ?3)",
-            rusqlite::params![correction, note, write.rev()],
-        )?;
-        connection.execute(
-            "INSERT INTO correction_target (correction_id, target_observation_id, rev)
-             VALUES (?1, ?2, ?3)",
-            (correction, target, write.rev()),
+        let adjustment = Adjustment {
+            verb: "exclude",
+            note: Some(note),
+            ..Adjustment::default()
+        };
+        let key = write.new_id()?;
+        insert_correction(
+            write,
+            (manual, key, listener),
+            &payload,
+            &adjustment,
+            &[*target],
         )?;
     }
     rederive(write, &targets.iter().copied().collect(), rule)
@@ -1521,38 +1583,19 @@ fn revoke_by(
         "verb": "revoke",
         "target": Id::from_bytes(target).to_string(),
         "note": note,
-    })
-    .to_string();
-    connection.execute(
-        "INSERT INTO history_observation
-           (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
-            received_at_utc_ms, zone_basis, payload_json, rev)
-         VALUES (?1, ?2, 'correction', ?3, ?4, ?4, 'none', ?5, ?6)",
-        rusqlite::params![
-            manual,
-            key.as_bytes(),
-            listener,
-            write.now_ms(),
-            payload,
-            write.rev(),
-        ],
-    )?;
-    let revocation = connection.last_insert_rowid();
-    connection.execute(
-        "INSERT INTO observation_correction
-           (observation_id, verb, note, actor_session_pid, rev)
-         VALUES (?1, 'revoke', ?2, ?3, ?4)",
-        rusqlite::params![
-            revocation,
-            note,
-            session.as_ref().map(Id::as_bytes),
-            write.rev(),
-        ],
-    )?;
-    connection.execute(
-        "INSERT INTO correction_target (correction_id, target_observation_id, rev)
-         VALUES (?1, ?2, ?3)",
-        (revocation, correction, write.rev()),
+    });
+    let adjustment = Adjustment {
+        verb: "revoke",
+        note,
+        session,
+        ..Adjustment::default()
+    };
+    insert_correction(
+        write,
+        (manual, key, listener),
+        &payload,
+        &adjustment,
+        &[correction],
     )?;
     let affected = correction_affected_observations(connection, correction)?;
     if !affected.is_empty() {
@@ -1599,7 +1642,7 @@ fn correction_affected_observations(
 /// since they were derived.
 fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
     let has_overrides: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM correction_recording)",
+        "SELECT EXISTS (SELECT 1 FROM history_adjustment WHERE verb = 'set_recording')",
         [],
         |row| row.get(0),
     )?;
@@ -1655,60 +1698,35 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
          active_win AS (
              SELECT a.corr_id, a.want_rec, a.want_app,
                     oc.target_endpoint_id AS endpoint_id,
-                    cr.source_item_id,
+                    oc.source_item_id,
                     oc.target_from_utc_ms AS from_ms,
                     oc.target_to_utc_ms AS to_ms
              FROM active a
-             JOIN observation_correction oc ON oc.observation_id = a.corr_id
-             JOIN correction_recording cr ON cr.correction_id = a.corr_id
+             JOIN history_adjustment oc ON oc.observation_id = a.corr_id
              WHERE oc.target_endpoint_id IS NOT NULL
          ),
          matched(play_event_id, corr_id, want_rec, want_app) AS (
              SELECT peo.play_event_id, a.corr_id, a.want_rec, a.want_app
              FROM active a
-             JOIN correction_target ct ON ct.correction_id = a.corr_id
+             JOIN history_adjustment_target ct ON ct.adjustment_id = a.corr_id
              JOIN play_event_observation peo ON peo.observation_id = ct.target_observation_id
              UNION ALL
              SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
              FROM active_win w
              JOIN history_observation o
                ON o.endpoint_id = w.endpoint_id
+              AND o.kind IN ('listen', 'import', 'stream_import')
               AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
-             JOIN observation_import i
-               ON i.observation_id = o.id
-              AND (w.from_ms IS NULL OR i.played_at_utc_ms >= w.from_ms)
-              AND (w.to_ms IS NULL OR i.played_at_utc_ms < w.to_ms)
+              AND (w.from_ms IS NULL OR o.played_at_ms >= w.from_ms)
+              AND (w.to_ms IS NULL OR o.played_at_ms < w.to_ms)
              JOIN play_event_observation peo ON peo.observation_id = o.id
              UNION ALL
              SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
              FROM active_win w
              JOIN history_observation o
                ON o.endpoint_id = w.endpoint_id
+              AND o.kind IN ('device_log', 'device_counter')
               AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
-             JOIN observation_listen l
-               ON l.observation_id = o.id
-              AND (w.from_ms IS NULL OR l.started_at_utc_ms >= w.from_ms)
-              AND (w.to_ms IS NULL OR l.started_at_utc_ms < w.to_ms)
-             JOIN play_event_observation peo ON peo.observation_id = o.id
-             UNION ALL
-             SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
-             FROM active_win w
-             JOIN history_observation o
-               ON o.endpoint_id = w.endpoint_id
-              AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
-             JOIN observation_device_log d ON d.observation_id = o.id
-             JOIN play_event_observation peo ON peo.observation_id = o.id
-             JOIN play_event pe
-               ON pe.id = peo.play_event_id
-              AND (w.from_ms IS NULL OR pe.event_at_utc_ms >= w.from_ms)
-              AND (w.to_ms IS NULL OR pe.event_at_utc_ms < w.to_ms)
-             UNION ALL
-             SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
-             FROM active_win w
-             JOIN history_observation o
-               ON o.endpoint_id = w.endpoint_id
-              AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
-             JOIN observation_device_counter c ON c.observation_id = o.id
              JOIN play_event_observation peo ON peo.observation_id = o.id
              JOIN play_event pe
                ON pe.id = peo.play_event_id
@@ -1810,6 +1828,15 @@ fn server_row(connection: &Connection, server: Id) -> Result<Option<i64>, Error>
         .optional()?)
 }
 
+/// Whether `stored`, a listen's record as this library holds it, is `record`,
+/// written as `payload`: the same listen sent again, though its fields be
+/// written in another order, as a library imported from an older one holds
+/// them.
+fn same_listen(stored: &str, payload: &str, record: &ListenRecord) -> bool {
+    stored == payload
+        || serde_json::from_str::<ListenRecord>(stored).is_ok_and(|stored| stored == *record)
+}
+
 /// Stores one listen, in the transaction of `write`, and derives its play.
 /// `received_at_ms` is when the hub took it in, before it waited for the
 /// writer.
@@ -1846,13 +1873,13 @@ fn ingest(
     };
     let existing: Option<(i64, String)> = connection
         .query_row(
-            "SELECT id, payload_json FROM history_observation WHERE endpoint_id = ?1 AND source_key = ?2",
+            "SELECT id, record FROM history_observation WHERE endpoint_id = ?1 AND source_key = ?2",
             (endpoint, record.listen_id.as_bytes()),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     if let Some((first, stored)) = existing {
-        if stored == payload {
+        if same_listen(&stored, payload, record) {
             return Ok(Ingested::Duplicate);
         }
         connection.execute(
@@ -1896,14 +1923,6 @@ fn ingest(
         &record.listener,
     )?
     .ok_or(Error::BadListen("its listener is not in this library"))?;
-    let appearance = one(
-        "SELECT id FROM track_appearance WHERE public_id = ?1",
-        &record.appearance,
-    )?;
-    let asset = one(
-        "SELECT id FROM audio_asset WHERE public_id = ?1",
-        &record.asset,
-    )?;
     if StartReason::parse(&record.start_reason).is_none()
         || EndReason::parse(&record.end_reason).is_none()
         || ContextKind::parse(&record.context_kind).is_none()
@@ -1911,6 +1930,24 @@ fn ingest(
     {
         return Err(Error::BadListen(
             "a reason, a context or a kind of copy it names is not one there is",
+        ));
+    }
+    let measures = [
+        record.start_position_ms,
+        record.end_position_ms,
+        record.max_position_ms,
+        record.track_duration_ms,
+        record.ms_played,
+        record.seek_count,
+        record.pause_count,
+    ];
+    if measures
+        .into_iter()
+        .chain(record.heard_ranges.iter().flatten().copied())
+        .any(|n| n < 0)
+    {
+        return Err(Error::BadListen(
+            "a position, a length or a count it gives is below zero",
         ));
     }
     // What the sender knew of its own wall clock: its zone, the offset,
@@ -1924,8 +1961,10 @@ fn ingest(
         "INSERT INTO history_observation
            (endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
             received_at_utc_ms, sent_at_utc_ms, sent_mono_ms, sent_boot_id, clock_skew_ms,
-            zone_name, zone_basis, utc_offset_minutes, local_date, local_hour, payload_json, rev)
-         VALUES (?1, ?2, 'listen', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            zone_name, zone_basis, utc_offset_minutes, local_date, local_hour, played_at_ms,
+            continues_source_key, record_version, record, rev)
+         VALUES (?1, ?2, 'listen', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                 ?16, ?17, ?18, ?19, ?20)",
         rusqlite::params![
             endpoint,
             record.listen_id.as_bytes(),
@@ -1938,62 +1977,33 @@ fn ingest(
             stamps.sent_boot.as_bytes(),
             stamps.sent_at_ms - received_at_ms,
             record.zone,
-            if record.zone.is_some() { "captured" } else { "none" },
+            if record.zone.is_some() {
+                "captured"
+            } else {
+                "none"
+            },
             local.map(|local| local.offset_minutes),
             local.map(|local| local.date),
             local.map(|local| local.hour),
+            record.started_at_ms,
+            record.continues.as_ref().map(Id::as_bytes),
+            RECORD_VERSION,
             payload,
             write.rev(),
         ],
     )?;
     let observation = connection.last_insert_rowid();
-    let ranges = serde_json::to_string(&record.heard_ranges)?;
-    connection.execute(
-        "INSERT INTO observation_listen
-           (observation_id, played_on_server_id, actor_session_pid, source_revision_no,
-            queued_appearance_id, audio_asset_id, copy_kind, started_at_utc_ms, ended_at_utc_ms,
-            started_mono_ms, boot_id, start_reason, continues_source_key, start_position_ms,
-            end_position_ms, max_position_ms, track_duration_ms, ms_played, heard_ranges_json,
-            seek_count, pause_count, end_reason, context_kind, context_ref, shuffle, rev,
-            ended_mono_ms, heard_ranges_approximate, device_kind, via)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
-        rusqlite::params![
-            observation,
-            server,
-            record.actor_session.as_ref().map(Id::as_bytes),
-            record.source_revision,
-            appearance,
-            asset,
-            record.copy_kind,
-            record.started_at_ms,
-            record.ended_at_ms,
-            record.started_mono_ms,
-            record.boot.as_bytes(),
-            record.start_reason,
-            record.continues.as_ref().map(Id::as_bytes),
-            record.start_position_ms,
-            record.end_position_ms,
-            record.max_position_ms,
-            record.track_duration_ms,
-            record.ms_played,
-            ranges,
-            record.seek_count,
-            record.pause_count,
-            record.end_reason,
-            record.context_kind,
-            record.context_ref.as_ref().map(Id::as_bytes),
-            record.shuffle,
-            write.rev(),
-            record.ended_mono_ms,
-            record.heard_ranges_approximate,
-            record.device_kind.map(DeviceKind::as_str),
-            record.via.map(PlayedVia::as_str),
-        ],
-    )?;
-    rederive(write, &BTreeSet::from([observation]), rule)?;
+    rederive_new(write, &BTreeSet::from([observation]), rule)?;
     crate::delivery_store::reconcile_late_listen(write, observation, rule)?;
     Ok(Ingested::Stored(write.rev()))
+}
+
+/// What an import's record names, of a play that is not bound.
+#[derive(Deserialize)]
+struct Named {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
 }
 
 fn play_rows(
@@ -2006,99 +2016,102 @@ fn play_rows(
     let mut statement = connection.prepare(&format!(
         "SELECT pe.id, pe.public_id, pe.event_at_utc_ms, pe.local_date, pe.local_hour,
                 pe.zone_name, pe.utc_offset_minutes, pe.clock_basis, ta.public_id, r.public_id,
-                coalesce(shown.display_title, r.display_title, imp.title),
-                coalesce(ac.display_text, imp.artist),
-                coalesce(rel.display_title, imp.album), pe.ms_played, pe.track_duration_ms,
-                pe.outcome, pe.counts, pe.excluded
+                coalesce(shown.display_title, r.display_title), ac.display_text,
+                rel.display_title, pe.ms_played, pe.track_duration_ms, pe.outcome, pe.counts,
+                pe.excluded, po.kind, po.record
          FROM play_event pe
-         LEFT JOIN observation_import imp ON imp.observation_id = (
+         LEFT JOIN history_observation po ON po.id = (
            SELECT peo.observation_id FROM play_event_observation peo
            WHERE peo.play_event_id = pe.id AND peo.role = 'primary')
          LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
          LEFT JOIN recording r ON r.id = pe.recording_id
+         LEFT JOIN sync_object held ON held.id = po.sync_object_id
          LEFT JOIN track_appearance shown ON shown.id = coalesce(
-           pe.appearance_id,
-           CASE WHEN pe.recording_id IS NULL THEN
-             (SELECT l.queued_appearance_id FROM play_event_observation peo
-              JOIN observation_listen l ON l.observation_id = peo.observation_id
-              WHERE peo.play_event_id = pe.id AND peo.role = 'primary'
-              UNION ALL
-              SELECT held.appearance_id FROM play_event_observation peo
-              JOIN observation_device_log d ON d.observation_id = peo.observation_id
-              JOIN sync_object held ON held.id = d.sync_object_id
-              WHERE peo.play_event_id = pe.id AND peo.role = 'primary'
-              UNION ALL
-              SELECT held.appearance_id FROM play_event_observation peo
-              JOIN observation_device_counter c ON c.observation_id = peo.observation_id
-              JOIN sync_object held ON held.id = c.sync_object_id
-              WHERE peo.play_event_id = pe.id AND peo.role = 'primary')
-           END)
+           pe.appearance_id, CASE WHEN pe.recording_id IS NULL THEN held.appearance_id END)
          LEFT JOIN artist_credit ac
            ON ac.id = coalesce(shown.display_artist_credit_id, r.display_artist_credit_id)
          LEFT JOIN release rel ON rel.id = shown.release_id
          {filter}"
     ))?;
-    let found: Vec<(i64, PlayRow)> = statement
-        .query_map(params, |row| {
-            let id = |column: usize| -> rusqlite::Result<Option<Id>> {
-                Ok(row.get::<_, Option<[u8; 16]>>(column)?.map(Id::from_bytes))
-            };
-            Ok((
-                row.get(0)?,
-                PlayRow {
-                    play_id: Id::from_bytes(row.get(1)?),
-                    at_ms: row.get(2)?,
-                    local_date: row.get(3)?,
-                    local_hour: row.get(4)?,
-                    zone: row.get(5)?,
-                    offset_minutes: row.get(6)?,
-                    clock_basis: row.get(7)?,
-                    appearance: id(8)?,
-                    recording: id(9)?,
-                    title: row.get(10)?,
-                    artist: row.get(11)?,
-                    album: row.get(12)?,
-                    ms_played: row.get(13)?,
-                    track_duration_ms: row.get(14)?,
-                    outcome: row.get(15)?,
-                    counts: row.get(16)?,
-                    excluded: row.get(17)?,
-                    listens: Vec::new(),
-                },
-            ))
-        })?
-        .collect::<Result<_, _>>()?;
+    let mut queued = connection.prepare_cached(
+        "SELECT ta.display_title, ac.display_text, rel.display_title FROM track_appearance ta
+         LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
+         LEFT JOIN release rel ON rel.id = ta.release_id
+         WHERE ta.public_id = ?1",
+    )?;
+    let mut found: Vec<(i64, PlayRow)> = Vec::new();
+    let mut rows = statement.query(params)?;
+    while let Some(row) = rows.next()? {
+        let id = |column: usize| -> rusqlite::Result<Option<Id>> {
+            Ok(row.get::<_, Option<[u8; 16]>>(column)?.map(Id::from_bytes))
+        };
+        let mut play = PlayRow {
+            play_id: Id::from_bytes(row.get(1)?),
+            at_ms: row.get(2)?,
+            local_date: row.get(3)?,
+            local_hour: row.get(4)?,
+            zone: row.get(5)?,
+            offset_minutes: row.get(6)?,
+            clock_basis: row.get(7)?,
+            appearance: id(8)?,
+            recording: id(9)?,
+            title: row.get(10)?,
+            artist: row.get(11)?,
+            album: row.get(12)?,
+            ms_played: row.get(13)?,
+            track_duration_ms: row.get(14)?,
+            outcome: row.get(15)?,
+            counts: row.get(16)?,
+            excluded: row.get(17)?,
+            listens: Vec::new(),
+        };
+        let kind: Option<String> = row.get(18)?;
+        let shown = match kind.as_deref() {
+            Some("listen") if play.recording.is_none() && play.title.is_none() => {
+                let record: ListenRecord = record_of(row, 19)?;
+                queued
+                    .query_row([record.appearance.as_bytes()], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .optional()?
+            }
+            Some("import" | "stream_import") => {
+                let named: Named = record_of(row, 19)?;
+                Some((named.title, named.artist, named.album))
+            }
+            _ => None,
+        };
+        if let Some((title, artist, album)) = shown {
+            play.title = play.title.or(title);
+            play.artist = play.artist.or(artist);
+            play.album = play.album.or(album);
+        }
+        found.push((row.get(0)?, play));
+    }
     let mut behind = connection.prepare_cached(
-        "SELECT o.source_key, l.started_at_utc_ms, l.ended_at_utc_ms, l.start_reason,
-                l.end_reason, l.start_position_ms, l.end_position_ms, l.ms_played,
-                l.continues_source_key, o.zone_name
+        "SELECT o.source_key, o.zone_name, o.record
          FROM play_event_observation peo
-         JOIN history_observation o ON o.id = peo.observation_id
-         JOIN observation_listen l ON l.observation_id = o.id
+         JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'listen'
          WHERE peo.play_event_id = ?1
-         ORDER BY peo.role = 'primary' DESC, l.started_at_utc_ms, o.id",
+         ORDER BY peo.role = 'primary' DESC, o.played_at_ms, o.id",
     )?;
     let mut plays = Vec::with_capacity(found.len());
     for (event, mut play) in found {
         play.listens = behind
             .query_map([event], |row| {
-                let key = |column: usize| -> rusqlite::Result<Option<Id>> {
-                    Ok(row
-                        .get::<_, Option<Vec<u8>>>(column)?
-                        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-                        .map(Id::from_bytes))
-                };
+                let record: ListenRecord = record_of(row, 2)?;
+                let key: Vec<u8> = row.get(0)?;
                 Ok(ListenRow {
-                    listen_id: key(0)?.unwrap_or(Id::from_bytes([0; 16])),
-                    started_at_ms: row.get(1)?,
-                    ended_at_ms: row.get(2)?,
-                    start_reason: row.get(3)?,
-                    end_reason: row.get(4)?,
-                    start_position_ms: row.get(5)?,
-                    end_position_ms: row.get(6)?,
-                    ms_played: row.get(7)?,
-                    continues: key(8)?,
-                    zone: row.get(9)?,
+                    listen_id: <[u8; 16]>::try_from(key).map_or(record.listen_id, Id::from_bytes),
+                    started_at_ms: record.started_at_ms,
+                    ended_at_ms: record.ended_at_ms,
+                    start_reason: record.start_reason,
+                    end_reason: record.end_reason,
+                    start_position_ms: record.start_position_ms,
+                    end_position_ms: record.end_position_ms,
+                    ms_played: record.ms_played,
+                    continues: record.continues,
+                    zone: row.get(1)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -2138,7 +2151,7 @@ impl crate::History<'_> {
     ) -> Result<IngestOutcome, Error> {
         match observations {
             Observations::Listen { record, stamps } => Ok(IngestOutcome::Listen(
-                self.ingest_listen_with(record, stamps, PlayRule::CURRENT, client, cancel)?,
+                self.ingest_listen_with(record, stamps, PlayRule::CURRENT, client, cancel, true)?,
             )),
             Observations::Imports {
                 account,
@@ -2235,7 +2248,20 @@ impl crate::History<'_> {
         stamps: SendStamps,
         rule: PlayRule,
     ) -> Result<Ingested, Error> {
-        self.ingest_listen_with(record, stamps, rule, None, None)
+        self.ingest_listen_with(record, stamps, rule, None, None, true)
+    }
+
+    /// As [`ingest_listen_by`](Self::ingest_listen_by), for a listen sent
+    /// again that raced past the read answering it.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    pub fn ingest_listen_unread(
+        &self,
+        record: &ListenRecord,
+        stamps: SendStamps,
+        rule: PlayRule,
+    ) -> Result<Ingested, Error> {
+        self.ingest_listen_with(record, stamps, rule, None, None, false)
     }
 
     /// The payload this library holds of the listen `record` is of.
@@ -2244,7 +2270,7 @@ impl crate::History<'_> {
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT o.payload_json FROM history_observation o
+                    "SELECT o.record FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      WHERE e.kind = 'player' AND e.player_pid = ?1 AND o.source_key = ?2",
                     (player.as_bytes(), key.as_bytes()),
@@ -2260,7 +2286,7 @@ impl crate::History<'_> {
         let payload = serde_json::to_string(record)?;
         Ok(self
             .stored_payload(record)?
-            .is_some_and(|stored| stored != payload))
+            .is_some_and(|stored| !same_listen(&stored, &payload, record)))
     }
 
     fn ingest_listen_with(
@@ -2270,6 +2296,7 @@ impl crate::History<'_> {
         rule: PlayRule,
         client: Option<Client>,
         cancel: Option<crate::JobCancel>,
+        read_first: bool,
     ) -> Result<Ingested, Error> {
         if let Some(cancel) = &cancel {
             cancel.check()?;
@@ -2281,7 +2308,11 @@ impl crate::History<'_> {
         let payload = serde_json::to_string(record)?;
         // Sent again as it was: answered from a read, so that no library
         // revision is taken for nothing.
-        if self.stored_payload(record)?.as_deref() == Some(payload.as_str()) {
+        if read_first
+            && self
+                .stored_payload(record)?
+                .is_some_and(|stored| same_listen(&stored, &payload, record))
+        {
             return Ok(Ingested::Duplicate);
         }
         let record = record.clone();
@@ -2297,29 +2328,33 @@ impl crate::History<'_> {
                 let ingested = ingest(write, &record, stamps, received_at_ms, &payload, rule)?;
                 Ok(match ingested {
                     Ingested::Stored(_) => "stored",
-                    Ingested::Duplicate => "duplicate",
                     Ingested::Conflict => "conflict",
+                    // Sent again since the read: rolled back, as it was.
+                    Ingested::Duplicate => return Err(Error::Unchanged),
                 }
                 .to_owned())
             },
-        )?;
+        );
+        let written = match written {
+            Err(Error::Unchanged) => return Ok(Ingested::Duplicate),
+            written => written?,
+        };
         Ok(match written.result_json.as_str() {
             "stored" => Ingested::Stored(written.revision),
-            "conflict" => Ingested::Conflict,
-            _ => Ingested::Duplicate,
+            _ => Ingested::Conflict,
         })
     }
 
-    /// Drops every play and derives them all again from the observations,
-    /// in one transaction, under the rule in force, and returns what
-    /// `receipt` makes of what it did. With `dry_run` nothing is kept, and
-    /// the answer says what would change. See "Incremental updates and
+    /// Derives every play again from the observations, under the rule in
+    /// force, in batches that change only the plays that differ, and returns
+    /// what `receipt` makes of what it did. With `dry_run` nothing is kept,
+    /// and the answer says what would change. See "Incremental updates and
     /// rebuilds" in docs/internals/history.md.
     pub fn rebuild_history(
         &self,
         request: WriteRequest,
         dry_run: bool,
-        receipt: impl FnOnce(Rebuilt) -> String + Send + 'static,
+        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
     ) -> Result<String, Error> {
         self.rebuild_history_with_rule(request, dry_run, PlayRule::CURRENT, receipt)
     }
@@ -2332,9 +2367,32 @@ impl crate::History<'_> {
         request: WriteRequest,
         dry_run: bool,
         rule: PlayRule,
-        receipt: impl FnOnce(Rebuilt) -> String + Send + 'static,
+        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
     ) -> Result<String, Error> {
         self.rebuild_history_with_rule(request, dry_run, rule, receipt)
+    }
+
+    /// As [`rebuild_history_by`](Self::rebuild_history_by), kept, running
+    /// `between` after each attempt's snapshot.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    pub fn rebuild_history_between(
+        &self,
+        request: WriteRequest,
+        rule: PlayRule,
+        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
+        between: impl Fn(&Self, usize) -> Result<(), Error>,
+    ) -> Result<String, Error> {
+        use crate::history_projector::Phase;
+        self.project_history(
+            request,
+            rule,
+            receipt,
+            move |history, attempt, phase| match phase {
+                Phase::AfterSnapshot => between(history, attempt),
+                Phase::AfterBatches => Ok(()),
+            },
+        )
     }
 
     fn rebuild_history_with_rule(
@@ -2342,7 +2400,7 @@ impl crate::History<'_> {
         request: WriteRequest,
         dry_run: bool,
         rule: PlayRule,
-        receipt: impl FnOnce(Rebuilt) -> String + Send + 'static,
+        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
     ) -> Result<String, Error> {
         let rebuild = move |write: &Write<'_>| -> Result<(Vec<String>, Vec<String>), Error> {
             let connection = write.connection();
@@ -2359,6 +2417,8 @@ impl crate::History<'_> {
                 ..request
             };
             let outcome = self.write(request, move |write| {
+                // Never compared with plays a rebuild has half derived.
+                HistorySnapshotToken::take(write.connection())?;
                 let (before, after) = rebuild(write)?;
                 Err(Error::RolledBack(before, after))
             });
@@ -2366,24 +2426,14 @@ impl crate::History<'_> {
                 Err(Error::RolledBack(before, after)) => Ok(receipt(Rebuilt {
                     before: before.len() as i64,
                     after: after.len() as i64,
-                    changed: changed(&before, &after),
+                    changed: count_changed(&before, &after),
                     revision: None,
                 })),
                 Err(error) => Err(error),
                 Ok(_) => Err(Error::Corrupt("a dry run that was kept")),
             };
         }
-        let written = self.write(request, move |write| {
-            write.mark_non_catalog();
-            let (before, after) = rebuild(write)?;
-            Ok(receipt(Rebuilt {
-                before: before.len() as i64,
-                after: after.len() as i64,
-                changed: changed(&before, &after),
-                revision: Some(write.rev()),
-            }))
-        })?;
-        Ok(written.result_json)
+        self.project_history(request, rule, receipt, |_, _, _| Ok(()))
     }
 
     /// The zones `listener` was in, by date, as the library has them, with
@@ -2498,7 +2548,7 @@ impl crate::History<'_> {
             }
             let before = derived(connection)?;
             derive_every_play(write)?;
-            Ok(receipt(changed(&before, &derived(connection)?)))
+            Ok(receipt(count_changed(&before, &derived(connection)?)))
         })?;
         Ok(written.result_json)
     }
@@ -2508,11 +2558,14 @@ impl crate::History<'_> {
         self.read(derived)
     }
 
-    /// Whether any play was derived under an earlier rule or grouper.
+    /// Whether any play was derived under an earlier rule or grouper, or a
+    /// rebuild was cut off before it finished.
     pub fn history_needs_rebuild(&self) -> Result<bool, Error> {
         self.read(|connection| {
             Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM play_event WHERE play_rule_version <> ?1 OR grouper_version <> ?2)",
+                "SELECT EXISTS (SELECT 1 FROM play_event
+                                WHERE play_rule_version <> ?1 OR grouper_version <> ?2)
+                   OR (SELECT history_rebuild_pending FROM library_meta WHERE id = 1)",
                 [PlayRule::CURRENT.version, derive::GROUPER_VERSION],
                 |row| row.get(0),
             )?)
@@ -2796,59 +2849,18 @@ impl crate::History<'_> {
                 "recording": recording.map(|id| id.to_string()),
                 "appearance": appearance.map(|id| id.to_string()),
                 "note": note,
-            })
-            .to_string();
-            connection.execute(
-                "INSERT INTO history_observation
-                   (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
-                    received_at_utc_ms, zone_basis, payload_json, rev)
-                 VALUES (?1, ?2, 'correction', ?3, ?4, ?4, 'none', ?5, ?6)",
-                rusqlite::params![
-                    manual,
-                    correction_key.as_bytes(),
-                    listener,
-                    write.now_ms(),
-                    payload,
-                    write.rev(),
-                ],
-            )?;
-            let correction_obs = connection.last_insert_rowid();
-            connection.execute(
-                "INSERT INTO observation_correction
-                   (observation_id, verb, target_endpoint_id, target_from_utc_ms,
-                    target_to_utc_ms, note, actor_session_pid, rev)
-                 VALUES (?1, 'set_recording', ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![
-                    correction_obs,
-                    window_row.map(|window| window.endpoint.raw()),
-                    window_row.and_then(|window| window.from_ms),
-                    window_row.and_then(|window| window.to_ms),
-                    note,
-                    session.as_ref().map(Id::as_bytes),
-                    write.rev(),
-                ],
-            )?;
-            connection.execute(
-                "INSERT INTO correction_recording
-                   (correction_id, recording_id, appearance_id, source_item_id, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![
-                    correction_obs,
-                    recording_row,
-                    appearance_row,
-                    window_row.and_then(|window| window.source_item.map(SourceItemKey::raw)),
-                    write.rev(),
-                ],
-            )?;
-            let mut affected = BTreeSet::new();
-            for target in &target_rows {
-                connection.execute(
-                    "INSERT INTO correction_target (correction_id, target_observation_id, rev)
-                     VALUES (?1, ?2, ?3)",
-                    (correction_obs, target, write.rev()),
-                )?;
-                affected.insert(*target);
-            }
+            });
+            let adjustment = Adjustment {
+                verb: "set_recording",
+                note: note.as_deref(),
+                session,
+                window: window_row,
+                recording: recording_row,
+                appearance: appearance_row,
+            };
+            let keyed = (manual, correction_key, listener);
+            insert_correction(write, keyed, &payload, &adjustment, &target_rows)?;
+            let mut affected: BTreeSet<i64> = target_rows.iter().copied().collect();
             if let Some(window) = window_row {
                 affected.extend(window_observations(connection, window)?);
             }
@@ -2899,7 +2911,7 @@ impl crate::History<'_> {
 
 /// How many plays are new, gone or different between two sets of derived
 /// rows. Each row begins with its play's ID.
-fn changed(before: &[String], after: &[String]) -> i64 {
+pub(crate) fn count_changed(before: &[String], after: &[String]) -> i64 {
     let by_id = |rows: &[String]| -> BTreeMap<String, String> {
         rows.iter()
             .map(|row| {

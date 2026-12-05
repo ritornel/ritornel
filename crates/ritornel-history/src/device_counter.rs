@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::library_store::Write;
 use crate::{Error, Id, WriteRequest};
+use ritornel_store::history_record::RECORD_VERSION;
 
 /// Method recorded on `library_revision` when counter reads update plays or
 /// device loves, so list/rating fanout refreshes both stats and ratings.
@@ -368,7 +369,7 @@ impl ToIngest {
             }
 
             if !observations.is_empty() {
-                crate::history_store::rederive(write, &observations, PlayRule::CURRENT)?;
+                crate::history_store::rederive_new(write, &observations, PlayRule::CURRENT)?;
             }
         }
 
@@ -541,7 +542,9 @@ impl ToIngest {
         let not_after_ms = self.read_at_ms;
         for offset in 0..delta {
             let ordinal = prev_count.saturating_add(offset);
-            let payload = serde_json::json!({
+            let record = serde_json::json!({
+                "readId": read_id,
+                "snapshotId": snapshot_id,
                 "objectKey": entry.object_key,
                 "playOrdinal": ordinal,
                 "playCount": entry.play_count,
@@ -554,9 +557,9 @@ impl ToIngest {
                 .prepare_cached(
                     "INSERT INTO history_observation
                        (endpoint_id, source_key, kind, source_item_id, listener_id,
-                        captured_at_utc_ms, received_at_utc_ms, zone_basis,
-                        payload_json, rev)
-                     VALUES (?1, ?2, 'device_log', ?3, ?4, ?5, ?6, 'none', ?7, ?8)",
+                        captured_at_utc_ms, received_at_utc_ms, zone_basis, sync_object_id,
+                        record_version, record, rev)
+                     VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10)",
                 )?
                 .execute(params![
                     endpoint,
@@ -565,28 +568,12 @@ impl ToIngest {
                     target.listener,
                     self.read_at_ms,
                     write.now_ms(),
-                    payload,
+                    entry.live.id,
+                    RECORD_VERSION,
+                    record,
                     write.rev(),
                 ])?;
             let observation_id = connection.last_insert_rowid();
-            connection
-                .prepare_cached(
-                    "INSERT INTO observation_device_counter
-                       (observation_id, read_id, snapshot_id, sync_object_id,
-                        object_key, play_ordinal, not_before_ms, not_after_ms, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )?
-                .execute(params![
-                    observation_id,
-                    read_id,
-                    snapshot_id,
-                    entry.live.id,
-                    entry.object_key,
-                    i64::from(ordinal),
-                    not_before_ms,
-                    not_after_ms,
-                    write.rev(),
-                ])?;
             observations.insert(observation_id);
             done.plays += 1;
         }

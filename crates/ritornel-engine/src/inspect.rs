@@ -79,6 +79,17 @@ fn parse_json_or_string(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(truncate_text(raw.to_owned())))
 }
 
+/// What a listen, a scrobble or a stream says of itself, in its record.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Said {
+    ms_played: Option<i64>,
+    end_reason: Option<String>,
+    artist: Option<String>,
+    title: Option<String>,
+    album: Option<String>,
+}
+
 struct EntityTarget {
     canonical_id: Option<Id>,
     title: Option<String>,
@@ -571,38 +582,40 @@ impl LibraryStore {
                     let mut stmt = connection.prepare(
                         "SELECT ho.id, e.name, e.kind, ho.kind, peo.role, peo.joined_by,
                                 ho.source_key, ho.captured_at_utc_ms, ho.received_at_utc_ms,
-                                ho.clock_skew_ms,
-                                COALESCE(ol.ms_played, ois.ms_played),
-                                ol.end_reason, oi.artist, oi.title, oi.album, ho.payload_json
+                                ho.clock_skew_ms, ho.record
                          FROM play_event_observation peo
                          JOIN history_observation ho ON ho.id = peo.observation_id
                          JOIN history_endpoint e ON e.id = ho.endpoint_id
-                         LEFT JOIN observation_listen ol ON ol.observation_id = ho.id
-                         LEFT JOIN observation_import oi ON oi.observation_id = ho.id
-                         LEFT JOIN observation_import_stream ois ON ois.observation_id = ho.id
                          WHERE peo.play_event_id = ?1
                          ORDER BY CASE peo.role WHEN 'primary' THEN 0 ELSE 1 END, ho.id ASC
                          LIMIT ?2",
                     )?;
                     let rows = stmt.query_map([play_row_id, MAX_PROVENANCE_CHILDREN], |row| {
                         let source_key: Vec<u8> = row.get(6)?;
-                        let payload_json: String = row.get(15)?;
+                        let kind: String = row.get(3)?;
+                        let payload_json: String = row.get(10)?;
+                        let said: Said = match kind.as_str() {
+                            "listen" | "import" | "stream_import" => {
+                                serde_json::from_str(&payload_json).unwrap_or_default()
+                            }
+                            _ => Said::default(),
+                        };
                         Ok(InspectedObservation {
                             id: row.get(0)?,
                             endpoint_name: row.get(1)?,
                             endpoint_kind: row.get(2)?,
-                            kind: row.get(3)?,
+                            kind,
                             role: row.get(4)?,
                             joined_by: row.get(5)?,
                             source_key: format_key(&source_key),
                             captured_at_utc_ms: row.get(7)?,
                             received_at_utc_ms: row.get(8)?,
                             clock_skew_ms: row.get(9)?,
-                            ms_played: row.get::<_, Option<i64>>(10)?.map(unsigned),
-                            end_reason: row.get(11)?,
-                            artist: row.get(12)?,
-                            title: row.get(13)?,
-                            album: row.get(14)?,
+                            ms_played: said.ms_played.map(unsigned),
+                            end_reason: said.end_reason,
+                            artist: said.artist,
+                            title: said.title,
+                            album: said.album,
                             payload: parse_json_or_string(&payload_json),
                         })
                     })?;
@@ -631,37 +644,40 @@ impl LibraryStore {
                     let mut stmt = connection.prepare(
                         "SELECT DISTINCT oc.observation_id, oc.verb, oc.note, ct.target_observation_id,
                                 rec.public_id, ho.received_at_utc_ms, oc.actor_session_pid
-                         FROM observation_correction oc
+                         FROM history_adjustment oc
                          JOIN history_observation ho ON ho.id = oc.observation_id
-                         LEFT JOIN correction_target ct
-                           ON ct.correction_id = oc.observation_id
+                         LEFT JOIN history_adjustment_target ct
+                           ON ct.adjustment_id = oc.observation_id
                           AND ct.target_observation_id IN (
                               SELECT observation_id FROM play_event_observation WHERE play_event_id = ?1
                           )
-                         LEFT JOIN correction_recording cr ON cr.correction_id = oc.observation_id
-                         LEFT JOIN recording rec ON rec.id = cr.recording_id
-                         WHERE ct.correction_id IS NOT NULL
+                         LEFT JOIN recording rec ON rec.id = oc.recording_id
+                         WHERE ct.adjustment_id IS NOT NULL
                             OR (
                                 oc.target_endpoint_id IS NOT NULL
                                 AND EXISTS (
                                     SELECT 1
                                     FROM play_event_observation peo
                                     JOIN play_event target_pe ON target_pe.id = peo.play_event_id
-                                    JOIN history_observation target_ho ON target_ho.id = peo.observation_id
-                                    LEFT JOIN observation_listen ol ON ol.observation_id = target_ho.id
-                                    LEFT JOIN observation_import oi ON oi.observation_id = target_ho.id
-                                    LEFT JOIN observation_device_log od ON od.observation_id = target_ho.id
+                                    JOIN history_observation target_ho
+                                      ON target_ho.id = peo.observation_id
                                     WHERE peo.play_event_id = ?1
                                       AND target_ho.endpoint_id = oc.target_endpoint_id
-                                      AND (ol.observation_id IS NOT NULL OR oi.observation_id IS NOT NULL OR od.observation_id IS NOT NULL)
-                                      AND (cr.source_item_id IS NULL OR target_ho.source_item_id = cr.source_item_id)
+                                      AND target_ho.kind
+                                          IN ('listen', 'import', 'stream_import', 'device_log')
+                                      AND (oc.source_item_id IS NULL
+                                           OR target_ho.source_item_id = oc.source_item_id)
                                       AND (
                                           oc.target_from_utc_ms IS NULL
-                                          OR COALESCE(ol.started_at_utc_ms, oi.played_at_utc_ms, target_pe.event_at_utc_ms) >= oc.target_from_utc_ms
+                                          OR iif(target_ho.kind = 'device_log',
+                                                 target_pe.event_at_utc_ms,
+                                                 target_ho.played_at_ms) >= oc.target_from_utc_ms
                                       )
                                       AND (
                                           oc.target_to_utc_ms IS NULL
-                                          OR COALESCE(ol.started_at_utc_ms, oi.played_at_utc_ms, target_pe.event_at_utc_ms) < oc.target_to_utc_ms
+                                          OR iif(target_ho.kind = 'device_log',
+                                                 target_pe.event_at_utc_ms,
+                                                 target_ho.played_at_ms) < oc.target_to_utc_ms
                                       )
                                 )
                             )

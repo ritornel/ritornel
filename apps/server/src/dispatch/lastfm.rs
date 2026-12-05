@@ -1689,6 +1689,8 @@ mod tests {
                         context_kind: "album".to_owned(),
                         context_ref: None,
                         shuffle: false,
+                        output_name: None,
+                        platform: None,
                     };
                     library
                         .history()

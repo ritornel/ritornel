@@ -273,7 +273,7 @@ impl Core {
                 .map_err(|error| match error {
                     ListError::Invalid(why) => RpcError::new(ErrorCode::Invalid, why),
                     ListError::Unsupported(why) => RpcError::new(ErrorCode::Unsupported, why),
-                    ListError::Engine(error) => failed(error),
+                    ListError::Engine(error) => super::calls::in_library(error),
                 })?;
             let opened_ms = started.elapsed().as_secs_f64() * 1000.0;
             let resolved = Arc::new(resolved);

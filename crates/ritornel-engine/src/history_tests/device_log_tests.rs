@@ -339,7 +339,7 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
     // The observation keeps the line, and the local time the player showed.
     assert_eq!(
         at.rows(
-            "SELECT json_extract(payload_json, '$.line'), local_date, local_hour
+            "SELECT json_extract(record, '$.line'), local_date, local_hour
              FROM history_observation WHERE kind = 'device_log' ORDER BY id LIMIT 1"
         ),
         [format!(
@@ -366,9 +366,10 @@ fn a_line_is_of_the_file_that_held_its_path_then_and_an_undated_one_of_the_only_
         line(reset, 240_000, LANTERN),
         line(T0 - HOUR, 240_000, "Music/theirs.mp3"),
     ));
-    let matched = "SELECT d.line_order, so.source_item_id, d.possible_repeat
-         FROM observation_device_log d LEFT JOIN sync_object so ON so.id = d.sync_object_id
-         ORDER BY d.observation_id";
+    let matched = "SELECT json_extract(d.record, '$.order'), so.source_item_id,
+                json_extract(d.record, '$.possibleRepeat')
+         FROM history_observation d LEFT JOIN sync_object so ON so.id = d.sync_object_id
+         WHERE d.kind = 'device_log' ORDER BY d.id";
     assert_eq!(
         at.rows(matched),
         ["0 1 0", "1 4 0", "2 - 0", "3 2 0", "4 - 0"]
@@ -549,7 +550,7 @@ fn a_rotated_log_drops_a_dated_copy_even_if_the_file_has_changed() {
         .unwrap();
     assert_eq!((done.lines, done.copies, done.matched), (1, 1, 0));
     assert_eq!(
-        at.rows("SELECT count(*) FROM observation_device_log"),
+        at.rows("SELECT count(*) FROM history_observation WHERE kind = 'device_log'"),
         ["2"]
     );
     at.stands();
@@ -618,9 +619,9 @@ fn a_play_at_the_moment_a_file_took_over_is_of_the_new_one_and_of_neither_where_
     ));
     assert_eq!(
         at.rows(
-            "SELECT so.source_item_id FROM observation_device_log d
+            "SELECT so.source_item_id FROM history_observation d
              LEFT JOIN sync_object so ON so.id = d.sync_object_id
-             ORDER BY d.observation_id"
+             WHERE d.kind = 'device_log' ORDER BY d.id"
         ),
         ["1", "4", "-", "2"]
     );
@@ -692,9 +693,9 @@ fn an_undated_play_is_not_of_a_file_that_ended_as_it_began() {
         line(reset, 240_000, KITES),
         line(T0 - HOUR, 240_000, KITES)
     ));
-    let matched = "SELECT so.source_item_id FROM observation_device_log d
+    let matched = "SELECT so.source_item_id FROM history_observation d
          LEFT JOIN sync_object so ON so.id = d.sync_object_id
-         ORDER BY d.observation_id";
+         WHERE d.kind = 'device_log' ORDER BY d.id";
     assert_eq!(at.rows(matched), ["4", "4"]);
     // With nothing after it, it is of no file.
     let at = rig();
@@ -1404,7 +1405,7 @@ fn an_export_gives_a_line_with_what_its_play_is_derived_from() {
     assert_eq!(log["clock"]["hostZone"], "Etc/UTC");
     assert_eq!(log["file"]["path"], KITES);
     assert_eq!(log["file"]["writtenAt"], "2026-11-14T21:00:00Z");
-    assert_eq!(matched["record"]["hostZone"], "Etc/UTC");
+    assert_eq!(matched["record"]["path"], KITES);
     assert_eq!(theirs["deviceLog"]["file"], serde_json::Value::Null);
     assert_eq!(theirs["deviceLog"]["path"], "Music/theirs.mp3");
 }
@@ -1615,7 +1616,7 @@ fn unchanged_read_between_path_replacement_and_undated_line_survives_rebuild() {
 
     // At T0 + 3h, an undated line (epoch 0 / bogus clock) arrives at KITES.
     // Because the match is decided once at ingest and stored directly on
-    // observation_device_log, both ingest and a full rebuild keep Track 2.
+    // its observation, both ingest and a full rebuild keep Track 2.
     at.clock.set(T0 + 3 * HOUR);
     let both = format!("{first}{}", line(0, 240_000, KITES));
     let done = at.read_by(at.target, &both, None);
@@ -1921,7 +1922,10 @@ fn every_log_of_a_read_is_new_since_the_read_before_it() {
     let own = format!("{own}{}", unset(2));
     assert_eq!(at.attach(&[(ROCKBOX, &opening), (PODBOX, &own)]), (2, 0, 0));
     assert_eq!(
-        at.rows("SELECT count(*) FROM observation_device_log WHERE sync_object_id IS NOT NULL"),
+        at.rows(
+            "SELECT count(*) FROM history_observation
+             WHERE kind = 'device_log' AND sync_object_id IS NOT NULL"
+        ),
         ["4"]
     );
     at.stands();

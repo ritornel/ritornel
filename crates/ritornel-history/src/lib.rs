@@ -24,6 +24,9 @@ pub mod export;
 pub mod history_facts;
 pub mod history_heard;
 pub mod history_pages;
+mod history_projector;
+#[cfg(test)]
+mod history_schema_tests;
 pub mod history_store;
 pub mod history_stream;
 pub mod history_streams;

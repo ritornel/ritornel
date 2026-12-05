@@ -313,12 +313,20 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
         .library
         .read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT DISTINCT e.name || ' ' || l.copy_kind || ' ' || coalesce(l.device_kind, '-')
-                        || ' ' || coalesce(l.via, '-')
-                 FROM observation_listen l
-                 JOIN history_observation o ON o.id = l.observation_id
+                "SELECT DISTINCT e.name || ' ' || json_extract(o.record, '$.copyKind') || ' '
+                        || coalesce(json_extract(o.record, '$.deviceKind'), '-') || ' '
+                        || coalesce(json_extract(o.record, '$.via'), '-')
+                 FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 JOIN server s ON s.id = e.server_id AND s.id = l.played_on_server_id
+                 JOIN server s ON s.id = e.server_id
+                 WHERE o.kind = 'listen'
+                   AND json_extract(o.record, '$.playedOnServer') = (
+                       SELECT lower(substr(hex(s.public_id), 1, 8)
+                              || '-' || substr(hex(s.public_id), 9, 4)
+                              || '-' || substr(hex(s.public_id), 13, 4)
+                              || '-' || substr(hex(s.public_id), 17, 4)
+                              || '-' || substr(hex(s.public_id), 21))
+                   )
                  ORDER BY 1",
             )?;
             let rows = statement.query_map([], |row| row.get(0))?;

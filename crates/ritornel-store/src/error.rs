@@ -174,6 +174,9 @@ pub enum Error {
     /// Scrobbling was to be turned on on a machine whose identity, which it
     /// is bound to, cannot be read.
     NoMachineId,
+    /// Derived history is being rebuilt, so what depends on it is not
+    /// decided now. It is asked again once the rebuild finishes.
+    HistoryRebuilding,
 }
 
 impl fmt::Display for Error {
@@ -291,6 +294,9 @@ impl fmt::Display for Error {
             Self::JobUnderWay => f.write_str("a job like this one has not ended"),
             Self::NoMachineId => {
                 f.write_str("this machine's identity, which scrobbling is bound to, cannot be read")
+            }
+            Self::HistoryRebuilding => {
+                f.write_str("history is being derived again: ask again once it has finished")
             }
         }
     }

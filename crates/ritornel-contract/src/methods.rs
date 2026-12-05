@@ -929,7 +929,7 @@ methods! {
 
     /// `inspect.play`: derived `play_event` together with its raw
     /// `history_observation` rows, join/dedupe reasons, `history_delivery`
-    /// rows, and targeting `observation_correction` rows.
+    /// rows, and the corrections that target it.
     InspectPlay: "inspect.play", Query, needs: [LibraryRead],
     InspectPlayParams => PlayProvenance, on_satellite: Forward;
 

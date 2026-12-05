@@ -28,18 +28,25 @@ const SYNC_DAY: u64 = 300;
 const NAMED: usize = 3;
 
 /// Every counted, dated play of the listener `?1`, with the credit of its
-/// song when it is bound, or of the track that was queued, and otherwise
-/// the artist its source named.
+/// song when it is bound, and otherwise its first observation's kind and
+/// record: the track a listen queued, or the artist an import named.
 const PLAYS: &str = "
-SELECT pe.local_date, coalesce(r.display_artist_credit_id, qta.display_artist_credit_id), imp.artist
+SELECT pe.local_date, r.display_artist_credit_id, po.kind, po.record
 FROM play_event pe
 LEFT JOIN recording r ON r.id = pe.recording_id
 LEFT JOIN play_event_observation peo
   ON pe.recording_id IS NULL AND peo.play_event_id = pe.id AND peo.role = 'primary'
-LEFT JOIN observation_import imp ON imp.observation_id = peo.observation_id
-LEFT JOIN observation_listen l ON l.observation_id = peo.observation_id
-LEFT JOIN track_appearance qta ON qta.id = l.queued_appearance_id
+LEFT JOIN history_observation po ON po.id = peo.observation_id
 WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_date IS NOT NULL";
+
+/// What an unbound play's first observation names it by.
+#[derive(serde::Deserialize)]
+struct Named {
+    /// A listen's: the track it queued.
+    appearance: Option<Id>,
+    /// An import's: the artist it named.
+    artist: Option<String>,
+}
 
 /// Who a play is credited to, before names are compared.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -61,14 +68,38 @@ fn month_of(date: i64) -> i64 {
 /// The plays of each day by each credit, counted from the scan.
 fn by_day(connection: &Connection, listener: i64) -> Result<HashMap<(i64, Credit), u64>, Error> {
     let mut statement = connection.prepare(PLAYS)?;
+    let mut queued = connection.prepare_cached(
+        "SELECT display_artist_credit_id FROM track_appearance WHERE public_id = ?1",
+    )?;
+    let mut credits: HashMap<Id, Option<i64>> = HashMap::new();
     let mut rows = statement.query([listener])?;
     let mut counted: HashMap<(i64, Credit), u64> = HashMap::new();
     while let Some(row) = rows.next()? {
         let day: i64 = row.get(0)?;
-        let credit = match (
-            row.get::<_, Option<i64>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ) {
+        let named = match row.get::<_, Option<String>>(2)?.as_deref() {
+            Some("listen" | "import" | "stream_import") => {
+                crate::history_store::record_of::<Named>(row, 3)?
+            }
+            _ => Named {
+                appearance: None,
+                artist: None,
+            },
+        };
+        let library = match (row.get::<_, Option<i64>>(1)?, named.appearance) {
+            (Some(credit), _) => Some(credit),
+            (None, Some(appearance)) => match credits.get(&appearance) {
+                Some(credit) => *credit,
+                None => {
+                    let credit = queued
+                        .query_row([appearance.as_bytes()], |row| row.get(0))
+                        .optional()?
+                        .flatten();
+                    *credits.entry(appearance).or_insert(credit)
+                }
+            },
+            (None, None) => None,
+        };
+        let credit = match (library, named.artist) {
             (Some(credit), _) => Credit::Library(credit),
             (None, Some(name)) => Credit::Named(name),
             (None, None) => Credit::Nobody,

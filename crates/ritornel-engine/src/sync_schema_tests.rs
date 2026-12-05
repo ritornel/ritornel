@@ -440,42 +440,32 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
     ] {
         refused(&db, sql);
     }
-    db.execute_batch(
-        "INSERT INTO history_observation
-           (id, endpoint_id, source_key, kind, listener_id, captured_at_utc_ms, received_at_utc_ms,
-            zone_basis, payload_json, rev)
-         VALUES (900, 90, X'01', 'device_log', 1, 5, 5, 'none', '{}', 8);",
-    )
-    .unwrap();
-    let line = |observation: i64, log: &str, generation: i64| {
+    let line = |observation: i64, kind: &str, endpoint: i64, read: &str| {
         format!(
-            "INSERT INTO observation_device_log
-               (observation_id, read_id, log_name, generation, byte_offset, line_order, device_path,
-                sync_object_id, possible_repeat, rev)
-             VALUES ({observation}, 1, '{log}', {generation}, 0, 0, '/Music/a.mp3', 1, 0, 8)"
+            "INSERT INTO history_observation
+               (id, endpoint_id, source_key, kind, source_item_id, listener_id,
+                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
+                record_version, record, rev)
+             VALUES ({observation}, {endpoint}, X'01', '{kind}', 1, 1, 5, 5, 'none', {read}, 1,
+                     '{{}}', 8)"
         )
     };
-    // Observation 4 is a listen.
-    refused(&db, &line(4, "playback.log", 1));
-    // A line is of the log, the generation and the endpoint its read was of.
-    refused(&db, &line(900, "other.log", 1));
-    refused(&db, &line(900, "playback.log", 2));
+    // Only a line names a read, and every line does.
+    refused(&db, &line(900, "import", 90, "1"));
+    refused(&db, &line(900, "device_log", 90, "NULL"));
+    // A line is of the endpoint its read was of.
     db.execute_batch(
         "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
-         VALUES (91, randomblob(16), 'device_log', 'another', 8);
-         INSERT INTO history_observation
-           (id, endpoint_id, source_key, kind, listener_id, captured_at_utc_ms, received_at_utc_ms,
-            zone_basis, payload_json, rev)
-         VALUES (901, 91, X'01', 'device_log', 1, 5, 5, 'none', '{}', 8);",
+         VALUES (91, randomblob(16), 'device_log', 'another', 8);",
     )
     .unwrap();
-    refused(&db, &line(901, "playback.log", 1));
-    db.execute_batch(&line(900, "playback.log", 1)).unwrap();
+    refused(&db, &line(901, "device_log", 91, "1"));
+    db.execute_batch(&line(900, "device_log", 90, "1")).unwrap();
     refused(
         &db,
-        "UPDATE observation_device_log SET device_path = '/Music/b.mp3'",
+        "UPDATE history_observation SET record = '{\"path\":\"/Music/b.mp3\"}' WHERE id = 900",
     );
-    refused(&db, "DELETE FROM observation_device_log");
+    refused(&db, "DELETE FROM history_observation WHERE id = 900");
     // Run error_detail requires an error_code.
     refused(
         &db,
@@ -579,9 +569,11 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
         .unwrap();
     assert_eq!(target_name, "Sandisk Clip");
     let log_count: i64 = db
-        .query_row("SELECT count(*) FROM observation_device_log", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT count(*) FROM history_observation WHERE kind = 'device_log'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(log_count, 1);
 
@@ -679,15 +671,7 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
          VALUES (1, 90, 100, 1, 9);
          INSERT INTO device_counter_snapshot
            (id, endpoint_id, read_id, sync_object_id, object_key, kind, at_ms, play_count, rating, rev)
-         VALUES (1, 90, 1, 2, '0000000000000002', 'read', 100, 2, 8, 9);
-         INSERT INTO history_observation
-           (id, endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
-            received_at_utc_ms, zone_basis, payload_json, rev)
-         VALUES (950, 90, X'd1d1', 'device_log', 1, 1, 100, 100, 'none', '{}', 9);
-         INSERT INTO history_observation
-           (id, endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
-            received_at_utc_ms, zone_basis, payload_json, rev)
-         VALUES (951, 90, X'd1d2', 'device_log', 1, 1, 100, 100, 'none', '{}', 9);",
+         VALUES (1, 90, 1, 2, '0000000000000002', 'read', 100, 2, 8, 9);",
     )
     .unwrap();
     // Contradictory object_key for sync_object_id on snapshot must be rejected.
@@ -697,28 +681,27 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
            (id, endpoint_id, read_id, sync_object_id, object_key, kind, at_ms, play_count, rating, rev)
          VALUES (2, 90, 1, 1, '0000000000000001', 'read', 100, 2, 8, 9)",
     );
-    // Contradictory sync_object_id vs snapshot must be rejected.
-    refused(
-        &db,
-        "INSERT INTO observation_device_counter
-           (observation_id, read_id, snapshot_id, sync_object_id, object_key, play_ordinal,
-            not_before_ms, not_after_ms, rev)
-         VALUES (951, 1, 1, 1, '0000000000000002', 0, 50, 100, 9)",
-    );
-    db.execute_batch(
-        "INSERT INTO observation_device_counter
-           (observation_id, read_id, snapshot_id, sync_object_id, object_key, play_ordinal,
-            not_before_ms, not_after_ms, rev)
-         VALUES (950, 1, 1, 2, '0000000000000002', 0, 50, 100, 9);",
-    )
-    .unwrap();
+    // A counter play is of its file's source item, at its target's endpoint.
+    let play = |source_item: i64, sync_object: &str| {
+        format!(
+            "INSERT INTO history_observation
+               (id, endpoint_id, source_key, kind, source_item_id, listener_id,
+                captured_at_utc_ms, received_at_utc_ms, zone_basis, sync_object_id,
+                record_version, record, rev)
+             VALUES (950, 90, X'd1d1', 'device_counter', {source_item}, 1, 100, 100, 'none',
+                     {sync_object}, 1, '{{}}', 9)"
+        )
+    };
+    refused(&db, &play(2, "2"));
+    refused(&db, &play(1, "NULL"));
+    db.execute_batch(&play(1, "2")).unwrap();
     for sql in [
         "UPDATE device_counter_read SET read_at_ms = 200",
         "DELETE FROM device_counter_read",
         "UPDATE device_counter_snapshot SET play_count = 3",
         "DELETE FROM device_counter_snapshot",
-        "UPDATE observation_device_counter SET play_ordinal = 1",
-        "DELETE FROM observation_device_counter",
+        "UPDATE history_observation SET record = '{}' WHERE id = 950",
+        "DELETE FROM history_observation WHERE id = 950",
         "UPDATE history_endpoint SET kind = 'player' WHERE id = 90",
     ] {
         refused(&db, sql);

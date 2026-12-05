@@ -2731,6 +2731,9 @@ fn failed(error: Error) -> RpcError {
             "this server has a root of that name at another path",
         ),
         Error::Library(Engine::Invalid(why)) => RpcError::new(ErrorCode::Invalid, *why),
+        Error::Library(Engine::HistoryRebuilding) | Error::Store(Engine::HistoryRebuilding) => {
+            RpcError::new(ErrorCode::Unavailable, error.to_string())
+        }
         _ => RpcError::new(ErrorCode::Internal, error.to_string()),
     }
 }

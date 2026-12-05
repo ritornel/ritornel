@@ -10,6 +10,7 @@ use ritornel_domain::history::{Correction, StreamImport};
 use ritornel_domain::stream_report::{DryRunInput, OtherListener, dry_run, keyed};
 use ritornel_domain::streams::{Scrobble, Stream, kept, repeat_order};
 use ritornel_domain::{ListenerKey, ObservationKey};
+use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
@@ -49,7 +50,7 @@ struct Stored {
 fn stored_streams(connection: &Connection) -> Result<Stored, Error> {
     let mut statement = connection.prepare(&format!(
         "SELECT o.id, o.listener_id, {STORED_STREAM}
-         FROM history_observation o {STORED_STREAM_JOINS}"
+         FROM history_observation o WHERE o.kind = 'stream_import'"
     ))?;
     let mut rows = statement.query([])?;
     let mut stored = Stored::default();
@@ -66,39 +67,14 @@ fn stored_streams(connection: &Connection) -> Result<Stored, Error> {
     Ok(stored)
 }
 
-/// A stored stream's columns, after its source key: what [`stored_stream`]
-/// reads, from the observation `o` and [`STORED_STREAM_JOINS`].
-pub(crate) const STORED_STREAM: &str = "o.source_key, si.provider_key, i.title, i.artist, i.album,
-    s.ended_at_utc_ms, s.ms_played, s.reason_start, s.reason_end, s.shuffle, s.skipped,
-    s.offline, s.offline_timestamp, s.incognito";
+/// A stored stream's source key and record: what [`stored_stream`] reads,
+/// from the observation `o`.
+pub(crate) const STORED_STREAM: &str = "o.source_key, o.record";
 
-/// What [`STORED_STREAM`] reads from, joined to the observation `o`.
-pub(crate) const STORED_STREAM_JOINS: &str = "JOIN observation_import i ON i.observation_id = o.id
-     JOIN observation_import_stream s ON s.observation_id = o.id
-     JOIN source_item si ON si.id = o.source_item_id";
-
-/// A stored stream's record from its typed columns, from column `at` on: as
-/// it was kept, with nothing of what it was played on. Its stored JSON is
-/// the record's archive, and is never read back.
+/// A stored stream's record, at column `at`: as it was kept, with nothing of
+/// what it was played on, and the track as it spelled it.
 pub(crate) fn stored_stream(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<SpotifyStream> {
-    Ok(SpotifyStream {
-        track_uri: row.get(at)?,
-        title: row.get(at + 1)?,
-        artist: row.get(at + 2)?,
-        album: row.get(at + 3)?,
-        ended_at: row.get(at + 4)?,
-        ms_played: row.get(at + 5)?,
-        reason_start: row.get(at + 6)?,
-        reason_end: row.get(at + 7)?,
-        shuffle: row.get(at + 8)?,
-        skipped: row.get(at + 9)?,
-        offline: row.get(at + 10)?,
-        offline_timestamp: row.get(at + 11)?,
-        incognito: row.get(at + 12)?,
-        platform: None,
-        device_kind: None,
-        via: None,
-    })
+    crate::history_store::record_of(row, at)
 }
 
 /// How many streams are in force. A run applied only adds to them and one
@@ -127,18 +103,18 @@ fn offered(
     listener: ListenerKey,
 ) -> Result<(Vec<Scrobble>, u64, u64), Error> {
     let mut statement = connection.prepare(
-        "SELECT o.id, o.source_key, i.played_at_utc_ms, i.artist, i.title, o.endpoint_id
-           FROM observation_import i
-           JOIN history_observation o ON o.id = i.observation_id
-           JOIN service_account a ON a.endpoint_id = o.endpoint_id
+        "SELECT o.id, o.source_key, o.record, o.endpoint_id
+           FROM service_account a
+           JOIN history_observation o ON o.kind = 'import' AND o.endpoint_id = a.endpoint_id
           WHERE o.listener_id = ?1",
     )?;
     let mut rows = statement.query([listener.raw()])?;
     let (mut offered, mut excluded, mut echoes) = (Vec::new(), 0, 0);
     while let Some(row) = rows.next()? {
         let observation = ObservationKey::from_raw(row.get(0)?);
-        let (at_ms, artist, title): (i64, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
-        if !echo_candidates(connection, row.get(5)?, at_ms, &artist, &title)?.is_empty() {
+        let record: ScrobbleRecord = crate::history_store::record_of(row, 2)?;
+        let (at_ms, artist, title) = (record.played_at_ms, record.artist, record.title);
+        if !echo_candidates(connection, row.get(3)?, at_ms, &artist, &title)?.is_empty() {
             echoes += 1;
             continue;
         }
@@ -419,7 +395,7 @@ fn stored_run(connection: &Connection, run: Id) -> Result<Option<StoredRun>, Err
         .map_err(Error::from)
 }
 
-/// How a stream was played, as `stream_device` writes it. UPnP is no word
+/// How a stream was played, as `import_run_stream` writes it. UPnP is no word
 /// of Spotify's, and that table takes only those.
 fn stream_via(via: PlayedVia) -> &'static str {
     match via {
@@ -512,8 +488,8 @@ fn apply_in(
             .prepare_cached(
                 "INSERT INTO history_observation
                    (endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
-                    received_at_utc_ms, zone_basis, payload_json, rev)
-                 VALUES (?1, ?2, 'import', ?3, ?4, ?5, ?6, 'none', ?7, ?8)",
+                    received_at_utc_ms, zone_basis, played_at_ms, record_version, record, rev)
+                 VALUES (?1, ?2, 'stream_import', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10)",
             )?
             .execute(rusqlite::params![
                 endpoint,
@@ -522,44 +498,12 @@ fn apply_in(
                 listener,
                 r.ended_at,
                 write.now_ms(),
+                r.ended_at.saturating_sub(r.ms_played),
+                RECORD_VERSION,
                 payload,
                 write.rev(),
             ])?;
         let observation = connection.last_insert_rowid();
-        connection
-            .prepare_cached(
-                "INSERT INTO observation_import
-                   (observation_id, played_at_utc_ms, artist, album, title, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?
-            .execute(rusqlite::params![
-                observation,
-                r.ended_at.saturating_sub(r.ms_played),
-                r.artist,
-                r.album,
-                r.title,
-                write.rev(),
-            ])?;
-        connection
-            .prepare_cached(
-                "INSERT INTO observation_import_stream
-                   (observation_id, ended_at_utc_ms, ms_played, reason_start, reason_end, shuffle,
-                    skipped, offline, offline_timestamp, incognito, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?
-            .execute(rusqlite::params![
-                observation,
-                r.ended_at,
-                r.ms_played,
-                r.reason_start,
-                r.reason_end,
-                r.shuffle,
-                r.skipped,
-                r.offline,
-                r.offline_timestamp,
-                r.incognito,
-                write.rev(),
-            ])?;
         observations.push(observation);
         new_streams += 1;
     }
@@ -582,26 +526,20 @@ fn apply_in(
         ],
     )?;
     let row = connection.last_insert_rowid();
-    let mut held = connection.prepare_cached(
-        "INSERT INTO import_run_stream (run_id, observation_id, rev) VALUES (?1, ?2, ?3)",
-    )?;
     // What each stream was played on is said again by this run's reader,
     // for a stream stored before as for a new one.
-    let mut device = connection.prepare_cached(
-        "INSERT INTO stream_device (observation_id, platform, device_kind, via, run_id, rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (observation_id) DO UPDATE
-           SET platform = excluded.platform, device_kind = excluded.device_kind,
-               via = excluded.via, run_id = excluded.run_id, rev = excluded.rev",
+    let mut held = connection.prepare_cached(
+        "INSERT INTO import_run_stream
+           (run_id, observation_id, platform, device_kind, via, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (observation, stream) in observations.iter().zip(streams) {
-        held.execute((row, observation, write.rev()))?;
-        device.execute(rusqlite::params![
+        held.execute(rusqlite::params![
+            row,
             observation,
             stream.record.platform.map(Platform::as_str),
             stream.record.device_kind.map(DeviceKind::as_str),
             stream.record.via.map(stream_via),
-            row,
             write.rev(),
         ])?;
     }
