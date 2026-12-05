@@ -36,8 +36,8 @@ use ritornel_store::{
 /// Catalog operations over one open library and its resident resolver.
 #[derive(Debug)]
 pub struct Catalog {
-    // Declared before `inner` so `Drop` shuts down the resolver worker before
-    // the underlying SQLite handle closes.
+    // Drop signals resolver shutdown before releasing this store reference.
+    // The resolver owns another reference; close() orders the explicit shutdown.
     resolver: resolver_task::ResolverHandle,
     inner: Arc<ritornel_store::LibraryStore>,
     match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,

@@ -105,7 +105,16 @@ impl ResolverShared {
     }
 
     fn resident(&self) -> Result<MutexGuard<'_, Option<ResidentCatalog>>, Error> {
-        self.resident.lock().map_err(|_| Error::WriterPanicked)
+        match self.resident.lock() {
+            Ok(guard) => Ok(guard),
+            Err(mut poisoned) => {
+                tracing::error!("resident catalog poisoned; rehydrating from SQLite");
+                **poisoned.get_mut() = None;
+                self.resident.clear_poison();
+                drop(poisoned);
+                self.resident.lock().map_err(|_| Error::WriterPanicked)
+            }
+        }
     }
 }
 
@@ -695,27 +704,50 @@ mod tests {
         ResolverHandle::start(Arc::new(store))
     }
 
-    #[test]
-    fn poisoned_resident_rejects_reads_and_projection() {
-        let resolver = resolver();
-        let panic = catch_unwind(AssertUnwindSafe(|| {
-            resolver.with_resident::<()>(|_| panic!("poison the resident"))
+    fn poison_resident(resolver: &ResolverHandle) {
+        let shared = &resolver.shared;
+        let mut guard = shared.resident().unwrap();
+        let state = sync_resident(shared, &mut guard).unwrap();
+        state
+            .raw_curation
+            .push((1, "dirty".to_owned(), String::new()));
+        let panic = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("poison the resident");
         }));
         assert!(panic.is_err());
-        assert!(matches!(
-            resolver.with_resident(|_| Ok(())),
-            Err(Error::WriterPanicked)
-        ));
+        assert!(shared.resident.is_poisoned());
+    }
+
+    #[test]
+    fn poisoned_resident_rehydrates_reads() {
+        let resolver = resolver();
+        poison_resident(&resolver);
+        resolver
+            .with_resident(|state| {
+                assert!(state.raw_curation.is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn poisoned_resident_rehydrates_projection() {
+        let resolver = resolver();
+        poison_resident(&resolver);
         let request = WriteRequest {
             method: "test.resolve",
             command: None,
             client: None,
         };
-        assert!(matches!(
-            resolver.run_explicit(request, None, ExplicitMode::Resolve),
-            Err(Error::WriterPanicked)
-        ));
-        assert!(!resolver.request_and_wait(1, true, None).unwrap().projected);
+        resolver
+            .run_explicit(request, None, ExplicitMode::Resolve)
+            .unwrap();
+        poison_resident(&resolver);
+        let projected = resolver
+            .request_and_wait(0, true, Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(projected.projected);
     }
 
     #[cfg(feature = "test-helpers")]
