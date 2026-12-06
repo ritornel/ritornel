@@ -172,36 +172,40 @@ impl Database {
         let prefix = format!("{label} {}", self.name());
         if matches!(self, Self::Library) {
             let has_track = actual.iter().any(|o| o.0 == "table" && o.1 == "track");
-            let mut checks = vec![
+            for (name, sql) in [
                 (
                     "MTP keys assigned or NULL",
-                    "SELECT NOT EXISTS (SELECT 1 FROM sync_action a
-                  JOIN device_identity i ON i.device_id=a.device_id
-                  WHERE i.transport='mtp' AND a.object_key LIKE 'pending:%')",
+                    "SELECT NOT EXISTS (SELECT 1 FROM sync_action a JOIN device_identity i
+                     ON i.device_id=a.device_id
+                     WHERE i.transport='mtp' AND a.object_key LIKE 'pending:%')",
                 ),
                 (
                     "placements sharing track_id agree on release_id",
                     "SELECT NOT EXISTS (
-                  SELECT 1 FROM placement WHERE track_id IS NOT NULL GROUP BY track_id
-                  HAVING count(DISTINCT release_id) > 1
-                      OR (count(release_id) > 0 AND count(release_id) < count(*)))",
+                        SELECT 1 FROM placement WHERE track_id IS NOT NULL
+                        GROUP BY track_id
+                        HAVING count(DISTINCT release_id) > 1
+                            OR (count(release_id) > 0 AND count(release_id) < count(*))
+                    )",
                 ),
                 (
                     "placements sharing release_id agree on release_group_id",
                     "SELECT NOT EXISTS (
-                  SELECT 1 FROM placement WHERE release_id IS NOT NULL GROUP BY release_id
-                  HAVING count(DISTINCT release_group_id) > 1
-                      OR count(release_group_id) < count(*))",
+                        SELECT 1 FROM placement WHERE release_id IS NOT NULL
+                        GROUP BY release_id
+                        HAVING count(DISTINCT release_group_id) > 1
+                            OR count(release_group_id) < count(*)
+                    )",
                 ),
-            ];
-            if has_track {
-                checks.push((
-                    "placements with track_id agree with track.release_id",
-                    "SELECT NOT EXISTS (SELECT 1 FROM placement p JOIN track t ON t.id = p.track_id
-                     WHERE p.release_id IS NOT t.release_id)",
-                ));
-            }
-            for (name, sql) in checks {
+            ]
+            .into_iter()
+            .chain(has_track.then_some((
+                "placements with track_id agree with track.release_id",
+                "SELECT NOT EXISTS (
+                    SELECT 1 FROM placement p JOIN track t ON t.id = p.track_id
+                    WHERE p.release_id IS NOT t.release_id
+                )",
+            ))) {
                 let ok: bool = db.query_row(sql, [], |r| r.get(0))?;
                 report.checks.insert(format!("{prefix} {name}"), ok);
             }

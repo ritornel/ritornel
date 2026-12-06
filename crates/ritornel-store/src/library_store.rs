@@ -1555,7 +1555,7 @@ fn apply_catalog_durable_delta(
             )?
             .execute((kind, value, artist_id, normalizer_version, rev))?;
     }
-    for b in &delta.bindings {
+    for binding in &delta.bindings {
         if let Some(old_rec) = connection
             .prepare_cached(
                 "SELECT coalesce(s.successor_id, a.recording_id)
@@ -1563,14 +1563,14 @@ fn apply_catalog_durable_delta(
                  LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
                  WHERE a.source_item_id = ?1",
             )?
-            .query_row([b.source_item_id], sql_row::scalar::<i64>)
+            .query_row([binding.source_item_id], sql_row::scalar::<i64>)
             .optional()?
-            && old_rec != b.effective_recording_id
+            && old_rec != binding.effective_recording_id
         {
             moved_recordings.push(old_rec);
-            moved_recordings.push(b.effective_recording_id);
-        } else if !moved_recordings.contains(&b.effective_recording_id) {
-            moved_recordings.push(b.effective_recording_id);
+            moved_recordings.push(binding.effective_recording_id);
+        } else if !moved_recordings.contains(&binding.effective_recording_id) {
+            moved_recordings.push(binding.effective_recording_id);
         }
         connection
             .prepare_cached(
@@ -1586,21 +1586,21 @@ fn apply_catalog_durable_delta(
                    across_albums = excluded.across_albums, rev = excluded.rev",
             )?
             .execute((
-                b.source_item_id,
-                b.recording_id,
-                b.appearance_id,
-                b.release_id,
-                b.release_group_id,
-                b.method,
-                b.needs_review,
-                b.across_albums,
+                binding.source_item_id,
+                binding.recording_id,
+                binding.appearance_id,
+                binding.release_id,
+                binding.release_group_id,
+                binding.method,
+                binding.needs_review,
+                binding.across_albums,
                 rev,
             ))?;
         connection
             .prepare_cached(
                 "UPDATE source_item SET current_recording_id = ?2, rev = ?3 WHERE id = ?1",
             )?
-            .execute((b.source_item_id, b.effective_recording_id, rev))?;
+            .execute((binding.source_item_id, binding.effective_recording_id, rev))?;
     }
     for &(r, g) in &delta.release_group_updates {
         connection

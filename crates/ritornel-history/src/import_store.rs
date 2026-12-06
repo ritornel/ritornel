@@ -335,13 +335,14 @@ fn settle(
         return Ok(None);
     }
     if let Some((recording, track)) = wanted {
-        let (rel, grp): (Option<i64>, Option<i64>) = match track {
-            Some(tid) => connection
+        let (release_id, release_group_id): (Option<i64>, Option<i64>) = match track {
+            Some(track_id) => connection
                 .prepare_cached(
-                    "SELECT t.release_id, r.release_group_id FROM track t
-                     LEFT JOIN release r ON r.id = t.release_id WHERE t.id = ?1",
+                    "SELECT t.release_id, r.release_group_id
+                     FROM track t LEFT JOIN release r ON r.id = t.release_id
+                     WHERE t.id = ?1",
                 )?
-                .query_row([tid], |row| Ok((row.get(0)?, row.get(1)?)))?,
+                .query_row([track_id], |row| Ok((row.get(0)?, row.get(1)?)))?,
             None => (None, None),
         };
         connection
@@ -355,7 +356,14 @@ fn settle(
                    release_group_id = excluded.release_group_id, method = excluded.method,
                    by_user = 0, needs_review = 0, across_albums = 0, rev = excluded.rev",
             )?
-            .execute((item, recording, track, rel, grp, write.rev()))?;
+            .execute((
+                item,
+                recording,
+                track,
+                release_id,
+                release_group_id,
+                write.rev(),
+            ))?;
     } else {
         connection
             .prepare_cached("DELETE FROM placement WHERE source_item_id = ?1")?
