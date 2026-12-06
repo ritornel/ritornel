@@ -102,9 +102,11 @@ fn rows_of(connection: &Connection, account: Id) -> Result<Rows, Error> {
         .ok_or(Error::NotFound("no such service account"))
 }
 
-/// What a scrobbled track is keyed by among its account's items.
-pub(crate) fn provider_key(artist: &str, album: Option<&str>, title: &str) -> String {
-    serde_json::to_string(&(artist, album, title)).unwrap_or_default()
+test_helper! {
+    /// What a scrobbled track is keyed by among its account's items.
+    fn provider_key(artist: &str, album: Option<&str>, title: &str) -> String {
+        serde_json::to_string(&(artist, album, title)).unwrap_or_default()
+    }
 }
 
 /// The text a subject's key holds.
@@ -156,60 +158,62 @@ fn catalog(connection: &Connection) -> Result<Catalog, Error> {
     Ok(Catalog::new(catalog_recordings(connection)?))
 }
 
-/// The recordings of [`catalog`].
-pub(crate) fn catalog_recordings(connection: &Connection) -> Result<Vec<Recording>, Error> {
-    let mut recordings: BTreeMap<RecordingKey, Recording> = BTreeMap::new();
-    let mut statement = connection.prepare(
-        "SELECT r.id, r.display_title, ac.display_text FROM recording r
-         LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok(Recording {
-            recording: RecordingKey::from_raw(row.get(0)?),
-            title: row.get(1)?,
-            artist: row.get(2)?,
-            appearances: Vec::new(),
-        })
-    })?;
-    for recording in rows {
-        let recording = recording?;
-        recordings.insert(recording.recording, recording);
-    }
-    // Only what a file reaches: a song or a record whose files were all
-    // retagged onto another keeps its rows, and a play is not bound to it.
-    let mut statement = connection.prepare(&format!(
-        "SELECT ta.id, ta.recording_id, coalesce(sr.successor_id, ta.recording_id),
-                ta.display_title, ac.display_text, rel.display_title
-         FROM track ta
-         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-         LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
-         LEFT JOIN release rel ON rel.id = ta.release_id
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND {}",
-        ritornel_store::REACHED_TA
-    ))?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            RecordingKey::from_raw(row.get::<_, i64>(2)?),
-            Appearance {
-                appearance: TrackKey::from_raw(row.get(0)?),
-                recording: RecordingKey::from_raw(row.get(1)?),
-                title: row.get(3)?,
-                artist: row.get(4)?,
-                album: row.get(5)?,
-            },
-        ))
-    })?;
-    for row in rows {
-        let (canonical, appearance) = row?;
-        if let Some(recording) = recordings.get_mut(&canonical) {
-            recording.appearances.push(appearance);
+test_helper! {
+    /// The recordings of `catalog`.
+    fn catalog_recordings(connection: &Connection) -> Result<Vec<Recording>, Error> {
+        let mut recordings: BTreeMap<RecordingKey, Recording> = BTreeMap::new();
+        let mut statement = connection.prepare(
+            "SELECT r.id, r.display_title, ac.display_text FROM recording r
+             LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
+             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(Recording {
+                recording: RecordingKey::from_raw(row.get(0)?),
+                title: row.get(1)?,
+                artist: row.get(2)?,
+                appearances: Vec::new(),
+            })
+        })?;
+        for recording in rows {
+            let recording = recording?;
+            recordings.insert(recording.recording, recording);
         }
+        // Only what a file reaches: a song or a record whose files were all
+        // retagged onto another keeps its rows, and a play is not bound to it.
+        let mut statement = connection.prepare(&format!(
+            "SELECT ta.id, ta.recording_id, coalesce(sr.successor_id, ta.recording_id),
+                    ta.display_title, ac.display_text, rel.display_title
+             FROM track ta
+             LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+             LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
+             LEFT JOIN release rel ON rel.id = ta.release_id
+             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND {}",
+            ritornel_store::REACHED_TA
+        ))?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                RecordingKey::from_raw(row.get::<_, i64>(2)?),
+                Appearance {
+                    appearance: TrackKey::from_raw(row.get(0)?),
+                    recording: RecordingKey::from_raw(row.get(1)?),
+                    title: row.get(3)?,
+                    artist: row.get(4)?,
+                    album: row.get(5)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (canonical, appearance) = row?;
+            if let Some(recording) = recordings.get_mut(&canonical) {
+                recording.appearances.push(appearance);
+            }
+        }
+        Ok(recordings
+            .into_values()
+            .filter(|recording| !recording.appearances.is_empty())
+            .collect())
     }
-    Ok(recordings
-        .into_values()
-        .filter(|recording| !recording.appearances.is_empty())
-        .collect())
 }
 
 /// Where the catalog matcher would place a subject.
@@ -631,10 +635,12 @@ fn relisted(
     Ok(found)
 }
 
-/// What an import set aside as a duplicate says, in its correction.
-pub(crate) const DUPLICATE_NOTE: &str = "set aside by a full sync: the source lists as many \
-     scrobbles in this second as its first read stored, with fewer of this one, as a read \
-     whose pages shifted leaves";
+test_helper! {
+    /// What an import set aside as a duplicate says, in its correction.
+    const DUPLICATE_NOTE: &str = "set aside by a full sync: the source lists as many \
+         scrobbles in this second as its first read stored, with fewer of this one, as a read \
+         whose pages shifted leaves";
+}
 
 /// What a revocation of such a correction says, when the source lists the
 /// import again.
@@ -1450,15 +1456,17 @@ impl crate::History<'_> {
     }
 }
 
-/// Each love item of the endpoint `?1` with its newest love row: the
-/// account's answer for it.
-pub(crate) const LOVED_NOW: &str =
-    "SELECT si.id, si.provider_key, lr.cleared FROM listener_rating lr
-     JOIN source_item si ON si.id = lr.source_item_id
-     WHERE lr.endpoint_id = ?1 AND lr.kind = 'love'
-       AND lr.id = (SELECT max(x.id) FROM listener_rating x
-                    WHERE x.source_item_id = lr.source_item_id AND x.endpoint_id = ?1
-                      AND x.kind = 'love')";
+test_helper! {
+    /// Each love item of the endpoint `?1` with its newest love row: the
+    /// account's answer for it.
+    const LOVED_NOW: &str =
+        "SELECT si.id, si.provider_key, lr.cleared FROM listener_rating lr
+         JOIN source_item si ON si.id = lr.source_item_id
+         WHERE lr.endpoint_id = ?1 AND lr.kind = 'love'
+           AND lr.id = (SELECT max(x.id) FROM listener_rating x
+                        WHERE x.source_item_id = lr.source_item_id AND x.endpoint_id = ?1
+                          AND x.kind = 'love')";
+}
 
 /// Loves to record, by artist and title, with when each was loved.
 type NewLoves = Vec<((String, String), i64)>;
@@ -1857,7 +1865,6 @@ fn track_detail(connection: &Connection, appearance: Id) -> Result<Option<TrackD
 }
 
 #[cfg(feature = "test-helpers")]
-#[doc(hidden)]
 pub fn match_account_in_write(write: &Write<'_>, account: Id) -> Result<usize, Error> {
     let connection = write.connection();
     let rows = rows_of(connection, account)?;
@@ -1870,7 +1877,6 @@ pub fn match_account_in_write(write: &Write<'_>, account: Id) -> Result<usize, E
 }
 
 #[cfg(feature = "test-helpers")]
-#[doc(hidden)]
 pub fn match_subjects_in_write(
     write: &Write<'_>,
     items: &[(i64, String, Option<String>, String)],

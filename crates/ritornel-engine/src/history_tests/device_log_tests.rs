@@ -243,12 +243,16 @@ impl Rig {
 
     /// A rebuild finds nothing to change.
     fn stands(&self) {
-        let before = self.library.history().derived_history().unwrap();
+        let before =
+            ritornel_history::test_helpers::derived_history(&self.library.history()).unwrap();
         self.library
             .history()
             .rebuild_history(request(), false, |_| String::new())
             .unwrap();
-        assert_eq!(self.library.history().derived_history().unwrap(), before);
+        assert_eq!(
+            ritornel_history::test_helpers::derived_history(&self.library.history()).unwrap(),
+            before
+        );
     }
 
     /// The service lists a scrobble of `title` at `at_ms`.

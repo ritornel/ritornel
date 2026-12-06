@@ -15,6 +15,20 @@
 
 use std::ops::Deref;
 
+// Rust visibility cannot be selected with cfg_attr. Keep one definition for
+// helpers used by both history and cross-crate tests.
+macro_rules! test_helper {
+    ($(#[$attr:meta])* $kind:ident $($rest:tt)*) => {
+        #[cfg(feature = "test-helpers")]
+        $(#[$attr])*
+        pub $kind $($rest)*
+
+        #[cfg(not(feature = "test-helpers"))]
+        $(#[$attr])*
+        pub(crate) $kind $($rest)*
+    };
+}
+
 mod delivery_store;
 #[cfg(feature = "portable-sync")]
 mod device_counter;
@@ -92,43 +106,15 @@ pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
 /// Internal test hooks used by cross-crate tests.
 #[cfg(feature = "test-helpers")]
 pub mod test_helpers {
-    pub const ALREADY_SCROBBLED: &str = crate::delivery_store::ALREADY_SCROBBLED;
-    pub const DUPLICATE_NOTE: &str = crate::import_store::DUPLICATE_NOTE;
-    pub const HELD_SETTING: &str = crate::delivery_store::HELD_SETTING;
-    pub const LOVED_NOW: &str = crate::import_store::LOVED_NOW;
-    pub const SEND_AGAIN: &str = crate::delivery_store::SEND_AGAIN;
-    pub use crate::import_store::{match_account_in_write, match_subjects_in_write};
-
-    pub fn catalog_recordings(
-        connection: &rusqlite::Connection,
-    ) -> Result<Vec<ritornel_domain::scrobble::Recording>, crate::Error> {
-        crate::import_store::catalog_recordings(connection)
-    }
-
-    pub fn exclude(
-        write: &ritornel_store::Write<'_>,
-        targets: &[i64],
-        note: &str,
-        reason: Option<&str>,
-        rule: ritornel_domain::history::PlayRule,
-    ) -> Result<(), crate::Error> {
-        crate::history_store::exclude(write, targets, note, reason, rule)
-    }
-
-    pub fn provider_key(artist: &str, album: Option<&str>, title: &str) -> String {
-        crate::import_store::provider_key(artist, album, title)
-    }
-
-    pub fn rebind(write: &ritornel_store::Write<'_>) -> Result<(), crate::Error> {
-        crate::history_store::rebind(write)
-    }
-
-    pub fn rederive_delivery(
-        write: &ritornel_store::Write<'_>,
-        delivery: i64,
-    ) -> Result<(), crate::Error> {
-        crate::history_store::rederive_delivery(write, delivery)
-    }
+    pub use crate::delivery_store::{ALREADY_SCROBBLED, HELD_SETTING, SEND_AGAIN};
+    pub use crate::history_store::{
+        derived_history, exclude, ingest_listen_by, ingest_listen_unread, rebind,
+        rebuild_history_between, rebuild_history_by, rederive_delivery,
+    };
+    pub use crate::import_store::{
+        DUPLICATE_NOTE, LOVED_NOW, catalog_recordings, match_account_in_write,
+        match_subjects_in_write, provider_key,
+    };
 }
 
 pub(crate) use ritornel_store::{
