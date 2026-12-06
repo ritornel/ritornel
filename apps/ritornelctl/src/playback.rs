@@ -9,19 +9,20 @@ use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    PlaybackGet, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
-    PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod, SourcesItems,
+    PlaybackGet, PlaybackMove, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek,
+    PlaybackSet, PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod,
+    SourcesItems,
 };
 use ritornel_client::contract::{
     Event, Id, OutputInfo, OutputMode, OutputProblem, OutputProblemReason, PlayContext, PlaySource,
-    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSeekParams,
-    PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, PlayerInfo, QueueWindow,
-    QueueWindowParams, ReleaseId, Repeat, SkipDirection, SourcesItemsParams, Topic, TrackId,
-    TrackSummary,
+    PlaybackCommandParams, PlaybackGetParams, PlaybackMoveParams, PlaybackPlayParams,
+    PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus,
+    PlayerInfo, QueueWindow, QueueWindowParams, ReleaseId, Repeat, SkipDirection,
+    SourcesItemsParams, Topic, TrackId, TrackSummary,
 };
 use ritornel_client::local;
 
-use crate::cli::{Error, PlayArgs, SeekArgs, ServerArgs, VolumeArgs};
+use crate::cli::{Error, MoveArgs, PlayArgs, SeekArgs, ServerArgs, VolumeArgs};
 use crate::server;
 
 /// A time as minutes and seconds.
@@ -559,6 +560,64 @@ pub(crate) fn now(
     server::print(args, out, &state, render)
 }
 
+pub(crate) fn move_playback(
+    args: &MoveArgs,
+    on: Option<&str>,
+    env: local::Env<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let state = ask_player(
+        &args.server,
+        on,
+        env,
+        Some(server::ANSWER_WAIT),
+        async |client, player| run_move(client, player, &args.to).await,
+    )??;
+    server::print(&args.server, out, &state, render)
+}
+
+async fn run_move(
+    client: &Client,
+    from: Option<Id>,
+    to_target: &str,
+) -> Result<Result<PlaybackState, Error>, ritornel_client::Error> {
+    let list = client
+        .call::<PlayersListCall>(&ritornel_client::contract::NoParams {})
+        .await?;
+    let to = match named(&list.players, to_target) {
+        Ok(id) => id,
+        Err(why) => return Ok(Err(Error::Target(why))),
+    };
+    let from = match from {
+        Some(id) => id,
+        None => match list.players.iter().find(|player| player.is_local) {
+            Some(player) => player.player_id.into(),
+            None => return Ok(Err(Error::Nothing("this server has no player"))),
+        },
+    };
+    if from == to {
+        return Ok(Err(Error::Nothing("choose two different players")));
+    }
+    let now = state(client, Some(from)).await?;
+    let Some(entry_id) = (now.status != PlaybackStatus::Stopped)
+        .then_some(now.entry_id)
+        .flatten()
+    else {
+        return Ok(Err(Error::Nothing(
+            "nothing is playing on the source player",
+        )));
+    };
+    client
+        .call::<PlaybackMove>(&PlaybackMoveParams {
+            command_id: (key()?).into(),
+            from: from.into(),
+            to: to.into(),
+            entry_id,
+        })
+        .await?;
+    Ok(Ok(state(client, Some(to)).await?))
+}
+
 pub(crate) fn queue(
     args: &ServerArgs,
     on: Option<&str>,
@@ -790,23 +849,30 @@ mod tests {
         );
     }
 
+    fn player_info(
+        byte: u8,
+        name: &str,
+        kind: &str,
+        is_local: bool,
+        reachable: bool,
+    ) -> PlayerInfo {
+        let id = Id::from_bytes([byte; 16]);
+        serde_json::from_value(serde_json::json!({
+            "playerId": PlayerId::from(id), "name": name, "kind": kind,
+            "serverId": ServerId::from(id), "isLocal": is_local,
+            "reachable": reachable, "sinceMs": 0,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn a_name_is_the_one_reachable_player_s_that_has_it_external_or_not() {
-        let player = |byte: u8, name: &str, kind: &str, reachable: bool| -> PlayerInfo {
-            let id = Id::from_bytes([byte; 16]);
-            serde_json::from_value(serde_json::json!({
-                "playerId": PlayerId::from(id), "name": name, "kind": kind,
-                "serverId": ServerId::from(id), "isLocal": false,
-                "reachable": reachable, "sinceMs": 0,
-            }))
-            .unwrap()
-        };
         let players = [
-            player(1, "Desk", "server", true),
-            player(2, "Living Room", "external", true),
-            player(3, "Porch", "external", false),
-            player(4, "Shelf", "server", true),
-            player(5, "Shelf", "external", true),
+            player_info(1, "Desk", "server", false, true),
+            player_info(2, "Living Room", "external", false, true),
+            player_info(3, "Porch", "external", false, false),
+            player_info(4, "Shelf", "server", false, true),
+            player_info(5, "Shelf", "external", false, true),
         ];
         assert_eq!(named(&players, "Living Room"), Ok(Id::from_bytes([2; 16])));
         assert_eq!(named(&players, "living room"), Ok(Id::from_bytes([2; 16])));
@@ -841,15 +907,7 @@ mod tests {
 
     #[test]
     fn named_player_breaks_case_insensitive_tie_with_exact_case() {
-        let player = |byte: u8, name: &str| -> PlayerInfo {
-            let id = Id::from_bytes([byte; 16]);
-            serde_json::from_value(serde_json::json!({
-                "playerId": PlayerId::from(id), "name": name, "kind": "server",
-                "serverId": ServerId::from(id), "isLocal": false,
-                "reachable": true, "sinceMs": 0,
-            }))
-            .unwrap()
-        };
+        let player = |byte, name| player_info(byte, name, "server", false, true);
         let players = [player(1, "Desk"), player(2, "desk")];
         assert_eq!(named(&players, "Desk"), Ok(Id::from_bytes([1; 16])));
         assert_eq!(named(&players, "desk"), Ok(Id::from_bytes([2; 16])));
@@ -891,5 +949,233 @@ mod tests {
         let last = u64::MAX / 1000;
         assert_eq!(position(&last.to_string()), Some(last * 1000));
         assert_eq!(clock(272_500), "4:32");
+    }
+
+    mod move_ {
+        use super::*;
+        use ritornel_client::contract::CommandId;
+        use serde_json::{Value, json};
+        use tokio::sync::mpsc;
+
+        const TEST_WAIT: Duration = Duration::from_secs(60);
+
+        fn state_value(status: &str, entry_id: Option<QueueEntryId>) -> Value {
+            json!({
+                "revision": 3,
+                "status": status,
+                "entryId": entry_id,
+                "positionMs": 1_000,
+                "volume": 1.0,
+                "muted": false,
+                "shuffle": false,
+                "repeat": "off",
+                "output": {
+                    "name": "Living Room",
+                    "mode": "direct",
+                    "sampleRateHz": 48_000,
+                    "channels": 2,
+                },
+                "queueRevision": 1,
+                "queueLength": if entry_id.is_some() { 1 } else { 0 },
+            })
+        }
+
+        async fn scripted_move(
+            from: Option<Id>,
+            to: &str,
+            answers: Vec<(&'static str, Value)>,
+        ) -> (
+            Result<Result<PlaybackState, Error>, ritornel_client::Error>,
+            Vec<Value>,
+        ) {
+            let (outgoing, mut requests) = mpsc::channel::<String>(4);
+            let (replies, incoming) = mpsc::channel(4);
+            let client = Client::over_memory(outgoing, incoming);
+            let serve = async move {
+                let mut seen = Vec::with_capacity(answers.len());
+                for (method, result) in answers {
+                    let call: Value =
+                        serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+                    assert_eq!(call["method"], method);
+                    replies
+                        .send(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": call["id"],
+                                "result": result,
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .unwrap();
+                    seen.push(call);
+                }
+                (seen, requests)
+            };
+            let (result, (seen, mut requests)) = tokio::time::timeout(TEST_WAIT, async {
+                tokio::join!(run_move(&client, from, to), serve)
+            })
+            .await
+            .expect("in-memory move did not finish");
+            drop(client);
+            assert!(requests.recv().await.is_none());
+            (result, seen)
+        }
+
+        #[tokio::test]
+        async fn moves_local_player_when_source_omitted() {
+            let desk = player_info(1, "Desk", "server", true, true);
+            let living = player_info(2, "Living Room", "external", false, true);
+            let (desk_id, living_id) = (desk.player_id, living.player_id);
+            let entry = QueueEntryId::from(Id::from_bytes([9; 16]));
+            let command_id = CommandId::from(Id::from_bytes([10; 16]));
+            let target_state = state_value("playing", Some(entry));
+
+            let (result, seen) = scripted_move(
+                None,
+                &living_id.to_string(),
+                vec![
+                    ("players.list", json!({ "players": [desk, living] })),
+                    ("playback.get", state_value("playing", Some(entry))),
+                    (
+                        "playback.move",
+                        json!({ "commandId": command_id, "status": "done" }),
+                    ),
+                    ("playback.get", target_state.clone()),
+                ],
+            )
+            .await;
+
+            assert_eq!(seen[1]["params"], json!({ "playerId": desk_id }));
+            assert_eq!(seen[2]["params"]["from"], json!(desk_id));
+            assert_eq!(seen[2]["params"]["to"], json!(living_id));
+            assert_eq!(seen[2]["params"]["entryId"], json!(entry));
+            assert!(
+                seen[2]["params"]["commandId"]
+                    .as_str()
+                    .and_then(|s| s.parse::<CommandId>().ok())
+                    .is_some()
+            );
+            assert_eq!(seen[3]["params"], json!({ "playerId": living_id }));
+
+            let moved = result.unwrap().unwrap();
+            let expected: PlaybackState = serde_json::from_value(target_state).unwrap();
+            assert_eq!(moved, expected);
+        }
+
+        #[tokio::test]
+        async fn moves_explicit_source_player() {
+            let desk = player_info(1, "Desk", "server", true, true);
+            let porch = player_info(2, "Porch", "external", false, true);
+            let (porch_id, desk_id) = (porch.player_id, desk.player_id);
+            let entry = QueueEntryId::from(Id::from_bytes([8; 16]));
+            let command_id = CommandId::from(Id::from_bytes([11; 16]));
+
+            let (result, seen) = scripted_move(
+                Some(porch_id.into()),
+                "desk",
+                vec![
+                    ("players.list", json!({ "players": [desk, porch] })),
+                    ("playback.get", state_value("paused", Some(entry))),
+                    (
+                        "playback.move",
+                        json!({ "commandId": command_id, "status": "done" }),
+                    ),
+                    ("playback.get", state_value("paused", Some(entry))),
+                ],
+            )
+            .await;
+
+            assert_eq!(seen[1]["params"], json!({ "playerId": porch_id }));
+            assert_eq!(seen[2]["params"]["from"], json!(porch_id));
+            assert_eq!(seen[2]["params"]["to"], json!(desk_id));
+            assert_eq!(seen[3]["params"], json!({ "playerId": desk_id }));
+            assert_eq!(result.unwrap().unwrap().status, PlaybackStatus::Paused);
+        }
+
+        #[tokio::test]
+        async fn rejects_identical_players() {
+            let desk = player_info(1, "Desk", "server", true, true);
+            let (res, _) = scripted_move(
+                None,
+                "desk",
+                vec![("players.list", json!({ "players": [desk] }))],
+            )
+            .await;
+            assert_eq!(
+                res.unwrap().unwrap_err().to_string(),
+                "choose two different players"
+            );
+        }
+
+        #[tokio::test]
+        async fn rejects_missing_local_player() {
+            let living = player_info(2, "Living Room", "external", false, true);
+            let (res, _) = scripted_move(
+                None,
+                "Living Room",
+                vec![("players.list", json!({ "players": [living] }))],
+            )
+            .await;
+            assert_eq!(
+                res.unwrap().unwrap_err().to_string(),
+                "this server has no player"
+            );
+        }
+
+        #[tokio::test]
+        async fn rejects_unavailable_target_player() {
+            let desk = player_info(1, "Desk", "server", true, true);
+            let porch = player_info(2, "Porch", "external", false, false);
+            let (res, _) = scripted_move(
+                None,
+                "Porch",
+                vec![("players.list", json!({ "players": [desk, porch] }))],
+            )
+            .await;
+            assert_eq!(
+                res.unwrap().unwrap_err().to_string(),
+                "target player: the named player is away"
+            );
+        }
+
+        #[tokio::test]
+        async fn rejects_stopped_source_player() {
+            let desk = player_info(1, "Desk", "server", true, true);
+            let living = player_info(2, "Living Room", "external", false, true);
+            let entry = QueueEntryId::from(Id::from_bytes([9; 16]));
+            let (res, _) = scripted_move(
+                None,
+                "Living Room",
+                vec![
+                    ("players.list", json!({ "players": [desk, living] })),
+                    ("playback.get", state_value("stopped", Some(entry))),
+                ],
+            )
+            .await;
+            assert_eq!(
+                res.unwrap().unwrap_err().to_string(),
+                "nothing is playing on the source player"
+            );
+        }
+
+        #[tokio::test]
+        async fn rejects_empty_source_queue() {
+            let desk = player_info(1, "Desk", "server", true, true);
+            let living = player_info(2, "Living Room", "external", false, true);
+            let (res, _) = scripted_move(
+                None,
+                "Living Room",
+                vec![
+                    ("players.list", json!({ "players": [desk, living] })),
+                    ("playback.get", state_value("paused", None)),
+                ],
+            )
+            .await;
+            assert_eq!(
+                res.unwrap().unwrap_err().to_string(),
+                "nothing is playing on the source player"
+            );
+        }
     }
 }

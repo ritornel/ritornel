@@ -65,6 +65,8 @@ pub(crate) enum Error {
     SyncInPart,
     /// There was nothing to do it to.
     Nothing(&'static str),
+    /// The target player could not be used.
+    Target(&'static str),
     /// The file a link is in could not be read.
     LinkFile(std::io::Error),
     /// The server was asked to stop and had not when the wait ended.
@@ -103,6 +105,7 @@ impl fmt::Display for Error {
             Self::RulesFile(error) => write!(f, "cannot read the rules: {error}"),
             Self::SyncInPart => f.write_str("some of it was not done"),
             Self::Nothing(what) => f.write_str(what),
+            Self::Target(why) => write!(f, "target player: {why}"),
             Self::LinkFile(error) => write!(f, "cannot read the link: {error}"),
             Self::StillStopping => f.write_str("the server was asked to stop and has not yet"),
         }
@@ -212,6 +215,9 @@ enum Command {
     /// Show the queue and its current entry.
     #[command(arg = on_arg(PLAYER_TARGET))]
     Queue(ServerArgs),
+    /// Move what is playing, and its queue, to another player.
+    #[command(arg = on_arg(PLAYER_TARGET))]
+    Move(MoveArgs),
     /// List available players.
     Players(ServerArgs),
     /// Manage portable players and synced folders.
@@ -521,6 +527,15 @@ pub(crate) struct VolumeArgs {
     /// 0 to 100, `mute` or `unmute`. With none, the volume is shown.
     #[arg(value_name = "level")]
     pub(crate) level: Option<String>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct MoveArgs {
+    /// Target player, by name or ID.
+    #[arg(value_name = "to")]
+    pub(crate) to: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
@@ -963,6 +978,7 @@ fn try_run(
         Command::Volume(args) => playback::volume(&args, on, env, out),
         Command::Now(args) => playback::now(&args, on, env, out),
         Command::Queue(args) => playback::queue(&args, on, env, out),
+        Command::Move(args) => playback::move_playback(&args, on, env, out),
         Command::Inspect(command) => inspect::inspect(&command, on, env, out),
         Command::Logs(args) => logs::logs(&args, on, env, out),
         _ if on.is_some() => Err(Error::Usage(ON_NEEDS_TARGET)),
@@ -1603,6 +1619,7 @@ mod tests {
                     | "volume"
                     | "now"
                     | "queue"
+                    | "move"
                     | "inspect"
                     | "inspect runtime"
                     | "logs"
@@ -1845,6 +1862,60 @@ mod tests {
             let (code, _, err) = program(line);
             assert_eq!(code, EXIT_USAGE, "{line:?}");
             assert_eq!(err, format!("ritornelctl: {expected}\n"), "{line:?}");
+        }
+    }
+
+    mod move_ {
+        use super::*;
+
+        #[test]
+        fn parses_target() {
+            let parsed = parse(args(&[
+                "move",
+                "Living Room",
+                "--json",
+                "--data-dir",
+                "/srv/ritornel",
+            ]))
+            .unwrap();
+            assert_eq!(parsed.on, None);
+            assert_eq!(
+                parsed.command,
+                Command::Move(MoveArgs {
+                    to: "Living Room".to_owned(),
+                    server: ServerArgs {
+                        data_dir: Some(PathBuf::from("/srv/ritornel")),
+                        json: true,
+                    },
+                })
+            );
+        }
+
+        #[test]
+        fn parses_on_source() {
+            for line in [
+                &["--on", "Desk", "move", "Living Room"][..],
+                &["move", "Living Room", "--on", "Desk"],
+            ] {
+                let parsed = parse(args(line)).unwrap();
+                assert_eq!(parsed.on.as_deref(), Some("Desk"), "{line:?}");
+                assert_eq!(
+                    parsed.command,
+                    Command::Move(MoveArgs {
+                        to: "Living Room".to_owned(),
+                        server: ServerArgs::default(),
+                    }),
+                    "{line:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_wrong_arity() {
+            for line in [&["move"][..], &["move", "Desk", "Living Room"]] {
+                let (code, out, _) = program(line);
+                assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{line:?}");
+            }
         }
     }
 }
