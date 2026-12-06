@@ -2224,3 +2224,235 @@ fn dual_same_ms_retag_preserves_pruned_and_journal_lineage() {
         vec![(1, None), (2, None), (3, Some(1)), (4, Some(2))]
     );
 }
+
+#[test]
+fn prunes_orphan_artists_and_sole_credits_across_schemas() {
+    for schema in [14, 16] {
+        let dir = folder();
+        let source = dir.path().join("v01.db");
+        v01_library(&source, schema);
+        let db = Connection::open(&source).unwrap();
+        let (orphan_bare, orphan_credited) = if schema < 15 {
+            db.execute_batch(
+                "INSERT INTO artist (id, public_id, redirect_to_id, canonical_id, display_name, rev)
+                 VALUES
+                   (101, X'aa000000000040008000000000000101', NULL, 101, 'Silent Drift', 2),
+                   (102, X'aa000000000040008000000000000102', NULL, 102, 'Paper Anchor', 2);
+                 INSERT INTO artist_credit (id, display_text, rev) VALUES (102, 'Paper Anchor', 2);
+                 INSERT INTO artist_credit_name (id, artist_credit_id, position, artist_id, credited_name, rev)
+                 VALUES (102, 102, 0, 102, 'Paper Anchor', 2);",
+            )
+            .unwrap();
+            (101 * 8 + 1, 102 * 8 + 1)
+        } else {
+            let (e1, e2) = (101 * 8 + 1, 102 * 8 + 1);
+            db.execute_batch(&format!(
+                "INSERT INTO entity (id, kind, public_uuid, rev) VALUES
+                   ({e1}, 'artist', X'aa000000000040008000000000000101', 2),
+                   ({e2}, 'artist', X'aa000000000040008000000000000102', 2);
+                 INSERT INTO artist (id, public_id, display_name, rev) VALUES
+                   ({e1}, X'aa000000000040008000000000000101', 'Silent Drift', 2),
+                   ({e2}, X'aa000000000040008000000000000102', 'Paper Anchor', 2);
+                 INSERT INTO artist_credit (id, display_text, rev) VALUES (102, 'Paper Anchor', 2);
+                 INSERT INTO artist_credit_name (id, artist_credit_id, position, artist_id, credited_name, rev)
+                 VALUES (102, 102, 0, {e2}, 'Paper Anchor', 2);"
+            ))
+            .unwrap();
+            (e1, e2)
+        };
+        drop(db);
+        let destination = dir.path().join("library.db");
+        let copied = import(&source, &destination).unwrap();
+        assert_eq!(copied.pruned_artists, 2, "schema {schema}");
+        assert_eq!(copied.pruned_artist_credits, 1, "schema {schema}");
+        let printed = copied.to_string();
+        assert!(printed.contains("pruned orphan artists"), "{printed}");
+        assert!(
+            printed.contains("pruned orphan artist credits"),
+            "{printed}"
+        );
+
+        let out = Connection::open(&destination).unwrap();
+        assert_eq!(
+            one::<i64>(
+                &out,
+                &format!(
+                    "SELECT count(*) FROM entity WHERE id IN ({orphan_bare}, {orphan_credited})"
+                )
+            ),
+            0
+        );
+        assert_eq!(
+            one::<i64>(
+                &out,
+                &format!(
+                    "SELECT count(*) FROM artist WHERE id IN ({orphan_bare}, {orphan_credited})"
+                )
+            ),
+            0
+        );
+        assert_eq!(
+            one::<i64>(&out, "SELECT count(*) FROM artist_credit WHERE id = 102"),
+            0
+        );
+        assert_eq!(
+            one::<i64>(
+                &out,
+                "SELECT count(*) FROM artist_credit_name WHERE artist_credit_id = 102"
+            ),
+            0
+        );
+        assert_eq!(
+            one::<i64>(&out, "SELECT count(*) FROM pragma_foreign_key_check"),
+            0
+        );
+    }
+}
+
+#[test]
+fn preserves_artists_for_every_reference_kind() {
+    // Pre-0015 keep conditions (schema 14).
+    let dir14 = folder();
+    let src14 = dir14.path().join("v01-14.db");
+    v01_library(&src14, 14);
+    Connection::open(&src14)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO picture (id, public_id, content_hash, mime_type, size_bytes, rev)
+             VALUES (50, X'cc000000000040008000000000000050', X'5050', 'image/png', 10, 2);
+             INSERT INTO picture_folder (id, public_id, server_id, name, created_at_ms, rev)
+             VALUES (50, X'dd000000000040008000000000000050', 1, 'portraits', 100, 2);
+             INSERT INTO artist (id, public_id, redirect_to_id, canonical_id, display_name, rev) VALUES
+               (101, X'aa000000000040008000000000000101', NULL, 101, 'Keep Picture', 2),
+               (102, X'aa000000000040008000000000000102', NULL, 102, 'Keep Key', 2),
+               (103, X'aa000000000040008000000000000103', NULL, 103, 'Keep Heard Direct', 2),
+               (104, X'aa000000000040008000000000000104', NULL, 104, 'Keep Heard Lib', 2),
+               (105, X'aa000000000040008000000000000105', NULL, 105, 'Keep Multi A', 2),
+               (106, X'aa000000000040008000000000000106', NULL, 106, 'Keep Multi B', 2),
+               (107, X'aa000000000040008000000000000107', NULL, 107, 'Keep Rec Credit', 2),
+               (108, X'aa000000000040008000000000000108', NULL, 108, 'Keep Rel Credit', 2),
+               (109, X'aa000000000040008000000000000109', NULL, 109, 'Keep Track Credit', 2),
+               (110, X'aa000000000040008000000000000110', 111, 111, 'Keep Redirect From', 2),
+               (111, X'aa000000000040008000000000000111', NULL, 111, 'Keep Redirect To', 2),
+               (112, X'aa000000000040008000000000000112', NULL, 112, 'Keep Active Edit', 2),
+               (113, X'aa000000000040008000000000000113', NULL, 113, 'Keep Withdrawn Edit', 2),
+               (114, X'aa000000000040008000000000000114', NULL, 114, 'Keep Listen Context', 2),
+               (115, X'aa000000000040008000000000000115', NULL, 115, 'Keep Sync Rule', 2);
+             INSERT INTO artist_credit (id, display_text, rev) VALUES
+               (101, 'Keep Picture', 2),
+               (105, 'Keep Multi A & Keep Multi B', 2),
+               (107, 'Keep Rec Credit', 2),
+               (108, 'Keep Rel Credit', 2),
+               (109, 'Keep Track Credit', 2);
+             INSERT INTO artist_credit_name (id, artist_credit_id, position, artist_id, credited_name, rev) VALUES
+               (101, 101, 0, 101, 'Keep Picture', 2),
+               (105, 105, 0, 105, 'Keep Multi A', 2),
+               (106, 105, 1, 106, 'Keep Multi B', 2),
+               (107, 107, 0, 107, 'Keep Rec Credit', 2),
+               (108, 108, 0, 108, 'Keep Rel Credit', 2),
+               (109, 109, 0, 109, 'Keep Track Credit', 2);
+             INSERT INTO artist_picture (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
+             VALUES (101, 'portrait', 50, 50, '101/portrait.png', 'name', 2);
+             INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, rev)
+             VALUES ('name', 'keep key', 102, 1, 2);
+             INSERT INTO heard_artist (id, artist_id, name_key, name, library_artist_id, rev) VALUES
+               (103, 103, NULL, NULL, NULL, 2),
+               (104, NULL, 'keep heard lib', 'Keep Heard Lib', 104, 2);
+             INSERT INTO recording (id, public_id, redirect_to_id, canonical_id, display_title, display_artist_credit_id, rev)
+             VALUES (50, X'ee000000000040008000000000000050', NULL, 50, 'Rec Ref', 107, 2);
+             INSERT INTO release (id, public_id, release_group_id, redirect_to_id, canonical_id, display_title, display_artist_credit_id, rev)
+             VALUES (50, X'ee000000000040008000000000000051', 1, NULL, 50, 'Rel Ref', 108, 2);
+             INSERT INTO track_appearance (id, public_id, recording_id, release_id, redirect_to_id, canonical_id, display_title, display_artist_credit_id, rev)
+             VALUES (50, X'ee000000000040008000000000000052', 50, 50, NULL, 50, 'Trk Ref', 109, 2);
+             INSERT INTO metadata_edit (id, entity_kind, entity_id, field, value, ordinal, actor_kind, edited_at_ms, withdrawn_at_ms, rev) VALUES
+               (50, 'artist', 112, 'display_name', 'Edited', 0, 'person', 100, NULL, 2),
+               (51, 'artist', 113, 'display_name', 'Withdrawn', 0, 'person', 100, 200, 2);
+             INSERT INTO history_observation
+               (id, endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
+                received_at_utc_ms, zone_basis, payload_json, rev)
+             VALUES (
+               950, 1, X'f0f0f0f0f0f0f0f0f0f0f0f0f0f0f050', 'listen', 1, 1, 1794776600000, 1794776601000, 'none',
+               '{\"v\":1,\"listener\":\"a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1\",\"appearance\":\"71717171-7171-7171-7171-717171717171\",\"asset\":\"81818181-8181-8181-8181-818181818181\",\"copyKind\":\"master\",\"sourceItem\":\"91919191-9191-9191-9191-919191919191\",\"sourceRevision\":1,\"seekCount\":0,\"pauseCount\":0,\"contextKind\":\"artist\",\"contextRef\":\"aa000000-0000-4000-8000-000000000114\",\"shuffle\":false,\"listenId\":\"f0f0f0f0-f0f0-f0f0-f0f0-f0f0f0f0f050\",\"playedOnServer\":\"01010101-0101-0101-0101-010101010101\",\"startedAtMs\":1794776500000,\"startedMonoMs\":1000000,\"boot\":\"babababa-baba-baba-baba-babababababa\",\"startReason\":\"user_pick\",\"startPositionMs\":0,\"trackDurationMs\":200000,\"msPlayed\":100000,\"heardRanges\":[[0,100000]],\"maxPositionMs\":100000,\"endPositionMs\":100000,\"endReason\":\"stopped\",\"endedAtMs\":1794776600000,\"endedMonoMs\":1100000}',
+               7
+             );
+             INSERT INTO observation_listen
+               (observation_id, played_on_server_id, source_revision_no, queued_appearance_id, audio_asset_id, copy_kind,
+                started_at_utc_ms, ended_at_utc_ms, started_mono_ms, ended_mono_ms, boot_id, start_reason,
+                start_position_ms, end_position_ms, max_position_ms, track_duration_ms, ms_played,
+                heard_ranges_json, heard_ranges_approximate, seek_count, pause_count, end_reason,
+                context_kind, context_ref, shuffle, rev)
+             VALUES (
+               950, 1, 1, 1, 1, 'master', 1794776500000, 1794776600000, 1000000, 1100000,
+               X'babababababababababababababababa', 'user_pick', 0, 100000, 100000, 200000, 100000,
+               '[[0,100000]]', 0, 0, 0, 'stopped', 'artist', X'aa000000000040008000000000000114', 0, 7
+             );
+             INSERT INTO sync_rule (id, public_id, target_id, role, position, query_json, unit, rev)
+             VALUES (50, X'bb000000000040008000000000000050', 1, 'always', 1,
+               '{\"list\":\"songs\",\"query\":{\"filter\":{\"version\":1,\"where\":{\"is\":\"by_artist\",\"artistId\":\"AA000000-0000-4000-8000-000000000115\"}}}}',
+               'tracks', 8);",
+        )
+        .unwrap();
+    let dst14 = dir14.path().join("library.db");
+    let copied14 = import(&src14, &dst14).unwrap();
+    assert_eq!(copied14.pruned_artists, 0);
+    assert_eq!(copied14.pruned_artist_credits, 0);
+    let out14 = Connection::open(&dst14).unwrap();
+    assert_eq!(
+        one::<i64>(&out14, "SELECT count(*) FROM artist WHERE id >= 809"),
+        15
+    );
+    assert_eq!(
+        one::<i64>(&out14, "SELECT count(*) FROM artist_credit WHERE id >= 101"),
+        5
+    );
+
+    // Post-0015 keep conditions (schema 16): entity_origin_memory, entity_emptied_memory,
+    // entity_successor, and active/withdrawn entity_merge in curation_decision.
+    let dir16 = folder();
+    let src16 = dir16.path().join("v01-16.db");
+    v01_library(&src16, 16);
+    Connection::open(&src16)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO entity (id, kind, public_uuid, rev) VALUES
+               (961, 'artist', X'aa000000000040008000000000000120', 2),
+               (969, 'artist', X'aa000000000040008000000000000121', 2),
+               (977, 'artist', X'aa000000000040008000000000000122', 2),
+               (985, 'artist', X'aa000000000040008000000000000123', 2),
+               (993, 'artist', X'aa000000000040008000000000000124', 2),
+               (1001, 'artist', X'aa000000000040008000000000000125', 2),
+               (1009, 'artist', X'aa000000000040008000000000000126', 2),
+               (1017, 'artist', X'aa000000000040008000000000000127', 2);
+             INSERT INTO artist (id, public_id, display_name, rev) VALUES
+               (961, X'aa000000000040008000000000000120', 'Keep Origin Mem', 2),
+               (969, X'aa000000000040008000000000000121', 'Keep Emptied Mem', 2),
+               (977, X'aa000000000040008000000000000122', 'Keep Succ From', 2),
+               (985, X'aa000000000040008000000000000123', 'Keep Succ To', 2),
+               (993, X'aa000000000040008000000000000124', 'Keep Active Merge From', 2),
+               (1001, X'aa000000000040008000000000000125', 'Keep Active Merge To', 2),
+               (1009, X'aa000000000040008000000000000126', 'Keep Withdrawn Merge From', 2),
+               (1017, X'aa000000000040008000000000000127', 'Keep Withdrawn Merge To', 2);
+             INSERT INTO entity_origin_memory (entity_id, source_item_id, rev) VALUES (961, 1, 2);
+             INSERT INTO entity_emptied_memory (entity_id, source_item_id, rev) VALUES (969, 1, 2);
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev) VALUES (977, 'artist', 985, 2);
+             INSERT INTO curation_decision
+               (id, public_uuid, kind, decision_origin, actor_kind, record, withdraws_id, decided_at_ms, rev)
+             VALUES
+               (900, X'dd000000000040008000000000000900', 'entity_merge', 'actor', 'person',
+                '{\"entityKind\":\"artist\",\"fromEntityId\":993,\"toEntityId\":1001}', NULL, 100, 2),
+               (901, X'dd000000000040008000000000000901', 'entity_merge', 'actor', 'person',
+                '{\"entityKind\":\"artist\",\"fromEntityId\":1009,\"toEntityId\":1017}', NULL, 100, 2),
+               (902, X'dd000000000040008000000000000902', 'withdraw', 'actor', 'person',
+                '{}', 901, 200, 2);",
+        )
+        .unwrap();
+    let dst16 = dir16.path().join("library.db");
+    let copied16 = import(&src16, &dst16).unwrap();
+    assert_eq!(copied16.pruned_artists, 0);
+    assert_eq!(copied16.pruned_artist_credits, 0);
+    let out16 = Connection::open(&dst16).unwrap();
+    assert_eq!(
+        one::<i64>(&out16, "SELECT count(*) FROM artist WHERE id >= 961"),
+        8
+    );
+}

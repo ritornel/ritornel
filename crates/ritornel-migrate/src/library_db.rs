@@ -63,6 +63,10 @@ pub const IN_PLACE: [Migration; 16] = shipped! {
 pub struct Copied {
     /// Each table, by name, and how many rows went into it.
     pub tables: Vec<(String, i64)>,
+    /// Unreferenced orphan artists skipped during import.
+    pub pruned_artists: i64,
+    /// Single-artist credits skipped alongside pruned orphan artists.
+    pub pruned_artist_credits: i64,
 }
 
 impl fmt::Display for Copied {
@@ -71,6 +75,16 @@ impl fmt::Display for Copied {
         for (table, rows) in &self.tables {
             writeln!(f, "{table:<34} {rows:>9}")?;
         }
+        writeln!(
+            f,
+            "{:<34} {:>9}",
+            "pruned orphan artists", self.pruned_artists
+        )?;
+        writeln!(
+            f,
+            "{:<34} {:>9}",
+            "pruned orphan artist credits", self.pruned_artist_credits
+        )?;
         Ok(())
     }
 }
@@ -382,10 +396,14 @@ fn commit(
     connection.pragma_update(None, "foreign_keys", false)?;
     let transaction = connection.transaction()?;
     ritornel_store::cold::register(&transaction)?;
-    let tables = copy(&transaction)?;
+    let (tables, pruned_artists, pruned_artist_credits) = copy(&transaction)?;
     also(&transaction)?;
     linked(&transaction, "")?;
-    let mut copied = Copied::default();
+    let mut copied = Copied {
+        tables: Vec::new(),
+        pruned_artists,
+        pruned_artist_credits,
+    };
     for table in tables {
         let rows = transaction.query_row(
             &format!("SELECT count(*) FROM main.\"{table}\""),
@@ -531,7 +549,7 @@ fn bare(sql: &str) -> String {
 /// ([`library_history`]). The new tables' triggers are set aside while it
 /// does, as they were not there when many of the rows were first written, and
 /// the tables FTS5 keeps for the search index are copied as they are.
-fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
+fn copy(transaction: &Transaction<'_>) -> Result<(Vec<String>, i64, i64), Error> {
     let triggers: Vec<(String, String)> = transaction
         .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY rowid")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -563,6 +581,7 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
         return Err(refused("a command receipt disagrees with its revision"));
     }
     copy_sources(transaction)?;
+    let (pruned_artists, pruned_artist_credits) = prune_orphan_artists(transaction)?;
     let mut copied = Vec::new();
     let mut play_event = None;
     for (table, kind, without_rowid) in tables {
@@ -600,7 +619,19 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
                  FROM v01.lookup_response",
             )?,
             "play_event" => play_event = Some((kind, without_rowid)),
-            _ => copy_unchanged_with(transaction, &table, &kind, without_rowid, &[])?,
+            _ => {
+                let filter = match table.as_str() {
+                    "entity" | "artist" => " WHERE id NOT IN (SELECT id FROM temp._prune_artist)",
+                    "artist_credit" => {
+                        " WHERE id NOT IN (SELECT id FROM temp._prune_artist_credit)"
+                    }
+                    "artist_credit_name" => {
+                        " WHERE artist_credit_id NOT IN (SELECT id FROM temp._prune_artist_credit)"
+                    }
+                    _ => "",
+                };
+                copy_unchanged_with(transaction, &table, &kind, without_rowid, &[], filter)?;
+            }
         }
         copied.push(table);
     }
@@ -663,12 +694,55 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
                            AND peo.role = 'primary'
                            AND o.kind IN ('listen', 'device_log', 'device_counter'))",
             )],
+            "",
         )?;
     }
+    transaction
+        .execute_batch("DROP TABLE temp._prune_artist; DROP TABLE temp._prune_artist_credit;")?;
     for (_, sql) in &triggers {
         transaction.execute_batch(sql)?;
     }
-    Ok(copied)
+    Ok((copied, pruned_artists, pruned_artist_credits))
+}
+
+fn prune_orphan_artists(tx: &Transaction<'_>) -> Result<(i64, i64), Error> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE _prune_artist (id INTEGER PRIMARY KEY);
+         INSERT INTO temp._prune_artist (id) SELECT a.id FROM v01.artist a
+         WHERE NOT EXISTS (SELECT 1 FROM v01.artist_picture p WHERE p.artist_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM v01.artist_key k WHERE k.artist_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM v01.heard_artist h WHERE h.artist_id = a.id OR h.library_artist_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM v01.artist_credit_name n JOIN v01.artist_credit_name n2 ON n2.artist_credit_id = n.artist_credit_id WHERE n.artist_id = a.id AND n2.artist_id <> a.id)
+           AND NOT EXISTS (SELECT 1 FROM v01.artist_credit_name n WHERE n.artist_id = a.id AND (EXISTS (SELECT 1 FROM v01.recording r WHERE r.display_artist_credit_id = n.artist_credit_id) OR EXISTS (SELECT 1 FROM v01.release rel WHERE rel.display_artist_credit_id = n.artist_credit_id) OR EXISTS (SELECT 1 FROM v01.track_appearance ta WHERE ta.display_artist_credit_id = n.artist_credit_id)))
+           AND NOT EXISTS (SELECT 1 FROM v01.entity_origin_memory m WHERE m.entity_id = a.id) AND NOT EXISTS (SELECT 1 FROM v01.entity_emptied_memory m WHERE m.entity_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM v01.entity_successor s WHERE s.entity_id = a.id OR s.successor_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM v01.observation_listen ol WHERE ol.context_kind = 'artist' AND ol.context_ref = a.public_id)
+           AND NOT EXISTS (SELECT 1 FROM v01.sync_rule sr WHERE instr(lower(sr.query_json), lower(substr(hex(a.public_id),1,8)||'-'||substr(hex(a.public_id),9,4)||'-'||substr(hex(a.public_id),13,4)||'-'||substr(hex(a.public_id),17,4)||'-'||substr(hex(a.public_id),21,12))) > 0 OR instr(lower(sr.query_json), lower(hex(a.public_id))) > 0);",
+    )?;
+    let mut rm = tx.prepare("DELETE FROM temp._prune_artist WHERE id = ?1")?;
+    let mut q = tx.prepare(
+        "SELECT record FROM v01.curation_decision WHERE kind IN ('metadata_edit', 'entity_merge')",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let rec: serde_json::Value =
+            serde_json::from_str(row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?)
+                .map_err(|e| refused(format!("invalid curation_decision record: {e}")))?;
+        if rec.get("entityKind").and_then(serde_json::Value::as_str) == Some("artist") {
+            for k in ["entityId", "fromEntityId", "toEntityId"] {
+                if let Some(id) = rec.get(k).and_then(serde_json::Value::as_i64) {
+                    rm.execute([id])?;
+                }
+            }
+        }
+    }
+    tx.execute_batch("CREATE TEMP TABLE _prune_artist_credit (id INTEGER PRIMARY KEY); INSERT INTO temp._prune_artist_credit (id) SELECT DISTINCT artist_credit_id FROM v01.artist_credit_name WHERE artist_id IN (SELECT id FROM temp._prune_artist);")?;
+    Ok((
+        tx.query_row("SELECT count(*) FROM temp._prune_artist", [], |r| r.get(0))?,
+        tx.query_row("SELECT count(*) FROM temp._prune_artist_credit", [], |r| {
+            r.get(0)
+        })?,
+    ))
 }
 
 /// Only MTP uploads awaiting a device-assigned key used a placeholder.
@@ -711,6 +785,7 @@ fn copy_unchanged_with(
     kind: &str,
     without_rowid: bool,
     extra: &[(&str, &str)],
+    filter: &str,
 ) -> Result<(), Error> {
     let old_table = match table {
         "device" => "sync_target",
@@ -773,7 +848,9 @@ fn copy_unchanged_with(
         tx.execute(&format!("DELETE FROM main.\"{table}\""), [])?;
     }
     tx.execute(
-        &format!("INSERT INTO main.\"{table}\" ({into}) SELECT {from} FROM v01.\"{old_table}\""),
+        &format!(
+            "INSERT INTO main.\"{table}\" ({into}) SELECT {from} FROM v01.\"{old_table}\"{filter}"
+        ),
         [],
     )?;
     Ok(())
