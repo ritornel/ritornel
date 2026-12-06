@@ -378,12 +378,6 @@ impl Source {
         Self::of(&Opened::open(path, None)?, start_ms)
     }
 
-    /// Overrides the channel count in tests exercising late channel discovery.
-    #[cfg(any(test, feature = "test-helpers"))]
-    pub fn set_channels_for_test(&mut self, channels: usize) {
-        self.channels = channels;
-    }
-
     /// Opens a decoder over `opened` starting at `start_ms`.
     pub fn of(opened: &Opened, start_ms: u64) -> Result<Self, DecodeError> {
         arrived(opened.bytes.as_ref(), Self::at(opened, start_ms))
@@ -1086,7 +1080,7 @@ mod channel_discovery_tests {
     fn discovering_channels_preserves_the_first_packet() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
         let mut source = Source::open(&path, 0).unwrap();
-        source.set_channels_for_test(0);
+        source.channels = 0;
         source.discover_channels().unwrap();
         assert_eq!(source.spec(), (16_000, 1));
         let first = source.frames().to_owned();

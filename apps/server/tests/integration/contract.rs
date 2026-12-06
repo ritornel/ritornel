@@ -1257,8 +1257,6 @@ async fn status_of(endpoint: SocketAddr, path: &str, credential: Option<&Credent
 
 #[tokio::test]
 async fn a_job_is_cancelled_only_by_a_session_that_could_start_it() {
-    use ritornel_client::contract::methods::TranscodeRun;
-    use ritornel_client::contract::transcode::{TranscodePruneParams, TranscodeRunParams};
     bounded(async {
         let running = start().await;
         let (outgoing, incoming) = running.server.connect_in_memory(TokenRole::Owner);
@@ -1270,34 +1268,78 @@ async fn a_job_is_cancelled_only_by_a_session_that_could_start_it() {
             })
             .await
             .unwrap();
-        let job = owner
-            .call::<TranscodeRun>(&TranscodeRunParams::Prune(TranscodePruneParams {
+        let folder = music(&running);
+        let source = owner
+            .call::<SourcesAdd>(&SourcesAddParams {
                 command_id: key().into(),
-            }))
+                name: "main".to_owned(),
+                path: folder.to_str().unwrap().to_owned(),
+            })
+            .await
+            .unwrap()
+            .source;
+        let scan_job = owner
+            .call::<LibraryScan>(&ScanStartParams {
+                command_id: key().into(),
+                source_id: source.source_id,
+            })
             .await
             .unwrap()
             .job;
-        // A personal session may cancel what it may start, but a prune of
-        // the transcode cache needs server:manage, which it lacks.
-        let (outgoing, incoming) = running.server.connect_in_memory(TokenRole::Personal);
-        let personal = Client::over_memory(outgoing, incoming);
-        personal.hello(&hello()).await.unwrap();
+        // A guest session lacks library:write, so it may not cancel a scan.
+        let (outgoing, incoming) = running.server.connect_in_memory(TokenRole::Guest);
+        let guest = Client::over_memory(outgoing, incoming);
+        guest.hello(&hello()).await.unwrap();
         let (code, _, _) = refused(
-            personal
+            guest
                 .call::<JobsCancel>(&JobCancelParams {
                     command_id: key().into(),
-                    job_id: job.job_id,
+                    job_id: scan_job.job_id,
                 })
                 .await,
         );
         assert_eq!(code, ErrorCode::Forbidden);
-        owner
+        let (outgoing, incoming) = running.server.connect_in_memory(TokenRole::Personal);
+        let personal = Client::over_memory(outgoing, incoming);
+        personal.hello(&hello()).await.unwrap();
+        personal
             .call::<JobsCancel>(&JobCancelParams {
                 command_id: key().into(),
-                job_id: job.job_id,
+                job_id: scan_job.job_id,
             })
             .await
             .unwrap();
+
+        #[cfg(feature = "transcode")]
+        {
+            use ritornel_client::contract::methods::TranscodeRun;
+            use ritornel_client::contract::transcode::{TranscodePruneParams, TranscodeRunParams};
+            let prune_job = owner
+                .call::<TranscodeRun>(&TranscodeRunParams::Prune(TranscodePruneParams {
+                    command_id: key().into(),
+                }))
+                .await
+                .unwrap()
+                .job;
+            // A personal session may cancel what it may start, but a prune of
+            // the transcode cache needs server:manage, which it lacks.
+            let (code, _, _) = refused(
+                personal
+                    .call::<JobsCancel>(&JobCancelParams {
+                        command_id: key().into(),
+                        job_id: prune_job.job_id,
+                    })
+                    .await,
+            );
+            assert_eq!(code, ErrorCode::Forbidden);
+            owner
+                .call::<JobsCancel>(&JobCancelParams {
+                    command_id: key().into(),
+                    job_id: prune_job.job_id,
+                })
+                .await
+                .unwrap();
+        }
     })
     .await;
 }

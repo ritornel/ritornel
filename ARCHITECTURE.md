@@ -26,7 +26,7 @@ The main Cargo workspace (`Cargo.toml`) holds the library crates, two binaries, 
 | `crates/ritornel-build` | Build-script dependency for all three binaries. Computes their display version from release tags or explicit build inputs. |
 | `crates/ritornel-contract` | Every RPC call, event, and wire type, defined once (`methods.rs`). Generates `contract/contract.ts` and `contract/contract.json`. |
 | `crates/ritornel-domain` | Pure logic: tag extraction, normalization, recording resolution, catalog projection, history derivation, scrobble matching, and copy selection. No I/O, clock, or SQLite. |
-| `crates/ritornel-audio` | Probes audio streams, hashes packets, preserves raw tags, reads playback gain, and decodes/resamples PCM streams with `FileFacts`. |
+| `crates/ritornel-audio` | Probes audio streams, hashes packets, preserves raw tags, reads playback gain, decodes/resamples PCM streams with `FileFacts`, and decodes/scales cover artwork. |
 | `crates/ritornel-store` | Pure-SQLite storage layer: connection pools, migrations, typed row decoding (`sql_row!`/`SelectSpec`), `ServerStore`, `LibraryStore`, jobs, links, service sessions, and `InvalidationSet`. No async runtime, audio, or networking. |
 | `crates/ritornel-catalog` | Scanning, artwork, ReplayGain persistence, list queries, lookup, curation, statistics, and the resident catalog resolver. |
 | `crates/ritornel-history` | Listening history, external imports, scrobble delivery, portable play logs and counters, ratings, export, and record health over `ritornel-store`. No async runtime, audio, networking, or `ritornel-engine` dependency. |

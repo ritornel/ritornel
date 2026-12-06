@@ -101,6 +101,8 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
 /// The kinds of the jobs `transcode.run` starts, as they are stored.
 pub(crate) const ENCODE_JOB: &str = "transcode.start";
 pub(crate) const PRUNE_JOB: &str = "transcode.prune";
+#[cfg(not(feature = "transcode"))]
+pub(crate) const DISABLED_TRANSCODE_REASON: &str = "this server was built without transcoding";
 
 /// Replays an existing `transcode.run` receipt from `server.db` or rejects
 /// conflicting parameters with `IdempotencyMismatch`, even in builds where

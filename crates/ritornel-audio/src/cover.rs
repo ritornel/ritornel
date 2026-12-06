@@ -3,6 +3,7 @@
 use image::ImageDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
+use std::borrow::Cow;
 use std::io::Cursor;
 
 /// Quality used for scaled cover JPEGs.
@@ -11,7 +12,10 @@ pub const COVER_QUALITY: u8 = 85;
 /// Longest decoded picture side in pixels.
 pub const MAX_COVER_SIDE: u32 = 8_192;
 
-/// Most memory a decoded picture buffer may take (64 MiB).
+/// The most memory a decoded picture buffer may take: 64 MiB holds one of
+/// 4,096 pixels square with alpha, or about 4,700 without, while keeping a
+/// decoder that also holds a working buffer (such as lossless WebP) well below
+/// that ceiling times two and a half.
 pub const MAX_COVER_DECODED_BYTES: u64 = 64 << 20;
 
 /// Decodes a picture from `bytes`, rejecting headers whose dimensions or buffer
@@ -38,16 +42,16 @@ pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
 /// Scales `decoded` to fit `max_side` on its longer side without upscaling,
 /// encoding the result as an RGB JPEG.
 pub fn scale_jpeg(
-    decoded: &image::DynamicImage,
+    decoded: Cow<'_, image::DynamicImage>,
     max_side: u32,
 ) -> Result<Vec<u8>, image::ImageError> {
     let longer = decoded.width().max(decoded.height());
     let scaled = if longer > max_side {
         // Triangle is a bilinear filter: plenty for scaling down a cover,
         // and several times quicker than Lanczos.
-        decoded.resize(max_side, max_side, FilterType::Triangle)
+        Cow::Owned(decoded.resize(max_side, max_side, FilterType::Triangle))
     } else {
-        decoded.clone()
+        decoded
     };
     let rgb = scaled.to_rgb8();
     let mut jpeg = Vec::new();

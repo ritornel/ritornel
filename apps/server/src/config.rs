@@ -1372,6 +1372,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "transcode")]
     #[test]
     fn invalid_profile_names_the_configuration_file_and_profile() {
         let file = "[transcode_profiles.pocket.target]\ncodec='mp3'\nmode={cbr=7}";

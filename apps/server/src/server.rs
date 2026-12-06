@@ -778,7 +778,7 @@ fn catalog_catch_up(library: &ritornel_engine::LibraryStore) -> Result<(), Error
 #[cfg(not(feature = "transcode"))]
 fn settle_disabled_transcode_jobs(store: &ServerStore) -> Result<(), ritornel_engine::Error> {
     for kind in [crate::dispatch::ENCODE_JOB, crate::dispatch::PRUNE_JOB] {
-        store.fail_jobs_left(kind, "this server was built without transcoding")?;
+        store.fail_jobs_left(kind, crate::dispatch::DISABLED_TRANSCODE_REASON)?;
     }
     Ok(())
 }
@@ -1481,7 +1481,6 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "transcode")]
     #[test]
     fn a_stop_waits_for_in_flight_work_before_closing_transcodes_and_stores() {
         watched(|| async {
@@ -1489,6 +1488,7 @@ mod tests {
             let before = alive();
             let server = start(&scratch).await;
             let core = Arc::clone(server.core());
+            #[cfg(feature = "transcode")]
             let pool = Arc::clone(&server.transcodes.pool);
             let guard = core.enter_in_flight();
 
@@ -1499,6 +1499,7 @@ mod tests {
             assert!(!stop_task.is_finished());
             assert!(core.with_stores(|_| ()).is_some());
 
+            #[cfg(feature = "transcode")]
             drop(pool);
             drop(guard);
             stop_task.await.unwrap().unwrap();
@@ -1681,7 +1682,7 @@ mod tests {
             assert_eq!(encode.state, ritornel_engine::JobState::Failed);
             assert_eq!(
                 encode.error.as_deref(),
-                Some("this server was built without transcoding")
+                Some(crate::dispatch::DISABLED_TRANSCODE_REASON)
             );
         }
         let cancelled = store.job(cancelling_encode.public_id).unwrap().unwrap();
@@ -1692,7 +1693,7 @@ mod tests {
             assert_eq!(prune.state, ritornel_engine::JobState::Failed);
             assert_eq!(
                 prune.error.as_deref(),
-                Some("this server was built without transcoding")
+                Some(crate::dispatch::DISABLED_TRANSCODE_REASON)
             );
         }
     }

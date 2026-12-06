@@ -184,7 +184,7 @@ pub fn encode_cover_jpeg(bytes: &[u8], max_side: u32) -> io::Result<Vec<u8>> {
         return Err(io::Error::other("cover size must be positive"));
     }
     let decoded = ritornel_audio::cover::decode(bytes).map_err(io::Error::other)?;
-    ritornel_audio::cover::scale_jpeg(&decoded, max_side)
+    ritornel_audio::cover::scale_jpeg(std::borrow::Cow::Owned(decoded), max_side)
         .map_err(|error| io::Error::other(format!("the cover could not be written: {error}")))
 }
 

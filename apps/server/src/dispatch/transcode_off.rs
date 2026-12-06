@@ -1,6 +1,6 @@
 //! Stub transcode RPC handlers when the `transcode` Cargo feature is disabled.
 
-use super::{Core, RpcError, Session, Stores};
+use super::{Core, DISABLED_TRANSCODE_REASON, RpcError, Session, Stores};
 use ritornel_contract::transcode::{JobStarted, TranscodeRunParams, TranscodeStatus};
 use std::sync::atomic::AtomicBool;
 
@@ -26,13 +26,12 @@ impl Core {
     }
 
     pub(crate) fn run_transcode(&self, job: ritornel_engine::Job, _shutdown: &AtomicBool) {
-        let (state, error) = if job.state == ritornel_engine::JobState::Cancelling {
-            (ritornel_engine::JobState::Cancelled, None)
-        } else {
-            (
+        let (state, error) = match job.state {
+            ritornel_engine::JobState::Cancelling => (ritornel_engine::JobState::Cancelled, None),
+            _ => (
                 ritornel_engine::JobState::Failed,
-                Some("this server was built without transcoding".to_owned()),
-            )
+                Some(DISABLED_TRANSCODE_REASON.to_owned()),
+            ),
         };
         match self.with_stores(|stores| stores.server().finish_job(job.id, state, error)) {
             Some(Ok(ended)) => self.publish_job(&ended),

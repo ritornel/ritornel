@@ -428,7 +428,7 @@ pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
 
 /// The image scaled to fit `size` on its longer side, never up, as a JPEG.
 pub fn scale(decoded: &image::DynamicImage, size: u32) -> Result<Vec<u8>, CoverError> {
-    ritornel_audio::cover::scale_jpeg(decoded, size)
+    ritornel_audio::cover::scale_jpeg(std::borrow::Cow::Borrowed(decoded), size)
         .map_err(|error| CoverError::Failed(format!("the cover could not be written: {error}")))
 }
 

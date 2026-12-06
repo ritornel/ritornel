@@ -57,7 +57,7 @@ mod platform;
 pub mod playback;
 #[cfg(test)]
 mod proposal_tests;
-#[cfg(all(test, feature = "transcode"))]
+#[cfg(test)]
 mod replay_gain_tests;
 #[cfg(test)]
 mod resolver_task_tests;

@@ -1357,8 +1357,7 @@ mod extractor {
     }
 }
 
-#[cfg(not(feature = "transcode"))]
-mod cache_disabled {
+mod cache_route {
     use super::*;
     use ritornel_contract::{PermissionSet, TokenRole};
 

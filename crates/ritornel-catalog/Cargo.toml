@@ -27,7 +27,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 ritornel-windows.workspace = true
 
 [features]
-extra-image-formats = ["image/bmp", "image/gif", "image/webp", "ritornel-audio/extra-image-formats"]
+extra-image-formats = ["ritornel-audio/extra-image-formats"]
 test-helpers = []
 
 [dev-dependencies]

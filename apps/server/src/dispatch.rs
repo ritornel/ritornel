@@ -96,6 +96,8 @@ mod transcode;
 #[path = "dispatch/transcode_off.rs"]
 mod transcode;
 mod watch;
+#[cfg(not(feature = "transcode"))]
+pub(crate) use calls::DISABLED_TRANSCODE_REASON;
 pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB};
 #[cfg(feature = "transcode")]
 pub(crate) use transcode::Transcodes;
@@ -629,7 +631,7 @@ impl Core {
         let _ = rx.wait_for(|&count| count == 0).await;
     }
 
-    #[cfg(all(test, feature = "transcode"))]
+    #[cfg(test)]
     pub(crate) fn waiting_in_flight(&self) -> bool {
         self.in_flight.receiver_count() > 0
     }
@@ -766,7 +768,7 @@ impl Core {
             .map(|peer| (peer.caller(), Some(peer)))
     }
 
-    #[cfg(all(test, not(feature = "transcode")))]
+    #[cfg(test)]
     pub(crate) fn add_test_link_session(&self, hash: [u8; 32], peer: crate::link::Peer) {
         self.link_sessions.add(hash, peer);
     }
@@ -3015,10 +3017,8 @@ mod tests {
 
     #[cfg(not(feature = "transcode"))]
     #[test]
-    fn transcode_off_answers_not_built_and_replays_durable_commands() {
+    fn transcode_off_refuses_fresh_command_as_not_built() {
         use ritornel_contract::TrackId;
-        use ritornel_contract::methods::{Method, TranscodeRun};
-        use ritornel_contract::transcode::TranscodeRunParams;
 
         let (core, _scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
@@ -3031,7 +3031,17 @@ mod tests {
         let (code, details) = call(&core, &session, "transcode.run", Some(fresh)).unwrap_err();
         assert_eq!(code, ErrorCode::Unsupported);
         assert_eq!(details["reason"], "not_built");
+    }
 
+    #[cfg(not(feature = "transcode"))]
+    #[test]
+    fn transcode_off_replays_durable_commands() {
+        use ritornel_contract::TrackId;
+        use ritornel_contract::methods::{Method, TranscodeRun};
+        use ritornel_contract::transcode::TranscodeRunParams;
+
+        let (core, _scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
         let seeded_params = json!({
             "type": "encode",
             "commandId": CommandId::from(Id::from_bytes([8; 16])),
