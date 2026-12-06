@@ -10,7 +10,8 @@ use ritornel_domain::history::{
     Received, Role, StreamImport, derive as derive_plays,
 };
 use ritornel_domain::key::{EndpointKey, ListenerKey, ObservationKey, SourceItemKey};
-use ritornel_migrate::library_db::{IN_PLACE, in_place};
+use ritornel_migrate::library_db::{IN_PLACE, exclude_kept_artists, in_place};
+use ritornel_migrate::server_db::referenced_artist_uuids_in;
 use ritornel_store::{Id, migrate};
 use rusqlite::backup::Backup;
 use rusqlite::functions::FunctionFlags;
@@ -468,17 +469,17 @@ pub(super) fn projection(
         "library_setting" if before(16) => {
             format!(" WHERE t.key NOT IN ('{}')", RETIRED_SETTINGS.join("','"))
         }
-        "entity" if version.is_some() => {
-            " WHERE t.id NOT IN (SELECT entity_id FROM temp.pruned_artist)".into()
+        "entity" | "artist" if version.is_some() => {
+            let col = if table == "entity" { "entity_id" } else { "id" };
+            format!(" WHERE t.id NOT IN (SELECT {col} FROM temp.pruned_artist)")
         }
-        "artist" if version.is_some() => {
-            " WHERE t.id NOT IN (SELECT artist_id FROM temp.pruned_artist)".into()
-        }
-        "artist_credit" if version.is_some() => {
-            " WHERE t.id NOT IN (SELECT id FROM temp.pruned_artist_credit)".into()
-        }
-        "artist_credit_name" if version.is_some() => {
-            " WHERE t.artist_credit_id NOT IN (SELECT id FROM temp.pruned_artist_credit)".into()
+        "artist_credit" | "artist_credit_name" if version.is_some() => {
+            let col = if table == "artist_credit" {
+                "id"
+            } else {
+                "artist_credit_id"
+            };
+            format!(" WHERE t.{col} NOT IN (SELECT id FROM temp.pruned_artist_credit)")
         }
         _ => String::new(),
     };
@@ -589,7 +590,7 @@ pub(super) fn compare(
     old.execute_batch(include_str!("projections/devices.sql"))?;
     old.execute_batch(include_str!("projections/sources.sql"))?;
     old.execute_batch(include_str!("projections/history.sql"))?;
-    prune_orphan_artists(&old, version < 15, report)?;
+    prune_orphan_artists(&old, version < 15, server.is_some(), report)?;
     old.execute_batch("PRAGMA query_only=ON")?;
     report.checks.insert(
         "library.listen detail agrees with payload".into(),
@@ -691,63 +692,68 @@ pub(super) fn compare(
     coverage.finish(&old, "library", DISCARDS, report)
 }
 
-fn prune_orphan_artists(db: &Connection, legacy: bool, report: &mut Report) -> Result<()> {
-    let (eid, origin, emptied, successor, curation, redirect) = if legacy {
-        (
-            "a.id * 8 + 1",
-            "expected_entity_origin_memory",
-            "expected_entity_emptied_memory",
-            "expected_entity_successor",
-            "expected_curation_decision",
-            "AND a.redirect_to_id IS NULL AND a.canonical_id = a.id AND NOT EXISTS (SELECT 1 FROM artist b WHERE b.id <> a.id AND (b.redirect_to_id = a.id OR b.canonical_id = a.id))",
-        )
+fn prune_orphan_artists(
+    db: &Connection,
+    legacy: bool,
+    has_hub: bool,
+    report: &mut Report,
+) -> Result<()> {
+    let (eid, p) = if legacy {
+        ("a.id * 8 + 1", "expected_")
     } else {
-        (
-            "a.id",
-            "entity_origin_memory",
-            "entity_emptied_memory",
-            "entity_successor",
-            "curation_decision",
-            "",
-        )
+        ("a.id", "")
     };
     db.execute_batch(&format!(
-        "CREATE TEMP TABLE pruned_artist (artist_id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL UNIQUE);
-         INSERT INTO temp.pruned_artist (artist_id, entity_id) SELECT a.id, {eid} FROM artist a
-         WHERE NOT EXISTS (SELECT 1 FROM artist_picture p WHERE p.artist_id = a.id)
-           AND NOT EXISTS (SELECT 1 FROM artist_key k WHERE k.artist_id = a.id)
-           AND NOT EXISTS (SELECT 1 FROM heard_artist h WHERE h.artist_id = a.id OR h.library_artist_id = a.id)
-           AND NOT EXISTS (SELECT 1 FROM artist_credit_name n JOIN artist_credit_name n2 ON n2.artist_credit_id = n.artist_credit_id WHERE n.artist_id = a.id AND n2.artist_id <> a.id)
-           AND NOT EXISTS (SELECT 1 FROM artist_credit_name n WHERE n.artist_id = a.id AND (EXISTS (SELECT 1 FROM recording r WHERE r.display_artist_credit_id = n.artist_credit_id) OR EXISTS (SELECT 1 FROM release rel WHERE rel.display_artist_credit_id = n.artist_credit_id) OR EXISTS (SELECT 1 FROM track_appearance ta WHERE ta.display_artist_credit_id = n.artist_credit_id)))
-           AND NOT EXISTS (SELECT 1 FROM {origin} m WHERE m.entity_id = {eid}) AND NOT EXISTS (SELECT 1 FROM {emptied} m WHERE m.entity_id = {eid})
-           AND NOT EXISTS (SELECT 1 FROM {successor} s WHERE s.entity_id = {eid} OR s.successor_id = {eid})
-           {redirect}
-           AND NOT EXISTS (SELECT 1 FROM observation_listen ol WHERE ol.context_kind = 'artist' AND ol.context_ref = a.public_id)
-           AND NOT EXISTS (SELECT 1 FROM sync_rule sr WHERE instr(lower(sr.query_json), uuid_text(a.public_id)) > 0 OR instr(lower(sr.query_json), lower(hex(a.public_id))) > 0);",
+        "CREATE TEMP TABLE pruned_artist (
+           id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL UNIQUE);
+         INSERT INTO temp.pruned_artist (id, entity_id) SELECT a.id, {eid} FROM artist a
+         WHERE a.id NOT IN (SELECT artist_id FROM artist_picture)
+           AND a.id NOT IN (SELECT artist_id FROM artist_key)
+           AND a.id NOT IN (SELECT artist_id FROM heard_artist WHERE artist_id IS NOT NULL
+             UNION SELECT library_artist_id FROM heard_artist
+             WHERE library_artist_id IS NOT NULL)
+           AND a.id NOT IN (SELECT artist_id FROM artist_credit_name WHERE artist_credit_id IN (
+             SELECT artist_credit_id FROM artist_credit_name
+             GROUP BY artist_credit_id HAVING count(DISTINCT artist_id) > 1))
+           AND a.id NOT IN (SELECT artist_id FROM artist_credit_name WHERE artist_credit_id IN (
+             SELECT display_artist_credit_id FROM recording
+             WHERE display_artist_credit_id IS NOT NULL
+             UNION SELECT display_artist_credit_id FROM release
+             WHERE display_artist_credit_id IS NOT NULL
+             UNION SELECT display_artist_credit_id FROM track_appearance
+             WHERE display_artist_credit_id IS NOT NULL))
+           AND {eid} NOT IN (SELECT entity_id FROM {p}entity_origin_memory)
+           AND {eid} NOT IN (SELECT entity_id FROM {p}entity_emptied_memory)
+           AND {eid} NOT IN (SELECT entity_id FROM {p}entity_successor
+             UNION SELECT successor_id FROM {p}entity_successor)
+           AND a.public_id NOT IN (SELECT context_ref FROM observation_listen
+             WHERE context_kind = 'artist' AND context_ref IS NOT NULL);",
     ))?;
-    let mut rm = db.prepare("DELETE FROM temp.pruned_artist WHERE entity_id = ?1")?;
-    let mut q = db.prepare(&format!(
-        "SELECT record FROM {curation} WHERE kind IN ('metadata_edit', 'entity_merge')"
-    ))?;
-    let mut rows = q.query([])?;
-    while let Some(row) = rows.next()? {
-        let rec: Value = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
-        if rec.get("entityKind").and_then(Value::as_str) == Some("artist") {
-            for k in ["entityId", "fromEntityId", "toEntityId"] {
-                if let Some(id) = rec.get(k).and_then(Value::as_i64) {
-                    rm.execute([id])?;
-                }
-            }
-        }
-    }
-    db.execute_batch("CREATE TEMP TABLE pruned_artist_credit (id INTEGER PRIMARY KEY); INSERT INTO temp.pruned_artist_credit (id) SELECT DISTINCT artist_credit_id FROM artist_credit_name WHERE artist_id IN (SELECT artist_id FROM temp.pruned_artist);")?;
+    let keep = if has_hub {
+        referenced_artist_uuids_in(db, "hub")?
+    } else {
+        Vec::new()
+    };
+    exclude_kept_artists(
+        db,
+        "temp.pruned_artist",
+        "",
+        &format!("{p}curation_decision"),
+        &keep,
+    )?;
+    db.execute_batch(
+        "CREATE TEMP TABLE pruned_artist_credit (id INTEGER PRIMARY KEY);
+         INSERT INTO temp.pruned_artist_credit (id) SELECT DISTINCT artist_credit_id
+         FROM artist_credit_name WHERE artist_id IN (SELECT id FROM temp.pruned_artist);",
+    )?;
     for (label, from) in [
         ("library.entity pruned", "temp.pruned_artist"),
         ("library.artist pruned", "temp.pruned_artist"),
         ("library.artist_credit pruned", "temp.pruned_artist_credit"),
         (
             "library.artist_credit_name pruned",
-            "artist_credit_name WHERE artist_credit_id IN (SELECT id FROM temp.pruned_artist_credit)",
+            "artist_credit_name WHERE artist_credit_id IN \
+             (SELECT id FROM temp.pruned_artist_credit)",
         ),
     ] {
         report.count(db, label, from)?;
