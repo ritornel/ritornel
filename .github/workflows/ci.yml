@@ -347,6 +347,8 @@ jobs:
           cargo clippy --locked --package ritornel-catalog --no-default-features --all-targets -- -D warnings
           cargo clippy --locked --package ritornel-history --no-default-features --all-targets -- -D warnings
           cargo clippy --locked --package ritornel-engine --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --package ritornel-playback --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --package ritornel-playback --no-default-features --features audio-output --all-targets -- -D warnings
           cargo clippy --locked --package ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats --all-targets -- -D warnings
           cargo clippy --locked --package ritornel-server --no-default-features --all-targets -- -D warnings
           cargo clippy --locked --package ritornel-server --no-default-features --features audio-output --all-targets -- -D warnings
