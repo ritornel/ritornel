@@ -36,6 +36,7 @@ use ritornel_server::{
     Bounds, DevicesRun, HeldDir, Listen, MtpHost, Run, RunHook, RunPoint, Server, VolumeHost,
 };
 use ritornel_sync::device::{Volume, VolumeIdentity};
+use tokio::sync::Notify;
 
 use super::support::{Scratch, bounded, key};
 
@@ -1397,6 +1398,20 @@ fn once_at(
     })
 }
 
+/// Signals when the run reaches the point where it crashes.
+fn crash_at(at: RunPoint) -> (RunHook, Arc<Notify>) {
+    let reached = Arc::new(Notify::new());
+    let signal = Arc::clone(&reached);
+    let hook = once_at(
+        move |point| point == at,
+        move || {
+            signal.notify_one();
+            false
+        },
+    );
+    (hook, reached)
+}
+
 #[tokio::test]
 async fn a_device_pulled_in_the_middle_is_cut_off_and_the_next_sync_does_the_rest() {
     bounded(async {
@@ -1478,7 +1493,7 @@ async fn a_device_pulled_in_the_middle_is_cut_off_and_the_next_sync_does_the_res
 async fn a_crash_in_the_middle_leaves_a_window_in_doubt_and_the_device_settles_it() {
     bounded(async {
         // After the first file is on the device, before that is written down.
-        let hook = once_at(|point| point == RunPoint::AfterAction(0), || false);
+        let (hook, reached) = crash_at(RunPoint::AfterAction(0));
         let mut rig = Rig::with(Run::default(), Some(hook)).await;
         let (device, path) = rig.folder("car").await;
         rig.want_everything(device).await;
@@ -1486,8 +1501,8 @@ async fn a_crash_in_the_middle_leaves_a_window_in_doubt_and_the_device_settles_i
             .sync(device, |ask| ask.begin_again = true)
             .await
             .unwrap();
-        rig.until(device, "crashed", |_| names(&path).len() == 1)
-            .await;
+        reached.notified().await;
+        assert_eq!(names(&path).len(), 1);
         rig.restart().await;
         // Its job was ended before anything could be asked of this one.
         let left = rig
@@ -1514,28 +1529,14 @@ async fn a_crash_in_the_middle_leaves_a_window_in_doubt_and_the_device_settles_i
 async fn a_crash_as_a_run_finishes_is_told_by_its_marker() {
     for at in [RunPoint::MarkerWritten, RunPoint::MarkerExpected] {
         bounded(async {
-            let hook = once_at(move |point| point == at, || false);
+            let (hook, reached) = crash_at(at);
             let mut rig = Rig::with(Run::default(), Some(hook)).await;
             let (device, path) = rig.folder("car").await;
             rig.want_everything(device).await;
-            let started = rig
-                .sync(device, |ask| ask.begin_again = true)
+            rig.sync(device, |ask| ask.begin_again = true)
                 .await
                 .unwrap();
-            let marker = path.join(".ritornel/root.json");
-            let named = started.run_id.to_string().replace('-', "");
-            if at == RunPoint::MarkerWritten {
-                rig.until(device, "marked", |_| {
-                    std::fs::read_to_string(&marker).is_ok_and(|text| text.contains(&named))
-                })
-                .await;
-            } else {
-                rig.until(device, "copied", |found| {
-                    names(&path).len() == 3
-                        && found.run.as_ref().is_some_and(|run| run.actions_done == 3)
-                })
-                .await;
-            }
+            reached.notified().await;
             rig.restart().await;
             let found = rig.ready(device).await;
             let expected = if at == RunPoint::MarkerWritten {
@@ -2345,7 +2346,7 @@ async fn a_choice_that_was_carried_out_is_not_again_whatever_else_failed() {
 #[tokio::test]
 async fn what_a_device_held_is_kept_before_anything_is_written_to_it() {
     bounded(async {
-        let hook = once_at(|point| point == RunPoint::BeforeAction(0), || false);
+        let (hook, reached) = crash_at(RunPoint::BeforeAction(0));
         let mut rig = Rig::with(Run::default(), Some(hook)).await;
         let (device, path) = rig.folder("car").await;
         std::fs::create_dir_all(path.join("Music/Old")).unwrap();
@@ -2355,6 +2356,7 @@ async fn what_a_device_held_is_kept_before_anything_is_written_to_it() {
         rig.sync(device, |ask| ask.begin_again = true)
             .await
             .unwrap();
+        reached.notified().await;
         rig.until(device, "set up", |found| {
             found.device.setup == SyncDeviceSetup::Ready
                 && found.run.as_ref().is_some_and(|run| run.actions_total == 3)
