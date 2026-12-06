@@ -58,7 +58,12 @@ fn status_prints_what_the_running_server_reports_and_fails_once_it_has_stopped()
     let server = start(&data_dir);
     let server_id = server.server_id.clone();
     let named = read_json(&data_dir.join("server.json"));
-    assert_eq!(named["serverId"], server_id.as_str());
+    // `server.json` keeps the bare form older clients read.
+    let bare: ritornel_client::contract::Id = named["serverId"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        ritornel_client::contract::ServerId::from(bare).to_string(),
+        server_id
+    );
 
     // For a person: one fact a line.
     let printed = status(&data_dir, &[]);

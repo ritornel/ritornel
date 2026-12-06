@@ -537,7 +537,7 @@ fn apply_in(
             row,
             observation,
             stream.record.platform.map(Platform::as_str),
-            stream.record.device_kind.map(HardwareKind::as_str),
+            stream.record.hardware_kind.map(HardwareKind::as_str),
             stream.record.via.map(stream_via),
             write.rev(),
         ])?;

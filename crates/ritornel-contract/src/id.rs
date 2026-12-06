@@ -330,42 +330,10 @@ id_kinds! {
 
 #[cfg(test)]
 mod schema {
-    use super::{EntityId, Id, IdKind};
+    //! Only a typed [`EntityId`] is on the wire: a field that holds a bare
+    //! [`super::Id`] has no schema, and does not compile.
 
-    /// In TypeScript an ID is a `string`, as it is on the wire, wherever a
-    /// field holds one.
-    impl ts_rs::TS for Id {
-        type WithoutGenerics = Self;
-        type OptionInnerType = Self;
-
-        fn name(_: &ts_rs::Config) -> String {
-            "string".to_owned()
-        }
-
-        fn inline(config: &ts_rs::Config) -> String {
-            Self::name(config)
-        }
-    }
-
-    /// In JSON Schema an ID is one definition, a string, that every field
-    /// holding one refers to.
-    impl schemars::JsonSchema for Id {
-        fn schema_name() -> std::borrow::Cow<'static, str> {
-            "Id".into()
-        }
-
-        fn schema_id() -> std::borrow::Cow<'static, str> {
-            concat!(module_path!(), "::Id").into()
-        }
-
-        fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-            schemars::json_schema!({
-                "description": "An ID: a UUIDv7 as a string, the usual hyphenated form in lower case. \
-                                A client treats it as opaque and only compares it.",
-                "type": "string",
-            })
-        }
-    }
+    use super::{EntityId, IdKind};
 
     impl<K: IdKind> ts_rs::TS for EntityId<K> {
         type WithoutGenerics = Self;

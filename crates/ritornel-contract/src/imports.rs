@@ -68,7 +68,7 @@ pub struct SpotifyStream {
     /// The hardware the sound came out of, when the row says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub device_kind: Option<HardwareKind>,
+    pub hardware_kind: Option<HardwareKind>,
     /// How that device played it, when the row says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -439,7 +439,7 @@ mod tests {
             "offline": false,
             "incognito": false,
             "platform": "ios",
-            "deviceKind": "phone",
+            "hardwareKind": "phone",
             "via": "app",
         })
     }
@@ -449,7 +449,7 @@ mod tests {
         let wire = stream();
         let read: SpotifyStream = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(
-            (read.platform, read.device_kind, read.via),
+            (read.platform, read.hardware_kind, read.via),
             (
                 Some(Platform::Ios),
                 Some(HardwareKind::Phone),
@@ -470,7 +470,7 @@ mod tests {
             );
         }
         // A word it does not know is read as `other`, and never repeated.
-        for field in ["platform", "deviceKind", "via"] {
+        for field in ["platform", "hardwareKind", "via"] {
             let mut wire = stream();
             wire[field] = json!("iOS 17.1 (MARKED_DEVICE)");
             let read: SpotifyStream = serde_json::from_value(wire).unwrap();

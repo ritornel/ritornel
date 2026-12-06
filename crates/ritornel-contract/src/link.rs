@@ -438,9 +438,10 @@ pub struct LinkPinged {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRenewParams {
-    /// This attempt's ID, made by the satellite. The hub answers one once:
-    /// its token is not kept, so the same attempt again is refused.
-    pub attempt: Id,
+    /// This attempt's ID, made by the satellite: the command the hub
+    /// answers once. Its token is not kept, so the same attempt again is
+    /// refused.
+    pub attempt: CommandId,
     /// The signature, as 128 hex digits, of [`link_renew_proof`] with the
     /// key the satellite proved when it joined.
     pub proof: String,
@@ -539,7 +540,7 @@ const SCHEME: &str = "ritornel://link/";
 #[derive(Clone, PartialEq, Eq)]
 pub struct InviteLink {
     /// The hub's server ID.
-    pub hub: Id,
+    pub hub: ServerId,
     /// The hub's public key.
     pub key: [u8; 32],
     /// Where the hub may be reached, in order.
@@ -566,8 +567,15 @@ impl InviteLink {
         if routes.is_empty() {
             return None;
         }
+        // An invite from a hub before contract 15 names it by a bare UUID.
+        // It is still read, so that the hub can be asked and the satellite
+        // told which of the two to update.
+        let hub = hub
+            .parse::<ServerId>()
+            .or_else(|_| hub.parse::<Id>().map(ServerId::from))
+            .ok()?;
         Some(Self {
-            hub: hub.parse().ok()?,
+            hub,
             key: key?,
             routes,
             secret: hex::decode_array(secret)?,
@@ -696,7 +704,7 @@ mod tests {
 
     fn invite() -> InviteLink {
         InviteLink {
-            hub: Id::from_bytes([0x11; 16]),
+            hub: Id::from_bytes([0x11; 16]).into(),
             key: [0x22; 32],
             routes: vec![
                 "192.168.1.20:4747".to_owned(),
@@ -709,10 +717,21 @@ mod tests {
     #[test]
     fn a_link_reads_back_as_it_was_written() {
         let text = invite().to_string();
-        assert!(text.starts_with("ritornel://link/11111111-1111-1111-1111-111111111111?key=2222"));
+        let hub = "server_11111111111111111111111111111111";
+        assert!(text.starts_with(&format!("ritornel://link/{hub}?key=2222")));
         assert!(text.contains("&route=192.168.1.20:4747&route=100.101.7.3:4747#3333"));
         assert_eq!(InviteLink::parse(&format!("  {text}\n")), Some(invite()));
         assert!(!format!("{:?}", invite()).contains("3333"));
+    }
+
+    #[test]
+    fn earlier_link_naming_hub_bare_reads() {
+        let typed = invite().to_string();
+        let bare = typed.replace(
+            "server_11111111111111111111111111111111",
+            "11111111-1111-1111-1111-111111111111",
+        );
+        assert_eq!(InviteLink::parse(&bare), Some(invite()));
     }
 
     #[test]

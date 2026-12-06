@@ -474,6 +474,15 @@ fn a_row_found_by_id_or_by_the_start_of_its_name() {
         .unwrap()
         .unwrap();
     assert_eq!(albums.ids.iter().position(|id| *id == key), Some(5));
+    // A group's ID named as a release's names no row, and its bare UUID, as
+    // an earlier client sends it, still names the group.
+    let AlbumRef::ReleaseGroup { id: group } = fifth.album else {
+        panic!("a record shown as one tile is a release group");
+    };
+    let as_release = ritornel_contract::ReleaseId::from(crate::Id::from(group)).to_string();
+    let locate = |id: &str| library.store.list_key(ListKind::Albums, id).unwrap();
+    assert_eq!(locate(&as_release), None);
+    assert_eq!(locate(&crate::Id::from(group).to_string()), Some(key));
 }
 
 #[test]

@@ -320,7 +320,7 @@ fn below_floor_satellite_link_rejected_by_current_hub_without_burning_invite() {
 
         // Probe real hub's descriptor over pinned TLS and validate its v2 proof.
         let nonce = [0x42u8; 16];
-        let desc = probe_hub_descriptor(hub.endpoint(), invite.hub, invite.key, &nonce)
+        let desc = probe_hub_descriptor(hub.endpoint(), invite.hub.into(), invite.key, &nonce)
             .await
             .unwrap();
         assert_eq!(desc.contract_version, CONTRACT_VERSION);
@@ -342,8 +342,8 @@ fn below_floor_satellite_link_rejected_by_current_hub_without_burning_invite() {
             "{body}"
         );
 
-        // 2. Legacy body omitting minContractVersion fails request parsing with
-        // 400 ("that is not a request to link") without burning the invite.
+        // 2. A legacy body omitting minContractVersion is read for its range
+        // alone, and refused as below the floor without burning the invite.
         let legacy_body = json!({
             "secret": hex::encode(&invite.secret),
             "serverId": ServerId::from(sat_id),
@@ -355,8 +355,11 @@ fn below_floor_satellite_link_rejected_by_current_hub_without_burning_invite() {
         let (status, body) = post_raw_link_body(hub.endpoint(), invite.key, &legacy_body)
             .await
             .unwrap();
-        assert_eq!(status, 400, "{body}");
-        assert!(body.contains("that is not a request to link"), "{body}");
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body.contains("update this server, which is the older"),
+            "{body}"
+        );
 
         // 3. The exact same invite still redeems cleanly for a compatible peer.
         let (status, body) = post_link_request(

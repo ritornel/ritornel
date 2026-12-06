@@ -51,17 +51,6 @@
         "AlbumPage": {
           "description": "The result of `albums.get`: one release, with what an album's page shows of it.",
           "properties": {
-            "artColor": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/fromServer/$defs/DominantColor"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The colour of its cover. `null` when it has none, or it is close to grey."
-            },
             "artistCredit": {
               "anyOf": [
                 {
@@ -72,6 +61,17 @@
                 }
               ],
               "description": "Who it is by."
+            },
+            "dominantColor": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/DominantColor"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The colour of its cover. `null` when it has none, or it is close to grey."
             },
             "durationMs": {
               "description": "How long they are together.",
@@ -194,7 +194,7 @@
             "shelf",
             "tracks",
             "versions",
-            "artColor",
+            "dominantColor",
             "libraryRevision"
           ],
           "type": "object"
@@ -942,7 +942,13 @@
               "minimum": 0,
               "type": "integer"
             },
-            "artColor": {
+            "artistId": {
+              "description": "The artist.",
+              "pattern": "^artist_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "artist"
+            },
+            "dominantColor": {
               "anyOf": [
                 {
                   "$ref": "#/$defs/fromServer/$defs/DominantColor"
@@ -952,12 +958,6 @@
                 }
               ],
               "description": "The colour of that picture. `null` when it has none, or it is close to grey."
-            },
-            "artistId": {
-              "description": "The artist.",
-              "pattern": "^artist_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "artist"
             },
             "imageId": {
               "description": "Their picture: their portrait where the library has one, else the cover of their earliest record that has one. `null` when neither.",
@@ -982,7 +982,7 @@
               ]
             },
             "portrait": {
-              "description": "Whether `artId` is their portrait, not a cover.",
+              "description": "Whether `imageId` is their portrait, not a cover.",
               "type": "boolean"
             },
             "sortName": {
@@ -1007,7 +1007,7 @@
             "trackCount",
             "imageId",
             "portrait",
-            "artColor",
+            "dominantColor",
             "libraryRevision"
           ],
           "type": "object"
@@ -1044,7 +1044,7 @@
               ]
             },
             "portrait": {
-              "description": "Whether `artId` is their portrait, not a cover.",
+              "description": "Whether `imageId` is their portrait, not a cover.",
               "type": "boolean"
             },
             "sortName": {
@@ -5729,13 +5729,15 @@
                 "null"
               ]
             },
-            "itemId": {
-              "$ref": "#/$defs/fromServer/$defs/Id",
-              "description": "The source item's ID."
-            },
             "path": {
               "description": "The file's path under its root.",
               "type": "string"
+            },
+            "sourceItemId": {
+              "description": "The source item's ID.",
+              "pattern": "^sourceitem_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "sourceitem"
             },
             "title": {
               "description": "The title its tags give, or its file name gives.",
@@ -5755,7 +5757,7 @@
             }
           },
           "required": [
-            "itemId",
+            "sourceItemId",
             "path"
           ],
           "type": "object"
@@ -6785,10 +6787,6 @@
             "linkedAtMs"
           ],
           "type": "object"
-        },
-        "Id": {
-          "description": "An ID: a UUIDv7 as a string, the usual hyphenated form in lower case. A client treats it as opaque and only compares it.",
-          "type": "string"
         },
         "ImageFolder": {
           "description": "One picture folder the library takes artists' portraits from.",
@@ -18137,7 +18135,8 @@
           "type": "object"
         },
         "EditMetadataParams": {
-          "description": "The params of `library.editMetadata`.",
+          "additionalProperties": false,
+          "description": "The params of `library.editMetadata`. A field it does not name is refused, so a misspelt `value` never withdraws an edit.",
           "properties": {
             "commandId": {
               "description": "The command's ID, made by the client.",
@@ -18569,10 +18568,6 @@
             }
           },
           "type": "object"
-        },
-        "Id": {
-          "description": "An ID: a UUIDv7 as a string, the usual hyphenated form in lower case. A client treats it as opaque and only compares it.",
-          "type": "string"
         },
         "ImportAction": {
           "description": "What `imports.run` does to a staged run.",
@@ -19191,8 +19186,10 @@
           "description": "The params of `link.renew`.",
           "properties": {
             "attempt": {
-              "$ref": "#/$defs/toServer/$defs/Id",
-              "description": "This attempt's ID, made by the satellite. The hub answers one once: its token is not kept, so the same attempt again is refused."
+              "description": "This attempt's ID, made by the satellite: the command the hub answers once. Its token is not kept, so the same attempt again is refused.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
             },
             "proof": {
               "description": "The signature, as 128 hex digits, of [`link_renew_proof`] with the key the satellite proved when it joined.",
@@ -22285,7 +22282,12 @@
               "description": "The artist, as Spotify named it.",
               "type": "string"
             },
-            "deviceKind": {
+            "endedAt": {
+              "description": "When the stream ended, in Unix milliseconds, to the second.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "hardwareKind": {
               "anyOf": [
                 {
                   "$ref": "#/$defs/toServer/$defs/HardwareKind"
@@ -22295,11 +22297,6 @@
                 }
               ],
               "description": "The hardware the sound came out of, when the row says."
-            },
-            "endedAt": {
-              "description": "When the stream ended, in Unix milliseconds, to the second.",
-              "format": "int64",
-              "type": "integer"
             },
             "incognito": {
               "description": "Whether it was played in a private session.",
@@ -24263,7 +24260,7 @@
       "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
-        "status:read"
+        "library:read"
       ],
       "onSatellite": "forward",
       "params": {
@@ -25211,7 +25208,7 @@
       "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
-        "status:read"
+        "library:read"
       ],
       "onSatellite": "forward",
       "params": {

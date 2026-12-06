@@ -703,7 +703,7 @@ fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncRuleSpec>, Erro
     let mut found = Vec::new();
     for row in rows {
         let (rule_id, role, unit, query, limit) = row?;
-        let saved: SavedQuery = serde_json::from_str(&query)?;
+        let saved = SavedQuery::read(&query)?;
         found.push(SyncRuleSpec {
             sync_rule_id: rule_id.into(),
             role: of_word(role)?,
@@ -737,10 +737,11 @@ fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncRuleSpec]) -> Result<(
                 target,
                 word(&rule.role)?,
                 i64::try_from(position).unwrap_or(i64::MAX),
-                serde_json::to_string(&SavedQuery {
+                SavedQuery {
                     list: rule.list,
                     query: rule.query.clone(),
-                })?,
+                }
+                .stored()?,
                 word(&rule.unit)?,
                 rule.limit,
                 write.rev(),

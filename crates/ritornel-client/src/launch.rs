@@ -605,8 +605,7 @@ mod tests {
         std::fs::write(
             data_dir.join(agreed::SERVER_JSON),
             format!(
-                r#"{{"pid":4312,"endpoint":"{endpoint}","serverId":"{}","contractVersion":{}}}"#,
-                crate::contract::ServerId::from(server_id),
+                r#"{{"pid":4312,"endpoint":"{endpoint}","serverId":"{server_id}","contractVersion":{}}}"#,
                 CONTRACT_VERSION + 1
             ),
         )

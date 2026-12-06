@@ -10,11 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::dry_run::{
+    Binding, DryRun, DryRunParams, ItemChange, ItemOutcome, PolicyOverrides, PolicyValues,
+};
 use ritornel_contract::{
     Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerVerb, AnsweredCandidate, AnsweredLayout,
-    AnsweredReply, AnswersParams, Binding, Confirmation, Count, DeclineParams, DryRun,
-    DryRunParams, FileFacts, Id, ItemChange, ItemOutcome, LayoutMethod, Nearest,
-    Penalties as WirePenalties, PolicyOverrides, PolicyValues, Review, ReviewCause, ReviewList,
+    AnsweredReply, AnswersParams, Confirmation, Count, DeclineParams, FileFacts, Id, LayoutMethod,
+    Nearest, Penalties as WirePenalties, Review, ReviewCause, ReviewList,
 };
 use ritornel_domain::key::{
     DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey,
@@ -653,6 +655,11 @@ fn chosen_from_cache(cache: &EvidenceCache, confirmation: &Confirmation) -> Resu
     })
 }
 
+/// An ID a decision record keeps, always bare, read as its wire kind.
+fn kept_id<K: ritornel_contract::IdKind>(text: &str) -> Option<ritornel_contract::EntityId<K>> {
+    text.parse::<Id>().ok().map(Into::into)
+}
+
 /// Filter selecting ledger decisions surfaced by `curation.answers` and
 /// `curation.answer`.
 const ANSWER_LEDGER_PREDICATE: &str =
@@ -703,7 +710,7 @@ fn decode_answer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Answer, serde
     let answer = Answer {
         decision_id: public_id.into(),
         verb,
-        proposal_id: rec.proposal_id.and_then(|s| s.parse().ok()),
+        proposal_id: rec.proposal_id.as_deref().and_then(kept_id),
         release_group: said("/candidate/releaseGroup").or(rec.candidate),
         kind: rec.proposal_kind,
         release: said("/candidate/release"),
@@ -1270,7 +1277,7 @@ impl Catalog {
         };
         let record = AnswerRecord {
             proposal_kind: Some(kind),
-            proposal_id: Some(params.proposal_id.to_string()),
+            proposal_id: Some(Id::from(params.proposal_id).to_string()),
             proposal_fingerprint: Some(fingerprint),
             candidate,
             about,
@@ -1506,7 +1513,7 @@ impl Catalog {
                     rests_on: evidence
                         .rests_on_answers
                         .iter()
-                        .filter_map(|text| text.parse().ok())
+                        .filter_map(|text| kept_id(text))
                         .collect(),
                 },
             })
@@ -1825,7 +1832,7 @@ impl<'a> Lookup<'a> {
             .ok_or(Error::Corrupt("an item with no row"))?;
         let facts = &item.facts;
         Ok(FileFacts {
-            item_id: *item_id,
+            source_item_id: (*item_id).into(),
             path: path.clone(),
             title: facts.title.clone().or_else(|| facts.title_inferred.clone()),
             artist: facts.artist_text(),
@@ -2214,5 +2221,20 @@ impl Catalog {
         let (library, shown, rows) = self.read(read_diagnostic)?;
         let lookup = Lookup::new(&library, &shown, &rows);
         review_list(&lookup)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ritornel_contract::{DecisionId, Id, ProposalId};
+
+    #[test]
+    fn kept_ids_are_bare_and_read_as_their_kind() {
+        let id = Id::from_bytes([0x5a; 16]);
+        let proposal: Option<ProposalId> = super::kept_id(&id.to_string());
+        assert_eq!(proposal, Some(ProposalId::from(id)));
+        let typed = DecisionId::from(id).to_string();
+        let read: Option<DecisionId> = super::kept_id(&typed);
+        assert_eq!(read, None);
     }
 }

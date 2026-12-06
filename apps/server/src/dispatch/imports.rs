@@ -128,7 +128,7 @@ impl Core {
         };
         let new = NewJob {
             kind,
-            dedupe_key: params.import_run_id.to_string(),
+            dedupe_key: ritornel_contract::Id::from(params.import_run_id).to_string(),
             target_kind: "import_run",
             target: params.import_run_id.into(),
             params_json: serde_json::to_string(&RunJobParams {

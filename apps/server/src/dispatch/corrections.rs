@@ -10,11 +10,11 @@ use ritornel_contract::methods::{
     CurationApply, CurationLookup, LibraryEditMetadata, LibrarySetSettings, Method,
 };
 use ritornel_contract::{
-    AnswerGot, AnswerList, AnswerParams, AnswerWritten, Answered, AnswersParams, ConfirmParams,
-    CurationApplyParams, CurationList, DeclineParams, DiscList, DiscLookup, DiscsParams,
-    EditMetadataParams, ErrorCode, Id, KeepApartParams, LibrarySettings, LibrarySettingsSet,
-    LookupDone, LookupOutcome, LookupParams, MetadataTarget, PreviewParams, PreviewShown,
-    ProposalGetParams, ProposalGot, Receipt, ReceiptStatus, RpcError, SetBy,
+    AnswerGot, AnswerList, AnswerParams, AnswerWritten, Answered, AnswersParams, CommandId,
+    ConfirmParams, CurationApplyParams, CurationList, DeclineParams, DiscList, DiscLookup,
+    DiscsParams, EditMetadataParams, ErrorCode, Id, KeepApartParams, LibrarySettings,
+    LibrarySettingsSet, LookupDone, LookupOutcome, LookupParams, MetadataTarget, PreviewParams,
+    PreviewShown, ProposalGetParams, ProposalGot, Receipt, ReceiptStatus, RpcError, SetBy,
     SetLibrarySettingsParams, Setting, UndoParams,
 };
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
@@ -91,14 +91,28 @@ fn answered_response(
     Ok(reply)
 }
 
-/// An answer refused: a proposal changed since it was shown is a conflict.
+/// A metadata edit's receipt: `accepted` while the catalog has yet to show
+/// it, as an answer's is.
+fn edit_receipt(command_id: CommandId, projected: &ritornel_engine::ProjectedWrite) -> Receipt {
+    let receipt = if projected.projected {
+        Receipt::done
+    } else {
+        Receipt::accepted
+    };
+    Receipt {
+        catalog_revision: Some(revision(projected.written.catalog_revision)),
+        projected: Some(projected.projected),
+        ..receipt(command_id, Some(revision(projected.written.revision)))
+    }
+}
+
+/// An answer refused: a proposal changed since it was shown is stale.
 fn answer_refused(error: ritornel_engine::Error) -> RpcError {
     match error {
         ritornel_engine::Error::PlanStale => RpcError::new(
-            ErrorCode::Conflict,
+            ErrorCode::PlanStale,
             "the proposal has changed since it was shown: read it again",
-        )
-        .with_detail("reason", "plan_stale"),
+        ),
         other => refused(other),
     }
 }
@@ -476,14 +490,7 @@ impl Core {
             }
             .map_err(refused)
         })?;
-        Ok(Receipt {
-            catalog_revision: Some(revision(projected.written.catalog_revision)),
-            projected: Some(projected.projected),
-            ..Receipt::done(
-                params.command_id,
-                Some(revision(projected.written.revision)),
-            )
-        })
+        Ok(edit_receipt(params.command_id, &projected))
     }
 
     async fn lookup_library_async<T: Send + 'static>(
@@ -1509,10 +1516,7 @@ mod tests {
             )
         };
         let stale = answer(&json!("an older one"), 4).unwrap_err();
-        assert_eq!(
-            (stale.0, stale.1["reason"].clone()),
-            (ErrorCode::Conflict, json!("plan_stale"))
-        );
+        assert_eq!(stale.0, ErrorCode::PlanStale);
         let done = answer(&proposal["fingerprint"], 5).unwrap();
         assert_eq!(done["status"], "done");
         assert_eq!(done["moved"], true);
@@ -1520,6 +1524,15 @@ mod tests {
         let ledger = call(&core, &session, "curation.answers", json!({})).unwrap();
         assert_eq!(ledger["answers"][0]["decisionId"], id);
         assert_eq!(ledger["answers"][0]["title"], "Tin Weather");
+        assert_eq!(ledger["answers"][0]["proposalId"], proposal["proposalId"]);
+        let got = call(
+            &core,
+            &session,
+            "curation.answer",
+            json!({ "decisionId": id }),
+        )
+        .unwrap();
+        assert_eq!(got["answer"]["proposalId"], proposal["proposalId"]);
         let undone = call(
             &core,
             &session,
@@ -1530,6 +1543,24 @@ mod tests {
         assert_eq!(undone["answers"][0]["undoes"], id);
         let list = call(&core, &session, "curation.list", json!({})).unwrap();
         assert_eq!(list["proposals"][0]["proposalId"], proposal["proposalId"]);
+        let declined = call(
+            &core,
+            &session,
+            "curation.apply",
+            json!({ "type": "decline", "commandId": CommandId::from(key(7)),
+                "proposalId": proposal["proposalId"], "fingerprint": proposal["fingerprint"],
+                "releaseGroup": proposal["candidates"][0]["releaseGroup"] }),
+        )
+        .unwrap();
+        let no = declined["answers"][0]["decisionId"].clone();
+        let got = call(
+            &core,
+            &session,
+            "curation.answer",
+            json!({ "decisionId": no }),
+        )
+        .unwrap();
+        assert_eq!(got["answer"]["proposalId"], proposal["proposalId"]);
     }
 
     #[tokio::test]
@@ -1592,10 +1623,93 @@ mod tests {
         assert_eq!(answer(5).unwrap()["status"], "done");
     }
 
+    #[tokio::test]
+    async fn metadata_edit_is_kept_replayed_and_withdrawn() {
+        let (core, _scratch, session) = hub(None);
+        let found = call(
+            &core,
+            &session,
+            "library.search",
+            json!({ "text": "A Song" }),
+        )
+        .unwrap();
+        let track = found["songs"][0]["trackId"].clone();
+        let title = |track: &serde_json::Value| {
+            let got = call(&core, &session, "tracks.get", json!({ "trackId": track })).unwrap();
+            got["title"].clone()
+        };
+        let edit = |byte: u8, body: serde_json::Value| {
+            let mut params = json!({
+                "commandId": CommandId::from(key(byte)),
+                "target": { "type": "track", "trackId": track },
+                "field": "title",
+            });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            call(&core, &session, "library.editMetadata", params)
+        };
+        let set = edit(0x60, json!({ "value": "Edited" })).unwrap();
+        assert_eq!(
+            (set["status"].clone(), set["projected"].clone()),
+            (json!("done"), json!(true))
+        );
+        assert_eq!(title(&track), "Edited");
+        // The same command again is answered from its receipt.
+        assert_eq!(edit(0x60, json!({ "value": "Edited" })).unwrap(), set);
+        let reused = edit(0x60, json!({ "value": "Other" })).unwrap_err();
+        assert_eq!(reused.0, ErrorCode::IdempotencyMismatch);
+        // A misspelt value is refused, never read as a withdrawal.
+        assert_eq!(
+            edit(0x61, json!({ "vale": "x" })).unwrap_err().0,
+            ErrorCode::Invalid
+        );
+        assert_eq!(title(&track), "Edited");
+        let wrong = call(
+            &core,
+            &session,
+            "library.editMetadata",
+            json!({ "commandId": CommandId::from(key(0x62)),
+                    "target": { "type": "track", "trackId": track }, "field": "name",
+                    "value": "x" }),
+        );
+        assert_eq!(wrong.unwrap_err().0, ErrorCode::Invalid);
+        let withdrawn = edit(0x63, json!({})).unwrap();
+        assert_eq!(withdrawn["status"], "done");
+        assert_eq!(title(&track), "A Song");
+        assert_eq!(edit(0x64, json!({})).unwrap_err().0, ErrorCode::NotFound);
+    }
+
     #[test]
-    fn plan_stale_maps_to_conflict_with_plan_stale_reason() {
+    fn metadata_edit_not_yet_shown_is_accepted() {
+        let written = ritornel_engine::Written {
+            revision: 4,
+            catalog_revision: 5,
+            result_json: "4".to_owned(),
+            replayed: false,
+            touched: ritornel_engine::InvalidationSet::NONE,
+        };
+        let pending = ritornel_engine::ProjectedWrite {
+            written,
+            projected: false,
+            projected_catalog_revision: 4,
+        };
+        let receipt = super::edit_receipt(CommandId::from(key(1)), &pending);
+        assert_eq!(receipt.status, super::ReceiptStatus::Accepted);
+        assert_eq!(
+            (
+                receipt.library_revision,
+                receipt.catalog_revision,
+                receipt.projected
+            ),
+            (Some(4), Some(5), Some(false))
+        );
+    }
+
+    #[test]
+    fn stale_plan_is_refused_as_plan_stale() {
         let err = super::answer_refused(ritornel_engine::Error::PlanStale);
-        assert_eq!(err.data.code, ErrorCode::Conflict);
-        assert_eq!(err.data.details["reason"], json!("plan_stale"));
+        assert_eq!(err.data.code, ErrorCode::PlanStale);
     }
 }

@@ -129,3 +129,41 @@ fn handoff_recovery_keeps_its_evidence_past_the_retry_window() {
     assert!(!kept(4, "link.handoff.take"));
     assert!(kept(6, "link.renew"));
 }
+
+#[test]
+fn move_journaled_before_upgrade_is_still_owed() {
+    let clock = Arc::new(FixedClock::at(T0));
+    let store = store(&clock);
+    let legacy = serde_json::json!({
+        "movement": {
+            "idempotencyKey": id(1).to_string(),
+            "from": id(20).to_string(),
+            "to": id(21).to_string(),
+            "entryId": id(22).to_string(),
+        },
+        "attempt": id(10).to_string(),
+        "createdAtMs": T0,
+    });
+    store
+        .transact(move |tx, _, _| {
+            for (key, value) in [
+                (format!("move.{}", id(1)), legacy.to_string()),
+                (format!("move.{}", id(2)), "{\"movement\":7}".to_owned()),
+            ] {
+                tx.execute(
+                    "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
+                    (key, value),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let moves = store.pending_moves().unwrap();
+    assert_eq!(moves.len(), 1, "the row that does not read is skipped");
+    let pending = moves[0];
+    assert_eq!(Id::from(pending.movement.command_id), id(1));
+    assert_eq!(Id::from(pending.movement.to), id(21));
+    assert_eq!(pending.attempt, id(10));
+    store.forget_move(pending).unwrap();
+    assert!(store.pending_moves().unwrap().is_empty());
+}

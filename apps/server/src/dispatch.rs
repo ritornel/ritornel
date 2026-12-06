@@ -4114,10 +4114,11 @@ mod tests {
                     serde_json::to_value(&error.data.details).unwrap(),
                 )
             });
-            // Answered, with the reason there is nothing to answer with.
-            if method.name.starts_with("devices.")
-                && matches!(&outcome, Err((ErrorCode::Unsupported, details))
-                    if details["reason"] == "no_devices")
+            // Answered, with the reason there is nothing to answer with: no
+            // devices, or a feature this build left out.
+            if matches!(&outcome, Err((ErrorCode::Unsupported, details))
+                if details["reason"] == "not_built"
+                    || method.name.starts_with("devices.") && details["reason"] == "no_devices")
             {
                 continue;
             }
@@ -4137,7 +4138,13 @@ mod tests {
         let (core, _scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
         let (device, key) = (Id::from_bytes([7; 16]), Id::from_bytes([8; 16]));
-        let no_devices = Err((ErrorCode::Unsupported, json!({ "reason": "no_devices" })));
+        // A build without portable sync has none, and says why.
+        let reason = if cfg!(feature = "portable-sync") {
+            "no_devices"
+        } else {
+            "not_built"
+        };
+        let no_devices = Err((ErrorCode::Unsupported, json!({ "reason": reason })));
         for (method, params) in [
             ("devices.list", json!({})),
             ("devices.get", json!({ "deviceId": DeviceId::from(device) })),

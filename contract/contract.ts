@@ -113,7 +113,7 @@ export const METHODS = {
   "events.subscribe": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
   "events.unsubscribe": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
   "library.create": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
-  "sources.list": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "sources.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
   "sources.add": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
   "library.scan": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
   "transcode.run": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
@@ -172,7 +172,7 @@ export const METHODS = {
   "images.import": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
   "images.folders": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
   "sources.setWatching": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
-  "library.settings": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "library.settings": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
   "library.setSettings": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
   "library.editMetadata": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
   "server.backup": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
@@ -620,7 +620,7 @@ export type AlbumPage = {
    * The colour of its cover. `null` when it has none, or it is close to
    * grey.
    */
-  artColor: DominantColor | null,
+  dominantColor: DominantColor | null,
   /**
    * The library revision this was read at.
    */
@@ -1120,7 +1120,7 @@ export type ArtistPage = {
    * The colour of that picture. `null` when it has none, or it is close
    * to grey.
    */
-  artColor: DominantColor | null,
+  dominantColor: DominantColor | null,
   /**
    * The library revision this was read at.
    */
@@ -1154,7 +1154,7 @@ export type ArtistPage = {
    */
   imageId: `image_${string}` | null,
   /**
-   * Whether `artId` is their portrait, not a cover.
+   * Whether `imageId` is their portrait, not a cover.
    */
   portrait: boolean,
 };
@@ -1192,7 +1192,7 @@ export type ArtistRow = {
    */
   imageId: `image_${string}` | null,
   /**
-   * Whether `artId` is their portrait, not a cover.
+   * Whether `imageId` is their portrait, not a cover.
    */
   portrait: boolean,
 };
@@ -3710,7 +3710,8 @@ export type Dsp = {
 };
 
 /**
- * The params of `library.editMetadata`.
+ * The params of `library.editMetadata`. A field it does not name is
+ * refused, so a misspelt `value` never withdraws an edit.
  */
 export type EditMetadataParams = {
   /**
@@ -3845,7 +3846,7 @@ export type FileFacts = {
   /**
    * The source item's ID.
    */
-  itemId: string,
+  sourceItemId: `sourceitem_${string}`,
   /**
    * The file's path under its root.
    */
@@ -6823,10 +6824,11 @@ export type LinkPlayerEvent = { "topic": "playback" } & PlaybackEvent | { "topic
  */
 export type LinkRenewParams = {
   /**
-   * This attempt's ID, made by the satellite. The hub answers one once:
-   * its token is not kept, so the same attempt again is refused.
+   * This attempt's ID, made by the satellite: the command the hub
+   * answers once. Its token is not kept, so the same attempt again is
+   * refused.
    */
-  attempt: string,
+  attempt: `command_${string}`,
   /**
    * The signature, as 128 hex digits, of [`link_renew_proof`] with the
    * key the satellite proved when it joined.
@@ -10707,7 +10709,7 @@ export type SpotifyStream = {
   /**
    * The hardware the sound came out of, when the row says.
    */
-  deviceKind?: HardwareKind,
+  hardwareKind?: HardwareKind,
   /**
    * How that device played it, when the row says.
    */

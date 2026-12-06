@@ -383,9 +383,6 @@ fn the_rows_follow_the_method_table_and_the_topics() {
 #[test]
 fn each_direction_is_the_type_as_serde_has_it_that_way() {
     let document = document(false);
-    for side in [TO_SERVER, FROM_SERVER] {
-        assert_eq!(definition(&document, side, "Id")["type"], "string");
-    }
 
     // A field with a default may be left out of what a server reads.
     let sync = definition(&document, TO_SERVER, "DeviceSyncParams");

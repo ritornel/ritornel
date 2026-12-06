@@ -9,14 +9,76 @@ use serde::{Deserialize, Serialize};
 
 /// A load that may have reached the destination and whose source still needs release.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(from = "KeptMove", into = "KeptMove")]
 pub struct PendingMove {
     pub movement: PlaybackMoveParams,
     pub attempt: Id,
     /// When the load attempt was journaled, as Unix milliseconds. Zero for
     /// journals recorded before this field existed, in which case
     /// [`ServerStore::pending_moves`] falls back to `command_receipt.created_at_ms`.
-    #[serde(default)]
     pub created_at_ms: i64,
+}
+
+/// A [`PendingMove`] as `server_setting` keeps it: bare IDs under the names
+/// it has always had, so a move journaled before an upgrade is still owed.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeptMove {
+    movement: KeptMovement,
+    attempt: Id,
+    #[serde(default)]
+    created_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeptMovement {
+    idempotency_key: Id,
+    from: Id,
+    to: Id,
+    entry_id: Id,
+}
+
+impl From<KeptMove> for PendingMove {
+    fn from(kept: KeptMove) -> Self {
+        let KeptMovement {
+            idempotency_key,
+            from,
+            to,
+            entry_id,
+        } = kept.movement;
+        Self {
+            movement: PlaybackMoveParams {
+                command_id: idempotency_key.into(),
+                from: from.into(),
+                to: to.into(),
+                entry_id: entry_id.into(),
+            },
+            attempt: kept.attempt,
+            created_at_ms: kept.created_at_ms,
+        }
+    }
+}
+
+impl From<PendingMove> for KeptMove {
+    fn from(pending: PendingMove) -> Self {
+        let PlaybackMoveParams {
+            command_id,
+            from,
+            to,
+            entry_id,
+        } = pending.movement;
+        Self {
+            movement: KeptMovement {
+                idempotency_key: command_id.into(),
+                from: from.into(),
+                to: to.into(),
+                entry_id: entry_id.into(),
+            },
+            attempt: pending.attempt,
+            created_at_ms: pending.created_at_ms,
+        }
+    }
 }
 
 impl ServerStore {
@@ -75,11 +137,19 @@ impl ServerStore {
         use rusqlite::OptionalExtension;
         self.read(|db| {
             let mut q = db.prepare(
-                "SELECT value_json FROM server_setting WHERE key GLOB 'move.*' ORDER BY key",
+                "SELECT key, value_json FROM server_setting WHERE key GLOB 'move.*' ORDER BY key",
             )?;
             let mut moves = Vec::new();
-            for row in q.query_map([], |r| r.get::<_, String>(0))? {
-                let mut pending: PendingMove = serde_json::from_str(&row?)?;
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (key, value) = row?;
+                // One row that does not read never holds up the moves that do.
+                let mut pending: PendingMove = match serde_json::from_str(&value) {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        tracing::warn!(%key, %error, "skipping a move journal that does not read");
+                        continue;
+                    }
+                };
                 if pending.created_at_ms == 0
                     && let Some(created) = db
                         .query_row(

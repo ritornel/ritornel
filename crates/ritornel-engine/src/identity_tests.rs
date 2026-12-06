@@ -14,7 +14,8 @@
 //! shorter than the AAC's (`a.m4a`), which policy 1 binds it to and policy
 //! 2 does not.
 
-use ritornel_contract::{DryRunParams, ItemOutcome, PolicyOverrides, ReviewCause};
+use ritornel_catalog::dry_run::{DryRunParams, ItemOutcome, PolicyOverrides};
+use ritornel_contract::ReviewCause;
 use ritornel_domain::Policy;
 
 use crate::scan_tests::Rig;

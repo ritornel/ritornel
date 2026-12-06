@@ -400,7 +400,7 @@ impl Core {
             .issue(&*self.entropy, grant)
             .map_err(internal)?;
         let invite = InviteLink {
-            hub: self.server_id,
+            hub: self.server_id.into(),
             key: self.signer.public_key(),
             routes,
             secret,
@@ -598,8 +598,8 @@ impl Core {
         };
         match &before {
             None if lock(&self.this).role == ServerRole::Unassigned => {}
-            Some(held) if held.hub == invite.hub && held.hub_public_key == invite.key => {}
-            Some(held) if held.hub == invite.hub => {
+            Some(held) if held.hub == invite.hub.into() && held.hub_public_key == invite.key => {}
+            Some(held) if held.hub == invite.hub.into() => {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
                     "that link names this server's hub with another key than the one it was \
@@ -634,7 +634,7 @@ impl Core {
             .block_on(async {
                 let (candidates, mut tried) = link::candidates(&invite.routes).await;
                 let reached = link::first_answer(candidates, |address| {
-                    link::reach(address, invite.hub, &invite.key, &*self.entropy)
+                    link::reach(address, invite.hub.into(), &invite.key, &*self.entropy)
                 })
                 .await;
                 reached.map_err(|failed| {
@@ -659,7 +659,7 @@ impl Core {
                 RpcError::new(ErrorCode::Conflict, why).with_detail("reason", "refused")
             })?;
         let link = HubLink {
-            hub: invite.hub,
+            hub: invite.hub.into(),
             hub_public_key: invite.key,
             hub_name: untrusted_name(&descriptor.name),
             library_id: granted.library_id.into(),
@@ -1031,7 +1031,7 @@ impl Core {
                 attempt,
             ));
             let asked = LinkRenewParams {
-                attempt,
+                attempt: attempt.into(),
                 proof: hex::encode(&proof),
             };
             // Over the link's pinned TLS, which is all an uplink dials.
@@ -1097,7 +1097,12 @@ impl Core {
         let proved = hex::decode_array::<64>(&params.proof).is_some_and(|proof| {
             ritornel_engine::verify_signature(
                 &held.public_key,
-                &link_renew_proof(self.server_id, peer, &held.token_hash, params.attempt),
+                &link_renew_proof(
+                    self.server_id,
+                    peer,
+                    &held.token_hash,
+                    params.attempt.into(),
+                ),
                 &proof,
             )
         });
@@ -1108,7 +1113,7 @@ impl Core {
             ));
         }
         let attempt = Command {
-            id: params.attempt,
+            id: params.attempt.into(),
             fingerprint: Fingerprint::of(LinkRenew::NAME, current.as_bytes()),
         };
         let (session, token) = stores

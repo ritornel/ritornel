@@ -269,7 +269,7 @@ impl Raw {
         let ms_played = whole(self, "ms_played")?
             .filter(|ms| *ms >= 0)
             .ok_or("ms_played")?;
-        let (platform, device_kind, via) = text(self, "platform")?
+        let (platform, hardware_kind, via) = text(self, "platform")?
             .as_deref()
             .map_or((None, None, None), device_words);
         Ok(Row::Music(SpotifyStream {
@@ -287,7 +287,7 @@ impl Raw {
             offline_timestamp: whole(self, "offline_timestamp")?,
             incognito: flag(self, "incognito_mode")?,
             platform,
-            device_kind,
+            hardware_kind,
             via,
         }))
     }
@@ -521,7 +521,7 @@ mod tests {
                 offline_timestamp: Some(1_552_684_000),
                 incognito: Some(false),
                 platform: Some(Platform::Ios),
-                device_kind: None,
+                hardware_kind: None,
                 via: Some(PlayedVia::App),
             }
         );

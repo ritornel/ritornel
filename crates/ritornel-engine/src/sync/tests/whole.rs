@@ -196,7 +196,7 @@ impl Rig {
 
     /// Puts a rule after those there are.
     fn rule(&self, n: u8, role: &str, unit: &str, list: ListKind, query: Query, limit: &str) {
-        let saved = serde_json::to_string(&SavedQuery { list, query }).unwrap();
+        let saved = SavedQuery { list, query }.stored().unwrap();
         self.sql(&format!(
             "INSERT INTO sync_rule
                (public_id, device_id, role, position, query_json, unit, row_limit, rev)

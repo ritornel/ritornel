@@ -781,8 +781,6 @@ fn generate(doc: &Value) -> String {
                     "public typealias {swift_name} = {}\n",
                     field_type(s, &types)
                 )
-            } else if name == "Id" {
-                continue;
             } else if let Some(values) = s["enum"].as_array() {
                 string_enum(
                     &swift_name,

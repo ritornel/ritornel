@@ -70,7 +70,10 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use ritornel_contract::route::{self, Health, HealthStatus};
-use ritornel_contract::{Id, ImageId, NONCE_PARAM, Permission, SourceItemId, TrackId, hex};
+use ritornel_contract::{
+    CONTRACT_VERSION, ContractRange, Id, ImageId, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission,
+    SourceItemId, TrackId, hex,
+};
 use ritornel_engine::playback::FileFacts;
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
@@ -715,6 +718,19 @@ async fn join(State(core): State<Arc<Core>>, transport: Transport, request: Requ
         return (StatusCode::CONFLICT, why).into_response();
     }
     let Ok(asked) = serde_json::from_slice::<ritornel_contract::LinkRequest>(&body) else {
+        // A satellite of another contract version may send what this hub
+        // cannot read, and is told which side to update before anything else.
+        if let Some(satellite) = crate::link::advertised_range(&body)
+            && !ContractRange::CURRENT.overlaps(satellite)
+        {
+            let why = crate::link::versions_incompatible(
+                CONTRACT_VERSION,
+                MIN_CONTRACT_VERSION,
+                satellite.version,
+                satellite.min,
+            );
+            return (StatusCode::CONFLICT, format!("{why}\n")).into_response();
+        }
         return (StatusCode::BAD_REQUEST, "that is not a request to link\n").into_response();
     };
     // It writes both databases.

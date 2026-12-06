@@ -217,10 +217,11 @@ impl JobState {
     }
 }
 
-/// The params of `library.editMetadata`.
+/// The params of `library.editMetadata`. A field it does not name is
+/// refused, so a misspelt `value` never withdraws an edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditMetadataParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,

@@ -1458,7 +1458,7 @@ pub(crate) fn stream(
         offline_timestamp: None,
         incognito: Some(false),
         platform: Some(ritornel_contract::Platform::Mac),
-        device_kind: Some(ritornel_contract::HardwareKind::Computer),
+        hardware_kind: Some(ritornel_contract::HardwareKind::Computer),
         via: Some(ritornel_contract::PlayedVia::App),
     }
 }
@@ -1822,7 +1822,7 @@ fn a_later_reader_says_again_what_a_stream_played_on_and_stores_no_row() {
     // later run says.
     let mut later = first;
     later.platform = None;
-    later.device_kind = Some(HardwareKind::Speaker);
+    later.hardware_kind = Some(HardwareKind::Speaker);
     later.via = Some(PlayedVia::Cast);
     later.skipped = Some(true);
     let again = apply(&rig, 2, vec![later.clone()]);

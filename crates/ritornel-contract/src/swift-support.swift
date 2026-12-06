@@ -27,16 +27,6 @@ public struct SecretString: RawRepresentable, Codable, Hashable, Sendable, Custo
     public init(rawValue: String) { self.rawValue = rawValue }
 }
 
-// The v12 UUID spelling on the wire is lowercase.
-public struct Id: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
-    public var description: String { rawValue }
-    public let rawValue: String
-    public init?(rawValue: String) {
-        guard let uuid = UUID(uuidString: rawValue) else { return nil }
-        self.rawValue = uuid.uuidString.lowercased()
-    }
-}
-
 public enum Patch<T: Codable & Hashable & Sendable>: Codable, Hashable, Sendable {
     case omit, clear, set(T)
 

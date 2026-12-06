@@ -1,4 +1,4 @@
-use ritornel_contract::DryRunParams;
+use ritornel_catalog::dry_run::DryRunParams;
 use ritornel_contract::ProposalId;
 use ritornel_domain::library::Kind;
 

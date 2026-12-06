@@ -375,7 +375,7 @@ impl SyntheticPeer {
     /// One-time invite link pointing at this peer's loopback endpoint.
     pub fn invite_link(&self) -> InviteLink {
         InviteLink {
-            hub: self.core.server_id,
+            hub: self.core.server_id.into(),
             key: self.public_key(),
             routes: vec![self.endpoint.to_string()],
             secret: self.core.invite_secret,
@@ -949,7 +949,7 @@ pub async fn post_link_request(
         name: name.to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
-            invite.hub,
+            invite.hub.into(),
             satellite_id,
             range.version,
             range.min,

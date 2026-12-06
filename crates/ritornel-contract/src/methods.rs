@@ -388,7 +388,7 @@ methods! {
 
     /// `sources.list`: every folder the library scans. Paths are omitted
     /// unless the session also holds `folders:manage`.
-    SourcesList: "sources.list", Query, needs: [StatusRead],
+    SourcesList: "sources.list", Query, needs: [LibraryRead],
     NoParams => SourcesList, on_satellite: Forward;
 
     /// `sources.add`: adds a folder on this server as a named root. The
@@ -692,7 +692,7 @@ methods! {
 
     /// `library.settings`: the library's settings, each with what gave it.
     /// A satellite answers with its hub's.
-    LibrarySettingsCall: "library.settings", Query, needs: [StatusRead],
+    LibrarySettingsCall: "library.settings", Query, needs: [LibraryRead],
     NoParams => LibrarySettings, on_satellite: Forward;
 
     /// `library.setSettings`: changes the library's settings, and keeps

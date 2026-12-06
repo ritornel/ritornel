@@ -581,7 +581,7 @@ pub struct ArtistRow {
     /// Their picture: their portrait where the library has one, else the
     /// cover of their earliest record that has one. `null` when neither.
     pub image_id: Option<ImageId>,
-    /// Whether `artId` is their portrait, not a cover.
+    /// Whether `imageId` is their portrait, not a cover.
     pub portrait: bool,
 }
 

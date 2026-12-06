@@ -286,9 +286,7 @@ fn a_second_server_on_the_same_directory_is_refused_and_the_first_stops_cleanly(
         serde_json::json!({
             "pid": first.pid,
             "endpoint": endpoint,
-            "serverId": ritornel_contract::ServerId::from(
-                first.server_id.parse::<ritornel_contract::Id>().unwrap()
-            ),
+            "serverId": first.server_id,
             "contractVersion": ritornel_contract::CONTRACT_VERSION,
             "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
         })

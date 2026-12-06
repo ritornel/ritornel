@@ -233,7 +233,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         shelf: discography::shelf(record_type, &marks, true),
         tracks,
         versions,
-        art_color: None,
+        dominant_color: None,
         library_revision: revision(connection)?,
     }))
 }

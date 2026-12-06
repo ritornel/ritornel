@@ -177,7 +177,7 @@ fn request_of_desk(scratch: &Scratch, invite: &InviteLink, desk: Id) -> LinkRequ
         name: "desk".to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
-            invite.hub,
+            invite.hub.into(),
             desk,
             CONTRACT_VERSION,
             MIN_CONTRACT_VERSION,
@@ -206,7 +206,7 @@ async fn renew_as(
     greeted(hub, held)
         .await
         .call::<LinkRenew>(&LinkRenewParams {
-            attempt,
+            attempt: attempt.into(),
             proof: proof(scratch, hub.server_id(), desk, held, attempt),
         })
         .await
@@ -564,7 +564,7 @@ async fn a_satellite_joins_its_hub_again_after_the_hub_is_restored() {
         );
         // Nor one that gives itself the hub's ID.
         let mut posing = InviteLink::parse(&elsewhere).unwrap();
-        posing.hub = hub.server_id();
+        posing.hub = hub.server_id().into();
         let refused = join(&desk_client, &posing.to_string()).await.unwrap_err();
         assert_eq!(
             reason(&refused).as_deref(),
@@ -1037,7 +1037,7 @@ async fn both_tokens_work_until_the_new_one_is_used() {
         ] {
             let refused = socket
                 .call::<LinkRenew>(&LinkRenewParams {
-                    attempt,
+                    attempt: attempt.into(),
                     proof: wrong,
                 })
                 .await

@@ -50,12 +50,12 @@ pub struct ArtistGetParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistPage {
-    /// The artist's row. Their `artId` is what their page is drawn from.
+    /// The artist's row. Their `imageId` is what their page is drawn from.
     #[serde(flatten)]
     pub artist: ArtistRow,
     /// The colour of that picture. `null` when it has none, or it is close
     /// to grey.
-    pub art_color: Option<DominantColor>,
+    pub dominant_color: Option<DominantColor>,
     /// The library revision this was read at.
     pub library_revision: u64,
 }
@@ -136,7 +136,7 @@ pub struct AlbumPage {
     pub versions: Vec<AlbumVersion>,
     /// The colour of its cover. `null` when it has none, or it is close to
     /// grey.
-    pub art_color: Option<DominantColor>,
+    pub dominant_color: Option<DominantColor>,
     /// The library revision this was read at.
     pub library_revision: u64,
 }
@@ -176,7 +176,7 @@ mod tests {
                 quality: None,
                 shown: false,
             }],
-            art_color: Some(DominantColor {
+            dominant_color: Some(DominantColor {
                 hue: 212,
                 saturation: 40,
             }),
@@ -190,7 +190,10 @@ mod tests {
         assert_eq!(wire["releaseId"], json!(ReleaseId::from(id(2))));
         assert_eq!(wire["recordType"], json!(null));
         assert_eq!(wire["shelf"], "albums");
-        assert_eq!(wire["artColor"], json!({ "hue": 212, "saturation": 40 }));
+        assert_eq!(
+            wire["dominantColor"],
+            json!({ "hue": 212, "saturation": 40 })
+        );
         assert_eq!(wire["versions"][0]["shown"], false);
         assert_eq!(serde_json::from_value::<AlbumPage>(wire).unwrap(), page);
         let params: AlbumGetParams = serde_json::from_value(

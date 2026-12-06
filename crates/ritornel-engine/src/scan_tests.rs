@@ -2014,8 +2014,8 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
     let dry_run = |rig: &Rig| {
         let run = rig
             .library
-            .dry_run(&ritornel_contract::DryRunParams {
-                policy: ritornel_contract::PolicyOverrides::default(),
+            .dry_run(&ritornel_catalog::dry_run::DryRunParams {
+                policy: ritornel_catalog::dry_run::PolicyOverrides::default(),
                 detail: false,
             })
             .unwrap();

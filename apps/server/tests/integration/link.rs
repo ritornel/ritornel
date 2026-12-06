@@ -215,7 +215,7 @@ fn request_with_versions(
         name: "invented".to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
-            invite.hub,
+            invite.hub.into(),
             server_id,
             contract_version,
             min_contract_version,
@@ -322,7 +322,7 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
 
         let link = invite(&hub, &hub_client).await;
         let parsed = InviteLink::parse(&link).unwrap();
-        assert_eq!(parsed.hub, hub.server_id());
+        assert_eq!(parsed.hub, hub.server_id().into());
         assert_eq!(hex::encode(&parsed.key), hub.public_key());
 
         let joined = join(&desk_client, &link).await.unwrap();
@@ -4719,7 +4719,7 @@ async fn a_conflicting_peer_key_does_not_consume_the_invite() {
         // An imposter tries to claim desk's server_id with a different keypair.
         let imposter_key = ritornel_engine::Signer::from_seed([0x99; 32]);
         let proof = link_request_proof(
-            parsed.hub,
+            parsed.hub.into(),
             desk.server_id(),
             CONTRACT_VERSION,
             MIN_CONTRACT_VERSION,
@@ -6114,35 +6114,38 @@ async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite
         assert_eq!(error.kind(), ErrorCode::Unsupported);
         assert_eq!(error.data.details["contractVersion"], CONTRACT_VERSION);
 
-        // A malformed `POST /v1/link` body over TLS (for example missing
-        // `minContractVersion`) returns 400 Bad Request without burning the invite.
+        // A malformed `POST /v1/link` body over TLS (here missing
+        // `minContractVersion`) returns 400 Bad Request without burning the
+        // invite, and one advertising only versions below the floor 409.
         let link = invite(&hub, &hub_client).await;
         let parsed = InviteLink::parse(&link).unwrap();
-        let malformed_body = serde_json::json!({
-            "secret": hex::encode(&parsed.secret),
-            "serverId": ServerId::from(key()),
-            "name": "malformed-sat",
-            "publicKey": hex::encode(&[0x44u8; 32]),
-            "proof": hex::encode(&[0x55u8; 64]),
-            "contractVersion": MIN_CONTRACT_VERSION - 1,
-        });
-        let answer = ritornel_client::post_over(
-            tls(&hub).await,
-            hub.endpoint(),
-            route::LINK,
-            None,
-            &malformed_body,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            answer.status,
-            400,
-            "{}",
-            String::from_utf8_lossy(&answer.body)
-        );
+        for (version, status) in [(CONTRACT_VERSION, 400), (MIN_CONTRACT_VERSION - 1, 409)] {
+            let malformed_body = serde_json::json!({
+                "secret": hex::encode(&parsed.secret),
+                "serverId": ServerId::from(key()),
+                "name": "malformed-sat",
+                "publicKey": hex::encode(&[0x44u8; 32]),
+                "proof": hex::encode(&[0x55u8; 64]),
+                "contractVersion": version,
+            });
+            let answer = ritornel_client::post_over(
+                tls(&hub).await,
+                hub.endpoint(),
+                route::LINK,
+                None,
+                &malformed_body,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                answer.status,
+                status,
+                "{}",
+                String::from_utf8_lossy(&answer.body)
+            );
+        }
 
-        // Invite still works for a real v14 satellite afterwards.
+        // Invite still works for a real satellite afterwards.
         let (ok_status, ok_body) = post(&hub, &request(&parsed, key(), 7)).await;
         assert_eq!(ok_status, 200, "{ok_body}");
 

@@ -1071,7 +1071,7 @@ fn a_listeners_stream_is_offered_that_listeners_scrobbles_alone() {
             offline_timestamp: None,
             incognito: None,
             platform: None,
-            device_kind: None,
+            hardware_kind: None,
             via: None,
         },
     };

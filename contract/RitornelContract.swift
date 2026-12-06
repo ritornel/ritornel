@@ -27,16 +27,6 @@ public struct SecretString: RawRepresentable, Codable, Hashable, Sendable, Custo
     public init(rawValue: String) { self.rawValue = rawValue }
 }
 
-// The v12 UUID spelling on the wire is lowercase.
-public struct Id: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
-    public var description: String { rawValue }
-    public let rawValue: String
-    public init?(rawValue: String) {
-        guard let uuid = UUID(uuidString: rawValue) else { return nil }
-        self.rawValue = uuid.uuidString.lowercased()
-    }
-}
-
 public enum Patch<T: Codable & Hashable & Sendable>: Codable, Hashable, Sendable {
     case omit, clear, set(T)
 
@@ -468,7 +458,7 @@ public let METHODS: [MethodName: MethodInfo] = [
     .librarySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
     .librarySetRating: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
     .librarySetSettings: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
-    .librarySettings: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
+    .librarySettings: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
     .libraryStats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
     .linkConfirm: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 15),
     .linkCopies: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 15),
@@ -518,7 +508,7 @@ public let METHODS: [MethodName: MethodInfo] = [
     .serversList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 15),
     .sourcesAdd: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 15),
     .sourcesItems: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 15),
-    .sourcesList: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
+    .sourcesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
     .sourcesSetWatching: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 15),
     .tracksGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 15),
     .transcodeRun: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 15),
@@ -1875,9 +1865,9 @@ public enum LinkPlayerEvent: Codable, Hashable, Sendable {
 }
 
 public struct LinkRenewParams: Codable, Hashable, Sendable {
-    public var attempt: Id
+    public var attempt: RitornelID<IDKinds.command>
     public var proof: String
-    public init(attempt: Id, proof: String) {
+    public init(attempt: RitornelID<IDKinds.command>, proof: String) {
         self.attempt = attempt
         self.proof = proof
     }
@@ -3571,8 +3561,8 @@ public struct SourcesItemsParams: Codable, Hashable, Sendable {
 public struct SpotifyStream: Codable, Hashable, Sendable {
     public var album: String?
     public var artist: String
-    public var deviceKind: HardwareKind?
     public var endedAt: Int64
+    public var hardwareKind: HardwareKind?
     public var incognito: Bool?
     public var msPlayed: Int64
     public var offline: Bool?
@@ -3585,11 +3575,11 @@ public struct SpotifyStream: Codable, Hashable, Sendable {
     public var title: String
     public var trackUri: String
     public var via: PlayedVia?
-    public init(album: String? = nil, artist: String, deviceKind: HardwareKind? = nil, endedAt: Int64, incognito: Bool? = nil, msPlayed: Int64, offline: Bool? = nil, offlineTimestamp: Int64? = nil, platform: Platform? = nil, reasonEnd: String? = nil, reasonStart: String? = nil, shuffle: Bool? = nil, skipped: Bool? = nil, title: String, trackUri: String, via: PlayedVia? = nil) {
+    public init(album: String? = nil, artist: String, endedAt: Int64, hardwareKind: HardwareKind? = nil, incognito: Bool? = nil, msPlayed: Int64, offline: Bool? = nil, offlineTimestamp: Int64? = nil, platform: Platform? = nil, reasonEnd: String? = nil, reasonStart: String? = nil, shuffle: Bool? = nil, skipped: Bool? = nil, title: String, trackUri: String, via: PlayedVia? = nil) {
         self.album = album
         self.artist = artist
-        self.deviceKind = deviceKind
         self.endedAt = endedAt
+        self.hardwareKind = hardwareKind
         self.incognito = incognito
         self.msPlayed = msPlayed
         self.offline = offline
@@ -4083,8 +4073,8 @@ public struct ActiveOutputRuntime: Codable, Hashable, Sendable {
 }
 
 public struct AlbumPage: Codable, Hashable, Sendable {
-    public var artColor: DominantColor?
     public var artistCredit: Credit?
+    public var dominantColor: DominantColor?
     public var durationMs: Int64
     public var imageId: RitornelID<IDKinds.image>?
     public var libraryRevision: Int64
@@ -4100,9 +4090,9 @@ public struct AlbumPage: Codable, Hashable, Sendable {
     public var versionCount: Int64
     public var versions: [AlbumVersion]
     public var year: Int64?
-    public init(artColor: DominantColor?, artistCredit: Credit?, durationMs: Int64, imageId: RitornelID<IDKinds.image>?, libraryRevision: Int64, quality: Quality?, recordType: RecordType?, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, title: String?, trackCount: Int64, tracks: [SongRow], versionCount: Int64, versions: [AlbumVersion], year: Int64?) {
-        self.artColor = artColor
+    public init(artistCredit: Credit?, dominantColor: DominantColor?, durationMs: Int64, imageId: RitornelID<IDKinds.image>?, libraryRevision: Int64, quality: Quality?, recordType: RecordType?, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, title: String?, trackCount: Int64, tracks: [SongRow], versionCount: Int64, versions: [AlbumVersion], year: Int64?) {
         self.artistCredit = artistCredit
+        self.dominantColor = dominantColor
         self.durationMs = durationMs
         self.imageId = imageId
         self.libraryRevision = libraryRevision
@@ -4119,11 +4109,11 @@ public struct AlbumPage: Codable, Hashable, Sendable {
         self.versions = versions
         self.year = year
     }
-    private enum CodingKeys: String, CodingKey { case artColor, artistCredit, durationMs, imageId, libraryRevision, quality, recordType, ref, releaseGroupId, releaseId, shelf, title, trackCount, tracks, versionCount, versions, year }
+    private enum CodingKeys: String, CodingKey { case artistCredit, dominantColor, durationMs, imageId, libraryRevision, quality, recordType, ref, releaseGroupId, releaseId, shelf, title, trackCount, tracks, versionCount, versions, year }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.artColor = try c.decode(DominantColor?.self, forKey: .artColor)
         self.artistCredit = try c.decode(Credit?.self, forKey: .artistCredit)
+        self.dominantColor = try c.decode(DominantColor?.self, forKey: .dominantColor)
         self.durationMs = try c.decode(Int64.self, forKey: .durationMs)
         self.imageId = try c.decode(RitornelID<IDKinds.image>?.self, forKey: .imageId)
         self.libraryRevision = try c.decode(Int64.self, forKey: .libraryRevision)
@@ -4142,8 +4132,8 @@ public struct AlbumPage: Codable, Hashable, Sendable {
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.artColor, forKey: .artColor)
         try c.encode(self.artistCredit, forKey: .artistCredit)
+        try c.encode(self.dominantColor, forKey: .dominantColor)
         try c.encode(self.durationMs, forKey: .durationMs)
         try c.encode(self.imageId, forKey: .imageId)
         try c.encode(self.libraryRevision, forKey: .libraryRevision)
@@ -4452,18 +4442,18 @@ public struct AppliedRun: Codable, Hashable, Sendable {
 
 public struct ArtistPage: Codable, Hashable, Sendable {
     public var albumCount: Int64
-    public var artColor: DominantColor?
     public var artistId: RitornelID<IDKinds.artist>
+    public var dominantColor: DominantColor?
     public var imageId: RitornelID<IDKinds.image>?
     public var libraryRevision: Int64
     public var name: String?
     public var portrait: Bool
     public var sortName: String?
     public var trackCount: Int64
-    public init(albumCount: Int64, artColor: DominantColor?, artistId: RitornelID<IDKinds.artist>, imageId: RitornelID<IDKinds.image>?, libraryRevision: Int64, name: String?, portrait: Bool, sortName: String?, trackCount: Int64) {
+    public init(albumCount: Int64, artistId: RitornelID<IDKinds.artist>, dominantColor: DominantColor?, imageId: RitornelID<IDKinds.image>?, libraryRevision: Int64, name: String?, portrait: Bool, sortName: String?, trackCount: Int64) {
         self.albumCount = albumCount
-        self.artColor = artColor
         self.artistId = artistId
+        self.dominantColor = dominantColor
         self.imageId = imageId
         self.libraryRevision = libraryRevision
         self.name = name
@@ -4471,12 +4461,12 @@ public struct ArtistPage: Codable, Hashable, Sendable {
         self.sortName = sortName
         self.trackCount = trackCount
     }
-    private enum CodingKeys: String, CodingKey { case albumCount, artColor, artistId, imageId, libraryRevision, name, portrait, sortName, trackCount }
+    private enum CodingKeys: String, CodingKey { case albumCount, artistId, dominantColor, imageId, libraryRevision, name, portrait, sortName, trackCount }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.albumCount = try c.decode(Int64.self, forKey: .albumCount)
-        self.artColor = try c.decode(DominantColor?.self, forKey: .artColor)
         self.artistId = try c.decode(RitornelID<IDKinds.artist>.self, forKey: .artistId)
+        self.dominantColor = try c.decode(DominantColor?.self, forKey: .dominantColor)
         self.imageId = try c.decode(RitornelID<IDKinds.image>?.self, forKey: .imageId)
         self.libraryRevision = try c.decode(Int64.self, forKey: .libraryRevision)
         self.name = try c.decode(String?.self, forKey: .name)
@@ -4487,8 +4477,8 @@ public struct ArtistPage: Codable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.albumCount, forKey: .albumCount)
-        try c.encode(self.artColor, forKey: .artColor)
         try c.encode(self.artistId, forKey: .artistId)
+        try c.encode(self.dominantColor, forKey: .dominantColor)
         try c.encode(self.imageId, forKey: .imageId)
         try c.encode(self.libraryRevision, forKey: .libraryRevision)
         try c.encode(self.name, forKey: .name)
@@ -6951,17 +6941,17 @@ public struct FileFacts: Codable, Hashable, Sendable {
     public var artist: String?
     public var disc: Int64?
     public var durationMs: Int64?
-    public var itemId: Id
     public var path: String
+    public var sourceItemId: RitornelID<IDKinds.sourceitem>
     public var title: String?
     public var track: Int64?
-    public init(album: String? = nil, artist: String? = nil, disc: Int64? = nil, durationMs: Int64? = nil, itemId: Id, path: String, title: String? = nil, track: Int64? = nil) {
+    public init(album: String? = nil, artist: String? = nil, disc: Int64? = nil, durationMs: Int64? = nil, path: String, sourceItemId: RitornelID<IDKinds.sourceitem>, title: String? = nil, track: Int64? = nil) {
         self.album = album
         self.artist = artist
         self.disc = disc
         self.durationMs = durationMs
-        self.itemId = itemId
         self.path = path
+        self.sourceItemId = sourceItemId
         self.title = title
         self.track = track
     }

@@ -37,6 +37,25 @@ struct BatchRequest {
     profile: Profile,
 }
 
+/// What came of one appearance of an encode batch, as `job.checkpoint_json`
+/// keeps it: by its bare appearance ID, as it always has.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeptItem {
+    appearance_id: Id,
+    #[serde(flatten)]
+    outcome: TranscodeOutcome,
+}
+
+impl From<KeptItem> for TranscodeItem {
+    fn from(kept: KeptItem) -> Self {
+        Self {
+            track_id: kept.appearance_id.into(),
+            outcome: kept.outcome,
+        }
+    }
+}
+
 /// What is to be done for one appearance of a batch.
 enum Planned {
     Encode(EncodeItem),
@@ -274,8 +293,8 @@ impl Core {
                 .appearances
                 .into_iter()
                 .zip(outcomes.into_iter().flatten())
-                .map(|(appearance_id, outcome)| TranscodeItem {
-                    track_id: appearance_id.into(),
+                .map(|(appearance_id, outcome)| KeptItem {
+                    appearance_id,
                     outcome,
                 })
                 .collect();

@@ -114,7 +114,7 @@ mod tests {
 
     fn file(byte: u8, path: &str, album: &str, ms: u64) -> FileFacts {
         FileFacts {
-            item_id: Id::from_bytes([byte; 16]),
+            source_item_id: Id::from_bytes([byte; 16]).into(),
             path: path.to_owned(),
             title: Some("Glass Pier".to_owned()),
             artist: Some("Ninefold".to_owned()),

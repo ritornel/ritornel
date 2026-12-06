@@ -137,20 +137,27 @@ impl Catalog {
     }
 
     /// The key a row of a list of `kind` is held by, from the ID a client
-    /// knows it by: the row's prefixed ID, or its bare UUID. `None` if no row
-    /// of that kind has that ID.
+    /// knows it by: the row's prefixed ID, which names the kind of album it
+    /// is, or its bare UUID, which may name either. `None` if no row of that
+    /// kind has that ID.
     pub fn list_key(&self, kind: ListKind, id: &str) -> Result<Option<i64>, Error> {
+        use open::AlbumKind;
         use ritornel_contract::{ArtistId, ReleaseGroupId, ReleaseId, TrackId};
         let typed = match kind {
-            ListKind::Artists => id.parse::<ArtistId>().map(crate::Id::from),
-            ListKind::Albums => (id.parse::<ReleaseGroupId>().map(crate::Id::from))
-                .or_else(|_| id.parse::<ReleaseId>().map(crate::Id::from)),
-            ListKind::Songs => id.parse::<TrackId>().map(crate::Id::from),
+            ListKind::Artists => id.parse::<ArtistId>().map(|id| (id.into(), None)),
+            ListKind::Albums => (id.parse::<ReleaseGroupId>())
+                .map(|id| (id.into(), Some(AlbumKind::Group)))
+                .or_else(|_| {
+                    let release = id.parse::<ReleaseId>()?;
+                    Ok((release.into(), Some(AlbumKind::Release)))
+                }),
+            ListKind::Songs => id.parse::<TrackId>().map(|id| (id.into(), None)),
         };
-        let Ok(id) = typed.or_else(|_| id.parse::<crate::Id>()) else {
+        let Ok((id, album)) = typed.or_else(|_| id.parse::<crate::Id>().map(|id| (id, None)))
+        else {
             return Ok(None);
         };
-        self.read(move |connection| open::key_of(connection, kind, id))
+        self.read(move |connection| open::key_of(connection, kind, id, album))
     }
 
     /// The index in `resolved` of the first row whose sort text starts with

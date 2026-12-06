@@ -1341,7 +1341,7 @@ impl Artist {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let title = format!("You and {}", self.name);
-        let color = self.page.as_ref().and_then(|page| page.art_color);
+        let color = self.page.as_ref().and_then(|page| page.dominant_color);
         let picture = pictured(Some(history)).map(|(history, span)| {
             record::years(title.clone(), &history.years, span, color, window)
         });
@@ -1652,7 +1652,7 @@ impl Render for Artist {
             playable: artist.is_some_and(|artist| artist.artist.track_count > 0),
             round: true,
             backdrop: self.banner_blur.clone(),
-            color: theme::deep(artist.and_then(|artist| artist.art_color)),
+            color: theme::deep(artist.and_then(|artist| artist.dominant_color)),
             face: self.face.clone(),
             hung: None,
             portrait: self
@@ -1875,7 +1875,7 @@ mod tests {
                         "trackCount": 0,
                         "imageId": ImageId::from(art),
                         "portrait": true,
-                        "artColor": null,
+                        "dominantColor": null,
                         "libraryRevision": 1,
                     })),
                     "list.open" => Ok(json!({

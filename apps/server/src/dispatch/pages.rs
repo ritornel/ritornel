@@ -31,7 +31,7 @@ impl Core {
     /// source reads a file and decodes it whole, so that is left to a cover
     /// thread, which keeps it for the next read of the page, and this page
     /// is drawn without it. A picture that cannot be read has none.
-    fn art_color(
+    fn dominant_color(
         &self,
         stores: &Stores,
         library: &Arc<LibraryStore>,
@@ -68,10 +68,11 @@ impl Core {
                 .artist_row(params.artist_id.into())
                 .map_err(failed)?
                 .ok_or_else(|| not_found("artist"))?;
-            let art_color = self.art_color(stores, library, artist.image_id.map(Into::into));
+            let dominant_color =
+                self.dominant_color(stores, library, artist.image_id.map(Into::into));
             Ok(ArtistPage {
                 artist,
-                art_color,
+                dominant_color,
                 library_revision: revision,
             })
         })
@@ -111,7 +112,8 @@ impl Core {
                 .album_page(params.album)
                 .map_err(failed)?
                 .ok_or_else(|| not_found("album"))?;
-            page.art_color = self.art_color(stores, library, page.tile.image_id.map(Into::into));
+            page.dominant_color =
+                self.dominant_color(stores, library, page.tile.image_id.map(Into::into));
             Ok(page)
         })
     }

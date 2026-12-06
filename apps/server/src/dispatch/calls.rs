@@ -6,8 +6,8 @@ use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{ImagesImport, JobsCancel, LibraryScan, Method, SourcesAdd};
 use ritornel_contract::{
-    ErrorCode, Event, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams, Job,
-    JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
+    CommandId, ErrorCode, Event, Id, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams,
+    Job, JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
     JobsEvent, JobsList, LibraryStats, Receipt, ReviewList, RpcError, ScanStartParams, ScanStarted,
     Source, SourceAdded, SourceKind, SourcesAddParams, SourcesList,
 };
@@ -104,18 +104,19 @@ fn transcodes(
     job: &ritornel_engine::Job,
     show_paths: bool,
 ) -> Result<Vec<ritornel_contract::TranscodeItem>, RpcError> {
-    use super::transcode::ENCODE_JOB;
+    use super::transcode::{ENCODE_JOB, KeptItem};
     use ritornel_contract::{TranscodeItem, TranscodeOutcome};
     if job.kind != ENCODE_JOB || job.state != ritornel_engine::JobState::Succeeded {
         return Ok(Vec::new());
     }
-    let mut items: Vec<TranscodeItem> = job
+    let kept: Vec<KeptItem> = job
         .checkpoint_json
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
         .map_err(|_| RpcError::new(ErrorCode::Internal, "invalid transcode job result"))?
         .unwrap_or_default();
+    let mut items: Vec<TranscodeItem> = kept.into_iter().map(Into::into).collect();
     if !show_paths {
         for item in &mut items {
             if let TranscodeOutcome::Failed { reason } = &mut item.outcome {
@@ -159,12 +160,34 @@ fn stored_result<T: serde::de::DeserializeOwned>(
     method: &str,
     written: &ritornel_engine::Written,
 ) -> Result<T, RpcError> {
-    serde_json::from_str(&written.result_json).map_err(|error| {
+    kept_result(&written.result_json).map_err(|error| {
         RpcError::new(
             ErrorCode::Internal,
             format!("the stored result of {method} could not be read: {error}"),
         )
     })
+}
+
+/// A result the library kept. One kept before contract 15 names its command
+/// by a bare UUID and its revision as `revision`, and is read as it would be
+/// written now.
+fn kept_result<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, serde_json::Error> {
+    let mut value: serde_json::Value = serde_json::from_str(json)?;
+    if let Some(result) = value.as_object_mut() {
+        let bare = result
+            .get("commandId")
+            .and_then(|id| id.as_str()?.parse::<Id>().ok());
+        if let Some(bare) = bare {
+            result.insert(
+                "commandId".to_owned(),
+                CommandId::from(bare).to_string().into(),
+            );
+        }
+        if let Some(revision) = result.remove("revision") {
+            result.entry("libraryRevision").or_insert(revision);
+        }
+    }
+    serde_json::from_value(value)
 }
 
 /// A root's name, trimmed, after checking it and the folder's path.
@@ -476,7 +499,7 @@ impl Core {
             // A receipt that will not read is as good as one pruned.
             last_import: last
                 .and_then(|last| last.result_json)
-                .and_then(|json| serde_json::from_str(&json).ok()),
+                .and_then(|json| kept_result(&json).ok()),
         })
     }
 
@@ -572,7 +595,8 @@ impl Core {
             dedupe_key: source.name,
             target_kind: "source",
             target: source.public_id,
-            params_json: serde_json::to_string(params).unwrap_or_default(),
+            // Kept bare, as `job` keeps every ID; nothing reads it back.
+            params_json: serde_json::json!({ "sourceId": source.public_id }).to_string(),
             session: session.public_id(),
         };
         let (started, created) = stores
@@ -701,30 +725,68 @@ impl Core {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_job_shows_no_path_to_a_session_without_folders() {
-        let scanning = ritornel_engine::Job {
+    fn job(kind: &str, state: ritornel_engine::JobState) -> ritornel_engine::Job {
+        ritornel_engine::Job {
             id: 1,
             public_id: ritornel_contract::Id::from_bytes([1; 16]),
-            kind: LibraryScan::NAME.to_owned(),
+            kind: kind.to_owned(),
             target: None,
             target_kind: None,
             params_json: "{}".to_owned(),
-            state: ritornel_engine::JobState::Running,
+            state,
             step: 0,
             checkpoint_json: None,
             cancel_requested: false,
-            done: 1,
-            total: Some(2),
+            done: 0,
+            total: None,
             bytes: 0,
             failed: 0,
             skipped: 0,
-            label: Some("Invented Artist/Invented Album/01 Song.flac".to_owned()),
-            error: Some("/srv/invented/music: permission denied".to_owned()),
+            label: None,
+            error: None,
             created_at_ms: 0,
             started_at_ms: None,
             finished_at_ms: None,
-        };
+        }
+    }
+
+    #[test]
+    fn encode_result_kept_before_upgrade_reads() {
+        let bare = Id::from_bytes([0x0b; 16]);
+        let mut ended = job(
+            super::super::transcode::ENCODE_JOB,
+            ritornel_engine::JobState::Succeeded,
+        );
+        ended.checkpoint_json = Some(format!(
+            r#"[{{"appearanceId":"{bare}","outcome":"passed_through"}}]"#
+        ));
+        let items = transcodes(&ended, true).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(Id::from(items[0].track_id), bare);
+        assert_eq!(
+            items[0].outcome,
+            ritornel_contract::TranscodeOutcome::PassedThrough
+        );
+    }
+
+    #[test]
+    fn import_receipt_kept_before_upgrade_reads() {
+        let bare = Id::from_bytes([0x0c; 16]);
+        let kept = format!(
+            r#"{{"commandId":"{bare}","status":"done","revision":7,"artists":3,"byMbid":1,
+                "byName":1,"without":1,"unreadable":0,"dropped":0,"ambiguous":0}}"#
+        );
+        let read: ImagesImported = kept_result(&kept).unwrap();
+        assert_eq!(read.receipt.command_id, CommandId::from(bare));
+        assert_eq!(read.receipt.library_revision, Some(7));
+        assert_eq!(read.artists, 3);
+    }
+
+    #[test]
+    fn a_job_shows_no_path_to_a_session_without_folders() {
+        let mut scanning = job("scan", ritornel_engine::JobState::Running);
+        scanning.label = Some("Invented Artist/Invented Album/01 Song.flac".to_owned());
+        scanning.error = Some("/srv/invented/music: permission denied".to_owned());
         let shown = job_for(&scanning, true);
         assert!(shown.label.is_some() && shown.error.is_some());
         let hidden = job_for(&scanning, false);

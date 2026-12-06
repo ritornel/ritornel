@@ -11,7 +11,7 @@
 //! every test is cut off, with a message, if it has not finished in
 //! [`WAIT`].
 
-use ritornel_contract::{LibraryId, ServerId, SourceId};
+use ritornel_contract::{LibraryId, SourceId};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1326,7 +1326,6 @@ async fn a_limited_session_may_not_ask_for_the_status_or_change_anything() {
         assert_eq!((code, retryable), (ErrorCode::Forbidden, false));
         assert!(!running.data_dir().join("library.db").exists());
         for forbidden in [
-            refused(client.call::<SourcesList>(&NoParams {}).await),
             refused(
                 client
                     .call::<SourcesAdd>(&SourcesAddParams {
@@ -1373,6 +1372,8 @@ async fn a_limited_session_may_not_ask_for_the_status_or_change_anything() {
             .await
             .unwrap();
         let (code, ..) = refused(client.call::<LibraryStats>(&NoParams {}).await);
+        assert_eq!(code, ErrorCode::Unavailable);
+        let (code, ..) = refused(client.call::<SourcesList>(&NoParams {}).await);
         assert_eq!(code, ErrorCode::Unavailable);
     })
     .await;
@@ -1876,7 +1877,7 @@ async fn a_taken_default_port_falls_back_to_one_the_system_picks() {
             json!({
                 "pid": std::process::id(),
                 "endpoint": format!("127.0.0.1:{}", endpoint.port()),
-                "serverId": ServerId::from(server.server_id()),
+                "serverId": server.server_id(),
                 "contractVersion": CONTRACT_VERSION,
                 "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
             })
@@ -2109,7 +2110,7 @@ async fn what_answers_for_a_live_server_and_is_not_it_is_sent_no_credential() {
             let contents = json!({
                 "pid": std::process::id(),
                 "endpoint": endpoint,
-                "serverId": ServerId::from(server_id),
+                "serverId": server_id,
                 "contractVersion": CONTRACT_VERSION,
                 "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
             });
@@ -2201,7 +2202,7 @@ async fn a_server_that_speaks_another_contract_version_is_not_connected_to() {
     bounded(async {
         let server_id = Id::from_bytes([0x22; 16]);
         let newer = json!({
-            "serverId": ServerId::from(server_id),
+            "serverId": server_id,
             "name": "from the future",
             "role": "hub",
             "contractVersion": CONTRACT_VERSION + 1,
@@ -2216,7 +2217,7 @@ async fn a_server_that_speaks_another_contract_version_is_not_connected_to() {
         let named = json!({
             "pid": std::process::id(),
             "endpoint": stranger.endpoint,
-            "serverId": ServerId::from(server_id),
+            "serverId": server_id,
             "contractVersion": CONTRACT_VERSION + 1,
             "minContractVersion": CONTRACT_VERSION + 1,
         });
@@ -2322,7 +2323,7 @@ async fn scoped_roles_redact_paths_and_enforce_method_and_topic_permissions() {
         let owner_sources = owner.call::<SourcesList>(&NoParams {}).await.unwrap();
         assert_eq!(owner_sources.sources[0].path.as_deref(), music.to_str());
 
-        // Monitor sees status, jobs, and sources (without paths), but cannot read library catalog.
+        // Monitor sees status and jobs, but cannot read the library or its sources.
         let (tx, rx) = running.server.connect_in_memory(TokenRole::Monitor);
         let monitor = Client::over_memory(tx, rx);
         let desc = monitor.hello(&hello()).await.unwrap();
@@ -2334,10 +2335,10 @@ async fn scoped_roles_redact_paths_and_enforce_method_and_topic_permissions() {
         if let Some(backup) = &status.backup {
             assert_eq!(backup.place, None);
         }
-        let sources = monitor.call::<SourcesList>(&NoParams {}).await.unwrap();
-        assert_eq!(sources.sources.len(), 1);
-        assert_eq!(sources.sources[0].name, "Music");
-        assert_eq!(sources.sources[0].path, None);
+        assert_eq!(
+            refused(monitor.call::<SourcesList>(&NoParams {}).await).0,
+            ErrorCode::Forbidden
+        );
         assert_eq!(
             refused(monitor.call_raw("server.settings", json!({})).await).0,
             ErrorCode::Forbidden

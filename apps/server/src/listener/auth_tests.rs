@@ -175,7 +175,7 @@ impl Fixture {
             name: format!("sat-{seed}"),
             public_key: hex::encode(&signer.public_key()),
             proof: hex::encode(&signer.sign(&link_request_proof(
-                invite.hub,
+                invite.hub.into(),
                 server_id,
                 CONTRACT_VERSION,
                 MIN_CONTRACT_VERSION,

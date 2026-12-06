@@ -1172,7 +1172,7 @@ impl Render for Album {
                     format!("You and this {kind}"),
                     &history.years,
                     span,
-                    page.art_color,
+                    page.dominant_color,
                     window,
                 )
             });
@@ -1299,7 +1299,7 @@ impl Render for Album {
             playable: page.as_ref().is_some_and(|page| !page.tracks.is_empty()),
             round: false,
             backdrop: self.banner_blur.clone(),
-            color: theme::deep(page.as_ref().and_then(|page| page.art_color)),
+            color: theme::deep(page.as_ref().and_then(|page| page.dominant_color)),
             face: self.face.clone(),
             hung,
             portrait: None,

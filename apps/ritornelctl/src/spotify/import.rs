@@ -430,7 +430,7 @@ mod tests {
             offline_timestamp: None,
             incognito: None,
             platform: None,
-            device_kind: None,
+            hardware_kind: None,
             via: None,
         }
     }

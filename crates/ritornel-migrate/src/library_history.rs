@@ -199,7 +199,7 @@ fn detail(transaction: &Transaction<'_>, row: &Row<'_>) -> Result<Detail, Error>
                 offline_timestamp: row.get(at + 37)?,
                 incognito: row.get(at + 38)?,
                 platform: None,
-                device_kind: None,
+                hardware_kind: None,
                 via: None,
             };
             // The payload was written from the same stream as the rows: a

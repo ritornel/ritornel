@@ -90,7 +90,7 @@ async fn coloured_artist(client: &Client, artist_id: Id) -> ArtistPage {
             })
             .await
             .unwrap();
-        if page.art_color.is_some() {
+        if page.dominant_color.is_some() {
             return page;
         }
         assert!(
@@ -581,13 +581,13 @@ async fn an_artist_is_their_row_with_the_colour_of_their_picture(via: Via) {
         .await
         .unwrap();
     assert_eq!(
-        (first.artist.clone(), first.art_color),
+        (first.artist.clone(), first.dominant_color),
         (calla.clone(), None)
     );
     let page = coloured_artist(&client, calla.artist_id.into()).await;
     assert_eq!(page.artist, calla);
     let art = page.artist.image_id.unwrap();
-    let color = page.art_color.expect("a painted cover has a colour");
+    let color = page.dominant_color.expect("a painted cover has a colour");
     assert!(color.hue < 360 && color.saturation <= 100);
     // Kept with the covers, and the same when asked again.
     let kept = running
@@ -602,7 +602,7 @@ async fn an_artist_is_their_row_with_the_colour_of_their_picture(via: Via) {
         })
         .await
         .unwrap();
-    assert_eq!(again.art_color, Some(color));
+    assert_eq!(again.dominant_color, Some(color));
 
     // An artist none of whose records has a cover has no colour either.
     let trio = artist(&client, "Bram Kowal Trio").await;
@@ -612,7 +612,7 @@ async fn an_artist_is_their_row_with_the_colour_of_their_picture(via: Via) {
         })
         .await
         .unwrap();
-    assert_eq!((page.artist.image_id, page.art_color), (None, None));
+    assert_eq!((page.artist.image_id, page.dominant_color), (None, None));
     assert_eq!(page.artist.album_count, 2);
 
     // Names in other scripts are found and read back as written.

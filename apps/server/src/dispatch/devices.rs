@@ -11,8 +11,8 @@ use ritornel_contract::methods::{
     DevicesUnmanaged, Method,
 };
 use ritornel_contract::{
-    AddDeviceFolderParams, CommandId, Device as WireDevice, DeviceActivity, DeviceAmount,
-    DeviceAttention, DeviceAttentionCode, DeviceAttentionLevel, DeviceAttentionReason, DeviceBasis,
+    AddDeviceFolderParams, Device as WireDevice, DeviceActivity, DeviceAmount, DeviceAttention,
+    DeviceAttentionCode, DeviceAttentionLevel, DeviceAttentionReason, DeviceBasis,
     DeviceCapabilities, DeviceChange, DeviceClock, DeviceCommandParams, DeviceConflict,
     DeviceConflictSide, DeviceConnection, DeviceDetail, DeviceDone, DeviceFacts, DeviceFamily,
     DeviceFormats, DeviceGroupBy, DeviceGroupRow, DeviceIcon, DeviceKind, DeviceLastSync,
@@ -22,10 +22,9 @@ use ritornel_contract::{
     DeviceProblem, DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRoom, DeviceRow,
     DeviceSetup, DeviceSpeed, DeviceStart, DeviceStarted, DeviceSyncParams, DeviceTrackRow,
     DeviceUnmanaged, DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, DevicesEvent, ErrorCode,
-    Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ReceiptStatus,
-    ResolveDeviceParams, RpcError, SetDeviceParams, SyncActionError, SyncActionKind,
-    SyncActionState, SyncActions, SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun,
-    SyncRunError, SyncRunState,
+    Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ResolveDeviceParams, RpcError,
+    SetDeviceParams, SyncActionError, SyncActionKind, SyncActionState, SyncActions,
+    SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
 };
 use ritornel_engine::sync::{
     ChooseSyncError, Eject, FolderRefused, MarkerState, NewTarget, Overlaps, PlanRow, Policy,
@@ -98,16 +97,6 @@ fn in_library(error: ritornel_engine::Error) -> RpcError {
 
 fn stored(error: ritornel_engine::Error) -> RpcError {
     failed(Error::Store(error))
-}
-
-fn receipt(command: CommandId, status: ReceiptStatus, revision: Option<u64>) -> Receipt {
-    Receipt {
-        command_id: command,
-        status,
-        library_revision: revision,
-        catalog_revision: None,
-        projected: None,
-    }
 }
 
 fn no_plan(failed: crate::devices::NoPlan) -> RpcError {
@@ -1556,7 +1545,7 @@ impl Core {
         target: Id,
     ) -> Result<DeviceUpdated, RpcError> {
         Ok(DeviceUpdated {
-            receipt: receipt(command.into(), ReceiptStatus::Done, rev.map(revision)),
+            receipt: Receipt::done(command.into(), rev.map(revision)),
             device: at.device(target)?,
         })
     }
@@ -2090,7 +2079,7 @@ impl Core {
             fingerprint: fingerprint::<DevicesSync>(&params)?,
         };
         let started = |job: &ritornel_engine::Job| DeviceStarted {
-            receipt: receipt(command.id.into(), ReceiptStatus::Accepted, None),
+            receipt: Receipt::accepted(command.id.into(), None),
             sync_run_id: crate::devices::run_of(job.public_id).into(),
             job: super::calls::job_for(job, show_paths),
         };
@@ -2199,7 +2188,7 @@ impl Core {
             fingerprint: fingerprint::<DevicesEject>(&params)?,
         };
         let done = DeviceDone {
-            receipt: receipt(command.id.into(), ReceiptStatus::Done, None),
+            receipt: Receipt::done(command.id.into(), None),
         };
         // What an eject came to, where it is known to be over.
         let over = |came_to: &Eject| match came_to {
@@ -2394,7 +2383,7 @@ impl Core {
             fingerprint: fingerprint::<DevicesForget>(&params)?,
         };
         let done = |rev: i64| DeviceDone {
-            receipt: receipt(command.id.into(), ReceiptStatus::Done, Some(revision(rev))),
+            receipt: Receipt::done(command.id.into(), Some(revision(rev))),
         };
         if let Some(written) = at.library.replay(&command).map_err(in_library)? {
             return Ok(done(written.revision));

@@ -30,7 +30,7 @@ use std::time::Duration;
 /// How a program reads an environment variable.
 pub use ritornel_contract::local::Env;
 use ritornel_contract::local::{self, Preparing, PreparingJson, ServerJson};
-use ritornel_contract::{ContractRange, PublicDescriptor, SocketTicket};
+use ritornel_contract::{ContractRange, Id, PublicDescriptor, SocketTicket};
 use tokio::net::TcpStream;
 
 use crate::{Client, Credential, Error, NotRunning, http};
@@ -258,7 +258,7 @@ pub async fn find(data_dir: &Path) -> Result<LocalServer, Error> {
 
     let endpoint = named.endpoint;
     let descriptor = match tokio::time::timeout(ANSWER_WAIT, http::descriptor(endpoint)).await {
-        Ok(Ok(descriptor)) if descriptor.server_id == named.server_id => descriptor,
+        Ok(Ok(descriptor)) if Id::from(descriptor.server_id) == named.server_id => descriptor,
         Ok(Ok(_) | Err(Error::Protocol(_) | Error::Refused { .. })) => {
             return Err(not_running(NotRunning::AnotherServer(endpoint)));
         }
@@ -423,9 +423,8 @@ mod tests {
     }
 
     fn server_json(pid: u32, endpoint: &str) -> String {
-        let id = format!("server_{}", "1".repeat(32));
         format!(
-            r#"{{"pid":{pid},"endpoint":"{endpoint}","serverId":"{id}","contractVersion":{CONTRACT_VERSION},"minContractVersion":{MIN_CONTRACT_VERSION}}}"#
+            r#"{{"pid":{pid},"endpoint":"{endpoint}","serverId":"11111111-1111-1111-1111-111111111111","contractVersion":{CONTRACT_VERSION},"minContractVersion":{MIN_CONTRACT_VERSION}}}"#
         )
     }
 
