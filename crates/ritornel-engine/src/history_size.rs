@@ -396,7 +396,7 @@ fn imported_size() {
                     client: None,
                 },
                 |write| {
-                    ritornel_history::history_store::catalog_changed(write, None)?;
+                    ritornel_history::catalog_changed(write, None)?;
                     Ok(String::new())
                 },
             )

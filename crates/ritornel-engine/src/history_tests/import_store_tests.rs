@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use ritornel_history::import_store::{
+use ritornel_history::test_helpers::{
     DUPLICATE_NOTE, match_account_in_write, match_subjects_in_write, provider_key,
 };
 use ritornel_source::{Batch, Identifiers, ImportRecord, Love, Span, TrackText};
@@ -512,7 +512,7 @@ fn a_full_read_never_leaves_fewer_counted_than_the_source_lists() {
                 client: None,
             },
             move |write| {
-                ritornel_history::history_store::exclude(
+                ritornel_history::test_helpers::exclude(
                     write,
                     &[first],
                     "the owner's",
@@ -787,7 +787,7 @@ impl Rig {
                         "UPDATE source_item SET current_recording_id = ?2 WHERE id = ?1",
                         (item, recording),
                     )?;
-                    ritornel_history::history_store::rebind(write)?;
+                    ritornel_history::test_helpers::rebind(write)?;
                     Ok(String::new())
                 },
             )

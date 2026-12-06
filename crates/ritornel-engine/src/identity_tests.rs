@@ -3265,7 +3265,7 @@ fn history_hook_hears_only_what_history_reads() {
     rig.library
         .on_history_input_change(Arc::new(move |write, inputs| {
             seen.lock().unwrap().push(inputs.cloned());
-            ritornel_history::history_store::catalog_changed(write, inputs)
+            ritornel_history::catalog_changed(write, inputs)
         }));
     let drain = || -> Vec<Option<HistoryInputs>> { heard.lock().unwrap().drain(..).collect() };
     rig.put(FLAC, "a.flac");

@@ -1116,8 +1116,7 @@ fn link_plays(
 /// is the echo of its listen depends on the delivery's state and on the
 /// names the service took it under. With no import of that second on that
 /// account there is nothing to move.
-#[doc(hidden)]
-pub fn rederive_delivery(write: &Write<'_>, delivery: i64) -> Result<(), Error> {
+pub(crate) fn rederive_delivery(write: &Write<'_>, delivery: i64) -> Result<(), Error> {
     rederive_delivery_by(write, delivery, PlayRule::CURRENT)
 }
 
@@ -1507,8 +1506,7 @@ fn insert_correction(
 /// says `note` and whose payload names its `reason` where it has one, and
 /// derives their plays again by `rule`. Nothing is removed, and a
 /// correction is revoked as any other is.
-#[doc(hidden)]
-pub fn exclude(
+pub(crate) fn exclude(
     write: &Write<'_>,
     targets: &[i64],
     note: &str,
@@ -1827,8 +1825,7 @@ pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Res
 /// Derives again the plays whose binding has moved, in the transaction that
 /// moves bindings: the resolver's, through [`catalog_changed`], and the
 /// matcher's.
-#[doc(hidden)]
-pub fn rebind(write: &Write<'_>) -> Result<(), Error> {
+pub(crate) fn rebind(write: &Write<'_>) -> Result<(), Error> {
     rebind_items(write, None)
 }
 

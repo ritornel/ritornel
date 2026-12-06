@@ -103,8 +103,7 @@ fn rows_of(connection: &Connection, account: Id) -> Result<Rows, Error> {
 }
 
 /// What a scrobbled track is keyed by among its account's items.
-#[doc(hidden)]
-pub fn provider_key(artist: &str, album: Option<&str>, title: &str) -> String {
+pub(crate) fn provider_key(artist: &str, album: Option<&str>, title: &str) -> String {
     serde_json::to_string(&(artist, album, title)).unwrap_or_default()
 }
 
@@ -158,8 +157,7 @@ fn catalog(connection: &Connection) -> Result<Catalog, Error> {
 }
 
 /// The recordings of [`catalog`].
-#[doc(hidden)]
-pub fn catalog_recordings(connection: &Connection) -> Result<Vec<Recording>, Error> {
+pub(crate) fn catalog_recordings(connection: &Connection) -> Result<Vec<Recording>, Error> {
     let mut recordings: BTreeMap<RecordingKey, Recording> = BTreeMap::new();
     let mut statement = connection.prepare(
         "SELECT r.id, r.display_title, ac.display_text FROM recording r
@@ -634,8 +632,7 @@ fn relisted(
 }
 
 /// What an import set aside as a duplicate says, in its correction.
-#[doc(hidden)]
-pub const DUPLICATE_NOTE: &str = "set aside by a full sync: the source lists as many \
+pub(crate) const DUPLICATE_NOTE: &str = "set aside by a full sync: the source lists as many \
      scrobbles in this second as its first read stored, with fewer of this one, as a read \
      whose pages shifted leaves";
 
@@ -1455,8 +1452,8 @@ impl crate::History<'_> {
 
 /// Each love item of the endpoint `?1` with its newest love row: the
 /// account's answer for it.
-#[doc(hidden)]
-pub const LOVED_NOW: &str = "SELECT si.id, si.provider_key, lr.cleared FROM listener_rating lr
+pub(crate) const LOVED_NOW: &str =
+    "SELECT si.id, si.provider_key, lr.cleared FROM listener_rating lr
      JOIN source_item si ON si.id = lr.source_item_id
      WHERE lr.endpoint_id = ?1 AND lr.kind = 'love'
        AND lr.id = (SELECT max(x.id) FROM listener_rating x

@@ -323,7 +323,7 @@ impl Restore {
             fs::copy(&path, backup.join(file)).unwrap();
             let copy = Connection::open(backup.join(file)).unwrap();
             if file == "library.db" {
-                ritornel_history::delivery_store::hold_sending(&copy, 100).unwrap();
+                ritornel_history::hold_sending(&copy, 100).unwrap();
             } else {
                 ritornel_store::service_session::unbind_copy(&copy).unwrap();
             }

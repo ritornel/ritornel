@@ -204,15 +204,13 @@ fn endpoint_of(connection: &Connection, account: Id) -> Result<(i64, i64), Error
 }
 
 /// Why a play is not sent when the account has it from another player.
-#[doc(hidden)]
-pub const ALREADY_SCROBBLED: &str = "the account already has this play from another player";
+pub(crate) const ALREADY_SCROBBLED: &str = "the account already has this play from another player";
 
 /// What an `unknown` delivery waiting to be sent again says. It stays
 /// `unknown`, so that its echo still joins its play should one come back
 /// first, and is told from the others by this alone: an older build left
 /// `next_attempt_at_ms` set on an `unknown` row, which says nothing.
-#[doc(hidden)]
-pub const SEND_AGAIN: &str = "an import found that the service does not have it";
+pub(crate) const SEND_AGAIN: &str = "an import found that the service does not have it";
 
 /// What an `unknown` delivery recorded as accepted says: the import of its
 /// echo was the answer.
@@ -1528,7 +1526,7 @@ impl crate::History<'_> {
 /// The legacy global setting key written by older backups before restore
 /// holds were scoped per account. Retained for reading and expanding older
 /// backups cleanly on open or release.
-pub const HELD_SETTING: &str = "scrobbling.held_until_import";
+pub(crate) const HELD_SETTING: &str = "scrobbling.held_until_import";
 
 /// Prefix for account-scoped restore reconciliation holds in
 /// `library_setting`: `scrobbling.held_until_import.<account-public-id>`.

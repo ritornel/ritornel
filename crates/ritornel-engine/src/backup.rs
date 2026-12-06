@@ -365,7 +365,7 @@ pub fn copy_database(from: &Path, to: &Path) -> Result<(), Error> {
 /// leaves it. Returns whether any hold was written.
 pub fn hold_sending(copy: &Path, taken_at_ms: i64) -> Result<bool, Error> {
     let connection = Location::File(copy.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    let held = ritornel_history::delivery_store::hold_sending(&connection, taken_at_ms)?;
+    let held = ritornel_history::hold_sending(&connection, taken_at_ms)?;
     drop(connection);
     std::fs::OpenOptions::new()
         .write(true)
@@ -725,7 +725,7 @@ mod tests {
                 .read(|connection| {
                     Ok(connection.query_row(
                         "SELECT EXISTS (SELECT 1 FROM library_setting WHERE key = ?1)",
-                        [ritornel_history::delivery_store::HELD_SETTING],
+                        [ritornel_history::test_helpers::HELD_SETTING],
                         |row| row.get::<_, bool>(0),
                     )?)
                 })

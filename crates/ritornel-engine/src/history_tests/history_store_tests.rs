@@ -11,7 +11,7 @@ mod external;
 use std::sync::Arc;
 
 use ritornel_domain::history::PlayRule;
-use ritornel_history::history_store::{exclude, rebind, rederive_delivery};
+use ritornel_history::test_helpers::{exclude, rebind, rederive_delivery};
 
 use crate::Clock;
 use crate::playback::tests::{ALBUM, catalog};
@@ -3592,7 +3592,7 @@ fn after_a_restore_the_import_finds_the_plays_the_service_took_and_only_those() 
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), start)?;
+                ritornel_history::hold_sending(write.connection(), start)?;
                 Ok(String::new())
             },
         )
@@ -3665,7 +3665,7 @@ fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() 
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), start)?;
+                ritornel_history::hold_sending(write.connection(), start)?;
                 Ok(String::new())
             },
         )
@@ -4345,7 +4345,7 @@ fn restore_reconciliation_covers_unplanned_listens_outbox_arrivals_interrupted_s
                 client: None,
             },
             move |write| {
-                assert!(ritornel_history::delivery_store::hold_sending(
+                assert!(ritornel_history::hold_sending(
                     write.connection(),
                     backup_at
                 )?);
@@ -4517,7 +4517,7 @@ fn restore_reconciliation_matches_unplanned_without_prior_plan_and_edited_never_
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
             },
         )
@@ -4715,7 +4715,7 @@ fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
             },
         )
@@ -5021,7 +5021,7 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
                 client: None,
             },
             move |write| {
-                assert!(ritornel_history::delivery_store::hold_sending(
+                assert!(ritornel_history::hold_sending(
                     write.connection(),
                     backup_at
                 )?);
@@ -5215,7 +5215,7 @@ fn restore_matching_maximizes_equal_second_pairs_when_one_pending_delivery_was_e
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
             },
         )
@@ -5285,7 +5285,7 @@ fn satellite_listen_arriving_after_release_hold_reconciles_without_duplicates() 
                 client: None,
             },
             move |write| {
-                assert!(ritornel_history::delivery_store::hold_sending(
+                assert!(ritornel_history::hold_sending(
                     write.connection(),
                     backup_at
                 )?);
@@ -5484,7 +5484,7 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
             },
         )
@@ -6181,10 +6181,7 @@ fn a_scrobble_never_answered_is_not_sent_again_past_the_window_or_while_held() {
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(
-                    write.connection(),
-                    start + 2 * HOUR,
-                )?;
+                ritornel_history::hold_sending(write.connection(), start + 2 * HOUR)?;
                 Ok(String::new())
             },
         )
@@ -6307,7 +6304,7 @@ fn hold(at: &Library, taken_at_ms: i64) {
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), taken_at_ms)?;
+                ritornel_history::hold_sending(write.connection(), taken_at_ms)?;
                 Ok(String::new())
             },
         )
@@ -6396,7 +6393,7 @@ fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_librar
                     |write| {
                         write.connection().execute(
                             "UPDATE history_delivery SET detail = ?1",
-                            [ritornel_history::delivery_store::SEND_AGAIN],
+                            [ritornel_history::test_helpers::SEND_AGAIN],
                         )?;
                         Ok(String::new())
                     },

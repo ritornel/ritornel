@@ -99,11 +99,11 @@ impl Deref for LibraryStore {
 
 impl LibraryStore {
     fn wrap(inner: ritornel_store::LibraryStore) -> Self {
-        inner.on_history_input_change(Arc::new(ritornel_history::history_store::catalog_changed));
+        inner.on_history_input_change(Arc::new(ritornel_history::catalog_changed));
         Self(ritornel_catalog::Catalog::new(
             inner,
             |store, cancel| ritornel_history::History::new(store).match_library_with(cancel),
-            ritornel_history::history_heard::find_names_again,
+            ritornel_history::find_names_again,
         ))
     }
 
