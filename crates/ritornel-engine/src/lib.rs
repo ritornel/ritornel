@@ -142,3 +142,78 @@ pub use store_bridge::{LibraryStore, ServerStore};
 /// The version of the play rule in force, which a dry run's report records.
 pub const PLAY_RULE_VERSION: i64 = ritornel_domain::history::PlayRule::CURRENT.version;
 pub use walk::{FolderId, folder_id, is_hidden_name};
+
+/// The copy of an appearance on `server` to send in `profile`, by
+/// [`ritornel_transcode::choose_source`], with what the scan recorded of it.
+/// A copy whose file is not there now is passed over, and no file is opened.
+#[cfg(feature = "transcode")]
+pub fn transcode_master(
+    library: &LibraryStore,
+    appearance: Id,
+    server: Id,
+    roots: &std::collections::HashMap<String, std::path::PathBuf>,
+    profile: transcode::Profile,
+    accepts: impl Fn(transcode::Codec) -> bool,
+) -> Result<transcode::MasterChoice, Error> {
+    use transcode::{AudioAsset, Master, MasterChoice, SourceChoice, SourceCopy, choose_source};
+    let copies = ritornel_playback::ranked_copies(library, appearance, server)?;
+    let mut found = Vec::new();
+    for (candidate, copy) in copies {
+        let Some(path) = copy.path(roots).filter(|path| path.is_file()) else {
+            continue;
+        };
+        let revision = copy.revision_no();
+        let (audio, codec, container, gain) = library.read(|db| {
+            let (audio, codec, row, container): (AudioAsset, String, i64, Option<String>) = db
+                .query_row(
+                    "SELECT aa.hash_scheme, aa.audio_hash, aa.codec, si.id, sr.container
+                     FROM source_item si
+                     JOIN source_item_revision sr
+                       ON sr.source_item_id = si.id AND sr.revision_no = ?2
+                     JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+                     WHERE si.public_uuid = ?1",
+                    (copy.source_item().as_bytes(), revision),
+                    |row| {
+                        let audio = AudioAsset {
+                            scheme: row.get(0)?,
+                            hash: row.get::<_, [u8; 32]>(1)?.into(),
+                        };
+                        Ok((audio, row.get(2)?, row.get(3)?, row.get(4)?))
+                    },
+                )?;
+            let gain = replay_gain::of_revision(db, row, revision)?;
+            Ok((audio, codec, container, gain))
+        })?;
+        found.push((
+            candidate,
+            codec,
+            container,
+            Master {
+                path,
+                asset: audio,
+                facts: copy.facts(),
+                gain,
+            },
+        ));
+    }
+    let copies: Vec<_> = found
+        .iter()
+        .map(|(candidate, codec, container, _)| SourceCopy {
+            candidate,
+            codec,
+            container: container.as_deref(),
+        })
+        .collect();
+    let master = |chosen: &ritornel_domain::selection::Candidate| {
+        found
+            .iter()
+            .find(|(candidate, ..)| candidate == chosen)
+            .map(|(.., master)| master.clone())
+            .ok_or(Error::Corrupt("a master was chosen from no copy"))
+    };
+    match choose_source(&copies, profile, accepts).map_err(Error::Io)? {
+        SourceChoice::PassThrough(c, codec) => Ok(MasterChoice::PassThrough(master(c)?, codec)),
+        SourceChoice::Encode(chosen) => Ok(MasterChoice::Encode(master(chosen)?)),
+        SourceChoice::Blocked(reason) => Ok(MasterChoice::Blocked(reason)),
+    }
+}

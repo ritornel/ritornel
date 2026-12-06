@@ -12,6 +12,7 @@ use ritornel_contract::transcode::{
 use ritornel_contract::{ErrorCode, Id, RpcError, Setting};
 use ritornel_engine::{
     Error, JobCancel, JobState, JobStop, LibraryStore, NewJob, Progress, ServerStore,
+    transcode_master,
 };
 use ritornel_transcode::{
     EncodeItem, Encoder, EncoderId, Encoding, FlacEncoder, LameEncoder, MasterChoice, OpusEncoder,
@@ -329,8 +330,7 @@ impl Transcodes {
             }
             // Whoever sends it says what it plays: here, all that can be
             // sent as it is.
-            let choice =
-                library.transcode_master(*id, server, &paths, request.profile, |_| true)?;
+            let choice = transcode_master(library, *id, server, &paths, request.profile, |_| true)?;
             planned.push(match (choice, &encoder) {
                 (MasterChoice::Encode(master), Some((backend, id))) => {
                     Planned::Encode(EncodeItem {
