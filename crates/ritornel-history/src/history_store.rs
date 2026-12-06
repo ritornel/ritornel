@@ -1945,17 +1945,16 @@ pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Res
     Ok(())
 }
 
-test_helper! {
-    /// Derives again the plays whose binding has moved, in the transaction that
-    /// moves bindings: the resolver's, through [`catalog_changed`], and the
-    /// matcher's.
-    fn rebind(write: &Write<'_>) -> Result<(), Error> {
-        rebind_items(write, None)
-    }
+/// Derives again the plays whose binding has moved, in the transaction that
+/// moves bindings: the resolver's, through [`catalog_changed`], and the
+/// matcher's.
+#[cfg(feature = "test-helpers")]
+pub fn rebind(write: &Write<'_>) -> Result<(), Error> {
+    rebind_items(write, None)
 }
 
 /// As [`rebind`], of the plays of these source items alone when given.
-fn rebind_items(write: &Write<'_>, items: Option<&[i64]>) -> Result<(), Error> {
+pub(crate) fn rebind_items(write: &Write<'_>, items: Option<&[i64]>) -> Result<(), Error> {
     let connection = write.connection();
     if items.is_some_and(<[i64]>::is_empty) {
         return Ok(());

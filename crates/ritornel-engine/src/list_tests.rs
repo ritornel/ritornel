@@ -1652,11 +1652,16 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                     "dont stop",
                     "the wall",
                     "the a.b.c.",
+                    "thewall",
                     "another",
+                    "AC/DC",
                 ] {
                     let sqls = ritornel_catalog::list::song_search_sql_for(q);
                     if q == "another" {
                         assert_eq!(sqls.len(), 2, "unexpected prefix probes for {q}: {sqls:?}");
+                    }
+                    if q == "AC/DC" {
+                        assert_eq!(sqls.len(), 1, "unexpected queries for {q}: {sqls:?}");
                     }
                     for sql in sqls {
                         if matches!(
@@ -1667,7 +1672,9 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                                 | "dont stop"
                                 | "the wall"
                                 | "the a.b.c."
+                                | "thewall"
                                 | "another"
+                                | "AC/DC"
                         ) {
                             assert!(
                                 !sql.ends_with("FROM search_text"),
@@ -1712,9 +1719,36 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
     let mid = stmts.load(Ordering::Relaxed);
     let _ = ritornel_catalog::Catalog::search_connection(&conn, "pine", 10).unwrap();
     let long_stmts = stmts.load(Ordering::Relaxed) - mid;
+    let before_acdc = stmts.load(Ordering::Relaxed);
+    let _ = ritornel_catalog::Catalog::search_connection(&conn, "AC/DC", 10).unwrap();
+    let acdc_stmts = stmts.load(Ordering::Relaxed) - before_acdc;
     assert!(
-        short_stmts <= 45 && long_stmts <= 30,
-        "search executed too many SELECTs: short={short_stmts}, long={long_stmts}"
+        short_stmts <= 45 && long_stmts <= 30 && acdc_stmts <= 30,
+        "too many SELECTs: short={short_stmts}, long={long_stmts}, acdc={acdc_stmts}"
+    );
+    let acdc_sqls = ritornel_catalog::list::song_search_sql_for("AC/DC");
+    assert_eq!(acdc_sqls.len(), 1);
+    let acdc_plan = explain(&conn, acdc_sqls[0], true);
+    assert!(
+        acdc_plan.iter().any(|s| s.contains("track_title")),
+        "AC/DC missed track_title index: {acdc_plan:?}"
+    );
+    assert!(
+        acdc_plan.iter().all(|s| !s.starts_with("SCAN ")),
+        "AC/DC scanned table: {acdc_plan:?}"
+    );
+    let mut acdc_stmt = conn.prepare(acdc_sqls[0]).unwrap();
+    let mut acdc_rows = acdc_stmt.query(("ac", "ad")).unwrap();
+    while acdc_rows.next().unwrap().is_some() {}
+    drop(acdc_rows);
+    let vm_steps = acdc_stmt.get_status(rusqlite::StatementStatus::VmStep);
+    assert_eq!(
+        acdc_stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+        0
+    );
+    assert!(
+        vm_steps < 500,
+        "AC/DC prefix scan VM steps too high: {vm_steps}"
     );
 }
 
@@ -1763,7 +1797,9 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     ("Lumen", "Primer", "The A.B.C."),
                     ("Kestrel", "Fork", "Another Way"),
                     ("Sora", "Future", "U2topia"),
+                    ("Haze", "Spark", "U2"),
                     ("Bono Co", "Mini", "U.2"),
+                    ("Bolt", "Voltage", "AC/DC"),
                     ("Vex", "Static", "!!! Hello"),
                 ]) {
                     let (aid, apid) = alloc("artist")?;
@@ -1856,6 +1892,21 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                             ritornel_domain::normalize::fold(song_title),
                         ),
                     )?;
+                    let seed_plays = match song_title {
+                        "U2" => Some(1_i64),
+                        "U.2" => Some(9_i64),
+                        _ => None,
+                    };
+                    if let Some(p) = seed_plays {
+                        conn.execute(
+                            "INSERT INTO listener_recording_state
+                               (listener_id, recording_id, plays, loved_sources,
+                                updated_at_revision, rev)
+                             VALUES (1, ?1, ?2, 0, ?3, ?3)",
+                            (recid, p, rev),
+                        )?;
+                        conn.execute("UPDATE track SET plays = ?2 WHERE id = ?1", (tid, p))?;
+                    }
                 }
                 // Unlisted alternate edition track sharing a shown recording must still match.
                 let (alt_rel, alt_rel_pid) = alloc("release")?;
@@ -1940,7 +1991,9 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         "dont stop",
         "the wall",
         "the a.b.c.",
+        "thewall",
         "another",
+        "AC/DC",
         "zqx",
     ] {
         let mut hub = library.store.search(query_text, 10).unwrap();
@@ -2005,7 +2058,9 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     has_song("zqx", "Z.Q.X.");
     has_song("dont stop", "Don't Stop");
     has_song("the wall", "The Wall");
+    has_song("thewall", "The Wall");
     has_song("the a.b.c.", "The A.B.C.");
+    has_song("AC/DC", "AC/DC");
     has_song("another", "Another Way");
     has_song("!!!", "!!! Hello");
     let abcd = ritornel_catalog::Catalog::search_connection(&replica, "abcd", 10).unwrap();
