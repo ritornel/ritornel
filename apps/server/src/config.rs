@@ -465,6 +465,39 @@ impl std::error::Error for ConfigError {
     }
 }
 
+fn has_credential_marker(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    ["SCROBL_API", "API_KEY", "API_SECRET", "SESSION_KEY"]
+        .iter()
+        .any(|marker| upper.contains(marker))
+}
+
+fn contains_credential_marker(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::String(s) => has_credential_marker(s),
+        toml::Value::Array(items) => items.iter().any(contains_credential_marker),
+        toml::Value::Table(map) => map
+            .iter()
+            .any(|(k, v)| has_credential_marker(k) || contains_credential_marker(v)),
+        _ => false,
+    }
+}
+
+/// Whether `config.toml` may be copied verbatim into a backup: `Some(true)` if
+/// valid, non-empty, and free of Last.fm credential markers in raw text or
+/// decoded TOML keys/strings; `Some(false)` if empty; `None` to omit.
+pub(crate) fn allows_backup_copy(root: &Path, text: &str) -> Option<bool> {
+    if has_credential_marker(text) {
+        return None;
+    }
+    resolve(root, &Flags::default(), &|_| None, Some(text)).ok()?;
+    let parsed: toml::Value = toml::from_str(text).ok()?;
+    if contains_credential_marker(&parsed) {
+        return None;
+    }
+    Some(parsed.as_table().is_some_and(|t| !t.is_empty()))
+}
+
 /// Reads `config.toml` in the data directory `root`, if there is one, and
 /// resolves every setting.
 pub(crate) fn load(root: &Path, flags: &Flags, env: Env<'_>) -> Result<Settings, Error> {
@@ -1523,5 +1556,75 @@ mod tests {
         ] {
             assert!(read(entry).is_err(), "{entry}");
         }
+    }
+
+    #[cfg(not(feature = "transcode"))]
+    #[test]
+    fn allows_backup_copy_accepts_nan_and_rejects_credential_strings() {
+        assert_eq!(
+            allows_backup_copy(Path::new("."), "# keep\n[transcode_profiles]\nx = nan\n"),
+            Some(true)
+        );
+        assert_eq!(
+            allows_backup_copy(
+                Path::new("."),
+                "[transcode_profiles]\nenv = [\"SCROBL_API_SECRET=invented\"]\n"
+            ),
+            None
+        );
+        assert_eq!(
+            allows_backup_copy(Path::new("."), "\"\\u0053CROBL_API_KEY\" = \"x\"\n"),
+            None
+        );
+        assert_eq!(
+            allows_backup_copy(
+                Path::new("."),
+                "log_level = \"info\"\n# \"\\u0053CROBL_API_SECRET\" = \"invented-value\"\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn allows_backup_copy_handles_comment_escapes_and_case_insensitive_markers() {
+        let root = Path::new(".");
+        assert_eq!(
+            allows_backup_copy(
+                root,
+                "log_level = \"info\"\n# \"\\x53CROBL_API_SECRET\" = \"invented\"\n"
+            ),
+            None
+        );
+        assert_eq!(
+            allows_backup_copy(root, "name = \"scrobl_api_secret=invented\"\n"),
+            None
+        );
+        assert_eq!(
+            allows_backup_copy(root, "name = \"\\u0073crobl_api_secret=invented\"\n"),
+            None
+        );
+        assert_eq!(
+            allows_backup_copy(
+                root,
+                "log_level = \"info\"\n# backup_dir = 'C:\\Users\\me\\Backups'\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            allows_backup_copy(root, "name = \"Disc #1 \\u00e9\"\n"),
+            Some(true)
+        );
+        assert_eq!(
+            allows_backup_copy(root, "name = \"\"\"Disc #1 \\u00e9\"\"\"\n"),
+            Some(true)
+        );
+        assert_eq!(
+            allows_backup_copy(root, "log_level = \"info\"\n# session_key = \"x\"\n"),
+            None
+        );
+        assert_eq!(
+            allows_backup_copy(root, "name = \"\\u0061pi_key=x\"\n"),
+            None
+        );
     }
 }

@@ -93,6 +93,9 @@ pub(crate) use ritornel_store::{library_store, migrate, service_session, sqlite}
 /// The schema version of a freshly migrated `library.db`.
 pub const LIBRARY_SCHEMA_VERSION: i64 = ritornel_store::LIBRARY_SCHEMA_VERSION;
 
+/// The derived-table schema version expected in `library_meta`.
+pub const DERIVED_SCHEMA_VERSION: i64 = ritornel_store::DERIVED_SCHEMA_VERSION;
+
 /// The schema version of a freshly migrated `server.db`.
 pub const SERVER_SCHEMA_VERSION: i64 = ritornel_store::SERVER_SCHEMA_VERSION;
 
@@ -113,6 +116,9 @@ pub use ritornel_domain::history::GROUPER_VERSION;
 /// The wall clock in a zone at an instant: what a local date is read with.
 pub use ritornel_domain::history::{LocalTime, known_zone, local_time, start_of_day_ms};
 pub use ritornel_domain::library::Kind as EntityKind;
+pub use ritornel_domain::{
+    CATALOG_VERSION, EXTRACTOR_VERSION, NORMALIZER_VERSION, RESOLVER_VERSION,
+};
 pub use ritornel_history::{
     APPLY_METHOD, CorrectionTargets, DELIVERY_METHOD, Dismissal, Doubtful, Due,
     ELIGIBILITY_VERSION, EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History,

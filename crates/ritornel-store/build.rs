@@ -59,9 +59,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             .as_table()
             .ok_or_else(|| format!("[server.{name}] is not a table"))?;
         let layer = layer_variant("server", name, entry)?;
+        let backup = entry
+            .get("backup")
+            .and_then(toml::Value::as_bool)
+            .ok_or_else(|| format!("[server.{name}] missing bool backup"))?;
         out.push_str(&format!(
             "    TableManifest {{ name: {name:?}, layer: ritornel_contract::TableLayer::{layer}, \
-             secret_columns: &{:?}, ops_public_columns: &{:?}, path_redacted_columns: &{:?} }},\n",
+             backup: {backup}, secret_columns: &{:?}, ops_public_columns: &{:?}, \
+             path_redacted_columns: &{:?} }},\n",
             strings(entry, "secret_columns")?,
             strings(entry, "ops_public_columns")?,
             strings(entry, "path_redacted_columns")?,

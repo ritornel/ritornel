@@ -97,38 +97,43 @@ impl Core {
             library_schema: library.map(|(_, schema)| schema),
         };
         let at_ms = self.clock.now_ms();
-        match backups.take(&self.dir, at_ms, BackupReason::OnDemand, about) {
-            Ok(taken) => {
-                info!(path = %taken.path.display(), "backed up");
-                record_backup(stores.server(), at_ms, Some(&taken), None);
-                Ok(BackedUp {
-                    receipt: Receipt::done(params.command_id, None),
-                    backup: BackupMade {
-                        at: taken.at_ms,
-                        path: show_paths.then(|| taken.path.to_string_lossy().into_owned()),
-                        reason: taken.reason,
-                        present: true,
-                    },
-                })
-            }
-            Err(error) => {
-                warn!(%error, "a backup failed");
-                // Asked for with no place, or while another is taken, is
-                // not a backup that failed.
-                if !matches!(error, BackupError::NoPlace | BackupError::Busy) {
-                    let message = error.to_string();
-                    record_backup(stores.server(), at_ms, None, Some(&message));
-                }
-                Err(if show_paths {
-                    refused(&error)
-                } else {
-                    match error {
-                        BackupError::NoPlace | BackupError::Busy => refused(&error),
-                        _ => RpcError::new(ErrorCode::Unavailable, "backup failed"),
-                    }
-                })
-            }
-        }
+        let taken = backups
+            .take(&self.dir, at_ms, BackupReason::OnDemand, about)
+            .map_err(|e| handle_backup_error(stores.server(), at_ms, &e, show_paths))?;
+        info!(path = %taken.path.display(), "backed up");
+        record_backup(stores.server(), at_ms, Some(&taken), None);
+        Ok(BackedUp {
+            receipt: Receipt::done(params.command_id, None),
+            backup: BackupMade {
+                at: taken.at_ms,
+                path: show_paths.then(|| taken.path.to_string_lossy().into_owned()),
+                reason: taken.reason,
+                present: true,
+            },
+        })
+    }
+}
+
+fn handle_backup_error(
+    server: &ServerStore,
+    at_ms: i64,
+    error: &BackupError,
+    show_paths: bool,
+) -> RpcError {
+    // Asked for with no place, while another is taken, or while the
+    // library is still settling is not a backup failure.
+    let skip = matches!(
+        error,
+        BackupError::NoPlace | BackupError::Busy | BackupError::Settling
+    );
+    if !skip {
+        warn!(%error, "a backup failed");
+        record_backup(server, at_ms, None, Some(&error.to_string()));
+    }
+    if show_paths || skip {
+        refused(error)
+    } else {
+        RpcError::new(ErrorCode::Unavailable, "backup failed")
     }
 }
 
@@ -141,7 +146,53 @@ fn refused(error: &BackupError) -> RpcError {
         BackupError::Foreign { .. } => (ErrorCode::Unavailable, "backup_place_foreign"),
         BackupError::Unclear { .. } => (ErrorCode::Unavailable, "backup_place_unclear"),
         BackupError::Busy => (ErrorCode::Unavailable, "backup_running"),
+        BackupError::Settling => (ErrorCode::Unavailable, "library_settling"),
         BackupError::Io { .. } | BackupError::Copy(..) => (ErrorCode::Unavailable, "backup_failed"),
     };
     RpcError::new(code, error.to_string()).with_detail("reason", reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ritornel_engine::{OsEntropy, SystemClock};
+
+    use super::*;
+
+    #[test]
+    fn non_failure_refusals_do_not_record_backup_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ServerStore::open(
+            &dir.path().join("server.db"),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        for (error, code, reason) in [
+            (
+                BackupError::Settling,
+                ErrorCode::Unavailable,
+                "library_settling",
+            ),
+            (BackupError::Busy, ErrorCode::Unavailable, "backup_running"),
+            (BackupError::NoPlace, ErrorCode::Invalid, "no_backup_place"),
+        ] {
+            let err = handle_backup_error(&store, 1_000, &error, true);
+            let expected = RpcError::new(code, "").with_detail("reason", reason);
+            assert_eq!(err.code, expected.code);
+            assert_eq!(err.data, expected.data);
+            assert_eq!(store.backups().unwrap(), (None, None));
+        }
+
+        let err = handle_backup_error(
+            &store,
+            2_000,
+            &BackupError::Missing(std::path::PathBuf::from("/missing")),
+            false,
+        );
+        assert_eq!(err.data, RpcError::new(ErrorCode::Unavailable, "").data);
+        let (_, failed) = store.backups().unwrap();
+        assert!(failed.is_some());
+    }
 }
