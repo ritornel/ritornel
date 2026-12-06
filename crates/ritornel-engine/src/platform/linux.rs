@@ -1,6 +1,7 @@
 //! Linux: a Unix, whose monotonic clock that counts through sleep is
 //! `CLOCK_BOOTTIME`, and whose boot ID is a file.
 
+#[cfg(test)]
 pub(crate) use super::unix::*;
 
 use crate::Id;

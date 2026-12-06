@@ -1,6 +1,6 @@
 # Fails if a dependency points the wrong way: contract <- domain <- {audio, store} <-
-# {catalog, history} <- engine <- server, and contract <- client <- each client program. See
-# "Workspace and tooling" in docs/internals/server.md.
+# {catalog, history, transcode} <- engine <- server, and contract <- client <- each client
+# program. See "Workspace and tooling" in docs/internals/server.md.
 #
 # A rule covers what a package is built with: its normal dependencies, direct
 # and transitive, on every platform and with every feature on. Dev and build
@@ -62,11 +62,11 @@ def only(package: str, *allowed: str, direct: bool = False) -> None:
     forbid(package, *(member for member in members if member != package and member not in allowed), direct=direct)
 
 
-# Clients do not link the engine, history layer, storage layer, audio reader, or SQLite.
-forbid("ritornelctl", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite")
-forbid("ritornel-client", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite")
-forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
-forbid("ritornel-ui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite", "ritornel-client", manifest="apps/desktop/Cargo.toml")
+# Clients do not link the engine, history layer, transcode layer, storage layer, audio reader, or SQLite.
+forbid("ritornelctl", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite")
+forbid("ritornel-client", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite")
+forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-ui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite", "ritornel-client", manifest="apps/desktop/Cargo.toml")
 
 # Domain itself reaches contract. Audio must only reach contract through domain.
 # Store is pure SQLite over domain and contract; history sits on store with no
@@ -79,6 +79,8 @@ only("ritornel-catalog", "ritornel-store", "ritornel-domain", "ritornel-contract
 forbid("ritornel-catalog", "tokio", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-history", "ritornel-store", "ritornel-domain", "ritornel-contract", "ritornel-source", "ritornel-device", "ritornel-windows")
 forbid("ritornel-history", "ritornel-engine", "ritornel-audio", "tokio", "symphonia", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
+only("ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-domain", "ritornel-contract")
+forbid("ritornel-transcode", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-build")
 only("ritornel-contract")
 only("ritornel-domain", "ritornel-contract")
@@ -156,7 +158,7 @@ for crate in ("ritornel-lastfm", "scrobl", "ritornel-device-zune", "mtp-rs", "so
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
         failed = True
 
-for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
+for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
     if crate not in hub:
         print(f"error: the headless hub is missing {crate}", file=sys.stderr)
         failed = True
@@ -164,9 +166,22 @@ for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "gi
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # MusicBrainz plugin brings.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
+        failed = True
+
+# iOS builds (aarch64-apple-ios with audio-output only) never link transcode or portable sync.
+ios = names(
+    cargo(
+        "tree", "--manifest-path", "Cargo.toml", "--package", "ritornel-server",
+        "--target", "aarch64-apple-ios", "--no-default-features", "--features", "audio-output",
+        "--edges", "normal", "--prefix", "none", "--format", "{p}",
+    )
+)
+for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "mdns-sd"):
+    if crate in ios:
+        print(f"error: aarch64-apple-ios ritornel-server must not depend on {crate}", file=sys.stderr)
         failed = True
 
 if failed:

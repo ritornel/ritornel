@@ -30,7 +30,7 @@ fn spec(id: &EncoderId, n: u8) -> Derivative<'_> {
             hash: blake3::hash(&[n]),
         },
         encoder: id,
-        profile: crate::transcode::tests::mp3(),
+        profile: crate::tests::mp3(),
         gain_tags: GainTags::default(),
     }
 }

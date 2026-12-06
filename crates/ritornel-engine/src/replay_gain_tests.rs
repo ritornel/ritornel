@@ -1,15 +1,23 @@
+#[cfg(feature = "transcode")]
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(feature = "transcode")]
 use lofty::config::WriteOptions;
+#[cfg(feature = "transcode")]
 use lofty::prelude::{ItemKey, TagExt, TaggedFileExt};
+#[cfg(feature = "transcode")]
 use lofty::tag::{Tag as Written, TagType};
 
 use crate::testing::{CountingEntropy, FixedClock, Scratch};
+#[cfg(feature = "transcode")]
 use crate::transcode::Pcm;
 use crate::{Id, LibraryStore};
-use ritornel_audio::gain::{GainTag, GainTags, of_tags};
+#[cfg(feature = "transcode")]
+use ritornel_audio::gain::of_tags;
+use ritornel_audio::gain::{GainTag, GainTags};
 
+#[cfg(feature = "transcode")]
 fn scanned(root: &Path, name: &str) -> GainTags {
     let payload = crate::media::read_file(root, name, 0, 0, Vec::new());
     assert!(payload.error.is_none(), "{name}: {:?}", payload.error);
@@ -19,11 +27,13 @@ fn scanned(root: &Path, name: &str) -> GainTags {
     )
 }
 
+#[cfg(feature = "transcode")]
 fn decoded(path: &Path) -> GainTags {
     Pcm::open(path, None).unwrap().gain_tags()
 }
 
 /// Writes one gain and one peak for the track and for the album.
+#[cfg(feature = "transcode")]
 fn tag(path: &Path, kind: TagType, album_gain: &str) {
     let mut tag = lofty::read_from_path(path)
         .unwrap()
@@ -41,6 +51,7 @@ fn tag(path: &Path, kind: TagType, album_gain: &str) {
     tag.save_to_path(path, WriteOptions::default()).unwrap();
 }
 
+#[cfg(feature = "transcode")]
 #[test]
 fn what_a_scan_kept_says_what_the_decoder_reads_in_every_format() {
     let fixtures = crate::media_fixtures::fixtures();

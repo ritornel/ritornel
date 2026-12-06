@@ -540,6 +540,7 @@ fn with_gain_and_resampling_left_out_the_output_is_handed_the_decoded_samples_un
     assert_eq!(samples, s16("a.flac.s16le"));
 }
 
+#[cfg(feature = "transcode")]
 #[test]
 fn standalone_pcm_matches_the_player_with_each_dsp_stage() {
     use crate::transcode::{Dsp, Pcm};

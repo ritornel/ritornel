@@ -4,7 +4,14 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
+pub mod cover;
+pub mod decode;
+pub mod facts;
 pub mod gain;
+mod opus;
+pub mod platform;
+
+pub use facts::FileFacts;
 
 use ritornel_domain::payload::{Audio, Picture, ReadError, Tag};
 use std::io::{Read, Seek, SeekFrom};

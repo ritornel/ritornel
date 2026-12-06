@@ -9,10 +9,25 @@ publish.workspace = true
 [dependencies]
 ritornel-domain.workspace = true
 blake3.workspace = true
-symphonia = { workspace = true, features = ["all-formats", "all-meta", "aac", "flac", "mpa"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+# Decodes Ogg Opus packets demuxed by Symphonia, including on the null output.
+opus1 = { version = "=0.3.0", default-features = false, features = ["std", "heap"] }
+# Resampling a track to the output's rate, with the fixed-ratio FFT
+# resampler ("Audio pipeline" in docs/internals/playback.md). Pinned exactly:
+# three major versions came out in four months.
+rubato = "=5.1.0"
+serde = { version = "1.0.229", features = ["derive"] }
+symphonia = { workspace = true, features = ["all", "opt-simd"] }
+
+[features]
+default = []
+extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
+# Internal test hooks used by downstream unit and playback tests.
+test-helpers = []
 
 [dev-dependencies]
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

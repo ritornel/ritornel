@@ -7,17 +7,20 @@ use std::sync::Arc;
 
 use ritornel_contract::local::Preparing;
 use ritornel_contract::{Id, PermissionSet, TokenRole};
-use ritornel_engine::transcode::{
+use ritornel_engine::{Clock, Entropy, PlaceCheck, SQLITE_VERSION, ServerStore};
+#[cfg(feature = "transcode")]
+use ritornel_transcode::{
     Encoder, EncoderId, FlacEncoder, LameEncoder, OpusEncoder, TranscodeCache, TranscodePool,
 };
-use ritornel_engine::{Clock, Entropy, PlaceCheck, SQLITE_VERSION, ServerStore};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
-use crate::dispatch::{Core, CoreServices, Stores, Transcodes};
+#[cfg(feature = "transcode")]
+use crate::dispatch::Transcodes;
+use crate::dispatch::{Core, CoreServices, Stores};
 use crate::jobs::Worker;
 use crate::listener::{self, Listening};
 use crate::playback;
@@ -26,6 +29,7 @@ use crate::server_json::ServerJson;
 use crate::ticket::Tickets;
 use crate::{Bounds, Error, Listen, Run, library, memory};
 
+#[cfg(feature = "transcode")]
 async fn probe_encoders() -> Vec<EncoderId> {
     let (lame, opus, flac) = tokio::join!(
         tokio::task::spawn_blocking(|| LameEncoder.probe()),
@@ -77,6 +81,7 @@ impl Drop for Transports {
 #[derive(Debug)]
 pub struct Server {
     core: Arc<Core>,
+    #[cfg(feature = "transcode")]
     transcodes: Arc<Transcodes>,
     /// The worker that runs jobs.
     worker: Worker,
@@ -228,6 +233,8 @@ impl Server {
             <ritornel_contract::methods::DevicesSync as ritornel_contract::methods::Method>::NAME,
             "this server was built without portable sync",
         )?;
+        #[cfg(not(feature = "transcode"))]
+        settle_disabled_transcode_jobs(&store)?;
         let requeued = store.requeue_jobs_of_other_runs(boot_id)?;
         if requeued > 0 {
             info!(requeued, "jobs that an earlier run left are queued again");
@@ -338,15 +345,19 @@ impl Server {
         let listener = listener::bind(listen).await?;
         let endpoint = listener.local_addr().map_err(Error::Runtime)?;
         let store = Arc::new(store);
-        let transcode_cache = TranscodeCache::open(&store, &dir.cache()?, run.transcode.budget)?;
-        let transcode_pool =
-            TranscodePool::new(store.clone(), transcode_cache, run.transcode.workers)?;
-        let transcodes = Arc::new(Transcodes {
-            pool: Arc::new(transcode_pool),
-            config: run.transcode,
-            encoders: probe_encoders().await,
-            origins: run.origins,
-        });
+        #[cfg(feature = "transcode")]
+        let transcodes = {
+            let transcode_cache =
+                TranscodeCache::open(&store, &dir.cache()?, run.transcode.budget)?;
+            let transcode_pool =
+                TranscodePool::new(store.inner_arc(), transcode_cache, run.transcode.workers)?;
+            Arc::new(Transcodes {
+                pool: Arc::new(transcode_pool),
+                config: run.transcode,
+                encoders: probe_encoders().await,
+                origins: run.origins,
+            })
+        };
         let stores = Stores::new(store, library);
         let core = Core::new(
             stores,
@@ -364,6 +375,7 @@ impl Server {
                 catalogue: crate::dispatch::catalogue(run.musicbrainz_url.as_deref()),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
+                #[cfg(feature = "transcode")]
                 transcodes: Some(Arc::downgrade(&transcodes)),
                 cache_bytes: run.cache_bytes,
                 start_up: crate::dispatch::StartUp {
@@ -421,6 +433,7 @@ impl Server {
         )?;
         drop(steps);
         Ok(Self {
+            #[cfg(feature = "transcode")]
             transcodes,
             transports: Transports(Arc::clone(&core)),
             worker,
@@ -439,16 +452,19 @@ impl Server {
     }
 
     /// Machine-local audio and package cache for this run.
+    #[cfg(feature = "transcode")]
     pub fn transcode_cache(&self) -> &TranscodeCache {
         self.transcodes.pool.cache()
     }
 
     /// Batch encoder and packager shared by callers on this server.
+    #[cfg(feature = "transcode")]
     pub fn transcode_pool(&self) -> &TranscodePool {
         &self.transcodes.pool
     }
 
     /// Encoder programs discovered on this machine at startup.
+    #[cfg(feature = "transcode")]
     pub fn encoders(&self) -> &[EncoderId] {
         &self.transcodes.encoders
     }
@@ -684,14 +700,19 @@ impl Server {
         // a blocking thread (emptying their logs).
         let core = Arc::clone(&self.core);
         run_blocking(move || {
-            let err = |msg| Error::Runtime(std::io::Error::other(msg));
-            let released = Arc::into_inner(self.transcodes)
-                .ok_or_else(|| err("transcode service is still in use"))
-                .and_then(|s| {
-                    Arc::into_inner(s.pool)
-                        .ok_or_else(|| err("a transcode download is still in use"))
-                })
-                .and_then(|pool| pool.close().map_err(Error::Store));
+            #[cfg(feature = "transcode")]
+            let released = {
+                let err = |msg| Error::Runtime(std::io::Error::other(msg));
+                Arc::into_inner(self.transcodes)
+                    .ok_or_else(|| err("transcode service is still in use"))
+                    .and_then(|s| {
+                        Arc::into_inner(s.pool)
+                            .ok_or_else(|| err("a transcode download is still in use"))
+                    })
+                    .and_then(|pool| pool.close().map_err(Error::Store))
+            };
+            #[cfg(not(feature = "transcode"))]
+            let released: Result<(), Error> = Ok(());
             released.and(core.close_store())
         })
         .await??;
@@ -750,6 +771,14 @@ fn catalog_catch_up(library: &ritornel_engine::LibraryStore) -> Result<(), Error
             projected_catalog_revision = wait.projected_catalog_revision,
             "the derived catalog caught up at startup"
         );
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "transcode"))]
+fn settle_disabled_transcode_jobs(store: &ServerStore) -> Result<(), ritornel_engine::Error> {
+    for kind in [crate::dispatch::ENCODE_JOB, crate::dispatch::PRUNE_JOB] {
+        store.fail_jobs_left(kind, crate::dispatch::DISABLED_TRANSCODE_REASON)?;
     }
     Ok(())
 }
@@ -1459,6 +1488,7 @@ mod tests {
             let before = alive();
             let server = start(&scratch).await;
             let core = Arc::clone(server.core());
+            #[cfg(feature = "transcode")]
             let pool = Arc::clone(&server.transcodes.pool);
             let guard = core.enter_in_flight();
 
@@ -1469,6 +1499,7 @@ mod tests {
             assert!(!stop_task.is_finished());
             assert!(core.with_stores(|_| ()).is_some());
 
+            #[cfg(feature = "transcode")]
             drop(pool);
             drop(guard);
             stop_task.await.unwrap().unwrap();
@@ -1566,5 +1597,104 @@ mod tests {
             assert!(streamed + tail.len() < 6 * 1024 * 1024);
             assert_eq!(alive(), before);
         });
+    }
+
+    #[cfg(not(feature = "transcode"))]
+    #[test]
+    fn startup_settles_stranded_transcode_jobs() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = ServerStore::open(
+            &root.join("server.db"),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        let boot = Id::from_bytes([1; 16]);
+        let start = |cmd_seed: u8, kind: &'static str| {
+            let cmd = Id::from_bytes([cmd_seed; 16]);
+            store
+                .start_job(
+                    ritornel_engine::Command {
+                        id: cmd,
+                        fingerprint: ritornel_engine::Fingerprint::of("transcode.run", &[cmd_seed]),
+                    },
+                    "transcode.run",
+                    ritornel_engine::NewJob {
+                        kind,
+                        dedupe_key: cmd.to_string(),
+                        params_json: "{}".to_owned(),
+                        target_kind: "server",
+                        target: boot,
+                        session: Some(Id::from_bytes([2; 16])),
+                    },
+                )
+                .unwrap()
+                .0
+        };
+        let cancelling_encode = start(10, crate::dispatch::ENCODE_JOB);
+        store.claim_job(boot).unwrap();
+        store
+            .cancel_job(
+                ritornel_engine::Command {
+                    id: Id::from_bytes([99; 16]),
+                    fingerprint: ritornel_engine::Fingerprint::of("jobs.cancel", b""),
+                },
+                "jobs.cancel",
+                cancelling_encode.public_id,
+            )
+            .unwrap();
+        let queued_encode = start(11, crate::dispatch::ENCODE_JOB);
+        let queued_prune = start(12, crate::dispatch::PRUNE_JOB);
+        let queued_scan = start(13, "library.scan");
+        settle_disabled_transcode_jobs(&store).unwrap();
+        assert_eq!(
+            store.job(queued_scan.public_id).unwrap().unwrap().state,
+            ritornel_engine::JobState::Queued
+        );
+        // Re-seed fresh encode/prune rows so `Server::start` itself settles them.
+        let startup_encode = start(14, crate::dispatch::ENCODE_JOB);
+        let startup_prune = start(15, crate::dispatch::PRUNE_JOB);
+        drop(store);
+
+        let server_root = root.clone();
+        watched(move || async move {
+            let server = Server::start(
+                HeldDir::take(server_root).unwrap(),
+                Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+            )
+            .await
+            .unwrap();
+            server.stop().await.unwrap();
+        });
+
+        let store = ServerStore::open(
+            &root.join("server.db"),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        for id in [queued_encode.public_id, startup_encode.public_id] {
+            let encode = store.job(id).unwrap().unwrap();
+            assert_eq!(encode.state, ritornel_engine::JobState::Failed);
+            assert_eq!(
+                encode.error.as_deref(),
+                Some(crate::dispatch::DISABLED_TRANSCODE_REASON)
+            );
+        }
+        let cancelled = store.job(cancelling_encode.public_id).unwrap().unwrap();
+        assert_eq!(cancelled.state, ritornel_engine::JobState::Cancelled);
+        assert_eq!(cancelled.error, None);
+        for id in [queued_prune.public_id, startup_prune.public_id] {
+            let prune = store.job(id).unwrap().unwrap();
+            assert_eq!(prune.state, ritornel_engine::JobState::Failed);
+            assert_eq!(
+                prune.error.as_deref(),
+                Some(crate::dispatch::DISABLED_TRANSCODE_REASON)
+            );
+        }
     }
 }

@@ -1,12 +1,11 @@
 //! Only admitted work reaches the threads. A queued pin release needs no
 //! admission, so dropping a batch never waits on the filesystem or database.
 
-use crate::Error;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use super::{CancelOnDrop, KeyWork};
+use ritornel_store::Error;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use tokio::sync::{Semaphore, oneshot};
-
-use super::{CancelOnDrop, KeyWork};
 
 type Task = Box<dyn FnOnce() + Send>;
 
@@ -24,19 +23,26 @@ pub(super) struct Workers {
 pub(super) struct JoinWorkers(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
 impl Drop for JoinWorkers {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "shutdown must join all spawned workers before closing the store"
+    )]
     fn drop(&mut self) {
-        for thread in self
+        let mut threads = self
             .0
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for thread in threads.drain(..) {
             let _ = thread.join();
         }
     }
 }
 
 impl Workers {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "admission is bounded by semaphore permits; pin releases must never block"
+    )]
     pub(super) fn new(limit: usize, name: &'static str) -> (Self, JoinWorkers) {
         let (send, receive) = mpsc::channel();
         let threads = Arc::new(Mutex::new(Vec::new()));
@@ -75,7 +81,10 @@ impl Workers {
             .await
             .map_err(|_| Error::Io(std::io::Error::other("transcode pool is closed")))?;
         {
-            let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut threads = self
+                .threads
+                .lock()
+                .map_err(|_| Error::Io(std::io::Error::other("transcode threads lock poisoned")))?;
             if threads.len() < self.limit - self.permits.available_permits() {
                 let receive = self.receive.clone();
                 threads.push(
@@ -83,10 +92,12 @@ impl Workers {
                         .name(self.name.into())
                         .spawn(move || {
                             loop {
-                                let task = receive
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .recv();
+                                let task = {
+                                    let Ok(guard) = receive.lock() else {
+                                        break;
+                                    };
+                                    guard.recv()
+                                };
                                 let Ok(task) = task else { break };
                                 // Dropping the reply reports a failed worker to every waiter.
                                 let _ =

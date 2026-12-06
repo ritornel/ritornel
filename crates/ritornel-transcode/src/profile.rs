@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 
-pub use crate::playback::renderer::ReplayGain;
+pub use ritornel_audio::gain::ReplayGain;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -130,8 +130,9 @@ impl Profile {
     }
 }
 
-// The contract describes a running profile to clients. The engine serializes
-// its own profile for configuration and cache keys, independently of that wire format.
+// The contract describes a running profile to clients. The transcode crate
+// serializes its own profile for configuration and cache keys, independently
+// of that wire format.
 impl From<Profile> for ritornel_contract::transcode::Profile {
     fn from(profile: Profile) -> Self {
         use ritornel_contract::transcode as wire;

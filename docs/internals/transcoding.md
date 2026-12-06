@@ -1,6 +1,6 @@
 # Transcoding
 
-The hub produces audio derivatives for linked clients, and tagged copies for the devices the library is synced to. The engine owns the encoders, tagging and disk cache in `ritornel-engine::transcode`. The server selects library copies, queues jobs and serves completed encodes. The [playback guide](playback.md#audio-pipeline) describes the shared PCM decoder, and the [server guide](server.md#transcode-cache) covers worker scheduling, pin lifetimes and crash recovery.
+The hub produces audio derivatives for linked clients, and tagged copies for the devices the library is synced to. `ritornel-transcode` owns the encoders, tagging and disk cache, the engine supplies copy selection via `LibraryStore::transcode_master`, and the server queues jobs and serves completed encodes. The [playback guide](playback.md#audio-pipeline) describes the shared PCM decoder, and the [server guide](server.md#transcode-cache) covers worker scheduling, pin lifetimes and crash recovery.
 
 ## Profiles and capabilities
 
@@ -60,7 +60,7 @@ One track that is blocked or fails does not fail the batch: the job succeeds and
 
 ## Prepared transfers
 
-A device is sent a tagged copy, which `TranscodePool::prepare` makes for one transfer. A `PreparedTransfer` has an ID, the exact length, the BLAKE3 digest and the sampled digest of its bytes (`ritornel_device::Expected`), and as many readers as are asked for. Nothing outside the cache is given a path.
+A device is sent a tagged copy, which `TranscodePool::prepare` makes for one transfer. A `PreparedTransfer` has an ID, the exact length, the BLAKE3 digest and the sampled digest of its bytes (converted to `ritornel_device::Expected` by the server), and as many readers as are asked for. Nothing outside the cache is given a path.
 
 - **Its file** is a scratch file under `cache/tmp/`, owned by the transfer and held by each reader. It goes with the last of them, and a start clears what a stopped run left.
 - **Made again:** a copy whose file has gone is made again when a reader is asked for, once however many ask, and read only if its digest is the one promised. Otherwise the reader is refused as `TransferError::Changed`.

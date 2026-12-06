@@ -75,13 +75,17 @@ mod sync_schema_tests;
 #[cfg(test)]
 mod testing;
 mod timekeeping;
-pub mod transcode;
+#[cfg(feature = "transcode")]
+pub(crate) use ritornel_transcode as transcode;
 
 pub use ritornel_catalog::covers;
+#[cfg(test)]
+pub(crate) use ritornel_catalog::media;
+#[cfg(feature = "transcode")]
+pub(crate) use ritornel_catalog::replay_gain;
 use ritornel_catalog::scan;
 pub(crate) use ritornel_catalog::{
-    artist_pictures, curation_store, list, lookup_store, media, replay_gain, resolver_task,
-    scan_store, walk,
+    artist_pictures, curation_store, list, lookup_store, resolver_task, scan_store, walk,
 };
 
 pub(crate) use ritornel_store::{

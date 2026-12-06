@@ -2777,7 +2777,7 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
             .unwrap()
     };
     assert!(gains(&rig, "tagged.flac").track.gain_db.is_some());
-    let none = crate::transcode::GainTags::default();
+    let none = ritornel_audio::gain::GainTags::default();
     assert_eq!(gains(&rig, "plain.flac"), none);
 
     // Its tags go, and the revision that had them keeps what it had.
@@ -2791,6 +2791,7 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
     assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
 }
 
+#[cfg(feature = "transcode")]
 #[test]
 fn an_asset_taken_for_lossless_under_an_earlier_rule_is_ranked_by_its_codec() {
     use crate::transcode::{Dsp, MasterChoice, Mp3, Profile, Target};

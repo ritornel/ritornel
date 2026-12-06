@@ -98,13 +98,61 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
     }
 }
 
+/// The kinds of the jobs `transcode.run` starts, as they are stored.
+pub(crate) const ENCODE_JOB: &str = "transcode.start";
+pub(crate) const PRUNE_JOB: &str = "transcode.prune";
+#[cfg(not(feature = "transcode"))]
+pub(crate) const DISABLED_TRANSCODE_REASON: &str = "this server was built without transcoding";
+
+/// Replays an existing `transcode.run` receipt from `server.db` or rejects
+/// conflicting parameters with `IdempotencyMismatch`, even in builds where
+/// transcoding is compiled out.
+pub(super) fn transcode_replay(
+    stores: &Stores,
+    p: &ritornel_contract::transcode::TranscodeRunParams,
+    show_paths: bool,
+) -> Result<(Command, Option<ritornel_contract::transcode::JobStarted>), RpcError> {
+    let key = p.command_id();
+    let command = Command {
+        id: key.into(),
+        fingerprint: super::fingerprint::<ritornel_contract::methods::TranscodeRun>(p)?,
+    };
+    let job = stores
+        .server()
+        .job_of_command(command)
+        .map_err(|e| super::failed(crate::Error::Store(e)))?;
+    let started = job.map(|job| ritornel_contract::transcode::JobStarted {
+        receipt: Receipt::accepted(key, None),
+        job: job_for(&job, show_paths),
+    });
+    Ok((command, started))
+}
+
+/// What came of one appearance of an encode batch, as `job.checkpoint_json`
+/// keeps it: by its bare appearance ID, as it always has.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct KeptItem {
+    pub(super) appearance_id: Id,
+    #[serde(flatten)]
+    pub(super) outcome: ritornel_contract::TranscodeOutcome,
+}
+
+impl From<KeptItem> for ritornel_contract::TranscodeItem {
+    fn from(kept: KeptItem) -> Self {
+        Self {
+            track_id: kept.appearance_id.into(),
+            outcome: kept.outcome,
+        }
+    }
+}
+
 /// What came of each appearance of an encode batch that has ended. Why one
 /// failed can name a path.
 fn transcodes(
     job: &ritornel_engine::Job,
     show_paths: bool,
 ) -> Result<Vec<ritornel_contract::TranscodeItem>, RpcError> {
-    use super::transcode::{ENCODE_JOB, KeptItem};
     use ritornel_contract::{TranscodeItem, TranscodeOutcome};
     if job.kind != ENCODE_JOB || job.state != ritornel_engine::JobState::Succeeded {
         return Ok(Vec::new());
@@ -132,7 +180,6 @@ fn transcodes(
 /// kind no call here starts is cancelled only by a session that holds every
 /// permission.
 fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
-    use super::transcode::{ENCODE_JOB, PRUNE_JOB};
     use ritornel_contract::methods::{DevicesSync, ImportsRun, LastfmSync, TranscodeRun};
     match kind {
         // Scans the watcher starts are the same kind as those a call does.
@@ -782,10 +829,7 @@ mod tests {
     #[test]
     fn encode_result_kept_before_upgrade_reads() {
         let bare = Id::from_bytes([0x0b; 16]);
-        let mut ended = job(
-            super::super::transcode::ENCODE_JOB,
-            ritornel_engine::JobState::Succeeded,
-        );
+        let mut ended = job(super::ENCODE_JOB, ritornel_engine::JobState::Succeeded);
         ended.checkpoint_json = Some(format!(
             r#"[{{"appearanceId":"{bare}","outcome":"passed_through"}}]"#
         ));

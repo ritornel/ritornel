@@ -12,7 +12,7 @@ use crate::{Clock, Entropy, Error, Id, LibraryMeta, ServerIdentity, WriteRequest
 /// An open `server.db`, backed by [`ritornel_store::ServerStore`].
 #[derive(Debug)]
 pub struct ServerStore {
-    inner: ritornel_store::ServerStore,
+    inner: Arc<ritornel_store::ServerStore>,
     /// The next row ID for `queue_entry`, kept in memory so every player's
     /// entries draw unique row IDs during a run.
     pub(crate) next_entry_row: Mutex<i64>,
@@ -41,7 +41,7 @@ impl Deref for ServerStore {
 impl ServerStore {
     fn wrap(inner: ritornel_store::ServerStore) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             next_entry_row: Mutex::new(1),
             #[cfg(feature = "portable-sync")]
             sync_state: Mutex::new(crate::sync::SyncRuntimeState::default()),
@@ -77,10 +77,17 @@ impl ServerStore {
         ritornel_store::ServerStore::open_in_memory(clock, entropy).map(Self::wrap)
     }
 
+    /// Returns a shared handle to the underlying [`ritornel_store::ServerStore`].
+    pub fn inner_arc(&self) -> Arc<ritornel_store::ServerStore> {
+        Arc::clone(&self.inner)
+    }
+
     /// Closes the database cleanly: drains the writer, checkpoints and
     /// truncates the WAL, and joins the writer thread.
     pub fn close(self) -> Result<(), Error> {
-        self.inner.close()
+        let inner =
+            Arc::into_inner(self.inner).ok_or(Error::Invalid("server store is still in use"))?;
+        inner.close()
     }
 }
 

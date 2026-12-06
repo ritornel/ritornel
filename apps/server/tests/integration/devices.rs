@@ -1679,7 +1679,7 @@ fn write_wave(path: &Path, channels: u16, sample: i16) {
 
 #[tokio::test]
 async fn five_multichannel_masters_leave_the_stereo_track_to_encode() {
-    use ritornel_engine::transcode::{Encoder, LameEncoder};
+    use ritornel_transcode::{Encoder, LameEncoder};
     // The sixth track goes through the real encoder. Linux CI installs it.
     if LameEncoder.probe().unwrap().is_none() {
         return;

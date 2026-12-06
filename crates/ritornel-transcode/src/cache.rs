@@ -3,13 +3,13 @@
 //! lock. File I/O runs outside SQLite transactions.
 
 use super::{AudioAsset, Codec, EncoderId, GainTags, Profile, Target};
-use crate::{Error, Id, ServerStore};
+use ritornel_store::{Error, Id, ServerStore};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError, atomic::AtomicBool};
+use std::sync::{Mutex, MutexGuard, atomic::AtomicBool};
 
 #[derive(Debug, Clone, Copy)]
 pub enum PinOwner {
@@ -135,14 +135,16 @@ pub struct TranscodeCache {
 impl TranscodeCache {
     pub const DEFAULT_BUDGET: u64 = 10 * 1024 * 1024 * 1024;
 
+    fn lock_pins(&self) -> Result<MutexGuard<'_, PinTable>, Error> {
+        self.publication
+            .lock()
+            .map_err(|_| Error::Io(io::Error::other("transcode cache pin table poisoned")))
+    }
+
     /// Number of active in-memory pin leases held on cached entries.
     #[cfg(test)]
     pub(crate) fn active_pins(&self) -> usize {
-        self.publication
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .len()
+        self.publication.lock().unwrap().0.len()
     }
 
     /// Open once while the server owns the data directory, before workers
@@ -227,10 +229,7 @@ impl TranscodeCache {
             }
             Ok(())
         })?;
-        let pins = cache
-            .publication
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let pins = cache.lock_pins()?;
         cache.prune_to(store, &pins, budget)?;
         drop(pins);
         Ok(cache)
@@ -284,10 +283,7 @@ impl TranscodeCache {
         drop(file);
         let sql_size =
             i64::try_from(size_bytes).map_err(|_| Error::Invalid("file too large for cache"))?;
-        let mut pins = self
-            .publication
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pins = self.lock_pins()?;
         super::check_cancel(cancel).map_err(Error::Io)?;
         if let Some(hit) = self.hit(store, &mut pins, object, pin)? {
             return Ok(hit);
@@ -343,10 +339,7 @@ impl TranscodeCache {
         object: Object,
         pin: Pin,
     ) -> Result<Option<CacheEntry>, Error> {
-        let mut pins = self
-            .publication
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pins = self.lock_pins()?;
         self.hit(store, &mut pins, object, pin)
     }
 
@@ -405,10 +398,7 @@ impl TranscodeCache {
     }
 
     pub fn release(&self, store: &ServerStore, pin_id: Id) -> Result<(), Error> {
-        let mut pins = self
-            .publication
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pins = self.lock_pins()?;
         pins.release(pin_id);
         self.prune_to(store, &pins, self.budget)
     }
@@ -679,10 +669,7 @@ impl TranscodeCache {
     }
 
     pub fn prune_unpinned(&self, store: &ServerStore) -> Result<(), Error> {
-        let pins = self
-            .publication
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let pins = self.lock_pins()?;
         self.prune_to(store, &pins, 0)
     }
 
@@ -701,10 +688,7 @@ impl TranscodeCache {
         key: blake3::Hash,
         pin: Pin,
     ) -> Result<Option<CacheEntry>, Error> {
-        let mut pins = self
-            .publication
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pins = self.lock_pins()?;
         let codec: Option<String> = store.read(|db| {
             Ok(db
                 .query_row(

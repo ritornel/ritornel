@@ -2360,8 +2360,12 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "image",
+ "opus1",
  "ritornel-domain",
+ "rubato",
+ "serde",
  "symphonia",
+ "tempfile",
 ]
 
 [[package]]
@@ -2513,12 +2517,10 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cpal",
- "futures-util",
  "getrandom 0.4.3",
  "image",
  "jiff",
  "lofty",
- "opus1",
  "ritornel-audio",
  "ritornel-catalog",
  "ritornel-contract",
@@ -2529,15 +2531,14 @@ dependencies = [
  "ritornel-migrate",
  "ritornel-source",
  "ritornel-store",
+ "ritornel-transcode",
  "ritornel-windows",
  "rtrb",
- "rubato",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
- "symphonia",
  "sysctl",
  "tempfile",
  "tokio",
@@ -2631,6 +2632,7 @@ dependencies = [
  "ritornel-source",
  "ritornel-store",
  "ritornel-sync",
+ "ritornel-transcode",
  "ritornel-windows",
  "roxmltree",
  "rusqlite",
@@ -2682,6 +2684,28 @@ dependencies = [
  "ritornel-device",
  "ritornel-device-rockbox",
  "ritornel-device-zune",
+]
+
+[[package]]
+name = "ritornel-transcode"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "futures-util",
+ "image",
+ "lofty",
+ "ritornel-audio",
+ "ritornel-catalog",
+ "ritornel-contract",
+ "ritornel-domain",
+ "ritornel-store",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

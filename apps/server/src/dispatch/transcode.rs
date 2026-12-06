@@ -1,27 +1,24 @@
 //! Hub-local transcode jobs and the cache served to linked clients.
 
+use super::calls::{ENCODE_JOB, KeptItem, PRUNE_JOB, transcode_replay};
 use super::settings::set_by;
 use super::{Core, Stores};
 use crate::session::Session;
 use ritornel_contract::methods::{Method, TranscodeRun};
 use ritornel_contract::transcode::{
-    EncoderCapability, JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome,
-    TranscodeParams, TranscodeRunParams, TranscodeStatus,
+    EncoderCapability, JobStarted, TranscodeBlocked, TranscodeOutcome, TranscodeParams,
+    TranscodeRunParams, TranscodeStatus,
 };
-use ritornel_contract::{ErrorCode, Id, Receipt, RpcError, Setting};
-use ritornel_engine::transcode::{
+use ritornel_contract::{ErrorCode, Id, RpcError, Setting};
+use ritornel_engine::{
+    Error, JobCancel, JobState, JobStop, LibraryStore, NewJob, Progress, ServerStore,
+};
+use ritornel_transcode::{
     EncodeItem, Encoder, EncoderId, Encoding, FlacEncoder, LameEncoder, MasterChoice, OpusEncoder,
     Profile, Target, TranscodePool,
 };
-use ritornel_engine::{
-    Command, Error, JobCancel, JobState, JobStop, LibraryStore, NewJob, Progress, ServerStore,
-};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak, atomic::AtomicBool};
-
-/// The kinds of the jobs `transcode.run` starts, as they are stored.
-pub(crate) const ENCODE_JOB: &str = "transcode.start";
-pub(crate) const PRUNE_JOB: &str = "transcode.prune";
 
 #[derive(Debug)]
 pub(crate) struct Transcodes {
@@ -35,25 +32,6 @@ pub(crate) struct Transcodes {
 struct BatchRequest {
     appearances: Vec<Id>,
     profile: Profile,
-}
-
-/// What came of one appearance of an encode batch, as `job.checkpoint_json`
-/// keeps it: by its bare appearance ID, as it always has.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct KeptItem {
-    appearance_id: Id,
-    #[serde(flatten)]
-    outcome: TranscodeOutcome,
-}
-
-impl From<KeptItem> for TranscodeItem {
-    fn from(kept: KeptItem) -> Self {
-        Self {
-            track_id: kept.appearance_id.into(),
-            outcome: kept.outcome,
-        }
-    }
 }
 
 /// What is to be done for one appearance of a batch.
@@ -174,22 +152,10 @@ impl Core {
         show_paths: bool,
         request: impl FnOnce() -> Result<String, RpcError>,
     ) -> Result<JobStarted, RpcError> {
-        let key = p.command_id();
-        let command = Command {
-            id: key.into(),
-            fingerprint: super::fingerprint::<TranscodeRun>(p)?,
-        };
-        let response = |job: &ritornel_engine::Job| JobStarted {
-            receipt: Receipt::accepted(key, None),
-            job: super::calls::job_for(job, show_paths),
-        };
+        let (command, replayed) = transcode_replay(stores, p, show_paths)?;
         // A retry can arrive after a startup profile was renamed or removed.
-        if let Some(job) = stores
-            .server()
-            .job_of_command(command)
-            .map_err(|e| super::failed(crate::Error::Store(e)))?
-        {
-            return Ok(response(&job));
+        if let Some(started) = replayed {
+            return Ok(started);
         }
         Self::library(stores, |_| Ok(()))?;
         let json = request()?;
@@ -200,7 +166,7 @@ impl Core {
                 TranscodeRun::NAME,
                 NewJob {
                     kind,
-                    dedupe_key: Id::from(key).to_string(),
+                    dedupe_key: Id::from(p.command_id()).to_string(),
                     params_json: json,
                     target_kind: "server",
                     target: self.server_id,
@@ -212,7 +178,10 @@ impl Core {
             self.publish_stored_job(stores, &saved)
         }
         self.jobs.wake();
-        Ok(response(&saved))
+        Ok(JobStarted {
+            receipt: ritornel_contract::Receipt::accepted(p.command_id(), None),
+            job: super::calls::job_for(&saved, show_paths),
+        })
     }
 
     pub(crate) fn run_transcode(&self, job: ritornel_engine::Job, shutdown: &Arc<AtomicBool>) {

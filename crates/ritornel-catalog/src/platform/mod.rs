@@ -12,7 +12,7 @@ mod windows;
 #[cfg(windows)]
 use windows as system;
 
-pub use system::read_at;
+pub use ritornel_audio::platform::read_at;
 pub(crate) use system::{Folder, entry_missing, file_id, met_a_link};
 #[cfg(test)]
 #[path = "../../../../fixtures/support/folders.rs"]

@@ -165,12 +165,6 @@ pub(crate) fn entry_missing(error: &std::io::Error) -> bool {
     }
 }
 
-/// Reads into `buffer` from `at` in `file`. Windows moves the file's own
-/// place too, which nothing else reads.
-pub fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buffer, at)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

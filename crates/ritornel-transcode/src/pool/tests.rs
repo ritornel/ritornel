@@ -1,7 +1,7 @@
 use super::*;
-use crate::JobStop;
 use crate::testing::{CountingEntropy, FixedClock};
-use crate::transcode::{FakeEncoder, tests::mp3};
+use crate::{FakeEncoder, GainTag, tests::mp3};
+use ritornel_store::{JobStop, ServerStore};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -108,6 +108,7 @@ async fn wait_for_encoder(
 
 struct Held(tokio::sync::mpsc::UnboundedSender<Started>);
 
+#[expect(clippy::disallowed_methods)]
 fn held() -> (
     Arc<dyn Encoder>,
     tokio::sync::mpsc::UnboundedReceiver<Started>,
@@ -123,6 +124,7 @@ impl Encoder for Held {
     fn supports(&self, profile: Profile) -> bool {
         FakeEncoder.supports(profile)
     }
+    #[expect(clippy::disallowed_methods)]
     fn encode(
         &self,
         _pcm: Pcm,
@@ -154,6 +156,7 @@ impl Encoder for Held {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn two_workers_encode_together_and_a_third_item_waits() {
     let setup = Setup::new(2, u64::MAX);
@@ -192,6 +195,7 @@ async fn two_workers_encode_together_and_a_third_item_waits() {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_limited_batch_leaves_the_other_workers_to_others() {
     let setup = Setup::new(2, u64::MAX);
@@ -224,6 +228,7 @@ async fn a_limited_batch_leaves_the_other_workers_to_others() {
     assert_eq!(done.len(), 2);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn cancelling_one_job_leaves_its_shared_encode_and_surviving_pin_intact() {
     let setup = Setup::new(1, 0);
@@ -274,6 +279,7 @@ async fn cancelling_one_job_leaves_its_shared_encode_and_surviving_pin_intact() 
     assert_eq!(setup.dir.path().join("tmp").read_dir().unwrap().count(), 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_shared_error_reaches_both_callers_and_the_next_attempt_can_retry() {
     let setup = Setup::new(1, 0);
@@ -313,7 +319,7 @@ fn titled(title: &str) -> Packaging {
         tags: Tags {
             title: Some(title.into()),
             replay_gain: GainTags {
-                track: crate::transcode::GainTag {
+                track: GainTag {
                     gain_db: Some(-3.0),
                     peak: Some(0.5),
                 },
@@ -355,6 +361,7 @@ fn encodes(setup: &Setup) -> i64 {
         .unwrap()
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn retags_share_one_encode_and_each_copy_is_what_it_says() {
     let setup = Setup::new(2, u64::MAX);
@@ -390,6 +397,7 @@ async fn retags_share_one_encode_and_each_copy_is_what_it_says() {
     tokio::time::timeout(WAIT, work).await.unwrap();
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn gain_in_the_audio_is_not_tagged_as_well() {
     let setup = Setup::new(1, u64::MAX);
@@ -421,6 +429,7 @@ async fn gain_in_the_audio_is_not_tagged_as_well() {
     assert!(setup.pool.prepare(unread).await.is_err());
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_transfer_owns_its_file_and_a_reader_holds_it() {
     let setup = Setup::new(1, 0);
@@ -442,6 +451,7 @@ async fn a_transfer_owns_its_file_and_a_reader_holds_it() {
     assert_eq!(scratch_files(&setup), 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_copy_whose_file_has_gone_is_made_again_only_if_it_is_the_same() {
     let setup = Setup::new(1, 0);
@@ -467,6 +477,7 @@ async fn a_copy_whose_file_has_gone_is_made_again_only_if_it_is_the_same() {
     ));
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_copy_a_reader_holds_still_counts_among_those_that_stand() {
     let setup = Setup::new(1, 0);
@@ -488,6 +499,7 @@ async fn a_copy_a_reader_holds_still_counts_among_those_that_stand() {
     assert_eq!(scratch_files(&setup), PREPARED);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn readers_of_a_lost_copy_share_the_one_that_is_made_again() {
     let setup = Setup::new(2, 0);
@@ -522,6 +534,7 @@ async fn readers_of_a_lost_copy_share_the_one_that_is_made_again() {
     assert_eq!(setup.pool.context.prepared.available_permits(), PREPARED);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done() {
     let setup = Setup::new(2, 0);
@@ -581,6 +594,7 @@ async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done()
 
 // What is open can be unlinked, and stays on the disk.
 #[cfg(unix)]
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_lost_copy_a_reader_has_open_counts_beside_the_one_made_again() {
     let setup = Setup::new(1, 0);
@@ -632,6 +646,7 @@ async fn a_lost_copy_a_reader_has_open_counts_beside_the_one_made_again() {
     drop(others);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_once() {
     let setup = Setup::new(1, 0);
@@ -678,6 +693,7 @@ async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_o
     assert_eq!(left, 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_window_is_as_much_as_may_stand_now_and_never_waits_while_it_holds_any() {
     let setup = Setup::new(1, 0);
@@ -727,6 +743,7 @@ impl Encoder for Copies {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn one_failed_track_says_nothing_of_the_others() {
     let setup = Setup::new(1, u64::MAX);
@@ -752,6 +769,7 @@ async fn one_failed_track_says_nothing_of_the_others() {
 }
 
 #[cfg(unix)]
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
     use rustix::process::{Pid, WaitOptions, waitpid};
@@ -839,6 +857,7 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
     assert_eq!(entries, 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn dropping_an_incomplete_batch_releases_earlier_results_and_stops_the_last_encode() {
     let setup = Setup::new(1, 0);
@@ -889,6 +908,7 @@ async fn dropping_an_incomplete_batch_releases_earlier_results_and_stops_the_las
     .unwrap();
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn closing_the_pool_reports_a_failed_deferred_eviction() {
     let setup = Setup::new(1, 0);
@@ -918,6 +938,7 @@ async fn closing_the_pool_reports_a_failed_deferred_eviction() {
     assert_eq!(indexed, 1, "an unsuccessful unlink must be retryable");
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn cached_audio_is_available_with_every_encoder_busy() {
     let setup = Setup::new(1, u64::MAX);
@@ -937,6 +958,7 @@ async fn cached_audio_is_available_with_every_encoder_busy() {
     busy.await.unwrap();
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
     struct Unwind {

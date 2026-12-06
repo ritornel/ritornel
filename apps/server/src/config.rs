@@ -164,18 +164,18 @@ impl From<Listen> for ritornel_contract::ListenOn {
 }
 
 /// Startup settings for generated audio and portable files.
+#[cfg(feature = "transcode")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscodeConfig {
     pub workers: std::num::NonZeroUsize,
     pub budget: u64,
-    pub profiles: std::collections::BTreeMap<String, ritornel_engine::transcode::Profile>,
+    pub profiles: std::collections::BTreeMap<String, ritornel_transcode::Profile>,
 }
 
+#[cfg(feature = "transcode")]
 impl Default for TranscodeConfig {
     fn default() -> Self {
-        use ritornel_engine::transcode::{
-            Dsp, Mp3, Profile, Target, TranscodeCache, TranscodePool, Vbr,
-        };
+        use ritornel_transcode::{Dsp, Mp3, Profile, Target, TranscodeCache, TranscodePool, Vbr};
         let opus = |bitrate_kbps| Target::Opus {
             bitrate_kbps,
             complexity: 10,
@@ -217,6 +217,11 @@ impl Default for TranscodeConfig {
         }
     }
 }
+
+/// Placeholder transcode configuration when the `transcode` feature is disabled.
+#[cfg(not(feature = "transcode"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscodeConfig;
 
 /// The settings a run uses, each already resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,8 +289,10 @@ struct File {
     external_players: Vec<ManualPlayer>,
     transcode_workers: Option<u32>,
     transcode_cache_size: Option<String>,
-    transcode_profiles:
-        Option<std::collections::BTreeMap<String, ritornel_engine::transcode::Profile>>,
+    #[cfg(feature = "transcode")]
+    transcode_profiles: Option<std::collections::BTreeMap<String, ritornel_transcode::Profile>>,
+    #[cfg(not(feature = "transcode"))]
+    transcode_profiles: Option<serde_json::Value>,
     log_level: Option<String>,
     listen: Option<String>,
     backup_dir: Option<String>,
@@ -479,13 +486,14 @@ fn resolve(
     env: Env<'_>,
     file: Option<&str>,
 ) -> Result<Settings, ConfigError> {
-    let file: File = file
+    let mut file: File = file
         .map(toml::from_str)
         .transpose()
         .map_err(ConfigError::File)?
         .unwrap_or_default();
 
     let mut origins = Origins::default();
+    let transcode = transcode_settings(flags, &mut file, &mut origins, env)?;
     let log_level = match chosen(
         flags.log_level.as_deref(),
         env(LOG_LEVEL_VAR),
@@ -547,11 +555,35 @@ fn resolve(
         Some((text, origin)) => volume_curve(text.as_deref(), origin)?,
         None => VolumeCurve::default(),
     };
+    Ok(Settings {
+        external_players: file
+            .external_players
+            .into_iter()
+            .map(ManualPlayer::location)
+            .collect::<Result<_, _>>()?,
+        transcode,
+        log_level,
+        listen,
+        backup_dir,
+        name,
+        cache_bytes,
+        volume_curve,
+        origins,
+    })
+}
+
+#[cfg(feature = "transcode")]
+fn transcode_settings(
+    flags: &Flags,
+    file: &mut File,
+    origins: &mut Origins,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<TranscodeConfig, ConfigError> {
     let mut transcode = TranscodeConfig::default();
     if let Some((text, origin)) = chosen(
         flags.transcode_cache_size.as_deref(),
         env("RITORNEL_TRANSCODE_CACHE_SIZE"),
-        file.transcode_cache_size,
+        file.transcode_cache_size.take(),
     ) {
         transcode.budget = text.as_deref().and_then(bytes).ok_or_else(|| {
             ConfigError::Transcode(format!(
@@ -568,7 +600,7 @@ fn resolve(
     if let Some((text, origin)) = chosen(
         flags.transcode_workers.as_deref(),
         env("RITORNEL_TRANSCODE_WORKERS"),
-        file.transcode_workers.map(|n| n.to_string()),
+        file.transcode_workers.take().map(|n| n.to_string()),
     ) {
         transcode.workers = text
             .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
@@ -604,8 +636,9 @@ fn resolve(
             })?,
         )
     } else {
-        origins.transcode_profiles = file.transcode_profiles.as_ref().map(|_| Origin::File);
-        file.transcode_profiles
+        let profiles = file.transcode_profiles.take();
+        origins.transcode_profiles = profiles.as_ref().map(|_| Origin::File);
+        profiles
     };
     if let (Some(profiles), Some(origin)) = (profiles, origins.transcode_profiles) {
         let source = origin.place(
@@ -621,7 +654,8 @@ fn resolve(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             {
                 return Err(ConfigError::Transcode(format!(
-                    "{source}: profile names must contain 1 to 64 letters, digits, hyphens or underscores"
+                    "{source}: profile names must contain 1 to 64 letters, digits, hyphens \
+                     or underscores"
                 )));
             }
             profile.validate().map_err(|e| {
@@ -630,21 +664,26 @@ fn resolve(
             transcode.profiles.insert(name, profile);
         }
     }
-    Ok(Settings {
-        external_players: file
-            .external_players
-            .into_iter()
-            .map(ManualPlayer::location)
-            .collect::<Result<_, _>>()?,
-        transcode,
-        log_level,
-        listen,
-        backup_dir,
-        name,
-        cache_bytes,
-        volume_curve,
-        origins,
-    })
+    Ok(transcode)
+}
+
+#[cfg(not(feature = "transcode"))]
+fn transcode_settings(
+    flags: &Flags,
+    file: &mut File,
+    _origins: &mut Origins,
+    _env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<TranscodeConfig, ConfigError> {
+    // Accept transcode flags and config.toml keys when transcoding is compiled out.
+    let _ = (
+        &flags.transcode_cache_size,
+        &flags.transcode_workers,
+        &flags.transcode_profiles,
+        &file.transcode_cache_size,
+        &file.transcode_workers,
+        &file.transcode_profiles,
+    );
+    Ok(TranscodeConfig)
 }
 
 /// A size such as `512 MiB` or `8GiB`, in bytes: a whole number above 0 and
@@ -1239,6 +1278,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "transcode")]
     #[test]
     fn transcode_configuration_reports_the_winning_source_for_each_setting() {
         let file = r#"
@@ -1263,7 +1303,7 @@ mod tests {
             transcode_profiles: Some(r#"{"travel":{"target":{"codec":"flac"}}}"#.into()),
             ..Flags::default()
         };
-        use ritornel_engine::transcode::{Mp3, Target};
+        use ritornel_transcode::{Mp3, Target};
         for (flags, vars, origin, workers, mib, target) in [
             (
                 &defaults,
@@ -1297,6 +1337,7 @@ mod tests {
         assert_eq!(s.transcode, TranscodeConfig::default());
     }
 
+    #[cfg(feature = "transcode")]
     #[test]
     fn invalid_transcode_settings_fail_before_listening() {
         for (var, value, expected) in [
@@ -1331,6 +1372,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "transcode")]
     #[test]
     fn invalid_profile_names_the_configuration_file_and_profile() {
         let file = "[transcode_profiles.pocket.target]\ncodec='mp3'\nmode={cbr=7}";

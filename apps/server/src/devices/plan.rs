@@ -17,11 +17,11 @@ use ritornel_engine::sync::{
     Breaker, Choice, Inputs, MarkerState, Master, Naming, Plan, PlanPreview, PlanRow, Seen, Speed,
     SyncInputs, SyncTarget, TargetCache, breakers, purpose_defaults,
 };
-use ritornel_engine::transcode::{Derivative, EncoderId, GainTags, Profile, Target};
 use ritornel_engine::{Error, LibraryStore, ListError, ServerStore};
 use ritornel_sync::device::{
     Description, DeviceDriver, MetadataMode, ObjectKeyKind, ObjectPath, Storage,
 };
+use ritornel_transcode::{AudioAsset, Derivative, EncoderId, GainTags, Profile, Target};
 use serde::{Deserialize, Serialize};
 
 use super::{Device, Logs, ReadNow, log_failed, read};
@@ -170,12 +170,7 @@ pub(crate) fn roots(server: &ServerStore) -> Result<HashMap<String, PathBuf>, Er
 fn lazy_known<'a>(
     server: &'a ServerStore,
     transcodes: &'a Option<Arc<Transcodes>>,
-) -> impl Fn(
-    Profile,
-    ritornel_engine::transcode::AudioAsset,
-    GainTags,
-) -> Result<Option<(u64, bool)>, Error>
-+ 'a {
+) -> impl Fn(Profile, AudioAsset, GainTags) -> Result<Option<(u64, bool)>, Error> + 'a {
     let loaded = OnceCell::new();
     move |profile: Profile, asset, gain_tags: GainTags| {
         let Some(transcodes) = transcodes else {

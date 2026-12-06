@@ -1,4 +1,68 @@
 use super::*;
+use ritornel_domain::payload::{Audio, Tag};
+
+pub(crate) fn read_audio(path: &Path) -> (Option<String>, Audio, Vec<Tag>) {
+    let payload = ritornel_catalog::media::read_file(
+        path.parent().unwrap(),
+        path.file_name().unwrap().to_str().unwrap(),
+        0,
+        0,
+        Vec::new(),
+    );
+    assert_eq!(payload.error, None);
+    (payload.container, payload.audio.unwrap(), payload.tags)
+}
+
+/// A WAV file of CD audio exactly `sectors` long, its samples made from
+/// `seed` so that no two seeds share audio.
+fn cd_wav(sectors: u32, seed: u32) -> Vec<u8> {
+    let frames = sectors * 588;
+    let data = frames * 4;
+    let mut bytes = Vec::with_capacity(44 + data as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&44_100u32.to_le_bytes());
+    bytes.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data.to_le_bytes());
+    for frame in 0..frames {
+        let sample = (frame.wrapping_mul(seed.wrapping_mul(2_654_435_761)) >> 16) as u16;
+        bytes.extend_from_slice(&sample.to_le_bytes());
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+/// Stereo of `frames` frames at 24 bits and `rate`, a WAV file.
+fn hi_res_wav(rate: u32, frames: u32) -> Vec<u8> {
+    let data = frames * 6;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&(36 + data).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    for word in [1_u16, 2] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 6).to_le_bytes());
+    for word in [6_u16, 24] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data.to_le_bytes());
+    for frame in 0..frames {
+        let wave = (f64::from(frame) * 0.02).sin() * 2_000_000.0;
+        let [a, b, c, _] = (wave as i32).to_le_bytes();
+        bytes.extend_from_slice(&[a, b, c, a, b, c]);
+    }
+    bytes
+}
 
 pub(super) fn pcm() -> Pcm {
     Pcm::open(
@@ -348,8 +412,7 @@ fn a_master_deeper_than_flac_holds_is_not_cut_short_unless_a_ceiling_says_so() {
     // Samples told apart by their low byte alone, which 24 bits drop.
     let low: Vec<i32> = (0..4_410).map(|n| 0x1234_5600 | (n % 251)).collect();
     std::fs::write(&path, deep_wav(&low)).unwrap();
-    let payload = crate::media::read_file(dir.path(), "deep.wav", 0, 0, Vec::new());
-    let audio = payload.audio.unwrap();
+    let (_, audio, _) = read_audio(&path);
     assert_eq!((audio.codec.as_str(), audio.bits), ("pcm_s32le", Some(32)));
     let flac = profile(Target::Flac {});
     let capped = Profile {
@@ -408,8 +471,8 @@ fn a_master_deeper_than_flac_holds_is_not_cut_short_unless_a_ceiling_says_so() {
     assert!(!out.exists());
     if FlacEncoder.probe().unwrap().is_some() {
         encode(capped).unwrap();
-        let made = crate::media::read_file(dir.path(), "deep.flac", 0, 0, Vec::new());
-        assert_eq!(made.audio.unwrap().bits, Some(24));
+        let (_, made, _) = read_audio(&out);
+        assert_eq!(made.bits, Some(24));
     }
 }
 
@@ -546,7 +609,7 @@ fn a_hi_res_master_is_brought_down_to_the_same_flac_every_time() {
     }
     let dir = tempfile::tempdir().unwrap();
     let master = dir.path().join("master.wav");
-    std::fs::write(&master, crate::testing::hi_res_wav(88_200, 4_410)).unwrap();
+    std::fs::write(&master, hi_res_wav(88_200, 4_410)).unwrap();
     let cd = Profile {
         target: Target::Flac {},
         dsp: Dsp {
@@ -579,10 +642,8 @@ fn a_hi_res_master_is_brought_down_to_the_same_flac_every_time() {
     let read = |path: &Path| std::fs::read(path).unwrap();
     assert_eq!(read(&one), read(&encode("again.flac", b"a")));
     assert_ne!(read(&one), read(&encode("other.flac", b"b")));
-    let payload = crate::media::read_file(dir.path(), "one.flac", 0, 0, Vec::new());
-    let audio = payload.audio.unwrap();
-    assert_eq!(payload.error, None);
-    assert_eq!(payload.container.as_deref(), Some("flac"));
+    let (container, audio, _) = read_audio(&one);
+    assert_eq!(container.as_deref(), Some("flac"));
     assert_eq!(
         (audio.sample_rate, audio.bits, audio.channels),
         (Some(44_100), Some(16), Some(2))
@@ -592,7 +653,7 @@ fn a_hi_res_master_is_brought_down_to_the_same_flac_every_time() {
     // A master the format holds whole loses nothing on the way.
     let exact = dir.path().join("exact.flac");
     let wav = dir.path().join("cd.wav");
-    std::fs::write(&wav, crate::testing::cd_wav(5, 8)).unwrap();
+    std::fs::write(&wav, cd_wav(5, 8)).unwrap();
     FlacEncoder
         .encode(
             Pcm::open(&wav, None).unwrap(),
@@ -620,7 +681,7 @@ fn a_hi_res_master_is_brought_down_to_the_same_flac_every_time() {
 fn installed_encoders_write_gapless_audio() {
     let dir = tempfile::tempdir().unwrap();
     let stereo = dir.path().join("stereo.wav");
-    std::fs::write(&stereo, crate::testing::cd_wav(75, 8)).unwrap();
+    std::fs::write(&stereo, cd_wav(75, 8)).unwrap();
     for (backend, profile, suffix) in [
         (&LameEncoder as &dyn Encoder, mp3(), "mp3"),
         (

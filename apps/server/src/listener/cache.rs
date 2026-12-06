@@ -1,7 +1,8 @@
 //! Link-session downloads. Only decoded digests enter the cache lookup.
 
 use super::*;
-use ritornel_engine::transcode::Codec;
+#[cfg(feature = "transcode")]
+use ritornel_transcode::Codec;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub(super) async fn cached(
@@ -17,6 +18,26 @@ pub(super) async fn cached(
     let Some(key) = hex::decode_array::<32>(&key) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    serve_cached(&core, key, method, headers).await
+}
+
+#[cfg(not(feature = "transcode"))]
+async fn serve_cached(
+    _core: &Arc<Core>,
+    _key: [u8; 32],
+    _method: Method,
+    _headers: HeaderMap,
+) -> Response {
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
+#[cfg(feature = "transcode")]
+async fn serve_cached(
+    core: &Arc<Core>,
+    key: [u8; 32],
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
     let Some(service) = core.transcodes() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
