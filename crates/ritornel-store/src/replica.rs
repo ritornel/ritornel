@@ -214,10 +214,7 @@ impl LibraryStore {
             return Err(Error::Corrupt("the replica failed SQLite's quick check"));
         }
         std::fs::hard_link(&staged, to).map_err(Error::Io)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(Error::Io)?;
+        crate::platform::sync_dir(parent)?;
         drop(cleanup);
         Ok(())
     }

@@ -1163,6 +1163,16 @@ BEGIN
   SELECT RAISE(ABORT, 'an endpoint a device is read from stays one');
 END;
 
+CREATE TRIGGER history_endpoint_device_no_delete
+BEFORE DELETE ON history_endpoint
+WHEN OLD.kind = 'device_log'
+  AND (EXISTS (SELECT 1 FROM device WHERE endpoint_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM device_read WHERE endpoint_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM device_counter_snapshot WHERE endpoint_id = OLD.id))
+BEGIN
+  SELECT RAISE(ABORT, 'an endpoint a device is read from stays one');
+END;
+
 CREATE TRIGGER device_read_endpoint_kind
 BEFORE INSERT ON device_read
 WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
@@ -1407,6 +1417,8 @@ CREATE TABLE entity_successor (
   FOREIGN KEY (entity_id, kind) REFERENCES entity (id, kind),
   FOREIGN KEY (successor_id, kind) REFERENCES entity (id, kind)
 ) STRICT;
+
+CREATE INDEX entity_successor_successor ON entity_successor (successor_id, kind, entity_id);
 
 CREATE TABLE curation_decision (
   id                  INTEGER PRIMARY KEY,

@@ -329,7 +329,7 @@ fn text(value: rusqlite::types::ValueRef<'_>) -> &str {
 const SQL_SONG_SHORT_FTS_SCAN: &str = "SELECT rowid, title FROM search_text";
 
 const SQL_SONG_PREFIX_RANGE: &str = "SELECT t.id, t.display_title FROM track t
-     WHERE t.listed = 1 AND t.filed_title >= ?1 AND t.filed_title < ?2";
+     WHERE t.listed IN (0, 1) AND t.filed_title >= ?1 AND t.filed_title < ?2";
 
 const SQL_SONG_FTS_MATCH: &str = "SELECT t.id, t.display_title
      FROM search_text st
@@ -386,11 +386,11 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
         if let Some(first) = typed.squashed.chars().next() {
             leads.push(first);
         }
-        for prefix in ["the", "an", "a"] {
+        for prefix in ["the ", "an ", "a "] {
             if let Some(ch) = typed
-                .squashed
+                .spaced
                 .strip_prefix(prefix)
-                .and_then(|s| s.chars().next())
+                .and_then(|s| s.trim_start().chars().next())
                 && !leads.contains(&ch)
             {
                 leads.push(ch);
@@ -501,10 +501,10 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
         }
     }
     resolve_song_tiers(connection, &mut titled, &mut by_recording, limit)?;
-    if has_fallback && by_recording.len() < limit {
-        titled.clear();
+    if has_fallback && by_recording.values().filter(|k| k.tier == IS).count() < limit {
         let fallback = SongCandidateQuery::ShortFts { fallback: true };
         collect_song_candidates(connection, &fallback, typed, &mut seen, &mut titled)?;
+        by_recording.clear();
         resolve_song_tiers(connection, &mut titled, &mut by_recording, limit)?;
     }
 

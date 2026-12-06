@@ -1142,15 +1142,17 @@ impl Plan {
         let mut history = self.history;
         history.everything |= self.meta_stale;
         history.entities.extend(extra_history_entities);
-        for key in self
-            .before_live
-            .keys()
-            .chain(&self.stale_projected)
-            .chain(after_live.keys())
-        {
+        for key in self.before_live.keys().chain(after_live.keys()) {
             if matches!(key.0, Kind::Release | Kind::TrackAppearance)
-                && (self.before_live.contains_key(key) || self.stale_projected.contains(key))
-                    != after_live.contains_key(key)
+                && self.before_live.contains_key(key) != after_live.contains_key(key)
+            {
+                history.entities.push(key.1.raw());
+            }
+        }
+        for key in &self.stale_projected {
+            if matches!(key.0, Kind::Release | Kind::TrackAppearance)
+                && !self.before_live.contains_key(key)
+                && !after_live.contains_key(key)
             {
                 history.entities.push(key.1.raw());
             }

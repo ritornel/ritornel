@@ -30,17 +30,6 @@ use crate::sql_row::SelectSpec;
 use crate::sqlite::{self, Location, Reader, Writer};
 use crate::{Clock, Entropy, Error, Id, ServerIdentity, new_id};
 
-/// Whether a file reaches the appearance with this alias: a current
-/// assignment of a file that is not retired names it. A song or a record
-/// no file reaches any more, because its files were retagged onto another
-/// the library has, keeps its rows for whatever named them (a listen, a
-/// rating, a playlist entry), and is on no wall, in no search and in no
-/// queue until a file reaches it again. A file that is missing still
-/// reaches what it reached. Each is one lookup by
-/// `placement_track`, so a window of rows costs a lookup a
-/// row. Nothing redirects an appearance or a release yet; merging them,
-/// which keeps each file's assignment where it was, must follow redirects
-/// here.
 /// Current derived catalog/history schema version expected by this build.
 pub const DERIVED_SCHEMA_VERSION: i64 = 1;
 
@@ -2768,7 +2757,7 @@ mod tests {
     }
 
     #[test]
-    fn a_library_with_newer_derived_or_normalizer_version_is_not_opened() {
+    fn library_with_newer_derived_or_normalizer_version_is_rejected() {
         for (column, current) in [
             ("derived_schema_version", DERIVED_SCHEMA_VERSION),
             ("normalizer_version", NORMALIZER_VERSION),

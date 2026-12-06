@@ -10,6 +10,7 @@
 import argparse
 import pathlib
 import re
+import sqlite3
 import sys
 import tomllib
 
@@ -70,6 +71,10 @@ CREATE_TRIGGER_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 TABLE_CONSTRAINT_KEYWORDS = frozenset({"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"})
+SHADOW_TABLE_DDL_RE = re.compile(
+    r"\bCREATE\s+TABLE\s+['\"]?search_text_[A-Za-z0-9_]+['\"]?\s*[^;]+;",
+    re.IGNORECASE,
+)
 VALID_ROLES = frozenset({"durable_immutable", "durable_mutable"})
 VALID_LIBRARY_ROLES = frozenset(
     {"durable_immutable", "durable_mutable", "derived_catalog", "derived_history"}
@@ -127,17 +132,48 @@ def parse_sql_schema(sql_text: str) -> tuple[dict[str, list[str]], dict[str, set
     return tables, triggers, has_autoincrement
 
 
+def sqlite_table_columns(
+    sql_text: str, rel_path: str, errors: list[str]
+) -> dict[str, list[str]] | None:
+    """Execute SQL schema in memory and inspect each table via PRAGMA table_xinfo."""
+    cleaned = SHADOW_TABLE_DDL_RE.sub("", sql_text)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(cleaned)
+        names = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+                "AND name != 'search_text' AND name NOT LIKE 'search_text_%'"
+            )
+        ]
+        tables: dict[str, list[str]] = {}
+        for name in names:
+            escaped = name.replace('"', '""')
+            tables[name] = [row[1] for row in conn.execute(f'PRAGMA table_xinfo("{escaped}")')]
+        return tables
+    except sqlite3.Error as exc:
+        errors.append(f"{rel_path}: failed to load SQL schema in SQLite: {exc}")
+        return None
+    finally:
+        conn.close()
+
+
 def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
     server_sql = root / "schema" / "server.sql"
     library_sql = root / "schema" / "library.sql"
     manifest_path = root / "schema" / "tables.toml"
 
-    lib_tables: dict[str, list[str]] = {}
+    lib_tables: dict[str, list[str]] | None = {}
     lib_triggers: dict[str, set[str]] = {}
     lib_text = ""
     if library_sql.exists():
         lib_text = library_sql.read_text(encoding="utf-8")
-        lib_tables, lib_triggers, _ = parse_sql_schema(lib_text)
+        _, lib_triggers, _ = parse_sql_schema(lib_text)
+        lib_tables = sqlite_table_columns(lib_text, "schema/library.sql", errors)
+        if lib_tables is None:
+            return
         for tbl, cols in sorted(lib_tables.items()):
             for col in cols:
                 if col.startswith("secret_"):
@@ -148,7 +184,11 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
     if not server_sql.exists():
         return
 
-    srv_tables, srv_triggers, has_autoinc = parse_sql_schema(server_sql.read_text(encoding="utf-8"))
+    srv_text = server_sql.read_text(encoding="utf-8")
+    _, srv_triggers, has_autoinc = parse_sql_schema(srv_text)
+    srv_tables = sqlite_table_columns(srv_text, "schema/server.sql", errors)
+    if srv_tables is None:
+        return
     if has_autoinc:
         errors.append("schema/server.sql: AUTOINCREMENT is forbidden in server.db")
 
@@ -202,7 +242,10 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
             replica_sql = root / "schema" / "replica.sql"
             if replica_sql.exists():
                 rep_text = replica_sql.read_text(encoding="utf-8")
-                rep_tables, _, rep_autoinc = parse_sql_schema(rep_text)
+                _, _, rep_autoinc = parse_sql_schema(rep_text)
+                rep_tables = sqlite_table_columns(rep_text, "schema/replica.sql", errors)
+                if rep_tables is None:
+                    rep_tables = {}
                 if rep_autoinc:
                     errors.append("schema/replica.sql: AUTOINCREMENT is forbidden in replica")
                 expected_rep = {

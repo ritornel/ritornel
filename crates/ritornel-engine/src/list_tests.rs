@@ -1649,15 +1649,40 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                     "iv",
                     "abc",
                     "dont stop",
-                    "thewall",
+                    "the wall",
+                    "the a.b.c.",
+                    "another",
                 ] {
-                    for sql in ritornel_catalog::list::song_search_sql_for(q) {
+                    let sqls = ritornel_catalog::list::song_search_sql_for(q);
+                    if q == "another" {
+                        assert_eq!(sqls.len(), 2, "unexpected prefix probes for {q}: {sqls:?}");
+                    }
+                    for sql in sqls {
+                        if matches!(
+                            q,
+                            "pine"
+                                | "tinfield"
+                                | "abc"
+                                | "dont stop"
+                                | "the wall"
+                                | "the a.b.c."
+                                | "another"
+                        ) {
+                            assert!(
+                                !sql.ends_with("FROM search_text"),
+                                "{q}: unexpected full FTS fallback {sql}"
+                            );
+                        }
                         let steps = explain(conn, sql, true);
                         for step in &steps {
                             assert!(!step.contains("TEMP B-TREE"), "{q}: {step}");
                             assert!(
                                 !step.starts_with("SCAN ") || step.contains("VIRTUAL TABLE INDEX"),
                                 "{q}: unexpected scan {step}"
+                            );
+                            assert!(
+                                !sql.contains("MATCH") || !step.ends_with("VIRTUAL TABLE INDEX 0:"),
+                                "{q}: FTS full scan {step}"
                             );
                         }
                     }
@@ -1734,6 +1759,10 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     ("Trio K", "Alphabet", "A.B.C."),
                     ("Rival Band", "Night Run", "Don't Stop"),
                     ("Mora", "Brick", "The Wall"),
+                    ("Lumen", "Primer", "The A.B.C."),
+                    ("Kestrel", "Fork", "Another Way"),
+                    ("Sora", "Future", "U2topia"),
+                    ("Bono Co", "Mini", "U.2"),
                     ("Vex", "Static", "!!! Hello"),
                 ]) {
                     let (aid, apid) = alloc("artist")?;
@@ -1827,6 +1856,62 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                         ),
                     )?;
                 }
+                // Unlisted alternate edition track sharing a shown recording must still match.
+                let (alt_rel, alt_rel_pid) = alloc("release")?;
+                let (shared_rec, shared_rec_pid) = alloc("recording")?;
+                let (shown_rg, shown_rg_pid) = alloc("release_group")?;
+                let (shown_rel, shown_rel_pid) = alloc("release")?;
+                let (shown_tid, shown_tpid) = alloc("track")?;
+                let (alt_tid, alt_tpid) = alloc("track")?;
+                conn.execute(
+                    "INSERT INTO release_group (id, public_uuid, rev) VALUES (?1, ?2, ?3)",
+                    (shown_rg, shown_rg_pid.as_bytes(), rev),
+                )?;
+                conn.execute(
+                    "INSERT INTO release
+                       (id, public_uuid, release_group_id, display_title, tile_key, listed,
+                        filed_artist, filed_title, plain_title, plays, rev)
+                     VALUES (?1, ?2, ?3, 'Shown Edition', ?3, 1, 'dorian', 'shown edition',
+                             'shown edition', 0, ?4),
+                            (?5, ?6, ?3, 'Deluxe Edition', ?3, 0, 'dorian', 'deluxe edition',
+                             'deluxe edition', 0, ?4)",
+                    (
+                        shown_rel,
+                        shown_rel_pid.as_bytes(),
+                        shown_rg,
+                        rev,
+                        alt_rel,
+                        alt_rel_pid.as_bytes(),
+                    ),
+                )?;
+                conn.execute(
+                    "INSERT INTO recording (id, public_uuid, display_title, rev)
+                     VALUES (?1, ?2, 'Opening Theme', ?3)",
+                    (shared_rec, shared_rec_pid.as_bytes(), rev),
+                )?;
+                conn.execute(
+                    "INSERT INTO track
+                       (id, public_uuid, recording_id, release_id, display_title, listed,
+                        filed_title, plays, rev)
+                     VALUES (?1, ?2, ?3, ?4, 'Opening Theme', 1, 'opening theme', 0, ?5),
+                            (?6, ?7, ?3, ?8, 'Z.Q.X.', 0, 'zqx', 0, ?5)",
+                    (
+                        shown_tid,
+                        shown_tpid.as_bytes(),
+                        shared_rec,
+                        shown_rel,
+                        rev,
+                        alt_tid,
+                        alt_tpid.as_bytes(),
+                        alt_rel,
+                    ),
+                )?;
+                conn.execute(
+                    "INSERT INTO search_text (rowid, artist, album, title)
+                     VALUES (?1, 'dorian', 'shown edition', 'opening theme'),
+                            (?2, 'dorian', 'deluxe edition', 'z q x')",
+                    (shown_tid, alt_tid),
+                )?;
                 Ok(String::new())
             },
         )
@@ -1852,7 +1937,10 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         "th",
         "abc",
         "dont stop",
-        "thewall",
+        "the wall",
+        "the a.b.c.",
+        "another",
+        "zqx",
     ] {
         let mut hub = library.store.search(query_text, 10).unwrap();
         let rep = ritornel_catalog::Catalog::search_connection(&replica, query_text, 10).unwrap();
@@ -1893,11 +1981,31 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         );
     };
     has_song("u2", "Live at U2");
+    has_song("u2", "U.2");
+    assert_eq!(
+        library.store.search("u2", 1).unwrap().songs[0]
+            .song
+            .title
+            .as_deref(),
+        Some("U.2")
+    );
+    assert_eq!(
+        ritornel_catalog::Catalog::search_connection(&replica, "u2", 1)
+            .unwrap()
+            .songs[0]
+            .song
+            .title
+            .as_deref(),
+        Some("U.2")
+    );
     has_song("IV", "Symphony IV");
     has_song("th", "The Boy");
     has_song("abc", "A.B.C.");
+    has_song("zqx", "Z.Q.X.");
     has_song("dont stop", "Don't Stop");
-    has_song("thewall", "The Wall");
+    has_song("the wall", "The Wall");
+    has_song("the a.b.c.", "The A.B.C.");
+    has_song("another", "Another Way");
     has_song("!!!", "!!! Hello");
     let abcd = ritornel_catalog::Catalog::search_connection(&replica, "abcd", 10).unwrap();
     assert_eq!(abcd.artists[0].name.as_deref(), Some("AB/CD"));
