@@ -14,12 +14,12 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    LibraryCreate, PlaybackGet, PlaybackPlay, ScanStart, SourcesAdd, SourcesTracks,
+    LibraryCreate, LibraryScan, PlaybackGet, PlaybackPlay, SourcesAdd, SourcesItems,
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, Event, HelloParams, LibraryCreateParams, PlaySource,
     PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, ScanStartParams, SourcesAddParams,
-    SourcesTracksParams, Topic,
+    SourcesItemsParams, Topic,
 };
 use ritornel_client::launch::{Launcher, Program, STOP_WAIT, Stopped};
 use ritornel_client::local::LocalServer;
@@ -248,13 +248,13 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
         let key = || ritornel_client::idempotency_key().unwrap();
         client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
         let source = client
             .call::<SourcesAdd>(&SourcesAddParams {
-                idempotency_key: key(),
+                command_id: key().into(),
                 name: "music".to_owned(),
                 path: (scratch.0.join("music").to_str().unwrap()).to_owned(),
             })
@@ -263,8 +263,8 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
             .source;
         client.subscribe(&[Topic::Jobs]).await.unwrap();
         let job = client
-            .call::<ScanStart>(&ScanStartParams {
-                idempotency_key: key(),
+            .call::<LibraryScan>(&ScanStartParams {
+                command_id: key().into(),
                 source_id: source.source_id,
             })
             .await
@@ -279,7 +279,7 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
             }
         }
         let tracks = client
-            .call::<SourcesTracks>(&SourcesTracksParams {
+            .call::<SourcesItems>(&SourcesItemsParams {
                 path: folder.to_str().unwrap().to_owned(),
             })
             .await
@@ -288,10 +288,10 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
         client.subscribe(&[Topic::Progress]).await.unwrap();
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: tracks.iter().map(|track| track.appearance_id).collect(),
+                    track_ids: tracks.iter().map(|track| track.track_id).collect(),
                 },
                 start: None,
                 context: None,

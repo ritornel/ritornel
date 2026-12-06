@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ritornel_contract::{
-    EntityProvenance, Id, InspectEntityKind, InspectedAudioAsset, InspectedDelivery,
-    InspectedIdentifierClaim, InspectedIdentityExclusion, InspectedIngestConflict,
-    InspectedMetadataClaim, InspectedObservation, InspectedPlayCorrection, InspectedSourceItem,
-    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, PlayProvenance, hex,
+    EntityProvenance, Id, InspectedAudioAsset, InspectedDelivery, InspectedIdentifierClaim,
+    InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
+    InspectedObservation, InspectedPlayCorrection, InspectedSourceItem, InspectedSourceRevision,
+    LibraryRevisionEntry, LibraryRevisionsPage, OpsEntityKind, OpsEntityParams, PlayProvenance,
+    hex,
 };
 use ritornel_store::ops::{
     clamp_limit, format_key, id_from_blob, truncate_text, unsigned, unsigned_u32,
@@ -25,7 +26,7 @@ pub use ritornel_store::ops::{ServerOutboxPage, ServerQueueDepths};
 /// provenance and conflict responses before returning a truncated summary object.
 const MAX_PARSED_JSON_BYTES: usize = 8192;
 
-/// Maximum source items loaded by one `inspect.entity` call.
+/// Maximum source items loaded by one `ops.entity` call.
 const MAX_ENTITY_SOURCE_ITEMS: i64 = 64;
 
 /// Maximum child rows per provenance list (`revisions`, `claims`, `assignments`,
@@ -164,9 +165,12 @@ impl LibraryStore {
                     let session_pid: Option<Vec<u8>> = row.get(3)?;
                     Ok(LibraryRevisionEntry {
                         rev: unsigned(row.get(0)?),
-                        command_id: command_id.as_deref().and_then(id_from_blob),
+                        command_id: command_id.as_deref().and_then(id_from_blob).map(Into::into),
                         method: row.get(2)?,
-                        client_session_id: session_pid.as_deref().and_then(id_from_blob),
+                        client_session_id: session_pid
+                            .as_deref()
+                            .and_then(id_from_blob)
+                            .map(Into::into),
                         client_kind: row.get(4)?,
                         committed_at_ms: row.get(5)?,
                     })
@@ -262,7 +266,7 @@ impl LibraryStore {
     /// pass `None` when the calling session lacks `folders:manage`.
     pub fn inspect_entity(
         &self,
-        kind: InspectEntityKind,
+        kind: OpsEntityKind,
         id: Id,
         this_server_id: Id,
         local_roots: Option<HashMap<String, String>>,
@@ -270,7 +274,7 @@ impl LibraryStore {
         self.read(move |connection| {
             crate::sqlite::snapshot(connection, |connection| {
                 let target = match kind {
-                    InspectEntityKind::Recording => {
+                    OpsEntityKind::Recording => {
                         let Some((row_id, canonical_row_id, canonical_pid, title, artist)) =
                             connection
                                 .query_row(
@@ -316,7 +320,7 @@ impl LibraryStore {
                             source_item_ids: ids,
                         }
                     }
-                    InspectEntityKind::Appearance => {
+                    OpsEntityKind::Track => {
                         let Some((row_id, canonical_row_id, canonical_pid, title, artist)) =
                             connection
                                 .query_row(
@@ -369,7 +373,7 @@ impl LibraryStore {
                             source_item_ids: ids,
                         }
                     }
-                    InspectEntityKind::Release => {
+                    OpsEntityKind::Release => {
                         let Some((row_id, canonical_row_id, canonical_pid, title, artist)) =
                             connection
                                 .query_row(
@@ -417,7 +421,7 @@ impl LibraryStore {
                             source_item_ids: ids,
                         }
                     }
-                    InspectEntityKind::SourceItem => {
+                    OpsEntityKind::SourceItem => {
                         let Some(row_id) = connection
                             .query_row(
                                 "SELECT id FROM source_item WHERE public_id = ?1",
@@ -435,7 +439,7 @@ impl LibraryStore {
                             source_item_ids: vec![row_id],
                         }
                     }
-                    InspectEntityKind::AudioAsset => {
+                    OpsEntityKind::AudioAsset => {
                         let Some(asset_id) = connection
                             .query_row(
                                 "SELECT id FROM audio_asset WHERE public_id = ?1",
@@ -484,9 +488,8 @@ impl LibraryStore {
                 }
 
                 Ok(Some(EntityProvenance {
-                    kind,
-                    id,
-                    canonical_id,
+                    entity: OpsEntityParams::of(kind, id),
+                    canonical: canonical_id.map(|id| OpsEntityParams::of(kind, id)),
                     title,
                     artist,
                     source_items,
@@ -694,8 +697,11 @@ impl LibraryStore {
                             verb: row.get(1)?,
                             note: row.get(2)?,
                             target_observation_id: row.get(3)?,
-                            recording_id: rec_pid.as_deref().and_then(id_from_blob),
-                            actor_session_id: session_pid.as_deref().and_then(id_from_blob),
+                            recording_id: rec_pid.as_deref().and_then(id_from_blob).map(Into::into),
+                            actor_session_id: session_pid
+                                .as_deref()
+                                .and_then(id_from_blob)
+                                .map(Into::into),
                             created_at_ms: row.get(5)?,
                         })
                     })?;
@@ -703,12 +709,12 @@ impl LibraryStore {
                 };
 
                 Ok(Some(PlayProvenance {
-                    play_id,
-                    listener_id,
+                    play_id: play_id.into(),
+                    listener_id: listener_id.into(),
                     listener_name,
-                    recording_id,
-                    appearance_id,
-                    source_item_id,
+                    recording_id: recording_id.map(Into::into),
+                    track_id: appearance_id.map(Into::into),
+                    source_item_id: source_item_id.map(Into::into),
                     title,
                     artist,
                     event_at_utc_ms,
@@ -841,7 +847,7 @@ fn load_inspected_source_item(
                 revision_no: unsigned_u32(row.get(0)?),
                 observed_at_ms: row.get(1)?,
                 payload_hash: hex::encode(&payload_hash),
-                audio_asset_id: asset_pid.as_deref().and_then(id_from_blob),
+                audio_asset_id: asset_pid.as_deref().and_then(id_from_blob).map(Into::into),
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
@@ -861,7 +867,7 @@ fn load_inspected_source_item(
                     let audio_hash: Vec<u8> = row.get(2)?;
                     let flac_md5: Option<Vec<u8>> = row.get(3)?;
                     Ok(InspectedAudioAsset {
-                        audio_asset_id: id_from_column(row, 0)?,
+                        audio_asset_id: (id_from_column(row, 0)?).into(),
                         hash_scheme: unsigned_u32(row.get(1)?),
                         audio_hash: hex::encode(&audio_hash),
                         flac_md5: flac_md5.as_deref().map(hex::encode),
@@ -933,9 +939,12 @@ fn load_inspected_source_item(
             let session_pid: Option<Vec<u8>> = row.get(5)?;
             Ok(InspectedIdentityExclusion {
                 id: row.get(0)?,
-                recording_id: id_from_column(row, 1)?,
+                recording_id: (id_from_column(row, 1)?).into(),
                 actor_kind: row.get(2)?,
-                actor_session_id: session_pid.as_deref().and_then(id_from_blob),
+                actor_session_id: session_pid
+                    .as_deref()
+                    .and_then(id_from_blob)
+                    .map(Into::into),
                 reason: row.get(3)?,
                 created_at_ms: row.get(4)?,
             })
@@ -944,11 +953,11 @@ fn load_inspected_source_item(
     };
 
     Ok(Some(InspectedSourceItem {
-        source_item_id: public_id,
+        source_item_id: public_id.into(),
         source_name,
         source_kind,
         item_kind,
-        server_id,
+        server_id: server_id.map(Into::into),
         server_name,
         root_name,
         rel_path,
@@ -972,7 +981,7 @@ fn load_inspected_source_item(
 mod tests {
     use std::sync::Arc;
 
-    use ritornel_contract::{InspectDb, InspectTableParams};
+    use ritornel_contract::{OpsDb, OpsTableParams};
 
     use super::*;
     use crate::{OsEntropy, ServerStore, SystemClock};
@@ -1039,8 +1048,8 @@ mod tests {
             "artist\" UNION SELECT 1 --",
         ] {
             let err = store
-                .ops_table(&InspectTableParams {
-                    db: InspectDb::Library,
+                .ops_table(&OpsTableParams {
+                    db: OpsDb::Library,
                     table: hidden.to_owned(),
                     offset: 0,
                     limit: None,
@@ -1078,7 +1087,7 @@ mod tests {
         let library = LibraryStore::open(&path, server, clock, Arc::new(OsEntropy)).unwrap();
         let inspected = library
             .inspect_entity(
-                InspectEntityKind::Recording,
+                OpsEntityKind::Recording,
                 Id::from_bytes([0x41; 16]),
                 server,
                 None,
@@ -1089,21 +1098,21 @@ mod tests {
         let item = inspected
             .source_items
             .iter()
-            .find(|item| item.source_item_id == Id::from_bytes([0x91; 16]))
+            .find(|item| item.source_item_id == (Id::from_bytes([0x91; 16])).into())
             .unwrap();
         let exclusions: Vec<_> = item
             .exclusions
             .iter()
-            .map(|one| (one.actor_kind.as_str(), one.actor_session_id))
+            .map(|one| (one.actor_kind.as_str(), one.actor_session_id.map(Id::from)))
             .collect();
         assert_eq!(exclusions, [("server", linked), ("agent", None)]);
         assert!(item.assignments.is_empty());
         assert!(item.decisions.is_empty());
 
-        // The rows themselves, as `inspect.table` shows them.
+        // The rows themselves, as `ops.table` shows them.
         let page = library
-            .ops_table(&InspectTableParams {
-                db: InspectDb::Library,
+            .ops_table(&OpsTableParams {
+                db: OpsDb::Library,
                 table: "curation_decision".to_owned(),
                 offset: 0,
                 limit: None,
@@ -1144,8 +1153,8 @@ mod tests {
         ] {
             let page = store
                 .ops_table(
-                    &InspectTableParams {
-                        db: InspectDb::Server,
+                    &OpsTableParams {
+                        db: OpsDb::Server,
                         table: tbl.to_owned(),
                         offset: 0,
                         limit: Some(10),
@@ -1162,8 +1171,8 @@ mod tests {
             );
             let err = store
                 .ops_table(
-                    &InspectTableParams {
-                        db: InspectDb::Server,
+                    &OpsTableParams {
+                        db: OpsDb::Server,
                         table: tbl.to_owned(),
                         offset: 0,
                         limit: Some(10),
@@ -1183,8 +1192,8 @@ mod tests {
         // With show_paths = true, root.abs_path is visible.
         let with_paths = store
             .ops_table(
-                &InspectTableParams {
-                    db: InspectDb::Server,
+                &OpsTableParams {
+                    db: OpsDb::Server,
                     table: "root".to_owned(),
                     offset: 0,
                     limit: Some(10),
@@ -1208,8 +1217,8 @@ mod tests {
         // With show_paths = false, root.abs_path is redacted to null and cannot be filtered on.
         let redacted = store
             .ops_table(
-                &InspectTableParams {
-                    db: InspectDb::Server,
+                &OpsTableParams {
+                    db: OpsDb::Server,
                     table: "root".to_owned(),
                     offset: 0,
                     limit: Some(10),
@@ -1224,8 +1233,8 @@ mod tests {
 
         let probe = store
             .ops_table(
-                &InspectTableParams {
-                    db: InspectDb::Server,
+                &OpsTableParams {
+                    db: OpsDb::Server,
                     table: "root".to_owned(),
                     offset: 0,
                     limit: Some(10),
@@ -1241,8 +1250,8 @@ mod tests {
         // backup.last and backup.failed in server_setting carry paths and are redacted without folders:manage.
         let settings = store
             .ops_table(
-                &InspectTableParams {
-                    db: InspectDb::Server,
+                &OpsTableParams {
+                    db: OpsDb::Server,
                     table: "server_setting".to_owned(),
                     offset: 0,
                     limit: Some(20),
@@ -1286,8 +1295,8 @@ mod tests {
         ] {
             let err = store
                 .ops_table(
-                    &InspectTableParams {
-                        db: InspectDb::Server,
+                    &OpsTableParams {
+                        db: OpsDb::Server,
                         table: tbl.to_owned(),
                         offset: 0,
                         limit: Some(10),

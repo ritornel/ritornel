@@ -644,7 +644,7 @@ impl Speaker {
         let rows: Vec<_> = picker
             .rows
             .iter()
-            .filter_map(|id| places.list.iter().find(|row| row.player_id == *id))
+            .filter_map(|id| places.list.iter().find(|row| row.player_id == (*id).into()))
             .map(|row| {
                 let id = row.player_id;
                 let name = if row.is_local {
@@ -653,7 +653,7 @@ impl Speaker {
                     row.name.clone()
                 };
                 let playing = plays(row);
-                let at = picker.at == Some(id);
+                let at = picker.at == Some(id.into());
                 let choosable = row.reachable;
                 let trouble = crate::places::trouble(row, None);
                 // A place whose output failed is lit in red, on which its
@@ -676,7 +676,7 @@ impl Speaker {
                     .gap(px(10.))
                     .role(gpui::Role::ListBoxOption)
                     .aria_label(name.clone())
-                    .aria_selected(chosen == Some(id))
+                    .aria_selected(chosen == Some(id.into()))
                     .when(at && choosable, |row| row.aria_active_descendant())
                     .when(at, |row| row.bg(lit))
                     .when(choosable, |row| {
@@ -686,7 +686,7 @@ impl Speaker {
                                 if *over {
                                     speaker.places.update(cx, |places, cx| {
                                         if let Some(picker) = &mut places.picker {
-                                            picker.at = Some(id);
+                                            picker.at = Some(id.into());
                                             cx.notify();
                                         }
                                     });
@@ -695,7 +695,7 @@ impl Speaker {
                             .on_click(cx.listener(move |speaker, _, _, cx| {
                                 speaker
                                     .places
-                                    .update(cx, |places, cx| places.choose(id, cx));
+                                    .update(cx, |places, cx| places.choose(id.into(), cx));
                             }))
                     })
                     .child(faded(div().flex_none().child(icon(
@@ -736,7 +736,7 @@ impl Speaker {
                                 .draw(theme::acc()),
                         )
                     })
-                    .when(chosen == Some(id), |row| {
+                    .when(chosen == Some(id.into()), |row| {
                         row.child(faded(div().flex_none().child(icon(
                             "check",
                             14.,
@@ -1290,7 +1290,7 @@ mod tests {
         rig.link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: report,
                 },
             ))));
@@ -1310,7 +1310,7 @@ mod tests {
         rig.link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
-                    player: None,
+                    player_id: None,
                     state: late,
                 },
             ))));
@@ -1400,7 +1400,7 @@ mod tests {
             let list: Vec<_> = places()
                 .into_iter()
                 .map(|row| ritornel_contract::PlayerInfo {
-                    fixed_volume: fixed && row.player_id == LIVING_ROOM,
+                    fixed_volume: fixed && row.player_id == LIVING_ROOM.into(),
                     ..row
                 })
                 .collect();
@@ -1451,7 +1451,7 @@ mod tests {
         let list: Vec<_> = places()
             .into_iter()
             .map(|row| {
-                if row.player_id == LIVING_ROOM {
+                if row.player_id == LIVING_ROOM.into() {
                     place(LIVING_ROOM, "Living Room", false, false)
                 } else {
                     row

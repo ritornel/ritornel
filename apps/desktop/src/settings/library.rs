@@ -9,7 +9,7 @@ use gpui::{
 };
 use ritornel_client::record;
 use ritornel_contract::{
-    JobState, RecordProblem, RecordProblemKind, RecordStatus, WatchState, WatchedFolder,
+    HealthProblem, HealthProblemKind, HealthReport, JobState, WatchState, WatchedFolder,
     WatchedKind,
 };
 
@@ -55,14 +55,14 @@ fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<i
 /// docs/internals/desktop.md): amber while it waits on someone and nothing
 /// is lost yet, red while listens or scrobbles are lost or what would say
 /// so cannot be read. The notes are said quietly.
-fn record_status(kind: RecordProblemKind) -> Status {
+fn record_status(kind: HealthProblemKind) -> Status {
     match kind {
-        RecordProblemKind::SignInNeeded | RecordProblemKind::ListensUndelivered => Status::Need,
-        RecordProblemKind::ListenUnsaved
-        | RecordProblemKind::ScrobblesRefused
-        | RecordProblemKind::ImportFailed
-        | RecordProblemKind::Unreadable => Status::Fail,
-        RecordProblemKind::ScrobblesUnknown | RecordProblemKind::ScrobblesWithdrawn => {
+        HealthProblemKind::SignInNeeded | HealthProblemKind::ListensUndelivered => Status::Need,
+        HealthProblemKind::ListenUnsaved
+        | HealthProblemKind::ScrobblesRefused
+        | HealthProblemKind::ImportFailed
+        | HealthProblemKind::Unreadable => Status::Fail,
+        HealthProblemKind::ScrobblesUnknown | HealthProblemKind::ScrobblesWithdrawn => {
             Status::Quiet
         }
     }
@@ -72,7 +72,7 @@ fn record_status(kind: RecordProblemKind) -> Status {
 /// a row for each thing that stops it, with since when, while it does not.
 /// Music can go on playing all the while, which is why this is said.
 fn record(
-    record: &RecordStatus,
+    record: &HealthReport,
     model: &Model,
     entity: &Entity<Model>,
     clock: &Clock,
@@ -83,9 +83,9 @@ fn record(
     let restarts = record.problems.iter().any(|problem| {
         matches!(
             problem.kind,
-            RecordProblemKind::ScrobblesRefused
-                | RecordProblemKind::ImportFailed
-                | RecordProblemKind::Unreadable
+            HealthProblemKind::ScrobblesRefused
+                | HealthProblemKind::ImportFailed
+                | HealthProblemKind::Unreadable
         )
     });
     let words = if restarts && !model.link(cx).quitting_stops_the_server() {
@@ -106,7 +106,7 @@ fn record(
     }
     let dismissing = model.is_busy(Busy::Dismissing);
     // The warnings, then the notes: what no one can act on, said quietly.
-    let all: Vec<(&RecordProblem, bool)> = record
+    let all: Vec<(&HealthProblem, bool)> = record
         .problems
         .iter()
         .map(|problem| (problem, true))
@@ -441,22 +441,22 @@ mod tests {
 
     #[test]
     fn what_stops_the_record_is_amber_while_nothing_is_lost_and_red_once_it_is() {
-        assert_eq!(record_status(RecordProblemKind::SignInNeeded), Status::Need);
+        assert_eq!(record_status(HealthProblemKind::SignInNeeded), Status::Need);
         assert_eq!(
-            record_status(RecordProblemKind::ListensUndelivered),
+            record_status(HealthProblemKind::ListensUndelivered),
             Status::Need
         );
         for lost in [
-            RecordProblemKind::ListenUnsaved,
-            RecordProblemKind::ScrobblesRefused,
-            RecordProblemKind::ImportFailed,
-            RecordProblemKind::Unreadable,
+            HealthProblemKind::ListenUnsaved,
+            HealthProblemKind::ScrobblesRefused,
+            HealthProblemKind::ImportFailed,
+            HealthProblemKind::Unreadable,
         ] {
             assert_eq!(record_status(lost), Status::Fail, "{lost:?}");
         }
         for note in [
-            RecordProblemKind::ScrobblesUnknown,
-            RecordProblemKind::ScrobblesWithdrawn,
+            HealthProblemKind::ScrobblesUnknown,
+            HealthProblemKind::ScrobblesWithdrawn,
         ] {
             assert_eq!(record_status(note), Status::Quiet, "{note:?}");
         }

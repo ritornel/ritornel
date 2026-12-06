@@ -152,7 +152,15 @@ pub(crate) fn drop(carried: &Carried, place: QueuePlace, player: &Entity<Player>
                 format!("{} songs", ids.len())
             };
             player
-                .add(PlaySource::Tracks { ids }, place, name, context, cx)
+                .add(
+                    PlaySource::Tracks {
+                        track_ids: ids.into_iter().map(Into::into).collect::<Vec<_>>(),
+                    },
+                    place,
+                    name,
+                    context,
+                    cx,
+                )
                 .detach();
         }
         // A record is read when it lands, so a group gives the release it shows.

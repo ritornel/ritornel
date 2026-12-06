@@ -1,5 +1,5 @@
 //! Read-only database inspection, provenance, conflicts, and revision log
-//! handlers (`inspect.*` and `library.revisions`). See "Database inspection" in
+//! handlers (`ops.*` and `ops.revisions`). See "Database inspection" in
 //! docs/internals/contract.md.
 
 use std::collections::HashMap;
@@ -7,17 +7,17 @@ use std::path::Path;
 
 use ritornel_contract::{
     ActiveOutputRuntime, CONTRACT_VERSION, ConflictsReport, DEFAULT_LOG_LIMIT, DbInspection,
-    EntityProvenance, ErrorCode, InspectConflictsParams, InspectDb, InspectEntityParams,
-    InspectPlayParams, InspectTableParams, LibraryRevisionsPage, LibraryRevisionsParams,
-    LinkRuntime, MAX_LOG_LIMIT, OutboxDepths, OutputProblem, PlayProvenance, QueueDepths, RpcError,
-    RuntimeSnapshot, ServerLogs, ServerLogsParams, StorageStatus, TablePage,
+    EntityProvenance, ErrorCode, LibraryRevisionsPage, LinkRuntime, MAX_LOG_LIMIT,
+    OpsConflictsParams, OpsDb, OpsEntityParams, OpsLogs, OpsLogsParams, OpsPlayParams,
+    OpsRevisionsParams, OpsTableParams, OutboxDepths, OutputProblem, PlayProvenance, QueueDepths,
+    RpcError, RuntimeSnapshot, StorageStatus, TablePage,
 };
 use ritornel_engine::{InspectTableError, LibraryQueueDepths};
 
 use super::{Core, Stores, lock};
 
 /// Maximum recursion depth and directory entries when summing data-dir
-/// subdirectories (`cache/`, `backups/`, `logs/`) for `inspect.runtime`.
+/// subdirectories (`cache/`, `backups/`, `logs/`) for `ops.runtime`.
 const STORAGE_WALK_MAX_DEPTH: usize = 4;
 const STORAGE_WALK_MAX_ENTRIES: usize = 50_000;
 
@@ -116,7 +116,7 @@ fn no_library() -> RpcError {
 }
 
 impl Core {
-    /// `inspect.db`: schema, sizes, migrations, and queue depths.
+    /// `ops.db`: schema, sizes, migrations, and queue depths.
     pub(super) fn inspect_db(&self, stores: &Stores) -> Result<DbInspection, RpcError> {
         let server_sizes = db_file_sizes(&self.dir.server_db());
         let server = stores
@@ -164,19 +164,19 @@ impl Core {
         })
     }
 
-    /// `inspect.table`: paged read-only view of a browsable table.
+    /// `ops.table`: paged read-only view of a browsable table.
     pub(super) fn inspect_table(
         &self,
         stores: &Stores,
-        params: &InspectTableParams,
+        params: &OpsTableParams,
         show_paths: bool,
     ) -> Result<TablePage, RpcError> {
         match params.db {
-            InspectDb::Server => stores
+            OpsDb::Server => stores
                 .server
                 .ops_table(params, show_paths)
                 .map_err(map_inspect_error),
-            InspectDb::Library => {
+            OpsDb::Library => {
                 let library = stores.library_read();
                 let Some(lib) = library.as_ref() else {
                     if self.uplink().is_some() {
@@ -193,11 +193,11 @@ impl Core {
         }
     }
 
-    /// `inspect.entity`: full provenance chain for an entity.
+    /// `ops.entity`: full provenance chain for an entity.
     pub(super) fn inspect_entity(
         &self,
         stores: &Stores,
-        params: &InspectEntityParams,
+        params: &OpsEntityParams,
         show_paths: bool,
     ) -> Result<EntityProvenance, RpcError> {
         let local_roots: Option<HashMap<String, String>> = if show_paths {
@@ -213,31 +213,31 @@ impl Core {
         let Some(lib) = library.as_ref() else {
             return Err(no_library());
         };
-        lib.inspect_entity(params.kind, params.id, self.server_id, local_roots)
+        lib.inspect_entity(params.kind(), params.id(), self.server_id, local_roots)
             .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))?
             .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "entity not found"))
     }
 
-    /// `inspect.play`: derived play with observations, deliveries, and corrections.
+    /// `ops.play`: derived play with observations, deliveries, and corrections.
     pub(super) fn inspect_play(
         &self,
         stores: &Stores,
-        params: &InspectPlayParams,
+        params: &OpsPlayParams,
     ) -> Result<PlayProvenance, RpcError> {
         let library = stores.library_read();
         let Some(lib) = library.as_ref() else {
             return Err(no_library());
         };
-        lib.inspect_play(params.play_id)
+        lib.inspect_play(params.play_id.into())
             .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))?
             .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "play event not found"))
     }
 
-    /// `inspect.conflicts`: paged ingest conflicts, stuck deliveries, and waiting outbox items.
+    /// `ops.conflicts`: paged ingest conflicts, stuck deliveries, and waiting outbox items.
     pub(super) fn inspect_conflicts(
         &self,
         stores: &Stores,
-        params: &InspectConflictsParams,
+        params: &OpsConflictsParams,
         show_paths: bool,
     ) -> Result<ConflictsReport, RpcError> {
         let outbox = stores
@@ -270,11 +270,11 @@ impl Core {
         })
     }
 
-    /// `library.revisions`: paged `library_revision` write log.
+    /// `ops.revisions`: paged `library_revision` write log.
     pub(super) fn library_revisions(
         &self,
         stores: &Stores,
-        params: &LibraryRevisionsParams,
+        params: &OpsRevisionsParams,
     ) -> Result<LibraryRevisionsPage, RpcError> {
         let library = stores.library_read();
         let Some(lib) = library.as_ref() else {
@@ -284,7 +284,7 @@ impl Core {
             .map_err(map_inspect_error)
     }
 
-    /// `inspect.runtime`: on-demand process, outbox, storage, audio pipeline,
+    /// `ops.runtime`: on-demand process, outbox, storage, audio pipeline,
     /// and satellite link/master-pull diagnostics. Takes the `stores` lock only
     /// briefly for `outbox_depths` so filesystem walks never hold it.
     pub(super) fn inspect_runtime(&self) -> Result<RuntimeSnapshot, RpcError> {
@@ -370,7 +370,7 @@ impl Core {
             (this.name.clone(), this.role)
         };
         Ok(RuntimeSnapshot {
-            server_id: self.server_id,
+            server_id: self.server_id.into(),
             name,
             role,
             started_at_ms: self.started_at_ms,
@@ -388,8 +388,8 @@ impl Core {
         })
     }
 
-    /// `server.logs`: bounded tail of structured JSONL server logs.
-    pub(super) fn server_logs(&self, params: &ServerLogsParams) -> Result<ServerLogs, RpcError> {
+    /// `ops.logs`: bounded tail of structured JSONL server logs.
+    pub(super) fn server_logs(&self, params: &OpsLogsParams) -> Result<OpsLogs, RpcError> {
         let limit = match params.limit {
             None => DEFAULT_LOG_LIMIT,
             Some(0) => {
@@ -414,15 +414,15 @@ impl Core {
             params.min_level,
             params.since_ms,
         );
-        Ok(ServerLogs {
-            server_id: self.server_id,
+        Ok(OpsLogs {
+            server_id: self.server_id.into(),
             name: self.name(),
             entries,
             truncated,
         })
     }
 
-    /// Bounded data-directory storage summary for `inspect.runtime`.
+    /// Bounded data-directory storage summary for `ops.runtime`.
     /// `local_backups_bytes` counts `<data-dir>/backups` only; an externally
     /// configured backup directory is not walked.
     fn storage_status(&self) -> StorageStatus {

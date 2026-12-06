@@ -39,8 +39,8 @@ pub use preview::{
 };
 pub use records::{
     FrozenAction, FrozenRun, Issue, MtpIdentity, NewIdentity, NewTarget, OpenRun, ReadRecord,
-    StoredProbe, SyncLabel, SyncMusicItem, SyncRun, SyncTarget, TargetChanges, TargetIdentity,
-    WindowResult, run_row_id,
+    StoredProbe, SyncLabel, SyncMusicItem, SyncRunRecord, SyncTarget, TargetChanges,
+    TargetIdentity, WindowResult, run_row_id,
 };
 pub use recover::{
     BadAdopt, Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, check_adopt, marker_state,

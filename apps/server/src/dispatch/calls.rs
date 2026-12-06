@@ -4,19 +4,14 @@
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
-use ritornel_contract::methods::{
-    ArtistsImportPictures, JobsCancel, Method, ScanStart, SourcesAdd,
-};
+use ritornel_contract::methods::{ImagesImport, JobsCancel, LibraryScan, Method, SourcesAdd};
 use ritornel_contract::{
-    DryRun, DryRunParams, ErrorCode, Event, ImportPicturesParams, Job, JobCancelParams,
-    JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget, JobsEvent, JobsList,
-    LibraryStats, PictureFolder, PictureFolders, PicturesImported, Receipt, ReceiptStatus,
-    ReviewList, RpcError, ScanStartParams, ScanStarted, Source, SourceAdded, SourceKind,
-    SourcesAddParams, SourcesList,
+    CommandId, ErrorCode, Event, Id, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams,
+    Job, JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
+    JobsEvent, JobsList, LibraryStats, Receipt, ReviewList, RpcError, ScanStartParams, ScanStarted,
+    Source, SourceAdded, SourceId, SourceKind, SourcesAddParams, SourcesList,
 };
-use ritornel_engine::{
-    Command, LibraryStore, NewJob, ServerStore, WriteRequest, is_policy, scan_summary,
-};
+use ritornel_engine::{Command, LibraryStore, NewJob, ServerStore, WriteRequest, scan_summary};
 
 use super::{Core, Stores, failed, fingerprint, lock, revision};
 use crate::Error;
@@ -28,9 +23,6 @@ const LISTED: u32 = 100;
 
 /// The longest a root's name may be, in characters.
 const MAX_ROOT_NAME: usize = 100;
-
-/// The widest free duration band a dry run may ask about: a minute.
-const MAX_DURATION_GRACE_MS: u64 = 60_000;
 
 fn unsigned(number: i64) -> u64 {
     u64::try_from(number).unwrap_or(0)
@@ -53,7 +45,7 @@ pub(crate) fn job_state(state: ritornel_engine::JobState) -> JobState {
 /// hold host filesystem paths, are omitted when `show_paths` is false.
 pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
     Job {
-        job_id: job.public_id,
+        job_id: job.public_id.into(),
         kind: job.kind.clone(),
         // A device's job names no source or server it changes.
         target: job
@@ -63,9 +55,13 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
                 if job.target_kind.as_deref() == Some("account")
                     || job.kind == crate::lastfm::SYNC_JOB
                 {
-                    JobTarget::Account { id }
+                    JobTarget::ServiceAccount {
+                        service_account_id: id.into(),
+                    }
                 } else if job.target_kind.as_deref() == Some("server") {
-                    JobTarget::Server { id }
+                    JobTarget::Server {
+                        server_id: id.into(),
+                    }
                 } else if job.target_kind.as_deref() == Some("import_run")
                     || [
                         crate::imports::DRY_RUN_JOB,
@@ -74,9 +70,13 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
                     ]
                     .contains(&job.kind.as_str())
                 {
-                    JobTarget::ImportRun { id }
+                    JobTarget::ImportRun {
+                        import_run_id: id.into(),
+                    }
                 } else {
-                    JobTarget::Source { id }
+                    JobTarget::Source {
+                        source_id: id.into(),
+                    }
                 }
             }),
         state: job_state(job.state),
@@ -104,17 +104,19 @@ fn transcodes(
     job: &ritornel_engine::Job,
     show_paths: bool,
 ) -> Result<Vec<ritornel_contract::TranscodeItem>, RpcError> {
+    use super::transcode::{ENCODE_JOB, KeptItem};
     use ritornel_contract::{TranscodeItem, TranscodeOutcome};
-    if job.kind != "transcode.start" || job.state != ritornel_engine::JobState::Succeeded {
+    if job.kind != ENCODE_JOB || job.state != ritornel_engine::JobState::Succeeded {
         return Ok(Vec::new());
     }
-    let mut items: Vec<TranscodeItem> = job
+    let kept: Vec<KeptItem> = job
         .checkpoint_json
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
         .map_err(|_| RpcError::new(ErrorCode::Internal, "invalid transcode job result"))?
         .unwrap_or_default();
+    let mut items: Vec<TranscodeItem> = kept.into_iter().map(Into::into).collect();
     if !show_paths {
         for item in &mut items {
             if let TranscodeOutcome::Failed { reason } = &mut item.outcome {
@@ -130,19 +132,16 @@ fn transcodes(
 /// kind no call here starts is cancelled only by a session that holds every
 /// permission.
 fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
-    use ritornel_contract::methods::{
-        DevicesSync, ImportsApply, ImportsDryRun, ImportsUndo, LastfmSync, TranscodePrune,
-        TranscodeStart,
-    };
+    use super::transcode::{ENCODE_JOB, PRUNE_JOB};
+    use ritornel_contract::methods::{DevicesSync, ImportsRun, LastfmSync, TranscodeRun};
     match kind {
         // Scans the watcher starts are the same kind as those a call does.
-        "scan" => ScanStart::NEEDS,
-        crate::imports::DRY_RUN_JOB => ImportsDryRun::NEEDS,
-        crate::imports::APPLY_JOB => ImportsApply::NEEDS,
-        crate::imports::UNDO_JOB => ImportsUndo::NEEDS,
+        "scan" => LibraryScan::NEEDS,
+        crate::imports::DRY_RUN_JOB | crate::imports::APPLY_JOB | crate::imports::UNDO_JOB => {
+            ImportsRun::NEEDS
+        }
         crate::lastfm::SYNC_JOB => LastfmSync::NEEDS,
-        TranscodeStart::NAME => TranscodeStart::NEEDS,
-        TranscodePrune::NAME => TranscodePrune::NEEDS,
+        ENCODE_JOB | PRUNE_JOB => TranscodeRun::NEEDS,
         DevicesSync::NAME => DevicesSync::NEEDS,
         _ => ritornel_contract::Permission::ALL,
     }
@@ -161,12 +160,63 @@ fn stored_result<T: serde::de::DeserializeOwned>(
     method: &str,
     written: &ritornel_engine::Written,
 ) -> Result<T, RpcError> {
-    serde_json::from_str(&written.result_json).map_err(|error| {
+    kept_result(&written.result_json).map_err(|error| {
         RpcError::new(
             ErrorCode::Internal,
             format!("the stored result of {method} could not be read: {error}"),
         )
     })
+}
+
+/// A result as the library keeps it: its command and source named bare and
+/// its revision as `revision`, the form results have always been kept in.
+fn kept<T: serde::Serialize>(result: &T) -> String {
+    let mut value = serde_json::to_value(result).unwrap_or_default();
+    if let Some(result) = value.as_object_mut() {
+        name_ids(result, true);
+        if let Some(revision) = result.remove("libraryRevision") {
+            result.insert("revision".to_owned(), revision);
+        }
+    }
+    value.to_string()
+}
+
+/// A result the library kept, read as it is shown now.
+fn kept_result<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, serde_json::Error> {
+    let mut value: serde_json::Value = serde_json::from_str(json)?;
+    if let Some(result) = value.as_object_mut() {
+        name_ids(result, false);
+        if let Some(revision) = result.remove("revision") {
+            result.entry("libraryRevision").or_insert(revision);
+        }
+    }
+    serde_json::from_value(value)
+}
+
+/// Names a result's command and source bare, or by their kind.
+fn name_ids(result: &mut serde_json::Map<String, serde_json::Value>, bare: bool) {
+    name_id::<CommandId>(result, "commandId", bare);
+    if let Some(source) = result.get_mut("source").and_then(|s| s.as_object_mut()) {
+        name_id::<SourceId>(source, "sourceId", bare);
+    }
+}
+
+fn name_id<T>(object: &mut serde_json::Map<String, serde_json::Value>, field: &str, bare: bool)
+where
+    T: std::str::FromStr + std::fmt::Display + From<Id> + Into<Id>,
+{
+    let Some(text) = object.get(field).and_then(|id| id.as_str()) else {
+        return;
+    };
+    let Ok(id) = (text.parse::<T>().map(Into::into)).or_else(|_| text.parse::<Id>()) else {
+        return;
+    };
+    let named = if bare {
+        id.to_string()
+    } else {
+        T::from(id).to_string()
+    };
+    object.insert(field.to_owned(), named.into());
 }
 
 /// A root's name, trimmed, after checking it and the folder's path.
@@ -319,7 +369,7 @@ impl Core {
                 .into_iter()
                 .filter(|source| source.kind == "folder")
                 .map(|source| Source {
-                    source_id: source.public_id,
+                    source_id: source.public_id.into(),
                     kind: SourceKind::Folder,
                     path: if show_paths {
                         roots
@@ -352,11 +402,11 @@ impl Core {
     ) -> Result<SourceAdded, RpcError> {
         let _registering = lock(&stores.registering);
         let command = Command {
-            id: params.idempotency_key,
+            id: params.command_id.into(),
             fingerprint: fingerprint::<SourcesAdd>(params)?,
         };
         // A call sent again answers from its receipt before the folder is
-        // looked at or a root recorded, as `artists.importPictures` does:
+        // looked at or a root recorded, as `images.import` does:
         // the folder may have gone since, and a key sent with another root
         // must not leave that root behind. The write checks again, for one
         // sent twice at once.
@@ -381,7 +431,7 @@ impl Core {
             .find(|source| source.name == name && source.path.as_deref() == Some(&params.path))
         {
             return Err(in_library(ritornel_engine::Error::SourceExists {
-                source: source.source_id,
+                source: source.source_id.into(),
             }));
         }
         for source in sources {
@@ -395,7 +445,7 @@ impl Core {
             let relation = if folder == existing {
                 if source.name == name {
                     return Err(in_library(ritornel_engine::Error::SourceExists {
-                        source: source.source_id,
+                        source: source.source_id.into(),
                     }));
                 }
                 "is already registered as"
@@ -423,19 +473,15 @@ impl Core {
             command: Some(command),
             client: session.client(),
         };
-        let (command_id, name, path) = (params.idempotency_key, name, params.path.clone());
+        let (command_id, name, path) = (params.command_id, name, params.path.clone());
         let _both = self.backups().map(Backups::writing_both);
         let written = Self::library(stores, |library| {
             stores.server.add_root(&name, &path).map_err(stored)?;
             let receipt = move |source: &ritornel_engine::Source, rev: i64| {
                 let added = SourceAdded {
-                    receipt: Receipt {
-                        command_id,
-                        status: ReceiptStatus::Done,
-                        revision: Some(revision(rev)),
-                    },
+                    receipt: Receipt::done(command_id, Some(revision(rev))),
                     source: Source {
-                        source_id: source.public_id,
+                        source_id: source.public_id.into(),
                         name: source.name.clone(),
                         kind: SourceKind::Folder,
                         path: Some(path),
@@ -443,7 +489,7 @@ impl Core {
                 };
                 // Writing these few fields cannot fail. If it did, the
                 // result would not read back, and the call would say so.
-                serde_json::to_string(&added).unwrap_or_default()
+                kept(&added)
             };
             library
                 .add_source(request, &name, receipt)
@@ -454,22 +500,22 @@ impl Core {
         stored_result(SourcesAdd::NAME, &written)
     }
 
-    /// `artists.pictureFolders`: each picture folder, with its path where
+    /// `images.folders`: each picture folder, with its path where
     /// this server has one, and the last import.
     pub(super) fn artists_picture_folders(
         &self,
         stores: &Stores,
-    ) -> Result<PictureFolders, RpcError> {
+    ) -> Result<ImageFolders, RpcError> {
         let roots = stores.server.roots().map_err(stored)?;
         let (folders, last) = Self::library(stores, |library| {
             library
                 .picture_folders_and_last_import()
                 .map_err(in_library)
         })?;
-        Ok(PictureFolders {
+        Ok(ImageFolders {
             folders: folders
                 .into_iter()
-                .map(|folder| PictureFolder {
+                .map(|folder| ImageFolder {
                     path: roots
                         .iter()
                         .find(|(name, _)| folder.on_this_server && *name == folder.name)
@@ -482,22 +528,22 @@ impl Core {
             // A receipt that will not read is as good as one pruned.
             last_import: last
                 .and_then(|last| last.result_json)
-                .and_then(|json| serde_json::from_str(&json).ok()),
+                .and_then(|json| kept_result(&json).ok()),
         })
     }
 
-    /// `artists.importPictures`: a picture folder as a named root on this
+    /// `images.import`: a picture folder as a named root on this
     /// server, and the portraits it chooses, as `sources.add` writes a
     /// root: `server.db` first, then the library with the receipt.
     pub(super) fn artists_import_pictures(
         &self,
         stores: &Stores,
         session: &Session,
-        params: &ImportPicturesParams,
-    ) -> Result<PicturesImported, RpcError> {
+        params: &ImportImagesParams,
+    ) -> Result<ImagesImported, RpcError> {
         let command = Command {
-            id: params.idempotency_key,
-            fingerprint: fingerprint::<ArtistsImportPictures>(params)?,
+            id: params.command_id.into(),
+            fingerprint: fingerprint::<ImagesImport>(params)?,
         };
         // An import sent again answers from its receipt before the folder
         // is looked at, as it may have changed since. The write checks
@@ -506,7 +552,7 @@ impl Core {
             library.replay(&command).map_err(in_library)
         })?;
         if let Some(written) = replayed {
-            return stored_result(ArtistsImportPictures::NAME, &written);
+            return stored_result(ImagesImport::NAME, &written);
         }
         let name = root(&params.name, &params.path)?;
         // Checked once, before the root is recorded, so a folder refused
@@ -516,11 +562,11 @@ impl Core {
                 RpcError::new(ErrorCode::Invalid, error.to_string()).with_detail("field", "path")
             })?;
         let request = WriteRequest {
-            method: ArtistsImportPictures::NAME,
+            method: super::watch::IMPORT_PICTURES,
             command: Some(command),
             client: session.client(),
         };
-        let command_id = params.idempotency_key;
+        let command_id = params.command_id;
         // As `sources.add` does, so that no backup holds one half of it.
         let _both = self.backups().map(Backups::writing_both);
         let written = Self::library(stores, |library| {
@@ -528,13 +574,9 @@ impl Core {
                 .server
                 .add_root(&name, &params.path)
                 .map_err(stored)?;
-            let receipt = move |counts: &ritornel_engine::PicturesImported, rev: i64| {
-                let imported = PicturesImported {
-                    receipt: Receipt {
-                        command_id,
-                        status: ReceiptStatus::Done,
-                        revision: Some(revision(rev)),
-                    },
+            let receipt = move |counts: &ritornel_engine::ImagesImported, rev: i64| {
+                let imported = ImagesImported {
+                    receipt: Receipt::done(command_id, Some(revision(rev))),
                     artists: counts.artists,
                     by_mbid: counts.by_mbid,
                     by_name: counts.by_name,
@@ -543,16 +585,16 @@ impl Core {
                     dropped: counts.dropped,
                     ambiguous: counts.ambiguous,
                 };
-                serde_json::to_string(&imported).unwrap_or_default()
+                kept(&imported)
             };
             library
                 .import_artist_pictures(request, &name, &folder, receipt)
                 .map_err(in_library)
         })?;
-        stored_result(ArtistsImportPictures::NAME, &written)
+        stored_result(ImagesImport::NAME, &written)
     }
 
-    /// `scan.start`: queues a scan of a source as a job, and wakes the
+    /// `library.scan`: queues a scan of a source as a job, and wakes the
     /// worker. One root has one active scan: a source that is being scanned
     /// answers with the job that is running.
     pub(super) fn scan_start(
@@ -563,7 +605,7 @@ impl Core {
         show_paths: bool,
     ) -> Result<ScanStarted, RpcError> {
         let source = Self::library(stores, |library| {
-            library.source(params.source_id).map_err(in_library)
+            library.source(params.source_id.into()).map_err(in_library)
         })?
         .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such source"))?;
         let roots = stores.server.roots().map_err(stored)?;
@@ -574,31 +616,28 @@ impl Core {
             ));
         }
         let command = Command {
-            id: params.idempotency_key,
-            fingerprint: fingerprint::<ScanStart>(params)?,
+            id: params.command_id.into(),
+            fingerprint: fingerprint::<LibraryScan>(params)?,
         };
         let new = NewJob {
             kind: "scan",
             dedupe_key: source.name,
             target_kind: "source",
             target: source.public_id,
-            params_json: serde_json::to_string(params).unwrap_or_default(),
+            // Kept bare, as `job` keeps every ID; nothing reads it back.
+            params_json: serde_json::json!({ "sourceId": source.public_id }).to_string(),
             session: session.public_id(),
         };
         let (started, created) = stores
             .server
-            .start_job(command, ScanStart::NAME, new)
+            .start_job(command, LibraryScan::NAME, new)
             .map_err(stored)?;
         if created {
             self.publish_stored_job(stores, &started);
         }
         self.jobs.wake();
         Ok(ScanStarted {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: ReceiptStatus::Accepted,
-                revision: None,
-            },
+            receipt: Receipt::accepted(params.command_id, None),
             job: job_for(&started, show_paths),
         })
     }
@@ -626,7 +665,7 @@ impl Core {
     ) -> Result<JobDetail, RpcError> {
         let found = stores
             .server
-            .job(params.job_id)
+            .job(params.job_id.into())
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
         let items = stores
@@ -660,7 +699,7 @@ impl Core {
     ) -> Result<JobCancelled, RpcError> {
         let found = stores
             .server
-            .job(params.job_id)
+            .job(params.job_id.into())
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
         if !session.has_all(needed_to_cancel(&found.kind)) {
@@ -674,12 +713,12 @@ impl Core {
         }
         let show_paths = session.has(ritornel_contract::Permission::FoldersManage);
         let command = Command {
-            id: params.idempotency_key,
+            id: params.command_id.into(),
             fingerprint: fingerprint::<JobsCancel>(params)?,
         };
         let asked = stores
             .server
-            .cancel_job(command, JobsCancel::NAME, params.job_id)
+            .cancel_job(command, JobsCancel::NAME, params.job_id.into())
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
         self.publish_stored_job(stores, &asked);
@@ -692,14 +731,10 @@ impl Core {
             }
         }
         Ok(JobCancelled {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: if asked.state.ended() {
-                    ReceiptStatus::Done
-                } else {
-                    ReceiptStatus::Accepted
-                },
-                revision: None,
+            receipt: if asked.state.ended() {
+                Receipt::done(params.command_id, None)
+            } else {
+                Receipt::accepted(params.command_id, None)
             },
             job: job_for(&asked, show_paths),
         })
@@ -709,66 +744,7 @@ impl Core {
         Self::library(stores, |library| library.stats().map_err(in_library))
     }
 
-    /// `identity.dryRun`: the resolver run again, by the policy scans use,
-    /// by another named policy, or with values the params put in its
-    /// place. It writes nothing.
-    pub(super) fn identity_dry_run(
-        &self,
-        stores: &Stores,
-        params: &DryRunParams,
-    ) -> Result<DryRun, RpcError> {
-        let policy = &params.policy;
-        for (field, value) in [
-            ("bindMax", policy.bind_max),
-            ("minGap", policy.min_gap),
-            ("reviewBelow", policy.review_below),
-        ] {
-            if value.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
-                return Err(
-                    RpcError::new(ErrorCode::Invalid, format!("{field} must be 0 to 1"))
-                        .with_detail("field", field),
-                );
-            }
-        }
-        if policy.version.is_some_and(|version| !is_policy(version)) {
-            return Err(RpcError::new(ErrorCode::Invalid, "version names no policy")
-                .with_detail("field", "version"));
-        }
-        if policy
-            .marker_list
-            .is_some_and(|list| !(1..=2).contains(&list))
-        {
-            return Err(
-                RpcError::new(ErrorCode::Invalid, "markerList must be 1 or 2")
-                    .with_detail("field", "markerList"),
-            );
-        }
-        if policy
-            .across_albums_within_ms
-            .is_some_and(|ms| ms > MAX_DURATION_GRACE_MS)
-        {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                "acrossAlbumsWithinMs must be at most a minute",
-            )
-            .with_detail("field", "acrossAlbumsWithinMs"));
-        }
-        if policy
-            .duration_grace_ms
-            .is_some_and(|ms| ms > MAX_DURATION_GRACE_MS)
-        {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                "durationGraceMs must be at most a minute",
-            )
-            .with_detail("field", "durationGraceMs"));
-        }
-        Self::library(stores, |library| {
-            library.dry_run(params).map_err(in_library)
-        })
-    }
-
-    /// `identity.review`: the bindings marked for review.
+    /// `ops.identityReview`: the bindings marked for review.
     pub(super) fn identity_review(&self, stores: &Stores) -> Result<ReviewList, RpcError> {
         Self::library(stores, |library| library.review().map_err(in_library))
     }
@@ -778,30 +754,90 @@ impl Core {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_job_shows_no_path_to_a_session_without_folders() {
-        let scanning = ritornel_engine::Job {
+    fn job(kind: &str, state: ritornel_engine::JobState) -> ritornel_engine::Job {
+        ritornel_engine::Job {
             id: 1,
             public_id: ritornel_contract::Id::from_bytes([1; 16]),
-            kind: ScanStart::NAME.to_owned(),
+            kind: kind.to_owned(),
             target: None,
             target_kind: None,
             params_json: "{}".to_owned(),
-            state: ritornel_engine::JobState::Running,
+            state,
             step: 0,
             checkpoint_json: None,
             cancel_requested: false,
-            done: 1,
-            total: Some(2),
+            done: 0,
+            total: None,
             bytes: 0,
             failed: 0,
             skipped: 0,
-            label: Some("Invented Artist/Invented Album/01 Song.flac".to_owned()),
-            error: Some("/srv/invented/music: permission denied".to_owned()),
+            label: None,
+            error: None,
             created_at_ms: 0,
             started_at_ms: None,
             finished_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn encode_result_kept_before_upgrade_reads() {
+        let bare = Id::from_bytes([0x0b; 16]);
+        let mut ended = job(
+            super::super::transcode::ENCODE_JOB,
+            ritornel_engine::JobState::Succeeded,
+        );
+        ended.checkpoint_json = Some(format!(
+            r#"[{{"appearanceId":"{bare}","outcome":"passed_through"}}]"#
+        ));
+        let items = transcodes(&ended, true).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(Id::from(items[0].track_id), bare);
+        assert_eq!(
+            items[0].outcome,
+            ritornel_contract::TranscodeOutcome::PassedThrough
+        );
+    }
+
+    #[test]
+    fn import_receipt_kept_before_upgrade_reads() {
+        let bare = Id::from_bytes([0x0c; 16]);
+        let kept = format!(
+            r#"{{"commandId":"{bare}","status":"done","revision":7,"artists":3,"byMbid":1,
+                "byName":1,"without":1,"unreadable":0,"dropped":0,"ambiguous":0}}"#
+        );
+        let read: ImagesImported = kept_result(&kept).unwrap();
+        assert_eq!(read.receipt.command_id, CommandId::from(bare));
+        assert_eq!(read.receipt.library_revision, Some(7));
+        assert_eq!(read.artists, 3);
+    }
+
+    #[test]
+    fn source_added_is_kept_bare() {
+        let (command, source) = (Id::from_bytes([0x0d; 16]), Id::from_bytes([0x0e; 16]));
+        let added = SourceAdded {
+            receipt: Receipt::done(command.into(), Some(4)),
+            source: Source {
+                source_id: source.into(),
+                name: "Invented".to_owned(),
+                kind: SourceKind::Folder,
+                path: None,
+            },
         };
+        let stored: serde_json::Value = serde_json::from_str(&kept(&added)).unwrap();
+        assert_eq!(stored["commandId"], command.to_string());
+        assert_eq!(stored["source"]["sourceId"], source.to_string());
+        assert_eq!(stored["revision"], 4);
+        assert_eq!(
+            kept_result::<SourceAdded>(&stored.to_string()).unwrap(),
+            added
+        );
+    }
+
+    #[test]
+    fn a_job_shows_no_path_to_a_session_without_folders() {
+        let mut scanning = job("scan", ritornel_engine::JobState::Running);
+        scanning.label = Some("Invented Artist/Invented Album/01 Song.flac".to_owned());
+        scanning.error = Some("/srv/invented/music: permission denied".to_owned());
         let shown = job_for(&scanning, true);
         assert!(shown.label.is_some() && shown.error.is_some());
         let hidden = job_for(&scanning, false);

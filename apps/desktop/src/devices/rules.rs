@@ -12,10 +12,10 @@ use gpui::{
 use ritornel_client::idempotency_key;
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
-    AlbumRef, FILTER_VERSION, Filter, Id, ListKind, Patch, Predicate, Query, RecordType,
-    SearchParams, SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormat,
-    SyncDeviceFormatOffer, SyncDeviceKind, SyncDeviceOnLibraryChange, SyncDevicePlan,
-    SyncDeviceRole, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceUnit, SyncDeviceWhenFull,
+    AlbumRef, DeviceDetail, DeviceFormat, DeviceFormatOffer, DeviceKind, DeviceOnLibraryChange,
+    DeviceRole, DeviceUnit, DeviceWhenFull, FILTER_VERSION, Filter, Id, ListKind, Patch, Predicate,
+    Query, RecordType, SearchParams, SearchResults, Sort, SortKey, SyncPlan, SyncRule,
+    SyncRuleSpec,
 };
 use ritornel_ui::InteractiveExt as _;
 
@@ -174,33 +174,33 @@ fn rules() -> Vec<(Option<&'static str>, Vec<Rule>)> {
 
 /// A new rule, at the end of those of its role.
 fn spec(
-    role: SyncDeviceRole,
+    role: DeviceRole,
     list: ListKind,
     query: Query,
     limit: Option<u32>,
-) -> Option<SyncDeviceRuleSpec> {
-    Some(SyncDeviceRuleSpec {
-        rule_id: idempotency_key().ok()?,
+) -> Option<SyncRuleSpec> {
+    Some(SyncRuleSpec {
+        sync_rule_id: (idempotency_key().ok()?).into(),
         role,
         list,
         query,
         unit: match list {
-            ListKind::Songs => SyncDeviceUnit::Tracks,
-            ListKind::Albums | ListKind::Artists => SyncDeviceUnit::Albums,
+            ListKind::Songs => DeviceUnit::Tracks,
+            ListKind::Albums | ListKind::Artists => DeviceUnit::Albums,
         },
         limit,
     })
 }
 
 /// Moves a rule up or down among those of its role.
-pub(super) fn moved(rules: &mut [SyncDeviceRuleSpec], id: Id, up: bool) {
-    let Some(at) = rules.iter().position(|one| one.rule_id == id) else {
+pub(super) fn moved(rules: &mut [SyncRuleSpec], id: Id, up: bool) {
+    let Some(at) = rules.iter().position(|one| one.sync_rule_id == id.into()) else {
         return;
     };
     let Some(role) = rules.get(at).map(|one| one.role) else {
         return;
     };
-    let same = |one: &SyncDeviceRuleSpec| one.role == role;
+    let same = |one: &SyncRuleSpec| one.role == role;
     let other = if up {
         rules
             .get(..at)
@@ -216,7 +216,7 @@ pub(super) fn moved(rules: &mut [SyncDeviceRuleSpec], id: Id, up: bool) {
     }
 }
 
-fn offer_label(name: impl std::fmt::Display, offer: &SyncDeviceFormatOffer) -> String {
+fn offer_label(name: impl std::fmt::Display, offer: &DeviceFormatOffer) -> String {
     let size = words::size(offer.estimated_bytes);
     if offer.fits {
         format!("{name} · {size}")
@@ -233,8 +233,8 @@ fn offer_label(name: impl std::fmt::Display, offer: &SyncDeviceFormatOffer) -> S
 /// be, unless none does: a person may then still make what is cut the
 /// smaller.
 pub(super) fn offered(
-    offers: &[SyncDeviceFormatOffer],
-    now: Option<&SyncDeviceFormat>,
+    offers: &[DeviceFormatOffer],
+    now: Option<&DeviceFormat>,
 ) -> Vec<(String, bool, bool)> {
     let any = offers.iter().any(|offer| offer.fits);
     offers
@@ -252,7 +252,7 @@ impl DevicesPage {
         &mut self,
         model: &Devices,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         width: f32,
         cx: &Context<Self>,
     ) -> Div {
@@ -265,8 +265,8 @@ impl DevicesPage {
                 .filter(move |(spec, _)| spec.role == role)
                 .collect::<Vec<_>>()
         };
-        let in_order = of(SyncDeviceRole::InOrder);
-        let always = of(SyncDeviceRole::Always);
+        let in_order = of(DeviceRole::InOrder);
+        let always = of(DeviceRole::Always);
         let said = if !in_order.is_empty() {
             "In order, until the device is full"
         } else if !always.is_empty() {
@@ -279,14 +279,14 @@ impl DevicesPage {
                 .child(label(said).debug_selector(|| "rules-said".into()))
                 .child(div().flex_1())
                 .child(self.add_button(
-                    SyncDeviceRole::InOrder,
+                    DeviceRole::InOrder,
                     "Add",
                     Role::Secondary,
                     may_change,
                     cx,
                 )),
         );
-        view = view.children(self.finder(SyncDeviceRole::InOrder, width, cx));
+        view = view.children(self.finder(DeviceRole::InOrder, width, cx));
         for (at, (spec, read)) in in_order.iter().enumerate() {
             view = view.child(self.rule_row(
                 open,
@@ -301,11 +301,11 @@ impl DevicesPage {
         let mut empty = Vec::new();
         for (role, text, what) in [
             (
-                SyncDeviceRole::Always,
+                DeviceRole::Always,
                 "Always include",
                 "first, whatever else fits",
             ),
-            (SyncDeviceRole::Exclude, "Exclude", "never on it"),
+            (DeviceRole::Exclude, "Exclude", "never on it"),
         ] {
             let rows = of(role);
             let typing = self.finder(role, width, cx);
@@ -366,16 +366,16 @@ impl DevicesPage {
     /// The button that adds a rule of a role, from a menu.
     fn add_button(
         &self,
-        role: SyncDeviceRole,
+        role: DeviceRole,
         text: &'static str,
         look: Role,
         may_change: bool,
         cx: &Context<Self>,
     ) -> Button {
         let id = match role {
-            SyncDeviceRole::InOrder => "add-rule",
-            SyncDeviceRole::Always => "add-always",
-            SyncDeviceRole::Exclude => "add-exclude",
+            DeviceRole::InOrder => "add-rule",
+            DeviceRole::Always => "add-always",
+            DeviceRole::Exclude => "add-exclude",
         };
         Button::new(id, text, look)
             .icon("plus")
@@ -385,11 +385,7 @@ impl DevicesPage {
     }
 
     /// What can be added as a rule: something found by its name, or a built-in rule.
-    pub(super) fn rule_entries(
-        &self,
-        role: SyncDeviceRole,
-        cx: &Context<Self>,
-    ) -> Vec<Option<Entry>> {
+    pub(super) fn rule_entries(&self, role: DeviceRole, cx: &Context<Self>) -> Vec<Option<Entry>> {
         let page = cx.entity().downgrade();
         let mut entries = vec![
             choice("Artist, Album or Track…", false, {
@@ -416,7 +412,7 @@ impl DevicesPage {
                 .collect::<Vec<_>>();
             match group {
                 // Everything is never excluded.
-                None if role == SyncDeviceRole::Exclude => {}
+                None if role == DeviceRole::Exclude => {}
                 None => entries.extend(items),
                 Some(text) => entries.push(Some(Entry::Sub {
                     text: text.to_owned(),
@@ -432,14 +428,14 @@ impl DevicesPage {
     fn rule_row(
         &self,
         open: &Open,
-        spec: &SyncDeviceRuleSpec,
-        read: Option<&SyncDeviceRule>,
+        spec: &SyncRuleSpec,
+        read: Option<&SyncRule>,
         place: Option<(usize, usize)>,
         may_change: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let id = spec.rule_id;
-        let name = open.names.get(&id).map(String::as_str);
+        let id = spec.sync_rule_id;
+        let name = open.names.get(&Id::from(id)).map(String::as_str);
         let amount = read.map(|read| words::amount(&read.amount, spec.unit));
         let bytes = read
             .filter(|read| read.amount.bytes > 0)
@@ -462,7 +458,7 @@ impl DevicesPage {
                     .enabled(may_change && can)
                     .on_click(cx.listener(move |page, _, _, cx| {
                         page.devices.update(cx, |devices, cx| {
-                            devices.set_rules(cx, |rules| moved(rules, id, up));
+                            devices.set_rules(cx, |rules| moved(rules, id.into(), up));
                         });
                     })),
             )
@@ -505,14 +501,14 @@ impl DevicesPage {
     }
 
     /// What a rule's dots offer.
-    pub(super) fn row_entries(&self, spec: &SyncDeviceRuleSpec) -> Vec<Option<Entry>> {
-        let id = spec.rule_id;
-        let change = |text: String, checked: bool, to: Box<dyn Fn(&mut SyncDeviceRuleSpec)>| {
+    pub(super) fn row_entries(&self, spec: &SyncRuleSpec) -> Vec<Option<Entry>> {
+        let id = spec.sync_rule_id;
+        let change = |text: String, checked: bool, to: Box<dyn Fn(&mut SyncRuleSpec)>| {
             let devices = self.devices.clone();
             choice(text, checked, move |_, cx| {
                 devices.update(cx, |devices, cx| {
                     devices.set_rules(cx, |rules| {
-                        if let Some(one) = rules.iter_mut().find(|one| one.rule_id == id) {
+                        if let Some(one) = rules.iter_mut().find(|one| one.sync_rule_id == id) {
                             to(one);
                         }
                     });
@@ -536,12 +532,12 @@ impl DevicesPage {
         // Exclude rules omit Take (whole albums vs tracks), while keeping
         // Limit so limited rules (such as Most Played → 50 Albums) stay
         // bounded and editable when moved to Exclude.
-        if spec.role != SyncDeviceRole::Exclude {
+        if spec.role != DeviceRole::Exclude {
             entries.push(Some(Entry::Sub {
                 text: "Take".to_owned(),
                 items: [
-                    ("Whole Albums", SyncDeviceUnit::Albums),
-                    ("Tracks", SyncDeviceUnit::Tracks),
+                    ("Whole Albums", DeviceUnit::Albums),
+                    ("Tracks", DeviceUnit::Tracks),
                 ]
                 .into_iter()
                 .map(|(text, unit)| {
@@ -573,9 +569,9 @@ impl DevicesPage {
         }));
         entries.push(Some(Entry::Separator));
         for (text, role) in [
-            ("Include in Order", SyncDeviceRole::InOrder),
-            ("Always Include", SyncDeviceRole::Always),
-            ("Exclude", SyncDeviceRole::Exclude),
+            ("Include in Order", DeviceRole::InOrder),
+            ("Always Include", DeviceRole::Always),
+            ("Exclude", DeviceRole::Exclude),
         ] {
             entries.push(change(
                 text.to_owned(),
@@ -589,7 +585,7 @@ impl DevicesPage {
             move |_, cx| {
                 devices.update(cx, |devices, cx| {
                     devices.set_rules(cx, |rules| {
-                        rules.retain(|one| one.rule_id != id);
+                        rules.retain(|one| one.sync_rule_id != id);
                     });
                 });
             }
@@ -649,7 +645,7 @@ impl DevicesPage {
         self.add_hit(&hit, role, cx);
     }
 
-    fn add_hit(&mut self, hit: &Hit, role: SyncDeviceRole, cx: &mut Context<Self>) {
+    fn add_hit(&mut self, hit: &Hit, role: DeviceRole, cx: &mut Context<Self>) {
         let Some((id, _)) = self.typing else {
             return;
         };
@@ -659,7 +655,7 @@ impl DevicesPage {
         let spec = spec(role, hit.list, query(Some(hit.is.clone()), None), None);
         self.devices.update(cx, |devices, cx| {
             if let Some(spec) = &spec {
-                devices.named(spec.rule_id, hit.name.clone());
+                devices.named(spec.sync_rule_id.into(), hit.name.clone());
             }
             add(devices, spec, cx);
         });
@@ -667,7 +663,7 @@ impl DevicesPage {
     }
 
     /// The field that finds something to add, and what it found.
-    fn finder(&self, role: SyncDeviceRole, width: f32, cx: &Context<Self>) -> Option<Div> {
+    fn finder(&self, role: DeviceRole, width: f32, cx: &Context<Self>) -> Option<Div> {
         let field = self.field_for(Typing::Find(role), width.min(420.), cx)?;
         let found = &self.found;
         let none = !found.text.is_empty() && found.hits.is_empty() && found.failed.is_none();
@@ -747,7 +743,7 @@ impl DevicesPage {
         &self,
         model: &Devices,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         may_change: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -820,7 +816,7 @@ impl DevicesPage {
             move |page, _| {
                 setting_entries(
                     &page.devices,
-                    &[SyncDeviceWhenFull::Ask, SyncDeviceWhenFull::Fill],
+                    &[DeviceWhenFull::Ask, DeviceWhenFull::Fill],
                     Some(full),
                     true,
                     |one| words::when_full(one).to_owned(),
@@ -857,10 +853,7 @@ impl DevicesPage {
                 move |page, _| {
                     setting_entries(
                         &page.devices,
-                        &[
-                            SyncDeviceOnLibraryChange::Nothing,
-                            SyncDeviceOnLibraryChange::Sync,
-                        ],
+                        &[DeviceOnLibraryChange::Nothing, DeviceOnLibraryChange::Sync],
                         Some(now),
                         true,
                         |one| words::on_library_change(one).to_owned(),
@@ -878,7 +871,7 @@ impl DevicesPage {
         });
         // What a folder is made for sets its format and covers to begin
         // with, so it is chosen beside them.
-        let made_for = (detail.device.kind == SyncDeviceKind::Folder).then(|| {
+        let made_for = (detail.device.kind == DeviceKind::Folder).then(|| {
             self.menu_pop_up(
                 "device-purpose",
                 purpose.map_or("Nothing in particular", words::purpose),
@@ -1089,7 +1082,7 @@ const DOTS: f32 = 28.;
 /// counted once, before anything is cut for room, in line with their sizes.
 /// Beside it, what does not fit, and `review`, the way to what a sync would
 /// now do.
-fn wanted(plan: &SyncDevicePlan, review: Option<Button>) -> Div {
+fn wanted(plan: &SyncPlan, review: Option<Button>) -> Div {
     let wanted = &plan.wanted;
     let sub = if wanted.albums > 0 || wanted.tracks == 0 {
         format!(
@@ -1111,7 +1104,7 @@ fn wanted(plan: &SyncDevicePlan, review: Option<Button>) -> Div {
             .text_color(theme::need_text())
             .child(format!(
                 "{}, {}",
-                words::doesnt_fit(&plan.cut, SyncDeviceUnit::Albums),
+                words::doesnt_fit(&plan.cut, DeviceUnit::Albums),
                 words::size(plan.cut.bytes)
             ))
     });
@@ -1137,7 +1130,7 @@ fn wanted(plan: &SyncDevicePlan, review: Option<Button>) -> Div {
 }
 
 /// Adds a rule after those of its role.
-fn add(devices: &mut Devices, spec: Option<SyncDeviceRuleSpec>, cx: &mut Context<Devices>) {
+fn add(devices: &mut Devices, spec: Option<SyncRuleSpec>, cx: &mut Context<Devices>) {
     if let Some(spec) = spec {
         devices.set_rules(cx, |rules| rules.push(spec));
     }
@@ -1187,7 +1180,7 @@ fn hits(results: SearchResults) -> Vec<Hit> {
                 about: about("Track", found.song.artist_credit.map(|credit| credit.text)),
                 list: ListKind::Songs,
                 is: Predicate::Tracks {
-                    appearance_ids: vec![found.song.appearance_id],
+                    track_ids: vec![found.song.track_id],
                 },
             })
         })

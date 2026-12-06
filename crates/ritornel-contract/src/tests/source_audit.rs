@@ -675,7 +675,7 @@ fn flattened_receipt_structs_never_collide_with_receipt_fields() {
             pub receipt: Receipt,
             #[serde(default, skip_serializing_if = "Option::is_none", rename = "status")]
             pub link_status: Option<LinkStatus>,
-            #[serde(rename(serialize = "revision"))]
+            #[serde(rename(serialize = "libraryRevision"))]
             pub rev: u64,
             #[serde(rename(serialize = "outerStatus"))]
             pub status: Option<LinkStatus>,

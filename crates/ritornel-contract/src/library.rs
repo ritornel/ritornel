@@ -8,7 +8,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, Receipt};
+use crate::Receipt;
+use crate::{ArtistId, RecordingId, ReleaseGroupId, ReleaseId, TrackId};
+use crate::{CommandId, ImportRunId, JobId, ServerId, ServiceAccountId, SourceId};
 
 /// What kind of place a source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,7 +27,7 @@ pub enum SourceKind {
 #[serde(rename_all = "camelCase")]
 pub struct Source {
     /// The source's ID.
-    pub source_id: Id,
+    pub source_id: SourceId,
     /// Its name, which is the name of its root.
     pub name: String,
     /// What kind of place it is.
@@ -52,7 +54,7 @@ pub struct SourcesList {
 #[serde(rename_all = "camelCase")]
 pub struct SourcesAddParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The root's name: 1 to 100 characters, with no `/`.
     pub name: String,
     /// The folder's absolute path on the server. The server only ever
@@ -73,18 +75,18 @@ pub struct SourceAdded {
     pub source: Source,
 }
 
-/// The params of `scan.start`.
+/// The params of `library.scan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ScanStartParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The source to scan.
-    pub source_id: Id,
+    pub source_id: SourceId,
 }
 
-/// The result of `scan.start`: the receipt, whose status is `accepted`,
+/// The result of `library.scan`: the receipt, whose status is `accepted`,
 /// and the job. Starting a scan of a source that is being scanned returns
 /// the job that is running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,13 +100,13 @@ pub struct ScanStarted {
     pub job: Job,
 }
 
-/// The params of `artists.importPictures`.
+/// The params of `images.import`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ImportPicturesParams {
+pub struct ImportImagesParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The picture folder's name, as a root's: 1 to 100 characters, with
     /// no `/`.
     pub name: String,
@@ -113,12 +115,12 @@ pub struct ImportPicturesParams {
     pub path: String,
 }
 
-/// The result of `artists.importPictures`: the receipt, and what the
+/// The result of `images.import`: the receipt, and what the
 /// import found among the artists with a record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct PicturesImported {
+pub struct ImagesImported {
     /// The receipt.
     #[serde(flatten)]
     pub receipt: Receipt,
@@ -145,7 +147,7 @@ pub struct PicturesImported {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct PictureFolder {
+pub struct ImageFolder {
     /// Its name, as a root's.
     pub name: String,
     /// Where it is on the server that answered. It is left out when that
@@ -157,14 +159,14 @@ pub struct PictureFolder {
     pub portraits: u64,
 }
 
-/// The result of `artists.pictureFolders`: the picture folders, and the
+/// The result of `images.folders`: the picture folders, and the
 /// last import of one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct PictureFolders {
+pub struct ImageFolders {
     /// Every picture folder, in the order they were first imported.
-    pub folders: Vec<PictureFolder>,
+    pub folders: Vec<ImageFolder>,
     /// When the last import that wrote something was committed, asked for
     /// or started on its own, as Unix milliseconds. Left out before any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,7 +176,7 @@ pub struct PictureFolders {
     /// started on its own has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub last_import: Option<PicturesImported>,
+    pub last_import: Option<ImagesImported>,
 }
 
 /// Where a job is in its life.
@@ -215,30 +217,125 @@ impl JobState {
     }
 }
 
+/// The params of `library.editMetadata`. A field it does not name is
+/// refused, so a misspelt `value` never withdraws an edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditMetadataParams {
+    /// The command's ID, made by the client.
+    pub command_id: CommandId,
+    /// What is edited.
+    pub target: MetadataTarget,
+    /// Which of its fields: `name` of an artist, `title` of a recording or
+    /// track, `album` or `date` of a release, `original_date` or
+    /// `primary_type` of a release group.
+    pub field: MetadataField,
+    /// The library's value, which wins over every file's tag. Left out, the
+    /// library's value is withdrawn and the tags are shown again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub value: Option<String>,
+}
+
+/// What `library.editMetadata` edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum MetadataTarget {
+    /// An artist.
+    Artist {
+        /// The artist.
+        artist_id: ArtistId,
+    },
+    /// A recording.
+    Recording {
+        /// The recording.
+        recording_id: RecordingId,
+    },
+    /// A track on a release.
+    Track {
+        /// The track.
+        track_id: TrackId,
+    },
+    /// A release.
+    Release {
+        /// The release.
+        release_id: ReleaseId,
+    },
+    /// A release group.
+    ReleaseGroup {
+        /// The release group.
+        release_group_id: ReleaseGroupId,
+    },
+}
+
+/// A field `library.editMetadata` edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataField {
+    /// An artist's name.
+    Name,
+    /// A recording's or a track's title.
+    Title,
+    /// A release's album title.
+    Album,
+    /// A release's date: `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
+    Date,
+    /// A release group's original release date, written as `date` is.
+    OriginalDate,
+    /// A release group's primary type: `album`, `single`, `ep`,
+    /// `broadcast` or `other`.
+    PrimaryType,
+}
+
+impl MetadataField {
+    /// The field as the library's curation records name it.
+    pub const fn as_stored(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Title => "title",
+            Self::Album => "album",
+            Self::Date => "date",
+            Self::OriginalDate => "original_date",
+            Self::PrimaryType => "primary_type",
+        }
+    }
+}
+
 /// What a job works on, and so what its events invalidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum JobTarget {
     /// The server whose cache the job changes.
     Server {
         /// The server ID.
-        id: Id,
+        server_id: ServerId,
     },
     /// A source.
     Source {
         /// The source's ID.
-        id: Id,
+        source_id: SourceId,
     },
     /// An account at an outside service, such as Last.fm.
-    Account {
+    ServiceAccount {
         /// The account's ID.
-        id: Id,
+        service_account_id: ServiceAccountId,
     },
     /// A run of streams staged for import.
     ImportRun {
         /// The run's ID.
-        id: Id,
+        import_run_id: ImportRunId,
     },
 }
 
@@ -249,7 +346,7 @@ pub enum JobTarget {
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     /// The job's ID.
-    pub job_id: Id,
+    pub job_id: JobId,
     /// What kind of work it is, such as `scan`.
     pub kind: String,
     /// What it works on.
@@ -350,7 +447,7 @@ pub struct JobsList {
 #[serde(rename_all = "camelCase")]
 pub struct JobGetParams {
     /// The job.
-    pub job_id: Id,
+    pub job_id: JobId,
 }
 
 /// One item of a job that failed.
@@ -384,9 +481,9 @@ pub struct JobDetail {
 #[serde(rename_all = "camelCase")]
 pub struct JobCancelParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The job to stop.
-    pub job_id: Id,
+    pub job_id: JobId,
 }
 
 /// The result of `jobs.cancel`: the receipt, and the job as it then is.
@@ -475,15 +572,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::ReceiptStatus;
+    use crate::Id;
 
     #[test]
     fn a_job_names_its_target_and_leaves_out_what_is_not_known() {
         let job = Job {
-            job_id: Id::from_bytes([0x10; 16]),
+            job_id: (Id::from_bytes([0x10; 16])).into(),
             kind: "scan".to_owned(),
             target: Some(JobTarget::Source {
-                id: Id::from_bytes([0x50; 16]),
+                source_id: Id::from_bytes([0x50; 16]).into(),
             }),
             state: JobState::Running,
             done: 3,
@@ -500,9 +597,9 @@ mod tests {
             sync: None,
         };
         let wire = json!({
-            "jobId": "10101010-1010-1010-1010-101010101010",
+            "jobId": "job_10101010101010101010101010101010",
             "kind": "scan",
-            "target": { "type": "source", "id": "50505050-5050-5050-5050-505050505050" },
+            "target": { "type": "source", "sourceId": "source_50505050505050505050505050505050" },
             "state": "running",
             "done": 3,
             "bytes": 9,
@@ -514,11 +611,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&job).unwrap(), wire);
         assert_eq!(serde_json::from_value::<Job>(wire).unwrap(), job);
         let started = ScanStarted {
-            receipt: Receipt {
-                command_id: Id::from_bytes([0xc0; 16]),
-                status: ReceiptStatus::Accepted,
-                revision: None,
-            },
+            receipt: Receipt::accepted((Id::from_bytes([0xc0; 16])).into(), None),
             job,
         };
         let wire = serde_json::to_value(&started).unwrap();
@@ -533,7 +626,7 @@ mod tests {
     #[test]
     fn a_source_carries_its_path_only_where_the_server_has_one() {
         let mut source = Source {
-            source_id: Id::from_bytes([0x50; 16]),
+            source_id: (Id::from_bytes([0x50; 16])).into(),
             name: "main".to_owned(),
             kind: SourceKind::Folder,
             path: Some("/srv/invented".to_owned()),
@@ -545,7 +638,11 @@ mod tests {
         source.path = None;
         assert_eq!(
             serde_json::to_value(&source).unwrap(),
-            json!({ "sourceId": "50505050-5050-5050-5050-505050505050", "name": "main", "kind": "folder" })
+            json!({
+                "sourceId": "source_50505050505050505050505050505050",
+                "name": "main",
+                "kind": "folder",
+            })
         );
         for state in [JobState::Queued, JobState::Running, JobState::Cancelling] {
             assert!(!state.ended());

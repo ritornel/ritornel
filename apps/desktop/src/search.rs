@@ -316,9 +316,9 @@ impl SearchBox {
             .hits
             .iter()
             .filter_map(|hit| match hit {
-                Hit::Artist(row) => row.art_id,
-                Hit::Album(tile) => tile.art_id,
-                Hit::Song(song) => song.art_id,
+                Hit::Artist(row) => row.image_id.map(Id::from),
+                Hit::Album(tile) => tile.image_id.map(Id::from),
+                Hit::Song(song) => song.image_id.map(Id::from),
             })
             .collect();
         self.pictures
@@ -364,11 +364,13 @@ impl SearchBox {
         };
         let event = match hit {
             Hit::Artist(row) => {
-                SearchEvent::OpenArtist(row.artist_id, row.name.unwrap_or_default().into())
+                SearchEvent::OpenArtist(row.artist_id.into(), row.name.unwrap_or_default().into())
             }
             Hit::Album(tile) => {
                 let id = tile.album.id();
-                let image = tile.art_id.and_then(|art| self.pictures.get(art, THUMB_PX));
+                let image = tile
+                    .image_id
+                    .and_then(|art| self.pictures.get(art.into(), THUMB_PX));
                 let lift = self.arts.borrow().get(&id).copied().map(|at| (at, image));
                 SearchEvent::OpenAlbum {
                     row: Arc::new(TileRow::of_album(tile)),
@@ -377,7 +379,7 @@ impl SearchBox {
                 }
             }
             Hit::Song(found) => match found.song.release_id {
-                None => SearchEvent::Play(found.song.appearance_id),
+                None => SearchEvent::Play(found.song.track_id.into()),
                 Some(release) => SearchEvent::OpenAlbum {
                     row: Arc::new(TileRow::of_album(AlbumTile {
                         album: ritornel_contract::AlbumRef::Release { id: release },
@@ -387,11 +389,11 @@ impl SearchBox {
                         track_count: 0,
                         duration_ms: 0,
                         version_count: 0,
-                        art_id: found.art_id,
+                        image_id: found.image_id,
                         quality: None,
                     })),
                     lift: None,
-                    mark: Some(found.song.appearance_id),
+                    mark: Some(found.song.track_id.into()),
                 },
             },
         };
@@ -451,8 +453,8 @@ impl SearchBox {
                     .clone()
                     .unwrap_or_else(|| "Unknown artist".to_owned()),
                 crate::words::plural(row.album_count, "album"),
-                row.art_id,
-                row.artist_id,
+                row.image_id.map(Into::into),
+                row.artist_id.into(),
                 true,
             ),
             Hit::Album(tile) => (
@@ -469,7 +471,7 @@ impl SearchBox {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · "),
-                tile.art_id,
+                tile.image_id.map(Into::into),
                 tile.album.id(),
                 false,
             ),
@@ -493,8 +495,8 @@ impl SearchBox {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · "),
-                found.art_id,
-                found.song.appearance_id,
+                found.image_id.map(Into::into),
+                found.song.track_id.into(),
                 false,
             ),
         }
@@ -645,7 +647,7 @@ impl SearchBox {
         }
         // Play over a song's cover, while the pointer is on its row.
         if playing && let Hit::Song(found) = hit {
-            let appearance = found.song.appearance_id;
+            let appearance = found.song.track_id;
             face = face.child(
                 div()
                     .id(("search-play", index))
@@ -663,7 +665,7 @@ impl SearchBox {
                             cx.stop_propagation();
                             if search.asked == asked {
                                 search.close(window, cx);
-                                cx.emit(SearchEvent::Play(appearance));
+                                cx.emit(SearchEvent::Play(appearance.into()));
                             }
                         }),
                     )
@@ -817,12 +819,12 @@ mod tests {
         let mut view = View {
             text: "Harbour".to_owned(),
             hits: vec![Hit::Artist(ArtistRow {
-                artist_id: Id::from_bytes([1; 16]),
+                artist_id: (Id::from_bytes([1; 16])).into(),
                 name: Some("Harbour".to_owned()),
                 sort_name: None,
                 album_count: 1,
                 track_count: 1,
-                art_id: None,
+                image_id: None,
                 portrait: false,
             })],
             settled: true,
@@ -934,12 +936,12 @@ mod tests {
     fn answer(search: &Entity<SearchBox>, cx: &mut gpui::VisualTestContext) {
         search.update(cx, |search, cx| {
             search.view.hits = vec![Hit::Artist(ArtistRow {
-                artist_id: HARBOUR,
+                artist_id: HARBOUR.into(),
                 name: Some("Harbour".to_owned()),
                 sort_name: None,
                 album_count: 1,
                 track_count: 1,
-                art_id: None,
+                image_id: None,
                 portrait: false,
             })];
             search.view.settled = true;

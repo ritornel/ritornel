@@ -20,7 +20,7 @@ pub(crate) fn backup(
     let backed_up = server::ask_for(args, env, None, async |client| {
         client
             .call::<ServerBackup>(&BackupParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+                command_id: (ritornel_client::idempotency_key()?).into(),
             })
             .await
     })?;

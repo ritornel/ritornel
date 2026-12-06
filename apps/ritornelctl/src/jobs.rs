@@ -8,8 +8,8 @@ use std::io::Write;
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{JobsCancel, JobsGet, JobsList as JobsListCall};
 use ritornel_client::contract::{
-    Event, Id, Job, JobCancelParams, JobDetail, JobGetParams, JobsList, NoParams, ServerRole,
-    SyncDevicesEvent, Topic,
+    DevicesEvent, Event, Id, Job, JobCancelParams, JobDetail, JobGetParams, JobId, JobsList,
+    NoParams, ServerRole, Topic,
 };
 use ritornel_client::local;
 
@@ -41,24 +41,24 @@ pub(crate) async fn wait(
     client: &mut Client,
     id: Id,
     mut progress: impl FnMut(&Job),
-    mut device_changed: impl FnMut(&SyncDevicesEvent),
+    mut device_changed: impl FnMut(&DevicesEvent),
 ) -> Result<Job, ritornel_client::Error> {
     client.subscribe(&[Topic::Jobs, Topic::Servers]).await?;
     let mut job = client
-        .call::<JobsGet>(&JobGetParams { job_id: id })
+        .call::<JobsGet>(&JobGetParams { job_id: id.into() })
         .await?
         .job;
     progress(&job);
     while !job.state.ended() {
         job = match server::next_event(client).await? {
-            Some(Event::Jobs(event)) if event.job.job_id == id => event.job,
+            Some(Event::Jobs(event)) if event.job.job_id == id.into() => event.job,
             // A satellite can lose its uplink while our local connection
             // stays open. Reconcile when it reports a change in reachability.
             Some(Event::Servers(event))
                 if event.server.is_this_server && event.server.role == ServerRole::Satellite =>
             {
                 client
-                    .call::<JobsGet>(&JobGetParams { job_id: id })
+                    .call::<JobsGet>(&JobGetParams { job_id: id.into() })
                     .await?
                     .job
             }
@@ -69,7 +69,7 @@ pub(crate) async fn wait(
             Some(_) => continue,
             None => {
                 client
-                    .call::<JobsGet>(&JobGetParams { job_id: id })
+                    .call::<JobsGet>(&JobGetParams { job_id: id.into() })
                     .await?
                     .job
             }
@@ -82,7 +82,7 @@ pub(crate) async fn wait(
 pub(crate) fn jobs(args: &JobsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
     let job_id = match &args.job {
         Some(text) => Some(
-            text.parse::<Id>()
+            text.parse::<JobId>()
                 .map_err(|_| Error::Usage("that is not a job's ID"))?,
         ),
         None if args.cancel => return Err(Error::Usage("--cancel needs a job's ID")),
@@ -101,7 +101,7 @@ pub(crate) fn jobs(args: &JobsArgs, env: local::Env<'_>, out: &mut dyn Write) ->
                 if cancel {
                     client
                         .call::<JobsCancel>(&JobCancelParams {
-                            idempotency_key: ritornel_client::idempotency_key()?,
+                            command_id: (ritornel_client::idempotency_key()?).into(),
                             job_id,
                         })
                         .await?;
@@ -195,6 +195,7 @@ pub(crate) fn render(detail: &JobDetail) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use ritornel_client::contract::{JobId, ServerId};
     use ritornel_client::contract::{JobItem, JobState, JobTarget, ScanSummary};
 
     use super::*;
@@ -210,7 +211,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn scripted_wait(
         frames: Vec<Frame>,
-        device_changed: impl FnMut(&SyncDevicesEvent),
+        device_changed: impl FnMut(&DevicesEvent),
     ) -> (Result<Job, ritornel_client::Error>, Vec<JobState>) {
         let id = job().job_id;
         let (outgoing, mut requests) = mpsc::channel::<String>(4);
@@ -230,7 +231,7 @@ pub(crate) mod tests {
                 match frame {
                     Frame::Snapshot(state) => {
                         let result = json!({"job": Job { state, ..job() }, "failedItems": []});
-                        answer("jobs.get", json!({"jobId": id}), result).await;
+                        answer("jobs.get", json!({"jobId": JobId::from(id)}), result).await;
                     }
                     Frame::Event(params) => {
                         let frame = json!({"jsonrpc": "2.0", "method": "event", "params": params});
@@ -245,7 +246,7 @@ pub(crate) mod tests {
             states.push(job.state);
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(wait(&mut client, id, observe, device_changed), serve)
+            tokio::join!(wait(&mut client, id.into(), observe, device_changed), serve)
         })
         .await
         .expect("job wait did not finish");
@@ -267,7 +268,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn completion_queued_before_the_snapshot_reply_is_observed() {
         let unrelated = Job {
-            job_id: Id::from_bytes([42; 16]),
+            job_id: (Id::from_bytes([42; 16])).into(),
             ..job()
         };
         let (result, states) = scripted_wait(
@@ -293,7 +294,8 @@ pub(crate) mod tests {
 
     fn satellite(is_this_server: bool) -> Frame {
         Frame::Event(json!({"topic": "servers", "server": {
-            "serverId": Id::from_bytes([23; 16]), "name": "Desk", "role": "satellite",
+            "serverId": ServerId::from(Id::from_bytes([23; 16])), "name": "Desk",
+            "role": "satellite",
             "isThisServer": is_this_server, "reachable": true, "revision": 2
         }}))
     }
@@ -367,10 +369,10 @@ pub(crate) mod tests {
     /// A scan that has ended, as the server reports it.
     pub(crate) fn job() -> Job {
         Job {
-            job_id: Id::from_bytes([0x10; 16]),
+            job_id: (Id::from_bytes([0x10; 16])).into(),
             kind: "scan".to_owned(),
             target: Some(JobTarget::Source {
-                id: Id::from_bytes([0x50; 16]),
+                source_id: Id::from_bytes([0x50; 16]).into(),
             }),
             state: JobState::Succeeded,
             done: 1500,
@@ -412,7 +414,7 @@ pub(crate) mod tests {
         assert_eq!(
             render(&detail),
             "\
-Job               10101010-1010-1010-1010-101010101010
+Job               job_10101010101010101010101010101010
 Kind              scan
 State             succeeded
 Took              12.3 s
@@ -448,8 +450,8 @@ Could not be read:
         assert_eq!(
             render_list(&list),
             "\
-10101010-1010-1010-1010-101010101010  scan  succeeded  1500 of 14000 read, 3 unreadable
-10101010-1010-1010-1010-101010101010  scan  failed     1500 read, 3 unreadable
+job_10101010101010101010101010101010  scan  succeeded  1500 of 14000 read, 3 unreadable
+job_10101010101010101010101010101010  scan  failed     1500 read, 3 unreadable
 "
         );
         assert_eq!(render_list(&JobsList { jobs: Vec::new() }), "No jobs.\n");

@@ -55,8 +55,8 @@ impl Conditions {
             Ok(())
         };
         match predicate {
-            Predicate::ByArtist { artist_id } => name(*artist_id, false)?,
-            Predicate::WithArtist { artist_id } => name(*artist_id, true)?,
+            Predicate::ByArtist { artist_id } => name((*artist_id).into(), false)?,
+            Predicate::WithArtist { artist_id } => name((*artist_id).into(), true)?,
             Predicate::NoRecord => self.no_record = true,
             Predicate::All { of } => {
                 for each in of {
@@ -1028,19 +1028,34 @@ fn songs(
 
 // ---------------------------------------------------------------- locating
 
-/// The key a row is held by in a list of `kind`, from its public ID.
+/// Which kind of album an ID names.
+#[derive(Clone, Copy)]
+pub(super) enum AlbumKind {
+    /// A release group, shown as one tile.
+    Group,
+    /// One release of a group shown expanded.
+    Release,
+}
+
+/// The key a row is held by in a list of `kind`, from its public ID. An
+/// album of no known kind, named by a bare UUID, is looked for as either.
 pub(super) fn key_of(
     connection: &Connection,
     kind: ListKind,
     id: Id,
+    album: Option<AlbumKind>,
 ) -> Result<Option<i64>, Error> {
-    match kind {
-        ListKind::Artists => super::canonical_id(connection, "artist", id),
-        ListKind::Albums => match super::canonical_id(connection, "release_group", id)? {
+    let group = || super::canonical_id(connection, "release_group", id);
+    let release = || Ok(super::canonical_id(connection, "release", id)?.map(|r| -r));
+    match (kind, album) {
+        (ListKind::Artists, _) => super::canonical_id(connection, "artist", id),
+        (ListKind::Albums, Some(AlbumKind::Group)) => group(),
+        (ListKind::Albums, Some(AlbumKind::Release)) => release(),
+        (ListKind::Albums, None) => match group()? {
             Some(group) => Ok(Some(group)),
-            None => Ok(super::canonical_id(connection, "release", id)?.map(|r| -r)),
+            None => release(),
         },
-        ListKind::Songs => super::canonical_id(connection, "track", id),
+        (ListKind::Songs, _) => super::canonical_id(connection, "track", id),
     }
 }
 

@@ -354,10 +354,10 @@ pub(crate) fn utc(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
 }
 
-/// Maximum bytes scanned from disk for one `server.logs` call.
+/// Maximum bytes scanned from disk for one `ops.logs` call.
 const MAX_TAIL_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum estimated payload bytes returned by one `server.logs` call, keeping
+/// Maximum estimated payload bytes returned by one `ops.logs` call, keeping
 /// responses well below `MAX_MESSAGE_BYTES`.
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
@@ -369,7 +369,7 @@ const TAIL_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_FIELD_BYTES: usize = 32 * 1024;
 
 /// Maximum serialized byte size of a single log entry returned by
-/// `server.logs`. Entries exceeding this cap (for example one carrying dozens
+/// `ops.logs`. Entries exceeding this cap (for example one carrying dozens
 /// of large fields) are skipped with `truncated: true` so they cannot hide
 /// older entries.
 const MAX_ENTRY_BYTES: usize = 64 * 1024;

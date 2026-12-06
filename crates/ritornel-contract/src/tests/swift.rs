@@ -781,8 +781,6 @@ fn generate(doc: &Value) -> String {
                     "public typealias {swift_name} = {}\n",
                     field_type(s, &types)
                 )
-            } else if name == "Id" {
-                continue;
             } else if let Some(values) = s["enum"].as_array() {
                 string_enum(
                     &swift_name,
@@ -849,9 +847,7 @@ fn swift_rejects_colliding_case_names() {
 fn swift_contract_matches_in_both_orders() {
     let swift = generate(&document(false));
     assert_eq!(swift, generate(&document(true)));
-    let (_, body) = swift
-        .split_once("public struct SetSyncDeviceParams:")
-        .unwrap();
+    let (_, body) = swift.split_once("public struct SetDeviceParams:").unwrap();
     let (fields, _) = body.split_once("    public init(").unwrap();
     for (name, ty) in [
         ("iconKey", "String"),

@@ -282,7 +282,7 @@ fn names(record: &SpotifyStream) -> (String, String) {
 pub fn kept(record: &SpotifyStream) -> SpotifyStream {
     SpotifyStream {
         platform: None,
-        device_kind: None,
+        hardware_kind: None,
         via: None,
         ..record.clone()
     }
@@ -854,7 +854,7 @@ mod tests {
                 offline_timestamp: None,
                 incognito: Some(false),
                 platform: None,
-                device_kind: None,
+                hardware_kind: None,
                 via: None,
             },
         }

@@ -8,9 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
 use ritornel_contract::{
-    Format, SyncDeviceActionErrorCode, SyncDeviceActionKind as Kind,
-    SyncDeviceActionReason as Reason, SyncDeviceAmount, SyncDeviceBasis, SyncDeviceChoice,
-    SyncDeviceHow, SyncDeviceResolution, SyncDeviceRoom,
+    DeviceAmount, DeviceBasis, DeviceChoice, DeviceHow, DeviceResolution, DeviceRoom, Format,
+    SyncActionErrorCode, SyncActionKind as Kind, SyncActionReason as Reason,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +53,7 @@ pub struct PlanRow {
     /// Where it is, as a run keeps it. `None` in a plan.
     pub state: Option<String>,
     /// Why it was not done: its error code, and what the system said.
-    pub error: Option<(SyncDeviceActionErrorCode, Option<String>)>,
+    pub error: Option<(SyncActionErrorCode, Option<String>)>,
     /// Whether its run has ended.
     pub ended: bool,
     /// Its place.
@@ -84,7 +83,7 @@ pub struct RowDetail {
     /// The file's.
     pub to: Option<Format>,
     /// How it is made.
-    pub how: Option<SyncDeviceHow>,
+    pub how: Option<DeviceHow>,
     /// What conflicts.
     pub conflict: Option<RowConflict>,
     /// Pre-existing keys on the device with the same byte length as an issued
@@ -107,7 +106,7 @@ pub struct RowConflict {
     /// What the device's is told by. Empty where it was not read.
     pub signature: String,
     /// The choice made.
-    pub choice: Option<SyncDeviceChoice>,
+    pub choice: Option<DeviceChoice>,
     /// The record of the file on the device: a choice is of it alone.
     #[serde(default)]
     pub object: Option<i64>,
@@ -190,9 +189,9 @@ pub fn group_key(name: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetCache {
     /// The room as last seen: `LastSeen`, without `after`/`over_bytes`.
-    pub room: SyncDeviceRoom,
+    pub room: DeviceRoom,
     /// What each rule wanted.
-    pub wanted: Vec<(Id, SyncDeviceAmount)>,
+    pub wanted: Vec<(Id, DeviceAmount)>,
 }
 
 /// A preview to keep.
@@ -203,7 +202,7 @@ pub struct PlanPreview {
     /// The library's revision it is of.
     pub library_revision: i64,
     /// Whether it is from an inventory taken now.
-    pub basis: SyncDeviceBasis,
+    pub basis: DeviceBasis,
     /// Whether all that is wanted fits.
     pub fits: bool,
     /// What is said of it.
@@ -226,7 +225,7 @@ pub struct StoredPlan {
     /// fingerprint matches and advances across changes and deletes.
     pub revision: u64,
     /// Whether it is from an inventory taken then.
-    pub basis: SyncDeviceBasis,
+    pub basis: DeviceBasis,
     /// Whether all that is wanted fits.
     pub fits: bool,
     /// What is said of it.
@@ -237,7 +236,7 @@ pub struct StoredPlan {
 struct MemoryPlan {
     revision: u64,
     fingerprint: [u8; 32],
-    basis: SyncDeviceBasis,
+    basis: DeviceBasis,
     fits: bool,
     summary_json: String,
     rows: Vec<PlanRow>,
@@ -247,7 +246,7 @@ struct MemoryPlan {
 struct EphemeralChoice {
     object: i64,
     signature: String,
-    choice: SyncDeviceChoice,
+    choice: DeviceChoice,
     updated_at_ms: i64,
 }
 
@@ -616,8 +615,8 @@ impl ServerStore {
         request: WriteRequest,
         target: Id,
         plan_revision: u64,
-        all: Option<SyncDeviceChoice>,
-        choices: &[SyncDeviceResolution],
+        all: Option<DeviceChoice>,
+        choices: &[DeviceResolution],
     ) -> Result<Option<i64>, ChooseSyncError> {
         self.choose_sync_inner(
             library,
@@ -635,8 +634,8 @@ impl ServerStore {
         library: &LibraryStore,
         request: WriteRequest,
         target_plan: (Id, u64),
-        all: Option<SyncDeviceChoice>,
-        choices: &[SyncDeviceResolution],
+        all: Option<DeviceChoice>,
+        choices: &[DeviceResolution],
         after_reserve: impl FnOnce(),
     ) -> Result<Option<i64>, ChooseSyncError> {
         self.choose_sync_inner(library, request, target_plan, all, choices, after_reserve)
@@ -647,8 +646,8 @@ impl ServerStore {
         library: &LibraryStore,
         request: WriteRequest,
         (target, plan_revision): (Id, u64),
-        all: Option<SyncDeviceChoice>,
-        choices: &[SyncDeviceResolution],
+        all: Option<DeviceChoice>,
+        choices: &[DeviceResolution],
         after_reserve: impl FnOnce(),
     ) -> Result<Option<i64>, ChooseSyncError> {
         let _resolve = self
@@ -715,20 +714,21 @@ impl ServerStore {
                     // converge to the same state before and after restart.
                     let mut validated = Vec::with_capacity(choices.len());
                     for one in choices {
-                        let Some((_, detail)) =
-                            conflict_rows.iter().find(|(id, _)| *id == one.action_id)
+                        let Some((_, detail)) = conflict_rows
+                            .iter()
+                            .find(|(id, _)| *id == one.sync_action_id.into())
                         else {
                             return Err(ChooseSyncError::NotFound);
                         };
                         let Some((object, _)) =
                             file(detail).filter(|(_, signature)| *signature == one.signature)
                         else {
-                            return Err(ChooseSyncError::Signature(one.action_id));
+                            return Err(ChooseSyncError::Signature(one.sync_action_id.into()));
                         };
                         validated.push((
                             object,
                             Choice {
-                                action: one.action_id,
+                                action: one.sync_action_id.into(),
                                 signature: one.signature.clone(),
                                 choice: one.choice,
                             },
@@ -778,7 +778,7 @@ impl ServerStore {
         let mut skips = Vec::new();
         let mut cleared_skips = Vec::new();
         for (object, choice) in &made {
-            if choice.choice == SyncDeviceChoice::Skip {
+            if choice.choice == DeviceChoice::Skip {
                 skips.push((*object, choice.action, choice.signature.clone()));
             } else {
                 cleared_skips.push(choice.action);
@@ -816,7 +816,7 @@ impl ServerStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for (object, choice) in made {
-            if choice.choice == SyncDeviceChoice::Skip {
+            if choice.choice == DeviceChoice::Skip {
                 state.ephemeral_choices.remove(&(target, choice.action));
             } else {
                 state.ephemeral_choices.insert(

@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ritornel_contract::{DeviceKind, OutputMode, OutputProblemReason, PlayedVia};
+use ritornel_contract::{HardwareKind, OutputMode, OutputProblemReason, PlayedVia};
 use ritornel_domain::history::{ContextKind, CopyKind, EndReason, StartReason};
 
 use crate::playback::arriving::Arriving;
@@ -171,7 +171,7 @@ pub struct PlayerSetup {
     pub player_id: Id,
     /// The hardware the sound comes out of, and how that hardware plays it,
     /// for a listen to record. `None` for the server's own output.
-    pub device: Option<(DeviceKind, PlayedVia)>,
+    pub device: Option<(HardwareKind, PlayedVia)>,
     /// This run of the server. A listen names the machine's boot, which
     /// its monotonic clock counts from, and this run only where the
     /// machine's cannot be read.

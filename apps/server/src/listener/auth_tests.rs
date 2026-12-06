@@ -8,8 +8,8 @@ use axum::routing::get;
 use ritornel_client::Client;
 use ritornel_contract::methods::{LibraryCreate, LinkInvite as LinkInviteMethod, MediaTokenCall};
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, HelloParams, Id, InviteLink, LibraryCreateParams, LinkGranted,
-    LinkInviteParams, LinkRequest, MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NoParams,
+    CONTRACT_VERSION, ClientKind, HelloParams, Id, ImageId, InviteLink, LibraryCreateParams,
+    LinkGranted, LinkInviteParams, LinkRequest, MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NoParams,
     PublicDescriptor, SecretString, SocketTicket, TICKET_PARAM, hex, link_request_proof, route,
 };
 use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
@@ -109,7 +109,7 @@ impl Fixture {
             .unwrap();
         client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: ritornel_client::idempotency_key().unwrap(),
+                command_id: ritornel_client::idempotency_key().unwrap().into(),
             })
             .await
             .unwrap();
@@ -142,9 +142,9 @@ impl Fixture {
             Some(token) => format!(
                 "{}/{}/128?{MEDIA_TOKEN_PARAM}={token}",
                 route::ART,
-                self.art_id
+                ImageId::from(self.art_id)
             ),
-            None => format!("{}/{}/128", route::ART, self.art_id),
+            None => format!("{}/{}/128", route::ART, ImageId::from(self.art_id)),
         }
     }
 
@@ -171,11 +171,11 @@ impl Fixture {
         let signer = ritornel_engine::Signer::from_seed([seed; 32]);
         LinkRequest {
             secret: SecretString::new(hex::encode(&invite.secret)),
-            server_id,
+            server_id: server_id.into(),
             name: format!("sat-{seed}"),
             public_key: hex::encode(&signer.public_key()),
             proof: hex::encode(&signer.sign(&link_request_proof(
-                invite.hub,
+                invite.hub.into(),
                 server_id,
                 CONTRACT_VERSION,
                 MIN_CONTRACT_VERSION,
@@ -762,7 +762,7 @@ mod plain_off_loopback {
             .await;
             assert_eq!(get.status, 200, "{peer}");
             let descriptor: PublicDescriptor = serde_json::from_slice(&get.body).unwrap();
-            assert_eq!(descriptor.server_id, fixture.core.server_id());
+            assert_eq!(descriptor.server_id, fixture.core.server_id().into());
 
             let head = send(
                 fixture.router.clone(),
@@ -1246,7 +1246,7 @@ mod head_parity {
         let missing = format!(
             "{}/{}/128?{MEDIA_TOKEN_PARAM}={}",
             route::ART,
-            Id::from_bytes([9; 16]),
+            ImageId::from(Id::from_bytes([9; 16])),
             fixture.media_token
         );
         let head_missing = send(

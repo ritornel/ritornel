@@ -122,7 +122,7 @@ fn a_backup_taken_while_the_server_plays_is_restored_elsewhere_with_its_history_
         manifest["files"],
         serde_json::json!(["server.db", "library.db"])
     );
-    assert_eq!(manifest["libraryId"], status["library"]["libraryId"]);
+    assert_eq!(manifest["libraryId"], bare(&status["library"]["libraryId"]));
     let history = json(&data_dir, &["history"]);
     let played = history["plays"].as_array().unwrap().len();
     assert_eq!(played, 2);
@@ -131,7 +131,7 @@ fn a_backup_taken_while_the_server_plays_is_restored_elsewhere_with_its_history_
         .unwrap()
         .iter()
         .flat_map(|play| play["listens"].as_array().unwrap())
-        .map(|listen| listen["listenId"].clone())
+        .map(|listen| listen["observationId"].clone())
         .collect();
     server.stop();
     // The backup is not beside the data.
@@ -146,8 +146,8 @@ fn a_backup_taken_while_the_server_plays_is_restored_elsewhere_with_its_history_
     }
     let server = start(&restored, &[]);
     let status = json(&restored, &["status"]);
-    assert_eq!(status["serverId"], manifest["serverId"]);
-    assert_eq!(status["library"]["libraryId"], manifest["libraryId"]);
+    assert_eq!(manifest["serverId"], bare(&status["serverId"]));
+    assert_eq!(manifest["libraryId"], bare(&status["library"]["libraryId"]));
     // The listen that was playing when the backup was taken was in
     // server.db, and arrives too. Then the history the server kept is the
     // one a rebuild would make.
@@ -162,7 +162,7 @@ fn a_backup_taken_while_the_server_plays_is_restored_elsewhere_with_its_history_
     assert_eq!(plays[0]["durationMs"], 600_000);
     assert_eq!(listen["endReason"], "crash");
     assert!(
-        !before_backup.contains(&listen["listenId"]),
+        !before_backup.contains(&listen["observationId"]),
         "it was not in the library before: {recent}"
     );
     let rebuilt = json(&restored, &["history", "rebuild", "--dry-run"]);
@@ -311,4 +311,17 @@ fn while_a_listen_cannot_be_saved_playback_goes_on_and_the_status_says_so_and_si
         status["record"]["problems"] == serde_json::json!([])
     });
     server.stop();
+}
+
+/// The bare UUID of a prefixed ID, as a backup's manifest keeps it.
+fn bare(typed: &Value) -> String {
+    let (_, hex) = typed.as_str().unwrap().rsplit_once('_').unwrap();
+    let (a, b, c, d, e) = (
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..],
+    );
+    format!("{a}-{b}-{c}-{d}-{e}")
 }

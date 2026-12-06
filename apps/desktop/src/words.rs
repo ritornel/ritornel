@@ -4,7 +4,7 @@
 //! columns. Their tests come with them.
 
 use ritornel_contract::{
-    AlbumPage, ArtColor, HistoryOf, Phrase, RecordType, Shelf, YearPlays, YearSpan,
+    AlbumPage, DominantColor, HistoryOf, Phrase, RecordType, Shelf, YearPlays, YearSpan,
 };
 
 /// Fallback banner line shown for a library with no listening history yet.
@@ -138,7 +138,7 @@ pub(crate) fn axis(span: YearSpan) -> [String; 3] {
 
 /// The hue a picture borrows from the artwork beside it, its strength held
 /// down so that it tints and does not shout. `None` keeps the accent.
-pub(crate) fn tint(color: Option<ArtColor>) -> Option<(u16, u8)> {
+pub(crate) fn tint(color: Option<DominantColor>) -> Option<(u16, u8)> {
     color.map(|color| (color.hue, color.saturation.clamp(18, 58)))
 }
 
@@ -427,14 +427,14 @@ mod tests {
     #[test]
     fn borrows_the_artworks_hue_at_a_strength_that_tints() {
         assert_eq!(
-            tint(Some(ArtColor {
+            tint(Some(DominantColor {
                 hue: 212,
                 saturation: 90
             })),
             Some((212, 58))
         );
         assert_eq!(
-            tint(Some(ArtColor {
+            tint(Some(DominantColor {
                 hue: 30,
                 saturation: 4
             })),
@@ -515,7 +515,7 @@ mod tests {
                 .map(|at| RecordPlayed {
                     tile: AlbumTile {
                         album: AlbumRef::ReleaseGroup {
-                            id: Id::from_bytes([at as u8; 16]),
+                            id: (Id::from_bytes([at as u8; 16])).into(),
                         },
                         title: Some("Night".to_owned()),
                         artist_credit: None,
@@ -523,7 +523,7 @@ mod tests {
                         track_count: 10,
                         duration_ms: 2_400_000,
                         version_count: 1,
-                        art_id: None,
+                        image_id: None,
                         quality: None,
                     },
                     plays: 12,

@@ -230,7 +230,9 @@ impl Render for ScrubBar {
         let state = player.state.as_ref();
         let duration = state.and_then(|state| state.duration_ms).unwrap_or(0);
         let entry = state.and_then(|state| state.entry_id);
-        self.held = self.held.filter(|drag| drag.for_entry(entry));
+        self.held = self
+            .held
+            .filter(|drag| drag.for_entry(entry.map(Into::into)));
         let shown_ms = self.held.map_or(player.position(), SeekDrag::position);
         let fraction = if duration > 0 {
             (shown_ms as f32 / duration as f32).min(1.)
@@ -285,7 +287,7 @@ impl Render for ScrubBar {
                             return;
                         };
                         let target = change.apply(p.position() as f64, 0.0..=dur as f64);
-                        p.seek(entry, target.round() as u64, cx);
+                        p.seek(entry.into(), target.round() as u64, cx);
                     });
                 },
             )
@@ -323,7 +325,7 @@ impl Render for ScrubBar {
                                         bar.held = entry
                                             .zip(bar.fraction_at(event.position.x))
                                             .map(|(entry, fraction)| SeekDrag {
-                                                entry,
+                                                entry: entry.into(),
                                                 duration,
                                                 fraction,
                                             });
@@ -584,7 +586,7 @@ impl Render for PlayerBar {
         let own = track.as_ref().and_then(|track| {
             track
                 .recording_id
-                .map(|recording| player.own(recording, track.rating, None))
+                .map(|recording| player.own(recording.into(), track.rating, None))
         });
         let entry = state.as_ref().and_then(|state| state.entry_id);
         // Another place out of reach: the transport dims, and the clock holds.
@@ -623,11 +625,18 @@ impl Render for PlayerBar {
         };
 
         if let Some(entry) = entry
-            && self.arrived.as_ref().is_none_or(|(id, _)| *id != entry)
+            && self
+                .arrived
+                .as_ref()
+                .is_none_or(|(id, _)| *id != entry.into())
         {
-            self.arrived = Some((entry, Instant::now()));
+            self.arrived = Some((entry.into(), Instant::now()));
         }
-        self.want_cover(track.as_ref().and_then(|track| track.art_id), window, cx);
+        self.want_cover(
+            (track.as_ref().and_then(|track| track.image_id)).map(Into::into),
+            window,
+            cx,
+        );
         crate::covers::flush_dropped(window, cx);
         let mut animating = false;
 
@@ -653,8 +662,8 @@ impl Render for PlayerBar {
                     .border_1()
                     .border_color(theme::line());
                 // The cover, or for a song with none its album's soft colours.
-                let image = match track.art_id {
-                    Some(wanted) => self.covers.get_any(wanted),
+                let image = match track.image_id {
+                    Some(wanted) => self.covers.get_any(wanted.into()),
                     None => Some(theme::soft_cached(
                         &format!(
                             "{}{}",
@@ -724,7 +733,7 @@ impl Render for PlayerBar {
                             track_count: 0,
                             duration_ms: 0,
                             version_count: 0,
-                            art_id: track.art_id,
+                            image_id: track.image_id,
                             quality: None,
                         },
                     ))
@@ -776,7 +785,7 @@ impl Render for PlayerBar {
                     move |bar: &mut Self, action, cx| {
                         let Some(recording) = recording else { return };
                         bar.player.update(cx, |player, cx| {
-                            player.star(recording, said, None, loved, action, cx);
+                            player.star(recording.into(), said, None, loved, action, cx);
                         });
                     },
                 );

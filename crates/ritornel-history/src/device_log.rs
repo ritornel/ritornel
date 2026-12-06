@@ -15,12 +15,11 @@
 use std::collections::{BTreeSet, HashSet};
 
 use ritornel_contract::{
-    SyncDeviceDelivery, SyncDeviceDeliveryCount, SyncDeviceNotSent, SyncDevicePlay,
-    SyncDevicePlayCounts,
+    DeviceDelivery, DeviceDeliveryCount, DeviceNotSent, DevicePlay, DevicePlayCounts,
 };
 use ritornel_device::mounted::folded;
 use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
-use ritornel_domain::history::{self as derive, PlayRule, ZonePeriod};
+use ritornel_domain::history::{self as derive, PlayRule, TimeZonePeriod};
 use rusqlite::{Connection, OptionalExtension};
 use unicode_normalization::UnicodeNormalization;
 
@@ -331,7 +330,7 @@ struct Reading<'a> {
     /// so that what it holds may be older than that.
     first_seen: bool,
     host_zone: Option<&'a str>,
-    periods: &'a [ZonePeriod],
+    periods: &'a [TimeZonePeriod],
 }
 
 impl Reading<'_> {
@@ -987,7 +986,7 @@ const SENT: &str = concat!(
     del.state, coalesce(pe.excluded, 0), o.kind, o.record, pe.id IS NULL OR pe.counts = 1"
 );
 
-fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[ZonePeriod]) -> rusqlite::Result<Sent> {
+fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[TimeZonePeriod]) -> rusqlite::Result<Sent> {
     let device_ms: Option<i64> = row.get(at + 2)?;
     let host_ms: Option<i64> = row.get(at + 3)?;
     let host_zone: Option<String> = row.get(at + 4)?;
@@ -1037,43 +1036,43 @@ fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[ZonePeriod]) -> rusqlite:
 }
 
 impl Sent {
-    fn delivery(&self, sending: Option<SendingTo>, now_ms: i64) -> SyncDeviceDelivery {
-        let not = |why| SyncDeviceDelivery::NotSent { why };
+    fn delivery(&self, sending: Option<SendingTo>, now_ms: i64) -> DeviceDelivery {
+        let not = |why| DeviceDelivery::NotSent { why };
         match self.state.as_deref() {
             // It is withdrawn when its turn comes.
-            Some("pending") if self.excluded => return SyncDeviceDelivery::Withdrawn,
-            Some("pending") => return SyncDeviceDelivery::Pending,
-            Some("sending") => return SyncDeviceDelivery::Sending,
-            Some("accepted") => return SyncDeviceDelivery::Accepted,
-            Some("ignored") => return SyncDeviceDelivery::Ignored,
-            Some("refused") => return SyncDeviceDelivery::Refused,
-            Some("unknown") => return SyncDeviceDelivery::Unknown,
-            Some("withdrawn") => return SyncDeviceDelivery::Withdrawn,
+            Some("pending") if self.excluded => return DeviceDelivery::Withdrawn,
+            Some("pending") => return DeviceDelivery::Pending,
+            Some("sending") => return DeviceDelivery::Sending,
+            Some("accepted") => return DeviceDelivery::Accepted,
+            Some("ignored") => return DeviceDelivery::Ignored,
+            Some("refused") => return DeviceDelivery::Refused,
+            Some("unknown") => return DeviceDelivery::Unknown,
+            Some("withdrawn") => return DeviceDelivery::Withdrawn,
             _ => {}
         }
         if !self.matched {
-            return not(SyncDeviceNotSent::Unmatched);
+            return not(DeviceNotSent::Unmatched);
         }
         let Some(at) = self.at_ms else {
-            return not(SyncDeviceNotSent::Undated);
+            return not(DeviceNotSent::Undated);
         };
         match self.clock_state {
             ClockState::Ok => {}
-            ClockState::Wrong => return not(SyncDeviceNotSent::ClockWrong),
-            ClockState::Uncheckable => return not(SyncDeviceNotSent::Undated),
+            ClockState::Wrong => return not(DeviceNotSent::ClockWrong),
+            ClockState::Uncheckable => return not(DeviceNotSent::Undated),
         }
         match sending {
             Some(sending) if self.scrobbles && at >= sending.from_ms => {}
-            _ => return not(SyncDeviceNotSent::ScrobblingOff),
+            _ => return not(DeviceNotSent::ScrobblingOff),
         }
         if at < now_ms - SEND_WITHIN_MS {
-            return not(SyncDeviceNotSent::TooOld);
+            return not(DeviceNotSent::TooOld);
         }
         if self.excluded {
-            return SyncDeviceDelivery::Withdrawn;
+            return DeviceDelivery::Withdrawn;
         }
         // Recorded the next time deliveries are planned.
-        SyncDeviceDelivery::Pending
+        DeviceDelivery::Pending
     }
 }
 
@@ -1216,7 +1215,7 @@ impl crate::History<'_> {
         sending: Option<SendingTo>,
         offset: u64,
         limit: u64,
-    ) -> Result<(u64, Vec<SyncDevicePlay>), Error> {
+    ) -> Result<(u64, Vec<DevicePlay>), Error> {
         let now_ms = self.clock_now_ms();
         self.read_snapshot(move |connection| {
             // Told from one whose log holds nothing.
@@ -1239,12 +1238,12 @@ impl crate::History<'_> {
                 let not_after_ms: Option<i64> = row.get(18)?;
                 let bounds = not_before_ms.zip(not_after_ms).or(sent.bounds);
                 let undated = bounds.filter(|_| sent.at_ms.is_none());
-                let play = SyncDevicePlay {
-                    appearance_id: appearance,
+                let play = DevicePlay {
+                    track_id: appearance.map(Into::into),
                     title: row.get(14)?,
                     artist: row.get(15)?,
                     path: appearance.is_none().then(|| sent.path.clone()),
-                    art_id: id(row, 16)?,
+                    image_id: id(row, 16)?.map(Into::into),
                     at_ms: sent.at_ms,
                     not_before_ms: undated.map(|(from, _)| from),
                     not_after_ms: undated.map(|(_, to)| to),
@@ -1271,7 +1270,7 @@ impl crate::History<'_> {
         &self,
         target: Id,
         sending: Option<SendingTo>,
-    ) -> Result<SyncDevicePlayCounts, Error> {
+    ) -> Result<DevicePlayCounts, Error> {
         let now_ms = self.clock_now_ms();
         self.read_snapshot(move |connection| {
             let endpoint = account_endpoint(connection, sending)?;
@@ -1287,7 +1286,7 @@ impl crate::History<'_> {
             let mut statement = connection.prepare(&format!("SELECT {SENT} {PLAYS}"))?;
             let rows =
                 statement.query_map((target.as_bytes(), endpoint), |row| sent(row, 0, &periods))?;
-            let mut counts = SyncDevicePlayCounts {
+            let mut counts = DevicePlayCounts {
                 last_read_ms,
                 count: 0,
                 deliveries: Vec::new(),
@@ -1307,7 +1306,7 @@ impl crate::History<'_> {
                     Some(one) => one.count += 1,
                     None => counts
                         .deliveries
-                        .push(SyncDeviceDeliveryCount { delivery, count: 1 }),
+                        .push(DeviceDeliveryCount { delivery, count: 1 }),
                 }
             }
             counts

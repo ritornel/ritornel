@@ -4,8 +4,10 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use ritornel_contract::methods::{Method, PlaybackPlay, QueueAdd};
-use ritornel_contract::{ErrorCode, Frame, Id, PlaySource, Request, RequestId, RpcError};
+use ritornel_contract::methods::{Method, PlaybackPlay, QueueEdit};
+use ritornel_contract::{
+    ErrorCode, Frame, Id, PlaySource, QueueEditParams, Request, RequestId, RpcError,
+};
 use ritornel_engine::{Fingerprint, playback::Catalog};
 use serde_json::{Value, json};
 
@@ -94,18 +96,23 @@ impl Core {
         method: &str,
         params: Option<Value>,
     ) -> Result<Option<Value>, RpcError> {
-        if !matches!(method, PlaybackPlay::NAME | QueueAdd::NAME) {
-            return Ok(params);
-        }
-        self.require_online_player(target)?;
-        let (key, source, start, original) = if method == PlaybackPlay::NAME {
-            let p = read_params::<PlaybackPlay>(params.clone())?;
-            let original = fingerprint::<PlaybackPlay>(&p)?;
-            (p.idempotency_key, p.source, p.start, original)
-        } else {
-            let p = read_params::<QueueAdd>(params.clone())?;
-            let original = fingerprint::<QueueAdd>(&p)?;
-            (p.idempotency_key, p.source, None, original)
+        let (key, source, start, original) = match method {
+            PlaybackPlay::NAME => {
+                self.require_online_player(target)?;
+                let p = read_params::<PlaybackPlay>(params.clone())?;
+                let original = fingerprint::<PlaybackPlay>(&p)?;
+                (p.command_id, p.source, p.start, original)
+            }
+            QueueEdit::NAME => {
+                let edit = read_params::<QueueEdit>(params.clone())?;
+                let QueueEditParams::Add(p) = &edit else {
+                    return Ok(params);
+                };
+                self.require_online_player(target)?;
+                let original = fingerprint::<QueueEdit>(&edit)?;
+                (p.command_id, p.source.clone(), None, original)
+            }
+            _ => return Ok(params),
         };
         // The typed source above requires an object. Never pass a controller's
         // claim that its own IDs were checked through to the player.
@@ -115,7 +122,7 @@ impl Core {
             .ok_or_else(|| RpcError::new(ErrorCode::Invalid, "a player call needs an object"))?;
         fields.remove("tracksKnown");
         let mut rewrites = lock(&session.rewrites);
-        if let Some(saved) = rewrites.get(target, key, original, Instant::now())? {
+        if let Some(saved) = rewrites.get(target, key.into(), original, Instant::now())? {
             return Ok(Some(saved));
         }
         match source {
@@ -133,23 +140,25 @@ impl Core {
                     .ok_or_else(|| {
                         RpcError::new(ErrorCode::Unavailable, "the server is stopping")
                     })??;
-                fields.insert("source".into(), json!(PlaySource::Tracks { ids: tracks }));
+                let track_ids = tracks.into_iter().map(Into::into).collect();
+                fields.insert("source".into(), json!(PlaySource::Tracks { track_ids }));
                 if let Some(moved) = moved {
                     fields.insert("start".into(), json!(moved));
                 }
                 if fields.get("context").is_none_or(Value::is_null) {
-                    fields.insert("context".into(), json!({"kind":"query"}));
+                    fields.insert("context".into(), json!({"type":"query"}));
                 }
                 fields.insert("tracksKnown".into(), Value::Bool(true));
                 rewrites.insert(Rewrite {
                     player: target,
-                    key,
+                    key: key.into(),
                     original,
                     params: written_params(method, &params)?,
                     created: Instant::now(),
                 });
             }
-            PlaySource::Tracks { ids } => {
+            PlaySource::Tracks { track_ids } => {
+                let ids: Vec<Id> = track_ids.into_iter().map(Into::into).collect();
                 drop(rewrites);
                 // If a row has gone since a first attempt, the player can
                 // still replay its receipt before validating the IDs afresh.
@@ -172,6 +181,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ritornel_contract::{CommandId, TrackId};
 
     fn id(byte: u8) -> Id {
         Id::from_bytes([byte; 16])
@@ -180,7 +190,7 @@ mod tests {
     #[test]
     fn rewrites_expire_and_evict_the_oldest_at_either_bound() {
         let now = Instant::now();
-        let original = Fingerprint::of("queue.add", b"view");
+        let original = Fingerprint::of("queue.edit", b"view");
         let rewrite = |key, size| Rewrite {
             player: id(1),
             key: id(key),
@@ -215,13 +225,18 @@ mod tests {
 
     #[test]
     fn twenty_thousand_ids_fit_and_the_envelope_counts_toward_the_limit() {
-        let params = json!({"idempotencyKey":id(1),"source":{"type":"tracks","ids":vec![id(2); MAX_VIEW_FROM_HUB]},"context":{"kind":"query"},"tracksKnown":true});
+        let params = json!({
+            "commandId":CommandId::from(id(1)),
+            "source":{"type":"tracks","trackIds":vec![TrackId::from(id(2)); MAX_VIEW_FROM_HUB]},
+            "context":{"type":"query"},
+            "tracksKnown":true,
+        });
         assert!(written_params(PlaybackPlay::NAME, &params).is_ok());
         let mut params = json!({"extra":""});
         let envelope = |params: Value| {
             Frame::Request(Request {
                 id: RequestId::Number(i64::MAX),
-                method: QueueAdd::NAME.into(),
+                method: QueueEdit::NAME.into(),
                 params: Some(params),
             })
             .encode()
@@ -229,10 +244,10 @@ mod tests {
         };
         let padding = MAX_MESSAGE_BYTES - envelope(params.clone());
         params["extra"] = json!("x".repeat(padding));
-        assert!(written_params(QueueAdd::NAME, &params).is_ok());
+        assert!(written_params(QueueEdit::NAME, &params).is_ok());
         params["extra"] = json!("x".repeat(padding + 1));
         assert_eq!(
-            written_params(QueueAdd::NAME, &params).unwrap_err().kind(),
+            written_params(QueueEdit::NAME, &params).unwrap_err().kind(),
             ErrorCode::Invalid
         );
     }

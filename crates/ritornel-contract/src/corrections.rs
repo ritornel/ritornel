@@ -6,9 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, Receipt};
+use crate::Receipt;
+use crate::{CommandId, DecisionId, ProposalId, ReleaseId, SourceItemId};
 
-/// The params of `corrections.discs`.
+/// The params of `curation.discs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -82,7 +83,7 @@ pub struct Disc {
     pub files: Vec<DiscFile>,
 }
 
-/// The result of `corrections.discs`.
+/// The result of `curation.discs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -97,18 +98,18 @@ pub struct DiscList {
     pub discs: Vec<Disc>,
 }
 
-/// The params of `corrections.lookup`. It names one album: a release, or a
+/// The params of `curation.lookup`. It names one album: a release, or a
 /// folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LookupParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// A release, by its ID: the discs of the folders its files are in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub album: Option<Id>,
+    pub release_id: Option<ReleaseId>,
     /// A folder, by its path under its root: its discs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -174,7 +175,7 @@ pub struct DiscLookup {
     pub albums: Vec<CatalogueAlbum>,
 }
 
-/// The result of `corrections.lookup`.
+/// The result of `curation.lookup`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -200,11 +201,11 @@ pub enum ProposalChange {
     Moves,
 }
 
-/// The result of `corrections.summary`.
+/// The result of `curation.list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct CorrectionsSummary {
+pub struct CurationSummary {
     /// The library revision it read.
     pub library_revision: u64,
     /// Whether the library may be asked about at MusicBrainz.
@@ -260,7 +261,7 @@ pub struct ProposalCandidate {
     /// What a yes would change.
     pub change: ProposalChange,
     /// The values a yes would put on the files. Only from
-    /// `corrections.get`; empty in a list.
+    /// `curation.get`; empty in a list.
     pub values: Vec<FileValue>,
 }
 
@@ -270,7 +271,7 @@ pub struct ProposalCandidate {
 #[serde(rename_all = "camelCase")]
 pub struct FileValue {
     /// The file's ID.
-    pub file_id: Id,
+    pub source_item_id: SourceItemId,
     /// The root the file is in, by its name.
     pub root: String,
     /// The file, by its path under its root.
@@ -286,7 +287,7 @@ pub struct FileValue {
     #[cfg_attr(test, ts(optional))]
     pub value: Option<String>,
     /// What the file says for it now, as the catalog reads it. Only from
-    /// `corrections.preview`.
+    /// `curation.preview`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub now: Option<String>,
@@ -314,12 +315,12 @@ pub struct ProposalEvidence {
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
     /// Its ID. Worked out again, the same proposal keeps it.
-    pub proposal_id: Id,
+    pub proposal_id: ProposalId,
     /// Its kind: `album` or `edition`.
     pub kind: String,
     /// The proposal its group is named by. Proposals about the same album
     /// share it, and are shown and answered together.
-    pub group_id: Id,
+    pub group_id: ProposalId,
     /// The root its folder is in, by its name.
     pub root: String,
     /// The folder, by its path under its root.
@@ -330,34 +331,62 @@ pub struct Proposal {
     pub candidates: Vec<ProposalCandidate>,
     /// A digest of all of it, which a yes names.
     pub fingerprint: String,
-    /// The files, by their paths. Only from `corrections.get`.
+    /// The files, by their paths. Only from `curation.get`.
     pub files: Vec<String>,
-    /// What it rests on. Only from `corrections.get`.
+    /// What it rests on. Only from `curation.get`.
     pub rests_on: Vec<ProposalEvidence>,
 }
 
-/// The result of `corrections.list`: every open proposal, by group, then
-/// root and folder.
+/// The result of `curation.list`: where curation stands, and every open
+/// proposal, by group, then root and folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ProposalList {
-    /// The library revision it read.
-    pub library_revision: u64,
+pub struct CurationList {
+    /// The counts, at the library revision both were read at.
+    #[serde(flatten)]
+    pub summary: CurationSummary,
     /// Each proposal, without its files, evidence or values.
     pub proposals: Vec<Proposal>,
 }
 
-/// The params of `corrections.get`.
+/// The params of `curation.apply`: the answer it records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CurationApplyParams {
+    /// Says yes to proposals.
+    Confirm(ConfirmParams),
+    /// Says no to one.
+    Decline(DeclineParams),
+    /// Says releases are separate albums.
+    KeepApart(KeepApartParams),
+    /// Takes earlier answers back.
+    Undo(UndoParams),
+}
+
+impl CurationApplyParams {
+    /// The command's ID.
+    pub const fn command_id(&self) -> CommandId {
+        match self {
+            Self::Confirm(params) => params.command_id,
+            Self::Decline(params) => params.command_id,
+            Self::KeepApart(params) => params.command_id,
+            Self::Undo(params) => params.command_id,
+        }
+    }
+}
+
+/// The params of `curation.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalGetParams {
     /// The proposal.
-    pub proposal_id: Id,
+    pub proposal_id: ProposalId,
 }
 
-/// The result of `corrections.get`.
+/// The result of `curation.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -374,7 +403,7 @@ pub struct ProposalGot {
 #[serde(rename_all = "camelCase")]
 pub struct Choice {
     /// The proposal.
-    pub proposal_id: Id,
+    pub proposal_id: ProposalId,
     /// The candidate, by its release group ID. Left out, the likeliest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -386,7 +415,7 @@ pub struct Choice {
     pub release: Option<String>,
 }
 
-/// The params of `corrections.preview`.
+/// The params of `curation.preview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -400,7 +429,7 @@ pub struct PreviewParams {
     /// which answers resting on them it would undo too. Not with
     /// `choices`.
     #[serde(default)]
-    pub undo: Vec<Id>,
+    pub undo: Vec<DecisionId>,
 }
 
 /// One album as a preview shows it.
@@ -432,7 +461,7 @@ pub struct AlbumShape {
     pub songs: u32,
 }
 
-/// The result of `corrections.preview`: the albums the files are on now,
+/// The result of `curation.preview`: the albums the files are on now,
 /// with everything else on them, and the albums they would be on. Nothing
 /// is written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,7 +476,7 @@ pub struct PreviewShown {
     pub after: Vec<AlbumShape>,
     /// For an undo: every answer it would undo, those asked for and those
     /// resting on them, oldest first. Empty for choices.
-    pub undoes: Vec<Id>,
+    pub undoes: Vec<DecisionId>,
     /// How many songs would be joined into another: copies of one song,
     /// such as two editions' of it, that are two songs now and would be one.
     pub songs_joined: u32,
@@ -464,7 +493,7 @@ pub struct PreviewShown {
 #[serde(rename_all = "camelCase")]
 pub struct Confirmation {
     /// The proposal.
-    pub proposal_id: Id,
+    pub proposal_id: ProposalId,
     /// The candidate, by its release group ID: for an edition, the album's.
     pub release_group: String,
     /// For an edition: the candidate release, by its ID.
@@ -476,13 +505,13 @@ pub struct Confirmation {
     pub fingerprint: String,
 }
 
-/// The params of `corrections.confirm`.
+/// The params of a `curation.apply` that confirms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// Each yes, all kept in one write or none.
     pub answers: Vec<Confirmation>,
 }
@@ -493,19 +522,18 @@ pub struct ConfirmParams {
 #[serde(rename_all = "camelCase")]
 pub struct AnswerWritten {
     /// The answer's ID.
-    pub answer_id: Id,
+    pub decision_id: DecisionId,
     /// The proposal a yes or a no to one answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub proposal_id: Option<Id>,
+    pub proposal_id: Option<ProposalId>,
     /// The answer an undo undid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub undoes: Option<Id>,
+    pub undoes: Option<DecisionId>,
 }
 
-/// The result of `corrections.confirm`, `corrections.undo`,
-/// `corrections.decline` and `corrections.keepApart`.
+/// The result of `curation.apply`, whatever it does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -519,15 +547,15 @@ pub struct Answered {
     pub moved: bool,
 }
 
-/// The params of `corrections.decline`: no to a proposal, as it was shown.
+/// The params of a `curation.apply` that declines: no to a proposal, as it was shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeclineParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The proposal.
-    pub proposal_id: Id,
+    pub proposal_id: ProposalId,
     /// Its fingerprint as it was shown. A proposal that has changed since
     /// is refused, and nothing is written.
     pub fingerprint: String,
@@ -546,27 +574,27 @@ pub struct DeclineParams {
     pub stop_asking: bool,
 }
 
-/// The params of `corrections.keepApart`: two albums never to be one.
+/// The params of a `curation.apply` that keeps apart: two albums never to be one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct KeepApartParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// Two releases, by their IDs: the files on each now are never put on
     /// one release, or in one release group, with the other's.
-    pub releases: Vec<Id>,
+    pub release_ids: Vec<ReleaseId>,
 }
 
-/// The params of `corrections.undo`.
+/// The params of a `curation.apply` that undoes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct UndoParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The answers to undo, all in one write or none.
-    pub answers: Vec<Id>,
+    pub decision_ids: Vec<DecisionId>,
 }
 
 /// What an answer said.
@@ -592,13 +620,13 @@ pub enum AnswerVerb {
 #[serde(rename_all = "camelCase")]
 pub struct Answer {
     /// Its ID.
-    pub answer_id: Id,
+    pub decision_id: DecisionId,
     /// What it said.
     pub verb: AnswerVerb,
     /// For a yes or a no to a proposal: the proposal it answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub proposal_id: Option<Id>,
+    pub proposal_id: Option<ProposalId>,
     /// For a yes, or a no to a candidate: the album, by its release group
     /// ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,18 +648,18 @@ pub struct Answer {
     /// For an undo: the answer it undid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub undoes: Option<Id>,
+    pub undoes: Option<DecisionId>,
     /// For an answer that was undone: the undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub undone_by: Option<Id>,
+    pub undone_by: Option<DecisionId>,
     /// How many files it is about: those it put values on, or a no's.
     pub files: u32,
     /// When it was given, as Unix milliseconds.
     pub answered_at_ms: u64,
 }
 
-/// The params of `corrections.answers`: one page of the ledger.
+/// The params of `curation.answers`: one page of the ledger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -639,14 +667,14 @@ pub struct AnswersParams {
     /// The answers older than this one; from the newest when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub before: Option<Id>,
+    pub before: Option<DecisionId>,
     /// How many at most: 50 when left out, and never more than 500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub limit: Option<u32>,
 }
 
-/// The result of `corrections.answers`: one page of the ledger, newest
+/// The result of `curation.answers`: one page of the ledger, newest
 /// first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -659,16 +687,16 @@ pub struct AnswerList {
     /// The `before` that reads the next page, while there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub next: Option<Id>,
+    pub next: Option<DecisionId>,
 }
 
-/// The params of `corrections.answer`.
+/// The params of `curation.answer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerParams {
     /// The answer.
-    pub answer_id: Id,
+    pub decision_id: DecisionId,
 }
 
 /// An album a yes was given among, as it was shown: all of it for the one
@@ -752,10 +780,10 @@ pub struct AnswerEvidence {
     pub values: Vec<FileValue>,
     /// For an undo of an answer that rested on others: the answers it was
     /// undone with.
-    pub rests_on: Vec<Id>,
+    pub rests_on: Vec<DecisionId>,
 }
 
-/// The result of `corrections.answer`: one answer, and what it rested on.
+/// The result of `curation.answer`: one answer, and what it rested on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]

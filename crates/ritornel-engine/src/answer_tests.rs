@@ -24,7 +24,7 @@ fn command(byte: u8) -> WriteRequest {
 /// Every confirmation of the group's album proposals, as shown.
 fn group(rig: &Rig) -> Vec<Confirmation> {
     rig.library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
@@ -43,13 +43,13 @@ fn group(rig: &Rig) -> Vec<Confirmation> {
 fn edition(rig: &Rig) -> Option<Confirmation> {
     let proposal = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
         .find(|proposal| proposal.kind == "edition")?;
     let id = proposal.proposal_id;
-    let whole = rig.library.proposal(id).unwrap().1;
+    let whole = rig.library.proposal(id.into()).unwrap().1;
     Some(Confirmation {
         proposal_id: id,
         release_group: GROUP.to_owned(),
@@ -177,7 +177,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
     // one release of it.
     let open: Vec<String> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
@@ -207,7 +207,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
         "the library is as it was, IDs and all"
     );
     // Proposed for again: each disc as the album, and both as an edition.
-    assert_eq!(rig.library.proposals().unwrap().proposals.len(), 3);
+    assert_eq!(rig.library.curation_list().unwrap().proposals.len(), 3);
     assert_eq!(
         rig.one(
             "SELECT count(*) FROM curation_decision d
@@ -230,9 +230,9 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
         .iter()
         .find(|answer| answer.undoes.is_some())
         .unwrap()
-        .answer_id;
+        .decision_id;
     assert!(matches!(
-        undo(&rig, 4, vec![an_undo]),
+        undo(&rig, 4, vec![an_undo.into()]),
         Err(Error::Invalid(_))
     ));
     assert_eq!(ledger.len(), 4);
@@ -473,7 +473,7 @@ fn one_answer_of_a_batch_is_undone_alone_and_the_other_stands() {
             .iter()
             .map(|one| {
                 rig.library
-                    .proposal(one.proposal_id)
+                    .proposal(one.proposal_id.into())
                     .unwrap()
                     .1
                     .folder
@@ -519,7 +519,7 @@ fn one_after_another(rig: &Rig) -> (Vec<Id>, Vec<Id>) {
     let shown = group(rig);
     let is_bonus = |confirmation: &Confirmation| {
         rig.library
-            .proposal(confirmation.proposal_id)
+            .proposal(confirmation.proposal_id.into())
             .unwrap()
             .1
             .folder
@@ -606,7 +606,7 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
     let shown = group(&rig);
     let is_bonus = |confirmation: &Confirmation| {
         rig.library
-            .proposal(confirmation.proposal_id)
+            .proposal(confirmation.proposal_id.into())
             .unwrap()
             .1
             .folder
@@ -681,7 +681,10 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
     // The undo's preview says so, and what it gives back, writing nothing.
     let (revision, dump) = (rig.revision(), rig.dump());
     let shown = rig.library.preview_undo(&main_answer).unwrap();
-    assert_eq!(shown.undoes, [main_answer[0], bonus_answer[0]]);
+    assert_eq!(
+        shown.undoes,
+        [main_answer[0].into(), bonus_answer[0].into()]
+    );
     // Each value the undo withdraws, once.
     assert_eq!(
         shown.values.len().to_string(),
@@ -825,7 +828,7 @@ fn discs(rig: &Rig) -> (Option<Confirmation>, Option<Confirmation>) {
     let shown = group(rig);
     let is_bonus = |confirmation: &Confirmation| {
         rig.library
-            .proposal(confirmation.proposal_id)
+            .proposal(confirmation.proposal_id.into())
             .unwrap()
             .1
             .folder
@@ -964,8 +967,11 @@ fn the_ledger_is_read_a_page_at_a_time_and_an_answer_opens_to_what_it_rested_on(
             .iter()
             .any(|value| value.field == "mb_release_group" && value.value.as_deref() == Some(GROUP))
     );
-    let undid = rig.library.answer(first.answers[0].answer_id).unwrap();
-    assert_eq!(undid.answer.undoes, Some(answers[0]));
+    let undid = rig
+        .library
+        .answer(first.answers[0].decision_id.into())
+        .unwrap();
+    assert_eq!(undid.answer.undoes, Some(Into::into(answers[0])));
     assert!(undid.evidence.candidate.is_none());
 }
 
@@ -1094,7 +1100,7 @@ fn a_later_answer_undone_leaves_what_the_earlier_one_made_ids_and_all() {
     let shown = group(&rig);
     let is_bonus = |confirmation: &Confirmation| {
         rig.library
-            .proposal(confirmation.proposal_id)
+            .proposal(confirmation.proposal_id.into())
             .unwrap()
             .1
             .folder
@@ -1225,7 +1231,10 @@ fn undoing_an_album_undoes_the_edition_that_rests_on_it() {
     all.push(edition_yes);
     let answers = confirm(&rig, 1, all).unwrap();
     let shown = rig.library.preview_undo(&answers[..1]).unwrap();
-    assert!(shown.undoes.contains(&answers[2]), "the edition goes too");
+    assert!(
+        shown.undoes.contains(&answers[2].into()),
+        "the edition goes too"
+    );
     undo(&rig, 2, answers[..2].to_vec()).unwrap();
     assert_eq!(
         rig.rows("SELECT count(*) FROM curation_decision WHERE kind = 'withdraw'"),
@@ -1240,7 +1249,7 @@ fn decline(rig: &Rig, byte: u8, proposal: &Confirmation, stop_asking: bool) -> V
         .decline(
             command(byte),
             ritornel_contract::DeclineParams {
-                idempotency_key: Id::from_bytes([0xe0 + byte; 16]),
+                command_id: (Id::from_bytes([0xe0 + byte; 16])).into(),
                 proposal_id: proposal.proposal_id,
                 fingerprint: proposal.fingerprint.clone(),
                 release_group: (!stop_asking).then(|| proposal.release_group.clone()),
@@ -1298,7 +1307,7 @@ fn a_candidate_said_no_to_is_offered_no_more_until_the_no_is_undone() {
     let no = decline(&rig, 1, &bonus, false);
     assert_eq!(reachable(&rig), dump, "a no moves nothing");
     // Its one candidate said no to, the bonus disc is proposed for no more.
-    assert!(rig.library.proposal(bonus.proposal_id).is_err());
+    assert!(rig.library.proposal(bonus.proposal_id.into()).is_err());
     let said = rig.library.answer(no[0]).unwrap();
     assert_eq!(said.answer.verb, ritornel_contract::AnswerVerb::Decline);
     assert_eq!(
@@ -1311,7 +1320,7 @@ fn a_candidate_said_no_to_is_offered_no_more_until_the_no_is_undone() {
         again.proposal_id != bonus.proposal_id
             || rig
                 .library
-                .proposal(again.proposal_id)
+                .proposal(again.proposal_id.into())
                 .unwrap()
                 .1
                 .candidates
@@ -1328,7 +1337,7 @@ fn files_asked_no_more_about_are_in_no_proposal_until_the_no_is_undone() {
     let no = decline(&rig, 1, &main, true);
     let about_main = |rig: &Rig| {
         rig.library
-            .proposals()
+            .curation_list()
             .unwrap()
             .proposals
             .iter()
@@ -1351,7 +1360,7 @@ fn files_asked_no_more_about_as_an_edition_are_still_asked_about_as_an_album() {
     decline(&rig, 1, &edition_now, true);
     let kinds: Vec<String> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
@@ -1381,7 +1390,7 @@ fn two_albums_kept_apart_are_never_joined_and_the_no_is_undone() {
     let apart: Id = written.written.result_json.parse().unwrap();
     // The bonus disc is proposed as the album alone, joining nothing, and
     // the two are no one release.
-    let proposals = rig.library.proposals().unwrap().proposals;
+    let proposals = rig.library.curation_list().unwrap().proposals;
     assert!(proposals.iter().all(|proposal| proposal.kind == "album"));
     let answers = confirm(&rig, 2, group(&rig)).unwrap();
     assert_eq!(releases(&rig).len(), 2, "still two albums");
@@ -1909,7 +1918,7 @@ fn undoing_an_answer_of_a_batch_leaves_what_another_answer_of_it_moved() {
     // The main disc's yes and the other artist's album's, together.
     let batch: Vec<Confirmation> = rig
         .library
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
@@ -1957,7 +1966,7 @@ fn an_edition_for_a_disc_added_later_goes_with_the_answers_its_other_discs_rest_
         .iter()
         .position(|yes| {
             rig.library
-                .proposal(yes.proposal_id)
+                .proposal(yes.proposal_id.into())
                 .unwrap()
                 .1
                 .folder
@@ -2238,7 +2247,7 @@ fn an_edition_s_candidate_is_said_no_to_by_its_release_alone() {
         .decline(
             command(1),
             ritornel_contract::DeclineParams {
-                idempotency_key: Id::from_bytes([0xe1; 16]),
+                command_id: (Id::from_bytes([0xe1; 16])).into(),
                 proposal_id: shown.proposal_id,
                 fingerprint: shown.fingerprint.clone(),
                 release_group: None,
@@ -2303,7 +2312,7 @@ fn confirmation_batch_dependencies_do_not_depend_on_request_order() {
         let shown = group(&rig);
         let is_bonus = |confirmation: &Confirmation| {
             rig.library
-                .proposal(confirmation.proposal_id)
+                .proposal(confirmation.proposal_id.into())
                 .unwrap()
                 .1
                 .folder
@@ -2327,14 +2336,14 @@ fn confirmation_batch_dependencies_do_not_depend_on_request_order() {
             2,
             "reverse={reverse}: undoing main must also pull in bonus"
         );
-        assert!(preview.undoes.contains(&main_answer));
-        assert!(preview.undoes.contains(&bonus_answer));
+        assert!(preview.undoes.contains(&main_answer.into()));
+        assert!(preview.undoes.contains(&bonus_answer.into()));
     }
 }
 
 #[test]
 fn list_key_follows_entity_successor_for_albums_and_songs() {
-    use ritornel_contract::ListKind;
+    use ritornel_contract::{ListKind, ReleaseGroupId, ReleaseId, TrackId};
 
     let rig = album();
     let (bonus_rel_pid, bonus_ta_pid): (Id, Id) = rig
@@ -2369,13 +2378,16 @@ fn list_key_follows_entity_successor_for_albums_and_songs() {
         .unwrap();
     assert_eq!(
         rig.library
-            .list_key(ListKind::Albums, &bonus_rel_pid.to_string())
+            .list_key(
+                ListKind::Albums,
+                &ReleaseId::from(bonus_rel_pid).to_string()
+            )
             .unwrap(),
         Some(-main_rel_id)
     );
     assert_eq!(
         rig.library
-            .list_key(ListKind::Songs, &bonus_ta_pid.to_string())
+            .list_key(ListKind::Songs, &TrackId::from(bonus_ta_pid).to_string())
             .unwrap(),
         Some(canonical_ta_id)
     );
@@ -2401,7 +2413,10 @@ fn list_key_follows_entity_successor_for_albums_and_songs() {
         .unwrap();
     assert_eq!(
         rig.library
-            .list_key(ListKind::Albums, &old_group_pid.to_string())
+            .list_key(
+                ListKind::Albums,
+                &ReleaseGroupId::from(old_group_pid).to_string()
+            )
             .unwrap(),
         Some(main_group_id)
     );

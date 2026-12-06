@@ -29,7 +29,7 @@ use ritornel_audio::{image_size, mime_of};
 
 /// What an import of a picture folder found and did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PicturesImported {
+pub struct ImagesImported {
     /// The artists with a record in the library.
     pub artists: u64,
     /// Those whose portrait was found by their MusicBrainz ID.
@@ -93,10 +93,10 @@ pub(crate) fn read_inside(root: &Path, rel: &str, cap: u64) -> std::io::Result<V
 /// so the folder is checked once, before its root is recorded, and not
 /// again after: a folder changed between the two is not refused late.
 #[derive(Debug)]
-pub struct PictureFolder(std::path::PathBuf, Option<(u64, u64)>);
+pub struct ImageFolder(std::path::PathBuf, Option<(u64, u64)>);
 
 /// The picture folder at `folder`, if its `index.json` says format 1.
-pub fn check_picture_folder(folder: &Path) -> Result<PictureFolder, Error> {
+pub fn check_picture_folder(folder: &Path) -> Result<ImageFolder, Error> {
     let index = read_inside(folder, "index.json", INDEX_CAP)
         .map_err(|_| Error::Invalid("that folder has no index.json: it is not a picture folder"))?;
     #[derive(Deserialize)]
@@ -106,7 +106,7 @@ pub fn check_picture_folder(folder: &Path) -> Result<PictureFolder, Error> {
     match serde_json::from_slice::<Index>(&index) {
         // Which folder it is, so that a disk unmounted after the check is
         // told from a folder whose portraits were taken away.
-        Ok(Index { format: 1 }) => Ok(PictureFolder(
+        Ok(Index { format: 1 }) => Ok(ImageFolder(
             folder.to_path_buf(),
             crate::walk::folder_id(folder),
         )),
@@ -332,7 +332,7 @@ fn artists(connection: &Connection) -> Result<Vec<Artist>, Error> {
         .collect())
 }
 
-/// A picture folder the library knows, as `artists.pictureFolders` lists it.
+/// A picture folder the library knows, as `images.folders` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownPictureFolder {
     /// Its name, which this server's `server.db` maps to a path if it is
@@ -406,11 +406,11 @@ impl Catalog {
         &self,
         request: WriteRequest,
         name: &str,
-        folder: &PictureFolder,
+        folder: &ImageFolder,
         receipt: R,
     ) -> Result<Written, Error>
     where
-        R: FnOnce(&PicturesImported, i64) -> String + Send + 'static,
+        R: FnOnce(&ImagesImported, i64) -> String + Send + 'static,
     {
         self.import_pictures(request, name, folder, false, receipt)
     }
@@ -437,11 +437,11 @@ impl Catalog {
         &self,
         request: WriteRequest,
         name: &str,
-        folder: &PictureFolder,
-    ) -> Result<Option<PicturesImported>, Error> {
+        folder: &ImageFolder,
+    ) -> Result<Option<ImagesImported>, Error> {
         let slot = Arc::new(OnceLock::new());
         let kept = Arc::clone(&slot);
-        let receipt = move |counts: &PicturesImported, _| {
+        let receipt = move |counts: &ImagesImported, _| {
             let _ = kept.set(*counts);
             String::new()
         };
@@ -456,12 +456,12 @@ impl Catalog {
         &self,
         request: WriteRequest,
         name: &str,
-        folder: &PictureFolder,
+        folder: &ImageFolder,
         only_if_changed: bool,
         receipt: R,
     ) -> Result<Written, Error>
     where
-        R: FnOnce(&PicturesImported, i64) -> String + Send + 'static,
+        R: FnOnce(&ImagesImported, i64) -> String + Send + 'static,
     {
         let (folder, walked) = (folder.0.as_path(), folder.1);
         let artists = self.read(artists)?;
@@ -476,9 +476,9 @@ impl Catalog {
                     .push(name.clone());
             }
         }
-        let mut counts = PicturesImported {
+        let mut counts = ImagesImported {
             artists: artists.len() as u64,
-            ..PicturesImported::default()
+            ..ImagesImported::default()
         };
         let mut found = Vec::new();
         // Artists whose portrait could not be reached: what the library has

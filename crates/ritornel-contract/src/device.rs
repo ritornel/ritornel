@@ -83,7 +83,7 @@ words! {
 
 words! {
     /// The hardware the sound came out of.
-    DeviceKind {
+    HardwareKind {
         /// A computer.
         Computer => "computer",
         /// A phone.
@@ -141,9 +141,9 @@ mod tests {
             assert_eq!(word, json!(platform.as_str()));
             assert_eq!(serde_json::from_value::<Platform>(word).unwrap(), *platform);
         }
-        for kind in DeviceKind::ALL {
+        for kind in HardwareKind::ALL {
             let word = serde_json::to_value(kind).unwrap();
-            assert_eq!(serde_json::from_value::<DeviceKind>(word).unwrap(), *kind);
+            assert_eq!(serde_json::from_value::<HardwareKind>(word).unwrap(), *kind);
         }
         for via in PlayedVia::ALL {
             let word = serde_json::to_value(via).unwrap();
@@ -160,8 +160,8 @@ mod tests {
             Platform::Other
         );
         assert_eq!(
-            serde_json::from_value::<DeviceKind>(json!("headphones")).unwrap(),
-            DeviceKind::Other
+            serde_json::from_value::<HardwareKind>(json!("headphones")).unwrap(),
+            HardwareKind::Other
         );
         assert_eq!(
             serde_json::from_value::<PlayedVia>(json!("bluetooth")).unwrap(),

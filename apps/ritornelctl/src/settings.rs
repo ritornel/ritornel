@@ -31,7 +31,7 @@ pub(crate) fn settings(
             let set = server::ask(&args.server, env, async |client| {
                 client
                     .call::<ServerSetSettings>(&SetServerSettingsParams {
-                        idempotency_key: ritornel_client::idempotency_key()?,
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                         awake: Some(awake),
                     })
                     .await

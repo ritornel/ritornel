@@ -255,44 +255,85 @@ impl<'de, K: IdKind> Deserialize<'de> for EntityId<K> {
     }
 }
 
+/// The bytes of an untyped [`Id`] read as an entity of kind `K`: the step
+/// from storage, where IDs carry no kind, to the wire.
+impl<K: IdKind> From<Id> for EntityId<K> {
+    fn from(id: Id) -> Self {
+        Self::from_bytes(*id.as_bytes())
+    }
+}
+
+/// The bytes of an entity ID as an untyped [`Id`]: the step from the wire
+/// to storage.
+impl<K: IdKind> From<EntityId<K>> for Id {
+    fn from(id: EntityId<K>) -> Self {
+        Self::from_bytes(id.0)
+    }
+}
+
+macro_rules! id_kinds {
+    ($($alias:ident = $kind:ident($prefix:literal);)*) => {
+        /// The kinds of entity a wire ID names, one per prefix.
+        pub mod kind {
+            $(
+                #[doc = concat!("The kind of `", $prefix, "_` IDs.")]
+                #[derive(Debug)]
+                pub enum $kind {}
+
+                impl super::IdKind for $kind {
+                    const PREFIX: &'static str = $prefix;
+                }
+            )*
+        }
+
+        $(
+            #[doc = concat!("An ID on the wire as `", $prefix, "_<32 hex digits>`.")]
+            pub type $alias = EntityId<kind::$kind>;
+        )*
+    };
+}
+
+id_kinds! {
+    ArtistId = Artist("artist");
+    RecordingId = Recording("recording");
+    ReleaseGroupId = ReleaseGroup("releasegroup");
+    ReleaseId = Release("release");
+    TrackId = Track("track");
+    LibraryId = Library("library");
+    SourceId = Source("source");
+    SourceItemId = SourceItem("sourceitem");
+    AudioAssetId = AudioAsset("audioasset");
+    ImageId = Image("image");
+    ServerId = Server("server");
+    BootId = Boot("boot");
+    PlayerId = Player("player");
+    QueueEntryId = QueueEntry("queueentry");
+    HandoffId = Handoff("handoff");
+    SessionId = Session("session");
+    JobId = Job("job");
+    CommandId = Command("command");
+    ListenerId = Listener("listener");
+    EndpointId = Endpoint("endpoint");
+    ObservationId = Observation("observation");
+    PlayId = Play("play");
+    ImportRunId = ImportRun("importrun");
+    ServiceAccountId = ServiceAccount("serviceaccount");
+    ServiceAuthId = ServiceAuth("serviceauth");
+    ProposalId = Proposal("proposal");
+    DecisionId = Decision("decision");
+    DeviceId = Device("device");
+    SyncPlanId = SyncPlan("syncplan");
+    SyncRuleId = SyncRule("syncrule");
+    SyncRunId = SyncRun("syncrun");
+    SyncActionId = SyncAction("syncaction");
+}
+
 #[cfg(test)]
 mod schema {
-    use super::{EntityId, Id, IdKind};
+    //! Only a typed [`EntityId`] is on the wire: a field that holds a bare
+    //! [`super::Id`] has no schema, and does not compile.
 
-    /// In TypeScript an ID is a `string`, as it is on the wire, wherever a
-    /// field holds one.
-    impl ts_rs::TS for Id {
-        type WithoutGenerics = Self;
-        type OptionInnerType = Self;
-
-        fn name(_: &ts_rs::Config) -> String {
-            "string".to_owned()
-        }
-
-        fn inline(config: &ts_rs::Config) -> String {
-            Self::name(config)
-        }
-    }
-
-    /// In JSON Schema an ID is one definition, a string, that every field
-    /// holding one refers to.
-    impl schemars::JsonSchema for Id {
-        fn schema_name() -> std::borrow::Cow<'static, str> {
-            "Id".into()
-        }
-
-        fn schema_id() -> std::borrow::Cow<'static, str> {
-            concat!(module_path!(), "::Id").into()
-        }
-
-        fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-            schemars::json_schema!({
-                "description": "An ID: a UUIDv7 as a string, the usual hyphenated form in lower case. \
-                                A client treats it as opaque and only compares it.",
-                "type": "string",
-            })
-        }
-    }
+    use super::{EntityId, IdKind};
 
     impl<K: IdKind> ts_rs::TS for EntityId<K> {
         type WithoutGenerics = Self;

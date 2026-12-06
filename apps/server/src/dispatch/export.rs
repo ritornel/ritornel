@@ -4,9 +4,7 @@
 
 use std::path::Path;
 
-use ritornel_contract::{
-    ErrorCode, HistoryExportParams, HistoryExported, Receipt, ReceiptStatus, RpcError,
-};
+use ritornel_contract::{ErrorCode, HistoryExportParams, HistoryExported, Receipt, RpcError};
 use ritornel_engine::EXPORT_VERSION;
 use tracing::{info, warn};
 
@@ -75,11 +73,7 @@ impl Core {
                 publish(&partial, folder, &name).map_err(|error| unwritten(error.to_string()))?;
             info!(path = %path.display(), observations = exported.observations, "exported the record");
             Ok(HistoryExported {
-                receipt: Receipt {
-                    command_id: params.idempotency_key,
-                    status: ReceiptStatus::Done,
-                    revision: None,
-                },
+                receipt: Receipt::done(params.command_id, None),
                 path: path.to_string_lossy().into_owned(),
                 version: EXPORT_VERSION,
                 observations: exported.observations,

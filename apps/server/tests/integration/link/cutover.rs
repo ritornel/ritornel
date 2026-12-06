@@ -126,7 +126,13 @@ async fn imported_satellite_delivers_its_outbox_once() {
         let (_hub, _hub_client, desk, mut desk_client) = linked_player(&scratch).await;
         keep_delivered(&scratch);
         let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![ids[0]] }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: vec![ids[0]],
+            },
+        )
+        .await;
         delivered(&scratch).await;
         let satellite = desk.server_id();
         assert_eq!(at_hub(&scratch, satellite).len(), 1);

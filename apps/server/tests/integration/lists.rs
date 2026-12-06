@@ -926,7 +926,7 @@ async fn arts(client: &Client) -> Vec<String> {
     opened
         .rows
         .iter()
-        .filter_map(|row| album(row).art_id.map(|art| art.to_string()))
+        .filter_map(|row| album(row).image_id.map(|art| art.to_string()))
         .collect()
 }
 
@@ -963,10 +963,13 @@ async fn a_cover_is_served_at_a_size_with_immutable_headers_and_kept_for_next_ti
         assert_eq!(decoded.0.max(decoded.1), 128);
         // It is in the cache now, and a second visit is served from there,
         // even with its source gone.
+        // The cache names a cover by its bare UUID.
+        let image: ritornel_client::contract::ImageId = first.parse().unwrap();
+        let bare = ritornel_client::contract::Id::from(image);
         let cached = running
             .scratch
             .data_dir()
-            .join(format!("cache/covers/{first}-128.jpg"));
+            .join(format!("cache/covers/{bare}-128.jpg"));
         assert_eq!(std::fs::read(&cached).unwrap(), answer.body);
         std::fs::remove_dir_all(running.scratch.root()).unwrap();
         let again = get(running.endpoint(), &art(first, 128, Some(&token)), &[]).await;

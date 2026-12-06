@@ -28,7 +28,9 @@ pub(crate) fn create(
     let idempotency_key = ritornel_client::idempotency_key()?;
     let created = server::ask(args, env, async |client| {
         client
-            .call::<LibraryCreate>(&LibraryCreateParams { idempotency_key })
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                command_id: idempotency_key.into(),
+            })
             .await
     })?;
     server::print(args, out, &created, render)
@@ -37,7 +39,7 @@ pub(crate) fn create(
 fn render(created: &LibraryCreated) -> String {
     let revision = created
         .receipt
-        .revision
+        .library_revision
         .map_or_else(|| "unknown".to_owned(), |revision| revision.to_string());
     server::facts(&[
         ("Library ID", created.library_id.to_string()),
@@ -144,7 +146,7 @@ fn render_stats(stats: &LibraryStats) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_client::contract::{Id, Receipt, ReceiptStatus};
+    use ritornel_client::contract::{Id, Receipt};
 
     use super::*;
 
@@ -231,17 +233,13 @@ Why files could not be read:
     #[test]
     fn a_new_library_is_its_id_and_its_first_revision() {
         let created = LibraryCreated {
-            receipt: Receipt {
-                command_id: Id::from_bytes([0xc0; 16]),
-                status: ReceiptStatus::Done,
-                revision: Some(1),
-            },
-            library_id: Id::from_bytes([0x1b; 16]),
+            receipt: Receipt::done((Id::from_bytes([0xc0; 16])).into(), Some(1)),
+            library_id: (Id::from_bytes([0x1b; 16])).into(),
         };
         assert_eq!(
             render(&created),
             "\
-Library ID        1b1b1b1b-1b1b-1b1b-1b1b-1b1b1b1b1b1b
+Library ID        library_1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b
 Library revision  1
 "
         );

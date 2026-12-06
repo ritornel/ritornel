@@ -10,10 +10,10 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 14;
+export const CONTRACT_VERSION = 15;
 
 /** The oldest contract version this build accepts from a peer. */
-export const MIN_CONTRACT_VERSION = 14;
+export const MIN_CONTRACT_VERSION = 15;
 
 /** The HTTP routes. Each is a `GET` but `ticket` and `link`, which are `POST`s. */
 export const ROUTES = {
@@ -46,7 +46,7 @@ export const CAPABILITIES = {
   playback: "playback",
   players: "players",
   devices: "devices",
-  correctionsLookup: "corrections.lookup",
+  curationLookup: "curation.lookup",
   lastfm: "lastfm",
 } as const;
 
@@ -55,16 +55,16 @@ export type Capability = (typeof CAPABILITIES)[keyof typeof CAPABILITIES];
 
 /** Version floor and hub-forwarding metadata for each capability flag. */
 export const CAPABILITY_INFO = {
-  "events.servers": { since: 14, forwarded: false },
-  "events.library": { since: 14, forwarded: true },
-  "lists": { since: 14, forwarded: true },
-  "media.art": { since: 14, forwarded: false },
-  "link": { since: 14, forwarded: false },
-  "playback": { since: 14, forwarded: false },
-  "players": { since: 14, forwarded: false },
-  "devices": { since: 14, forwarded: true },
-  "corrections.lookup": { since: 14, forwarded: true },
-  "lastfm": { since: 14, forwarded: true },
+  "events.servers": { since: 15, forwarded: false },
+  "events.library": { since: 15, forwarded: true },
+  "lists": { since: 15, forwarded: true },
+  "media.art": { since: 15, forwarded: false },
+  "link": { since: 15, forwarded: false },
+  "playback": { since: 15, forwarded: false },
+  "players": { since: 15, forwarded: false },
+  "devices": { since: 15, forwarded: true },
+  "curation.lookup": { since: 15, forwarded: true },
+  "lastfm": { since: 15, forwarded: true },
 } as const;
 
 /** The method of every event notification. */
@@ -106,130 +106,120 @@ export const TOKEN_ROLES = {
  * where a satellite answers it, and the contract version it was added in.
  */
 export const METHODS = {
-  "server.hello": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "server.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "servers.list": { kind: "query", needs: [], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "players.list": { kind: "query", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "events.subscribe": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "events.unsubscribe": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "library.create": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "sources.list": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "sources.add": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "scan.start": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "transcode.start": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "transcode.prune": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "jobs.list": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "jobs.get": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "jobs.cancel": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "library.stats": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "identity.dryRun": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "identity.review": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "list.open": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
-  "list.window": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
-  "list.sections": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
-  "list.locate": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
-  "list.close": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
-  "library.search": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "album.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "artist.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "media.token": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "playback.get": { kind: "query", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "playback.move": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "players", onSatellite: "forward", since: 14 },
-  "playback.setMediaTarget": { kind: "session", needs: ["playback:control"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "playback.play": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "playback.pause": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "playback.resume": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "playback.stop": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "playback.seek": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "playback.skip": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "playback.jump": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "playback.set": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "queue.window": { kind: "query", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "queue.add": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "queue.remove": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "queue.move": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "queue.clear": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "sources.tracks": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "history.recent": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.onThisDay": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.artist": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.album": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.artists": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.albums": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.track": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.stream": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.rebuild": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.zones": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "history.setZones": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "tracks.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "ratings.set": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "lastfm.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "lastfm.signInStart": { kind: "session", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 14 },
-  "lastfm.signInFinish": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 14 },
-  "lastfm.signOut": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 14 },
-  "lastfm.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "forward", since: 14 },
-  "lastfm.setScrobbling": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 14 },
-  "lastfm.report": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "forward", since: 14 },
-  "imports.stage": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "imports.dryRun": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "imports.apply": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "imports.undo": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "imports.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "imports.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "artists.importPictures": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "artists.pictureFolders": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "library.setWatching": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "library.settings": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "library.setSettings": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "server.backup": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "history.export": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "record.dismiss": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "link.invite": { kind: "session", needs: ["access:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: true, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.manage": { kind: "command", needs: ["access:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.tracks": { kind: "query", needs: ["library:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.copies": { kind: "query", needs: ["library:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.listen": { kind: "command", needs: ["library:read", "status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.event": { kind: "session", needs: ["library:read", "status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.handoff": { kind: "session", needs: ["playback:control"], linkOnly: true, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
-  "link.ping": { kind: "session", needs: ["status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.renew": { kind: "session", needs: [], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "link.confirm": { kind: "session", needs: [], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "server.settings": { kind: "query", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "server.setSettings": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "corrections.discs": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
-  "corrections.lookup": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "corrections.lookup", onSatellite: "forward", since: 14 },
-  "corrections.summary": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.preview": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.confirm": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.undo": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.decline": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.keepApart": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.answers": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "corrections.answer": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "inspect.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "inspect.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "inspect.entity": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "inspect.play": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "inspect.conflicts": { kind: "query", needs: ["status:read", "library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "library.revisions": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
-  "inspect.runtime": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "server.logs": { kind: "query", needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
-  "devices.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.formats": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.actions": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.music": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.unmanaged": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.plays": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.set": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.addFolder": { kind: "command", needs: ["library:write", "folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "refused", since: 14 },
-  "devices.resolve": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.eject": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
-  "devices.forget": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "server.hello": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "server.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "servers.list": { kind: "query", needs: [], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "players.list": { kind: "query", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "events.subscribe": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "events.unsubscribe": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "library.create": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "sources.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "sources.add": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "library.scan": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "transcode.run": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "jobs.list": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "jobs.get": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "jobs.cancel": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "library.stats": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "ops.identityReview": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "list.open": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 15 },
+  "list.window": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 15 },
+  "list.sections": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 15 },
+  "list.locate": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 15 },
+  "list.close": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 15 },
+  "library.search": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "albums.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "artists.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "media.token": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "playback.get": { kind: "query", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "playback.move": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "players", onSatellite: "forward", since: 15 },
+  "playback.setMediaTarget": { kind: "session", needs: ["playback:control"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "playback.play": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "playback.pause": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "playback.resume": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "playback.stop": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "playback.seek": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "playback.skip": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "playback.jump": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "playback.set": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "queue.window": { kind: "query", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "queue.edit": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "sources.items": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "history.recent": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.onThisDay": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.artist": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.album": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.artists": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.albums": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.recording": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.stream": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.rebuild": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.timeZones": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "history.setTimeZones": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "tracks.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "library.setRating": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "lastfm.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "lastfm.signInStart": { kind: "session", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 15 },
+  "lastfm.signInFinish": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 15 },
+  "lastfm.signOut": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 15 },
+  "lastfm.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "forward", since: 15 },
+  "lastfm.setScrobbling": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 15 },
+  "lastfm.report": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "forward", since: 15 },
+  "imports.stage": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "imports.run": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "imports.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "imports.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "images.import": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "images.folders": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "sources.setWatching": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "library.settings": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "library.setSettings": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "library.editMetadata": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "server.backup": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "history.export": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "health.dismiss": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "link.invite": { kind: "session", needs: ["access:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: true, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.manage": { kind: "command", needs: ["access:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.snapshot": { kind: "query", needs: ["library:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.copies": { kind: "query", needs: ["library:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.observation": { kind: "command", needs: ["library:read", "status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.event": { kind: "session", needs: ["library:read", "status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.handoff": { kind: "session", needs: ["playback:control"], linkOnly: true, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 15 },
+  "link.ping": { kind: "session", needs: ["status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.renew": { kind: "session", needs: [], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "link.confirm": { kind: "session", needs: [], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "server.settings": { kind: "query", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "server.setSettings": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "curation.discs": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 15 },
+  "curation.lookup": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "curation.lookup", onSatellite: "forward", since: 15 },
+  "curation.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "curation.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "curation.preview": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "curation.apply": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "curation.answers": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "curation.answer": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "ops.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "ops.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "ops.entity": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "ops.play": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "ops.conflicts": { kind: "query", needs: ["status:read", "library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "ops.revisions": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 15 },
+  "ops.runtime": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "ops.logs": { kind: "query", needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 15 },
+  "devices.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.formats": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.actions": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.music": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.unmanaged": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.plays": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.set": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.addFolder": { kind: "command", needs: ["library:write", "folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "refused", since: 15 },
+  "devices.resolve": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.eject": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
+  "devices.forget": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 15 },
 } as const;
 
 /** Every topic a client can subscribe to. */
@@ -246,23 +236,21 @@ export type MethodMap = {
   "library.create": { params: LibraryCreateParams; result: LibraryCreated };
   "sources.list": { params: NoParams; result: SourcesList };
   "sources.add": { params: SourcesAddParams; result: SourceAdded };
-  "scan.start": { params: ScanStartParams; result: ScanStarted };
-  "transcode.start": { params: TranscodeParams; result: JobStarted };
-  "transcode.prune": { params: TranscodePruneParams; result: JobStarted };
+  "library.scan": { params: ScanStartParams; result: ScanStarted };
+  "transcode.run": { params: TranscodeRunParams; result: JobStarted };
   "jobs.list": { params: NoParams; result: JobsList };
   "jobs.get": { params: JobGetParams; result: JobDetail };
   "jobs.cancel": { params: JobCancelParams; result: JobCancelled };
   "library.stats": { params: NoParams; result: LibraryStats };
-  "identity.dryRun": { params: DryRunParams; result: DryRun };
-  "identity.review": { params: NoParams; result: ReviewList };
+  "ops.identityReview": { params: NoParams; result: ReviewList };
   "list.open": { params: ListOpenParams; result: ListOpened };
   "list.window": { params: ListWindowParams; result: ListWindow };
   "list.sections": { params: ViewParams; result: ListSections };
   "list.locate": { params: ListLocateParams; result: ListLocated };
   "list.close": { params: ViewParams; result: ListClosed };
   "library.search": { params: SearchParams; result: SearchResults };
-  "album.get": { params: AlbumGetParams; result: AlbumPage };
-  "artist.get": { params: ArtistGetParams; result: ArtistPage };
+  "albums.get": { params: AlbumGetParams; result: AlbumPage };
+  "artists.get": { params: ArtistGetParams; result: ArtistPage };
   "media.token": { params: NoParams; result: MediaToken };
   "playback.get": { params: PlaybackGetParams; result: PlaybackState };
   "playback.move": { params: PlaybackMoveParams; result: Receipt };
@@ -276,24 +264,21 @@ export type MethodMap = {
   "playback.jump": { params: PlaybackJumpParams; result: PlaybackChanged };
   "playback.set": { params: PlaybackSetParams; result: PlaybackChanged };
   "queue.window": { params: QueueWindowParams; result: QueueWindow };
-  "queue.add": { params: QueueAddParams; result: PlaybackChanged };
-  "queue.remove": { params: QueueRemoveParams; result: PlaybackChanged };
-  "queue.move": { params: QueueMoveParams; result: PlaybackChanged };
-  "queue.clear": { params: QueueClearParams; result: PlaybackChanged };
-  "sources.tracks": { params: SourcesTracksParams; result: SourceTracks };
+  "queue.edit": { params: QueueEditParams; result: PlaybackChanged };
+  "sources.items": { params: SourcesItemsParams; result: SourceItems };
   "history.recent": { params: HistoryRecentParams; result: RecentPlays };
   "history.onThisDay": { params: OnThisDayParams; result: OnThisDay };
   "history.artist": { params: HistoryArtistParams; result: HistoryOf };
   "history.album": { params: HistoryAlbumParams; result: HistoryOf };
   "history.artists": { params: HeardListParams; result: HeardArtists };
   "history.albums": { params: HeardListParams; result: HeardAlbums };
-  "history.track": { params: TrackHistoryParams; result: TrackHistory };
+  "history.recording": { params: RecordingHistoryParams; result: RecordingHistory };
   "history.stream": { params: NoParams; result: HistoryStream };
   "history.rebuild": { params: HistoryRebuildParams; result: HistoryRebuilt };
-  "history.zones": { params: NoParams; result: ZonePeriods };
-  "history.setZones": { params: SetZonesParams; result: ZonesSet };
+  "history.timeZones": { params: NoParams; result: TimeZonePeriods };
+  "history.setTimeZones": { params: SetTimeZonesParams; result: TimeZonesSet };
   "tracks.get": { params: TrackGetParams; result: TrackDetail };
-  "ratings.set": { params: RatingSetParams; result: RatingSet };
+  "library.setRating": { params: RatingSetParams; result: RatingSet };
   "lastfm.status": { params: NoParams; result: LastfmStatus };
   "lastfm.signInStart": { params: NoParams; result: SignInStarted };
   "lastfm.signInFinish": { params: SignInFinishParams; result: SignInFinished };
@@ -302,25 +287,24 @@ export type MethodMap = {
   "lastfm.setScrobbling": { params: ScrobblingParams; result: ScrobblingSet };
   "lastfm.report": { params: LastfmReportParams; result: LastfmReport };
   "imports.stage": { params: ImportsStageParams; result: ImportsStaged };
-  "imports.dryRun": { params: ImportsRunParams; result: ImportsJobStarted };
-  "imports.apply": { params: ImportsRunParams; result: ImportsJobStarted };
-  "imports.undo": { params: ImportsRunParams; result: ImportsJobStarted };
+  "imports.run": { params: ImportsRunParams; result: ImportsJobStarted };
   "imports.get": { params: ImportsGetParams; result: ImportRun };
   "imports.list": { params: NoParams; result: ImportRuns };
-  "artists.importPictures": { params: ImportPicturesParams; result: PicturesImported };
-  "artists.pictureFolders": { params: NoParams; result: PictureFolders };
-  "library.setWatching": { params: WatchingParams; result: WatchingSet };
+  "images.import": { params: ImportImagesParams; result: ImagesImported };
+  "images.folders": { params: NoParams; result: ImageFolders };
+  "sources.setWatching": { params: WatchingParams; result: WatchingSet };
   "library.settings": { params: NoParams; result: LibrarySettings };
   "library.setSettings": { params: SetLibrarySettingsParams; result: LibrarySettingsSet };
+  "library.editMetadata": { params: EditMetadataParams; result: Receipt };
   "server.backup": { params: BackupParams; result: BackedUp };
   "history.export": { params: HistoryExportParams; result: HistoryExported };
-  "record.dismiss": { params: DismissParams; result: Dismissed };
+  "health.dismiss": { params: DismissParams; result: Dismissed };
   "link.invite": { params: LinkInviteParams; result: LinkInvite };
   "link.manage": { params: LinkManageParams; result: LinkManaged };
   "link.status": { params: NoParams; result: LinkStatus };
-  "link.tracks": { params: LinkTracksParams; result: LinkTracks };
+  "link.snapshot": { params: LinkSnapshotParams; result: LinkSnapshot };
   "link.copies": { params: LinkCopiesParams; result: LinkCopies };
-  "link.listen": { params: LinkListenParams; result: LinkListened };
+  "link.observation": { params: LinkObservationParams; result: LinkObserved };
   "link.event": { params: LinkPlayerEvent; result: NoParams };
   "link.handoff": { params: LinkHandoffParams; result: HandoffResult };
   "link.ping": { params: LinkPingParams; result: LinkPinged };
@@ -328,39 +312,35 @@ export type MethodMap = {
   "link.confirm": { params: NoParams; result: NoParams };
   "server.settings": { params: NoParams; result: ServerSettings };
   "server.setSettings": { params: SetServerSettingsParams; result: ServerSettingsSet };
-  "corrections.discs": { params: DiscsParams; result: DiscList };
-  "corrections.lookup": { params: LookupParams; result: LookupDone };
-  "corrections.summary": { params: NoParams; result: CorrectionsSummary };
-  "corrections.list": { params: NoParams; result: ProposalList };
-  "corrections.get": { params: ProposalGetParams; result: ProposalGot };
-  "corrections.preview": { params: PreviewParams; result: PreviewShown };
-  "corrections.confirm": { params: ConfirmParams; result: Answered };
-  "corrections.undo": { params: UndoParams; result: Answered };
-  "corrections.decline": { params: DeclineParams; result: Answered };
-  "corrections.keepApart": { params: KeepApartParams; result: Answered };
-  "corrections.answers": { params: AnswersParams; result: AnswerList };
-  "corrections.answer": { params: AnswerParams; result: AnswerGot };
-  "inspect.db": { params: NoParams; result: DbInspection };
-  "inspect.table": { params: InspectTableParams; result: TablePage };
-  "inspect.entity": { params: InspectEntityParams; result: EntityProvenance };
-  "inspect.play": { params: InspectPlayParams; result: PlayProvenance };
-  "inspect.conflicts": { params: InspectConflictsParams; result: ConflictsReport };
-  "library.revisions": { params: LibraryRevisionsParams; result: LibraryRevisionsPage };
-  "inspect.runtime": { params: InspectRuntimeParams; result: RuntimeSnapshot };
-  "server.logs": { params: ServerLogsParams; result: ServerLogs };
-  "devices.list": { params: NoParams; result: SyncDevicesList };
-  "devices.get": { params: SyncDeviceParams; result: SyncDeviceDetail };
-  "devices.formats": { params: SyncDeviceParams; result: SyncDeviceFormats };
-  "devices.actions": { params: SyncDeviceActionsParams; result: SyncDeviceActions };
-  "devices.music": { params: SyncDeviceMusicParams; result: SyncDeviceMusic };
-  "devices.unmanaged": { params: SyncDevicePageParams; result: SyncDeviceUnmanaged };
-  "devices.plays": { params: SyncDevicePageParams; result: SyncDevicePlays };
-  "devices.set": { params: SetSyncDeviceParams; result: SyncDeviceUpdated };
-  "devices.addFolder": { params: AddSyncFolderParams; result: SyncDeviceUpdated };
-  "devices.resolve": { params: ResolveSyncDeviceParams; result: SyncDeviceUpdated };
-  "devices.sync": { params: SyncDeviceSyncParams; result: SyncDeviceStarted };
-  "devices.eject": { params: SyncDeviceCommandParams; result: SyncDeviceDone };
-  "devices.forget": { params: SyncDeviceCommandParams; result: SyncDeviceDone };
+  "curation.discs": { params: DiscsParams; result: DiscList };
+  "curation.lookup": { params: LookupParams; result: LookupDone };
+  "curation.list": { params: NoParams; result: CurationList };
+  "curation.get": { params: ProposalGetParams; result: ProposalGot };
+  "curation.preview": { params: PreviewParams; result: PreviewShown };
+  "curation.apply": { params: CurationApplyParams; result: Answered };
+  "curation.answers": { params: AnswersParams; result: AnswerList };
+  "curation.answer": { params: AnswerParams; result: AnswerGot };
+  "ops.db": { params: NoParams; result: DbInspection };
+  "ops.table": { params: OpsTableParams; result: TablePage };
+  "ops.entity": { params: OpsEntityParams; result: EntityProvenance };
+  "ops.play": { params: OpsPlayParams; result: PlayProvenance };
+  "ops.conflicts": { params: OpsConflictsParams; result: ConflictsReport };
+  "ops.revisions": { params: OpsRevisionsParams; result: LibraryRevisionsPage };
+  "ops.runtime": { params: OpsRuntimeParams; result: RuntimeSnapshot };
+  "ops.logs": { params: OpsLogsParams; result: OpsLogs };
+  "devices.list": { params: NoParams; result: DeviceList };
+  "devices.get": { params: DeviceParams; result: DeviceDetail };
+  "devices.formats": { params: DeviceParams; result: DeviceFormats };
+  "devices.actions": { params: SyncActionsParams; result: SyncActions };
+  "devices.music": { params: DeviceMusicParams; result: DeviceMusic };
+  "devices.unmanaged": { params: DevicePageParams; result: DeviceUnmanaged };
+  "devices.plays": { params: DevicePageParams; result: DevicePlays };
+  "devices.set": { params: SetDeviceParams; result: DeviceUpdated };
+  "devices.addFolder": { params: AddDeviceFolderParams; result: DeviceUpdated };
+  "devices.resolve": { params: ResolveDeviceParams; result: DeviceUpdated };
+  "devices.sync": { params: DeviceSyncParams; result: DeviceStarted };
+  "devices.eject": { params: DeviceCommandParams; result: DeviceDone };
+  "devices.forget": { params: DeviceCommandParams; result: DeviceDone };
 };
 
 /** The name of a method. */
@@ -576,11 +556,11 @@ export type ActiveOutputRuntime = {
 /**
  * The params of `devices.addFolder`. The folder is on the server called.
  */
-export type AddSyncFolderParams = {
+export type AddDeviceFolderParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The folder's absolute path.
    */
@@ -592,11 +572,11 @@ export type AddSyncFolderParams = {
   /**
    * What it is for.
    */
-  purpose?: SyncDevicePurpose,
+  purpose?: DevicePurpose,
 };
 
 /**
- * The params of `album.get`.
+ * The params of `albums.get`.
  */
 export type AlbumGetParams = {
   /**
@@ -607,18 +587,18 @@ export type AlbumGetParams = {
 };
 
 /**
- * The result of `album.get`: one release, with what an album's page
+ * The result of `albums.get`: one release, with what an album's page
  * shows of it.
  */
 export type AlbumPage = {
   /**
    * The release shown: for a group, the one the group is set to show.
    */
-  releaseId: string,
+  releaseId: `release_${string}`,
   /**
    * The release group it is a version of.
    */
-  releaseGroupId: string,
+  releaseGroupId: `releasegroup_${string}`,
   /**
    * What kind of record it is, where that is known.
    */
@@ -640,7 +620,7 @@ export type AlbumPage = {
    * The colour of its cover. `null` when it has none, or it is close to
    * grey.
    */
-  artColor: ArtColor | null,
+  dominantColor: DominantColor | null,
   /**
    * The library revision this was read at.
    */
@@ -677,7 +657,7 @@ export type AlbumPage = {
   /**
    * Its cover, for `GET /v1/art/{artId}/{size}`. `null` when it has none.
    */
-  artId: string | null,
+  imageId: `image_${string}` | null,
   /**
    * The best copy across its tracks. `null` when none of its tracks has
    * a copy the library has read.
@@ -692,11 +672,11 @@ export type AlbumRef = { "type": "release_group",
   /**
    * The release group.
    */
-  id: string, } | { "type": "release",
+  id: `releasegroup_${string}`, } | { "type": "release",
   /**
    * The release.
    */
-  id: string,
+  id: `release_${string}`,
 };
 
 /**
@@ -769,7 +749,7 @@ export type AlbumTile = {
   /**
    * Its cover, for `GET /v1/art/{artId}/{size}`. `null` when it has none.
    */
-  artId: string | null,
+  imageId: `image_${string}` | null,
   /**
    * The best copy across its tracks. `null` when none of its tracks has
    * a copy the library has read.
@@ -782,9 +762,9 @@ export type AlbumTile = {
  */
 export type AlbumVersion = {
   /**
-   * The release, for `album.get`.
+   * The release, for `albums.get`.
    */
-  releaseId: string,
+  releaseId: `release_${string}`,
   /**
    * Its title.
    */
@@ -815,7 +795,7 @@ export type Answer = {
   /**
    * Its ID.
    */
-  answerId: string,
+  decisionId: `decision_${string}`,
   /**
    * What it said.
    */
@@ -823,7 +803,7 @@ export type Answer = {
   /**
    * For a yes or a no to a proposal: the proposal it answered.
    */
-  proposalId?: string,
+  proposalId?: `proposal_${string}`,
   /**
    * For a yes, or a no to a candidate: the album, by its release group
    * ID.
@@ -845,11 +825,11 @@ export type Answer = {
   /**
    * For an undo: the answer it undid.
    */
-  undoes?: string,
+  undoes?: `decision_${string}`,
   /**
    * For an answer that was undone: the undo.
    */
-  undoneBy?: string,
+  undoneBy?: `decision_${string}`,
   /**
    * How many files it is about: those it put values on, or a no's.
    */
@@ -889,11 +869,11 @@ export type AnswerEvidence = {
    * For an undo of an answer that rested on others: the answers it was
    * undone with.
    */
-  restsOn: Array<string>,
+  restsOn: Array<`decision_${string}`>,
 };
 
 /**
- * The result of `corrections.answer`: one answer, and what it rested on.
+ * The result of `curation.answer`: one answer, and what it rested on.
  */
 export type AnswerGot = {
   /**
@@ -911,7 +891,7 @@ export type AnswerGot = {
 };
 
 /**
- * The result of `corrections.answers`: one page of the ledger, newest
+ * The result of `curation.answers`: one page of the ledger, newest
  * first.
  */
 export type AnswerList = {
@@ -926,17 +906,17 @@ export type AnswerList = {
   /**
    * The `before` that reads the next page, while there is one.
    */
-  next?: string,
+  next?: `decision_${string}`,
 };
 
 /**
- * The params of `corrections.answer`.
+ * The params of `curation.answer`.
  */
 export type AnswerParams = {
   /**
    * The answer.
    */
-  answerId: string,
+  decisionId: `decision_${string}`,
 };
 
 /**
@@ -951,20 +931,19 @@ export type AnswerWritten = {
   /**
    * The answer's ID.
    */
-  answerId: string,
+  decisionId: `decision_${string}`,
   /**
    * The proposal a yes or a no to one answered.
    */
-  proposalId?: string,
+  proposalId?: `proposal_${string}`,
   /**
    * The answer an undo undid.
    */
-  undoes?: string,
+  undoes?: `decision_${string}`,
 };
 
 /**
- * The result of `corrections.confirm`, `corrections.undo`,
- * `corrections.decline` and `corrections.keepApart`.
+ * The result of `curation.apply`, whatever it does.
  */
 export type Answered = {
   /**
@@ -976,9 +955,9 @@ export type Answered = {
    */
   moved: boolean,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -987,7 +966,18 @@ export type Answered = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -1063,13 +1053,13 @@ export type AnsweredReply = {
 };
 
 /**
- * The params of `corrections.answers`: one page of the ledger.
+ * The params of `curation.answers`: one page of the ledger.
  */
 export type AnswersParams = {
   /**
    * The answers older than this one; from the newest when left out.
    */
-  before?: string,
+  before?: `decision_${string}`,
   /**
    * How many at most: 50 when left out, and never more than 500.
    */
@@ -1083,7 +1073,7 @@ export type AppliedRun = {
   /**
    * The run.
    */
-  runId: string,
+  importRunId: `importrun_${string}`,
   /**
    * The streams its archive held.
    */
@@ -1112,36 +1102,17 @@ export type AppliedRun = {
 };
 
 /**
- * The colour a picture is mostly made of: the hue it has most of,
- * counting each pixel by how coloured it is, and how strong the colour
- * is there. It is a hue and not a colour to paint with: a client sets its
- * lightness for its own palette, so that it reads on a dark window and a
- * light one alike. `null` where it is given is a picture that is close to
- * grey all over, or one that could not be read.
- */
-export type ArtColor = {
-  /**
-   * The hue, in degrees from 0 to 359.
-   */
-  hue: number,
-  /**
-   * How strong the colour is where it is that hue, from 0 to 100.
-   */
-  saturation: number,
-};
-
-/**
- * The params of `artist.get`.
+ * The params of `artists.get`.
  */
 export type ArtistGetParams = {
   /**
    * The artist.
    */
-  artistId: string,
+  artistId: `artist_${string}`,
 };
 
 /**
- * The result of `artist.get`: one artist, as the Artists list has them,
+ * The result of `artists.get`: one artist, as the Artists list has them,
  * and the colour of their picture.
  */
 export type ArtistPage = {
@@ -1149,7 +1120,7 @@ export type ArtistPage = {
    * The colour of that picture. `null` when it has none, or it is close
    * to grey.
    */
-  artColor: ArtColor | null,
+  dominantColor: DominantColor | null,
   /**
    * The library revision this was read at.
    */
@@ -1157,7 +1128,7 @@ export type ArtistPage = {
   /**
    * The artist.
    */
-  artistId: string,
+  artistId: `artist_${string}`,
   /**
    * Their name, as displayed. `null` until the library has one.
    */
@@ -1181,9 +1152,9 @@ export type ArtistPage = {
    * Their picture: their portrait where the library has one, else the
    * cover of their earliest record that has one. `null` when neither.
    */
-  artId: string | null,
+  imageId: `image_${string}` | null,
   /**
-   * Whether `artId` is their portrait, not a cover.
+   * Whether `imageId` is their portrait, not a cover.
    */
   portrait: boolean,
 };
@@ -1195,7 +1166,7 @@ export type ArtistRow = {
   /**
    * The artist.
    */
-  artistId: string,
+  artistId: `artist_${string}`,
   /**
    * Their name, as displayed. `null` until the library has one.
    */
@@ -1219,9 +1190,9 @@ export type ArtistRow = {
    * Their picture: their portrait where the library has one, else the
    * cover of their earliest record that has one. `null` when neither.
    */
-  artId: string | null,
+  imageId: `image_${string}` | null,
   /**
-   * Whether `artId` is their portrait, not a cover.
+   * Whether `imageId` is their portrait, not a cover.
    */
   portrait: boolean,
 };
@@ -1288,7 +1259,7 @@ export type AutoRun = {
   /**
    * The rescan's job. An import is no job, and has none.
    */
-  jobId?: string,
+  jobId?: `job_${string}`,
 };
 
 /**
@@ -1316,9 +1287,9 @@ export type BackedUp = {
    */
   backup: BackupMade,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -1327,7 +1298,18 @@ export type BackedUp = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -1375,7 +1357,7 @@ export type BackupParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
 };
 
 /**
@@ -1405,48 +1387,6 @@ export type BackupStatus = {
    * written since.
    */
   failed?: BackupFailure,
-};
-
-/**
- * One side of a dry run's comparison: what an item is bound to, and how
- * that was decided.
- */
-export type Binding = {
-  /**
-   * The recording, after redirects. Left out for one the run would
-   * create.
-   */
-  recordingId?: string,
-  /**
-   * How it was decided: `user`, `same_audio`, `identifier`,
-   * `tags_duration` or `new`. Left out where nothing was decided.
-   */
-  method?: string,
-  /**
-   * The distance it was decided at: 0 for an exact method.
-   */
-  score?: number,
-  /**
-   * Whether it is marked for review.
-   */
-  needsReview: boolean,
-  /**
-   * The release it is on. Left out for a loose track, and for one the
-   * run would create.
-   */
-  releaseId?: string,
-  /**
-   * That release's title.
-   */
-  releaseTitle?: string,
-  /**
-   * The disc it is on there.
-   */
-  disc?: number,
-  /**
-   * The candidate it was nearest to, for a decision by tags.
-   */
-  nearest?: Nearest,
 };
 
 /**
@@ -1482,7 +1422,7 @@ export type Choice = {
   /**
    * The proposal.
    */
-  proposalId: string,
+  proposalId: `proposal_${string}`,
   /**
    * The candidate, by its release group ID. Left out, the likeliest.
    */
@@ -1535,13 +1475,13 @@ export type ColumnSchema = {
 };
 
 /**
- * The params of `corrections.confirm`.
+ * The params of a `curation.apply` that confirms.
  */
 export type ConfirmParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * Each yes, all kept in one write or none.
    */
@@ -1555,7 +1495,7 @@ export type Confirmation = {
   /**
    * The proposal.
    */
-  proposalId: string,
+  proposalId: `proposal_${string}`,
   /**
    * The candidate, by its release group ID: for an edition, the album's.
    */
@@ -1572,7 +1512,7 @@ export type Confirmation = {
 };
 
 /**
- * The result of `inspect.conflicts`.
+ * The result of `ops.conflicts`.
  */
 export type ConflictsReport = {
   /**
@@ -1602,18 +1542,13 @@ export type ConflictsReport = {
 };
 
 /**
- * Why tracks were queued: a kind, and what it refers to.
- */
-export type ContextKind = "manual" | "album" | "artist" | "playlist" | "query" | "agent";
-
-/**
  * The copy the player has open for the current entry.
  */
 export type CopyInUse = {
   /**
    * The server the copy is on.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * What it is to the track: currently `master`.
    */
@@ -1642,9 +1577,47 @@ export type CopyInUse = {
 export type CopyRole = "master" | "derived";
 
 /**
- * The result of `corrections.summary`.
+ * One named count.
  */
-export type CorrectionsSummary = {
+export type Count = {
+  /**
+   * What was counted.
+   */
+  name: string,
+  /**
+   * How many.
+   */
+  count: number,
+};
+
+/**
+ * An artist credit as it is written, and the artists it names.
+ */
+export type Credit = {
+  /**
+   * The whole credit as one string, such as "Simon & Garfunkel".
+   */
+  text: string,
+  /**
+   * The artists it names, in order.
+   */
+  artistIds: Array<`artist_${string}`>,
+};
+
+/**
+ * The params of `curation.apply`: the answer it records.
+ */
+export type CurationApplyParams = { "type": "confirm" } & ConfirmParams | { "type": "decline" } & DeclineParams | { "type": "keep_apart" } & KeepApartParams | { "type": "undo" } & UndoParams;
+
+/**
+ * The result of `curation.list`: where curation stands, and every open
+ * proposal, by group, then root and folder.
+ */
+export type CurationList = {
+  /**
+   * Each proposal, without its files, evidence or values.
+   */
+  proposals: Array<Proposal>,
   /**
    * The library revision it read.
    */
@@ -1676,35 +1649,7 @@ export type CorrectionsSummary = {
 };
 
 /**
- * One named count.
- */
-export type Count = {
-  /**
-   * What was counted.
-   */
-  name: string,
-  /**
-   * How many.
-   */
-  count: number,
-};
-
-/**
- * An artist credit as it is written, and the artists it names.
- */
-export type Credit = {
-  /**
-   * The whole credit as one string, such as "Simon & Garfunkel".
-   */
-  text: string,
-  /**
-   * The artists it names, in order.
-   */
-  artistIds: Array<string>,
-};
-
-/**
- * The result of `inspect.db`: schema, sizes, migrations, and queue depths.
+ * The result of `ops.db`: schema, sizes, migrations, and queue depths.
  */
 export type DbInspection = {
   /**
@@ -1732,7 +1677,7 @@ export type DbSummary = {
   /**
    * Which database this describes.
    */
-  db: InspectDb,
+  db: OpsDb,
   /**
    * Current migration version.
    */
@@ -1768,17 +1713,17 @@ export type DbSummary = {
 };
 
 /**
- * The params of `corrections.decline`: no to a proposal, as it was shown.
+ * The params of a `curation.apply` that declines: no to a proposal, as it was shown.
  */
 export type DeclineParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The proposal.
    */
-  proposalId: string,
+  proposalId: `proposal_${string}`,
   /**
    * Its fingerprint as it was shown. A proposal that has changed since
    * is refused, and nothing is written.
@@ -1846,7 +1791,7 @@ export type Descriptor = {
   /**
    * The server's ID: made on first start and never changed.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * The server's display name. Text from another machine: display only.
    */
@@ -1904,9 +1849,1634 @@ export type Descriptor = {
 };
 
 /**
- * The hardware the sound came out of.
+ * One device, as the list has it.
  */
-export type DeviceKind = "computer" | "phone" | "tablet" | "watch" | "speaker" | "tv" | "car" | "console" | "group" | "other";
+export type Device = {
+  /**
+   * The device.
+   */
+  deviceId: `device_${string}`,
+  /**
+   * What sort it is.
+   */
+  kind: DeviceKind,
+  /**
+   * The software it is synced through.
+   */
+  family: DeviceFamily,
+  /**
+   * Its name.
+   */
+  name: string,
+  /**
+   * Its picture.
+   */
+  icon: DeviceIcon,
+  /**
+   * Whether it is Ritornel's yet.
+   */
+  setup: DeviceSetup,
+  /**
+   * Whether it is here.
+   */
+  connection: DeviceConnection,
+  /**
+   * What Ritornel is doing with it.
+   */
+  activity: DeviceActivity,
+  /**
+   * Whether it asks for anything.
+   */
+  attention: DeviceAttention,
+  /**
+   * What a sync would copy to it, where a plan says.
+   */
+  toCopyBytes?: number,
+  /**
+   * What a sync would do, where a plan says.
+   */
+  counts?: DeviceCounts,
+  /**
+   * Its last run.
+   */
+  lastSync?: DeviceLastSync,
+  /**
+   * When its plays must be read by to be sent.
+   */
+  connectByMs?: number,
+  /**
+   * Moves with anything said of the device, a run's progress included.
+   */
+  deviceRevision: number,
+};
+
+/**
+ * What Ritornel is doing with a device.
+ */
+export type DeviceActivity = "idle" | "reading" | "syncing" | "ejecting";
+
+/**
+ * How many albums and tracks, and their bytes.
+ */
+export type DeviceAmount = {
+  /**
+   * Albums.
+   */
+  albums: number,
+  /**
+   * Tracks.
+   */
+  tracks: number,
+  /**
+   * Bytes, in the device's format.
+   */
+  bytes: number,
+};
+
+/**
+ * What a device asks for.
+ */
+export type DeviceAttention = {
+  /**
+   * How much it matters (the worst `level` across `reasons`, or `none`).
+   */
+  level: DeviceAttentionLevel,
+  /**
+   * Why.
+   */
+  reasons: Array<DeviceAttentionReason>,
+};
+
+/**
+ * Why a device asks for attention, or why a plan is not ready yet.
+ */
+export type DeviceAttentionCode = "does_not_fit" | "conflict" | "many_changes" | "paths_blocked" | "record_behind" | "storage_changed" | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "unsupported_driver" | "replay_gain_unread" | "log_too_long" | "sync_failed" | "sync_failed_in_part" | "sync_cut_off" | "read_failed" | "bad_rule" | "logging_off";
+
+/**
+ * Whether a device asks for anything.
+ */
+export type DeviceAttentionLevel = "none" | "needs_you" | "failed";
+
+/**
+ * One reason a device asks for attention (or explains why it is waiting).
+ */
+export type DeviceAttentionReason = {
+  /**
+   * Why.
+   */
+  reason: DeviceAttentionCode,
+  /**
+   * How much this reason matters on its own (`none` for informational wait
+   * states such as `replay_gain_unread`).
+   */
+  level: DeviceAttentionLevel,
+  /**
+   * When it began, where that is known.
+   */
+  sinceMs?: number,
+};
+
+/**
+ * Whether what is said was measured now.
+ */
+export type DeviceBasis = "live" | "last_seen";
+
+/**
+ * What a plan does for one rule.
+ */
+export type DeviceByRule = {
+  /**
+   * The rule.
+   */
+  syncRuleId: `syncrule_${string}`,
+  /**
+   * What of it is copied.
+   */
+  copy: DeviceAmount,
+  /**
+   * What of it does not fit.
+   */
+  cut: DeviceAmount,
+};
+
+/**
+ * What a device can do.
+ */
+export type DeviceCapabilities = {
+  /**
+   * Whether it has plays to read.
+   */
+  plays: boolean,
+  /**
+   * Whether the plays read from it can be scrobbled.
+   */
+  scrobble: boolean,
+  /**
+   * Whether it accepts embedded ID3v1 tags alongside ID3v2 on MP3 transfers.
+   */
+  id3v1: boolean,
+  /**
+   * Whether album art is embedded inside each audio file rather than stored
+   * out of band beside the tracks.
+   */
+  embeddedCover: boolean,
+  /**
+   * Whether its storage can be taken away.
+   */
+  removable: boolean,
+  /**
+   * Whether it can be ejected.
+   */
+  eject: boolean,
+  /**
+   * The sizes of picture it offers, by longest side in pixels.
+   */
+  coverSizes: Array<number>,
+};
+
+/**
+ * What of a device changed.
+ */
+export type DeviceChange = "state" | "settings" | "plan" | "actions" | "music" | "plays";
+
+/**
+ * What is done about a conflict.
+ */
+export type DeviceChoice = "keep_library" | "keep_device" | "skip";
+
+/**
+ * A device's clock and its host's, read at the same moment.
+ *
+ * `hostMs` is Unix milliseconds (UTC). `deviceMs` is the raw reading as the
+ * device showed it, its face value encoded as though it were Unix
+ * milliseconds; the hub interprets it using the device's stored `logClock`
+ * (and the listener's or host's time zone when `"local"`). Clients should read
+ * `skewMs` rather than subtracting `deviceMs - hostMs`, because under
+ * `"local"` the raw difference includes the time zone offset.
+ */
+export type DeviceClock = {
+  /**
+   * The device's raw reading, its face value encoded as though UTC
+   * milliseconds.
+   */
+  deviceMs: number,
+  /**
+   * Its host's clock in Unix milliseconds (UTC).
+   */
+  hostMs: number,
+  /**
+   * Signed skew (`interpreted_device_ms - host_ms`): positive when the
+   * device's clock is ahead of the host's, negative when behind. Omitted
+   * when `logClock` is `"local"` and no time zone is known to interpret it.
+   */
+  skewMs?: number,
+};
+
+/**
+ * The params of `devices.eject` and `devices.forget`.
+ */
+export type DeviceCommandParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The device.
+   */
+  deviceId: `device_${string}`,
+};
+
+/**
+ * A conflict, and the choice made.
+ */
+export type DeviceConflict = {
+  /**
+   * The library's, where it has one.
+   */
+  library?: DeviceConflictSide,
+  /**
+   * The device's.
+   */
+  device: DeviceConflictSide,
+  /**
+   * What the device's file is told by: a choice names it, and destroys
+   * that file and no other.
+   */
+  signature: string,
+  /**
+   * The choice made.
+   */
+  choice?: DeviceChoice,
+};
+
+/**
+ * One side of a conflict.
+ */
+export type DeviceConflictSide = {
+  /**
+   * Its size.
+   */
+  bytes: number,
+  /**
+   * Its format, where known.
+   */
+  format?: Format,
+  /**
+   * When it was last changed, where known.
+   */
+  atMs?: number,
+};
+
+/**
+ * Whether a device is here, and how.
+ */
+export type DeviceConnection = {
+  /**
+   * Whether it is attached to a server that can be reached.
+   */
+  attached: boolean,
+  /**
+   * The server it is on, or was last.
+   */
+  hostServerId?: `server_${string}`,
+  /**
+   * Since when it has been attached, or away.
+   */
+  sinceMs?: number,
+  /**
+   * When it was ejected, where that is how it went away. Left out while
+   * attached, and when it disconnected without being ejected. Persists
+   * across hub restarts until the device is attached again; `sinceMs` may
+   * be absent or later after a restart.
+   */
+  ejectedAtMs?: number,
+  /**
+   * How it is connected, where known.
+   */
+  mode?: DeviceMode,
+  /**
+   * How fast its connection is, where known.
+   */
+  speed?: DeviceSpeed,
+  /**
+   * What keeps it from being reached.
+   */
+  problem?: DeviceProblem,
+};
+
+/**
+ * How many tracks, and their bytes.
+ */
+export type DeviceCount = {
+  /**
+   * Tracks.
+   */
+  tracks: number,
+  /**
+   * Bytes.
+   */
+  bytes: number,
+};
+
+/**
+ * What a plan does.
+ */
+export type DeviceCounts = {
+  /**
+   * What it adds.
+   */
+  add: DeviceCount,
+  /**
+   * What it replaces.
+   */
+  replace: DeviceReplaceCounts,
+  /**
+   * What it retags in place without copying audio.
+   */
+  retag: DeviceCount,
+  /**
+   * What it removes.
+   */
+  remove: DeviceCount,
+  /**
+   * What waits for a choice.
+   */
+  conflict: DeviceCount,
+  /**
+   * What cannot be done.
+   */
+  blocked: DeviceCount,
+};
+
+/**
+ * What became of sending a play read from a device.
+ */
+export type DeviceDelivery = { "state": "pending" } | { "state": "sending" } | { "state": "accepted" } | { "state": "ignored" } | { "state": "refused" } | { "state": "unknown" } | { "state": "withdrawn" } | { "state": "not_sent",
+  /**
+   * Why.
+   */
+  why: DeviceNotSent,
+};
+
+/**
+ * How many plays came to one delivery.
+ */
+export type DeviceDeliveryCount = {
+  /**
+   * What became of them.
+   */
+  delivery: DeviceDelivery,
+  /**
+   * How many.
+   */
+  count: number,
+};
+
+/**
+ * The result of `devices.get`: a device whole.
+ */
+export type DeviceDetail = {
+  /**
+   * What is known of it.
+   */
+  facts: DeviceFacts,
+  /**
+   * What it can do.
+   */
+  capabilities: DeviceCapabilities,
+  /**
+   * What it said of itself.
+   */
+  probe?: DeviceProbe,
+  /**
+   * How much room it has.
+   */
+  room?: DeviceRoom,
+  /**
+   * Its settings.
+   */
+  settings: DeviceSettings,
+  /**
+   * What it holds, in order.
+   */
+  rules: Array<SyncRule>,
+  /**
+   * Moves whenever `rules` changes; pass as `expectedRulesRevision` on
+   * `devices.set` when editing the rule list.
+   */
+  rulesRevision: number,
+  /**
+   * What starting `devices.sync` allows and requires right now.
+   */
+  start: DeviceStart,
+  /**
+   * What the next sync would do.
+   */
+  plan?: SyncPlan,
+  /**
+   * The run under way, or the last.
+   */
+  run?: SyncRun,
+  /**
+   * The plays read from it.
+   */
+  plays?: DevicePlayCounts,
+  /**
+   * The device.
+   */
+  deviceId: `device_${string}`,
+  /**
+   * What sort it is.
+   */
+  kind: DeviceKind,
+  /**
+   * The software it is synced through.
+   */
+  family: DeviceFamily,
+  /**
+   * Its name.
+   */
+  name: string,
+  /**
+   * Its picture.
+   */
+  icon: DeviceIcon,
+  /**
+   * Whether it is Ritornel's yet.
+   */
+  setup: DeviceSetup,
+  /**
+   * Whether it is here.
+   */
+  connection: DeviceConnection,
+  /**
+   * What Ritornel is doing with it.
+   */
+  activity: DeviceActivity,
+  /**
+   * Whether it asks for anything.
+   */
+  attention: DeviceAttention,
+  /**
+   * What a sync would copy to it, where a plan says.
+   */
+  toCopyBytes?: number,
+  /**
+   * What a sync would do, where a plan says.
+   */
+  counts?: DeviceCounts,
+  /**
+   * Its last run.
+   */
+  lastSync?: DeviceLastSync,
+  /**
+   * When its plays must be read by to be sent.
+   */
+  connectByMs?: number,
+  /**
+   * Moves with anything said of the device, a run's progress included.
+   */
+  deviceRevision: number,
+};
+
+/**
+ * The result of `devices.eject` and `devices.forget`: the receipt. Once
+ * `devices.eject` answers, the device is safe to unplug.
+ */
+export type DeviceDone = {
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * The encoder a format is made with.
+ */
+export type DeviceEncoder = {
+  /**
+   * Its program.
+   */
+  family: string,
+  /**
+   * Its build.
+   */
+  version: string,
+};
+
+/**
+ * What is known of a device.
+ */
+export type DeviceFacts = {
+  /**
+   * Its model.
+   */
+  model?: string,
+  /**
+   * Its firmware.
+   */
+  firmware?: string,
+  /**
+   * Its filesystem.
+   */
+  filesystem?: string,
+  /**
+   * Its size.
+   */
+  capacityBytes?: number,
+  /**
+   * How many tracks of Ritornel's are on it.
+   */
+  tracks: number,
+  /**
+   * How many albums those are of.
+   */
+  albums: number,
+  /**
+   * Where a folder is on its own server: said by that server alone, to a
+   * session that holds `folders:manage`.
+   */
+  path?: string,
+  /**
+   * The folder Ritornel writes in, under the storage root.
+   */
+  musicRoot: string,
+};
+
+/**
+ * The kind of software a device is synced through.
+ */
+export type DeviceFamily = "folder" | "rockbox" | "zune";
+
+/**
+ * The figures of a plan.
+ */
+export type DeviceFigures = {
+  /**
+   * What is copied.
+   */
+  toCopyBytes: number,
+  /**
+   * What is free after it.
+   */
+  freeAfterBytes: number,
+  /**
+   * How long it takes.
+   */
+  estimatedMs: number,
+  /**
+   * Whether every size is known.
+   */
+  exact: boolean,
+  /**
+   * What share of the bytes is estimated, from 0 to 1.
+   */
+  estimatedShare: number,
+};
+
+/**
+ * What is done with a lossless master. Lossy masters are always sent as they
+ * are and never encoded again.
+ */
+export type DeviceFormat = { "kind": "lossless",
+  /**
+   * What is done with a lossless master above 16 bits or 44.1 kHz.
+   */
+  hiRes: DeviceHiRes, } | { "kind": "encode",
+  /**
+   * The encoder's settings.
+   */
+  target: DeviceLossyTarget,
+};
+
+/**
+ * One format on offer, and what the device's rules come to in it.
+ */
+export type DeviceFormatOffer = {
+  /**
+   * The format.
+   */
+  format: DeviceFormat,
+  /**
+   * The encoder it needs, where it needs one.
+   */
+  encoder?: DeviceEncoder,
+  /**
+   * What the rules come to in it.
+   */
+  estimatedBytes: number,
+  /**
+   * Whether they fit.
+   */
+  fits: boolean,
+  /**
+   * How far they are from fitting, when they do not.
+   */
+  overBytes?: number,
+  /**
+   * How long a sync in it takes.
+   */
+  estimatedMs: number,
+};
+
+/**
+ * The result of `devices.formats`.
+ */
+export type DeviceFormats = {
+  /**
+   * Each format the hub can make and the device plays.
+   */
+  formats: Array<DeviceFormatOffer>,
+};
+
+/**
+ * What the rows of `devices.actions` and `devices.music` are grouped by.
+ */
+export type DeviceGroupBy = "album" | "artist" | "track" | "rule";
+
+/**
+ * One group of `devices.actions`.
+ */
+export type DeviceGroupRow = {
+  /**
+   * The group: the same for as long as its plan or run is.
+   */
+  groupId: string,
+  /**
+   * The group it is in.
+   */
+  parentId?: string,
+  /**
+   * What its actions do, where they all do the same.
+   */
+  kind?: SyncActionKind,
+  /**
+   * Why, where they are all there for the same reason.
+   */
+  reason?: SyncActionReason,
+  /**
+   * The title.
+   */
+  title: string | null,
+  /**
+   * The artist.
+   */
+  artist: string | null,
+  /**
+   * The cover for album groups, or the artist's portrait (falling back to a
+   * track's cover) for artist groups.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * How many tracks are in it.
+   */
+  tracks: number,
+  /**
+   * How many the album has, for a group that is one.
+   */
+  albumTracks?: number,
+  /**
+   * Its bytes.
+   */
+  bytes: number,
+  /**
+   * How many of its bytes are written.
+   */
+  bytesDone: number,
+  /**
+   * Where it is.
+   */
+  state: SyncActionState,
+};
+
+/**
+ * What is done with a lossless master above 16 bits or 44.1 kHz.
+ */
+export type DeviceHiRes = "as_is" | "cd";
+
+/**
+ * How a file is made.
+ */
+export type DeviceHow = "as_is" | "encode" | "resample";
+
+/**
+ * A device's picture. A key is a short lowercase word path, such as
+ * `player.ipod_video.black`. A client draws the default for one it does
+ * not know.
+ */
+export type DeviceIcon = {
+  /**
+   * The one chosen, or `null` for the default.
+   */
+  key: string | null,
+  /**
+   * The family's for this model.
+   */
+  default: string,
+};
+
+/**
+ * What sort of thing the library is synced to.
+ */
+export type DeviceKind = "portable" | "folder";
+
+/**
+ * The last run of a device.
+ */
+export type DeviceLastSync = {
+  /**
+   * When it ended, in Unix milliseconds.
+   */
+  atMs: number,
+  /**
+   * How.
+   */
+  outcome: DeviceOutcome,
+  /**
+   * How many actions are done.
+   */
+  actionsDone: number,
+  /**
+   * How many actions there are (`actionsDone + actionsFailed` may be less
+   * when actions were skipped or left in doubt).
+   */
+  actionsTotal: number,
+  /**
+   * How many actions failed.
+   */
+  actionsFailed: number,
+  /**
+   * How many bytes were written.
+   */
+  bytesDone: number,
+  /**
+   * How many bytes there were to write.
+   */
+  bytesTotal: number,
+};
+
+/**
+ * The result of `devices.list`.
+ */
+export type DeviceList = {
+  /**
+   * Every device that is not forgotten.
+   */
+  devices: Array<Device>,
+};
+
+/**
+ * Which clock a device writes its play log in.
+ */
+export type DeviceLogClock = "local" | "utc";
+
+/**
+ * Whether a device logs what it plays.
+ */
+export type DeviceLogging = "on" | "off" | "unknown";
+
+/**
+ * Lossy output codec and its encoder options for a synced device.
+ */
+export type DeviceLossyTarget = { "codec": "mp3",
+  /**
+   * Quality preset or constant bitrate.
+   */
+  mode: Mp3, } | { "codec": "opus",
+  /**
+   * Target bitrate in kbps.
+   */
+  bitrateKbps: number,
+  /**
+   * Encoder effort from 0 to 10.
+   */
+  complexity: number,
+  /**
+   * Bitrate control mode.
+   */
+  vbr: Vbr,
+};
+
+/**
+ * How a device is connected, where that changes what it is good for.
+ */
+export type DeviceMode = "rockbox_usb" | "disk_mode" | "mtpz";
+
+/**
+ * The result of `devices.music`.
+ */
+export type DeviceMusic = {
+  /**
+   * The device's revision when this page was read. A mismatch with another
+   * page or `devices.get` means state moved; re-read on the next `music`
+   * event rather than retrying in a loop until equal.
+   */
+  deviceRevision: number,
+  /**
+   * How many rows there are.
+   */
+  total: number,
+  /**
+   * The index of the first row in `rows`.
+   */
+  offset: number,
+  /**
+   * The rows, in order.
+   */
+  rows: Array<DeviceMusicRow>,
+};
+
+/**
+ * One group of `devices.music`.
+ */
+export type DeviceMusicGroupRow = {
+  /**
+   * The group: the same for as long as what it names is.
+   */
+  groupId: string,
+  /**
+   * The group it is in.
+   */
+  parentId?: string,
+  /**
+   * The title.
+   */
+  title: string | null,
+  /**
+   * The artist.
+   */
+  artist: string | null,
+  /**
+   * The cover for album groups, or the artist's portrait (falling back to a
+   * track's cover) for artist groups.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * How many tracks on the device are in it.
+   */
+  tracks: number,
+  /**
+   * How many the album has, for a group that is one.
+   */
+  albumTracks?: number,
+  /**
+   * Its bytes on the device.
+   */
+  bytes: number,
+  /**
+   * What is still to be done to this group, pending adds for tracks of the
+   * same group included, where anything is pending.
+   */
+  pending?: DevicePendingChange,
+};
+
+/**
+ * The params of `devices.music`.
+ */
+export type DeviceMusicParams = {
+  /**
+   * The device.
+   */
+  deviceId: `device_${string}`,
+  /**
+   * What the rows are grouped by. Left out, each row is a track. With
+   * `rule`, each track is placed in the first current rule that claims
+   * it, or in a group of its own when no current rule does.
+   */
+  groupBy?: DeviceGroupBy,
+  /**
+   * The group whose track rows are read. Left out, the outermost rows are.
+   * Expanding a group always returns its tracks.
+   */
+  parentId?: string,
+  /**
+   * The index of the first row.
+   */
+  offset: number,
+  /**
+   * How many rows, at most 500.
+   */
+  limit: number,
+};
+
+/**
+ * One row of `devices.music`.
+ */
+export type DeviceMusicRow = { "row": "group" } & DeviceMusicGroupRow | { "row": "track" } & DeviceMusicTrackRow;
+
+/**
+ * One track of `devices.music`: a track Ritornel wrote that is on the device.
+ *
+ * There is at most one row per canonical appearance (`trackId`). If two
+ * files are of one appearance, their bytes are summed and the newest
+ * `writtenAtMs` is reported.
+ */
+export type DeviceMusicTrackRow = {
+  /**
+   * The canonical appearance (unique across rows of a device).
+   */
+  trackId: `track_${string}`,
+  /**
+   * The group it is in.
+   */
+  parentId?: string,
+  /**
+   * The title.
+   */
+  title: string | null,
+  /**
+   * The artist.
+   */
+  artist: string | null,
+  /**
+   * The album.
+   */
+  album?: string,
+  /**
+   * The cover.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * The disc number.
+   */
+  discNumber?: number,
+  /**
+   * The track number.
+   */
+  trackNumber?: number,
+  /**
+   * Its bytes on the device.
+   */
+  bytes: number,
+  /**
+   * When it was last written to the device.
+   */
+  writtenAtMs: number,
+  /**
+   * What is still to be done to this track, where anything is pending.
+   */
+  pending?: DevicePendingChange,
+};
+
+/**
+ * Why a play read from a device is not sent.
+ */
+export type DeviceNotSent = "too_old" | "undated" | "clock_wrong" | "scrobbling_off" | "unmatched";
+
+/**
+ * What happens when a removable device is attached.
+ */
+export type DeviceOnConnect = "nothing" | "ask" | "sync";
+
+/**
+ * What happens to an always-present folder when the library changes.
+ */
+export type DeviceOnLibraryChange = "nothing" | "sync";
+
+/**
+ * How a run ended.
+ */
+export type DeviceOutcome = "complete" | "cut_off" | "failed_in_part" | "failed" | "stopped" | "not_started";
+
+/**
+ * The params of `devices.unmanaged` and `devices.plays`.
+ */
+export type DevicePageParams = {
+  /**
+   * The device.
+   */
+  deviceId: `device_${string}`,
+  /**
+   * The index of the first row.
+   */
+  offset: number,
+  /**
+   * How many rows, at most 500.
+   */
+  limit: number,
+};
+
+/**
+ * The params of a call about one device.
+ */
+export type DeviceParams = {
+  /**
+   * The device.
+   */
+  deviceId: `device_${string}`,
+};
+
+/**
+ * What is still to be done to a row of `devices.music` by the run under way,
+ * or by the current plan when no run is under way (never an ended run).
+ *
+ * Counts actions of kind `add`, `replace`, `retag` or `remove`; during a run
+ * under way, counts only those still in `waiting`, `preparing`, `copying` or
+ * `verifying`. Conflicts, blocked actions, cut tracks, and run actions that
+ * are `done`, `failed`, `in_doubt` or `skipped` are excluded. On a group row,
+ * pending `add` actions for tracks belonging to the same group that are not
+ * yet on the device are included, so `tracks` may count tracks not yet in the
+ * group's `tracks` total.
+ */
+export type DevicePendingChange = {
+  /**
+   * What it does, where every pending action in the row does the same.
+   */
+  kind?: SyncActionKind,
+  /**
+   * Why, where every pending action in the row is for the same reason.
+   */
+  reason?: SyncActionReason,
+  /**
+   * How many tracks have a pending action.
+   */
+  tracks: number,
+};
+
+/**
+ * A play read from a device.
+ */
+export type DevicePlay = {
+  /**
+   * The track, where it matched one.
+   */
+  trackId?: `track_${string}`,
+  /**
+   * The track's title.
+   */
+  title?: string,
+  /**
+   * The track's artist.
+   */
+  artist?: string,
+  /**
+   * The path the device logged, where it matched no track.
+   */
+  path?: string,
+  /**
+   * The cover.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * When it began, worked out from its end, where that can be trusted.
+   */
+  atMs?: number,
+  /**
+   * Earliest instant the play could have happened, where it is undated.
+   */
+  notBeforeMs?: number,
+  /**
+   * Latest instant the play could have happened, where it is undated.
+   */
+  notAfterMs?: number,
+  /**
+   * What became of sending it.
+   */
+  delivery: DeviceDelivery,
+};
+
+/**
+ * The plays read from a device, counted.
+ */
+export type DevicePlayCounts = {
+  /**
+   * When they were last read.
+   */
+  lastReadMs?: number,
+  /**
+   * How many there are.
+   */
+  count: number,
+  /**
+   * How many came to each delivery.
+   */
+  deliveries: Array<DeviceDeliveryCount>,
+};
+
+/**
+ * The result of `devices.plays`.
+ */
+export type DevicePlays = {
+  /**
+   * How many plays there are.
+   */
+  total: number,
+  /**
+   * The index of the first in `plays`.
+   */
+  offset: number,
+  /**
+   * The plays, newest first.
+   */
+  plays: Array<DevicePlay>,
+};
+
+/**
+ * What a device said of itself.
+ */
+export type DeviceProbe = {
+  /**
+   * When it was read.
+   */
+  readAtMs: number,
+  /**
+   * Whether it logs what it plays.
+   */
+  logging: DeviceLogging,
+  /**
+   * Its clock, where it shows one.
+   */
+  clock?: DeviceClock,
+  /**
+   * Anything else to know.
+   */
+  notes: Array<DeviceProbeNote>,
+};
+
+/**
+ * An informational note a device or its hub reported during a probe.
+ */
+export type DeviceProbeNote = "database_manual" | "sidecars_present";
+
+/**
+ * What keeps a device that is there from being reached.
+ */
+export type DeviceProblem = {
+  /**
+   * Why.
+   */
+  reason: DeviceProblemReason,
+};
+
+/**
+ * Why a device that is there cannot be reached.
+ */
+export type DeviceProblemReason = "root_unbound" | "unsupported_driver";
+
+/**
+ * What a folder is for, which sets what it starts with.
+ */
+export type DevicePurpose = "car_stereo" | "phone" | "other_player" | "plain_copy";
+
+/**
+ * What a plan replaces, by why.
+ */
+export type DeviceReplaceCounts = {
+  /**
+   * The tags changed.
+   */
+  tags: DeviceCount,
+  /**
+   * The picture changed.
+   */
+  cover: DeviceCount,
+  /**
+   * The audio changed.
+   */
+  audio: DeviceCount,
+  /**
+   * The format changed.
+   */
+  format: DeviceCount,
+};
+
+/**
+ * A choice on one conflict.
+ */
+export type DeviceResolution = {
+  /**
+   * The conflict.
+   */
+  syncActionId: `syncaction_${string}`,
+  /**
+   * The device's file as it was shown.
+   */
+  signature: string,
+  /**
+   * The choice.
+   */
+  choice: DeviceChoice,
+};
+
+/**
+ * What a rule does.
+ */
+export type DeviceRole = "in_order" | "always" | "exclude";
+
+/**
+ * How much room a device has.
+ */
+export type DeviceRoom = {
+  /**
+   * Its size.
+   */
+  capacityBytes: number,
+  /**
+   * The most an always-present folder may hold, where it is set.
+   */
+  limitBytes?: number,
+  /**
+   * What is kept free.
+   */
+  reserveBytes: number,
+  /**
+   * What its bytes are now.
+   */
+  now: DeviceSpace,
+  /**
+   * What they are after the plan.
+   */
+  after?: DeviceSpace,
+  /**
+   * How far the plan is from fitting, when it does not.
+   */
+  overBytes?: number,
+  /**
+   * Whether it was measured now.
+   */
+  basis: DeviceBasis,
+};
+
+/**
+ * One row of `devices.actions`.
+ */
+export type DeviceRow = { "row": "group" } & DeviceGroupRow | { "row": "track" } & DeviceTrackRow;
+
+/**
+ * A device's settings.
+ */
+export type DeviceSettings = {
+  /**
+   * Its format.
+   */
+  format: DeviceFormat,
+  /**
+   * What a folder is for.
+   */
+  folderPurpose?: DevicePurpose,
+  /**
+   * The longest side of an embedded picture, or `null` for none.
+   */
+  coverPx: number | null,
+  /**
+   * Whether an MP3 also ends in an ID3v1 tag.
+   */
+  id3v1: boolean,
+  /**
+   * What is kept free, or `null` for the larger of 1% and 256 MB.
+   */
+  reserveBytes: number | null,
+  /**
+   * The most an always-present folder may hold, or `null` for no cap.
+   */
+  limitBytes: number | null,
+  /**
+   * What happens when what is wanted does not fit.
+   */
+  whenFull: DeviceWhenFull,
+  /**
+   * What happens when a removable device is attached.
+   */
+  onConnect?: DeviceOnConnect,
+  /**
+   * What happens to an always-present folder when the library changes.
+   */
+  onLibraryChange?: DeviceOnLibraryChange,
+  /**
+   * Whether its plays are read.
+   */
+  readPlays: boolean,
+  /**
+   * Whether the plays read are scrobbled.
+   */
+  scrobblePlays: boolean,
+  /**
+   * Which clock its play log is written in. Omitted for devices that keep no
+   * play log.
+   */
+  logClock?: DeviceLogClock,
+  /**
+   * After how many days away it is asked for, or `null` for never.
+   */
+  remindAfterDays: number | null,
+};
+
+/**
+ * Whether a device is Ritornel's yet.
+ */
+export type DeviceSetup = "new" | "ignored" | "ready";
+
+/**
+ * What a device's bytes are, at one moment.
+ */
+export type DeviceSpace = {
+  /**
+   * In files Ritornel wrote.
+   */
+  managedBytes: number,
+  /**
+   * In anything else.
+   */
+  unmanagedBytes: number,
+  /**
+   * Free.
+   */
+  freeBytes: number,
+};
+
+/**
+ * How fast a device's connection is.
+ */
+export type DeviceSpeed = "full" | "high" | "super";
+
+/**
+ * What starting `devices.sync` allows and requires right now.
+ */
+export type DeviceStart = {
+  /**
+   * Whether `devices.sync` may be called for the current plan now.
+   */
+  canSync: boolean,
+  /**
+   * Whether `devices.sync` requires `beginAgain: true` (a new device, or
+   * one whose marker is missing, foreign, or ahead of the library).
+   */
+  requiresBeginAgain: boolean,
+  /**
+   * Whether `devices.sync` requires `acceptCut: true` because what is
+   * wanted does not fit and `whenFull` is `ask`.
+   */
+  requiresAcceptCut: boolean,
+};
+
+/**
+ * The result of `devices.sync`: the receipt, the run and its job.
+ */
+export type DeviceStarted = {
+  /**
+   * The run.
+   */
+  syncRunId: `syncrun_${string}`,
+  /**
+   * Its job.
+   */
+  job: Job,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * The params of `devices.sync`.
+ */
+export type DeviceSyncParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The device.
+   */
+  deviceId: `device_${string}`,
+  /**
+   * The plan that was shown. A run that comes to another ends as
+   * `plan_stale`.
+   */
+  planRevision: number,
+  /**
+   * Begins a fresh epoch of the device's storage, treating every file
+   * already on the device as unmanaged (existing files at matching paths
+   * will block until moved or removed). Required for a device that is new,
+   * for one whose marker is gone or names another root, and for one whose
+   * record the library is behind (`record_behind`), which keeps its
+   * settings and rules. Refused as `invalid` for any other.
+   */
+  beginAgain?: boolean,
+  /**
+   * That a plan that does not fit is cut. Required for one, where the
+   * device asks.
+   */
+  acceptCut?: boolean,
+  /**
+   * Whether replaces for tags or a picture alone wait for another day.
+   */
+  skipRetags?: boolean,
+};
+
+/**
+ * One track of `devices.actions`.
+ */
+export type DeviceTrackRow = {
+  /**
+   * The action: the same for as long as its plan or run is.
+   */
+  syncActionId: `syncaction_${string}`,
+  /**
+   * The group it is in.
+   */
+  parentId?: string,
+  /**
+   * What it does.
+   */
+  kind: SyncActionKind,
+  /**
+   * Why.
+   */
+  reason: SyncActionReason,
+  /**
+   * The rule that wants it.
+   */
+  syncRuleId?: `syncrule_${string}`,
+  /**
+   * The title.
+   */
+  title: string | null,
+  /**
+   * The artist.
+   */
+  artist: string | null,
+  /**
+   * The cover.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * The master's format.
+   */
+  from?: Format,
+  /**
+   * The format sent.
+   */
+  to?: Format,
+  /**
+   * How its file is made.
+   */
+  how?: DeviceHow,
+  /**
+   * Its bytes.
+   */
+  bytes: number,
+  /**
+   * Where it is.
+   */
+  state: SyncActionState,
+  /**
+   * How many of its bytes are written.
+   */
+  bytesDone: number,
+  /**
+   * How it failed.
+   */
+  error?: SyncActionError,
+  /**
+   * What conflicts.
+   */
+  conflict?: DeviceConflict,
+};
+
+/**
+ * What a rule is cut by when not all of it fits.
+ */
+export type DeviceUnit = "albums" | "tracks";
+
+/**
+ * The result of `devices.unmanaged`.
+ */
+export type DeviceUnmanaged = {
+  /**
+   * How many files there are.
+   */
+  total: number,
+  /**
+   * The index of the first in `files`.
+   */
+  offset: number,
+  /**
+   * The files, by path.
+   */
+  files: Array<DeviceUnmanagedFile>,
+};
+
+/**
+ * A file on a device that Ritornel did not write.
+ */
+export type DeviceUnmanagedFile = {
+  /**
+   * Its path under the storage root.
+   */
+  path: string,
+  /**
+   * Its size.
+   */
+  bytes: number,
+  /**
+   * When it was last changed, as the device says.
+   */
+  modifiedMs?: number,
+};
+
+/**
+ * The result of a command that changes a device: the receipt, and the
+ * device as it then is.
+ */
+export type DeviceUpdated = {
+  /**
+   * The device.
+   */
+  device: Device,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * What happens when what is wanted does not fit.
+ */
+export type DeviceWhenFull = "ask" | "fill";
+
+/**
+ * What an event on the `devices` topic carries: at most four a second for
+ * one device.
+ */
+export type DevicesEvent = {
+  /**
+   * The device.
+   */
+  deviceId: `device_${string}`,
+  /**
+   * Its revision after the change.
+   */
+  deviceRevision: number,
+  /**
+   * What changed, each once.
+   */
+  changed: Array<DeviceChange>,
+  /**
+   * The run under way, whole.
+   */
+  run?: SyncRun,
+};
 
 /**
  * One layout of one folder's files: one CD, as its sidecars give it.
@@ -1972,7 +3542,7 @@ export type DiscFile = {
 };
 
 /**
- * The result of `corrections.discs`.
+ * The result of `curation.discs`.
  */
 export type DiscList = {
   /**
@@ -2016,7 +3586,7 @@ export type DiscLookup = {
 };
 
 /**
- * The params of `corrections.discs`.
+ * The params of `curation.discs`.
  */
 export type DiscsParams = {
   /**
@@ -2028,24 +3598,24 @@ export type DiscsParams = {
 };
 
 /**
- * The params of `record.dismiss`.
+ * The params of `health.dismiss`.
  */
 export type DismissParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
 };
 
 /**
- * The result of `record.dismiss`: the receipt, and the record as the
+ * The result of `health.dismiss`: the receipt, and the record as the
  * status now says it.
  */
-export type Dismissed = { record: RecordStatus,
+export type Dismissed = { record: HealthReport,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -2054,7 +3624,37 @@ export type Dismissed = { record: RecordStatus,
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * The colour a picture is mostly made of: the hue it has most of,
+ * counting each pixel by how coloured it is, and how strong the colour
+ * is there. It is a hue and not a colour to paint with: a client sets its
+ * lightness for its own palette, so that it reads on a dark window and a
+ * light one alike. `null` where it is given is a picture that is close to
+ * grey all over, or one that could not be read.
+ */
+export type DominantColor = {
+  /**
+   * The hue, in degrees from 0 to 359.
+   */
+  hue: number,
+  /**
+   * How strong the colour is where it is that hue, from 0 to 100.
+   */
+  saturation: number,
 };
 
 /**
@@ -2092,112 +3692,6 @@ export type DoubtfulTrack = {
 };
 
 /**
- * The result of `identity.dryRun`: the resolver run again over the stored
- * revisions, compared with the assignments in force. Nothing is written.
- */
-export type DryRun = {
-  /**
-   * The policy it decided by.
-   */
-  policy: PolicyValues,
-  /**
-   * The library revision it read.
-   */
-  libraryRevision: number,
-  /**
-   * Whether the claims it read were made by another version of the
-   * extractor, which the next scan rebuilds before it resolves.
-   */
-  claimsStale: boolean,
-  /**
-   * Whether applying the result would write anything at all, what the
-   * catalog shows included.
-   */
-  wouldWrite: boolean,
-  /**
-   * Files the library has, retired ones included.
-   */
-  items: number,
-  /**
-   * Of them, those whose result is the assignment they have. A file
-   * that cannot be read, or is retired, is one.
-   */
-  unchanged: number,
-  /**
-   * Those whose result differs.
-   */
-  wouldChange: number,
-  /**
-   * Of those, the ones bound to another recording. The rest keep their
-   * recording and move on a release.
-   */
-  recordingsChanged: number,
-  /**
-   * Those the owner's own assignment holds.
-   */
-  pinned: number,
-  /**
-   * Those an owner's exclusion kept from a candidate.
-   */
-  blocked: number,
-  /**
-   * Recordings that would be joined to another: for each recording of
-   * the result, the recordings its files have now, less one.
-   */
-  merges: number,
-  /**
-   * Recordings that would be parted: for each recording files have now,
-   * the recordings of the result they would have, less one.
-   */
-  splits: number,
-  /**
-   * Files whose binding in force is marked for review.
-   */
-  reviewsNow: number,
-  /**
-   * Files the run's decisions mark for review.
-   */
-  reviewsAfter: number,
-  /**
-   * Files marked now and not by the run.
-   */
-  reviewsCleared: number,
-  /**
-   * Files marked by the run and not now.
-   */
-  reviewsAdded: number,
-  /**
-   * Releases with a file on them now.
-   */
-  releasesNow: number,
-  /**
-   * Releases the run's files would be on.
-   */
-  releasesAfter: number,
-  /**
-   * With `detail`, every item that is not unchanged, in first-seen
-   * order.
-   */
-  changes: Array<ItemChange>,
-};
-
-/**
- * The params of `identity.dryRun`.
- */
-export type DryRunParams = {
-  /**
-   * What to decide by: the policy scans use, unless it names another
-   * or puts values in place of its own.
-   */
-  policy: PolicyOverrides,
-  /**
-   * Whether to list every item that is not unchanged. Without it the
-   * answer is counts alone.
-   */
-  detail: boolean,
-};
-
-/**
  * Sample processing applied before encoding.
  */
 export type Dsp = {
@@ -2213,6 +3707,32 @@ export type Dsp = {
    * Bit-depth ceiling for FLAC, or null to keep the master's.
    */
   maxBits: number | null,
+};
+
+/**
+ * The params of `library.editMetadata`. A field it does not name is
+ * refused, so a misspelt `value` never withdraws an edit.
+ */
+export type EditMetadataParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * What is edited.
+   */
+  target: MetadataTarget,
+  /**
+   * Which of its fields: `name` of an artist, `title` of a recording or
+   * track, `album` or `date` of a release, `original_date` or
+   * `primary_type` of a release group.
+   */
+  field: MetadataField,
+  /**
+   * The library's value, which wins over every file's tag. Left out, the
+   * library's value is withdrawn and the tags are shown again.
+   */
+  value?: string,
 };
 
 /**
@@ -2234,21 +3754,17 @@ export type EncoderCapability = {
 };
 
 /**
- * The result of `inspect.entity`.
+ * The result of `ops.entity`.
  */
 export type EntityProvenance = {
   /**
-   * Requested entity kind.
+   * The requested entity.
    */
-  kind: InspectEntityKind,
+  entity: OpsEntityParams,
   /**
-   * Requested entity public ID.
+   * The canonical entity when the requested entity was merged/redirected.
    */
-  id: string,
-  /**
-   * Canonical entity public ID when the requested entity was merged/redirected.
-   */
-  canonicalId?: string,
+  canonical?: OpsEntityParams,
   /**
    * Display title of the entity, when applicable.
    */
@@ -2296,7 +3812,7 @@ export type ErrorData = {
 /**
  * The params of an event notification: the topic, and what it carries.
  */
-export type Event = { "topic": "servers" } & ServersEvent | { "topic": "players" } | { "topic": "jobs" } & JobsEvent | { "topic": "library" } & LibraryEvent | { "topic": "list" } & ListEvent | { "topic": "playback" } & PlaybackEvent | { "topic": "progress" } & ProgressEvent | { "topic": "queue" } & QueueEvent | { "topic": "devices" } & SyncDevicesEvent;
+export type Event = { "topic": "servers" } & ServersEvent | { "topic": "players" } | { "topic": "jobs" } & JobsEvent | { "topic": "library" } & LibraryEvent | { "topic": "list" } & ListEvent | { "topic": "playback" } & PlaybackEvent | { "topic": "progress" } & ProgressEvent | { "topic": "queue" } & QueueEvent | { "topic": "devices" } & DevicesEvent;
 
 /**
  * One thing worth saying about what is playing, as Lean back sets it: a
@@ -2330,7 +3846,7 @@ export type FileFacts = {
   /**
    * The source item's ID.
    */
-  itemId: string,
+  sourceItemId: `sourceitem_${string}`,
   /**
    * The file's path under its root.
    */
@@ -2368,7 +3884,7 @@ export type FileValue = {
   /**
    * The file's ID.
    */
-  fileId: string,
+  sourceItemId: `sourceitem_${string}`,
   /**
    * The root the file is in, by its name.
    */
@@ -2393,7 +3909,7 @@ export type FileValue = {
   value?: string,
   /**
    * What the file says for it now, as the catalog reads it. Only from
-   * `corrections.preview`.
+   * `curation.preview`.
    */
   now?: string,
 };
@@ -2469,11 +3985,11 @@ export type HandoffEntry = {
   /**
    * Stable ID of the current entry.
    */
-  entryId: string,
+  entryId: `queueentry_${string}`,
   /**
    * Track appearance to play.
    */
-  appearanceId: string,
+  trackId: `track_${string}`,
   /**
    * How this track was queued.
    */
@@ -2500,7 +4016,7 @@ export type HandoffSnapshot = {
   /**
    * Stable ID of the current entry.
    */
-  entryId: string,
+  entryId: `queueentry_${string}`,
   /**
    * Playback position within the current entry.
    */
@@ -2520,16 +4036,21 @@ export type HandoffSnapshot = {
   /**
    * Source listen to continue when audio starts.
    */
-  listen: string | null,
+  observationId: `observation_${string}` | null,
   /**
    * Library listener for the continued listen.
    */
-  listener: string | null,
+  listenerId: `listener_${string}` | null,
   /**
    * Source revision used to guard a delayed release.
    */
   queueRevision: number,
 };
+
+/**
+ * The hardware the sound came out of.
+ */
+export type HardwareKind = "computer" | "phone" | "tablet" | "watch" | "speaker" | "tv" | "car" | "console" | "group" | "other";
 
 /**
  * The body of [`HEALTH`].
@@ -2539,6 +4060,54 @@ export type Health = {
    * Always `ok`: a server that is not answers nothing.
    */
   status: HealthStatus,
+};
+
+/**
+ * A warning, one thing that has stopped the record advancing, or a note,
+ * one thing that happened that no one can act on; and since when.
+ */
+export type HealthProblem = { kind: HealthProblemKind,
+  /**
+   * When it began, as Unix milliseconds.
+   */
+  since: number,
+  /**
+   * How many listens, scrobbles or imports.
+   */
+  count: number,
+  /**
+   * What the newest said went wrong, as the server or the service put
+   * it. Display text only.
+   */
+  detail?: string,
+  /**
+   * Whether it lasts until `health.dismiss` sets it aside. The others
+   * end when what is wrong is put right.
+   */
+  dismissable: boolean,
+};
+
+/**
+ * What a warning or a note is about.
+ */
+export type HealthProblemKind = "listen_unsaved" | "listens_undelivered" | "scrobbles_unknown" | "scrobbles_withdrawn" | "scrobbles_refused" | "sign_in_needed" | "import_failed" | "unreadable";
+
+/**
+ * Whether the listening record is advancing: each listen saved and taken
+ * into history, each scrobble answered, each import done. Music can go on
+ * playing while it does not, so this is said wherever the status is.
+ */
+export type HealthReport = {
+  /**
+   * The warnings: what is wrong now and can be put right, oldest first.
+   * Empty when the record advances.
+   */
+  problems: Array<HealthProblem>,
+  /**
+   * The notes: what the person should know and can do nothing about,
+   * oldest first. They do not stop the record.
+   */
+  notes: Array<HealthProblem>,
 };
 
 /**
@@ -2559,9 +4128,9 @@ export type HeardAlbum = {
    */
   artistName: string, name: string,
   /**
-   * The library's record, when it is one.
+   * The library's release group, when it is one.
    */
-  albumId?: string,
+  releaseGroupId?: `releasegroup_${string}`,
   /**
    * The plays.
    */
@@ -2609,7 +4178,7 @@ export type HeardArtist = {
   /**
    * The library's artist, when they are one.
    */
-  artistId?: string,
+  artistId?: `artist_${string}`,
   /**
    * The plays.
    */
@@ -2733,7 +4302,7 @@ export type HistoryArtistParams = {
   /**
    * The library's artist.
    */
-  artistId?: string,
+  artistId?: `artist_${string}`,
   /**
    * An artist heard, by their name's key.
    */
@@ -2747,7 +4316,7 @@ export type HistoryExportParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The folder, on the server's own disk, an absolute path, that the
    * export's own folder is made in. It must be there.
@@ -2785,9 +4354,9 @@ export type HistoryExported = {
    */
   plays: number,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -2796,7 +4365,18 @@ export type HistoryExported = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -2866,7 +4446,7 @@ export type HistoryRebuildParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * Say what would change, and change nothing.
    */
@@ -2894,9 +4474,9 @@ export type HistoryRebuilt = {
    */
   changed: number,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -2905,7 +4485,18 @@ export type HistoryRebuilt = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -2973,7 +4564,7 @@ export type HubCopy = {
   /**
    * The master's source item: what a listen names.
    */
-  sourceItemId: string,
+  sourceItemId: `sourceitem_${string}`,
   /**
    * The revision of it the scan last read.
    */
@@ -2981,7 +4572,7 @@ export type HubCopy = {
   /**
    * The audio asset it plays as.
    */
-  assetId: string,
+  audioAssetId: `audioasset_${string}`,
   /**
    * Its length, as the scan read it. 0 when unknown.
    */
@@ -3003,7 +4594,7 @@ export type HubStatus = {
   /**
    * The hub's server ID.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * The hub's name. Text from another machine: display only.
    */
@@ -3011,7 +4602,7 @@ export type HubStatus = {
   /**
    * The library the hub holds.
    */
-  libraryId: string,
+  libraryId: `library_${string}`,
   /**
    * The hub epoch the satellite last saw.
    */
@@ -3047,13 +4638,120 @@ export type HubStatus = {
 };
 
 /**
- * The params of `artists.importPictures`.
+ * One picture folder the library takes artists' portraits from.
  */
-export type ImportPicturesParams = {
+export type ImageFolder = {
+  /**
+   * Its name, as a root's.
+   */
+  name: string,
+  /**
+   * Where it is on the server that answered. It is left out when that
+   * server has no path for it, as for a source's root.
+   */
+  path?: string,
+  /**
+   * The portraits the library holds from it now.
+   */
+  portraits: number,
+};
+
+/**
+ * The result of `images.folders`: the picture folders, and the
+ * last import of one.
+ */
+export type ImageFolders = {
+  /**
+   * Every picture folder, in the order they were first imported.
+   */
+  folders: Array<ImageFolder>,
+  /**
+   * When the last import that wrote something was committed, asked for
+   * or started on its own, as Unix milliseconds. Left out before any.
+   */
+  lastImportAt?: number,
+  /**
+   * What that import answered, while the library keeps its receipt. One
+   * started on its own has none.
+   */
+  lastImport?: ImagesImported,
+};
+
+/**
+ * The result of `images.import`: the receipt, and what the
+ * import found among the artists with a record.
+ */
+export type ImagesImported = {
+  /**
+   * The artists with a record.
+   */
+  artists: number,
+  /**
+   * Those whose portrait was found by their MusicBrainz ID.
+   */
+  byMbid: number,
+  /**
+   * Those with no ID whose portrait was found by their name.
+   */
+  byName: number,
+  /**
+   * Those the folder has no portrait for.
+   */
+  without: number,
+  /**
+   * Portraits the folder chose that could not be read.
+   */
+  unreadable: number,
+  /**
+   * Portraits from this folder the library had, and the folder no
+   * longer chooses.
+   */
+  dropped: number,
+  /**
+   * Artists with no ID whose names the folder makes the same as
+   * another's, whose portrait's manifest names neither. They are
+   * counted in `without` too.
+   */
+  ambiguous: number,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * What `imports.run` does to a staged run.
+ */
+export type ImportAction = "dry_run" | "apply" | "undo";
+
+/**
+ * The params of `images.import`.
+ */
+export type ImportImagesParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The picture folder's name, as a root's: 1 to 100 characters, with
    * no `/`.
@@ -3166,7 +4864,7 @@ export type ImportRun = {
   /**
    * The run.
    */
-  runId: string,
+  importRunId: `importrun_${string}`,
   /**
    * How many pieces it has.
    */
@@ -3320,11 +5018,11 @@ export type ImportsGetParams = {
   /**
    * The run.
    */
-  runId: string,
+  importRunId: `importrun_${string}`,
 };
 
 /**
- * The result of `imports.dryRun`, `imports.apply` and `imports.undo`.
+ * The result of `imports.run`.
  */
 export type ImportsJobStarted = {
   /**
@@ -3333,9 +5031,9 @@ export type ImportsJobStarted = {
    */
   job: Job,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -3344,21 +5042,36 @@ export type ImportsJobStarted = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
- * The params of `imports.dryRun`, `imports.apply` and `imports.undo`.
+ * The params of `imports.run`.
  */
 export type ImportsRunParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The run.
    */
-  runId: string,
+  importRunId: `importrun_${string}`,
+  /**
+   * What the job does to it.
+   */
+  action: ImportAction,
 };
 
 /**
@@ -3369,12 +5082,12 @@ export type ImportsStageParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The run, made by the client for its first piece and named by every
    * piece after.
    */
-  runId: string,
+  importRunId: `importrun_${string}`,
   /**
    * Which piece this is, from 0.
    */
@@ -3404,9 +5117,9 @@ export type ImportsStaged = {
    */
   run: ImportRun,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -3415,7 +5128,18 @@ export type ImportsStaged = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -3441,104 +5165,6 @@ export type IndexSchema = {
 };
 
 /**
- * The params of `inspect.conflicts`.
- */
-export type InspectConflictsParams = {
-  /**
-   * Offset into each list (defaults to 0).
-   */
-  offset: number,
-  /**
-   * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
-   */
-  limit?: number,
-};
-
-/**
- * Which SQLite database an inspection call addresses.
- */
-export type InspectDb = "library" | "server";
-
-/**
- * Which entity kind `inspect.entity` resolves provenance for.
- */
-export type InspectEntityKind = "recording" | "appearance" | "release" | "source_item" | "audio_asset";
-
-/**
- * The params of `inspect.entity`.
- */
-export type InspectEntityParams = {
-  /**
-   * The kind of entity `id` names.
-   */
-  kind: InspectEntityKind,
-  /**
-   * The entity's public UUID.
-   */
-  id: string,
-};
-
-/**
- * Row sort order for `inspect.table`.
- */
-export type InspectOrder = "asc" | "desc";
-
-/**
- * The params of `inspect.play`.
- */
-export type InspectPlayParams = {
-  /**
-   * Public ID of the `play_event` to inspect.
-   */
-  playId: string,
-};
-
-/**
- * The params of `inspect.runtime`.
- */
-export type InspectRuntimeParams = {
-  /**
-   * Target satellite server ID when asking a hub to inspect a linked
-   * satellite. Omitting it (or naming this server) inspects this server.
-   */
-  serverId?: string,
-};
-
-/**
- * The params of `inspect.table`: paged read of one allowlisted table.
- */
-export type InspectTableParams = {
-  /**
-   * Which database holds the table.
-   */
-  db: InspectDb,
-  /**
-   * Exact allowlisted table or view name.
-   */
-  table: string,
-  /**
-   * Row offset (defaults to 0).
-   */
-  offset: number,
-  /**
-   * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
-   */
-  limit?: number,
-  /**
-   * Row order by primary key / rowid.
-   */
-  order?: InspectOrder,
-  /**
-   * Optional column name to filter by exact equality (paired with `equals`).
-   */
-  column?: string,
-  /**
-   * Exact value to match when `column` is given (matches integers, text, or UUID hex/strings).
-   */
-  equals?: string,
-};
-
-/**
  * One insert-only binding row from `assignment`.
  */
 export type InspectedAssignment = {
@@ -3549,11 +5175,11 @@ export type InspectedAssignment = {
   /**
    * Bound recording's public ID.
    */
-  recordingId: string,
+  recordingId: `recording_${string}`,
   /**
    * Bound track appearance's public ID, when present.
    */
-  appearanceId?: string,
+  trackId?: `track_${string}`,
   /**
    * `identity_decision.id` that created this assignment.
    */
@@ -3579,7 +5205,7 @@ export type InspectedAudioAsset = {
   /**
    * Public UUID of the audio asset.
    */
-  audioAssetId: string,
+  audioAssetId: `audioasset_${string}`,
   /**
    * Hash scheme version.
    */
@@ -3749,7 +5375,7 @@ export type InspectedIdentityDecision = {
   /**
    * Public ID of the session it was made through, when made through one.
    */
-  actorSessionId?: string,
+  actorSessionId?: `session_${string}`,
   /**
    * Optional human/resolver rationale.
    */
@@ -3775,7 +5401,7 @@ export type InspectedIdentityExclusion = {
   /**
    * Excluded recording's public ID.
    */
-  recordingId: string,
+  recordingId: `recording_${string}`,
   /**
    * Who recorded the exclusion (`person`, `agent`, `server`).
    */
@@ -3784,7 +5410,7 @@ export type InspectedIdentityExclusion = {
    * Public ID of the session it was recorded through, when recorded
    * through one.
    */
-  actorSessionId?: string,
+  actorSessionId?: `session_${string}`,
   /**
    * Optional reason text.
    */
@@ -3982,11 +5608,11 @@ export type InspectedPlayCorrection = {
   /**
    * Target recording public ID for `set_recording`, when set.
    */
-  recordingId?: string,
+  recordingId?: `recording_${string}`,
   /**
    * Public ID of the session it was made through, when made through one.
    */
-  actorSessionId?: string,
+  actorSessionId?: `session_${string}`,
   /**
    * When the correction observation was recorded.
    */
@@ -4000,7 +5626,7 @@ export type InspectedSourceItem = {
   /**
    * Public UUID of the source item.
    */
-  sourceItemId: string,
+  sourceItemId: `sourceitem_${string}`,
   /**
    * Source instance name (for example the folder name or Last.fm account).
    */
@@ -4016,7 +5642,7 @@ export type InspectedSourceItem = {
   /**
    * Server holding the root, when backed by a library root.
    */
-  serverId?: string,
+  serverId?: `server_${string}`,
   /**
    * Display name of the server holding the root.
    */
@@ -4103,35 +5729,8 @@ export type InspectedSourceRevision = {
   /**
    * Audio asset linked to this revision, if audio was decoded.
    */
-  audioAssetId?: string,
+  audioAssetId?: `audioasset_${string}`,
 };
-
-/**
- * One item that the dry run does not find unchanged.
- */
-export type ItemChange = {
-  /**
-   * What the run says of it.
-   */
-  outcome: ItemOutcome,
-  /**
-   * The file.
-   */
-  file: FileFacts,
-  /**
-   * What it is bound to now.
-   */
-  now?: Binding,
-  /**
-   * What the run would bind it to.
-   */
-  after?: Binding,
-};
-
-/**
- * What the dry run says of one item.
- */
-export type ItemOutcome = "unchanged" | "would_change" | "pinned" | "blocked";
 
 /**
  * One job: a durable resource, readable after clients disconnect and
@@ -4141,7 +5740,7 @@ export type Job = {
   /**
    * The job's ID.
    */
-  jobId: string,
+  jobId: `job_${string}`,
   /**
    * What kind of work it is, such as `scan`.
    */
@@ -4212,11 +5811,11 @@ export type JobCancelParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The job to stop.
    */
-  jobId: string,
+  jobId: `job_${string}`,
 };
 
 /**
@@ -4229,9 +5828,9 @@ export type JobCancelled = {
    */
   job: Job,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -4240,7 +5839,18 @@ export type JobCancelled = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -4268,7 +5878,7 @@ export type JobGetParams = {
   /**
    * The job.
    */
-  jobId: string,
+  jobId: `job_${string}`,
 };
 
 /**
@@ -4294,9 +5904,9 @@ export type JobStarted = {
    */
   job: Job,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -4305,7 +5915,18 @@ export type JobStarted = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -4320,19 +5941,19 @@ export type JobTarget = { "type": "server",
   /**
    * The server ID.
    */
-  id: string, } | { "type": "source",
+  serverId: `server_${string}`, } | { "type": "source",
   /**
    * The source's ID.
    */
-  id: string, } | { "type": "account",
+  sourceId: `source_${string}`, } | { "type": "service_account",
   /**
    * The account's ID.
    */
-  id: string, } | { "type": "import_run",
+  serviceAccountId: `serviceaccount_${string}`, } | { "type": "import_run",
   /**
    * The run's ID.
    */
-  id: string,
+  importRunId: `importrun_${string}`,
 };
 
 /**
@@ -4397,18 +6018,18 @@ export type JoinSample = {
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 /**
- * The params of `corrections.keepApart`: two albums never to be one.
+ * The params of a `curation.apply` that keeps apart: two albums never to be one.
  */
 export type KeepApartParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * Two releases, by their IDs: the files on each now are never put on
    * one release, or in one release group, with the other's.
    */
-  releases: Array<string>,
+  releaseIds: Array<`release_${string}`>,
 };
 
 /**
@@ -4418,7 +6039,7 @@ export type KeyParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
 };
 
 /**
@@ -4586,7 +6207,7 @@ export type LastfmSyncParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * Read the whole history again rather than what is new. What is
    * stored already writes nothing.
@@ -4603,9 +6224,9 @@ export type LastfmSyncStarted = {
    */
   job: Job,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -4614,7 +6235,18 @@ export type LastfmSyncStarted = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -4635,7 +6267,7 @@ export type LibraryCreateParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
 };
 
 /**
@@ -4646,11 +6278,11 @@ export type LibraryCreated = {
   /**
    * The new library's ID.
    */
-  libraryId: string,
+  libraryId: `library_${string}`,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -4659,7 +6291,18 @@ export type LibraryCreated = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -4690,15 +6333,15 @@ export type LibraryRevisionEntry = {
   /**
    * Client command ID, if the write came from an idempotent command.
    */
-  commandId?: string,
+  commandId?: `command_${string}`,
   /**
-   * Contract method or internal writer name (`scan.step`, `ratings.set`, ...).
+   * Contract method or internal writer name (`scan.step`, `library.setRating`, ...).
    */
   method: string,
   /**
    * Handling session's public ID, when initiated by a session.
    */
-  clientSessionId?: string,
+  clientSessionId?: `session_${string}`,
   /**
    * Handling session's subject kind (`person`, `agent`, `server`).
    */
@@ -4710,7 +6353,7 @@ export type LibraryRevisionEntry = {
 };
 
 /**
- * The result of `library.revisions`.
+ * The result of `ops.revisions`.
  */
 export type LibraryRevisionsPage = {
   /**
@@ -4728,20 +6371,6 @@ export type LibraryRevisionsPage = {
 };
 
 /**
- * The params of `library.revisions`.
- */
-export type LibraryRevisionsParams = {
-  /**
-   * Offset from the newest revision (defaults to 0).
-   */
-  offset: number,
-  /**
-   * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
-   */
-  limit?: number,
-};
-
-/**
  * The result of `library.settings`: the library's settings, each with
  * what gave it. They are kept with the library, on its hub, and a
  * satellite reads its hub's.
@@ -4749,7 +6378,7 @@ export type LibraryRevisionsParams = {
 export type LibrarySettings = {
   /**
    * Whether MusicBrainz may be asked about the library's discs: one album
-   * or folder at a time, when `corrections.lookup` asks. Nothing is asked
+   * or folder at a time, when `curation.lookup` asks. Nothing is asked
    * by itself. Off by default, until a call turns it on.
    */
   lookups: Setting<boolean>,
@@ -4766,9 +6395,9 @@ export type LibrarySettingsSet = {
    */
   settings: LibrarySettings,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -4777,7 +6406,18 @@ export type LibrarySettingsSet = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -4892,7 +6532,7 @@ export type LibraryStatus = {
    * The library's ID: made when the library was created and never
    * changed.
    */
-  libraryId: string,
+  libraryId: `library_${string}`,
   /**
    * The library revision: it counts the writes to the library, and a
    * client that holds what it read at this revision may keep it. On a
@@ -4930,7 +6570,7 @@ export type Limits = {
 
 /**
  * The result of `link.copies`: the masters of a track the hub holds, best
- * first, each fetched from `GET /v1/audio/{appearanceId}/{sourceItemId}/
+ * first, each fetched from `GET /v1/audio/{trackId}/{sourceItemId}/
  * {revision}`.
  */
 export type LinkCopies = {
@@ -4947,7 +6587,7 @@ export type LinkCopiesParams = {
   /**
    * The track appearance.
    */
-  appearance: string,
+  trackId: `track_${string}`,
 };
 
 /**
@@ -4961,7 +6601,7 @@ export type LinkGranted = {
   /**
    * The library the hub holds.
    */
-  libraryId: string,
+  libraryId: `library_${string}`,
   /**
    * The hub epoch.
    */
@@ -4971,7 +6611,7 @@ export type LinkGranted = {
 /**
  * A request on the player's authenticated connection to its hub.
  */
-export type LinkHandoffParams = { "step": "take", movement: PlaybackMoveParams, } | { "step": "load", movement: PlaybackMoveParams, attempt: string, snapshot: HandoffSnapshot | null, } | { "step": "release", movement: PlaybackMoveParams,
+export type LinkHandoffParams = { "step": "take", movement: PlaybackMoveParams, } | { "step": "load", movement: PlaybackMoveParams, attempt: `handoff_${string}`, snapshot: HandoffSnapshot | null, } | { "step": "release", movement: PlaybackMoveParams,
 };
 
 /**
@@ -5013,15 +6653,76 @@ export type LinkInviteParams = {
 };
 
 /**
- * The params of `link.listen`: one listen a satellite's player recorded,
+ * The params of `link.manage`.
+ */
+export type LinkManageParams = { "type": "join",
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The link `link.invite` gave on the hub.
+   */
+  link: string, } | { "type": "unlink",
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * On a hub, the satellite to unlink. On a satellite, left out or its
+   * hub's ID.
+   */
+  serverId?: `server_${string}`, } | { "type": "rotate",
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+};
+
+/**
+ * The result of `link.manage`: the receipt and this server's link status.
+ */
+export type LinkManaged = {
+  /**
+   * This server's link status after the command.
+   */
+  linkStatus: LinkStatus,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * The params of `link.observation`: one listen a satellite's player recorded,
  * as its outbox sends it, with the stamps of this send.
  */
-export type LinkListenParams = {
+export type LinkObservationParams = {
   /**
    * The listen's ID, which is also its source key at the hub: sent
    * again, it is taken in once.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The listen record, as the playing server staged it.
    */
@@ -5037,71 +6738,21 @@ export type LinkListenParams = {
   /**
    * The boot that clock counts from.
    */
-  sentBoot: string,
+  sentBootId: `boot_${string}`,
 };
 
 /**
- * The result of `link.listen`.
+ * The result of `link.observation`.
  */
-export type LinkListened = {
+export type LinkObserved = {
   /**
    * What became of it.
    */
-  taken: ListenTaken,
+  taken: ObservationTaken,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  revision?: number,
-};
-
-/**
- * The params of `link.manage`.
- */
-export type LinkManageParams = { "type": "join",
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-  /**
-   * The link `link.invite` gave on the hub.
-   */
-  link: string, } | { "type": "unlink",
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-  /**
-   * On a hub, the satellite to unlink. On a satellite, left out or its
-   * hub's ID.
-   */
-  serverId?: string, } | { "type": "rotate",
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-};
-
-/**
- * The result of `link.manage`: the receipt and this server's link status.
- */
-export type LinkManaged = {
-  /**
-   * This server's link status after the command.
-   */
-  linkStatus: LinkStatus,
-  /**
-   * The command's ID: the idempotency key it was sent with.
-   */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -5110,7 +6761,18 @@ export type LinkManaged = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -5150,7 +6812,7 @@ export type LinkPlayerEvent = { "topic": "playback" } & PlaybackEvent | { "topic
   /**
    * The appearance being heard.
    */
-  appearanceId: string,
+  trackId: `track_${string}`,
   /**
    * Length of the track in milliseconds.
    */
@@ -5162,10 +6824,11 @@ export type LinkPlayerEvent = { "topic": "playback" } & PlaybackEvent | { "topic
  */
 export type LinkRenewParams = {
   /**
-   * This attempt's ID, made by the satellite. The hub answers one once:
-   * its token is not kept, so the same attempt again is refused.
+   * This attempt's ID, made by the satellite: the command the hub
+   * answers once. Its token is not kept, so the same attempt again is
+   * refused.
    */
-  attempt: string,
+  attempt: `command_${string}`,
   /**
    * The signature, as 128 hex digits, of [`link_renew_proof`] with the
    * key the satellite proved when it joined.
@@ -5196,7 +6859,7 @@ export type LinkRequest = {
   /**
    * The satellite's server ID.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * The satellite's name.
    */
@@ -5223,7 +6886,7 @@ export type LinkRequest = {
 };
 
 /**
- * Satellite uplink and master-pull telemetry (`inspect.runtime`).
+ * Satellite uplink and master-pull telemetry (`ops.runtime`).
  */
 export type LinkRuntime = {
   /**
@@ -5265,6 +6928,42 @@ export type LinkRuntime = {
 };
 
 /**
+ * The result of `link.snapshot`: what a satellite's player reads of the
+ * library.
+ */
+export type LinkSnapshot = {
+  /**
+   * Each appearance asked for, in order: `null` for one the library
+   * does not have.
+   */
+  tracks: Array<TrackSummary | null>,
+  /**
+   * The release's tracks, when one was asked for and the library has
+   * it.
+   */
+  release?: Array<TrackSummary>,
+  /**
+   * The library's first listener: whom a new player plays for.
+   */
+  listenerId?: `listener_${string}`,
+};
+
+/**
+ * The params of `link.snapshot`.
+ */
+export type LinkSnapshotParams = {
+  /**
+   * Track appearances, each answered in its place.
+   */
+  trackIds: Array<`track_${string}`>,
+  /**
+   * A release, whose tracks are answered after them, in disc and track
+   * order.
+   */
+  releaseId?: `release_${string}`,
+};
+
+/**
  * The result of `link.status`.
  */
 export type LinkStatus = {
@@ -5289,42 +6988,6 @@ export type LinkStatus = {
    * Whether it does now.
    */
   keptAwake: boolean,
-};
-
-/**
- * The result of `link.tracks`: what a satellite's player reads of the
- * library.
- */
-export type LinkTracks = {
-  /**
-   * Each appearance asked for, in order: `null` for one the library
-   * does not have.
-   */
-  tracks: Array<TrackSummary | null>,
-  /**
-   * The release's tracks, when one was asked for and the library has
-   * it.
-   */
-  release?: Array<TrackSummary>,
-  /**
-   * The library's first listener: whom a new player plays for.
-   */
-  listener?: string,
-};
-
-/**
- * The params of `link.tracks`.
- */
-export type LinkTracksParams = {
-  /**
-   * Track appearances, each answered in its place.
-   */
-  appearances: Array<string>,
-  /**
-   * A release, whose tracks are answered after them, in disc and track
-   * order.
-   */
-  release?: string,
 };
 
 /**
@@ -5375,8 +7038,7 @@ export type ListLocateParams = {
    */
   view: string,
   /**
-   * The row's ID: an `artistId`, an album's `ref` ID or an
-   * `appearanceId`.
+   * The row's ID: an `artistId`, an album's `ref` ID or a `trackId`.
    */
   id?: string,
   /**
@@ -5541,12 +7203,7 @@ export type ListenOn = {
 };
 
 /**
- * What became of a listen a satellite sent.
- */
-export type ListenTaken = "stored" | "duplicate" | "conflict";
-
-/**
- * One structured JSONL log entry returned by `server.logs`.
+ * One structured JSONL log entry returned by `ops.logs`.
  */
 export type LogEntry = {
   /**
@@ -5585,7 +7242,7 @@ export type LogEntry = {
 export type LogLevel = "error" | "warn" | "info" | "debug" | "trace";
 
 /**
- * The result of `corrections.lookup`.
+ * The result of `curation.lookup`.
  */
 export type LookupDone = {
   /**
@@ -5593,9 +7250,9 @@ export type LookupDone = {
    */
   discs: Array<DiscLookup>,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -5604,7 +7261,18 @@ export type LookupDone = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -5613,18 +7281,18 @@ export type LookupDone = {
 export type LookupOutcome = "replied" | "not_found" | "kept" | "failed";
 
 /**
- * The params of `corrections.lookup`. It names one album: a release, or a
+ * The params of `curation.lookup`. It names one album: a release, or a
  * folder.
  */
 export type LookupParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * A release, by its ID: the discs of the folders its files are in.
    */
-  album?: string,
+  releaseId?: `release_${string}`,
   /**
    * A folder, by its path under its root: its discs.
    */
@@ -5664,7 +7332,7 @@ export type MediaTarget = {
    * result it is what the call came to: left out by a server that holds
    * no media session, whatever was asked.
    */
-  player?: string,
+  playerId?: `player_${string}`,
 };
 
 /**
@@ -5677,6 +7345,37 @@ export type MediaToken = {
    * session that asked for it ends.
    */
   token: string,
+};
+
+/**
+ * A field `library.editMetadata` edits.
+ */
+export type MetadataField = "name" | "title" | "album" | "date" | "original_date" | "primary_type";
+
+/**
+ * What `library.editMetadata` edits.
+ */
+export type MetadataTarget = { "type": "artist",
+  /**
+   * The artist.
+   */
+  artistId: `artist_${string}`, } | { "type": "recording",
+  /**
+   * The recording.
+   */
+  recordingId: `recording_${string}`, } | { "type": "track",
+  /**
+   * The track.
+   */
+  trackId: `track_${string}`, } | { "type": "release",
+  /**
+   * The release.
+   */
+  releaseId: `release_${string}`, } | { "type": "release_group",
+  /**
+   * The release group.
+   */
+  releaseGroupId: `releasegroup_${string}`,
 };
 
 /**
@@ -5727,7 +7426,7 @@ export type Nearest = {
    * for a review, the one the decision names, or else the one that file
    * is bound to now.
    */
-  recordingId?: string,
+  recordingId?: `recording_${string}`,
 };
 
 /**
@@ -5749,6 +7448,11 @@ export type NearlyMatched = {
  * be left out of the frame.
  */
 export type NoParams = Record<symbol, never>;
+
+/**
+ * What became of a listen a satellite sent.
+ */
+export type ObservationTaken = "stored" | "duplicate" | "conflict";
 
 /**
  * The result of `history.onThisDay`: the plays that count on that day of
@@ -5773,6 +7477,176 @@ export type OnThisDayParams = {
    * The day, as `MM-DD`. The default is today, where the server is.
    */
   day?: string,
+};
+
+/**
+ * The params of `ops.conflicts`.
+ */
+export type OpsConflictsParams = {
+  /**
+   * Offset into each list (defaults to 0).
+   */
+  offset: number,
+  /**
+   * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
+   */
+  limit?: number,
+};
+
+/**
+ * Which SQLite database an inspection call addresses.
+ */
+export type OpsDb = "library" | "server";
+
+/**
+ * The params of `ops.entity`: the entity to resolve provenance for.
+ */
+export type OpsEntityParams = { "type": "recording",
+  /**
+   * The recording.
+   */
+  recordingId: `recording_${string}`, } | { "type": "track",
+  /**
+   * The track.
+   */
+  trackId: `track_${string}`, } | { "type": "release",
+  /**
+   * The release.
+   */
+  releaseId: `release_${string}`, } | { "type": "source_item",
+  /**
+   * The source item.
+   */
+  sourceItemId: `sourceitem_${string}`, } | { "type": "audio_asset",
+  /**
+   * The audio asset.
+   */
+  audioAssetId: `audioasset_${string}`,
+};
+
+/**
+ * The result of `ops.logs`: bounded tail of structured log entries in
+ * chronological order (oldest first, ending with the most recent match).
+ */
+export type OpsLogs = {
+  /**
+   * Server ID of the server whose logs were read.
+   */
+  serverId: `server_${string}`,
+  /**
+   * Display name of the server whose logs were read.
+   */
+  name: string,
+  /**
+   * Matching log entries in chronological order (oldest to newest).
+   */
+  entries: Array<LogEntry>,
+  /**
+   * Whether entries were omitted because reading hit the entry limit, disk
+   * scan byte cap, response byte budget, skipped an oversized entry, or
+   * encountered unreadable log files or I/O errors.
+   */
+  truncated: boolean,
+};
+
+/**
+ * The params of `ops.logs`: bounded tail of structured server logs.
+ */
+export type OpsLogsParams = {
+  /**
+   * Target satellite server ID when asking a hub for a linked satellite's
+   * logs. Omitting it (or naming this server) reads this server's logs.
+   */
+  serverId?: `server_${string}`,
+  /**
+   * Maximum entries to return (1..=[`MAX_LOG_LIMIT`], defaults to
+   * [`DEFAULT_LOG_LIMIT`]).
+   */
+  limit?: number,
+  /**
+   * Minimum severity level to include (`error`, `warn`, `info`, `debug`,
+   * `trace`).
+   */
+  minLevel?: LogLevel,
+  /**
+   * Only include entries whose timestamp is at or after this Unix
+   * millisecond instant.
+   */
+  sinceMs?: number,
+};
+
+/**
+ * Row sort order for `ops.table`.
+ */
+export type OpsOrder = "asc" | "desc";
+
+/**
+ * The params of `ops.play`.
+ */
+export type OpsPlayParams = {
+  /**
+   * Public ID of the `play_event` to inspect.
+   */
+  playId: `play_${string}`,
+};
+
+/**
+ * The params of `ops.revisions`.
+ */
+export type OpsRevisionsParams = {
+  /**
+   * Offset from the newest revision (defaults to 0).
+   */
+  offset: number,
+  /**
+   * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
+   */
+  limit?: number,
+};
+
+/**
+ * The params of `ops.runtime`.
+ */
+export type OpsRuntimeParams = {
+  /**
+   * Target satellite server ID when asking a hub to inspect a linked
+   * satellite. Omitting it (or naming this server) inspects this server.
+   */
+  serverId?: `server_${string}`,
+};
+
+/**
+ * The params of `ops.table`: paged read of one allowlisted table.
+ */
+export type OpsTableParams = {
+  /**
+   * Which database holds the table.
+   */
+  db: OpsDb,
+  /**
+   * Exact allowlisted table or view name.
+   */
+  table: string,
+  /**
+   * Row offset (defaults to 0).
+   */
+  offset: number,
+  /**
+   * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
+   */
+  limit?: number,
+  /**
+   * Row order by primary key / rowid.
+   */
+  order?: OpsOrder,
+  /**
+   * Optional column name to filter by exact equality (paired with `equals`).
+   */
+  column?: string,
+  /**
+   * Exact value to match when `column` is given (matches integers, text, or UUID hex/strings).
+   */
+  equals?: string,
 };
 
 /**
@@ -5902,97 +7776,6 @@ export type Phrase = {
 };
 
 /**
- * One picture folder the library takes artists' portraits from.
- */
-export type PictureFolder = {
-  /**
-   * Its name, as a root's.
-   */
-  name: string,
-  /**
-   * Where it is on the server that answered. It is left out when that
-   * server has no path for it, as for a source's root.
-   */
-  path?: string,
-  /**
-   * The portraits the library holds from it now.
-   */
-  portraits: number,
-};
-
-/**
- * The result of `artists.pictureFolders`: the picture folders, and the
- * last import of one.
- */
-export type PictureFolders = {
-  /**
-   * Every picture folder, in the order they were first imported.
-   */
-  folders: Array<PictureFolder>,
-  /**
-   * When the last import that wrote something was committed, asked for
-   * or started on its own, as Unix milliseconds. Left out before any.
-   */
-  lastImportAt?: number,
-  /**
-   * What that import answered, while the library keeps its receipt. One
-   * started on its own has none.
-   */
-  lastImport?: PicturesImported,
-};
-
-/**
- * The result of `artists.importPictures`: the receipt, and what the
- * import found among the artists with a record.
- */
-export type PicturesImported = {
-  /**
-   * The artists with a record.
-   */
-  artists: number,
-  /**
-   * Those whose portrait was found by their MusicBrainz ID.
-   */
-  byMbid: number,
-  /**
-   * Those with no ID whose portrait was found by their name.
-   */
-  byName: number,
-  /**
-   * Those the folder has no portrait for.
-   */
-  without: number,
-  /**
-   * Portraits the folder chose that could not be read.
-   */
-  unreadable: number,
-  /**
-   * Portraits from this folder the library had, and the folder no
-   * longer chooses.
-   */
-  dropped: number,
-  /**
-   * Artists with no ID whose names the folder makes the same as
-   * another's, whose portrait's manifest names neither. They are
-   * counted in `without` too.
-   */
-  ambiguous: number,
-  /**
-   * The command's ID: the idempotency key it was sent with.
-   */
-  commandId: string,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  revision?: number,
-};
-
-/**
  * The operating system of the device that made the sound, and only
  * that: a web player or a cast is how it played, never a system.
  */
@@ -6006,7 +7789,7 @@ export type Play = {
    * The play. Its ID is computed, and a client that meets one it does
    * not know reads again.
    */
-  playId: string,
+  playId: `play_${string}`,
   /**
    * When it was: when it began for a listen, or worked out from its end
    * for a stream or a player's log. Left out for a play with no date.
@@ -6068,17 +7851,15 @@ export type Play = {
 /**
  * Why tracks were queued, which every listen of them records.
  */
-export type PlayContext = {
+export type PlayContext = { "type": "manual" } | { "type": "album",
   /**
-   * The kind.
+   * The release.
    */
-  kind: ContextKind,
+  releaseId: `release_${string}`, } | { "type": "artist",
   /**
-   * What it refers to: the release, the artist, the playlist, the stored
-   * definition or the agent's session.
+   * The artist.
    */
-  ref?: string,
-};
+  artistId: `artist_${string}`, } | { "type": "playlist" } | { "type": "query" } | { "type": "agent" };
 
 /**
  * Where a page of `history.recent` ended: its last play's instant and
@@ -6093,7 +7874,7 @@ export type PlayCursor = {
   /**
    * The play's ID.
    */
-  playId: string,
+  playId: `play_${string}`,
 };
 
 /**
@@ -6102,17 +7883,17 @@ export type PlayCursor = {
 export type PlayOutcome = "listened" | "skipped" | "partial" | "unknown";
 
 /**
- * The result of `inspect.play`.
+ * The result of `ops.play`.
  */
 export type PlayProvenance = {
   /**
    * Public ID of the derived `play_event`.
    */
-  playId: string,
+  playId: `play_${string}`,
   /**
    * Listener public ID.
    */
-  listenerId: string,
+  listenerId: `listener_${string}`,
   /**
    * Listener display name.
    */
@@ -6120,15 +7901,15 @@ export type PlayProvenance = {
   /**
    * Bound canonical recording public ID, if bound.
    */
-  recordingId?: string,
+  recordingId?: `recording_${string}`,
   /**
    * Bound track appearance public ID, if any.
    */
-  appearanceId?: string,
+  trackId?: `track_${string}`,
   /**
    * Source item public ID, if any.
    */
-  sourceItemId?: string,
+  sourceItemId?: `sourceitem_${string}`,
   /**
    * Display title of the bound recording, if bound.
    */
@@ -6216,13 +7997,13 @@ export type PlayProvenance = {
  */
 export type PlaySource = { "type": "tracks",
   /**
-   * The appearances.
+   * The tracks.
    */
-  ids: Array<string>, } | { "type": "release",
+  trackIds: Array<`track_${string}`>, } | { "type": "release",
   /**
    * The release.
    */
-  id: string, } | { "type": "view",
+  releaseId: `release_${string}`, } | { "type": "view",
   /**
    * The view.
    */
@@ -6244,11 +8025,11 @@ export type PlaybackChanged = {
    * is moved past at once, so the player may already be on a later
    * entry: `playback.get` and the `playback` topic say where it is.
    */
-  entryId?: string,
+  entryId?: `queueentry_${string}`,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -6257,7 +8038,18 @@ export type PlaybackChanged = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -6267,11 +8059,11 @@ export type PlaybackCommandParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
 };
 
 /**
@@ -6281,7 +8073,7 @@ export type PlaybackEvent = {
   /**
    * The selected player. Omitted for this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The state.
    */
@@ -6295,7 +8087,7 @@ export type PlaybackGetParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
 };
 
 /**
@@ -6305,15 +8097,15 @@ export type PlaybackJumpParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The entry to play now, from its beginning.
    */
-  entryId: string,
+  entryId: `queueentry_${string}`,
 };
 
 /**
@@ -6323,19 +8115,19 @@ export type PlaybackMoveParams = {
   /**
    * Retry this move using the same key.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * Player currently holding the queue.
    */
-  from: string,
+  from: `player_${string}`,
   /**
    * Player that should receive the queue.
    */
-  to: string,
+  to: `player_${string}`,
   /**
    * Stable ID of the current entry.
    */
-  entryId: string,
+  entryId: `queueentry_${string}`,
 };
 
 /**
@@ -6345,11 +8137,11 @@ export type PlaybackPlayParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * What to play. It replaces the queue.
    */
@@ -6378,15 +8170,15 @@ export type PlaybackSeekParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The entry to seek in. If the player has left it, nothing changes.
    */
-  entryId: string,
+  entryId: `queueentry_${string}`,
   /**
    * Where to.
    */
@@ -6401,11 +8193,11 @@ export type PlaybackSetParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The player's own gain, 0 to 1. It is not the system's volume.
    */
@@ -6432,16 +8224,16 @@ export type PlaybackSkipParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The entry to skip from. If the player has left it, nothing changes,
    * so a skip sent again cannot skip twice.
    */
-  fromEntryId: string,
+  fromEntryId: `queueentry_${string}`,
   /**
    * Which way.
    */
@@ -6465,7 +8257,7 @@ export type PlaybackState = {
   /**
    * The entry it is on.
    */
-  entryId?: string,
+  entryId?: `queueentry_${string}`,
   /**
    * That entry's place in the queue, from 0.
    */
@@ -6528,7 +8320,7 @@ export type PlayedListen = {
   /**
    * The listen.
    */
-  listenId: string,
+  observationId: `observation_${string}`,
   /**
    * When it began, by the playing server's clock.
    */
@@ -6561,7 +8353,7 @@ export type PlayedListen = {
   /**
    * The listen it continues after a restart.
    */
-  continues?: string,
+  continues?: `observation_${string}`,
   /**
    * The zone the playing server was in at its start.
    */
@@ -6578,11 +8370,11 @@ export type PlayedTrack = {
    * The appearance the play is bound to. Left out while the file that
    * was heard is bound to no track.
    */
-  appearanceId?: string,
+  trackId?: `track_${string}`,
   /**
    * The recording the play is bound to.
    */
-  recordingId?: string,
+  recordingId?: `recording_${string}`,
   /**
    * The title.
    */
@@ -6609,7 +8401,7 @@ export type PlayerInfo = {
   /**
    * Stable ID for this place. Clients use the ID returned by the list.
    */
-  playerId: string,
+  playerId: `player_${string}`,
   /**
    * Name of the place as shown to the listener.
    */
@@ -6621,7 +8413,7 @@ export type PlayerInfo = {
   /**
    * The server driving this output.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * Whether this is the player on the server the client called.
    */
@@ -6691,145 +8483,17 @@ export type PlayersList = {
 };
 
 /**
- * The policy one dry run decides by: a named policy, and values to put in
- * place of its own. A value left out is the named policy's.
- */
-export type PolicyOverrides = {
-  /**
-   * The named policy, 1, 2 or 3. Left out, it is the one scans resolve by.
-   */
-  version?: number,
-  /**
-   * A tags-and-duration match binds at this distance or less: 0 to 1.
-   */
-  bindMax?: number,
-  /**
-   * And only if the runner-up is at least this much further: 0 to 1.
-   */
-  minGap?: number,
-  /**
-   * A new recording is marked for review if a candidate scored under
-   * this: 0 to 1.
-   */
-  reviewBelow?: number,
-  /**
-   * A difference in duration costs nothing up to this, in milliseconds:
-   * at most a minute.
-   */
-  durationGraceMs?: number,
-  /**
-   * Whether candidate text has its accents taken off before it is
-   * compared.
-   */
-  foldAccents?: boolean,
-  /**
-   * Whether sibling folders of one album whose track numbers collide,
-   * which share no title and no year, and whose names each give a disc,
-   * are discs of one release.
-   */
-  discsFromFolders?: boolean,
-  /**
-   * Whether a trailing "Disc 2" or "CD 2" in an album title is the
-   * disc number.
-   */
-  discFromAlbumTitle?: boolean,
-  /**
-   * Whether a match on tags and length alone may bind a file to a
-   * recording on another album.
-   */
-  tagsBindAcrossAlbums?: boolean,
-  /**
-   * When they may not, the largest difference in length, in
-   * milliseconds, at which they still may: at most a minute, and 0 for
-   * none.
-   */
-  acrossAlbumsWithinMs?: number,
-  /**
-   * Whether two different tracks of one release are never one recording
-   * by tags.
-   */
-  tracksOfOneReleaseDiffer?: boolean,
-  /**
-   * Which list of version markers: 1 or 2.
-   */
-  markerList?: number,
-};
-
-/**
- * The policy a dry run decided by: a named policy with any values put in
- * its place.
- */
-export type PolicyValues = {
-  /**
-   * The named policy the values are, or are a variant of: the resolver
-   * version its decisions record.
-   */
-  resolverVersion: number,
-  /**
-   * Whether every value is that policy's own.
-   */
-  exact: boolean,
-  /**
-   * The bind distance.
-   */
-  bindMax: number,
-  /**
-   * The gap to the runner-up.
-   */
-  minGap: number,
-  /**
-   * The review threshold.
-   */
-  reviewBelow: number,
-  /**
-   * The free duration band, in milliseconds.
-   */
-  durationGraceMs: number,
-  /**
-   * Whether candidate text is accent-folded.
-   */
-  foldAccents: boolean,
-  /**
-   * Whether sibling folders can be discs of one release.
-   */
-  discsFromFolders: boolean,
-  /**
-   * Whether a disc marker in an album title is the disc number.
-   */
-  discFromAlbumTitle: boolean,
-  /**
-   * Whether a match on tags alone may bind across albums.
-   */
-  tagsBindAcrossAlbums: boolean,
-  /**
-   * When it may not, the difference in length within which it still
-   * may, in milliseconds. 0 is none.
-   */
-  acrossAlbumsWithinMs: number,
-  /**
-   * Whether two different tracks of one release are never one
-   * recording by tags.
-   */
-  tracksOfOneReleaseDiffer: boolean,
-  /**
-   * The list of version markers: 1, or 2 with every spelling of "a
-   * cappella" and part numbers.
-   */
-  markerList: number,
-};
-
-/**
  * A condition on a row.
  */
 export type Predicate = { "is": "by_artist",
   /**
    * The artist.
    */
-  artistId: string, } | { "is": "with_artist",
+  artistId: `artist_${string}`, } | { "is": "with_artist",
   /**
    * The artist.
    */
-  artistId: string, } | { "is": "no_record" } | { "is": "rated_at_least",
+  artistId: `artist_${string}`, } | { "is": "no_record" } | { "is": "rated_at_least",
   /**
    * The rating, from 1 to 100.
    */
@@ -6849,7 +8513,7 @@ export type Predicate = { "is": "by_artist",
   /**
    * The artists, at most 1000.
    */
-  artistIds: Array<string>, } | { "is": "albums",
+  artistIds: Array<`artist_${string}`>, } | { "is": "albums",
   /**
    * The records, at most 1000: release groups or releases.
    */
@@ -6857,7 +8521,7 @@ export type Predicate = { "is": "by_artist",
   /**
    * The track appearances, at most 1000.
    */
-  appearanceIds: Array<string>, } | { "is": "all",
+  trackIds: Array<`track_${string}`>, } | { "is": "all",
   /**
    * The conditions.
    */
@@ -6892,7 +8556,7 @@ export type PresenceHello = {
 };
 
 /**
- * The params of `corrections.preview`.
+ * The params of `curation.preview`.
  */
 export type PreviewParams = {
   /**
@@ -6906,11 +8570,11 @@ export type PreviewParams = {
    * which answers resting on them it would undo too. Not with
    * `choices`.
    */
-  undo: Array<string>,
+  undo: Array<`decision_${string}`>,
 };
 
 /**
- * The result of `corrections.preview`: the albums the files are on now,
+ * The result of `curation.preview`: the albums the files are on now,
  * with everything else on them, and the albums they would be on. Nothing
  * is written.
  */
@@ -6931,7 +8595,7 @@ export type PreviewShown = {
    * For an undo: every answer it would undo, those asked for and those
    * resting on them, oldest first. Empty for choices.
    */
-  undoes: Array<string>,
+  undoes: Array<`decision_${string}`>,
   /**
    * How many songs would be joined into another: copies of one song,
    * such as two editions' of it, that are two songs now and would be one.
@@ -6971,11 +8635,11 @@ export type ProgressEvent = {
   /**
    * The selected player. Omitted for this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The entry.
    */
-  entryId: string,
+  entryId: `queueentry_${string}`,
   /**
    * Where in it.
    */
@@ -6994,7 +8658,7 @@ export type Proposal = {
   /**
    * Its ID. Worked out again, the same proposal keeps it.
    */
-  proposalId: string,
+  proposalId: `proposal_${string}`,
   /**
    * Its kind: `album` or `edition`.
    */
@@ -7003,7 +8667,7 @@ export type Proposal = {
    * The proposal its group is named by. Proposals about the same album
    * share it, and are shown and answered together.
    */
-  groupId: string,
+  groupId: `proposal_${string}`,
   /**
    * The root its folder is in, by its name.
    */
@@ -7025,11 +8689,11 @@ export type Proposal = {
    */
   fingerprint: string,
   /**
-   * The files, by their paths. Only from `corrections.get`.
+   * The files, by their paths. Only from `curation.get`.
    */
   files: Array<string>,
   /**
-   * What it rests on. Only from `corrections.get`.
+   * What it rests on. Only from `curation.get`.
    */
   restsOn: Array<ProposalEvidence>,
 };
@@ -7081,7 +8745,7 @@ export type ProposalCandidate = {
   change: ProposalChange,
   /**
    * The values a yes would put on the files. Only from
-   * `corrections.get`; empty in a list.
+   * `curation.get`; empty in a list.
    */
   values: Array<FileValue>,
 };
@@ -7115,17 +8779,17 @@ export type ProposalEvidence = {
 };
 
 /**
- * The params of `corrections.get`.
+ * The params of `curation.get`.
  */
 export type ProposalGetParams = {
   /**
    * The proposal.
    */
-  proposalId: string,
+  proposalId: `proposal_${string}`,
 };
 
 /**
- * The result of `corrections.get`.
+ * The result of `curation.get`.
  */
 export type ProposalGot = {
   /**
@@ -7139,21 +8803,6 @@ export type ProposalGot = {
 };
 
 /**
- * The result of `corrections.list`: every open proposal, by group, then
- * root and folder.
- */
-export type ProposalList = {
-  /**
-   * The library revision it read.
-   */
-  libraryRevision: number,
-  /**
-   * Each proposal, without its files, evidence or values.
-   */
-  proposals: Array<Proposal>,
-};
-
-/**
  * The public descriptor: what a server says about itself to anyone who
  * asks, with no credential, at [`route::DESCRIPTOR`](crate::route). A
  * client reads it to check which server answered before it sends one.
@@ -7162,7 +8811,7 @@ export type PublicDescriptor = {
   /**
    * The server's ID: made on first start and never changed.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * The server's display name. Text from another machine: display only.
    */
@@ -7258,17 +8907,17 @@ export type Query = {
 };
 
 /**
- * The params of `queue.add`.
+ * The params of a `queue.edit` that adds.
  */
 export type QueueAddParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * What to add.
    */
@@ -7297,19 +8946,19 @@ export type QueueAddParams = {
 };
 
 /**
- * The params of `queue.clear`.
+ * The params of a `queue.edit` that clears.
  */
 export type QueueClearParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
-   * As for `queue.add`.
+   * As for an add.
    */
   expectedRevision?: number,
 };
@@ -7349,13 +8998,18 @@ export type QueueDepths = {
 };
 
 /**
+ * The params of `queue.edit`: the change to make.
+ */
+export type QueueEditParams = { "type": "add" } & QueueAddParams | { "type": "remove" } & QueueRemoveParams | { "type": "move" } & QueueMoveParams | { "type": "clear" } & QueueClearParams;
+
+/**
  * One entry of the queue.
  */
 export type QueueEntry = {
   /**
    * The entry.
    */
-  entryId: string,
+  entryId: `queueentry_${string}`,
   /**
    * Its track. Its display fields are left out when the library no
    * longer has the appearance.
@@ -7375,7 +9029,7 @@ export type QueueEvent = {
   /**
    * The selected player. Omitted for this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The queue's revision after the change.
    */
@@ -7383,28 +9037,28 @@ export type QueueEvent = {
 };
 
 /**
- * The params of `queue.move`.
+ * The params of a `queue.edit` that moves.
  */
 export type QueueMoveParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The entries, in the order they are to have.
    */
-  entryIds: Array<string>,
+  entryIds: Array<`queueentry_${string}`>,
   /**
    * Where they go: straight after the current entry, straight after
    * another, or last, in both orders.
    */
   place: QueuePlace,
   /**
-   * As for `queue.add`.
+   * As for an add.
    */
   expectedRevision?: number,
 };
@@ -7415,34 +9069,34 @@ export type QueueMoveParams = {
 export type QueueOrder = "queue" | "play" | "up_next";
 
 /**
- * Where `queue.add` puts what it adds.
+ * Where a `queue.edit` that adds puts what it adds.
  */
 export type QueuePlace = { "type": "next" } | { "type": "end" } | { "type": "after",
   /**
    * The entry.
    */
-  entryId: string,
+  entryId: `queueentry_${string}`,
 };
 
 /**
- * The params of `queue.remove`.
+ * The params of a `queue.edit` that removes.
  */
 export type QueueRemoveParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The entries. One the queue no longer has is passed over. Taking out
    * the current entry moves the player to the next.
    */
-  entryIds: Array<string>,
+  entryIds: Array<`queueentry_${string}`>,
   /**
-   * As for `queue.add`.
+   * As for an add.
    */
   expectedRevision?: number,
 };
@@ -7477,7 +9131,7 @@ export type QueueWindowParams = {
   /**
    * Target from `players.list`. Omit to use this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The first entry, from 0.
    */
@@ -7493,22 +9147,22 @@ export type QueueWindowParams = {
 };
 
 /**
- * The result of `ratings.set`.
+ * The result of `library.setRating`.
  */
 export type RatingSet = {
   /**
    * The recording, as it is now: one merged since is named by the one
    * it was merged into.
    */
-  recordingId: string,
+  recordingId: `recording_${string}`,
   /**
    * Its stars now.
    */
   rating: number | null,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -7517,21 +9171,32 @@ export type RatingSet = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
- * The params of `ratings.set`.
+ * The params of `library.setRating`.
  */
 export type RatingSetParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The recording.
    */
-  recordingId: string,
+  recordingId: `recording_${string}`,
   /**
    * Its stars, 0 to 100, ten to the half star; `null` takes them away.
    */
@@ -7548,9 +9213,9 @@ export type RatingSetParams = {
  */
 export type Receipt = {
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -7559,7 +9224,18 @@ export type Receipt = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -7630,7 +9306,7 @@ export type RecordPlayed = {
   /**
    * Its cover, for `GET /v1/art/{artId}/{size}`. `null` when it has none.
    */
-  artId: string | null,
+  imageId: `image_${string}` | null,
   /**
    * The best copy across its tracks. `null` when none of its tracks has
    * a copy the library has read.
@@ -7639,58 +9315,43 @@ export type RecordPlayed = {
 };
 
 /**
- * A warning, one thing that has stopped the record advancing, or a note,
- * one thing that happened that no one can act on; and since when.
- */
-export type RecordProblem = { kind: RecordProblemKind,
-  /**
-   * When it began, as Unix milliseconds.
-   */
-  since: number,
-  /**
-   * How many listens, scrobbles or imports.
-   */
-  count: number,
-  /**
-   * What the newest said went wrong, as the server or the service put
-   * it. Display text only.
-   */
-  detail?: string,
-  /**
-   * Whether it lasts until `record.dismiss` sets it aside. The others
-   * end when what is wrong is put right.
-   */
-  dismissable: boolean,
-};
-
-/**
- * What a warning or a note is about.
- */
-export type RecordProblemKind = "listen_unsaved" | "listens_undelivered" | "scrobbles_unknown" | "scrobbles_withdrawn" | "scrobbles_refused" | "sign_in_needed" | "import_failed" | "unreadable";
-
-/**
- * Whether the listening record is advancing: each listen saved and taken
- * into history, each scrobble answered, each import done. Music can go on
- * playing while it does not, so this is said wherever the status is.
- */
-export type RecordStatus = {
-  /**
-   * The warnings: what is wrong now and can be put right, oldest first.
-   * Empty when the record advances.
-   */
-  problems: Array<RecordProblem>,
-  /**
-   * The notes: what the person should know and can do nothing about,
-   * oldest first. They do not stop the record.
-   */
-  notes: Array<RecordProblem>,
-};
-
-/**
  * What kind of record a release group is, as a release-type tag writes it
  * (MusicBrainz's primary type).
  */
 export type RecordType = "album" | "ep" | "single" | "broadcast" | "other";
+
+/**
+ * The result of `history.recording`: what Lean back says about the song that
+ * is playing and its record, one fact at a time ("History tab and Lean
+ * back" in docs/internals/desktop.md).
+ *
+ * It counts as a page does: the plays that count and are not excluded, of
+ * songs the library has bound them to. The song's are the plays of its
+ * recording, wherever it was heard; the record's are those heard from one
+ * of its versions. A song with no such plays has no facts, and a client
+ * shows its title and artist alone.
+ */
+export type RecordingHistory = {
+  /**
+   * The facts, in the order they are shown.
+   */
+  facts: Array<Fact>,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
+};
+
+/**
+ * The params of `history.recording`.
+ */
+export type RecordingHistoryParams = {
+  /**
+   * The track: the appearance that is playing, which names its song and
+   * its record.
+   */
+  trackId: `track_${string}`,
+};
 
 /**
  * Repeat. See "Queue and session" in docs/internals/playback.md.
@@ -7709,7 +9370,7 @@ export type Replaces = {
   /**
    * The ID of the row the client wants to keep where it is on screen,
    * such as the first one visible: an `artistId`, an album's `ref` ID
-   * or an `appearanceId`.
+   * or a `trackId`.
    */
   anchor?: string,
 };
@@ -7724,15 +9385,15 @@ export type ReplayGain = "off" | "track" | "album";
  * The params of `devices.resolve`. Either `choices` names conflicts or
  * `all` covers every one of the plan, each at the signature it holds.
  */
-export type ResolveSyncDeviceParams = {
+export type ResolveDeviceParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The device.
    */
-  deviceId: string,
+  deviceId: `device_${string}`,
   /**
    * The plan the conflicts are of. One that is no longer the plan is
    * refused as `plan_stale`.
@@ -7741,11 +9402,11 @@ export type ResolveSyncDeviceParams = {
   /**
    * The choices.
    */
-  choices?: Array<SyncDeviceResolution>,
+  choices?: Array<DeviceResolution>,
   /**
    * One choice for every conflict.
    */
-  all?: SyncDeviceChoice,
+  all?: DeviceChoice,
 };
 
 /**
@@ -7785,7 +9446,7 @@ export type Review = {
 export type ReviewCause = "contradiction" | "other_album" | "same_release" | "close_runner_up" | "artist_spelling" | "title_note" | "length_other_album" | "length_same_album" | "other";
 
 /**
- * The result of `identity.review`: every current binding marked for
+ * The result of `ops.identityReview`: every current binding marked for
  * review, grouped by cause.
  */
 export type ReviewList = {
@@ -7845,13 +9506,13 @@ export type RuntimeCounter = {
 
 /**
  * On-demand runtime, storage, audio pipeline, link, and outbox telemetry
- * (`inspect.runtime`).
+ * (`ops.runtime`).
  */
 export type RuntimeSnapshot = {
   /**
    * Server ID of the server that produced this snapshot.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * Display name of the server that produced this snapshot.
    */
@@ -7902,7 +9563,7 @@ export type SatelliteStatus = {
   /**
    * The satellite's server ID.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * Its name when it joined. Text from another machine: display only.
    */
@@ -7943,21 +9604,21 @@ export type SatelliteStatus = {
 };
 
 /**
- * The params of `scan.start`.
+ * The params of `library.scan`.
  */
 export type ScanStartParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The source to scan.
    */
-  sourceId: string,
+  sourceId: `source_${string}`,
 };
 
 /**
- * The result of `scan.start`: the receipt, whose status is `accepted`,
+ * The result of `library.scan`: the receipt, whose status is `accepted`,
  * and the job. Starting a scan of a source that is being scanned returns
  * the job that is running.
  */
@@ -7967,9 +9628,9 @@ export type ScanStarted = {
    */
   job: Job,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -7978,7 +9639,18 @@ export type ScanStarted = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -8049,7 +9721,7 @@ export type ScrobblingParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * On, for plays from now on, or off.
    */
@@ -8065,9 +9737,9 @@ export type ScrobblingSet = {
    */
   scrobblingSince?: number,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -8076,7 +9748,18 @@ export type ScrobblingSet = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -8161,7 +9844,7 @@ export type ServerInfo = {
   /**
    * The server's ID.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * The server's display name.
    */
@@ -8186,57 +9869,6 @@ export type ServerInfo = {
    * docs/internals/contract.md).
    */
   revision: number,
-};
-
-/**
- * The result of `server.logs`: bounded tail of structured log entries in
- * chronological order (oldest first, ending with the most recent match).
- */
-export type ServerLogs = {
-  /**
-   * Server ID of the server whose logs were read.
-   */
-  serverId: string,
-  /**
-   * Display name of the server whose logs were read.
-   */
-  name: string,
-  /**
-   * Matching log entries in chronological order (oldest to newest).
-   */
-  entries: Array<LogEntry>,
-  /**
-   * Whether entries were omitted because reading hit the entry limit, disk
-   * scan byte cap, response byte budget, skipped an oversized entry, or
-   * encountered unreadable log files or I/O errors.
-   */
-  truncated: boolean,
-};
-
-/**
- * The params of `server.logs`: bounded tail of structured server logs.
- */
-export type ServerLogsParams = {
-  /**
-   * Target satellite server ID when asking a hub for a linked satellite's
-   * logs. Omitting it (or naming this server) reads this server's logs.
-   */
-  serverId?: string,
-  /**
-   * Maximum entries to return (1..=[`MAX_LOG_LIMIT`], defaults to
-   * [`DEFAULT_LOG_LIMIT`]).
-   */
-  limit?: number,
-  /**
-   * Minimum severity level to include (`error`, `warn`, `info`, `debug`,
-   * `trace`).
-   */
-  minLevel?: LogLevel,
-  /**
-   * Only include entries whose timestamp is at or after this Unix
-   * millisecond instant.
-   */
-  sinceMs?: number,
 };
 
 /**
@@ -8300,9 +9932,9 @@ export type ServerSettingsSet = {
    */
   settings: ServerSettings,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -8311,7 +9943,18 @@ export type ServerSettingsSet = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -8326,7 +9969,7 @@ export type ServerStatus = {
   /**
    * The server's ID.
    */
-  serverId: string,
+  serverId: `server_${string}`,
   /**
    * The server's display name.
    */
@@ -8367,7 +10010,7 @@ export type ServerStatus = {
    * Whether the listening record is advancing, and what has stopped it
    * if not. Left out by a server that does not say.
    */
-  record?: RecordStatus,
+  record?: HealthReport,
   /**
    * On a satellite, its hub and whether it answers. Its `library` is
    * then the hub's. Left out on any other server.
@@ -8434,49 +10077,18 @@ export type ServersList = {
 export type SetBy = "default" | "file" | "environment" | "flag" | "call";
 
 /**
- * The params of `library.setSettings`: the settings to change, each left
- * out to keep it as it is. At least one is given.
- */
-export type SetLibrarySettingsParams = {
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-  /**
-   * Whether MusicBrainz may be asked about the library's discs, one album
-   * or folder at a time, when `corrections.lookup` asks.
-   */
-  lookups?: boolean,
-};
-
-/**
- * The params of `server.setSettings`: the settings to change, each left
- * out to keep it as it is. At least one is given.
- */
-export type SetServerSettingsParams = {
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-  /**
-   * When to keep the machine awake from now on.
-   */
-  awake?: Awake,
-};
-
-/**
  * The params of `devices.set`: what to change, each left out to keep it as
  * it is. At least one is given.
  */
-export type SetSyncDeviceParams = {
+export type SetDeviceParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The device.
    */
-  deviceId: string,
+  deviceId: `device_${string}`,
   /**
    * Its name.
    */
@@ -8492,7 +10104,7 @@ export type SetSyncDeviceParams = {
   /**
    * What it holds: the whole list, in order.
    */
-  rules?: Array<SyncDeviceRuleSpec>,
+  rules?: Array<SyncRuleSpec>,
   /**
    * Optimistic concurrency guard for `rules`: if given and `rules` is also
    * given, the server refuses with `conflict` (`details.currentRevision`)
@@ -8502,11 +10114,11 @@ export type SetSyncDeviceParams = {
   /**
    * Its format.
    */
-  format?: SyncDeviceFormat,
+  format?: DeviceFormat,
   /**
    * What a folder is for.
    */
-  folderPurpose?: SyncDevicePurpose,
+  folderPurpose?: DevicePurpose,
   /**
    * The longest side of an embedded picture, or `null` for none.
    */
@@ -8526,15 +10138,15 @@ export type SetSyncDeviceParams = {
   /**
    * What happens when what is wanted does not fit.
    */
-  whenFull?: SyncDeviceWhenFull,
+  whenFull?: DeviceWhenFull,
   /**
    * What happens when it is attached. Removable devices only.
    */
-  onConnect?: SyncDeviceOnConnect,
+  onConnect?: DeviceOnConnect,
   /**
    * What happens when the library changes. Always-present folders only.
    */
-  onLibraryChange?: SyncDeviceOnLibraryChange,
+  onLibraryChange?: DeviceOnLibraryChange,
   /**
    * Whether its plays are read.
    */
@@ -8546,7 +10158,7 @@ export type SetSyncDeviceParams = {
   /**
    * Which clock its play log is written in. Logging devices only.
    */
-  logClock?: SyncDeviceLogClock,
+  logClock?: DeviceLogClock,
   /**
    * After how many days away it is asked for, or `null` for never.
    */
@@ -8554,19 +10166,50 @@ export type SetSyncDeviceParams = {
 };
 
 /**
- * The params of `history.setZones`.
+ * The params of `library.setSettings`: the settings to change, each left
+ * out to keep it as it is. At least one is given.
  */
-export type SetZonesParams = {
+export type SetLibrarySettingsParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
+  /**
+   * Whether MusicBrainz may be asked about the library's discs, one album
+   * or folder at a time, when `curation.lookup` asks.
+   */
+  lookups?: boolean,
+};
+
+/**
+ * The params of `server.setSettings`: the settings to change, each left
+ * out to keep it as it is. At least one is given.
+ */
+export type SetServerSettingsParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * When to keep the machine awake from now on.
+   */
+  awake?: Awake,
+};
+
+/**
+ * The params of `history.setTimeZones`.
+ */
+export type SetTimeZonesParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
   /**
    * Every period, in place of what there was.
    */
-  periods: Array<ZonePeriod>,
+  periods: Array<TimeZonePeriod>,
   /**
-   * The revision of the periods these were decided on, as `history.zones`
+   * The revision of the periods these were decided on, as `history.timeZones`
    * gave it. If they have changed since, nothing is written and the call
    * is refused as a `conflict`, with `currentRevision` in its details.
    * Left out, the periods are replaced whatever they are.
@@ -8601,11 +10244,11 @@ export type SignInFinishParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The sign-in `lastfm.signInStart` began.
    */
-  signIn: string,
+  serviceAuthId: `serviceauth_${string}`,
 };
 
 /**
@@ -8617,9 +10260,9 @@ export type SignInFinished = {
    */
   account?: string,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -8628,7 +10271,18 @@ export type SignInFinished = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -8638,7 +10292,7 @@ export type SignInStarted = {
   /**
    * The sign-in, for `lastfm.signInFinish`.
    */
-  signIn: string,
+  serviceAuthId: `serviceauth_${string}`,
   /**
    * The address at Last.fm where the listener approves it. It carries
    * the API key and a one-hour token, as Last.fm's desktop flow has it.
@@ -8655,9 +10309,9 @@ export type SignedOut = {
    */
   wasSignedIn: boolean,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -8666,7 +10320,18 @@ export type SignedOut = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -8701,19 +10366,19 @@ export type SongFound = {
    * Its record's cover, for `GET /v1/art/{artId}/{size}`. `null` when it
    * has none, or the song is on no record.
    */
-  artId: string | null,
+  imageId: `image_${string}` | null,
   /**
    * The track appearance.
    */
-  appearanceId: string,
+  trackId: `track_${string}`,
   /**
    * The recording it is of.
    */
-  recordingId: string,
+  recordingId: `recording_${string}`,
   /**
    * The release it is on. `null` for a loose file.
    */
-  releaseId: string | null,
+  releaseId: `release_${string}` | null,
   /**
    * Its title.
    */
@@ -8777,15 +10442,15 @@ export type SongRow = {
   /**
    * The track appearance.
    */
-  appearanceId: string,
+  trackId: `track_${string}`,
   /**
    * The recording it is of.
    */
-  recordingId: string,
+  recordingId: `recording_${string}`,
   /**
    * The release it is on. `null` for a loose file.
    */
-  releaseId: string | null,
+  releaseId: `release_${string}` | null,
   /**
    * Its title.
    */
@@ -8866,7 +10531,7 @@ export type Source = {
   /**
    * The source's ID.
    */
-  sourceId: string,
+  sourceId: `source_${string}`,
   /**
    * Its name, which is the name of its root.
    */
@@ -8892,9 +10557,9 @@ export type SourceAdded = {
    */
   source: Source,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -8903,7 +10568,30 @@ export type SourceAdded = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * The result of `sources.items`: the tracks of the files there, in the
+ * order they are played: album by album, each in disc and track order. A
+ * file the library has not bound to a track yet is left out.
+ */
+export type SourceItems = {
+  /**
+   * The tracks.
+   */
+  tracks: Array<TrackSummary>,
 };
 
 /**
@@ -8912,25 +10600,13 @@ export type SourceAdded = {
 export type SourceKind = "folder";
 
 /**
- * The result of `sources.tracks`: the tracks of the files there, in the
- * order they are played: album by album, each in disc and track order. A
- * file the library has not bound to a track yet is left out.
- */
-export type SourceTracks = {
-  /**
-   * The tracks.
-   */
-  tracks: Array<TrackSummary>,
-};
-
-/**
  * The params of `sources.add`.
  */
 export type SourcesAddParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The root's name: 1 to 100 characters, with no `/`.
    */
@@ -8943,6 +10619,17 @@ export type SourcesAddParams = {
 };
 
 /**
+ * The params of `sources.items`.
+ */
+export type SourcesItemsParams = {
+  /**
+   * An absolute path on the server: a folder in one of its roots, or a
+   * file.
+   */
+  path: string,
+};
+
+/**
  * The result of `sources.list`.
  */
 export type SourcesList = {
@@ -8950,17 +10637,6 @@ export type SourcesList = {
    * Every folder source, in the order they were added.
    */
   sources: Array<Source>,
-};
-
-/**
- * The params of `sources.tracks`.
- */
-export type SourcesTracksParams = {
-  /**
-   * An absolute path on the server: a folder in one of its roots, or a
-   * file.
-   */
-  path: string,
 };
 
 /**
@@ -9033,7 +10709,7 @@ export type SpotifyStream = {
   /**
    * The hardware the sound came out of, when the row says.
    */
-  deviceKind?: DeviceKind,
+  hardwareKind?: HardwareKind,
   /**
    * How that device played it, when the row says.
    */
@@ -9042,7 +10718,7 @@ export type SpotifyStream = {
 
 /**
  * Bounded disk-room and data-directory storage breakdown on
- * `inspect.runtime`. Only inspects the server's own data directory paths,
+ * `ops.runtime`. Only inspects the server's own data directory paths,
  * never music roots.
  */
 export type StorageStatus = {
@@ -9115,7 +10791,7 @@ export type Subscriptions = {
   /**
    * The player ID from the request, if supplied.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * Topics held for the requested player, or local topics when the request omitted the player.
    */
@@ -9128,75 +10804,13 @@ export type Subscriptions = {
 };
 
 /**
- * One device, as the list has it.
- */
-export type SyncDevice = {
-  /**
-   * The device.
-   */
-  deviceId: string,
-  /**
-   * What sort it is.
-   */
-  kind: SyncDeviceKind,
-  /**
-   * The software it is synced through.
-   */
-  family: SyncDeviceFamily,
-  /**
-   * Its name.
-   */
-  name: string,
-  /**
-   * Its picture.
-   */
-  icon: SyncDeviceIcon,
-  /**
-   * Whether it is Ritornel's yet.
-   */
-  setup: SyncDeviceSetup,
-  /**
-   * Whether it is here.
-   */
-  connection: SyncDeviceConnection,
-  /**
-   * What Ritornel is doing with it.
-   */
-  activity: SyncDeviceActivity,
-  /**
-   * Whether it asks for anything.
-   */
-  attention: SyncDeviceAttention,
-  /**
-   * What a sync would copy to it, where a plan says.
-   */
-  toCopyBytes?: number,
-  /**
-   * What a sync would do, where a plan says.
-   */
-  counts?: SyncDeviceCounts,
-  /**
-   * Its last run.
-   */
-  lastSync?: SyncDeviceLastSync,
-  /**
-   * When its plays must be read by to be sent.
-   */
-  connectByMs?: number,
-  /**
-   * Moves with anything said of the device, a run's progress included.
-   */
-  deviceRevision: number,
-};
-
-/**
  * How an action failed.
  */
-export type SyncDeviceActionError = {
+export type SyncActionError = {
   /**
    * Why.
    */
-  code: SyncDeviceActionErrorCode,
+  code: SyncActionErrorCode,
   /**
    * What the server said. It names no path on a server, unless the
    * session holds `folders:manage`.
@@ -9207,27 +10821,27 @@ export type SyncDeviceActionError = {
 /**
  * Why an action failed or was skipped during a run.
  */
-export type SyncDeviceActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "read_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorised" | "no_track" | "epoch_ended";
+export type SyncActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "read_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorised" | "no_track" | "epoch_ended";
 
 /**
  * What an action does.
  */
-export type SyncDeviceActionKind = "add" | "replace" | "retag" | "remove" | "conflict" | "blocked";
+export type SyncActionKind = "add" | "replace" | "retag" | "remove" | "conflict" | "blocked";
 
 /**
  * Why an action is there.
  */
-export type SyncDeviceActionReason = "rule" | "tags" | "cover" | "audio" | "format" | "not_wanted" | "changed_on_device" | "master_gone" | "path_taken" | "no_master" | "no_format" | "master_unavailable";
+export type SyncActionReason = "rule" | "tags" | "cover" | "audio" | "format" | "not_wanted" | "changed_on_device" | "master_gone" | "path_taken" | "no_master" | "no_format" | "master_unavailable";
 
 /**
  * Where an action is.
  */
-export type SyncDeviceActionState = "waiting" | "preparing" | "copying" | "verifying" | "done" | "in_doubt" | "failed" | "skipped";
+export type SyncActionState = "waiting" | "preparing" | "copying" | "verifying" | "done" | "in_doubt" | "failed" | "skipped";
 
 /**
  * The result of `devices.actions`.
  */
-export type SyncDeviceActions = {
+export type SyncActions = {
   /**
    * How many rows there are.
    */
@@ -9239,18 +10853,18 @@ export type SyncDeviceActions = {
   /**
    * The rows, in order.
    */
-  rows: Array<SyncDeviceRow>,
+  rows: Array<DeviceRow>,
 };
 
 /**
  * The params of `devices.actions`. Exactly one of `planRevision` and
  * `runId` is given.
  */
-export type SyncDeviceActionsParams = {
+export type SyncActionsParams = {
   /**
    * The device.
    */
-  deviceId: string,
+  deviceId: `device_${string}`,
   /**
    * The plan whose actions are read. One that is no longer the plan is
    * refused as `plan_stale`.
@@ -9260,15 +10874,15 @@ export type SyncDeviceActionsParams = {
    * The run whose actions are read. One whose rows a later run has
    * replaced is `not_found` with the reason `actions_expired`.
    */
-  runId?: string,
+  syncRunId?: `syncrun_${string}`,
   /**
    * Only actions of this kind.
    */
-  kind?: SyncDeviceActionKind,
+  kind?: SyncActionKind,
   /**
    * Only actions in this state.
    */
-  state?: SyncDeviceActionState,
+  state?: SyncActionState,
   /**
    * Leave out actions whose state is `done`. Combines with `state` by
    * intersection (`state: "done"` with `excludeDone: true` yields no rows).
@@ -9282,11 +10896,11 @@ export type SyncDeviceActionsParams = {
   /**
    * Only actions for this rule.
    */
-  ruleId?: string,
+  syncRuleId?: `syncrule_${string}`,
   /**
    * What they are grouped by. Left out, each row is a track.
    */
-  groupBy?: SyncDeviceGroupBy,
+  groupBy?: DeviceGroupBy,
   /**
    * The group whose rows are read. Left out, the outermost are.
    */
@@ -9302,991 +10916,9 @@ export type SyncDeviceActionsParams = {
 };
 
 /**
- * What Ritornel is doing with a device.
- */
-export type SyncDeviceActivity = "idle" | "reading" | "syncing" | "ejecting";
-
-/**
- * How many albums and tracks, and their bytes.
- */
-export type SyncDeviceAmount = {
-  /**
-   * Albums.
-   */
-  albums: number,
-  /**
-   * Tracks.
-   */
-  tracks: number,
-  /**
-   * Bytes, in the device's format.
-   */
-  bytes: number,
-};
-
-/**
- * What a device asks for.
- */
-export type SyncDeviceAttention = {
-  /**
-   * How much it matters (the worst `level` across `reasons`, or `none`).
-   */
-  level: SyncDeviceAttentionLevel,
-  /**
-   * Why.
-   */
-  reasons: Array<SyncDeviceAttentionReason>,
-};
-
-/**
- * Why a device asks for attention, or why a plan is not ready yet.
- */
-export type SyncDeviceAttentionCode = "does_not_fit" | "conflict" | "many_changes" | "paths_blocked" | "record_behind" | "storage_changed" | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "unsupported_driver" | "replay_gain_unread" | "log_too_long" | "sync_failed" | "sync_failed_in_part" | "sync_cut_off" | "read_failed" | "bad_rule" | "logging_off";
-
-/**
- * Whether a device asks for anything.
- */
-export type SyncDeviceAttentionLevel = "none" | "needs_you" | "failed";
-
-/**
- * One reason a device asks for attention (or explains why it is waiting).
- */
-export type SyncDeviceAttentionReason = {
-  /**
-   * Why.
-   */
-  reason: SyncDeviceAttentionCode,
-  /**
-   * How much this reason matters on its own (`none` for informational wait
-   * states such as `replay_gain_unread`).
-   */
-  level: SyncDeviceAttentionLevel,
-  /**
-   * When it began, where that is known.
-   */
-  sinceMs?: number,
-};
-
-/**
- * Whether what is said was measured now.
- */
-export type SyncDeviceBasis = "live" | "last_seen";
-
-/**
- * What a plan does for one rule.
- */
-export type SyncDeviceByRule = {
-  /**
-   * The rule.
-   */
-  ruleId: string,
-  /**
-   * What of it is copied.
-   */
-  copy: SyncDeviceAmount,
-  /**
-   * What of it does not fit.
-   */
-  cut: SyncDeviceAmount,
-};
-
-/**
- * What a device can do.
- */
-export type SyncDeviceCapabilities = {
-  /**
-   * Whether it has plays to read.
-   */
-  plays: boolean,
-  /**
-   * Whether the plays read from it can be scrobbled.
-   */
-  scrobble: boolean,
-  /**
-   * Whether it accepts embedded ID3v1 tags alongside ID3v2 on MP3 transfers.
-   */
-  id3v1: boolean,
-  /**
-   * Whether album art is embedded inside each audio file rather than stored
-   * out of band beside the tracks.
-   */
-  embeddedCover: boolean,
-  /**
-   * Whether its storage can be taken away.
-   */
-  removable: boolean,
-  /**
-   * Whether it can be ejected.
-   */
-  eject: boolean,
-  /**
-   * The sizes of picture it offers, by longest side in pixels.
-   */
-  coverSizes: Array<number>,
-};
-
-/**
- * What of a device changed.
- */
-export type SyncDeviceChange = "state" | "settings" | "plan" | "actions" | "music" | "plays";
-
-/**
- * What is done about a conflict.
- */
-export type SyncDeviceChoice = "keep_library" | "keep_device" | "skip";
-
-/**
- * A device's clock and its host's, read at the same moment.
- *
- * `hostMs` is Unix milliseconds (UTC). `deviceMs` is the raw reading as the
- * device showed it, its face value encoded as though it were Unix
- * milliseconds; the hub interprets it using the device's stored `logClock`
- * (and the listener's or host's time zone when `"local"`). Clients should read
- * `skewMs` rather than subtracting `deviceMs - hostMs`, because under
- * `"local"` the raw difference includes the time zone offset.
- */
-export type SyncDeviceClock = {
-  /**
-   * The device's raw reading, its face value encoded as though UTC
-   * milliseconds.
-   */
-  deviceMs: number,
-  /**
-   * Its host's clock in Unix milliseconds (UTC).
-   */
-  hostMs: number,
-  /**
-   * Signed skew (`interpreted_device_ms - host_ms`): positive when the
-   * device's clock is ahead of the host's, negative when behind. Omitted
-   * when `logClock` is `"local"` and no time zone is known to interpret it.
-   */
-  skewMs?: number,
-};
-
-/**
- * The params of `devices.eject` and `devices.forget`.
- */
-export type SyncDeviceCommandParams = {
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-  /**
-   * The device.
-   */
-  deviceId: string,
-};
-
-/**
- * A conflict, and the choice made.
- */
-export type SyncDeviceConflict = {
-  /**
-   * The library's, where it has one.
-   */
-  library?: SyncDeviceConflictSide,
-  /**
-   * The device's.
-   */
-  device: SyncDeviceConflictSide,
-  /**
-   * What the device's file is told by: a choice names it, and destroys
-   * that file and no other.
-   */
-  signature: string,
-  /**
-   * The choice made.
-   */
-  choice?: SyncDeviceChoice,
-};
-
-/**
- * One side of a conflict.
- */
-export type SyncDeviceConflictSide = {
-  /**
-   * Its size.
-   */
-  bytes: number,
-  /**
-   * Its format, where known.
-   */
-  format?: Format,
-  /**
-   * When it was last changed, where known.
-   */
-  atMs?: number,
-};
-
-/**
- * Whether a device is here, and how.
- */
-export type SyncDeviceConnection = {
-  /**
-   * Whether it is attached to a server that can be reached.
-   */
-  attached: boolean,
-  /**
-   * The server it is on, or was last.
-   */
-  hostServerId?: string,
-  /**
-   * Since when it has been attached, or away.
-   */
-  sinceMs?: number,
-  /**
-   * When it was ejected, where that is how it went away. Left out while
-   * attached, and when it disconnected without being ejected. Persists
-   * across hub restarts until the device is attached again; `sinceMs` may
-   * be absent or later after a restart.
-   */
-  ejectedAtMs?: number,
-  /**
-   * How it is connected, where known.
-   */
-  mode?: SyncDeviceMode,
-  /**
-   * How fast its connection is, where known.
-   */
-  speed?: SyncDeviceSpeed,
-  /**
-   * What keeps it from being reached.
-   */
-  problem?: SyncDeviceProblem,
-};
-
-/**
- * How many tracks, and their bytes.
- */
-export type SyncDeviceCount = {
-  /**
-   * Tracks.
-   */
-  tracks: number,
-  /**
-   * Bytes.
-   */
-  bytes: number,
-};
-
-/**
- * What a plan does.
- */
-export type SyncDeviceCounts = {
-  /**
-   * What it adds.
-   */
-  add: SyncDeviceCount,
-  /**
-   * What it replaces.
-   */
-  replace: SyncDeviceReplaceCounts,
-  /**
-   * What it retags in place without copying audio.
-   */
-  retag: SyncDeviceCount,
-  /**
-   * What it removes.
-   */
-  remove: SyncDeviceCount,
-  /**
-   * What waits for a choice.
-   */
-  conflict: SyncDeviceCount,
-  /**
-   * What cannot be done.
-   */
-  blocked: SyncDeviceCount,
-};
-
-/**
- * What became of sending a play read from a device.
- */
-export type SyncDeviceDelivery = { "state": "pending" } | { "state": "sending" } | { "state": "accepted" } | { "state": "ignored" } | { "state": "refused" } | { "state": "unknown" } | { "state": "withdrawn" } | { "state": "not_sent",
-  /**
-   * Why.
-   */
-  why: SyncDeviceNotSent,
-};
-
-/**
- * How many plays came to one delivery.
- */
-export type SyncDeviceDeliveryCount = {
-  /**
-   * What became of them.
-   */
-  delivery: SyncDeviceDelivery,
-  /**
-   * How many.
-   */
-  count: number,
-};
-
-/**
- * The result of `devices.get`: a device whole.
- */
-export type SyncDeviceDetail = {
-  /**
-   * What is known of it.
-   */
-  facts: SyncDeviceFacts,
-  /**
-   * What it can do.
-   */
-  capabilities: SyncDeviceCapabilities,
-  /**
-   * What it said of itself.
-   */
-  probe?: SyncDeviceProbe,
-  /**
-   * How much room it has.
-   */
-  room?: SyncDeviceRoom,
-  /**
-   * Its settings.
-   */
-  settings: SyncDeviceSettings,
-  /**
-   * What it holds, in order.
-   */
-  rules: Array<SyncDeviceRule>,
-  /**
-   * Moves whenever `rules` changes; pass as `expectedRulesRevision` on
-   * `devices.set` when editing the rule list.
-   */
-  rulesRevision: number,
-  /**
-   * What starting `devices.sync` allows and requires right now.
-   */
-  start: SyncDeviceStart,
-  /**
-   * What the next sync would do.
-   */
-  plan?: SyncDevicePlan,
-  /**
-   * The run under way, or the last.
-   */
-  run?: SyncDeviceRun,
-  /**
-   * The plays read from it.
-   */
-  plays?: SyncDevicePlayCounts,
-  /**
-   * The device.
-   */
-  deviceId: string,
-  /**
-   * What sort it is.
-   */
-  kind: SyncDeviceKind,
-  /**
-   * The software it is synced through.
-   */
-  family: SyncDeviceFamily,
-  /**
-   * Its name.
-   */
-  name: string,
-  /**
-   * Its picture.
-   */
-  icon: SyncDeviceIcon,
-  /**
-   * Whether it is Ritornel's yet.
-   */
-  setup: SyncDeviceSetup,
-  /**
-   * Whether it is here.
-   */
-  connection: SyncDeviceConnection,
-  /**
-   * What Ritornel is doing with it.
-   */
-  activity: SyncDeviceActivity,
-  /**
-   * Whether it asks for anything.
-   */
-  attention: SyncDeviceAttention,
-  /**
-   * What a sync would copy to it, where a plan says.
-   */
-  toCopyBytes?: number,
-  /**
-   * What a sync would do, where a plan says.
-   */
-  counts?: SyncDeviceCounts,
-  /**
-   * Its last run.
-   */
-  lastSync?: SyncDeviceLastSync,
-  /**
-   * When its plays must be read by to be sent.
-   */
-  connectByMs?: number,
-  /**
-   * Moves with anything said of the device, a run's progress included.
-   */
-  deviceRevision: number,
-};
-
-/**
- * The result of `devices.eject` and `devices.forget`: the receipt. Once
- * `devices.eject` answers, the device is safe to unplug.
- */
-export type SyncDeviceDone = {
-  /**
-   * The command's ID: the idempotency key it was sent with.
-   */
-  commandId: string,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  revision?: number,
-};
-
-/**
- * The encoder a format is made with.
- */
-export type SyncDeviceEncoder = {
-  /**
-   * Its program.
-   */
-  family: string,
-  /**
-   * Its build.
-   */
-  version: string,
-};
-
-/**
- * What is known of a device.
- */
-export type SyncDeviceFacts = {
-  /**
-   * Its model.
-   */
-  model?: string,
-  /**
-   * Its firmware.
-   */
-  firmware?: string,
-  /**
-   * Its filesystem.
-   */
-  filesystem?: string,
-  /**
-   * Its size.
-   */
-  capacityBytes?: number,
-  /**
-   * How many tracks of Ritornel's are on it.
-   */
-  tracks: number,
-  /**
-   * How many albums those are of.
-   */
-  albums: number,
-  /**
-   * Where a folder is on its own server: said by that server alone, to a
-   * session that holds `folders:manage`.
-   */
-  path?: string,
-  /**
-   * The folder Ritornel writes in, under the storage root.
-   */
-  musicRoot: string,
-};
-
-/**
- * The kind of software a device is synced through.
- */
-export type SyncDeviceFamily = "folder" | "rockbox" | "zune";
-
-/**
- * The figures of a plan.
- */
-export type SyncDeviceFigures = {
-  /**
-   * What is copied.
-   */
-  toCopyBytes: number,
-  /**
-   * What is free after it.
-   */
-  freeAfterBytes: number,
-  /**
-   * How long it takes.
-   */
-  estimatedMs: number,
-  /**
-   * Whether every size is known.
-   */
-  exact: boolean,
-  /**
-   * What share of the bytes is estimated, from 0 to 1.
-   */
-  estimatedShare: number,
-};
-
-/**
- * What is done with a lossless master. Lossy masters are always sent as they
- * are and never encoded again.
- */
-export type SyncDeviceFormat = { "kind": "lossless",
-  /**
-   * What is done with a lossless master above 16 bits or 44.1 kHz.
-   */
-  hiRes: SyncDeviceHiRes, } | { "kind": "encode",
-  /**
-   * The encoder's settings.
-   */
-  target: SyncDeviceLossyTarget,
-};
-
-/**
- * One format on offer, and what the device's rules come to in it.
- */
-export type SyncDeviceFormatOffer = {
-  /**
-   * The format.
-   */
-  format: SyncDeviceFormat,
-  /**
-   * The encoder it needs, where it needs one.
-   */
-  encoder?: SyncDeviceEncoder,
-  /**
-   * What the rules come to in it.
-   */
-  estimatedBytes: number,
-  /**
-   * Whether they fit.
-   */
-  fits: boolean,
-  /**
-   * How far they are from fitting, when they do not.
-   */
-  overBytes?: number,
-  /**
-   * How long a sync in it takes.
-   */
-  estimatedMs: number,
-};
-
-/**
- * The result of `devices.formats`.
- */
-export type SyncDeviceFormats = {
-  /**
-   * Each format the hub can make and the device plays.
-   */
-  formats: Array<SyncDeviceFormatOffer>,
-};
-
-/**
- * What the rows of `devices.actions` and `devices.music` are grouped by.
- */
-export type SyncDeviceGroupBy = "album" | "artist" | "track" | "rule";
-
-/**
- * One group of `devices.actions`.
- */
-export type SyncDeviceGroupRow = {
-  /**
-   * The group: the same for as long as its plan or run is.
-   */
-  groupId: string,
-  /**
-   * The group it is in.
-   */
-  parentId?: string,
-  /**
-   * What its actions do, where they all do the same.
-   */
-  kind?: SyncDeviceActionKind,
-  /**
-   * Why, where they are all there for the same reason.
-   */
-  reason?: SyncDeviceActionReason,
-  /**
-   * The title.
-   */
-  title: string | null,
-  /**
-   * The artist.
-   */
-  artist: string | null,
-  /**
-   * The cover for album groups, or the artist's portrait (falling back to a
-   * track's cover) for artist groups.
-   */
-  artId?: string,
-  /**
-   * How many tracks are in it.
-   */
-  tracks: number,
-  /**
-   * How many the album has, for a group that is one.
-   */
-  albumTracks?: number,
-  /**
-   * Its bytes.
-   */
-  bytes: number,
-  /**
-   * How many of its bytes are written.
-   */
-  bytesDone: number,
-  /**
-   * Where it is.
-   */
-  state: SyncDeviceActionState,
-};
-
-/**
- * What is done with a lossless master above 16 bits or 44.1 kHz.
- */
-export type SyncDeviceHiRes = "as_is" | "cd";
-
-/**
- * How a file is made.
- */
-export type SyncDeviceHow = "as_is" | "encode" | "resample";
-
-/**
- * A device's picture. A key is a short lowercase word path, such as
- * `player.ipod_video.black`. A client draws the default for one it does
- * not know.
- */
-export type SyncDeviceIcon = {
-  /**
-   * The one chosen, or `null` for the default.
-   */
-  key: string | null,
-  /**
-   * The family's for this model.
-   */
-  default: string,
-};
-
-/**
- * What sort of thing the library is synced to.
- */
-export type SyncDeviceKind = "player" | "folder";
-
-/**
- * The last run of a device.
- */
-export type SyncDeviceLastSync = {
-  /**
-   * When it ended, in Unix milliseconds.
-   */
-  atMs: number,
-  /**
-   * How.
-   */
-  outcome: SyncDeviceOutcome,
-  /**
-   * How many actions are done.
-   */
-  actionsDone: number,
-  /**
-   * How many actions there are (`actionsDone + actionsFailed` may be less
-   * when actions were skipped or left in doubt).
-   */
-  actionsTotal: number,
-  /**
-   * How many actions failed.
-   */
-  actionsFailed: number,
-  /**
-   * How many bytes were written.
-   */
-  bytesDone: number,
-  /**
-   * How many bytes there were to write.
-   */
-  bytesTotal: number,
-};
-
-/**
- * Which clock a device writes its play log in.
- */
-export type SyncDeviceLogClock = "local" | "utc";
-
-/**
- * Whether a device logs what it plays.
- */
-export type SyncDeviceLogging = "on" | "off" | "unknown";
-
-/**
- * Lossy output codec and its encoder options for a synced device.
- */
-export type SyncDeviceLossyTarget = { "codec": "mp3",
-  /**
-   * Quality preset or constant bitrate.
-   */
-  mode: Mp3, } | { "codec": "opus",
-  /**
-   * Target bitrate in kbps.
-   */
-  bitrateKbps: number,
-  /**
-   * Encoder effort from 0 to 10.
-   */
-  complexity: number,
-  /**
-   * Bitrate control mode.
-   */
-  vbr: Vbr,
-};
-
-/**
- * How a device is connected, where that changes what it is good for.
- */
-export type SyncDeviceMode = "rockbox_usb" | "disk_mode" | "mtpz";
-
-/**
- * The result of `devices.music`.
- */
-export type SyncDeviceMusic = {
-  /**
-   * The device's revision when this page was read. A mismatch with another
-   * page or `devices.get` means state moved; re-read on the next `music`
-   * event rather than retrying in a loop until equal.
-   */
-  deviceRevision: number,
-  /**
-   * How many rows there are.
-   */
-  total: number,
-  /**
-   * The index of the first row in `rows`.
-   */
-  offset: number,
-  /**
-   * The rows, in order.
-   */
-  rows: Array<SyncDeviceMusicRow>,
-};
-
-/**
- * One group of `devices.music`.
- */
-export type SyncDeviceMusicGroupRow = {
-  /**
-   * The group: the same for as long as what it names is.
-   */
-  groupId: string,
-  /**
-   * The group it is in.
-   */
-  parentId?: string,
-  /**
-   * The title.
-   */
-  title: string | null,
-  /**
-   * The artist.
-   */
-  artist: string | null,
-  /**
-   * The cover for album groups, or the artist's portrait (falling back to a
-   * track's cover) for artist groups.
-   */
-  artId?: string,
-  /**
-   * How many tracks on the device are in it.
-   */
-  tracks: number,
-  /**
-   * How many the album has, for a group that is one.
-   */
-  albumTracks?: number,
-  /**
-   * Its bytes on the device.
-   */
-  bytes: number,
-  /**
-   * What is still to be done to this group, pending adds for tracks of the
-   * same group included, where anything is pending.
-   */
-  pending?: SyncDevicePendingChange,
-};
-
-/**
- * The params of `devices.music`.
- */
-export type SyncDeviceMusicParams = {
-  /**
-   * The device.
-   */
-  deviceId: string,
-  /**
-   * What the rows are grouped by. Left out, each row is a track. With
-   * `rule`, each track is placed in the first current rule that claims
-   * it, or in a group of its own when no current rule does.
-   */
-  groupBy?: SyncDeviceGroupBy,
-  /**
-   * The group whose track rows are read. Left out, the outermost rows are.
-   * Expanding a group always returns its tracks.
-   */
-  parentId?: string,
-  /**
-   * The index of the first row.
-   */
-  offset: number,
-  /**
-   * How many rows, at most 500.
-   */
-  limit: number,
-};
-
-/**
- * One row of `devices.music`.
- */
-export type SyncDeviceMusicRow = { "row": "group" } & SyncDeviceMusicGroupRow | { "row": "track" } & SyncDeviceMusicTrackRow;
-
-/**
- * One track of `devices.music`: a track Ritornel wrote that is on the device.
- *
- * There is at most one row per canonical appearance (`appearanceId`). If two
- * files are of one appearance, their bytes are summed and the newest
- * `writtenAtMs` is reported.
- */
-export type SyncDeviceMusicTrackRow = {
-  /**
-   * The canonical appearance (unique across rows of a device).
-   */
-  appearanceId: string,
-  /**
-   * The group it is in.
-   */
-  parentId?: string,
-  /**
-   * The title.
-   */
-  title: string | null,
-  /**
-   * The artist.
-   */
-  artist: string | null,
-  /**
-   * The album.
-   */
-  album?: string,
-  /**
-   * The cover.
-   */
-  artId?: string,
-  /**
-   * The disc number.
-   */
-  discNumber?: number,
-  /**
-   * The track number.
-   */
-  trackNumber?: number,
-  /**
-   * Its bytes on the device.
-   */
-  bytes: number,
-  /**
-   * When it was last written to the device.
-   */
-  writtenAtMs: number,
-  /**
-   * What is still to be done to this track, where anything is pending.
-   */
-  pending?: SyncDevicePendingChange,
-};
-
-/**
- * Why a play read from a device is not sent.
- */
-export type SyncDeviceNotSent = "too_old" | "undated" | "clock_wrong" | "scrobbling_off" | "unmatched";
-
-/**
- * What happens when a removable device is attached.
- */
-export type SyncDeviceOnConnect = "nothing" | "ask" | "sync";
-
-/**
- * What happens to an always-present folder when the library changes.
- */
-export type SyncDeviceOnLibraryChange = "nothing" | "sync";
-
-/**
- * How a run ended.
- */
-export type SyncDeviceOutcome = "complete" | "cut_off" | "failed_in_part" | "failed" | "stopped" | "not_started";
-
-/**
- * The params of `devices.unmanaged` and `devices.plays`.
- */
-export type SyncDevicePageParams = {
-  /**
-   * The device.
-   */
-  deviceId: string,
-  /**
-   * The index of the first row.
-   */
-  offset: number,
-  /**
-   * How many rows, at most 500.
-   */
-  limit: number,
-};
-
-/**
- * The params of a call about one device.
- */
-export type SyncDeviceParams = {
-  /**
-   * The device.
-   */
-  deviceId: string,
-};
-
-/**
- * What is still to be done to a row of `devices.music` by the run under way,
- * or by the current plan when no run is under way (never an ended run).
- *
- * Counts actions of kind `add`, `replace`, `retag` or `remove`; during a run
- * under way, counts only those still in `waiting`, `preparing`, `copying` or
- * `verifying`. Conflicts, blocked actions, cut tracks, and run actions that
- * are `done`, `failed`, `in_doubt` or `skipped` are excluded. On a group row,
- * pending `add` actions for tracks belonging to the same group that are not
- * yet on the device are included, so `tracks` may count tracks not yet in the
- * group's `tracks` total.
- */
-export type SyncDevicePendingChange = {
-  /**
-   * What it does, where every pending action in the row does the same.
-   */
-  kind?: SyncDeviceActionKind,
-  /**
-   * Why, where every pending action in the row is for the same reason.
-   */
-  reason?: SyncDeviceActionReason,
-  /**
-   * How many tracks have a pending action.
-   */
-  tracks: number,
-};
-
-/**
  * What the next sync would do.
  */
-export type SyncDevicePlan = {
+export type SyncPlan = {
   /**
    * Moves only when what the plan is worked out from does: the library,
    * the settings, the inventory.
@@ -10295,20 +10927,20 @@ export type SyncDevicePlan = {
   /**
    * Whether it is from an inventory taken now.
    */
-  basis: SyncDeviceBasis,
+  basis: DeviceBasis,
   /**
    * Its figures.
    */
-  figures: SyncDeviceFigures,
+  figures: DeviceFigures,
   /**
    * Its figures with replaces for tags or a picture alone left out.
    */
-  figuresSkippingRetags: SyncDeviceFigures,
+  figuresSkippingRetags: DeviceFigures,
   /**
    * What all rules want together before any space cut and after `exclude`
    * rules, each album and track counted once.
    */
-  wanted: SyncDeviceAmount,
+  wanted: DeviceAmount,
   /**
    * Whether all of it fits.
    */
@@ -10316,11 +10948,11 @@ export type SyncDevicePlan = {
   /**
    * What does not.
    */
-  cut: SyncDeviceAmount,
+  cut: DeviceAmount,
   /**
    * What it does.
    */
-  counts: SyncDeviceCounts,
+  counts: DeviceCounts,
   /**
    * How many tracks have yet to be encoded.
    */
@@ -10332,234 +10964,25 @@ export type SyncDevicePlan = {
   /**
    * What it does for each rule.
    */
-  byRule: Array<SyncDeviceByRule>,
+  byRule: Array<DeviceByRule>,
 };
-
-/**
- * A play read from a device.
- */
-export type SyncDevicePlay = {
-  /**
-   * The track, where it matched one.
-   */
-  appearanceId?: string,
-  /**
-   * The track's title.
-   */
-  title?: string,
-  /**
-   * The track's artist.
-   */
-  artist?: string,
-  /**
-   * The path the device logged, where it matched no track.
-   */
-  path?: string,
-  /**
-   * The cover.
-   */
-  artId?: string,
-  /**
-   * When it began, worked out from its end, where that can be trusted.
-   */
-  atMs?: number,
-  /**
-   * Earliest instant the play could have happened, where it is undated.
-   */
-  notBeforeMs?: number,
-  /**
-   * Latest instant the play could have happened, where it is undated.
-   */
-  notAfterMs?: number,
-  /**
-   * What became of sending it.
-   */
-  delivery: SyncDeviceDelivery,
-};
-
-/**
- * The plays read from a device, counted.
- */
-export type SyncDevicePlayCounts = {
-  /**
-   * When they were last read.
-   */
-  lastReadMs?: number,
-  /**
-   * How many there are.
-   */
-  count: number,
-  /**
-   * How many came to each delivery.
-   */
-  deliveries: Array<SyncDeviceDeliveryCount>,
-};
-
-/**
- * The result of `devices.plays`.
- */
-export type SyncDevicePlays = {
-  /**
-   * How many plays there are.
-   */
-  total: number,
-  /**
-   * The index of the first in `plays`.
-   */
-  offset: number,
-  /**
-   * The plays, newest first.
-   */
-  plays: Array<SyncDevicePlay>,
-};
-
-/**
- * What a device said of itself.
- */
-export type SyncDeviceProbe = {
-  /**
-   * When it was read.
-   */
-  readAtMs: number,
-  /**
-   * Whether it logs what it plays.
-   */
-  logging: SyncDeviceLogging,
-  /**
-   * Its clock, where it shows one.
-   */
-  clock?: SyncDeviceClock,
-  /**
-   * Anything else to know.
-   */
-  notes: Array<SyncDeviceProbeNote>,
-};
-
-/**
- * An informational note a device or its hub reported during a probe.
- */
-export type SyncDeviceProbeNote = "database_manual" | "sidecars_present";
-
-/**
- * What keeps a device that is there from being reached.
- */
-export type SyncDeviceProblem = {
-  /**
-   * Why.
-   */
-  reason: SyncDeviceProblemReason,
-};
-
-/**
- * Why a device that is there cannot be reached.
- */
-export type SyncDeviceProblemReason = "root_unbound" | "unsupported_driver";
-
-/**
- * What a folder is for, which sets what it starts with.
- */
-export type SyncDevicePurpose = "car_stereo" | "phone" | "other_player" | "plain_copy";
-
-/**
- * What a plan replaces, by why.
- */
-export type SyncDeviceReplaceCounts = {
-  /**
-   * The tags changed.
-   */
-  tags: SyncDeviceCount,
-  /**
-   * The picture changed.
-   */
-  cover: SyncDeviceCount,
-  /**
-   * The audio changed.
-   */
-  audio: SyncDeviceCount,
-  /**
-   * The format changed.
-   */
-  format: SyncDeviceCount,
-};
-
-/**
- * A choice on one conflict.
- */
-export type SyncDeviceResolution = {
-  /**
-   * The conflict.
-   */
-  actionId: string,
-  /**
-   * The device's file as it was shown.
-   */
-  signature: string,
-  /**
-   * The choice.
-   */
-  choice: SyncDeviceChoice,
-};
-
-/**
- * What a rule does.
- */
-export type SyncDeviceRole = "in_order" | "always" | "exclude";
-
-/**
- * How much room a device has.
- */
-export type SyncDeviceRoom = {
-  /**
-   * Its size.
-   */
-  capacityBytes: number,
-  /**
-   * The most an always-present folder may hold, where it is set.
-   */
-  limitBytes?: number,
-  /**
-   * What is kept free.
-   */
-  reserveBytes: number,
-  /**
-   * What its bytes are now.
-   */
-  now: SyncDeviceSpace,
-  /**
-   * What they are after the plan.
-   */
-  after?: SyncDeviceSpace,
-  /**
-   * How far the plan is from fitting, when it does not.
-   */
-  overBytes?: number,
-  /**
-   * Whether it was measured now.
-   */
-  basis: SyncDeviceBasis,
-};
-
-/**
- * One row of `devices.actions`.
- */
-export type SyncDeviceRow = { "row": "group" } & SyncDeviceGroupRow | { "row": "track" } & SyncDeviceTrackRow;
 
 /**
  * One rule, with what it comes to.
  */
-export type SyncDeviceRule = {
+export type SyncRule = {
   /**
    * What of it does not fit.
    */
-  cut: SyncDeviceAmount,
+  cut: DeviceAmount,
   /**
    * The rule. A new one's is made by the client.
    */
-  ruleId: string,
+  syncRuleId: `syncrule_${string}`,
   /**
    * What it does.
    */
-  role: SyncDeviceRole,
+  role: DeviceRole,
   /**
    * What its query is over: albums or songs.
    */
@@ -10571,7 +10994,7 @@ export type SyncDeviceRule = {
   /**
    * What it is cut by.
    */
-  unit: SyncDeviceUnit,
+  unit: DeviceUnit,
   /**
    * How many rows of the query it takes, from the first.
    */
@@ -10593,15 +11016,15 @@ export type SyncDeviceRule = {
 /**
  * One rule of what a device holds, as it is set.
  */
-export type SyncDeviceRuleSpec = {
+export type SyncRuleSpec = {
   /**
    * The rule. A new one's is made by the client.
    */
-  ruleId: string,
+  syncRuleId: `syncrule_${string}`,
   /**
    * What it does.
    */
-  role: SyncDeviceRole,
+  role: DeviceRole,
   /**
    * What its query is over: albums or songs.
    */
@@ -10613,7 +11036,7 @@ export type SyncDeviceRuleSpec = {
   /**
    * What it is cut by.
    */
-  unit: SyncDeviceUnit,
+  unit: DeviceUnit,
   /**
    * How many rows of the query it takes, from the first.
    */
@@ -10623,31 +11046,31 @@ export type SyncDeviceRuleSpec = {
 /**
  * A run of a device.
  */
-export type SyncDeviceRun = {
+export type SyncRun = {
   /**
    * The run.
    */
-  runId: string,
+  syncRunId: `syncrun_${string}`,
   /**
    * Its job, which `jobs.cancel` stops.
    */
-  jobId: string,
+  jobId: `job_${string}`,
   /**
    * Whether it goes on.
    */
-  state: SyncDeviceRunState,
+  state: SyncRunState,
   /**
    * Its steps, in order.
    */
-  steps: Array<SyncDeviceStep>,
+  steps: Array<SyncStep>,
   /**
    * How it ended.
    */
-  outcome?: SyncDeviceOutcome,
+  outcome?: DeviceOutcome,
   /**
    * Why it failed, was cut off, or did not start, where known.
    */
-  error?: SyncDeviceRunError,
+  error?: SyncRunError,
   /**
    * How many actions are done.
    */
@@ -10680,17 +11103,17 @@ export type SyncDeviceRun = {
   /**
    * The rows being worked on.
    */
-  working: Array<SyncDeviceTrackRow>,
+  working: Array<DeviceTrackRow>,
 };
 
 /**
  * Why a run failed, was cut off, or did not start, with optional detail.
  */
-export type SyncDeviceRunError = {
+export type SyncRunError = {
   /**
    * Machine-readable reason.
    */
-  code: SyncDeviceRunErrorCode,
+  code: SyncRunErrorCode,
   /**
    * Extra context, shown only to sessions holding `folders:manage`.
    */
@@ -10700,380 +11123,36 @@ export type SyncDeviceRunError = {
 /**
  * Why a run failed, was cut off, or did not start.
  */
-export type SyncDeviceRunErrorCode = "cut_off" | "plan_stale" | "log_too_long" | "begin_again" | "does_not_fit" | "bad_rule" | "replay_gain_unread" | "never_read" | "forgotten" | "read_failed" | "device" | "not_authorised" | "write_failed" | "engine";
+export type SyncRunErrorCode = "cut_off" | "plan_stale" | "log_too_long" | "begin_again" | "does_not_fit" | "bad_rule" | "replay_gain_unread" | "never_read" | "forgotten" | "read_failed" | "device" | "not_authorised" | "write_failed" | "engine";
 
 /**
  * Whether a run goes on.
  */
-export type SyncDeviceRunState = "running" | "stopping" | "ended";
-
-/**
- * A device's settings.
- */
-export type SyncDeviceSettings = {
-  /**
-   * Its format.
-   */
-  format: SyncDeviceFormat,
-  /**
-   * What a folder is for.
-   */
-  folderPurpose?: SyncDevicePurpose,
-  /**
-   * The longest side of an embedded picture, or `null` for none.
-   */
-  coverPx: number | null,
-  /**
-   * Whether an MP3 also ends in an ID3v1 tag.
-   */
-  id3v1: boolean,
-  /**
-   * What is kept free, or `null` for the larger of 1% and 256 MB.
-   */
-  reserveBytes: number | null,
-  /**
-   * The most an always-present folder may hold, or `null` for no cap.
-   */
-  limitBytes: number | null,
-  /**
-   * What happens when what is wanted does not fit.
-   */
-  whenFull: SyncDeviceWhenFull,
-  /**
-   * What happens when a removable device is attached.
-   */
-  onConnect?: SyncDeviceOnConnect,
-  /**
-   * What happens to an always-present folder when the library changes.
-   */
-  onLibraryChange?: SyncDeviceOnLibraryChange,
-  /**
-   * Whether its plays are read.
-   */
-  readPlays: boolean,
-  /**
-   * Whether the plays read are scrobbled.
-   */
-  scrobblePlays: boolean,
-  /**
-   * Which clock its play log is written in. Omitted for devices that keep no
-   * play log.
-   */
-  logClock?: SyncDeviceLogClock,
-  /**
-   * After how many days away it is asked for, or `null` for never.
-   */
-  remindAfterDays: number | null,
-};
-
-/**
- * Whether a device is Ritornel's yet.
- */
-export type SyncDeviceSetup = "new" | "ignored" | "ready";
-
-/**
- * What a device's bytes are, at one moment.
- */
-export type SyncDeviceSpace = {
-  /**
-   * In files Ritornel wrote.
-   */
-  managedBytes: number,
-  /**
-   * In anything else.
-   */
-  unmanagedBytes: number,
-  /**
-   * Free.
-   */
-  freeBytes: number,
-};
-
-/**
- * How fast a device's connection is.
- */
-export type SyncDeviceSpeed = "full" | "high" | "super";
-
-/**
- * What starting `devices.sync` allows and requires right now.
- */
-export type SyncDeviceStart = {
-  /**
-   * Whether `devices.sync` may be called for the current plan now.
-   */
-  canSync: boolean,
-  /**
-   * Whether `devices.sync` requires `beginAgain: true` (a new device, or
-   * one whose marker is missing, foreign, or ahead of the library).
-   */
-  requiresBeginAgain: boolean,
-  /**
-   * Whether `devices.sync` requires `acceptCut: true` because what is
-   * wanted does not fit and `whenFull` is `ask`.
-   */
-  requiresAcceptCut: boolean,
-};
-
-/**
- * The result of `devices.sync`: the receipt, the run and its job.
- */
-export type SyncDeviceStarted = {
-  /**
-   * The run.
-   */
-  runId: string,
-  /**
-   * Its job.
-   */
-  job: Job,
-  /**
-   * The command's ID: the idempotency key it was sent with.
-   */
-  commandId: string,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  revision?: number,
-};
+export type SyncRunState = "running" | "stopping" | "ended";
 
 /**
  * A step of a run, and where it is.
  */
-export type SyncDeviceStep = {
+export type SyncStep = {
   /**
    * The step.
    */
-  step: SyncDeviceStepName,
+  step: SyncStepName,
   /**
    * Where it is.
    */
-  state: SyncDeviceStepState,
+  state: SyncStepState,
 };
 
 /**
  * One step of a run.
  */
-export type SyncDeviceStepName = "read" | "plan" | "begin_again" | "copy" | "finish";
+export type SyncStepName = "read" | "plan" | "begin_again" | "copy" | "finish";
 
 /**
  * Where a step of a run is.
  */
-export type SyncDeviceStepState = "to_come" | "running" | "done";
-
-/**
- * The params of `devices.sync`.
- */
-export type SyncDeviceSyncParams = {
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-  /**
-   * The device.
-   */
-  deviceId: string,
-  /**
-   * The plan that was shown. A run that comes to another ends as
-   * `plan_stale`.
-   */
-  planRevision: number,
-  /**
-   * Begins a fresh epoch of the device's storage, treating every file
-   * already on the device as unmanaged (existing files at matching paths
-   * will block until moved or removed). Required for a device that is new,
-   * for one whose marker is gone or names another root, and for one whose
-   * record the library is behind (`record_behind`), which keeps its
-   * settings and rules. Refused as `invalid` for any other.
-   */
-  beginAgain?: boolean,
-  /**
-   * That a plan that does not fit is cut. Required for one, where the
-   * device asks.
-   */
-  acceptCut?: boolean,
-  /**
-   * Whether replaces for tags or a picture alone wait for another day.
-   */
-  skipRetags?: boolean,
-};
-
-/**
- * One track of `devices.actions`.
- */
-export type SyncDeviceTrackRow = {
-  /**
-   * The action: the same for as long as its plan or run is.
-   */
-  actionId: string,
-  /**
-   * The group it is in.
-   */
-  parentId?: string,
-  /**
-   * What it does.
-   */
-  kind: SyncDeviceActionKind,
-  /**
-   * Why.
-   */
-  reason: SyncDeviceActionReason,
-  /**
-   * The rule that wants it.
-   */
-  ruleId?: string,
-  /**
-   * The title.
-   */
-  title: string | null,
-  /**
-   * The artist.
-   */
-  artist: string | null,
-  /**
-   * The cover.
-   */
-  artId?: string,
-  /**
-   * The master's format.
-   */
-  from?: Format,
-  /**
-   * The format sent.
-   */
-  to?: Format,
-  /**
-   * How its file is made.
-   */
-  how?: SyncDeviceHow,
-  /**
-   * Its bytes.
-   */
-  bytes: number,
-  /**
-   * Where it is.
-   */
-  state: SyncDeviceActionState,
-  /**
-   * How many of its bytes are written.
-   */
-  bytesDone: number,
-  /**
-   * How it failed.
-   */
-  error?: SyncDeviceActionError,
-  /**
-   * What conflicts.
-   */
-  conflict?: SyncDeviceConflict,
-};
-
-/**
- * What a rule is cut by when not all of it fits.
- */
-export type SyncDeviceUnit = "albums" | "tracks";
-
-/**
- * The result of `devices.unmanaged`.
- */
-export type SyncDeviceUnmanaged = {
-  /**
-   * How many files there are.
-   */
-  total: number,
-  /**
-   * The index of the first in `files`.
-   */
-  offset: number,
-  /**
-   * The files, by path.
-   */
-  files: Array<SyncDeviceUnmanagedFile>,
-};
-
-/**
- * A file on a device that Ritornel did not write.
- */
-export type SyncDeviceUnmanagedFile = {
-  /**
-   * Its path under the storage root.
-   */
-  path: string,
-  /**
-   * Its size.
-   */
-  bytes: number,
-  /**
-   * When it was last changed, as the device says.
-   */
-  modifiedMs?: number,
-};
-
-/**
- * The result of a command that changes a device: the receipt, and the
- * device as it then is.
- */
-export type SyncDeviceUpdated = {
-  /**
-   * The device.
-   */
-  device: SyncDevice,
-  /**
-   * The command's ID: the idempotency key it was sent with.
-   */
-  commandId: string,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  revision?: number,
-};
-
-/**
- * What happens when what is wanted does not fit.
- */
-export type SyncDeviceWhenFull = "ask" | "fill";
-
-/**
- * What an event on the `devices` topic carries: at most four a second for
- * one device.
- */
-export type SyncDevicesEvent = {
-  /**
-   * The device.
-   */
-  deviceId: string,
-  /**
-   * Its revision after the change.
-   */
-  deviceRevision: number,
-  /**
-   * What changed, each once.
-   */
-  changed: Array<SyncDeviceChange>,
-  /**
-   * The run under way, whole.
-   */
-  run?: SyncDeviceRun,
-};
-
-/**
- * The result of `devices.list`.
- */
-export type SyncDevicesList = {
-  /**
-   * Every device that is not forgotten.
-   */
-  devices: Array<SyncDevice>,
-};
+export type SyncStepState = "to_come" | "running" | "done";
 
 /**
  * What a sync of an account's history read and stored.
@@ -11121,13 +11200,13 @@ export type TableLayer = "evidence" | "decision" | "bookkeeping" | "rebuildable"
 export type TableObjectKind = "table" | "view";
 
 /**
- * The result of `inspect.table`: one page of redacted rows.
+ * The result of `ops.table`: one page of redacted rows.
  */
 export type TablePage = {
   /**
    * Database queried.
    */
-  db: InspectDb,
+  db: OpsDb,
   /**
    * Table or view queried.
    */
@@ -11180,7 +11259,7 @@ export type TableSchema = {
    */
   layer: TableLayer,
   /**
-   * Whether `inspect.table` permits reading rows from this table.
+   * Whether `ops.table` permits reading rows from this table.
    */
   browsable: boolean,
   /**
@@ -11242,6 +11321,76 @@ export type TierJoins = {
 };
 
 /**
+ * One stretch of time the listener spent in one zone.
+ */
+export type TimeZonePeriod = {
+  /**
+   * The zone, by its IANA name, such as `Europe/London`.
+   */
+  zone: string,
+  /**
+   * The first day, as `YYYY-MM-DD` in that zone. Left out for every day
+   * before.
+   */
+  from?: string,
+  /**
+   * The day after the last, as `YYYY-MM-DD` in that zone. Left out for
+   * every day after.
+   */
+  until?: string,
+};
+
+/**
+ * The result of `history.timeZones`. Where periods overlap, the one that
+ * began last holds.
+ */
+export type TimeZonePeriods = {
+  /**
+   * The periods.
+   */
+  periods: Array<TimeZonePeriod>,
+  /**
+   * Raised by every `history.setTimeZones` that writes, one that clears them
+   * too, and 0 until the first: what that call's `expectedRevision` names.
+   */
+  revision: number,
+};
+
+/**
+ * The result of `history.setTimeZones`.
+ */
+export type TimeZonesSet = {
+  /**
+   * Plays whose date or zone changed.
+   */
+  changed: number,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
  * A named permission bundle used as a starting point when issuing a token.
  *
  * Separate from [`crate::ServerRole`] (whether a server is a hub or satellite).
@@ -11260,7 +11409,7 @@ export type TopicsParams = {
   /**
    * The selected player. Omitted for this server's own player.
    */
-  player?: string,
+  playerId?: `player_${string}`,
   /**
    * The topics to add or to remove. Naming one twice, adding one the
    * session has, or removing one it has not, changes nothing.
@@ -11276,7 +11425,7 @@ export type TrackCopy = {
    * The server that has it. `servers.list` says whether it can be
    * reached.
    */
-  server: string,
+  serverId: `server_${string}`,
   /**
    * Which copy it is.
    */
@@ -11310,11 +11459,11 @@ export type TrackDetail = {
   /**
    * The track.
    */
-  trackId: string,
+  trackId: `track_${string}`,
   /**
    * Its recording.
    */
-  recordingId: string,
+  recordingId: `recording_${string}`,
   /**
    * The title.
    */
@@ -11348,40 +11497,7 @@ export type TrackGetParams = {
   /**
    * The track.
    */
-  trackId: string,
-};
-
-/**
- * The result of `history.track`: what Lean back says about the song that
- * is playing and its record, one fact at a time ("History tab and Lean
- * back" in docs/internals/desktop.md).
- *
- * It counts as a page does: the plays that count and are not excluded, of
- * songs the library has bound them to. The song's are the plays of its
- * recording, wherever it was heard; the record's are those heard from one
- * of its versions. A song with no such plays has no facts, and a client
- * shows its title and artist alone.
- */
-export type TrackHistory = {
-  /**
-   * The facts, in the order they are shown.
-   */
-  facts: Array<Fact>,
-  /**
-   * The library revision this was read at.
-   */
-  libraryRevision: number,
-};
-
-/**
- * The params of `history.track`.
- */
-export type TrackHistoryParams = {
-  /**
-   * The track: the appearance that is playing, which names its song and
-   * its record.
-   */
-  appearanceId: string,
+  trackId: `track_${string}`,
 };
 
 /**
@@ -11405,15 +11521,15 @@ export type TrackSummary = {
   /**
    * The track appearance.
    */
-  appearanceId: string,
+  trackId: `track_${string}`,
   /**
    * Its recording.
    */
-  recordingId?: string,
+  recordingId?: `recording_${string}`,
   /**
    * Its release. Left out for a loose file.
    */
-  releaseId?: string,
+  releaseId?: `release_${string}`,
   /**
    * The title.
    */
@@ -11441,7 +11557,7 @@ export type TrackSummary = {
   /**
    * The cover of its release.
    */
-  artId?: string,
+  imageId?: `image_${string}`,
   /**
    * The listener's stars for its recording, 0 to 100, ten to the half
    * star. Left out when it has none.
@@ -11465,7 +11581,7 @@ export type TranscodeItem = {
   /**
    * Appearance requested by the caller.
    */
-  appearanceId: string, } & ({ "outcome": "encoded",
+  trackId: `track_${string}`, } & ({ "outcome": "encoded",
   /**
    * BLAKE3 cache key, encoded as 64 hexadecimal digits.
    */
@@ -11498,11 +11614,11 @@ export type TranscodeParams = {
   /**
    * Client-generated command ID, reused on retry.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * One to 128 track appearance IDs, in result order.
    */
-  appearances: Array<string>,
+  trackIds: Array<`track_${string}`>,
   /**
    * Name of the configured profile.
    */
@@ -11516,8 +11632,13 @@ export type TranscodePruneParams = {
   /**
    * Client-generated command ID, reused on retry.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
 };
+
+/**
+ * The params of `transcode.run`: what the job does.
+ */
+export type TranscodeRunParams = { "type": "encode" } & TranscodeParams | { "type": "prune" } & TranscodePruneParams;
 
 /**
  * Effective encoder settings and the local cache index at the time of the call.
@@ -11550,17 +11671,17 @@ export type TranscodeStatus = {
 };
 
 /**
- * The params of `corrections.undo`.
+ * The params of a `curation.apply` that undoes.
  */
 export type UndoParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * The answers to undo, all in one write or none.
    */
-  answers: Array<string>,
+  decisionIds: Array<`decision_${string}`>,
 };
 
 /**
@@ -11623,7 +11744,7 @@ export type WatchStatus = {
   on: boolean,
   /**
    * Whether watching is turned on for this machine, by
-   * `library.setWatching`. It is on until turned off. Watching also
+   * `sources.setWatching`. It is on until turned off. Watching also
    * needs this server to be the hub, and a run that watches.
    */
   enabled: boolean,
@@ -11674,13 +11795,13 @@ export type WatchedFolder = {
 export type WatchedKind = "music" | "pictures";
 
 /**
- * The params of `library.setWatching`.
+ * The params of `sources.setWatching`.
  */
 export type WatchingParams = {
   /**
    * The command's ID, made by the client.
    */
-  idempotencyKey: string,
+  commandId: `command_${string}`,
   /**
    * Watch the folders for changes, or stop.
    */
@@ -11688,7 +11809,7 @@ export type WatchingParams = {
 };
 
 /**
- * The result of `library.setWatching`: the receipt, and watching as the
+ * The result of `sources.setWatching`: the receipt, and watching as the
  * status now says it.
  */
 export type WatchingSet = {
@@ -11697,9 +11818,9 @@ export type WatchingSet = {
    */
   watch: WatchStatus,
   /**
-   * The command's ID: the idempotency key it was sent with.
+   * The command's ID, as it was sent.
    */
-  commandId: string,
+  commandId: `command_${string}`,
   /**
    * How far the command has got.
    */
@@ -11708,7 +11829,18 @@ export type WatchingSet = {
    * The library revision the command was committed at. It is left out
    * for a command that changes no library.
    */
-  revision?: number,
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -11753,63 +11885,4 @@ export type YearSpan = {
    * This year.
    */
   to: number,
-};
-
-/**
- * One stretch of time the listener spent in one zone.
- */
-export type ZonePeriod = {
-  /**
-   * The zone, by its IANA name, such as `Europe/London`.
-   */
-  zone: string,
-  /**
-   * The first day, as `YYYY-MM-DD` in that zone. Left out for every day
-   * before.
-   */
-  from?: string,
-  /**
-   * The day after the last, as `YYYY-MM-DD` in that zone. Left out for
-   * every day after.
-   */
-  until?: string,
-};
-
-/**
- * The result of `history.zones`. Where periods overlap, the one that
- * began last holds.
- */
-export type ZonePeriods = {
-  /**
-   * The periods.
-   */
-  periods: Array<ZonePeriod>,
-  /**
-   * Raised by every `history.setZones` that writes, one that clears them
-   * too, and 0 until the first: what that call's `expectedRevision` names.
-   */
-  revision: number,
-};
-
-/**
- * The result of `history.setZones`.
- */
-export type ZonesSet = {
-  /**
-   * Plays whose date or zone changed.
-   */
-  changed: number,
-  /**
-   * The command's ID: the idempotency key it was sent with.
-   */
-  commandId: string,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  revision?: number,
 };

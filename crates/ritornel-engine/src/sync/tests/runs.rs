@@ -4,11 +4,10 @@
 use std::sync::Arc;
 
 use ritornel_contract::{
-    SyncDeviceActionErrorCode, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason,
-    SyncDeviceAmount, SyncDeviceBasis, SyncDeviceChoice, SyncDeviceFormat, SyncDeviceHiRes,
-    SyncDeviceKind, SyncDeviceLogging, SyncDeviceOutcome, SyncDeviceResolution, SyncDeviceRoom,
-    SyncDeviceRunError, SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceSpace,
-    SyncDeviceStepName,
+    DeviceAmount, DeviceBasis, DeviceChoice, DeviceFormat, DeviceHiRes, DeviceKind, DeviceLogging,
+    DeviceOutcome, DeviceResolution, DeviceRoom, DeviceSetup, DeviceSpace, SyncActionErrorCode,
+    SyncActionKind as Kind, SyncActionReason as Reason, SyncRunError, SyncRunErrorCode,
+    SyncStepName,
 };
 use ritornel_device::{
     Digest, Expected, ObjectKey, ObjectKeyKind, ObjectPath, RootMarker, Signature, Token,
@@ -58,12 +57,12 @@ fn rig() -> Rig {
         .add_sync_target(
             request(),
             NewTarget {
-                kind: SyncDeviceKind::Folder,
+                kind: DeviceKind::Folder,
                 family: "folder".to_owned(),
                 removable: false,
                 name: "Invented folder".to_owned(),
-                format: SyncDeviceFormat::Lossless {
-                    hi_res: SyncDeviceHiRes::AsIs,
+                format: DeviceFormat::Lossless {
+                    hi_res: DeviceHiRes::AsIs,
                 },
                 purpose: None,
                 cover_px: Some(500),
@@ -108,7 +107,7 @@ fn probe() -> StoredProbe {
         model: None,
         firmware: None,
         mode: None,
-        logging: SyncDeviceLogging::Unknown,
+        logging: DeviceLogging::Unknown,
         device_ms: None,
         host_ms: None,
         log_clock: None,
@@ -254,7 +253,7 @@ fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
     at.frozen(1, 3, true);
     assert_eq!(
         at.library.sync_target(at.target).unwrap().unwrap().setup,
-        SyncDeviceSetup::Ready
+        DeviceSetup::Ready
     );
     at.issue(1, Vec::new(), &[0, 1]).unwrap();
     // One that was never issued is no result, and then nothing of it holds.
@@ -264,7 +263,7 @@ fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
         ordinal: 1,
         settled: Some(Settled::NotDone),
         written_key: None,
-        failed: Some(("failed", SyncDeviceActionErrorCode::NoSpace, None)),
+        failed: Some(("failed", SyncActionErrorCode::NoSpace, None)),
     };
     at.issue(1, vec![done(0), failed], &[2]).unwrap();
     assert_eq!(at.count("SELECT count(*) FROM device_object"), 1);
@@ -275,9 +274,9 @@ fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
     at.library
         .close_sync_run(
             run_id(1),
-            SyncDeviceOutcome::FailedInPart,
+            DeviceOutcome::FailedInPart,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             Some(5),
         )
         .unwrap();
@@ -293,7 +292,7 @@ fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
     assert_eq!(states, ["done", "failed", "done"]);
     assert_eq!(
         rows[1].error.as_ref().unwrap().0,
-        SyncDeviceActionErrorCode::NoSpace
+        SyncActionErrorCode::NoSpace
     );
     // Nothing is recorded of a run that has ended.
     assert!(at.issue(1, vec![done(2)], &[]).is_err());
@@ -308,9 +307,9 @@ fn a_replacement_begins_at_the_moment_what_it_replaced_ends_whatever_the_clock_d
     at.library
         .close_sync_run(
             run_id(1),
-            SyncDeviceOutcome::Complete,
+            DeviceOutcome::Complete,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             None,
         )
         .unwrap();
@@ -329,9 +328,9 @@ fn a_replacement_begins_at_the_moment_what_it_replaced_ends_whatever_the_clock_d
         at.library
             .close_sync_run(
                 run_id(n),
-                SyncDeviceOutcome::Complete,
+                DeviceOutcome::Complete,
                 None,
-                Some(SyncDeviceStepName::Finish),
+                Some(SyncStepName::Finish),
                 None,
             )
             .unwrap();
@@ -360,16 +359,16 @@ fn a_target_has_one_run_at_a_time_and_a_command_opens_one() {
     let closed = at.library.close_open_sync_runs(|_| false).unwrap();
     assert_eq!(closed, vec![(at.target, run_id(1))]);
     let last = at.library.last_sync(at.target).unwrap().unwrap();
-    assert_eq!((last.at_ms, last.outcome), (T0, SyncDeviceOutcome::CutOff));
+    assert_eq!((last.at_ms, last.outcome), (T0, DeviceOutcome::CutOff));
     let cut_run = at.library.sync_run(at.target, run_id(1)).unwrap().unwrap();
     assert_eq!(
         cut_run.error,
-        Some(SyncDeviceRunError {
-            code: SyncDeviceRunErrorCode::CutOff,
+        Some(SyncRunError {
+            code: SyncRunErrorCode::CutOff,
             detail: None,
         })
     );
-    assert_eq!(cut_run.last_step, Some(SyncDeviceStepName::Read));
+    assert_eq!(cut_run.last_step, Some(SyncStepName::Read));
     // Sent again after it has ended, it opens nothing.
     assert!(at.open(1, true).is_err());
     at.open(2, true).unwrap();
@@ -378,7 +377,7 @@ fn a_target_has_one_run_at_a_time_and_a_command_opens_one() {
     assert_eq!(stopped, vec![(at.target, run_id(2))]);
     assert_eq!(
         at.library.last_sync(at.target).unwrap().unwrap().outcome,
-        SyncDeviceOutcome::Stopped
+        DeviceOutcome::Stopped
     );
     assert_eq!(
         at.library
@@ -408,23 +407,23 @@ fn a_later_runs_rows_take_the_place_of_an_earlier_ones_but_for_what_is_in_doubt(
             .unwrap()
             .unwrap()
             .last_step,
-        Some(SyncDeviceStepName::Copy)
+        Some(SyncStepName::Copy)
     );
     let rows = at.library.sync_run_rows(run_id(1)).unwrap().unwrap();
     assert_eq!(rows[0].state.as_deref(), Some("issued"));
     assert!(rows[0].ended);
     assert_eq!(
         rows[1].error.as_ref().unwrap().0,
-        SyncDeviceActionErrorCode::CutOff
+        SyncActionErrorCode::CutOff
     );
     // One that never froze its actions leaves the rows there are.
     at.open(2, false).unwrap();
     at.library
         .close_sync_run(
             run_id(2),
-            SyncDeviceOutcome::Failed,
+            DeviceOutcome::Failed,
             None,
-            Some(SyncDeviceStepName::Plan),
+            Some(SyncStepName::Plan),
             None,
         )
         .unwrap();
@@ -434,9 +433,9 @@ fn a_later_runs_rows_take_the_place_of_an_earlier_ones_but_for_what_is_in_doubt(
     at.library
         .close_sync_run(
             run_id(3),
-            SyncDeviceOutcome::Complete,
+            DeviceOutcome::Complete,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             None,
         )
         .unwrap();
@@ -464,9 +463,9 @@ fn a_later_runs_rows_take_the_place_of_an_earlier_ones_but_for_what_is_in_doubt(
     at.library
         .close_sync_run(
             run_id(4),
-            SyncDeviceOutcome::Complete,
+            DeviceOutcome::Complete,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             None,
         )
         .unwrap();
@@ -494,9 +493,9 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
     at.library
         .close_sync_run(
             run_id(1),
-            SyncDeviceOutcome::FailedInPart,
+            DeviceOutcome::FailedInPart,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             None,
         )
         .unwrap();
@@ -504,7 +503,7 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
     assert_eq!(state(), MarkerState::Current);
     assert_eq!(
         at.library.last_sync(at.target).unwrap().unwrap().outcome,
-        SyncDeviceOutcome::FailedInPart
+        DeviceOutcome::FailedInPart
     );
     // One that crashed as it finished is what its actions say it was.
     at.frozen(2, 1, false);
@@ -512,7 +511,7 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
         ordinal: 0,
         settled: None,
         written_key: None,
-        failed: Some(("failed", SyncDeviceActionErrorCode::PrepareFailed, None)),
+        failed: Some(("failed", SyncActionErrorCode::PrepareFailed, None)),
     };
     at.issue(2, vec![failed], &[]).unwrap();
     let marker = marker.replace(
@@ -527,8 +526,8 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
             .unwrap()
             .unwrap()
             .error,
-        Some(SyncDeviceRunError {
-            code: SyncDeviceRunErrorCode::CutOff,
+        Some(SyncRunError {
+            code: SyncRunErrorCode::CutOff,
             detail: None,
         })
     );
@@ -539,7 +538,7 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
     let settled_run = at.library.sync_run(at.target, run_id(2)).unwrap().unwrap();
     assert_eq!(settled_run.error, None);
     let last = at.library.last_sync(at.target).unwrap().unwrap();
-    assert_eq!(last.outcome, SyncDeviceOutcome::FailedInPart);
+    assert_eq!(last.outcome, DeviceOutcome::FailedInPart);
     assert_eq!(
         (last.actions_total, last.actions_done, last.actions_failed),
         (1, 0, 1)
@@ -555,9 +554,9 @@ fn a_new_epoch_ends_the_records_of_the_one_before_and_forgetting_ends_them_all()
     at.library
         .close_sync_run(
             run_id(1),
-            SyncDeviceOutcome::Complete,
+            DeviceOutcome::Complete,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             None,
         )
         .unwrap();
@@ -592,7 +591,7 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     let preview = |fingerprint: u8, rows: Vec<PlanRow>| PlanPreview {
         fingerprint: [fingerprint; 32],
         library_revision: 1,
-        basis: SyncDeviceBasis::Live,
+        basis: DeviceBasis::Live,
         fits: true,
         summary_json: "{}".to_owned(),
         cache: None,
@@ -606,9 +605,9 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     at.library
         .close_sync_run(
             run_id(1),
-            SyncDeviceOutcome::Complete,
+            DeviceOutcome::Complete,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             None,
         )
         .unwrap();
@@ -641,8 +640,8 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         fingerprint: Fingerprint::of("devices.resolve", &[n]),
     };
     let choose = |n: u8, revision: u64, choice| {
-        let one = SyncDeviceResolution {
-            action_id: conflict.id,
+        let one = DeviceResolution {
+            sync_action_id: conflict.id.into(),
             signature: "1:ab".to_owned(),
             choice,
         };
@@ -659,24 +658,20 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
             &[one],
         )
     };
-    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
+    assert!(choose(1, rev1, DeviceChoice::Skip).unwrap().is_some());
     // A second resolve against the same superseded plan revision is rejected.
     assert!(matches!(
-        choose(2, rev1, SyncDeviceChoice::KeepDevice),
+        choose(2, rev1, DeviceChoice::KeepDevice),
         Err(ChooseSyncError::PlanStale)
     ));
     // Replaying command 1 succeeds without changing anything.
-    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
+    assert!(choose(1, rev1, DeviceChoice::Skip).unwrap().is_some());
     // Saving a fresh preview advances the revision and allows the next resolve.
     let rev2 = save(preview(1, vec![conflict.clone()]));
     assert!(rev2 > rev1);
-    assert!(
-        choose(2, rev2, SyncDeviceChoice::KeepDevice)
-            .unwrap()
-            .is_some()
-    );
+    assert!(choose(2, rev2, DeviceChoice::KeepDevice).unwrap().is_some());
     // Sent again after revision moved on, command 1 still changes nothing.
-    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
+    assert!(choose(1, rev1, DeviceChoice::Skip).unwrap().is_some());
     let rev3 = save(preview(2, Vec::new()));
     assert!(rev3 > rev2);
     assert_eq!(at.servers.sync_plan_rows(at.target, rev2), None);
@@ -698,13 +693,13 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
             .unwrap()
     };
     assert_eq!(choices(live_object).len(), 1);
-    assert_eq!(choices(live_object)[0].choice, SyncDeviceChoice::KeepDevice);
+    assert_eq!(choices(live_object)[0].choice, DeviceChoice::KeepDevice);
     assert!(choices(live_object + 1).is_empty());
     at.servers.choices_carried_out(at.target);
     assert!(choices(live_object).is_empty());
     let rev4 = save(preview(3, vec![conflict.clone()]));
     assert!(rev4 > rev3);
-    assert!(choose(3, rev4, SyncDeviceChoice::Skip).unwrap().is_some());
+    assert!(choose(3, rev4, DeviceChoice::Skip).unwrap().is_some());
     at.servers.choices_carried_out(at.target);
     assert_eq!(choices(live_object).len(), 1);
     at.library.forget_sync_target(request(), at.target).unwrap();
@@ -721,23 +716,17 @@ fn a_changed_file_stays_in_doubt_until_a_later_run_says_what_it_is() {
     at.issue(1, vec![done(0)], &[]).unwrap();
     let close = |n: u8, outcome| {
         at.library
-            .close_sync_run(
-                run_id(n),
-                outcome,
-                None,
-                Some(SyncDeviceStepName::Finish),
-                None,
-            )
+            .close_sync_run(run_id(n), outcome, None, Some(SyncStepName::Finish), None)
             .unwrap();
     };
-    close(1, SyncDeviceOutcome::Complete);
+    close(1, DeviceOutcome::Complete);
     let object = at.count("SELECT id FROM device_object WHERE ended_at_ms IS NULL");
     let replacing = Some((object, expected(1).signature));
     let conflict = WindowResult {
         ordinal: 0,
         settled: None,
         written_key: None,
-        failed: Some(("conflict", SyncDeviceActionErrorCode::ChangedOnDevice, None)),
+        failed: Some(("conflict", SyncActionErrorCode::ChangedOnDevice, None)),
     };
     let doubted = || {
         at.library
@@ -755,27 +744,27 @@ fn a_changed_file_stays_in_doubt_until_a_later_run_says_what_it_is() {
     };
     at.frozen_to(2, 1, false, replacing);
     at.issue(2, vec![conflict.clone()], &[]).unwrap();
-    close(2, SyncDeviceOutcome::FailedInPart);
+    close(2, DeviceOutcome::FailedInPart);
     assert_eq!((held(2), doubted()), (1, 1));
     // One that came to no end took nothing's place.
     at.frozen(3, 1, false);
-    close(3, SyncDeviceOutcome::Stopped);
+    close(3, DeviceOutcome::Stopped);
     assert!(at.library.sync_run_rows(run_id(2)).unwrap().is_some());
     // Nor does one that says nothing of the file.
     at.frozen(4, 0, false);
-    close(4, SyncDeviceOutcome::Complete);
+    close(4, DeviceOutcome::Complete);
     assert_eq!((held(2), doubted()), (1, 1));
     assert_eq!(at.library.sync_run_rows(run_id(2)).unwrap(), None);
     // One that finds it changed too says so itself.
     at.frozen_to(5, 1, false, replacing);
     at.issue(5, vec![conflict], &[]).unwrap();
-    close(5, SyncDeviceOutcome::FailedInPart);
+    close(5, DeviceOutcome::FailedInPart);
     assert_eq!((held(2), held(5), doubted()), (0, 1, 1));
     // Once the file is another's, nothing is left in doubt.
     at.frozen_to(6, 1, false, replacing);
     at.issue(6, Vec::new(), &[0]).unwrap();
     at.issue(6, vec![done(0)], &[]).unwrap();
-    close(6, SyncDeviceOutcome::Complete);
+    close(6, DeviceOutcome::Complete);
     assert_eq!((held(5), doubted()), (0, 0));
 }
 
@@ -885,9 +874,9 @@ fn sync_music_aggregates_duplicate_live_objects_by_canonical_appearance() {
     at.library
         .close_sync_run(
             run_id(1),
-            SyncDeviceOutcome::Complete,
+            DeviceOutcome::Complete,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             None,
         )
         .unwrap();
@@ -931,31 +920,31 @@ fn sync_music_aggregates_duplicate_live_objects_by_canonical_appearance() {
 fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
     let at = rig();
     let cache = |tracks: u64| TargetCache {
-        room: SyncDeviceRoom {
+        room: DeviceRoom {
             capacity_bytes: 100,
             limit_bytes: None,
             reserve_bytes: 0,
-            now: SyncDeviceSpace {
+            now: DeviceSpace {
                 managed_bytes: 10,
                 unmanaged_bytes: 0,
                 free_bytes: 90,
             },
             after: None,
             over_bytes: None,
-            basis: SyncDeviceBasis::LastSeen,
+            basis: DeviceBasis::LastSeen,
         },
         wanted: vec![(
             Id::from_bytes([1; 16]),
-            SyncDeviceAmount {
+            DeviceAmount {
                 tracks,
-                ..SyncDeviceAmount::default()
+                ..DeviceAmount::default()
             },
         )],
     };
     let preview = |fingerprint: u8| PlanPreview {
         fingerprint: [fingerprint; 32],
         library_revision: 1,
-        basis: SyncDeviceBasis::Live,
+        basis: DeviceBasis::Live,
         fits: true,
         summary_json: "{}".to_owned(),
         cache: Some(cache(1)),
@@ -1019,34 +1008,31 @@ fn not_started_run_preserves_last_sync_and_records_last_step() {
     at.library
         .close_sync_run(
             run_id(1),
-            SyncDeviceOutcome::Complete,
+            DeviceOutcome::Complete,
             None,
-            Some(SyncDeviceStepName::Finish),
+            Some(SyncStepName::Finish),
             None,
         )
         .unwrap();
 
     at.clock.set(T0 + 5_000);
     at.open(2, false).unwrap();
-    let expected_error = SyncDeviceRunError {
-        code: SyncDeviceRunErrorCode::PlanStale,
+    let expected_error = SyncRunError {
+        code: SyncRunErrorCode::PlanStale,
         detail: None,
     };
     at.library
         .close_sync_run(
             run_id(2),
-            SyncDeviceOutcome::NotStarted,
+            DeviceOutcome::NotStarted,
             Some(expected_error.clone()),
-            Some(SyncDeviceStepName::Plan),
+            Some(SyncStepName::Plan),
             None,
         )
         .unwrap();
 
     let last = at.library.last_sync(at.target).unwrap().unwrap();
-    assert_eq!(
-        (last.at_ms, last.outcome),
-        (T0, SyncDeviceOutcome::Complete)
-    );
+    assert_eq!((last.at_ms, last.outcome), (T0, DeviceOutcome::Complete));
     let latest = at
         .library
         .sync_target(at.target)
@@ -1054,24 +1040,24 @@ fn not_started_run_preserves_last_sync_and_records_last_step() {
         .unwrap()
         .last_run
         .unwrap();
-    assert_eq!(latest.outcome, Some(SyncDeviceOutcome::NotStarted));
+    assert_eq!(latest.outcome, Some(DeviceOutcome::NotStarted));
     assert_eq!(latest.error, Some(expected_error));
-    assert_eq!(latest.last_step, Some(SyncDeviceStepName::Plan));
+    assert_eq!(latest.last_step, Some(SyncStepName::Plan));
 }
 
 #[test]
 fn expected_rules_revision_guards_updates_and_increments_on_save() {
-    use ritornel_contract::{ListKind, Query, SyncDeviceRole, SyncDeviceRuleSpec, SyncDeviceUnit};
+    use ritornel_contract::{DeviceRole, DeviceUnit, ListKind, Query, SyncRuleSpec};
     let at = rig();
     let initial = at.library.sync_target(at.target).unwrap().unwrap();
     assert_eq!(initial.rules_revision, 0);
 
-    let spec = SyncDeviceRuleSpec {
-        rule_id: Id::from_bytes([0x55; 16]),
-        role: SyncDeviceRole::InOrder,
+    let spec = SyncRuleSpec {
+        sync_rule_id: (Id::from_bytes([0x55; 16])).into(),
+        role: DeviceRole::InOrder,
         list: ListKind::Albums,
         query: Query::default(),
-        unit: SyncDeviceUnit::Albums,
+        unit: DeviceUnit::Albums,
         limit: None,
     };
 
@@ -1567,9 +1553,9 @@ mod sync_preview {
         at.library
             .close_sync_run(
                 run_id(1),
-                SyncDeviceOutcome::Complete,
+                DeviceOutcome::Complete,
                 None,
-                Some(SyncDeviceStepName::Finish),
+                Some(SyncStepName::Finish),
                 None,
             )
             .unwrap();
@@ -1597,7 +1583,7 @@ mod sync_preview {
         let preview = PlanPreview {
             fingerprint: [fingerprint; 32],
             library_revision: 1,
-            basis: SyncDeviceBasis::Live,
+            basis: DeviceBasis::Live,
             fits: true,
             summary_json: "{}".to_owned(),
             cache: None,
@@ -1669,7 +1655,7 @@ mod sync_preview {
                 },
                 at.target,
                 rev_boot1,
-                Some(SyncDeviceChoice::KeepLibrary),
+                Some(DeviceChoice::KeepLibrary),
                 &[],
             )
             .unwrap_err();
@@ -1734,7 +1720,7 @@ mod sync_preview {
                 },
                 at.target,
                 rev_boot2,
-                Some(SyncDeviceChoice::KeepLibrary),
+                Some(DeviceChoice::KeepLibrary),
                 &[],
             )
             .unwrap_err();
@@ -1859,10 +1845,10 @@ mod sync_preview {
         let rev1 = at.servers.save_sync_plan(at.target, preview1).unwrap();
 
         let (preview2, _) = conflict_preview(2, live_object, "1:ab");
-        let resolution = SyncDeviceResolution {
-            action_id: conflict.id,
+        let resolution = DeviceResolution {
+            sync_action_id: conflict.id.into(),
             signature: "1:ab".to_owned(),
-            choice: SyncDeviceChoice::Skip,
+            choice: DeviceChoice::Skip,
         };
         let mut replanned_rev = 0_u64;
         let committed_rev = at
@@ -1976,10 +1962,10 @@ mod sync_preview {
         stale_preview.choice_generation = Some(pre_resolve_gen);
 
         // `choose_sync` commits to completion and releases its reservation.
-        let resolution = SyncDeviceResolution {
-            action_id: conflict.id,
+        let resolution = DeviceResolution {
+            sync_action_id: conflict.id.into(),
             signature: "1:ab".to_owned(),
-            choice: SyncDeviceChoice::Skip,
+            choice: DeviceChoice::Skip,
         };
         at.servers
             .choose_sync(
@@ -2027,7 +2013,7 @@ mod sync_preview {
                 },
                 at.target,
                 stale_rev,
-                Some(SyncDeviceChoice::KeepLibrary),
+                Some(DeviceChoice::KeepLibrary),
                 &[],
             )
             .unwrap_err();
@@ -2050,15 +2036,15 @@ mod sync_preview {
         let rev = at.servers.save_sync_plan(at.target, preview).unwrap();
 
         let resolutions = [
-            SyncDeviceResolution {
-                action_id: conflict.id,
+            DeviceResolution {
+                sync_action_id: conflict.id.into(),
                 signature: "1:ab".to_owned(),
-                choice: SyncDeviceChoice::Skip,
+                choice: DeviceChoice::Skip,
             },
-            SyncDeviceResolution {
-                action_id: conflict.id,
+            DeviceResolution {
+                sync_action_id: conflict.id.into(),
                 signature: "1:ab".to_owned(),
-                choice: SyncDeviceChoice::KeepLibrary,
+                choice: DeviceChoice::KeepLibrary,
             },
         ];
         at.servers
@@ -2095,7 +2081,7 @@ mod sync_preview {
             .sync_choices(&at.library, at.target, &[recorded])
             .unwrap();
         assert_eq!(choices.len(), 1);
-        assert_eq!(choices[0].choice, SyncDeviceChoice::KeepLibrary);
+        assert_eq!(choices[0].choice, DeviceChoice::KeepLibrary);
     }
 
     #[test]
@@ -2108,10 +2094,10 @@ mod sync_preview {
             id: Id::from_bytes([0x43; 16]),
             fingerprint: Fingerprint::of("devices.resolve", b"skip"),
         };
-        let resolution = SyncDeviceResolution {
-            action_id: conflict.id,
+        let resolution = DeviceResolution {
+            sync_action_id: conflict.id.into(),
             signature: "1:ab".to_owned(),
-            choice: SyncDeviceChoice::Skip,
+            choice: DeviceChoice::Skip,
         };
         let initial_rev = at
             .servers
@@ -2179,10 +2165,10 @@ mod sync_preview {
                 at.target,
                 rev2,
                 None,
-                &[SyncDeviceResolution {
-                    action_id: Id::from_bytes([0xb9; 16]),
+                &[DeviceResolution {
+                    sync_action_id: (Id::from_bytes([0xb9; 16])).into(),
                     signature: conflict2.detail.conflict.unwrap().signature,
-                    choice: SyncDeviceChoice::KeepLibrary,
+                    choice: DeviceChoice::KeepLibrary,
                 }],
             )
             .unwrap();

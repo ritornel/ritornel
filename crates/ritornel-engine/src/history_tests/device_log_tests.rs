@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use ritornel_contract::{SyncDeviceDelivery, SyncDeviceNotSent};
+use ritornel_contract::{DeviceDelivery, DeviceNotSent};
 use ritornel_device::ClockPair;
 use ritornel_device_rockbox::RockboxDriver;
 use ritornel_domain::history::PlayRule;
@@ -221,7 +221,7 @@ impl Rig {
         self.rows("SELECT detail FROM history_delivery WHERE state = 'withdrawn' ORDER BY id")
     }
 
-    fn deliveries(&self) -> Vec<SyncDeviceDelivery> {
+    fn deliveries(&self) -> Vec<DeviceDelivery> {
         let sending = SendingTo {
             account: self.account,
             from_ms: 0,
@@ -508,8 +508,8 @@ fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
     );
     // A possible repeat is neither counted nor sent.
     assert_eq!(at.plan(), 2);
-    assert!(at.deliveries().contains(&SyncDeviceDelivery::NotSent {
-        why: SyncDeviceNotSent::Undated
+    assert!(at.deliveries().contains(&DeviceDelivery::NotSent {
+        why: DeviceNotSent::Undated
     }));
     at.stands();
 }
@@ -771,7 +771,7 @@ fn a_matched_dated_play_whose_clock_was_checked_is_sent_once_and_its_echo_joins_
         at.library.history().device_connect_by(at.target).unwrap(),
         Some(T0 + SEND_WITHIN_MS)
     );
-    assert_eq!(at.deliveries(), [SyncDeviceDelivery::Pending]);
+    assert_eq!(at.deliveries(), [DeviceDelivery::Pending]);
     assert_eq!((at.plan(), at.plan()), (1, 0));
     let [due] = at.due().try_into().unwrap();
     assert_eq!(
@@ -788,7 +788,7 @@ fn a_matched_dated_play_whose_clock_was_checked_is_sent_once_and_its_echo_joins_
             },
         )])
         .unwrap();
-    assert_eq!(at.deliveries(), [SyncDeviceDelivery::Accepted]);
+    assert_eq!(at.deliveries(), [DeviceDelivery::Accepted]);
     at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
     assert_eq!(at.plays().len(), 1);
     assert_eq!(
@@ -804,7 +804,7 @@ fn a_matched_dated_play_whose_clock_was_checked_is_sent_once_and_its_echo_joins_
 
 #[test]
 fn anything_else_is_kept_and_says_why_it_is_not_sent() {
-    let not = |why| [SyncDeviceDelivery::NotSent { why }];
+    let not = |why| [DeviceDelivery::NotSent { why }];
     let agreed = |now| {
         Some(ClockPair {
             device_ms: now,
@@ -814,7 +814,7 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
     // No clock was seen at the read: opt-in scrobbling passes.
     let at = rig();
     at.read_by(at.target, &line(T0 - HOUR, 240_000, KITES), None);
-    assert_eq!(at.deliveries(), [SyncDeviceDelivery::Pending]);
+    assert_eq!(at.deliveries(), [DeviceDelivery::Pending]);
     assert_eq!(at.plan(), 1);
     // Checked and two minutes out: withheld as clock_wrong.
     let at = rig();
@@ -827,11 +827,11 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
         }),
     );
     assert_eq!(at.plan(), 0);
-    assert_eq!(at.deliveries(), not(SyncDeviceNotSent::ClockWrong));
+    assert_eq!(at.deliveries(), not(DeviceNotSent::ClockWrong));
     for (path, at_ms, why) in [
-        ("Music/theirs.mp3", T0 - HOUR, SyncDeviceNotSent::Unmatched),
-        (KITES, T0 - 2 * DAY, SyncDeviceNotSent::Undated),
-        (KITES, T0 + MINUTE, SyncDeviceNotSent::Undated),
+        ("Music/theirs.mp3", T0 - HOUR, DeviceNotSent::Unmatched),
+        (KITES, T0 - 2 * DAY, DeviceNotSent::Undated),
+        (KITES, T0 + MINUTE, DeviceNotSent::Undated),
     ] {
         let at = rig();
         at.read(&line(at_ms, 240_000, path));
@@ -853,7 +853,7 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
         at.read(&line(T0 - HOUR, 240_000, KITES));
         at.sql(format!("UPDATE device SET {off}"));
         assert_eq!(at.plan(), 0, "{off}");
-        assert_eq!(at.deliveries(), not(SyncDeviceNotSent::ScrobblingOff));
+        assert_eq!(at.deliveries(), not(DeviceNotSent::ScrobblingOff));
         assert_eq!(
             at.library.history().device_connect_by(at.target).unwrap(),
             None
@@ -879,7 +879,7 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
             .history()
             .device_plays(at.target, sending, 0, 9)
             .unwrap();
-        assert_eq!([plays[0].delivery], not(SyncDeviceNotSent::ScrobblingOff));
+        assert_eq!([plays[0].delivery], not(DeviceNotSent::ScrobblingOff));
     }
     // Thirteen days, to the millisecond (checked on the derived start instant).
     let at = rig();
@@ -899,7 +899,7 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
     assert_eq!(at.plan(), 1);
     assert_eq!(
         at.deliveries()[1],
-        not(SyncDeviceNotSent::TooOld)[0],
+        not(DeviceNotSent::TooOld)[0],
         "the older one"
     );
 }
@@ -926,7 +926,7 @@ fn the_settings_and_the_window_are_asked_again_when_a_play_is_sent() {
         }
         assert!(at.due().is_empty(), "{why}");
         assert_eq!(at.withdrawn(), [why]);
-        assert_eq!(at.deliveries(), [SyncDeviceDelivery::Withdrawn]);
+        assert_eq!(at.deliveries(), [DeviceDelivery::Withdrawn]);
     }
     // And the account's, from when it was last turned on.
     let at = rig();
@@ -1122,9 +1122,9 @@ fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_s
         if queued {
             at.plan();
         }
-        assert_eq!(at.deliveries(), [SyncDeviceDelivery::Pending]);
+        assert_eq!(at.deliveries(), [DeviceDelivery::Pending]);
         exclude(&at);
-        assert_eq!(at.deliveries(), [SyncDeviceDelivery::Withdrawn]);
+        assert_eq!(at.deliveries(), [DeviceDelivery::Withdrawn]);
         assert_eq!((at.plan(), at.due().len()), (0, 0));
     }
     let at = rig();
@@ -1150,7 +1150,7 @@ fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_s
         .history()
         .device_plays(at.target, None, 0, 9)
         .unwrap();
-    assert_eq!(plays[0].art_id, Some(art));
+    assert_eq!(plays[0].image_id, Some(Into::into(art)));
     // A device there is not is told from one with no plays.
     let nobody = Id::from_bytes([9; 16]);
     assert!(matches!(
@@ -1552,8 +1552,8 @@ fn a_utc_target_dates_directly_and_changing_log_clock_reevaluates_dates_and_cloc
     assert_eq!(at.plan(), 0);
     assert_eq!(
         at.deliveries(),
-        [SyncDeviceDelivery::NotSent {
-            why: SyncDeviceNotSent::ClockWrong
+        [DeviceDelivery::NotSent {
+            why: DeviceNotSent::ClockWrong
         }]
     );
     at.stands();
@@ -1572,7 +1572,7 @@ fn a_utc_target_dates_directly_and_changing_log_clock_reevaluates_dates_and_cloc
             local_end + 5 * HOUR - 240_000
         )]
     );
-    assert_eq!(at.deliveries(), [SyncDeviceDelivery::Pending]);
+    assert_eq!(at.deliveries(), [DeviceDelivery::Pending]);
     assert_eq!(at.plan(), 1);
     let [due] = at.due().try_into().unwrap();
     assert_eq!(due.timestamp_s, (local_end + 5 * HOUR - 240_000) / 1000);
@@ -1669,8 +1669,8 @@ fn a_corroborating_line_reports_its_primary_plays_clock_status() {
     assert_eq!(plays.len(), 1);
     assert_eq!(
         plays[0].delivery,
-        SyncDeviceDelivery::NotSent {
-            why: SyncDeviceNotSent::ClockWrong
+        DeviceDelivery::NotSent {
+            why: DeviceNotSent::ClockWrong
         }
     );
     at.stands();

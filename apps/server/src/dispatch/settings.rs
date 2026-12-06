@@ -3,8 +3,8 @@
 
 use ritornel_contract::methods::{Method, ServerSetSettings};
 use ritornel_contract::{
-    Awake, ErrorCode, LogLevel, Receipt, ReceiptStatus, RpcError, ServerSettings,
-    ServerSettingsSet, SetBy, SetServerSettingsParams, Setting,
+    Awake, ErrorCode, LogLevel, Receipt, RpcError, ServerSettings, ServerSettingsSet, SetBy,
+    SetServerSettingsParams, Setting,
 };
 use ritornel_engine::{Command, SettingChange};
 use tracing::Level;
@@ -120,7 +120,7 @@ impl Core {
             ));
         }
         let command = Command {
-            id: params.idempotency_key,
+            id: params.command_id.into(),
             fingerprint: super::fingerprint::<ServerSetSettings>(params)?,
         };
         let changed = stores
@@ -136,11 +136,7 @@ impl Core {
             self.follow_stored_awake(stores);
         }
         Ok(ServerSettingsSet {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+            receipt: Receipt::done(params.command_id, None),
             settings: self.server_settings(stores, show_paths)?,
         })
     }

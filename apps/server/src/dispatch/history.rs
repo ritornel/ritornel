@@ -5,13 +5,13 @@
 //! Direct history queries serve history reads without opening a list view
 //! (see "Large lists" in docs/internals/contract.md).
 
-use ritornel_contract::methods::{HistoryRebuild, HistorySetZones, Method};
+use ritornel_contract::methods::{HistoryRebuild, HistorySetTimeZones, Method};
 use ritornel_contract::{
     ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HistoryAlbumParams, HistoryArtistParams,
     HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryStream, OnThisDay,
     OnThisDayParams, Play, PlayCursor, PlayOutcome, PlayedListen, PlayedTrack, Receipt,
-    ReceiptStatus, RecentPlays, RpcError, SetZonesParams, TrackDetail, TrackGetParams,
-    TrackHistory, TrackHistoryParams, TrackLove, ZonePeriod, ZonePeriods, ZonesSet,
+    RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError, SetTimeZonesParams,
+    TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
 };
 use ritornel_engine::{
     Command, Id, LibraryStore, PlayRow, SystemTimekeeper, Timekeeper, Today, WriteRequest,
@@ -42,7 +42,7 @@ fn date(yyyymmdd: i64) -> String {
 /// A play as the contract carries it.
 fn play(row: PlayRow) -> Play {
     Play {
-        play_id: row.play_id,
+        play_id: row.play_id.into(),
         at: row.at_ms,
         local_date: row.local_date.map(date),
         local_hour: row.local_hour.and_then(|hour| u32::try_from(hour).ok()),
@@ -52,8 +52,8 @@ fn play(row: PlayRow) -> Play {
             .and_then(|minutes| i32::try_from(minutes).ok()),
         clock_basis: row.clock_basis,
         track: PlayedTrack {
-            appearance_id: row.appearance,
-            recording_id: row.recording,
+            track_id: row.appearance.map(Into::into),
+            recording_id: row.recording.map(Into::into),
             title: row.title,
             artist: row.artist,
             album: row.album,
@@ -72,7 +72,7 @@ fn play(row: PlayRow) -> Play {
             .listens
             .into_iter()
             .map(|listen| PlayedListen {
-                listen_id: listen.listen_id,
+                observation_id: listen.listen_id.into(),
                 started_at: listen.started_at_ms,
                 ended_at: listen.ended_at_ms,
                 start_reason: listen.start_reason,
@@ -80,7 +80,7 @@ fn play(row: PlayRow) -> Play {
                 start_position_ms: unsigned(listen.start_position_ms),
                 end_position_ms: unsigned(listen.end_position_ms),
                 ms_played: unsigned(listen.ms_played),
-                continues: listen.continues,
+                continues: listen.continues.map(Into::into),
                 zone: listen.zone,
             })
             .collect(),
@@ -134,7 +134,7 @@ impl Core {
         let limit = params.limit.unwrap_or(20).clamp(1, MAX_PLAYS);
         let after = params.before.map(|cursor| ritornel_engine::PlayCursor {
             at_ms: cursor.at,
-            play_id: cursor.play_id,
+            play_id: cursor.play_id.into(),
         });
         // Counted before the plays are read: a delivery commits to the
         // library before it leaves the outbox, so a closed listen not counted
@@ -151,7 +151,7 @@ impl Core {
             let cursor = last.cursor();
             PlayCursor {
                 at: cursor.at_ms,
-                play_id: cursor.play_id,
+                play_id: cursor.play_id.into(),
             }
         });
         Ok(RecentPlays {
@@ -235,7 +235,7 @@ impl Core {
         Self::library(stores, |library| {
             let listener = Self::listener(library)?;
             let found = match (params.artist_id, &params.key) {
-                (Some(artist), None) => library.artist_history(listener, artist, today),
+                (Some(artist), None) => library.artist_history(listener, artist.into(), today),
                 (None, Some(key)) => library.heard_artist_history(listener, key.clone(), today),
                 _ => {
                     return Err(RpcError::new(
@@ -312,31 +312,31 @@ impl Core {
     pub(super) fn history_track(
         &self,
         stores: &Stores,
-        params: &TrackHistoryParams,
-    ) -> Result<TrackHistory, RpcError> {
+        params: &RecordingHistoryParams,
+    ) -> Result<RecordingHistory, RpcError> {
         let today = self.today();
         Self::library(stores, |library| {
             library
                 .history()
-                .track_history(Self::listener(library)?, params.appearance_id, today)
+                .track_history(Self::listener(library)?, params.track_id.into(), today)
                 .map_err(refused)?
                 .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such track"))
         })
     }
 
-    pub(super) fn history_zones(&self, stores: &Stores) -> Result<ZonePeriods, RpcError> {
+    pub(super) fn history_zones(&self, stores: &Stores) -> Result<TimeZonePeriods, RpcError> {
         let zones = Self::library(stores, |library| {
             library
                 .history()
                 .zone_periods_of(Self::listener(library)?)
                 .map_err(refused)
         })?;
-        Ok(ZonePeriods {
+        Ok(TimeZonePeriods {
             revision: unsigned(zones.revision),
             periods: zones
                 .periods
                 .into_iter()
-                .map(|period| ZonePeriod {
+                .map(|period| TimeZonePeriod {
                     from: period.from_ms.and_then(|at| day_of(at, &period.zone)),
                     until: period.to_ms.and_then(|at| day_of(at, &period.zone)),
                     zone: period.zone,
@@ -349,8 +349,8 @@ impl Core {
         &self,
         stores: &Stores,
         session: &Session,
-        params: &SetZonesParams,
-    ) -> Result<ZonesSet, RpcError> {
+        params: &SetTimeZonesParams,
+    ) -> Result<TimeZonesSet, RpcError> {
         let invalid = |message: &str| {
             RpcError::new(ErrorCode::Invalid, message).with_detail("field", "periods")
         };
@@ -376,12 +376,12 @@ impl Core {
                 to_ms: bound(&period.until)?,
             });
         }
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let request = WriteRequest {
-            method: HistorySetZones::NAME,
+            method: HistorySetTimeZones::NAME,
             command: Some(Command {
-                id: key,
-                fingerprint: fingerprint::<HistorySetZones>(params)?,
+                id: key.into(),
+                fingerprint: fingerprint::<HistorySetTimeZones>(params)?,
             }),
             client: session.client(),
         };
@@ -395,12 +395,8 @@ impl Core {
                 })
                 .map_err(refused)
         })?;
-        Ok(ZonesSet {
-            receipt: Receipt {
-                command_id: key,
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+        Ok(TimeZonesSet {
+            receipt: Receipt::done(key, None),
             changed: answer.parse().unwrap_or(0),
         })
     }
@@ -413,13 +409,13 @@ impl Core {
         let found = Self::library(stores, |library| {
             library
                 .history()
-                .track_detail(params.track_id)
+                .track_detail(params.track_id.into())
                 .map_err(refused)
         })?
         .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such track"))?;
         Ok(TrackDetail {
-            track_id: found.appearance,
-            recording_id: found.recording,
+            track_id: found.appearance.into(),
+            recording_id: found.recording.into(),
             title: found.title,
             artist: found.artist,
             album: found.album,
@@ -442,12 +438,12 @@ impl Core {
         session: &Session,
         params: &HistoryRebuildParams,
     ) -> Result<HistoryRebuilt, RpcError> {
-        let key = params.idempotency_key;
+        let key = params.command_id;
         let dry_run = params.dry_run;
         let request = WriteRequest {
             method: HistoryRebuild::NAME,
             command: Some(Command {
-                id: key,
+                id: key.into(),
                 fingerprint: fingerprint::<HistoryRebuild>(params)?,
             }),
             client: session.client(),
@@ -457,11 +453,7 @@ impl Core {
                 .history()
                 .rebuild_history(request, dry_run, move |rebuilt| {
                     let answer = HistoryRebuilt {
-                        receipt: Receipt {
-                            command_id: key,
-                            status: ReceiptStatus::Done,
-                            revision: rebuilt.revision.map(unsigned),
-                        },
+                        receipt: Receipt::done(key, rebuilt.revision.map(unsigned)),
                         dry_run,
                         before: unsigned(rebuilt.before),
                         after: unsigned(rebuilt.after),

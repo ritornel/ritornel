@@ -4,7 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DeviceKind, Id, Job, Platform, PlayedVia, Receipt};
+use crate::{CommandId, ImportRunId};
+use crate::{HardwareKind, Job, Platform, PlayedVia, Receipt};
 
 /// One row of Spotify's extended streaming history, as Ritornel keeps it.
 ///
@@ -67,7 +68,7 @@ pub struct SpotifyStream {
     /// The hardware the sound came out of, when the row says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub device_kind: Option<DeviceKind>,
+    pub hardware_kind: Option<HardwareKind>,
     /// How that device played it, when the row says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -124,10 +125,10 @@ pub const MAX_STREAMS_PER_PIECE: usize = 1_000;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportsStageParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The run, made by the client for its first piece and named by every
     /// piece after.
-    pub run_id: Id,
+    pub import_run_id: ImportRunId,
     /// Which piece this is, from 0.
     pub piece: u32,
     /// How many pieces the run has.
@@ -152,15 +153,30 @@ pub struct ImportsStaged {
     pub run: ImportRun,
 }
 
-/// The params of `imports.dryRun`, `imports.apply` and `imports.undo`.
+/// The params of `imports.run`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportsRunParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The run.
-    pub run_id: Id,
+    pub import_run_id: ImportRunId,
+    /// What the job does to it.
+    pub action: ImportAction,
+}
+
+/// What `imports.run` does to a staged run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ImportAction {
+    /// Works out what applying it would do, and writes nothing.
+    DryRun,
+    /// Applies it.
+    Apply,
+    /// Undoes it, once applied.
+    Undo,
 }
 
 /// The params of `imports.get`.
@@ -169,10 +185,10 @@ pub struct ImportsRunParams {
 #[serde(rename_all = "camelCase")]
 pub struct ImportsGetParams {
     /// The run.
-    pub run_id: Id,
+    pub import_run_id: ImportRunId,
 }
 
-/// The result of `imports.dryRun`, `imports.apply` and `imports.undo`.
+/// The result of `imports.run`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -191,7 +207,7 @@ pub struct ImportsJobStarted {
 #[serde(rename_all = "camelCase")]
 pub struct AppliedRun {
     /// The run.
-    pub run_id: Id,
+    pub import_run_id: ImportRunId,
     /// The streams its archive held.
     pub streams: u64,
     /// Of those, the ones it stored: an earlier run stored the rest.
@@ -226,7 +242,7 @@ pub struct ImportRuns {
 #[serde(rename_all = "camelCase")]
 pub struct ImportRun {
     /// The run.
-    pub run_id: Id,
+    pub import_run_id: ImportRunId,
     /// How many pieces it has.
     pub pieces: u32,
     /// How many of them the hub holds.
@@ -346,7 +362,7 @@ pub struct JoinSample {
 #[serde(rename_all = "snake_case")]
 pub enum ImportProblem {
     /// Streams fall where no zone covers: they would have no local date.
-    /// Say where the listener was then (`history.setZones`).
+    /// Say where the listener was then (`history.setTimeZones`).
     NoZone,
 }
 
@@ -423,7 +439,7 @@ mod tests {
             "offline": false,
             "incognito": false,
             "platform": "ios",
-            "deviceKind": "phone",
+            "hardwareKind": "phone",
             "via": "app",
         })
     }
@@ -433,10 +449,10 @@ mod tests {
         let wire = stream();
         let read: SpotifyStream = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(
-            (read.platform, read.device_kind, read.via),
+            (read.platform, read.hardware_kind, read.via),
             (
                 Some(Platform::Ios),
-                Some(DeviceKind::Phone),
+                Some(HardwareKind::Phone),
                 Some(PlayedVia::App)
             )
         );
@@ -454,7 +470,7 @@ mod tests {
             );
         }
         // A word it does not know is read as `other`, and never repeated.
-        for field in ["platform", "deviceKind", "via"] {
+        for field in ["platform", "hardwareKind", "via"] {
             let mut wire = stream();
             wire[field] = json!("iOS 17.1 (MARKED_DEVICE)");
             let read: SpotifyStream = serde_json::from_value(wire).unwrap();

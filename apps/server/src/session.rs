@@ -583,7 +583,7 @@ mod tests {
     fn status(server: u8, name: &str, revision: u64) -> Event {
         Event::Servers(ServersEvent {
             server: ServerInfo {
-                server_id: Id::from_bytes([server; 16]),
+                server_id: (Id::from_bytes([server; 16])).into(),
                 name: name.to_owned(),
                 role: ServerRole::Unassigned,
                 is_this_server: server == 1,
@@ -683,7 +683,7 @@ mod tests {
                 .unwrap();
             for queue_revision in [3, 5, 2] {
                 session.publish(Event::Queue(QueueEvent {
-                    player,
+                    player_id: player.map(Into::into),
                     queue_revision,
                 }));
             }
@@ -702,7 +702,7 @@ mod tests {
             assert_eq!(
                 event,
                 Event::Queue(QueueEvent {
-                    player,
+                    player_id: player.map(Into::into),
                     queue_revision: 5
                 })
             );
@@ -840,9 +840,9 @@ mod tests {
         assert_eq!(params(&sent[0]), library(5, &[Membership, Metadata, Stats]));
     }
 
-    fn device(id: u8, revision: u64, changed: &[ritornel_contract::SyncDeviceChange]) -> Event {
-        Event::Devices(Box::new(ritornel_contract::SyncDevicesEvent {
-            device_id: Id::from_bytes([id; 16]),
+    fn device(id: u8, revision: u64, changed: &[ritornel_contract::DeviceChange]) -> Event {
+        Event::Devices(Box::new(ritornel_contract::DevicesEvent {
+            device_id: (Id::from_bytes([id; 16])).into(),
             device_revision: revision,
             changed: changed.to_vec(),
             run: None,
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn device_events_merge_by_device_and_keep_every_kind_of_change() {
-        use ritornel_contract::SyncDeviceChange::{Actions, Plan, State};
+        use ritornel_contract::DeviceChange::{Actions, Plan, State};
         let session = Session::new(1, SessionGrant::OWNER);
         session.publish(device(1, 1, &[State]));
         assert_eq!(drain(&session), []);

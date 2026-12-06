@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::{Frame as Part, FrameHeader
 use crate::held::{played, playing};
 use crate::server::{connect, connect_peer, next_event, within};
 
-const ASK: PlaybackGetParams = PlaybackGetParams { player: None };
+const ASK: PlaybackGetParams = PlaybackGetParams { player_id: None };
 
 #[tokio::test(start_paused = true)]
 async fn what_a_newer_server_may_say_is_passed_over() {

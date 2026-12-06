@@ -1,4 +1,4 @@
-//! Integration tests for `inspect.runtime`, `server.logs`, and the hub/satellite
+//! Integration tests for `ops.runtime`, `ops.logs`, and the hub/satellite
 //! health fields on `server.status` and `link.status`.
 
 use std::path::PathBuf;
@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    InspectRuntime, LibraryCreate, LinkInvite, LinkManage, LinkStatusCall, ListOpen, PlaybackGet,
-    PlaybackPlay, ScanStart, ServerLogsCall, ServerStatus, ServersList, SourcesAdd,
+    LibraryCreate, LibraryScan, LinkInvite, LinkManage, LinkStatusCall, ListOpen, OpsLogsCall,
+    OpsRuntime, PlaybackGet, PlaybackPlay, ServerStatus, ServersList, SourcesAdd,
 };
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, InspectRuntimeParams,
-    LibraryCreateParams, LinkInviteParams, LinkManageParams, ListKind, ListOpenParams, LogLevel,
-    NoParams, Permission, PermissionSet, PlaySource, PlaybackGetParams, PlaybackPlayParams,
-    PlaybackStatus, Query, Row, ScanStartParams, ServerLogsParams, ServerRole, SourcesAddParams,
+    CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, LibraryCreateParams,
+    LinkInviteParams, LinkManageParams, ListKind, ListOpenParams, LogLevel, NoParams,
+    OpsLogsParams, OpsRuntimeParams, Permission, PermissionSet, PlaySource, PlaybackGetParams,
+    PlaybackPlayParams, PlaybackStatus, Query, Row, ScanStartParams, ServerRole, SourcesAddParams,
     TokenRole, Topic, Window,
 };
 use ritornel_client::{Client, Credential};
@@ -90,7 +90,7 @@ async fn scan_track(scratch: &Scratch, hub: &mut Client) -> ritornel_client::con
     let folder = folder.canonicalize().unwrap();
     let source = hub
         .call::<SourcesAdd>(&SourcesAddParams {
-            idempotency_key: key(),
+            command_id: key().into(),
             name: "music".to_owned(),
             path: folder.to_str().unwrap().to_owned(),
         })
@@ -99,8 +99,8 @@ async fn scan_track(scratch: &Scratch, hub: &mut Client) -> ritornel_client::con
         .source;
     hub.subscribe(&[Topic::Jobs]).await.unwrap();
     let job = hub
-        .call::<ScanStart>(&ScanStartParams {
-            idempotency_key: key(),
+        .call::<LibraryScan>(&ScanStartParams {
+            command_id: key().into(),
             source_id: source.source_id,
         })
         .await
@@ -130,7 +130,7 @@ async fn scan_track(scratch: &Scratch, hub: &mut Client) -> ritornel_client::con
     let Row::Song(track) = &list.rows[0] else {
         panic!("expected song row");
     };
-    track.appearance_id
+    track.track_id.into()
 }
 
 fn error_code(error: &ritornel_client::Error) -> Option<ErrorCode> {
@@ -165,7 +165,7 @@ async fn inspect_runtime_reports_process_outbox_and_active_audio_output() {
         let mut client = connect_owner(&server, &dir).await;
         client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -173,10 +173,10 @@ async fn inspect_runtime_reports_process_outbox_and_active_audio_output() {
 
         // Before playing: output is closed, audio counters start at zero, link is None.
         let before = client
-            .call::<InspectRuntime>(&InspectRuntimeParams::default())
+            .call::<OpsRuntime>(&OpsRuntimeParams::default())
             .await
             .unwrap();
-        assert_eq!(before.server_id, server.server_id());
+        assert_eq!(before.server_id, server.server_id().into());
         assert_eq!(before.name, "studio");
         assert_eq!(before.role, ServerRole::Hub);
         assert_eq!(before.version, env!("RITORNEL_VERSION_DISPLAY"));
@@ -191,9 +191,11 @@ async fn inspect_runtime_reports_process_outbox_and_active_audio_output() {
         client.subscribe(&[Topic::Playback]).await.unwrap();
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                idempotency_key: key(),
-                player: None,
-                source: PlaySource::Tracks { ids: vec![track] },
+                command_id: key().into(),
+                player_id: None,
+                source: PlaySource::Tracks {
+                    track_ids: vec![track.into()],
+                },
                 start: None,
                 context: None,
                 shuffle: None,
@@ -202,7 +204,7 @@ async fn inspect_runtime_reports_process_outbox_and_active_audio_output() {
             .unwrap();
         loop {
             let state = client
-                .call::<PlaybackGet>(&PlaybackGetParams { player: None })
+                .call::<PlaybackGet>(&PlaybackGetParams { player_id: None })
                 .await
                 .unwrap();
             if state.status == PlaybackStatus::Playing {
@@ -212,7 +214,7 @@ async fn inspect_runtime_reports_process_outbox_and_active_audio_output() {
         }
 
         let after = client
-            .call::<InspectRuntime>(&InspectRuntimeParams::default())
+            .call::<OpsRuntime>(&OpsRuntimeParams::default())
             .await
             .unwrap();
         let audio = after.audio.expect("audio section");
@@ -259,17 +261,17 @@ async fn server_logs_filters_caps_handles_missing_and_enforces_permissions() {
 
         let owner = connect_owner(&server, &dir).await;
         let all = owner
-            .call::<ServerLogsCall>(&ServerLogsParams::default())
+            .call::<OpsLogsCall>(&OpsLogsParams::default())
             .await
             .unwrap();
-        assert_eq!(all.server_id, server.server_id());
+        assert_eq!(all.server_id, server.server_id().into());
         assert!(!all.truncated);
         let msgs: Vec<&str> = all.entries.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(msgs, ["m1", "m2", "m3", "m4"]);
         assert_eq!(all.entries[1].fields.get("step"), Some(&serde_json::json!(2)));
 
         let warns = owner
-            .call::<ServerLogsCall>(&ServerLogsParams {
+            .call::<OpsLogsCall>(&OpsLogsParams {
                 min_level: Some(LogLevel::Warn),
                 ..Default::default()
             })
@@ -279,7 +281,7 @@ async fn server_logs_filters_caps_handles_missing_and_enforces_permissions() {
         assert_eq!(msgs, ["m3", "m4"]);
 
         let limited = owner
-            .call::<ServerLogsCall>(&ServerLogsParams {
+            .call::<OpsLogsCall>(&OpsLogsParams {
                 limit: Some(2),
                 ..Default::default()
             })
@@ -291,7 +293,7 @@ async fn server_logs_filters_caps_handles_missing_and_enforces_permissions() {
 
         for bad_limit in [0, 501] {
             let err = owner
-                .call::<ServerLogsCall>(&ServerLogsParams {
+                .call::<OpsLogsCall>(&OpsLogsParams {
                     limit: Some(bad_limit),
                     ..Default::default()
                 })
@@ -304,19 +306,19 @@ async fn server_logs_filters_caps_handles_missing_and_enforces_permissions() {
         for role in [TokenRole::Guest, TokenRole::Player, TokenRole::Monitor] {
             let low = connect_role(&server, role).await;
             let err = low
-                .call::<ServerLogsCall>(&ServerLogsParams::default())
+                .call::<OpsLogsCall>(&OpsLogsParams::default())
                 .await
                 .unwrap_err();
             assert_eq!(error_code(&err), Some(ErrorCode::Forbidden), "{role:?}");
             let err = low
-                .call::<InspectRuntime>(&InspectRuntimeParams::default())
+                .call::<OpsRuntime>(&OpsRuntimeParams::default())
                 .await
                 .unwrap_err();
             assert_eq!(error_code(&err), Some(ErrorCode::Forbidden), "{role:?}");
         }
 
         // A custom-scope token with StatusRead + ServerManage (without
-        // FoldersManage) can read inspect.runtime, but cannot read server.logs
+        // FoldersManage) can read ops.runtime, but cannot read ops.logs
         // because log lines carry host filesystem paths.
         let no_folders = connect_permissions(
             &server,
@@ -324,11 +326,11 @@ async fn server_logs_filters_caps_handles_missing_and_enforces_permissions() {
         )
         .await;
         no_folders
-            .call::<InspectRuntime>(&InspectRuntimeParams::default())
+            .call::<OpsRuntime>(&OpsRuntimeParams::default())
             .await
             .unwrap();
         let err = no_folders
-            .call::<ServerLogsCall>(&ServerLogsParams::default())
+            .call::<OpsLogsCall>(&OpsLogsParams::default())
             .await
             .unwrap_err();
         assert_eq!(error_code(&err), Some(ErrorCode::Forbidden));
@@ -336,7 +338,7 @@ async fn server_logs_filters_caps_handles_missing_and_enforces_permissions() {
         // Missing logs directory returns an empty list gracefully.
         std::fs::remove_dir_all(&logs_dir).unwrap();
         let empty = owner
-            .call::<ServerLogsCall>(&ServerLogsParams::default())
+            .call::<OpsLogsCall>(&OpsLogsParams::default())
             .await
             .unwrap();
         assert!(empty.entries.is_empty());
@@ -367,7 +369,7 @@ async fn server_status_stays_lean_while_inspect_runtime_reports_data_dir_storage
         assert!(unassigned.advertised_routes.is_none());
         assert!(unassigned.free_disk.data_bytes.is_some_and(|b| b > 0));
         let rt_before = client
-            .call::<InspectRuntime>(&InspectRuntimeParams::default())
+            .call::<OpsRuntime>(&OpsRuntimeParams::default())
             .await
             .unwrap();
         let storage = rt_before.storage;
@@ -384,7 +386,7 @@ async fn server_status_stays_lean_while_inspect_runtime_reports_data_dir_storage
         // Become a hub and seed known bytes in cache/, backups/, logs/.
         client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -412,7 +414,7 @@ async fn server_status_stays_lean_while_inspect_runtime_reports_data_dir_storage
             hub_status.advertised_routes
         );
         let rt_after = client
-            .call::<InspectRuntime>(&InspectRuntimeParams::default())
+            .call::<OpsRuntime>(&OpsRuntimeParams::default())
             .await
             .unwrap();
         let storage = rt_after.storage;
@@ -449,7 +451,10 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         .await
         .unwrap();
         let mut hub_client = connect_owner(&hub, &hub_dir).await;
-        hub_client.call::<LibraryCreate>(&LibraryCreateParams { idempotency_key: key() }).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams { command_id: key().into() })
+            .await
+            .unwrap();
         let track = scan_track(&scratch, &mut hub_client).await;
 
         let sat = Server::start_run(
@@ -485,7 +490,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         hub_client.subscribe(&[Topic::Players]).await.unwrap();
         sat_client
             .call::<LinkManage>(&LinkManageParams::Join {
-                idempotency_key: key(),
+                command_id: key().into(),
                 link: invite.link,
             })
             .await
@@ -500,7 +505,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
             if status
                 .satellites
                 .iter()
-                .any(|s| s.server_id == sat_id && s.reachable)
+                .any(|s| s.server_id == sat_id.into() && s.reachable)
             {
                 break;
             }
@@ -516,7 +521,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         let sat_status = link_status
             .satellites
             .iter()
-            .find(|s| s.server_id == sat_id)
+            .find(|s| s.server_id == sat_id.into())
             .expect("satellite in link.status");
         assert!(sat_status.reachable);
         assert!(sat_status.last_seen_at_ms.is_some());
@@ -527,16 +532,16 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
 
         let servers = hub_client.call::<ServersList>(&NoParams {}).await.unwrap().servers;
         assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].server_id, hub.server_id());
+        assert_eq!(servers[0].server_id, hub.server_id().into());
         assert!(servers[0].is_this_server);
 
         // Play a track on the satellite so it pulls a master from the hub into its cache.
         sat_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                idempotency_key: key(),
-                player: None,
+                command_id: key().into(),
+                player_id: None,
                 source: PlaySource::Tracks {
-                    ids: vec![track],
+                    track_ids: vec![track.into()],
                 },
                 start: None,
                 context: None,
@@ -548,7 +553,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         sat_events.subscribe(&[Topic::Playback]).await.unwrap();
         loop {
             let state = sat_client
-                .call::<PlaybackGet>(&PlaybackGetParams { player: None })
+                .call::<PlaybackGet>(&PlaybackGetParams { player_id: None })
                 .await
                 .unwrap();
             if state.status == PlaybackStatus::Playing {
@@ -557,12 +562,12 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
             let _ = sat_events.next_event().await;
         }
 
-        // Hub-routed `inspect.runtime` returns the satellite's audio + link/master-pull metrics.
+        // Hub-routed `ops.runtime` returns the satellite's audio + link/master-pull metrics.
         // Its master is kept a little after it begins to play.
         let remote_rt = loop {
             let remote_rt = hub_client
-                .call::<InspectRuntime>(&InspectRuntimeParams {
-                    server_id: Some(sat_id),
+                .call::<OpsRuntime>(&OpsRuntimeParams {
+                    server_id: Some(sat_id.into()),
                 })
                 .await
                 .unwrap();
@@ -576,7 +581,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
             // sleep: between looks; the test's WAIT bounds them.
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert_eq!(remote_rt.server_id, sat_id);
+        assert_eq!(remote_rt.server_id, sat_id.into());
         assert_eq!(remote_rt.name, "living-room");
         assert_eq!(remote_rt.role, ServerRole::Satellite);
         assert!(remote_rt.audio.as_ref().and_then(|a| a.output.as_ref()).is_some());
@@ -588,21 +593,21 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         assert!(link_rt.worst_pull.is_some());
         assert!(link_rt.last_rtt_ms.is_some());
 
-        // Hub-routed `server.logs` reads structured log entries from the satellite.
+        // Hub-routed `ops.logs` reads structured log entries from the satellite.
         std::fs::write(
             sat_dir.join("logs").join("server.2026-11-16.jsonl"),
             "{\"ts\":\"2026-11-16T12:00:00.000Z\",\"level\":\"warn\",\"boot_id\":\"sat1\",\"target\":\"sat\",\"message\":\"satellite-marker\"}\n",
         )
         .unwrap();
         let remote_logs = hub_client
-            .call::<ServerLogsCall>(&ServerLogsParams {
-                server_id: Some(sat_id),
+            .call::<OpsLogsCall>(&OpsLogsParams {
+                server_id: Some(sat_id.into()),
                 min_level: Some(LogLevel::Warn),
                 ..Default::default()
             })
             .await
             .unwrap();
-        assert_eq!(remote_logs.server_id, sat_id);
+        assert_eq!(remote_logs.server_id, sat_id.into());
         assert!(
             remote_logs
                 .entries
@@ -613,22 +618,22 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         );
 
         // Custom-scope token without FoldersManage can inspect satellite
-        // runtime through the hub, but is refused hub-routed server.logs.
+        // runtime through the hub, but is refused hub-routed ops.logs.
         let hub_no_folders = connect_permissions(
             &hub,
             PermissionSet::from_slice(&[Permission::StatusRead, Permission::ServerManage]),
         )
         .await;
         let scoped_rt = hub_no_folders
-            .call::<InspectRuntime>(&InspectRuntimeParams {
-                server_id: Some(sat_id),
+            .call::<OpsRuntime>(&OpsRuntimeParams {
+                server_id: Some(sat_id.into()),
             })
             .await
             .unwrap();
-        assert_eq!(scoped_rt.server_id, sat_id);
+        assert_eq!(scoped_rt.server_id, sat_id.into());
         let err = hub_no_folders
-            .call::<ServerLogsCall>(&ServerLogsParams {
-                server_id: Some(sat_id),
+            .call::<OpsLogsCall>(&OpsLogsParams {
+                server_id: Some(sat_id.into()),
                 ..Default::default()
             })
             .await
@@ -668,12 +673,12 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
             .await
             .unwrap();
         let err = sat_link_client
-            .call::<ServerLogsCall>(&ServerLogsParams::default())
+            .call::<OpsLogsCall>(&OpsLogsParams::default())
             .await
             .unwrap_err();
         assert_eq!(error_code(&err), Some(ErrorCode::Forbidden));
         let err = sat_link_client
-            .call::<InspectRuntime>(&InspectRuntimeParams::default())
+            .call::<OpsRuntime>(&OpsRuntimeParams::default())
             .await
             .unwrap_err();
         assert_eq!(error_code(&err), Some(ErrorCode::Forbidden));
@@ -691,7 +696,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
             if status
                 .satellites
                 .iter()
-                .any(|s| s.server_id == sat_id && !s.reachable)
+                .any(|s| s.server_id == sat_id.into() && !s.reachable)
             {
                 break;
             }
@@ -704,23 +709,23 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         let away = away_status
             .satellites
             .iter()
-            .find(|s| s.server_id == sat_id)
+            .find(|s| s.server_id == sat_id.into())
             .unwrap();
         assert!(!away.reachable);
         assert!(away.last_seen_at_ms.is_some());
         assert_eq!(away.version.as_deref(), Some(env!("RITORNEL_VERSION_DISPLAY")));
 
-        // Calling inspect.runtime / server.logs for an offline satellite returns Unavailable.
+        // Calling ops.runtime / ops.logs for an offline satellite returns Unavailable.
         let err = hub_client
-            .call::<InspectRuntime>(&InspectRuntimeParams {
-                server_id: Some(sat_id),
+            .call::<OpsRuntime>(&OpsRuntimeParams {
+                server_id: Some(sat_id.into()),
             })
             .await
             .unwrap_err();
         assert_eq!(error_code(&err), Some(ErrorCode::Unavailable));
         let err = hub_client
-            .call::<ServerLogsCall>(&ServerLogsParams {
-                server_id: Some(sat_id),
+            .call::<OpsLogsCall>(&OpsLogsParams {
+                server_id: Some(sat_id.into()),
                 ..Default::default()
             })
             .await

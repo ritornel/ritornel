@@ -133,10 +133,10 @@ mod tests {
 
     fn player(name: &str, kind: PlayerKind) -> PlayerInfo {
         PlayerInfo {
-            player_id: Id::from_bytes([1; 16]),
+            player_id: (Id::from_bytes([1; 16])).into(),
             name: name.to_owned(),
             kind,
-            server_id: Id::from_bytes([2; 16]),
+            server_id: (Id::from_bytes([2; 16])).into(),
             is_local: false,
             reachable: true,
             since_ms: 1_794_776_400_000,

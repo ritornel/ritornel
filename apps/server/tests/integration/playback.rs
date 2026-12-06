@@ -13,17 +13,17 @@ use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    AlbumGet, HistoryRecent, LibraryCreate, ListClose, ListOpen, PlaybackGet, PlaybackPause,
-    PlaybackPlay, PlaybackResume, PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear,
-    QueueRemove, QueueWindow, RatingsSet, ScanStart, SourcesAdd, SourcesTracks,
+    AlbumsGet, HistoryRecent, LibraryCreate, LibraryScan, LibrarySetRating, ListClose, ListOpen,
+    PlaybackGet, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSet, PlaybackSkip,
+    PlaybackStop, QueueEdit, QueueWindow, SourcesAdd, SourcesItems,
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumRef, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams,
     HistoryRecentParams, Id, LibraryCreateParams, ListKind, ListOpenParams, OutputProblemReason,
     PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSetParams,
-    PlaybackSkipParams, PlaybackStatus, Query, QueueAddParams, QueueClearParams, QueueOrder,
-    QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams, Repeat, Row,
-    ScanStartParams, SkipDirection, SongRow, SourcesAddParams, SourcesTracksParams, TokenRole,
+    PlaybackSkipParams, PlaybackStatus, Query, QueueAddParams, QueueClearParams, QueueEditParams,
+    QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams, Repeat, Row,
+    ScanStartParams, SkipDirection, SongRow, SourcesAddParams, SourcesItemsParams, TokenRole,
     Topic, ViewParams, Window, capability,
 };
 use ritornel_engine::playback::{AudioRenderer, OutputOpener, RenderError};
@@ -88,7 +88,7 @@ async fn server_at(scratch: &Scratch, speed: u32) -> (Server, Client) {
 async fn scanned(client: &mut Client, folder: &Path) {
     client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -98,7 +98,7 @@ async fn scanned(client: &mut Client, folder: &Path) {
 async fn scan_music(client: &mut Client, folder: &Path) {
     let source = client
         .call::<SourcesAdd>(&SourcesAddParams {
-            idempotency_key: key(),
+            command_id: key().into(),
             name: "music".to_owned(),
             path: folder.to_str().unwrap().to_owned(),
         })
@@ -107,8 +107,8 @@ async fn scan_music(client: &mut Client, folder: &Path) {
         .source;
     client.subscribe(&[Topic::Jobs]).await.unwrap();
     let job = client
-        .call::<ScanStart>(&ScanStartParams {
-            idempotency_key: key(),
+        .call::<LibraryScan>(&ScanStartParams {
+            command_id: key().into(),
             source_id: source.source_id,
         })
         .await
@@ -135,30 +135,30 @@ async fn a_picture_folder_does_not_hide_tracks_in_a_music_folder() {
         std::fs::write(parent.join("index.json"), r#"{"format":1,"artists":[]}"#).unwrap();
         client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
-        let pictures = ritornel_contract::ImportPicturesParams {
-            idempotency_key: key(),
+        let pictures = ritornel_contract::ImportImagesParams {
+            command_id: key().into(),
             name: "portraits".into(),
             path: parent.display().to_string(),
         };
         if pictures_first {
             client
-                .call::<ritornel_contract::methods::ArtistsImportPictures>(&pictures)
+                .call::<ritornel_contract::methods::ImagesImport>(&pictures)
                 .await
                 .unwrap();
         }
         scan_music(&mut client, &music).await;
         if !pictures_first {
             client
-                .call::<ritornel_contract::methods::ArtistsImportPictures>(&pictures)
+                .call::<ritornel_contract::methods::ImagesImport>(&pictures)
                 .await
                 .unwrap();
         }
         let tracks = client
-            .call::<SourcesTracks>(&SourcesTracksParams {
+            .call::<SourcesItems>(&SourcesItemsParams {
                 path: music.display().to_string(),
             })
             .await
@@ -167,7 +167,7 @@ async fn a_picture_folder_does_not_hide_tracks_in_a_music_folder() {
         for folder in [parent, &music.join("Tin Weather")] {
             let err = client
                 .call::<SourcesAdd>(&SourcesAddParams {
-                    idempotency_key: key(),
+                    command_id: key().into(),
                     name: "other".to_owned(),
                     path: folder.to_str().unwrap().to_owned(),
                 })
@@ -181,7 +181,7 @@ async fn a_picture_folder_does_not_hide_tracks_in_a_music_folder() {
         let alias = music.join("Tin Weather").join("..");
         let err = client
             .call::<SourcesAdd>(&SourcesAddParams {
-                idempotency_key: key(),
+                command_id: key().into(),
                 name: "music".to_owned(),
                 path: alias.to_str().unwrap().to_owned(),
             })
@@ -194,7 +194,7 @@ async fn a_picture_folder_does_not_hide_tracks_in_a_music_folder() {
         let sibling = music.join("..").join("sibling");
         client
             .call::<SourcesAdd>(&SourcesAddParams {
-                idempotency_key: key(),
+                command_id: key().into(),
                 name: "sibling".to_owned(),
                 path: sibling.to_str().unwrap().to_owned(),
             })
@@ -218,7 +218,7 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
         scanned(&mut client, &folder).await;
 
         let tracks = client
-            .call::<SourcesTracks>(&SourcesTracksParams {
+            .call::<SourcesItems>(&SourcesItemsParams {
                 path: folder.join("Tin Weather").to_str().unwrap().to_owned(),
             })
             .await
@@ -229,7 +229,7 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
         // fixtures all claim to be track 2 of one disc, so the files' order
         // decides.
         let refused = client
-            .call::<SourcesTracks>(&SourcesTracksParams {
+            .call::<SourcesItems>(&SourcesItemsParams {
                 // Absolute on every system, and under none of its roots.
                 path: std::env::temp_dir()
                     .join("not-a-root")
@@ -251,10 +251,10 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
         let first = key();
         let played = client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: first,
+                player_id: None,
+                command_id: first.into(),
                 source: PlaySource::Tracks {
-                    ids: tracks.iter().map(|track| track.appearance_id).collect(),
+                    track_ids: tracks.iter().map(|track| track.track_id).collect(),
                 },
                 start: None,
                 context: None,
@@ -262,11 +262,11 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
             })
             .await
             .unwrap();
-        assert_eq!(played.receipt.command_id, first);
+        assert_eq!(played.receipt.command_id, first.into());
         assert_eq!(played.queue_revision, 1);
         let window = client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -281,7 +281,7 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
         // end between two when the machine is slow: those said are in the
         // queue's order, from the first to the last, and history below has
         // every one.
-        let ids: Vec<Id> = window.entries.iter().map(|entry| entry.entry_id).collect();
+        let ids: Vec<_> = window.entries.iter().map(|entry| entry.entry_id).collect();
         let (mut queue_events, mut entries) = (0, Vec::new());
         loop {
             match client.next_event().await.unwrap().unwrap() {
@@ -313,10 +313,10 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
         // starts nothing.
         let again = client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: first,
+                player_id: None,
+                command_id: first.into(),
                 source: PlaySource::Tracks {
-                    ids: tracks.iter().map(|track| track.appearance_id).collect(),
+                    track_ids: tracks.iter().map(|track| track.track_id).collect(),
                 },
                 start: None,
                 context: None,
@@ -331,18 +331,18 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
         // A skip from an entry the player has left changes nothing.
         let skipped = client
             .call::<PlaybackSkip>(&PlaybackSkipParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 from_entry_id: ids[0],
                 direction: SkipDirection::Next,
             })
             .await
             .unwrap();
-        assert_eq!(skipped.entry_id, Some(ids[2]));
+        assert_eq!(skipped.entry_id, Some(Into::into(ids[2])));
         client
             .call::<PlaybackPause>(&PlaybackCommandParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -403,7 +403,7 @@ async fn a_file_replaced_after_the_scan_is_not_played_under_the_identity_the_sca
         let folder = album(&scratch);
         scanned(&mut client, &folder).await;
         let tracks = client
-            .call::<SourcesTracks>(&SourcesTracksParams {
+            .call::<SourcesItems>(&SourcesItemsParams {
                 path: folder.join("Tin Weather").to_str().unwrap().to_owned(),
             })
             .await
@@ -420,10 +420,10 @@ async fn a_file_replaced_after_the_scan_is_not_played_under_the_identity_the_sca
 
         let played = client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: tracks.iter().map(|track| track.appearance_id).collect(),
+                    track_ids: tracks.iter().map(|track| track.track_id).collect(),
                 },
                 start: None,
                 context: None,
@@ -460,7 +460,7 @@ async fn a_file_replaced_after_the_scan_is_not_played_under_the_identity_the_sca
         // names the file the scan read there. The other two played.
         let window = client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -476,10 +476,13 @@ async fn a_file_replaced_after_the_scan_is_not_played_under_the_identity_the_sca
         let heard: Vec<Option<Id>> = recent
             .plays
             .iter()
-            .map(|play| play.track.appearance_id)
+            .map(|play| play.track.track_id.map(Into::into))
             .collect();
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert!(!heard.contains(&Some(tracks[0].appearance_id)), "{heard:?}");
+        assert!(
+            !heard.contains(&Some(tracks[0].track_id.into())),
+            "{heard:?}"
+        );
         server.stop().await.unwrap();
     })
     .await
@@ -496,8 +499,8 @@ async fn the_volume_is_set_absolutely_kept_across_a_restart_and_refused_out_of_r
             1.0
         );
         let set = PlaybackSetParams {
-            player: None,
-            idempotency_key: key(),
+            player_id: None,
+            command_id: key().into(),
             volume: Some(0.25),
             muted: None,
             shuffle: None,
@@ -508,8 +511,8 @@ async fn the_volume_is_set_absolutely_kept_across_a_restart_and_refused_out_of_r
         client.call::<PlaybackSet>(&set).await.unwrap();
         client
             .call::<PlaybackSet>(&PlaybackSetParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 volume: None,
                 muted: Some(true),
                 shuffle: None,
@@ -521,8 +524,8 @@ async fn the_volume_is_set_absolutely_kept_across_a_restart_and_refused_out_of_r
         assert_eq!((state.volume, state.muted), (0.25, true));
         let refused = client
             .call::<PlaybackSet>(&PlaybackSetParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 volume: Some(1.5),
                 muted: None,
                 shuffle: None,
@@ -591,8 +594,8 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
         let last = songs.len() - 1;
         let played = client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::View {
                     view: opened.view.clone(),
                 },
@@ -604,7 +607,7 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
             .unwrap();
         let in_order = client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -613,17 +616,17 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
             .unwrap();
         // The view's rows, in its order, from the row asked for.
         assert_eq!(played.entry_id, Some(in_order.entries[last].entry_id));
-        let queued: Vec<Id> = in_order
+        let queued: Vec<_> = in_order
             .entries
             .iter()
-            .map(|entry| entry.track.appearance_id)
+            .map(|entry| entry.track.track_id)
             .collect();
-        let listed: Vec<Id> = songs.iter().map(|song| song.appearance_id).collect();
+        let listed: Vec<_> = songs.iter().map(|song| song.track_id).collect();
         assert_eq!(queued, listed);
 
         // The album's three tracks, paused, for the rest.
         let songs = client
-            .call::<SourcesTracks>(&SourcesTracksParams {
+            .call::<SourcesItems>(&SourcesItemsParams {
                 path: folder.join("Tin Weather").to_str().unwrap().to_owned(),
             })
             .await
@@ -631,10 +634,10 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
             .tracks;
         let played = client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: songs.iter().map(|song| song.appearance_id).collect(),
+                    track_ids: songs.iter().map(|song| song.track_id).collect(),
                 },
                 start: Some(1),
                 context: None,
@@ -644,8 +647,8 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
             .unwrap();
         client
             .call::<PlaybackPause>(&PlaybackCommandParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -658,8 +661,8 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
         // Shuffle on and repeat all, said back in the state.
         let set = client
             .call::<PlaybackSet>(&PlaybackSetParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 volume: None,
                 muted: None,
                 shuffle: Some(true),
@@ -675,7 +678,7 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
         assert!(state.shuffle);
         assert_eq!(state.repeat, Repeat::All);
         let window = |order| QueueWindowParams {
-            player: None,
+            player_id: None,
             offset: 0,
             limit: None,
             order: Some(order),
@@ -696,34 +699,34 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
         // An edit decided on an old revision is refused, and says the
         // revision there is.
         let stale = client
-            .call::<QueueAdd>(&QueueAddParams {
-                player: None,
-                idempotency_key: key(),
+            .call::<QueueEdit>(&QueueEditParams::Add(QueueAddParams {
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![songs[0].appearance_id],
+                    track_ids: vec![songs[0].track_id],
                 },
                 place: QueuePlace::Next,
                 context: None,
                 expected_revision: Some(played.queue_revision),
                 play_if_empty: None,
-            })
+            }))
             .await;
         let (code, details) = refusal(stale);
         assert_eq!(code, ErrorCode::Conflict);
         assert_eq!(details["currentRevision"], set.queue_revision);
         // On the revision there is, it goes straight after the one on.
         let added = client
-            .call::<QueueAdd>(&QueueAddParams {
-                player: None,
-                idempotency_key: key(),
+            .call::<QueueEdit>(&QueueEditParams::Add(QueueAddParams {
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![songs[0].appearance_id],
+                    track_ids: vec![songs[0].track_id],
                 },
                 place: QueuePlace::Next,
                 context: None,
                 expected_revision: Some(set.queue_revision),
                 play_if_empty: None,
-            })
+            }))
             .await
             .unwrap();
         assert_eq!(added.queue_revision, set.queue_revision + 1);
@@ -732,17 +735,14 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
             .await
             .unwrap();
         assert_eq!(up_next.total, 3);
-        assert_eq!(
-            up_next.entries[0].track.appearance_id,
-            songs[0].appearance_id
-        );
+        assert_eq!(up_next.entries[0].track.track_id, songs[0].track_id);
         let removed = client
-            .call::<QueueRemove>(&QueueRemoveParams {
-                player: None,
-                idempotency_key: key(),
+            .call::<QueueEdit>(&QueueEditParams::Remove(QueueRemoveParams {
+                player_id: None,
+                command_id: key().into(),
                 entry_ids: vec![up_next.entries[0].entry_id],
                 expected_revision: None,
-            })
+            }))
             .await
             .unwrap();
         assert_eq!(removed.queue_revision, added.queue_revision + 1);
@@ -750,22 +750,22 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
         // Stars on the song on show in the state, and on its row.
         let recording = state.track.as_ref().unwrap().recording_id.unwrap();
         let rated = client
-            .call::<RatingsSet>(&RatingSetParams {
-                idempotency_key: key(),
+            .call::<LibrarySetRating>(&RatingSetParams {
+                command_id: key().into(),
                 recording_id: recording,
                 rating: Some(80),
             })
             .await
             .unwrap();
         assert_eq!(rated.rating, Some(80));
-        assert!(rated.receipt.revision.is_some());
+        assert!(rated.receipt.library_revision.is_some());
         let state = client
             .call::<PlaybackGet>(&PlaybackGetParams::default())
             .await
             .unwrap();
         assert_eq!(state.track.as_ref().unwrap().rating, Some(80));
         let page = client
-            .call::<AlbumGet>(&AlbumGetParams {
+            .call::<AlbumsGet>(&AlbumGetParams {
                 album: AlbumRef::Release {
                     id: state.track.as_ref().unwrap().release_id.unwrap(),
                 },
@@ -782,8 +782,8 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
         assert!(!stars.is_empty());
         assert!(stars.iter().all(|stars| *stars == Some(80)), "{stars:?}");
         let refused = client
-            .call::<RatingsSet>(&RatingSetParams {
-                idempotency_key: key(),
+            .call::<LibrarySetRating>(&RatingSetParams {
+                command_id: key().into(),
                 recording_id: recording,
                 rating: Some(120),
             })
@@ -792,11 +792,11 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
 
         // Clearing stops the player and empties the queue.
         client
-            .call::<QueueClear>(&QueueClearParams {
-                player: None,
-                idempotency_key: key(),
+            .call::<QueueEdit>(&QueueEditParams::Clear(QueueClearParams {
+                player_id: None,
+                command_id: key().into(),
                 expected_revision: None,
-            })
+            }))
             .await
             .unwrap();
         let state = client
@@ -833,8 +833,8 @@ async fn a_command_from_a_view_sent_again_after_the_view_ended_is_answered_from_
             view: opened.view.clone(),
         };
         let play = PlaybackPlayParams {
-            player: None,
-            idempotency_key: key(),
+            player_id: None,
+            command_id: key().into(),
             source: view(),
             start: Some(0),
             context: None,
@@ -842,15 +842,18 @@ async fn a_command_from_a_view_sent_again_after_the_view_ended_is_answered_from_
         };
         let played = client.call::<PlaybackPlay>(&play).await.unwrap();
         let add = QueueAddParams {
-            player: None,
-            idempotency_key: key(),
+            player_id: None,
+            command_id: key().into(),
             source: view(),
             place: QueuePlace::End,
             context: None,
             expected_revision: None,
             play_if_empty: None,
         };
-        let added = client.call::<QueueAdd>(&add).await.unwrap();
+        let added = client
+            .call::<QueueEdit>(&QueueEditParams::Add(add.clone()))
+            .await
+            .unwrap();
         client
             .call::<ListClose>(&ViewParams {
                 view: opened.view.clone(),
@@ -859,7 +862,13 @@ async fn a_command_from_a_view_sent_again_after_the_view_ended_is_answered_from_
             .unwrap();
         // The view has ended: what was done with it is still answered.
         assert_eq!(client.call::<PlaybackPlay>(&play).await.unwrap(), played);
-        assert_eq!(client.call::<QueueAdd>(&add).await.unwrap(), added);
+        assert_eq!(
+            client
+                .call::<QueueEdit>(&QueueEditParams::Add(add.clone()))
+                .await
+                .unwrap(),
+            added
+        );
         server.stop().await.unwrap();
     })
     .await
@@ -962,7 +971,7 @@ async fn stalled_audio_open_does_not_block_reads_or_library_writes_and_cancels_o
         .await;
         let track = scan_long_track(&scratch, &mut client).await;
         let recording = track.recording_id;
-        let appearance = track.appearance_id;
+        let appearance = track.track_id;
 
         // Open a second in-memory client so we can issue concurrent calls while
         // the first client's `playback.play` is stalled inside the audio opener.
@@ -984,10 +993,10 @@ async fn stalled_audio_open_does_not_block_reads_or_library_writes_and_cancels_o
         let play_task = tokio::spawn(async move {
             client
                 .call::<PlaybackPlay>(&PlaybackPlayParams {
-                    player: None,
-                    idempotency_key: key(),
+                    player_id: None,
+                    command_id: key().into(),
                     source: PlaySource::Tracks {
-                        ids: vec![appearance],
+                        track_ids: vec![appearance],
                     },
                     start: None,
                     context: None,
@@ -1010,11 +1019,11 @@ async fn stalled_audio_open_does_not_block_reads_or_library_writes_and_cancels_o
         .unwrap();
         assert_eq!(state.status, PlaybackStatus::Buffering);
 
-        // 2. A library write (ratings.set) commits immediately unblocked.
+        // 2. A library write (library.setRating) commits immediately unblocked.
         let rated = tokio::time::timeout(
             Duration::from_secs(2),
-            other.call::<RatingsSet>(&RatingSetParams {
-                idempotency_key: key(),
+            other.call::<LibrarySetRating>(&RatingSetParams {
+                command_id: key().into(),
                 recording_id: recording,
                 rating: Some(90),
             }),
@@ -1028,8 +1037,8 @@ async fn stalled_audio_open_does_not_block_reads_or_library_writes_and_cancels_o
         tokio::time::timeout(
             Duration::from_secs(2),
             other.call::<PlaybackStop>(&PlaybackCommandParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
             }),
         )
         .await
@@ -1046,10 +1055,10 @@ async fn stalled_audio_open_does_not_block_reads_or_library_writes_and_cancels_o
         hang.store(false, Ordering::SeqCst);
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![appearance],
+                    track_ids: vec![appearance],
                 },
                 start: None,
                 context: None,
@@ -1101,10 +1110,10 @@ async fn open_timeout_reports_unreachable_and_recovers_on_resume() {
 
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![track.appearance_id],
+                    track_ids: vec![track.track_id],
                 },
                 start: None,
                 context: None,
@@ -1126,8 +1135,8 @@ async fn open_timeout_reports_unreachable_and_recovers_on_resume() {
         hang.store(false, Ordering::SeqCst);
         client
             .call::<PlaybackResume>(&PlaybackCommandParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -1177,10 +1186,10 @@ async fn server_stop_cancels_stalled_audio_open_immediately() {
         let _play_task = tokio::spawn(async move {
             let _ = client
                 .call::<PlaybackPlay>(&PlaybackPlayParams {
-                    player: None,
-                    idempotency_key: key(),
+                    player_id: None,
+                    command_id: key().into(),
                     source: PlaySource::Tracks {
-                        ids: vec![tracks[0].appearance_id],
+                        track_ids: vec![tracks[0].track_id],
                     },
                     start: None,
                     context: None,
@@ -1260,22 +1269,22 @@ async fn replayed_stop_does_not_cancel_newer_stalled_audio_open() {
         let stop_key = key();
         let first_stop = other
             .call::<PlaybackStop>(&PlaybackCommandParams {
-                player: None,
-                idempotency_key: stop_key,
+                player_id: None,
+                command_id: stop_key.into(),
             })
             .await
             .unwrap();
 
         // Start playback whose audio open waits on `gate`.
         let arrived = entered.notified();
-        let appearance = track.appearance_id;
+        let appearance = track.track_id;
         let play_task = tokio::spawn(async move {
             client
                 .call::<PlaybackPlay>(&PlaybackPlayParams {
-                    player: None,
-                    idempotency_key: key(),
+                    player_id: None,
+                    command_id: key().into(),
                     source: PlaySource::Tracks {
-                        ids: vec![appearance],
+                        track_ids: vec![appearance],
                     },
                     start: None,
                     context: None,
@@ -1291,8 +1300,8 @@ async fn replayed_stop_does_not_cancel_newer_stalled_audio_open() {
         let replayed = tokio::time::timeout(
             Duration::from_secs(2),
             other.call::<PlaybackStop>(&PlaybackCommandParams {
-                player: None,
-                idempotency_key: stop_key,
+                player_id: None,
+                command_id: stop_key.into(),
             }),
         )
         .await
@@ -1378,16 +1387,16 @@ async fn skip_and_queue_remove_during_slow_open_leave_playback_playing() {
         let folder = album(&scratch);
         scanned(&mut client, &folder).await;
         let tracks = songs(&client).await;
-        let track = tracks[0].appearance_id;
+        let track = tracks[0].track_id;
 
         // Seed three entries via playback.play while the first open fails,
         // leaving the player paused with an unopened output and known entry IDs.
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![track, track, track],
+                    track_ids: vec![track, track, track],
                 },
                 start: None,
                 context: None,
@@ -1397,7 +1406,7 @@ async fn skip_and_queue_remove_during_slow_open_leave_playback_playing() {
             .unwrap();
         let window = client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 order: Some(QueueOrder::Queue),
                 offset: 0,
                 limit: Some(10),
@@ -1431,8 +1440,8 @@ async fn skip_and_queue_remove_during_slow_open_leave_playback_playing() {
         let resume_task = tokio::spawn(async move {
             client
                 .call::<PlaybackResume>(&PlaybackCommandParams {
-                    player: None,
-                    idempotency_key: key(),
+                    player_id: None,
+                    command_id: key().into(),
                 })
                 .await
                 .unwrap();
@@ -1443,20 +1452,20 @@ async fn skip_and_queue_remove_during_slow_open_leave_playback_playing() {
         // open is in flight; neither may cancel the open into a paused state.
         let remove_task = tokio::spawn(async move {
             remover
-                .call::<QueueRemove>(&QueueRemoveParams {
-                    player: None,
-                    idempotency_key: key(),
+                .call::<QueueEdit>(&QueueEditParams::Remove(QueueRemoveParams {
+                    player_id: None,
+                    command_id: key().into(),
                     entry_ids: vec![entry2],
                     expected_revision: None,
-                })
+                }))
                 .await
                 .unwrap();
         });
         let skip_task = tokio::spawn(async move {
             skipper
                 .call::<PlaybackSkip>(&PlaybackSkipParams {
-                    player: None,
-                    idempotency_key: key(),
+                    player_id: None,
+                    command_id: key().into(),
                     from_entry_id: entry0,
                     direction: SkipDirection::Next,
                 })
@@ -1505,10 +1514,10 @@ async fn dropping_active_server_without_stop_releases_data_dir_and_recovers() {
 
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![tracks[0].appearance_id],
+                    track_ids: vec![tracks[0].track_id],
                 },
                 start: None,
                 context: None,
@@ -1583,7 +1592,7 @@ async fn stale_queue_clear_during_stalled_open_returns_conflict_without_cancelli
         let folder = album(&scratch);
         scanned(&mut client, &folder).await;
         let tracks = songs(&client).await;
-        let track = tracks[0].appearance_id;
+        let track = tracks[0].track_id;
 
         let (out, inc) = server.connect_in_memory(TokenRole::Owner);
         let other = Client::over_memory(out, inc);
@@ -1603,9 +1612,11 @@ async fn stale_queue_clear_during_stalled_open_returns_conflict_without_cancelli
         let play_task = tokio::spawn(async move {
             client
                 .call::<PlaybackPlay>(&PlaybackPlayParams {
-                    player: None,
-                    idempotency_key: key(),
-                    source: PlaySource::Tracks { ids: vec![track] },
+                    player_id: None,
+                    command_id: key().into(),
+                    source: PlaySource::Tracks {
+                        track_ids: vec![track],
+                    },
                     start: None,
                     context: None,
                     shuffle: None,
@@ -1619,11 +1630,11 @@ async fn stale_queue_clear_during_stalled_open_returns_conflict_without_cancelli
         // cancelling the in-flight audio open.
         let err = tokio::time::timeout(
             Duration::from_secs(2),
-            other.call::<QueueClear>(&QueueClearParams {
-                player: None,
-                idempotency_key: key(),
+            other.call::<QueueEdit>(&QueueEditParams::Clear(QueueClearParams {
+                player_id: None,
+                command_id: key().into(),
                 expected_revision: Some(999_999),
-            }),
+            })),
         )
         .await
         .expect("stale queue.clear must fail immediately")

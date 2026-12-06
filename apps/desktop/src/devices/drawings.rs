@@ -39,7 +39,7 @@
 //!   drawing with another body, under the model's key and one more word.
 
 use gpui::{Div, ParentElement, SharedString, Styled, div, px, rgba};
-use ritornel_contract::{SyncDeviceIcon, SyncDeviceKind, SyncDevicePurpose};
+use ritornel_contract::{DeviceIcon, DeviceKind, DevicePurpose};
 
 /// A shape, in points of the square.
 #[derive(Debug, Clone, Copy)]
@@ -473,12 +473,12 @@ pub(crate) fn beside(from: &'static str, step: Step, across: usize) -> &'static 
 }
 
 /// The drawing for what a folder is for, where one says more than a folder.
-pub(crate) fn of_purpose(purpose: SyncDevicePurpose) -> Option<&'static str> {
+pub(crate) fn of_purpose(purpose: DevicePurpose) -> Option<&'static str> {
     match purpose {
-        SyncDevicePurpose::CarStereo => Some("car_stereo"),
-        SyncDevicePurpose::Phone => Some("phone"),
-        SyncDevicePurpose::OtherPlayer => Some("player.other"),
-        SyncDevicePurpose::PlainCopy => None,
+        DevicePurpose::CarStereo => Some("car_stereo"),
+        DevicePurpose::Phone => Some("phone"),
+        DevicePurpose::OtherPlayer => Some("player.other"),
+        DevicePurpose::PlainCopy => None,
     }
 }
 
@@ -495,10 +495,10 @@ fn find(key: &str) -> Option<&'static Drawing> {
 }
 
 /// The key of the drawing a device has.
-pub(crate) fn key(icon: &SyncDeviceIcon, kind: SyncDeviceKind) -> &'static str {
+pub(crate) fn key(icon: &DeviceIcon, kind: DeviceKind) -> &'static str {
     let plain = match kind {
-        SyncDeviceKind::Player => "player.other",
-        SyncDeviceKind::Folder => "folder",
+        DeviceKind::Portable => "player.other",
+        DeviceKind::Folder => "folder",
     };
     icon.key
         .as_deref()
@@ -508,7 +508,7 @@ pub(crate) fn key(icon: &SyncDeviceIcon, kind: SyncDeviceKind) -> &'static str {
 }
 
 /// A device's drawing, `side` points square.
-pub(crate) fn draw(icon: &SyncDeviceIcon, kind: SyncDeviceKind, side: f32) -> Div {
+pub(crate) fn draw(icon: &DeviceIcon, kind: DeviceKind, side: f32) -> Div {
     draw_keyed(key(icon, kind), side)
 }
 
@@ -560,8 +560,8 @@ mod tests {
 
     use super::*;
 
-    fn icon(key: Option<&str>, default: &str) -> SyncDeviceIcon {
-        SyncDeviceIcon {
+    fn icon(key: Option<&str>, default: &str) -> DeviceIcon {
+        DeviceIcon {
             key: key.map(str::to_owned),
             default: default.to_owned(),
         }
@@ -569,30 +569,34 @@ mod tests {
 
     #[test]
     fn a_key_falls_back_to_its_words_then_the_default_then_the_kind() {
-        use SyncDeviceKind::{Folder, Player};
+        use DeviceKind::{Folder, Portable};
         for (icon, kind, expected) in [
             (
                 icon(Some("player.ipod_video.black"), "player.other"),
-                Player,
+                Portable,
                 "player.ipod_video.black",
             ),
             // A colour not drawn yet is the model's.
             (
                 icon(Some("player.ipod_video.red.u2"), "player.other"),
-                Player,
+                Portable,
                 "player.ipod_video",
             ),
             // A model not drawn at all is the family's default.
             (
                 icon(Some("zune.brown"), "player.ipod_video"),
-                Player,
+                Portable,
                 "player.ipod_video",
             ),
-            (icon(None, "player.ipod_video"), Player, "player.ipod_video"),
+            (
+                icon(None, "player.ipod_video"),
+                Portable,
+                "player.ipod_video",
+            ),
             // Nothing known.
             (
                 icon(Some("player"), "player.new_thing"),
-                Player,
+                Portable,
                 "player.other",
             ),
             (icon(None, ""), Folder, "folder"),
@@ -619,14 +623,14 @@ mod tests {
         assert!(count > 20);
         assert_eq!(picture("devices/folder/9"), None);
         for purpose in [
-            SyncDevicePurpose::CarStereo,
-            SyncDevicePurpose::Phone,
-            SyncDevicePurpose::OtherPlayer,
+            DevicePurpose::CarStereo,
+            DevicePurpose::Phone,
+            DevicePurpose::OtherPlayer,
         ] {
             let key = of_purpose(purpose);
             assert!(key.is_some_and(|key| DRAWINGS.iter().any(|one| one.key == key)));
         }
-        assert_eq!(of_purpose(SyncDevicePurpose::PlainCopy), None);
+        assert_eq!(of_purpose(DevicePurpose::PlainCopy), None);
     }
 
     /// The square a shape takes up, for those that say so in numbers.

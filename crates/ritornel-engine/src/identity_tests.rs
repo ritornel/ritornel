@@ -14,7 +14,8 @@
 //! shorter than the AAC's (`a.m4a`), which policy 1 binds it to and policy
 //! 2 does not.
 
-use ritornel_contract::{DryRunParams, ItemOutcome, PolicyOverrides, ReviewCause};
+use ritornel_catalog::dry_run::{DryRunParams, ItemOutcome, PolicyOverrides};
+use ritornel_contract::ReviewCause;
 use ritornel_domain::Policy;
 
 use crate::scan_tests::Rig;
@@ -438,7 +439,7 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
     assert_eq!(nearest.file.path, ON_ALBUM);
     assert_eq!(nearest.penalties.unwrap().album, 1.0);
     assert_eq!(
-        hex(nearest.recording_id.unwrap()),
+        hex(nearest.recording_id.unwrap().into()),
         recording_of(&rig, ON_ALBUM)
     );
     // Policy 2 asked whether tags may bind across albums changes nothing.
@@ -492,7 +493,7 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
     let nearest = listed.nearest.as_ref().unwrap();
     assert_eq!(nearest.file.path, ON_ALBUM);
     assert_eq!(
-        hex(nearest.recording_id.unwrap()),
+        hex(nearest.recording_id.unwrap().into()),
         recording_of(&rig, ON_ALBUM)
     );
 
@@ -1696,7 +1697,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         .history()
         .set_rating(
             WriteRequest {
-                method: "ratings.set",
+                method: "library.setRating",
                 command: None,
                 client: None,
             },
@@ -2086,7 +2087,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         .history()
         .set_rating(
             WriteRequest {
-                method: "ratings.set",
+                method: "library.setRating",
                 command: None,
                 client: None,
             },

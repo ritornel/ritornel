@@ -330,6 +330,13 @@ fn is_uuid(text: &str) -> bool {
     true
 }
 
+/// A prefixed ID, `<prefix>_<32 hex digits>`, split into its prefix and digits.
+fn prefixed(text: &str) -> Option<(&str, &str)> {
+    let (prefix, hex) = text.rsplit_once('_')?;
+    let digits = hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (digits && !prefix.is_empty()).then_some((prefix, hex))
+}
+
 /// Deterministically normalizes run-specific UUIDs and machine-dependent fields
 /// across every frame in a recorded fixture while preserving wire structure and
 /// cross-frame UUID equality.
@@ -363,6 +370,17 @@ impl Normalizer {
                     *text = "0".repeat(64);
                 } else if is_uuid(text) {
                     *text = self.map_uuid(text);
+                } else if let Some((prefix, hex)) = prefixed(text) {
+                    // The same entity maps alike, bare or prefixed.
+                    let (a, b, c, d, e) = (
+                        &hex[..8],
+                        &hex[8..12],
+                        &hex[12..16],
+                        &hex[16..20],
+                        &hex[20..],
+                    );
+                    let mapped = self.map_uuid(&format!("{a}-{b}-{c}-{d}-{e}"));
+                    *text = format!("{prefix}_{}", mapped.replace('-', ""));
                 }
             }
             Value::Array(items) => {
@@ -406,7 +424,7 @@ fn project_capabilities_for_build(value: &mut Value) {
                 let optional = [
                     ("lastfm", cfg!(feature = "lastfm")),
                     ("devices", cfg!(feature = "portable-sync")),
-                    ("corrections.lookup", cfg!(feature = "musicbrainz")),
+                    ("curation.lookup", cfg!(feature = "musicbrainz")),
                 ];
                 caps.retain(|cap| {
                     optional
@@ -482,7 +500,7 @@ async fn record_out_of_order_responses() -> RecordedFixture {
     let actor = srv.actor().await;
     actor
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: idempotency_id(1),
+            command_id: idempotency_id(1).into(),
         })
         .await
         .unwrap();
@@ -545,7 +563,7 @@ async fn record_server_and_playback_events() -> RecordedFixture {
 
         actor
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: idempotency_id(1),
+                command_id: idempotency_id(1).into(),
             })
             .await
             .unwrap();
@@ -569,8 +587,8 @@ async fn record_server_and_playback_events() -> RecordedFixture {
 
         actor
             .call::<PlaybackSet>(&PlaybackSetParams {
-                player: None,
-                idempotency_key: idempotency_id(2),
+                player_id: None,
+                command_id: idempotency_id(2).into(),
                 volume: Some(0.5),
                 muted: None,
                 shuffle: Some(true),
@@ -591,8 +609,8 @@ async fn record_server_and_playback_events() -> RecordedFixture {
 
         actor
             .call::<PlaybackSet>(&PlaybackSetParams {
-                player: None,
-                idempotency_key: idempotency_id(3),
+                player_id: None,
+                command_id: idempotency_id(3).into(),
                 volume: Some(0.25),
                 muted: Some(true),
                 shuffle: None,
@@ -635,7 +653,7 @@ async fn record_reconnect_refresh() -> RecordedFixture {
     let actor = srv.actor().await;
     actor
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: idempotency_id(1),
+            command_id: idempotency_id(1).into(),
         })
         .await
         .unwrap();
@@ -659,8 +677,8 @@ async fn record_reconnect_refresh() -> RecordedFixture {
 
             actor
                 .call::<PlaybackSet>(&PlaybackSetParams {
-                    player: None,
-                    idempotency_key: idempotency_id(2),
+                    player_id: None,
+                    command_id: idempotency_id(2).into(),
                     volume: Some(0.75),
                     muted: None,
                     shuffle: None,
@@ -680,8 +698,8 @@ async fn record_reconnect_refresh() -> RecordedFixture {
     // Mutations while the client is disconnected (revisions 2 and 3).
     actor
         .call::<PlaybackSet>(&PlaybackSetParams {
-            player: None,
-            idempotency_key: idempotency_id(3),
+            player_id: None,
+            command_id: idempotency_id(3).into(),
             volume: Some(0.4),
             muted: None,
             shuffle: Some(true),
@@ -691,8 +709,8 @@ async fn record_reconnect_refresh() -> RecordedFixture {
         .unwrap();
     actor
         .call::<PlaybackSet>(&PlaybackSetParams {
-            player: None,
-            idempotency_key: idempotency_id(4),
+            player_id: None,
+            command_id: idempotency_id(4).into(),
             volume: None,
             muted: Some(true),
             shuffle: None,
@@ -723,8 +741,8 @@ async fn record_reconnect_refresh() -> RecordedFixture {
 
             actor
                 .call::<PlaybackSet>(&PlaybackSetParams {
-                    player: None,
-                    idempotency_key: idempotency_id(5),
+                    player_id: None,
+                    command_id: idempotency_id(5).into(),
                     volume: None,
                     muted: Some(false),
                     shuffle: None,
@@ -773,21 +791,21 @@ async fn record_held_and_lost_connection() -> RecordedFixture {
             let server_id = desc.server.server_id;
 
             let sub = client
-                .subscribe_player(server_id, &[Topic::Playback, Topic::Queue])
+                .subscribe_player(Id::from(server_id), &[Topic::Playback, Topic::Queue])
                 .await
                 .unwrap();
-            assert_eq!(sub.player, Some(server_id));
+            assert_eq!(sub.player_id, Some(Id::from(server_id).into()));
             assert_eq!(sub.topics, vec![Topic::Playback, Topic::Queue]);
 
             let unsub = client
-                .unsubscribe_player(server_id, &[Topic::Queue])
+                .unsubscribe_player(Id::from(server_id), &[Topic::Queue])
                 .await
                 .unwrap();
-            assert_eq!(unsub.player, Some(server_id));
+            assert_eq!(unsub.player_id, Some(Id::from(server_id).into()));
             assert_eq!(unsub.topics, vec![Topic::Playback]);
 
             let err = client
-                .subscribe_player(server_id, &[Topic::Servers])
+                .subscribe_player(Id::from(server_id), &[Topic::Servers])
                 .await
                 .unwrap_err();
             assert!(matches!(err, Error::Call(rpc) if rpc.data.code == ErrorCode::Invalid));
@@ -808,8 +826,8 @@ async fn record_held_and_lost_connection() -> RecordedFixture {
             .await
             .unwrap();
         let pause = PlaybackCommandParams {
-            player: None,
-            idempotency_key: idempotency_id(9),
+            player_id: None,
+            command_id: idempotency_id(9).into(),
         };
         let first_receipt = client.call::<PlaybackPause>(&pause).await.unwrap();
         let retry_receipt = client.call::<PlaybackPause>(&pause).await.unwrap();

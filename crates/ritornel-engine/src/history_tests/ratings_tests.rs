@@ -54,10 +54,10 @@ fn rate(library: &LibraryStore, key: u8, recording: Id, value: Option<u32>) -> W
         .history()
         .set_rating(
             WriteRequest {
-                method: "ratings.set",
+                method: "library.setRating",
                 command: Some(Command {
                     id: Id::from_bytes([key; 16]),
-                    fingerprint: Fingerprint::of("ratings.set", &[key]),
+                    fingerprint: Fingerprint::of("library.setRating", &[key]),
                 }),
                 client: None,
             },
@@ -100,7 +100,7 @@ fn a_rating_sent_again_is_answered_from_its_receipt_and_one_out_of_range_is_refu
     assert_eq!(library.said_of(vec![key]).unwrap()[&key].rating, Some(80));
     let refused = library.history().set_rating(
         WriteRequest {
-            method: "ratings.set",
+            method: "library.setRating",
             command: None,
             client: None,
         },
@@ -111,7 +111,7 @@ fn a_rating_sent_again_is_answered_from_its_receipt_and_one_out_of_range_is_refu
     assert!(matches!(refused, Err(Error::Invalid(_))));
     let unknown = library.history().set_rating(
         WriteRequest {
-            method: "ratings.set",
+            method: "library.setRating",
             command: None,
             client: None,
         },
@@ -155,7 +155,7 @@ fn a_library_from_before_servers_were_attributed_keeps_its_ratings_and_takes_a_s
         library
             .history()
             .set_rating(
-                request("ratings.set"),
+                request("library.setRating"),
                 Id::from_bytes([0x42; 16]),
                 Some(value),
                 |_, _| String::new(),
@@ -247,7 +247,7 @@ fn rating_a_redirected_recording_keeps_the_named_entity_after_undo() {
         .history()
         .set_rating(
             WriteRequest {
-                method: "ratings.set",
+                method: "library.setRating",
                 command: None,
                 client: None,
             },

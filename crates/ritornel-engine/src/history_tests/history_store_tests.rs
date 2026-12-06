@@ -1905,10 +1905,10 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
             .history()
             .set_rating(
                 WriteRequest {
-                    method: "ratings.set",
+                    method: "library.setRating",
                     command: Some(crate::Command {
                         id: Id::from_bytes([key; 16]),
-                        fingerprint: crate::Fingerprint::of("ratings.set", &[key]),
+                        fingerprint: crate::Fingerprint::of("library.setRating", &[key]),
                     }),
                     client: None,
                 },
@@ -5553,7 +5553,7 @@ fn zone_periods_that_cannot_be_told_apart_or_end_as_they_begin_are_refused_and_n
     let set = |periods: Vec<ZonePeriodRow>| {
         at.library.history().set_zone_periods(
             WriteRequest {
-                method: "history.setZones",
+                method: "history.setTimeZones",
                 command: None,
                 client: None,
             },
@@ -5688,10 +5688,10 @@ fn no_statement_replaces_a_row_of_a_table_that_keeps_its_rows() {
 fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
     let at = library();
     let request = || WriteRequest {
-        method: "history.setZones",
+        method: "history.setTimeZones",
         command: Some(crate::Command {
             id: Id::from_bytes([0x5a; 16]),
-            fingerprint: crate::Fingerprint::of("history.setZones", b"two alike"),
+            fingerprint: crate::Fingerprint::of("history.setTimeZones", b"two alike"),
         }),
         client: None,
     };
@@ -5716,7 +5716,7 @@ fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
     let fresh = || WriteRequest {
         command: Some(crate::Command {
             id: Id::from_bytes([0x5b; 16]),
-            fingerprint: crate::Fingerprint::of("history.setZones", b"two alike"),
+            fingerprint: crate::Fingerprint::of("history.setTimeZones", b"two alike"),
         }),
         ..request()
     };
@@ -5750,10 +5750,10 @@ fn a_set_decided_on_zones_that_have_changed_since_is_refused_and_a_replay_is_not
     let set = |key: u8, expected: Option<i64>, periods: Vec<ZonePeriodRow>| {
         at.library.history().set_zone_periods(
             WriteRequest {
-                method: "history.setZones",
+                method: "history.setTimeZones",
                 command: Some(crate::Command {
                     id: Id::from_bytes([key; 16]),
-                    fingerprint: crate::Fingerprint::of("history.setZones", &[key]),
+                    fingerprint: crate::Fingerprint::of("history.setTimeZones", &[key]),
                 }),
                 client: None,
             },
@@ -5813,10 +5813,10 @@ fn clearing_the_zones_moves_their_revision_on_so_none_read_before_is_not_none_re
     let set = |key: u8, expected: Option<i64>, zones: &[&str]| {
         at.library.history().set_zone_periods(
             WriteRequest {
-                method: "history.setZones",
+                method: "history.setTimeZones",
                 command: Some(crate::Command {
                     id: Id::from_bytes([key; 16]),
-                    fingerprint: crate::Fingerprint::of("history.setZones", &[key]),
+                    fingerprint: crate::Fingerprint::of("history.setTimeZones", &[key]),
                 }),
                 client: None,
             },

@@ -17,7 +17,7 @@ use gpui::{
     Pixels, RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
     Window, canvas, div, img, prelude::FluentBuilder, px,
 };
-use ritornel_contract::{ArtColor, Id, YearPlays, YearSpan};
+use ritornel_contract::{DominantColor, Id, YearPlays, YearSpan};
 use ritornel_ui::InteractiveExt as _;
 
 use crate::theme;
@@ -336,7 +336,7 @@ pub(crate) fn years(
     title: impl Into<SharedString>,
     years: &[YearPlays],
     span: YearSpan,
-    color: Option<ArtColor>,
+    color: Option<DominantColor>,
     window: &gpui::Window,
 ) -> Div {
     let accent = match tint(color) {

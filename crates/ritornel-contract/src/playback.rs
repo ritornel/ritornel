@@ -8,6 +8,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    ArtistId, CommandId, ImageId, PlayerId, QueueEntryId, RecordingId, ReleaseId, ServerId, TrackId,
+};
 use crate::{Id, Receipt};
 
 /// What the player is doing.
@@ -31,15 +34,15 @@ pub enum PlaybackStatus {
 #[serde(rename_all = "camelCase")]
 pub struct TrackSummary {
     /// The track appearance.
-    pub appearance_id: Id,
+    pub track_id: TrackId,
     /// Its recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub recording_id: Option<Id>,
+    pub recording_id: Option<RecordingId>,
     /// Its release. Left out for a loose file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub release_id: Option<Id>,
+    pub release_id: Option<ReleaseId>,
     /// The title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -67,7 +70,7 @@ pub struct TrackSummary {
     /// The cover of its release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub art_id: Option<Id>,
+    pub image_id: Option<ImageId>,
     /// The listener's stars for its recording, 0 to 100, ten to the half
     /// star. Left out when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,7 +87,7 @@ pub struct TrackSummary {
 #[serde(rename_all = "camelCase")]
 pub struct CopyInUse {
     /// The server the copy is on.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// What it is to the track: currently `master`.
     pub role: String,
     /// Its codec.
@@ -195,7 +198,7 @@ pub struct PlaybackState {
     /// The entry it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub entry_id: Option<Id>,
+    pub entry_id: Option<QueueEntryId>,
     /// That entry's place in the queue, from 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -252,31 +255,90 @@ pub enum ContextKind {
 /// Why tracks were queued, which every listen of them records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct PlayContext {
-    /// The kind.
-    pub kind: ContextKind,
-    /// What it refers to: the release, the artist, the playlist, the stored
-    /// definition or the agent's session.
-    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub reference: Option<Id>,
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum PlayContext {
+    /// Picked one by one.
+    Manual,
+    /// As an album: this release.
+    Album {
+        /// The release.
+        release_id: ReleaseId,
+    },
+    /// From this artist's page.
+    Artist {
+        /// The artist.
+        artist_id: ArtistId,
+    },
+    /// From a playlist.
+    Playlist,
+    /// From a list query.
+    Query,
+    /// By an agent.
+    Agent,
+}
+
+impl PlayContext {
+    /// The context of this kind that refers to `reference`, as a server keeps
+    /// it. An album or artist context that refers to nothing is a manual one.
+    pub fn of(kind: ContextKind, reference: Option<Id>) -> Self {
+        match (kind, reference) {
+            (ContextKind::Album, Some(release)) => Self::Album {
+                release_id: release.into(),
+            },
+            (ContextKind::Artist, Some(artist)) => Self::Artist {
+                artist_id: artist.into(),
+            },
+            (ContextKind::Manual | ContextKind::Album | ContextKind::Artist, _) => Self::Manual,
+            (ContextKind::Playlist, _) => Self::Playlist,
+            (ContextKind::Query, _) => Self::Query,
+            (ContextKind::Agent, _) => Self::Agent,
+        }
+    }
+
+    /// Its kind.
+    pub const fn kind(self) -> ContextKind {
+        match self {
+            Self::Manual => ContextKind::Manual,
+            Self::Album { .. } => ContextKind::Album,
+            Self::Artist { .. } => ContextKind::Artist,
+            Self::Playlist => ContextKind::Playlist,
+            Self::Query => ContextKind::Query,
+            Self::Agent => ContextKind::Agent,
+        }
+    }
+
+    /// What it refers to, as a server keeps it.
+    pub fn reference(self) -> Option<Id> {
+        match self {
+            Self::Album { release_id } => Some(release_id.into()),
+            Self::Artist { artist_id } => Some(artist_id.into()),
+            _ => None,
+        }
+    }
 }
 
 /// What `playback.play` plays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PlaySource {
     /// These track appearances, in this order.
     Tracks {
-        /// The appearances.
-        ids: Vec<Id>,
+        /// The tracks.
+        track_ids: Vec<TrackId>,
     },
     /// A release, in disc and track order.
     Release {
         /// The release.
-        id: Id,
+        release_id: ReleaseId,
     },
     /// Every row of a list of songs this session holds a view of, in the
     /// view's order: play from here, over a list of any length.
@@ -294,7 +356,7 @@ pub struct PlaybackGetParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
 }
 
 /// The params and the result of `playback.setMediaTarget`: the player the
@@ -308,7 +370,7 @@ pub struct MediaTarget {
     /// no media session, whatever was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
 }
 
 /// The params of `playback.play`.
@@ -319,9 +381,9 @@ pub struct PlaybackPlayParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// What to play. It replaces the queue.
     pub source: PlaySource,
     /// The track to start at, from 0. The default is the first, or with
@@ -349,11 +411,11 @@ pub struct PlaybackJumpParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The entry to play now, from its beginning.
-    pub entry_id: Id,
+    pub entry_id: QueueEntryId,
 }
 
 /// The params of `playback.pause`, `playback.resume` and `playback.stop`.
@@ -364,9 +426,9 @@ pub struct PlaybackCommandParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
 }
 
 /// The params of `playback.seek`.
@@ -377,11 +439,11 @@ pub struct PlaybackSeekParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The entry to seek in. If the player has left it, nothing changes.
-    pub entry_id: Id,
+    pub entry_id: QueueEntryId,
     /// Where to.
     pub position_ms: u64,
 }
@@ -406,12 +468,12 @@ pub struct PlaybackSkipParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The entry to skip from. If the player has left it, nothing changes,
     /// so a skip sent again cannot skip twice.
-    pub from_entry_id: Id,
+    pub from_entry_id: QueueEntryId,
     /// Which way.
     pub direction: SkipDirection,
 }
@@ -425,9 +487,9 @@ pub struct PlaybackSetParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The player's own gain, 0 to 1. It is not the system's volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -464,7 +526,7 @@ pub struct PlaybackChanged {
     /// entry: `playback.get` and the `playback` topic say where it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub entry_id: Option<Id>,
+    pub entry_id: Option<QueueEntryId>,
 }
 
 /// Which order `queue.window` reads the queue in.
@@ -490,7 +552,7 @@ pub struct QueueWindowParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The first entry, from 0.
     #[serde(default)]
     pub offset: u32,
@@ -504,7 +566,7 @@ pub struct QueueWindowParams {
     pub order: Option<QueueOrder>,
 }
 
-/// Where `queue.add` puts what it adds.
+/// Where a `queue.edit` that adds puts what it adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -518,11 +580,11 @@ pub enum QueuePlace {
     After {
         /// The entry.
         #[serde(rename = "entryId")]
-        entry_id: Id,
+        entry_id: QueueEntryId,
     },
 }
 
-/// The params of `queue.add`.
+/// The params of a `queue.edit` that adds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -530,9 +592,9 @@ pub struct QueueAddParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// What to add.
     pub source: PlaySource,
     /// Where.
@@ -556,7 +618,7 @@ pub struct QueueAddParams {
     pub play_if_empty: Option<bool>,
 }
 
-/// The params of `queue.remove`.
+/// The params of a `queue.edit` that removes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -564,19 +626,19 @@ pub struct QueueRemoveParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The entries. One the queue no longer has is passed over. Taking out
     /// the current entry moves the player to the next.
-    pub entry_ids: Vec<Id>,
-    /// As for `queue.add`.
+    pub entry_ids: Vec<QueueEntryId>,
+    /// As for an add.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub expected_revision: Option<u64>,
 }
 
-/// The params of `queue.move`.
+/// The params of a `queue.edit` that moves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -584,21 +646,21 @@ pub struct QueueMoveParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The entries, in the order they are to have.
-    pub entry_ids: Vec<Id>,
+    pub entry_ids: Vec<QueueEntryId>,
     /// Where they go: straight after the current entry, straight after
     /// another, or last, in both orders.
     pub place: QueuePlace,
-    /// As for `queue.add`.
+    /// As for an add.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub expected_revision: Option<u64>,
 }
 
-/// The params of `queue.clear`.
+/// The params of a `queue.edit` that clears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -606,13 +668,50 @@ pub struct QueueClearParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
-    /// As for `queue.add`.
+    pub command_id: CommandId,
+    /// As for an add.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub expected_revision: Option<u64>,
+}
+
+/// The params of `queue.edit`: the change to make.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum QueueEditParams {
+    /// Adds tracks.
+    Add(QueueAddParams),
+    /// Removes entries.
+    Remove(QueueRemoveParams),
+    /// Moves entries.
+    Move(QueueMoveParams),
+    /// Removes every entry.
+    Clear(QueueClearParams),
+}
+
+impl QueueEditParams {
+    /// The player it changes the queue of, where one is named.
+    pub const fn player_id(&self) -> Option<PlayerId> {
+        match self {
+            Self::Add(params) => params.player_id,
+            Self::Remove(params) => params.player_id,
+            Self::Move(params) => params.player_id,
+            Self::Clear(params) => params.player_id,
+        }
+    }
+
+    /// The command's ID.
+    pub const fn command_id(&self) -> CommandId {
+        match self {
+            Self::Add(params) => params.command_id,
+            Self::Remove(params) => params.command_id,
+            Self::Move(params) => params.command_id,
+            Self::Clear(params) => params.command_id,
+        }
+    }
 }
 
 /// One entry of the queue.
@@ -621,7 +720,7 @@ pub struct QueueClearParams {
 #[serde(rename_all = "camelCase")]
 pub struct QueueEntry {
     /// The entry.
-    pub entry_id: Id,
+    pub entry_id: QueueEntryId,
     /// Its track. Its display fields are left out when the library no
     /// longer has the appearance.
     pub track: TrackSummary,
@@ -657,7 +756,7 @@ pub struct PlaybackEvent {
     /// The selected player. Omitted for this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The state.
     pub state: PlaybackState,
 }
@@ -672,9 +771,9 @@ pub struct ProgressEvent {
     /// The selected player. Omitted for this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The entry.
-    pub entry_id: Id,
+    pub entry_id: QueueEntryId,
     /// Where in it.
     pub position_ms: u64,
     /// Whether it is playing.
@@ -690,28 +789,28 @@ pub struct QueueEvent {
     /// The selected player. Omitted for this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The queue's revision after the change.
     pub queue_revision: u64,
 }
 
-/// The params of `sources.tracks`.
+/// The params of `sources.items`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct SourcesTracksParams {
+pub struct SourcesItemsParams {
     /// An absolute path on the server: a folder in one of its roots, or a
     /// file.
     pub path: String,
 }
 
-/// The result of `sources.tracks`: the tracks of the files there, in the
+/// The result of `sources.items`: the tracks of the files there, in the
 /// order they are played: album by album, each in disc and track order. A
 /// file the library has not bound to a track yet is left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct SourceTracks {
+pub struct SourceItems {
     /// The tracks.
     pub tracks: Vec<TrackSummary>,
 }
@@ -721,7 +820,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::ReceiptStatus;
 
     #[test]
     fn an_output_says_how_it_runs_and_why_it_does_not() {
@@ -767,23 +865,25 @@ mod tests {
     #[test]
     fn a_source_is_tagged_and_a_context_names_what_it_refers_to_as_ref() {
         let params = PlaybackPlayParams {
-            player: None,
-            idempotency_key: Id::from_bytes([0xc0; 16]),
+            player_id: None,
+            command_id: (Id::from_bytes([0xc0; 16])).into(),
             source: PlaySource::Release {
-                id: Id::from_bytes([0x7e; 16]),
+                release_id: Id::from_bytes([0x7e; 16]).into(),
             },
             start: Some(2),
-            context: Some(PlayContext {
-                kind: ContextKind::Agent,
-                reference: Some(Id::from_bytes([0x5e; 16])),
+            context: Some(PlayContext::Artist {
+                artist_id: Id::from_bytes([0x5e; 16]).into(),
             }),
             shuffle: None,
         };
         let wire = json!({
-            "idempotencyKey": "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0",
-            "source": { "type": "release", "id": "7e7e7e7e-7e7e-7e7e-7e7e-7e7e7e7e7e7e" },
+            "commandId": "command_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+            "source": {
+                "type": "release",
+                "releaseId": "release_7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
+            },
             "start": 2,
-            "context": { "kind": "agent", "ref": "5e5e5e5e-5e5e-5e5e-5e5e-5e5e5e5e5e5e" },
+            "context": { "type": "artist", "artistId": "artist_5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e" },
         });
         assert_eq!(serde_json::to_value(&params).unwrap(), wire);
         assert_eq!(
@@ -795,18 +895,14 @@ mod tests {
     #[test]
     fn a_playback_command_returns_its_receipt_and_where_the_player_is() {
         let changed = PlaybackChanged {
-            receipt: Receipt {
-                command_id: Id::from_bytes([0xc1; 16]),
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+            receipt: Receipt::done((Id::from_bytes([0xc1; 16])).into(), None),
             queue_revision: 4,
             entry_id: None,
         };
         assert_eq!(
             serde_json::to_value(changed).unwrap(),
             json!({
-                "commandId": "c1c1c1c1-c1c1-c1c1-c1c1-c1c1c1c1c1c1",
+                "commandId": "command_c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
                 "status": "done",
                 "queueRevision": 4,
             })

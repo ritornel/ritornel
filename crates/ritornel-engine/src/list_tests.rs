@@ -89,7 +89,7 @@ fn artists_are_those_with_a_record_filed_a_to_z_with_hash_last() {
     // drawn without.
     let with_art = rows
         .iter()
-        .filter(|row| matches!(row, Row::Artist(artist) if artist.art_id.is_some()))
+        .filter(|row| matches!(row, Row::Artist(artist) if artist.image_id.is_some()))
         .count();
     assert!(
         with_art * 10 > rows.len() * 8,
@@ -154,7 +154,7 @@ fn albums_are_one_tile_a_record_in_each_order_with_sections() {
     assert!(
         tiles
             .iter()
-            .any(|row| matches!(row, Row::Album(a) if a.art_id.is_none()))
+            .any(|row| matches!(row, Row::Album(a) if a.image_id.is_none()))
     );
     for row in &tiles {
         let Row::Album(album) = row else { panic!() };
@@ -206,7 +206,7 @@ fn a_query_a_list_does_not_take_is_refused() {
         filter: Some(Filter {
             version: FILTER_VERSION + 1,
             predicate: Predicate::ByArtist {
-                artist_id: crate::Id::from_bytes([1; 16]),
+                artist_id: (crate::Id::from_bytes([1; 16])).into(),
             },
         }),
         ..Query::default()
@@ -230,7 +230,7 @@ fn songs_hide_the_other_versions_of_what_a_collapsed_record_shows() {
         let Row::Song(song) = row else {
             panic!("{row:?}")
         };
-        assert!(appearances.insert(song.appearance_id));
+        assert!(appearances.insert(song.track_id));
         assert!(!song.copies.is_empty());
         *recordings_by_album
             .entry(song.album_title.clone().unwrap_or_default())
@@ -464,12 +464,25 @@ fn a_row_found_by_id_or_by_the_start_of_its_name() {
     let Row::Album(fifth) = &album_rows[5] else {
         panic!()
     };
+    let id = match fifth.album {
+        AlbumRef::ReleaseGroup { id } => id.to_string(),
+        AlbumRef::Release { id } => id.to_string(),
+    };
     let key = library
         .store
-        .list_key(ListKind::Albums, &fifth.album.id().to_string())
+        .list_key(ListKind::Albums, &id)
         .unwrap()
         .unwrap();
     assert_eq!(albums.ids.iter().position(|id| *id == key), Some(5));
+    // A group's ID named as a release's names no row, and its bare UUID, as
+    // an earlier client sends it, still names the group.
+    let AlbumRef::ReleaseGroup { id: group } = fifth.album else {
+        panic!("a record shown as one tile is a release group");
+    };
+    let as_release = ritornel_contract::ReleaseId::from(crate::Id::from(group)).to_string();
+    let locate = |id: &str| library.store.list_key(ListKind::Albums, id).unwrap();
+    assert_eq!(locate(&as_release), None);
+    assert_eq!(locate(&crate::Id::from(group).to_string()), Some(key));
 }
 
 #[test]
@@ -592,8 +605,8 @@ fn a_scanned_root_is_listed_as_the_scan_made_it() {
         Some("Moss Arcade")
     );
     assert_eq!((album.year, album.track_count), (Some(2004), 2));
-    assert!(album.art_id.is_some());
-    assert_eq!(artist.art_id, album.art_id);
+    assert!(album.image_id.is_some());
+    assert_eq!(artist.image_id, album.image_id);
     let quality = album.quality.as_ref().unwrap();
     assert_eq!(
         (quality.best.codec.as_str(), quality.varies),
@@ -882,7 +895,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     assert_eq!(tracks.as_ref().map(Vec::len), Some(1), "{tracks:?}");
     let page = rig
         .library
-        .album_page(ritornel_contract::AlbumRef::Release { id: public })
+        .album_page(ritornel_contract::AlbumRef::Release { id: public.into() })
         .unwrap();
     assert_eq!(
         page.as_ref().and_then(|p| p.tile.title.as_deref()),
@@ -890,7 +903,9 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     );
     let page = rig
         .library
-        .album_page(ritornel_contract::AlbumRef::ReleaseGroup { id: group_id })
+        .album_page(ritornel_contract::AlbumRef::ReleaseGroup {
+            id: group_id.into(),
+        })
         .unwrap();
     assert_eq!(
         page.as_ref().and_then(|p| p.tile.title.as_deref()),
@@ -1105,7 +1120,7 @@ fn played_and_rated() -> Library {
     for (at, row) in rows(&library, &songs).into_iter().enumerate().take(30) {
         let Row::Song(song) = row else { panic!() };
         let request = WriteRequest {
-            method: "ratings.set",
+            method: "library.setRating",
             command: None,
             client: None,
         };
@@ -1113,7 +1128,7 @@ fn played_and_rated() -> Library {
         library
             .store
             .history()
-            .set_rating(request, song.recording_id, Some(stars), |_, _| {
+            .set_rating(request, song.recording_id.into(), Some(stars), |_, _| {
                 String::new()
             })
             .unwrap();
@@ -1235,7 +1250,7 @@ fn a_song_no_file_reaches_any_more_keeps_its_record_in_no_list() {
         ];
         song_rows(&library, &narrowed(Predicate::All { of }))
             .iter()
-            .map(|song| song.appearance_id)
+            .map(|song| song.track_id.into())
             .collect()
     };
     let versions = |album: AlbumRef| -> i64 {
@@ -1296,19 +1311,15 @@ fn a_set_of_artists_records_or_songs_is_those_and_no_others() {
     let library = library(60);
     let songs = song_rows(&library, &Query::default());
     let albums = album_rows(&library, &Query::default());
-    let chosen: Vec<_> = songs
-        .iter()
-        .take(3)
-        .map(|song| song.appearance_id)
-        .collect();
+    let chosen: Vec<_> = songs.iter().take(3).map(|song| song.track_id).collect();
     let mut found: Vec<_> = song_rows(
         &library,
         &narrowed(Predicate::Tracks {
-            appearance_ids: chosen.clone(),
+            track_ids: chosen.clone(),
         }),
     )
     .iter()
-    .map(|song| song.appearance_id)
+    .map(|song| song.track_id)
     .collect();
     let mut wanted = chosen;
     found.sort();
@@ -1348,9 +1359,7 @@ fn a_set_of_artists_records_or_songs_is_those_and_no_others() {
     for none in [
         Predicate::Artists { artist_ids: vec![] },
         Predicate::Albums { albums: vec![] },
-        Predicate::Tracks {
-            appearance_ids: vec![],
-        },
+        Predicate::Tracks { track_ids: vec![] },
     ] {
         assert!(song_rows(&library, &narrowed(none)).is_empty());
     }
@@ -1376,7 +1385,7 @@ fn records_of_a_kind_are_with_the_songs_on_them() {
         // A record is of one kind, and so is each song on it.
         for song in &songs {
             assert!(song.release_id.is_some(), "{kind:?}");
-            assert!(seen.insert(song.appearance_id), "{kind:?}");
+            assert!(seen.insert(song.track_id), "{kind:?}");
         }
         for album in &albums {
             assert!(
@@ -1434,13 +1443,13 @@ fn a_figure_or_a_set_no_list_takes_is_refused() {
         (
             ListKind::Songs,
             Predicate::Tracks {
-                appearance_ids: vec![id; ritornel_contract::MAX_FILTER_IDS + 1],
+                track_ids: vec![id.into(); ritornel_contract::MAX_FILTER_IDS + 1],
             },
         ),
         (
             ListKind::Albums,
             Predicate::Tracks {
-                appearance_ids: vec![id],
+                track_ids: vec![id.into()],
             },
         ),
         (ListKind::Artists, Predicate::AddedWithin { days: 1 }),

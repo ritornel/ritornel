@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use ritornel_contract::{ArtistRow, Id, ListKind, Query, Row};
 
-use crate::artist_pictures::PicturesImported;
+use crate::artist_pictures::ImagesImported;
 use crate::covers::Covers;
 use crate::platform::{link_file, link_folder, set_listable};
 use crate::scan_tests::Rig;
@@ -64,7 +64,7 @@ fn rig() -> (Rig, Scratch) {
     (rig, folder)
 }
 
-fn import(rig: &Rig, folder: &Path, key: u8) -> Result<PicturesImported, Error> {
+fn import(rig: &Rig, folder: &Path, key: u8) -> Result<ImagesImported, Error> {
     import_checked(
         rig,
         &crate::artist_pictures::check_picture_folder(folder)?,
@@ -74,9 +74,9 @@ fn import(rig: &Rig, folder: &Path, key: u8) -> Result<PicturesImported, Error> 
 
 fn import_checked(
     rig: &Rig,
-    folder: &crate::artist_pictures::PictureFolder,
+    folder: &crate::artist_pictures::ImageFolder,
     key: u8,
-) -> Result<PicturesImported, Error> {
+) -> Result<ImagesImported, Error> {
     let request = WriteRequest {
         method: "artists.importPictures",
         command: Some(Command {
@@ -85,7 +85,7 @@ fn import_checked(
         }),
         client: None,
     };
-    let slot = Arc::new(Mutex::new(PicturesImported::default()));
+    let slot = Arc::new(Mutex::new(ImagesImported::default()));
     let kept = Arc::clone(&slot);
     rig.library
         .import_artist_pictures(request, "artists", folder, move |counts, _| {
@@ -121,7 +121,7 @@ fn named<'a>(rows: &'a [ArtistRow], name: &str) -> &'a ArtistRow {
 fn portraits_are_matched_by_id_and_by_name_and_drawn_in_place_of_covers() {
     let (rig, folder) = rig();
     let before = artists(&rig);
-    let cover = named(&before, "Moss Arcade").art_id;
+    let cover = named(&before, "Moss Arcade").image_id;
     assert!(cover.is_some());
     assert!(!named(&before, "Moss Arcade").portrait);
 
@@ -147,7 +147,7 @@ fn portraits_are_matched_by_id_and_by_name_and_drawn_in_place_of_covers() {
     let counts = import(&rig, folder.path(), 0xa1).unwrap();
     assert_eq!(
         counts,
-        PicturesImported {
+        ImagesImported {
             artists: 2,
             by_mbid: 1,
             by_name: 1,
@@ -160,7 +160,7 @@ fn portraits_are_matched_by_id_and_by_name_and_drawn_in_place_of_covers() {
     let after = artists(&rig);
     let moss = named(&after, "Moss Arcade");
     assert!(moss.portrait);
-    assert_ne!(moss.art_id, cover);
+    assert_ne!(moss.image_id, cover);
     assert!(named(&after, "Various Artists").portrait);
     assert_eq!(
         rig.rows("SELECT matched_by, path, source, chosen_by FROM artist_image ORDER BY id"),
@@ -173,12 +173,14 @@ fn portraits_are_matched_by_id_and_by_name_and_drawn_in_place_of_covers() {
     // It is served from the folder at a cover's sizes, with its colour.
     let cache = Scratch::new();
     let covers = Covers::new(cache.path()).unwrap();
-    let art = moss.art_id.unwrap();
-    let rendered = covers.render(&rig.library, &rig.server, art, 64).unwrap();
+    let art = moss.image_id.unwrap();
+    let rendered = covers
+        .render(&rig.library, &rig.server, art.into(), 64)
+        .unwrap();
     let decoded = image::load_from_memory(&rendered.bytes).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (30, 30));
     let color = covers
-        .color(&rig.library, &rig.server, art)
+        .color(&rig.library, &rig.server, art.into())
         .unwrap()
         .unwrap();
     assert!(color.hue < 10 || color.hue > 350, "{color:?}");
@@ -260,7 +262,7 @@ fn an_import_again_changes_nothing_and_a_portrait_no_longer_chosen_is_dropped() 
     assert!(rig.rows(rows).is_empty());
     let moss = artists(&rig);
     let moss = named(&moss, "Moss Arcade");
-    assert!(!moss.portrait && moss.art_id.is_some());
+    assert!(!moss.portrait && moss.image_id.is_some());
 }
 
 #[test]
@@ -316,7 +318,7 @@ fn a_portrait_that_cannot_be_read_is_counted_and_a_folder_of_another_kind_refuse
 
 /// Runs an import on a thread of its own, and fails rather than waits if
 /// it has not finished in ten seconds.
-fn import_within(rig: Rig, folder: std::path::PathBuf, key: u8) -> (Rig, PicturesImported) {
+fn import_within(rig: Rig, folder: std::path::PathBuf, key: u8) -> (Rig, ImagesImported) {
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let counts = import(&rig, &folder, key).unwrap();
@@ -409,7 +411,7 @@ fn named_art(rig: &Rig, name: &str) -> Id {
     let rows = artists(rig);
     let artist = named(&rows, name);
     assert!(artist.portrait, "{name}");
-    artist.art_id.unwrap()
+    artist.image_id.unwrap().into()
 }
 
 #[test]
@@ -543,7 +545,7 @@ fn a_picture_disk_that_goes_away_mid_import_drops_no_portrait() {
     let rows = "SELECT artist_id, image_id, path FROM artist_image ORDER BY id";
     let (held, revision) = (rig.rows(rows), rig.library.meta().unwrap().revision);
     assert_eq!(held.len(), 1);
-    let refresh = |checked: &crate::artist_pictures::PictureFolder| {
+    let refresh = |checked: &crate::artist_pictures::ImageFolder| {
         let request = WriteRequest {
             method: "artists.refreshPictures",
             command: None,
@@ -615,7 +617,7 @@ fn artist_portraits_by_name_returns_unique_portraits_and_drops_collisions() {
         .find(|artist| artist.name.as_deref() == Some("Moss Arcade"))
         .expect("Moss Arcade artist row");
     assert!(moss.portrait);
-    let expected = moss.art_id.expect("Moss Arcade portrait imported");
+    let expected = Id::from(moss.image_id.expect("Moss Arcade portrait imported"));
 
     let portraits = rig.library.artist_portraits_by_name().unwrap();
     assert_eq!(

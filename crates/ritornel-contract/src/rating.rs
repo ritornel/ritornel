@@ -4,25 +4,26 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, Receipt};
+use crate::Receipt;
+use crate::{CommandId, RecordingId};
 
 /// The highest rating: five stars.
 pub const MAX_RATING: u32 = 100;
 
-/// The params of `ratings.set`.
+/// The params of `library.setRating`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RatingSetParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The recording.
-    pub recording_id: Id,
+    pub recording_id: RecordingId,
     /// Its stars, 0 to 100, ten to the half star; `null` takes them away.
     pub rating: Option<u32>,
 }
 
-/// The result of `ratings.set`.
+/// The result of `library.setRating`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +33,7 @@ pub struct RatingSet {
     pub receipt: Receipt,
     /// The recording, as it is now: one merged since is named by the one
     /// it was merged into.
-    pub recording_id: Id,
+    pub recording_id: RecordingId,
     /// Its stars now.
     pub rating: Option<u32>,
 }
@@ -46,8 +47,8 @@ mod tests {
     #[test]
     fn taking_the_stars_away_is_a_rating_of_null() {
         let wire = json!({
-            "idempotencyKey": "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0",
-            "recordingId": "7e7e7e7e-7e7e-7e7e-7e7e-7e7e7e7e7e7e",
+            "commandId": "command_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+            "recordingId": "recording_7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
             "rating": null,
         });
         let params: RatingSetParams = serde_json::from_value(wire.clone()).unwrap();

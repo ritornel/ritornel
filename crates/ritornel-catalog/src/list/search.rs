@@ -538,7 +538,7 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
         if let Row::Song(song) = row {
             results.songs.push(SongFound {
                 song,
-                art_id: covers.get(key).copied(),
+                image_id: covers.get(key).copied().map(Into::into),
             });
         }
     }

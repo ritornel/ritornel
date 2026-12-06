@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, relative,
 };
-use ritornel_contract::{SyncDeviceActionKind, SyncDeviceActionReason};
+use ritornel_contract::{SyncActionKind, SyncActionReason};
 use ritornel_ui::InteractiveExt as _;
 
 use super::{chevron, words};
@@ -39,14 +39,14 @@ pub(super) enum Tone {
 
 /// The pill for a kind of action, and its tone.
 pub(super) fn kind_pill(
-    kind: Option<SyncDeviceActionKind>,
-    reason: Option<SyncDeviceActionReason>,
+    kind: Option<SyncActionKind>,
+    reason: Option<SyncActionReason>,
 ) -> (&'static str, Tone) {
     match kind {
         // A group whose actions do not all do the same.
         None => ("Several", Tone::Quiet),
-        Some(SyncDeviceActionKind::Add) => ("Add", Tone::Add),
-        Some(SyncDeviceActionKind::Remove) => ("Remove", Tone::Remove),
+        Some(SyncActionKind::Add) => ("Add", Tone::Add),
+        Some(SyncActionKind::Remove) => ("Remove", Tone::Remove),
         Some(kind) => (words::kind(kind, reason), Tone::Quiet),
     }
 }

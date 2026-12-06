@@ -12,7 +12,7 @@ use ritornel_contract::route;
 use ritornel_contract::{
     CONTRACT_VERSION, ContractRange, Id, InviteLink, LinkGranted, LinkRequest,
     MIN_CONTRACT_VERSION, NONCE_PARAM, PublicDescriptor, SecretString, ServerRole,
-    descriptor_proof, hex, legacy_contract_version, link_request_proof,
+    descriptor_proof, hex, link_request_proof,
 };
 use ritornel_engine::{Client, Entropy, LinkSession, SessionToken, Signer, SubjectKind};
 
@@ -545,29 +545,28 @@ pub(crate) async fn reach(
     let descriptor: PublicDescriptor = match serde_json::from_slice(&answer.body) {
         Ok(descriptor) => descriptor,
         Err(_) => {
-            if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&answer.body)
-                && let Some(version) = legacy_contract_version(&raw)
-            {
-                return Err(format!(
-                    "this server and its hub speak incompatible versions of the contract \
-                     (the hub {version}, this server {CONTRACT_VERSION} \
-                     [min {MIN_CONTRACT_VERSION}]): update the hub, which is the older"
-                ));
-            }
-            return Err("what answered is not a Ritornel server".to_owned());
+            return Err(match advertised_range(&answer.body) {
+                Some(hub) if !ContractRange::CURRENT.overlaps(hub) => versions_incompatible(
+                    hub.version,
+                    hub.min,
+                    CONTRACT_VERSION,
+                    MIN_CONTRACT_VERSION,
+                ),
+                _ => "what answered is not a Ritornel server".to_owned(),
+            });
         }
     };
     let proof = descriptor
         .proof
         .as_deref()
         .and_then(hex::decode_array::<64>);
-    let proved = descriptor.server_id == hub
+    let proved = descriptor.server_id == hub.into()
         && descriptor.public_key.as_deref() == Some(hex::encode(key).as_str())
         && proof.is_some_and(|proof| {
             ritornel_engine::verify_signature(
                 key,
                 &descriptor_proof(
-                    hub,
+                    hub.into(),
                     descriptor.contract_version,
                     descriptor.min_contract_version,
                     &nonce,
@@ -593,6 +592,22 @@ pub(crate) async fn reach(
         return Err("that server is no longer a library's hub".to_owned());
     }
     Ok(descriptor)
+}
+
+/// The contract range a peer's descriptor or link request says it speaks,
+/// read from its JSON alone, for one of another version whose other fields
+/// this server cannot read. One that names no floor has its own version as
+/// its floor, as releases before floors did. A floor that is not a number,
+/// or above the version, is no range.
+pub(crate) fn advertised_range(body: &[u8]) -> Option<ContractRange> {
+    let raw: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let number = |value: &serde_json::Value| u32::try_from(value.as_u64()?).ok();
+    let version = number(raw.get("contractVersion")?)?;
+    let min = match raw.get("minContractVersion") {
+        Some(min) => number(min)?,
+        None => version,
+    };
+    Some(ContractRange::new(version, min)).filter(|range| range.is_valid())
 }
 
 /// What a satellite is told when it and its hub have no overlapping contract
@@ -629,11 +644,11 @@ pub(crate) async fn request(
 ) -> Result<LinkGranted, String> {
     let asked = LinkRequest {
         secret: SecretString::new(hex::encode(&invite.secret)),
-        server_id,
+        server_id: server_id.into(),
         name: name.to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
-            invite.hub,
+            invite.hub.into(),
             server_id,
             CONTRACT_VERSION,
             MIN_CONTRACT_VERSION,
@@ -665,6 +680,28 @@ pub(crate) async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_descriptor_is_read_for_its_range() {
+        let v14 = serde_json::json!({
+            "serverId": "11111111-1111-1111-1111-111111111111",
+            "contractVersion": 14,
+            "minContractVersion": 14,
+        });
+        let range = advertised_range(v14.to_string().as_bytes()).unwrap();
+        assert_eq!((range.version, range.min), (14, 14));
+        assert!(!ContractRange::CURRENT.overlaps(range));
+        let v12 = serde_json::json!({ "contractVersion": 12 });
+        let range = advertised_range(v12.to_string().as_bytes()).unwrap();
+        assert_eq!((range.version, range.min), (12, 12));
+        assert_eq!(advertised_range(b"<html>"), None);
+        for unreadable in [
+            serde_json::json!({ "contractVersion": 14, "minContractVersion": "bad" }),
+            serde_json::json!({ "contractVersion": 14, "minContractVersion": 15 }),
+        ] {
+            assert_eq!(advertised_range(unreadable.to_string().as_bytes()), None);
+        }
+    }
 
     #[test]
     fn an_invite_works_once_and_wrong_secrets_end_none() {
@@ -726,7 +763,7 @@ mod tests {
 
     #[test]
     fn a_new_listen_record_is_a_new_contract() {
-        // `link.listen` carries the listen record as JSON, which the
+        // `link.observation` carries the listen record as JSON, which the
         // contract's digest does not see. A hub and a satellite that agree
         // on the contract must agree on the record too, so a change to the
         // record raises CONTRACT_VERSION, and this pair with it.
@@ -735,7 +772,7 @@ mod tests {
                 ritornel_contract::CONTRACT_VERSION,
                 ritornel_engine::LISTEN_RECORD_VERSION
             ),
-            (14, 1),
+            (15, 1),
             "the listen record changed: raise CONTRACT_VERSION too"
         );
     }

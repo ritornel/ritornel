@@ -51,7 +51,7 @@ fn rig() -> Rig {
     // Where the listener was, so that a scrobble has a local date.
     crate::History::new(&library)
         .set_zone_periods(
-            request("history.setZones"),
+            request("history.setTimeZones"),
             listener,
             None,
             vec![ZonePeriodRow {
@@ -438,7 +438,7 @@ fn an_artist_with_no_files_is_heard_by_their_name_spelled_as_played_most() {
             albums[0].name.as_str(),
             albums[0].artist_name.as_str(),
             albums[0].heard.plays,
-            albums[0].album_id
+            albums[0].release_group_id
         ),
         ("Harbour", "Odile Castellan", 3, None)
     );
@@ -498,7 +498,13 @@ fn an_album_the_library_lacks_is_heard_under_the_librarys_artist() {
     let mut albums: Vec<(String, u64, bool)> = rig
         .albums()
         .into_iter()
-        .map(|album| (album.name, album.heard.plays, album.album_id.is_some()))
+        .map(|album| {
+            (
+                album.name,
+                album.heard.plays,
+                album.release_group_id.is_some(),
+            )
+        })
         .collect();
     albums.sort();
     assert_eq!(
@@ -647,7 +653,10 @@ fn a_record_bought_later_takes_its_plays_and_its_row_stays_one() {
     ]);
     let before = rig.albums();
     assert_eq!(before.len(), 1);
-    assert_eq!((before[0].heard.plays, before[0].album_id), (3, None));
+    assert_eq!(
+        (before[0].heard.plays, before[0].release_group_id),
+        (3, None)
+    );
     let incremental = rig.links();
     rig.rebuild();
     assert_eq!(rig.links(), incremental, "a rebuild links as ingest did");
@@ -660,7 +669,7 @@ fn a_record_bought_later_takes_its_plays_and_its_row_stays_one() {
     let after = rig.albums();
     assert_eq!(after.len(), 1, "{after:?}");
     assert_eq!(after[0].heard.plays, 3);
-    assert!(after[0].album_id.is_some());
+    assert!(after[0].release_group_id.is_some());
     assert_eq!(after[0].key, before[0].key);
     let artists = rig.artists();
     assert_eq!(
@@ -810,7 +819,7 @@ fn a_record_whose_files_are_retired_stays_one_entry_found_by_its_keys() {
     let albums = rig.albums();
     assert_eq!(albums.len(), 1, "{albums:?}");
     assert_eq!(
-        (albums[0].heard.plays, albums[0].album_id.is_some()),
+        (albums[0].heard.plays, albums[0].release_group_id.is_some()),
         (2, true)
     );
     assert_eq!(

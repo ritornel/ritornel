@@ -8,7 +8,7 @@ use std::path::Path;
 use ritornel_client::contract::methods::{LinkInvite as Invite, LinkManage, LinkStatusCall};
 use ritornel_client::contract::{
     HubStatus, Id, LinkInvite, LinkInviteParams, LinkManageParams, LinkStatus, NoParams, SecretUrl,
-    ServerRole, TokenRole,
+    ServerId, ServerRole, TokenRole,
 };
 use ritornel_client::local;
 
@@ -46,7 +46,7 @@ pub(crate) fn link(
             let managed = server::ask_for(&args.server, env, Some(JOIN_WAIT), async |client| {
                 client
                     .call::<LinkManage>(&LinkManageParams::Join {
-                        idempotency_key: ritornel_client::idempotency_key()?,
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                         link: SecretUrl::new(link),
                     })
                     .await
@@ -58,8 +58,8 @@ pub(crate) fn link(
             let status = server::ask(&args.server, env, async |client| {
                 let server_id = match target {
                     None => None,
-                    Some(target) => match target.parse() {
-                        Ok(id) => Some(id),
+                    Some(target) => match target.parse::<ServerId>() {
+                        Ok(id) => Some(id.into()),
                         Err(_) => {
                             let linked = client.call::<LinkStatusCall>(&NoParams {}).await?;
                             match satellite(&linked, target) {
@@ -71,8 +71,8 @@ pub(crate) fn link(
                 };
                 let managed = client
                     .call::<LinkManage>(&LinkManageParams::Unlink {
-                        idempotency_key: ritornel_client::idempotency_key()?,
-                        server_id,
+                        command_id: (ritornel_client::idempotency_key()?).into(),
+                        server_id: server_id.map(Into::into),
                     })
                     .await?;
                 Ok(Ok(managed.link_status))
@@ -84,7 +84,7 @@ pub(crate) fn link(
             let managed = server::ask_for(args, env, Some(JOIN_WAIT), async |client| {
                 client
                     .call::<LinkManage>(&LinkManageParams::Rotate {
-                        idempotency_key: ritornel_client::idempotency_key()?,
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                     })
                     .await
             })?;
@@ -146,7 +146,7 @@ fn first_line(from: &mut dyn BufRead) -> Result<String, Error> {
 /// satellite.
 fn satellite(status: &LinkStatus, target: &str) -> Result<Id, &'static str> {
     match server::match_name(&status.satellites, target, |satellite| &satellite.name) {
-        server::NameMatch::One(satellite) => Ok(satellite.server_id),
+        server::NameMatch::One(satellite) => Ok(satellite.server_id.into()),
         server::NameMatch::NotFound => {
             Err("no satellite has that name; see `ritornelctl link status`")
         }
@@ -261,9 +261,9 @@ mod tests {
 
     fn hub(route: Option<&str>, answers: Option<bool>) -> HubStatus {
         HubStatus {
-            server_id: ritornel_client::contract::Id::from_bytes([1; 16]),
+            server_id: (ritornel_client::contract::Id::from_bytes([1; 16])).into(),
             name: "Studio Mac".to_owned(),
-            library_id: ritornel_client::contract::Id::from_bytes([2; 16]),
+            library_id: (ritornel_client::contract::Id::from_bytes([2; 16])).into(),
             epoch: 1,
             routes: [
                 "studio-mac.local:4747",
@@ -379,7 +379,7 @@ mod tests {
         use ritornel_client::contract::{Awake, SatelliteStatus};
         let satellites = [(1, "Desk"), (2, "Attic"), (3, "Attic")]
             .map(|(id, name)| SatelliteStatus {
-                server_id: Id::from_bytes([id; 16]),
+                server_id: (Id::from_bytes([id; 16])).into(),
                 name: name.to_owned(),
                 linked_at_ms: 0,
                 permissions: Vec::new(),
@@ -413,7 +413,7 @@ mod tests {
         let sigma = LinkStatus {
             satellites: [(4, "ΟΣ"), (5, "Οσ")]
                 .map(|(byte, name)| SatelliteStatus {
-                    server_id: Id::from_bytes([byte; 16]),
+                    server_id: (Id::from_bytes([byte; 16])).into(),
                     name: name.to_owned(),
                     ..status.satellites[0].clone()
                 })
@@ -430,7 +430,7 @@ mod tests {
 
         let circled = LinkStatus {
             satellites: vec![SatelliteStatus {
-                server_id: Id::from_bytes([8; 16]),
+                server_id: (Id::from_bytes([8; 16])).into(),
                 name: "Room \u{2460}".to_owned(),
                 ..status.satellites[0].clone()
             }],
@@ -471,7 +471,7 @@ mod tests {
             role: ritornel_client::contract::ServerRole::Hub,
             hub: None,
             satellites: vec![ritornel_client::contract::SatelliteStatus {
-                server_id: ritornel_client::contract::Id::from_bytes([9; 16]),
+                server_id: (ritornel_client::contract::Id::from_bytes([9; 16])).into(),
                 name: "sat\x1b[31m\nfake".to_owned(),
                 linked_at_ms: 0,
                 permissions: Vec::new(),

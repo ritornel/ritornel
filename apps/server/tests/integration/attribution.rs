@@ -9,16 +9,16 @@ use std::sync::Arc;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    CorrectionsKeepApart, CorrectionsUndo, HistorySetZones, HistoryZones, ImportsApply,
-    ImportsDryRun, ImportsStage, ImportsUndo, JobsGet, LibraryCreate, LinkInvite, LinkManage,
-    Method, QueueAdd, RatingsSet, ScanStart, SourcesAdd, SourcesList,
+    CurationApply, HistorySetTimeZones, HistoryTimeZones, ImportsRun, ImportsStage, JobsGet,
+    LibraryCreate, LibraryScan, LibrarySetRating, LinkInvite, LinkManage, Method, QueueEdit,
+    SourcesAdd, SourcesList,
 };
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, Id, ImportsRunParams, ImportsStageParams,
-    JobGetParams, JobState, KeepApartParams, LibraryCreateParams, LinkInviteParams,
-    LinkManageParams, NoParams, PermissionSet, PlaySource, QueueAddParams, QueuePlace,
-    RatingSetParams, ScanStartParams, SetZonesParams, SourcesAddParams, SpotifyStream, TokenRole,
-    UndoParams, ZonePeriod,
+    CONTRACT_VERSION, ClientKind, CurationApplyParams, ErrorCode, HelloParams, Id, ImportAction,
+    ImportsRunParams, ImportsStageParams, JobGetParams, JobState, KeepApartParams,
+    LibraryCreateParams, LinkInviteParams, LinkManageParams, NoParams, PermissionSet, PlaySource,
+    QueueAddParams, QueueEditParams, QueuePlace, RatingSetParams, ScanStartParams,
+    SetTimeZonesParams, SourcesAddParams, SpotifyStream, TimeZonePeriod, TokenRole, UndoParams,
 };
 use ritornel_engine::{OsEntropy, SubjectKind, SystemClock};
 use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server};
@@ -109,11 +109,16 @@ fn newest(data_dir: &Path, table: &str) -> Who {
 
 /// Who the newest library revision of `M` was made for.
 fn revised<M: Method>(data_dir: &Path) -> Who {
+    revised_as(data_dir, M::NAME)
+}
+
+/// Who the newest library revision written as `method` was made for.
+fn revised_as(data_dir: &Path, method: &str) -> Who {
     library(data_dir)
         .query_row(
             "SELECT actor_kind, actor_session_uuid FROM library_revision
              WHERE method = ?1 ORDER BY rev DESC LIMIT 1",
-            [M::NAME],
+            [method],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap()
@@ -128,13 +133,13 @@ async fn scanned(scratch: &Scratch, client: &Client) {
     std::fs::copy(fixtures.join("b.no-artist.flac"), other).unwrap();
     client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
     let source = client
         .call::<SourcesAdd>(&SourcesAddParams {
-            idempotency_key: key(),
+            command_id: key().into(),
             name: "music".to_owned(),
             path: folder.to_str().unwrap().to_owned(),
         })
@@ -142,14 +147,14 @@ async fn scanned(scratch: &Scratch, client: &Client) {
         .unwrap()
         .source;
     let job = client
-        .call::<ScanStart>(&ScanStartParams {
-            idempotency_key: key(),
+        .call::<LibraryScan>(&ScanStartParams {
+            command_id: key().into(),
             source_id: source.source_id,
         })
         .await
         .unwrap()
         .job;
-    until_ended(client, job.job_id).await;
+    until_ended(client, job.job_id.into()).await;
 }
 
 /// The public ID of the first row of `table`.
@@ -188,7 +193,7 @@ fn two_releases(data_dir: &Path) -> Vec<Id> {
 async fn until_ended(client: &Client, job: Id) {
     loop {
         let found = client
-            .call::<JobsGet>(&JobGetParams { job_id: job })
+            .call::<JobsGet>(&JobGetParams { job_id: job.into() })
             .await
             .unwrap()
             .job;
@@ -206,40 +211,47 @@ async fn until_ended(client: &Client, job: Id) {
 /// zones, and an import applied and undone by its job.
 async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
     client
-        .call::<RatingsSet>(&RatingSetParams {
-            idempotency_key: key(),
-            recording_id: row(data_dir, "recording"),
+        .call::<LibrarySetRating>(&RatingSetParams {
+            command_id: key().into(),
+            recording_id: (row(data_dir, "recording")).into(),
             rating: Some(80),
         })
         .await
         .unwrap();
     assert_eq!(&newest(data_dir, "listener_rating"), by);
-    assert_eq!(&revised::<RatingsSet>(data_dir), by);
+    assert_eq!(&revised::<LibrarySetRating>(data_dir), by);
 
     let kept = client
-        .call::<CorrectionsKeepApart>(&KeepApartParams {
-            idempotency_key: key(),
-            releases: two_releases(data_dir),
-        })
+        .call::<CurationApply>(&CurationApplyParams::KeepApart(KeepApartParams {
+            command_id: key().into(),
+            release_ids: two_releases(data_dir)
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+        }))
         .await
         .unwrap();
     assert_eq!(&newest(data_dir, "curation_decision"), by);
-    assert_eq!(&revised::<CorrectionsKeepApart>(data_dir), by);
+    assert_eq!(&revised::<CurationApply>(data_dir), by);
     client
-        .call::<CorrectionsUndo>(&UndoParams {
-            idempotency_key: key(),
-            answers: kept.answers.iter().map(|answer| answer.answer_id).collect(),
-        })
+        .call::<CurationApply>(&CurationApplyParams::Undo(UndoParams {
+            command_id: key().into(),
+            decision_ids: kept
+                .answers
+                .iter()
+                .map(|answer| answer.decision_id)
+                .collect(),
+        }))
         .await
         .unwrap();
     assert_eq!(&newest(data_dir, "curation_decision"), by);
-    assert_eq!(&revised::<CorrectionsUndo>(data_dir), by);
+    assert_eq!(&revised::<CurationApply>(data_dir), by);
 
-    let zones = client.call::<HistoryZones>(&NoParams {}).await.unwrap();
+    let zones = client.call::<HistoryTimeZones>(&NoParams {}).await.unwrap();
     client
-        .call::<HistorySetZones>(&SetZonesParams {
-            idempotency_key: key(),
-            periods: vec![ZonePeriod {
+        .call::<HistorySetTimeZones>(&SetTimeZonesParams {
+            command_id: key().into(),
+            periods: vec![TimeZonePeriod {
                 zone: "Europe/London".to_owned(),
                 from: None,
                 until: None,
@@ -248,13 +260,13 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
         })
         .await
         .unwrap();
-    assert_eq!(&revised::<HistorySetZones>(data_dir), by);
+    assert_eq!(&revised::<HistorySetTimeZones>(data_dir), by);
 
     let run = key();
     client
         .call::<ImportsStage>(&ImportsStageParams {
-            idempotency_key: key(),
-            run_id: run,
+            command_id: key().into(),
+            import_run_id: run.into(),
             piece: 0,
             pieces: 1,
             reader: "ritornelctl 0.1.0".to_owned(),
@@ -263,13 +275,28 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
         .await
         .unwrap();
     let params = || ImportsRunParams {
-        idempotency_key: key(),
-        run_id: run,
+        command_id: key().into(),
+        action: ImportAction::DryRun,
+        import_run_id: run.into(),
     };
-    let job = client.call::<ImportsDryRun>(&params()).await.unwrap().job;
-    until_ended(client, job.job_id).await;
-    let job = client.call::<ImportsApply>(&params()).await.unwrap().job;
-    until_ended(client, job.job_id).await;
+    let job = client
+        .call::<ImportsRun>(&ImportsRunParams {
+            action: ImportAction::DryRun,
+            ..params()
+        })
+        .await
+        .unwrap()
+        .job;
+    until_ended(client, job.job_id.into()).await;
+    let job = client
+        .call::<ImportsRun>(&ImportsRunParams {
+            action: ImportAction::Apply,
+            ..params()
+        })
+        .await
+        .unwrap()
+        .job;
+    until_ended(client, job.job_id.into()).await;
     let asked: Option<[u8; 16]> = library(data_dir)
         .query_row(
             "SELECT session_uuid FROM import_run ORDER BY id DESC LIMIT 1",
@@ -278,10 +305,17 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
         )
         .unwrap();
     assert_eq!(asked, by.1);
-    assert_eq!(&revised::<ImportsApply>(data_dir), by);
-    let job = client.call::<ImportsUndo>(&params()).await.unwrap().job;
-    until_ended(client, job.job_id).await;
-    assert_eq!(&revised::<ImportsUndo>(data_dir), by);
+    assert_eq!(&revised_as(data_dir, "imports.apply"), by);
+    let job = client
+        .call::<ImportsRun>(&ImportsRunParams {
+            action: ImportAction::Undo,
+            ..params()
+        })
+        .await
+        .unwrap()
+        .job;
+    until_ended(client, job.job_id.into()).await;
+    assert_eq!(&revised_as(data_dir, "imports.undo"), by);
 
     // Each job names the session too, in the hub's own database.
     let jobs: BTreeSet<Vec<u8>> = Connection::open(data_dir.join("server.db"))
@@ -342,12 +376,15 @@ async fn a_retry_by_another_session_replays_the_receipt_and_leaves_the_first_one
         scanned(&running.scratch, &owner).await;
         let agent_client = as_client(&running.server, agent, SubjectKind::Agent).await;
         let rating = RatingSetParams {
-            idempotency_key: key(),
-            recording_id: row(&data_dir, "recording"),
+            command_id: key().into(),
+            recording_id: (row(&data_dir, "recording")).into(),
             rating: Some(60),
         };
-        let first = agent_client.call::<RatingsSet>(&rating).await.unwrap();
-        let again = owner.call::<RatingsSet>(&rating).await.unwrap();
+        let first = agent_client
+            .call::<LibrarySetRating>(&rating)
+            .await
+            .unwrap();
+        let again = owner.call::<LibrarySetRating>(&rating).await.unwrap();
         assert_eq!(first, again);
         assert_eq!(newest(&data_dir, "listener_rating"), who("agent", agent));
         running.server.stop().await.unwrap();
@@ -397,7 +434,7 @@ async fn what_a_satellite_sends_is_attributed_to_the_satellite_by_its_link_sessi
             .link;
         desk_client
             .call::<LinkManage>(&LinkManageParams::Join {
-                idempotency_key: key(),
+                command_id: key().into(),
                 link,
             })
             .await
@@ -417,8 +454,8 @@ async fn what_a_satellite_sends_is_attributed_to_the_satellite_by_its_link_sessi
         // scan writes is the server's own work.
         let sources = hub_client.call::<SourcesList>(&NoParams {}).await.unwrap();
         let job = desk_client
-            .call::<ScanStart>(&ScanStartParams {
-                idempotency_key: key(),
+            .call::<LibraryScan>(&ScanStartParams {
+                command_id: key().into(),
                 source_id: sources.sources[0].source_id,
             })
             .await
@@ -449,14 +486,14 @@ async fn zones_decided_on_a_revision_they_have_moved_past_are_refused_and_the_cu
         let client = running.greeted(Via::Socket).await;
         client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
         let set = |idempotency_key: Id, zone: &str, expected_revision: Option<u64>| {
-            let params = SetZonesParams {
-                idempotency_key,
-                periods: vec![ZonePeriod {
+            let params = SetTimeZonesParams {
+                command_id: idempotency_key.into(),
+                periods: vec![TimeZonePeriod {
                     zone: zone.to_owned(),
                     from: None,
                     until: None,
@@ -464,9 +501,9 @@ async fn zones_decided_on_a_revision_they_have_moved_past_are_refused_and_the_cu
                 expected_revision,
             };
             let client = &client;
-            async move { client.call::<HistorySetZones>(&params).await }
+            async move { client.call::<HistorySetTimeZones>(&params).await }
         };
-        let read = async || client.call::<HistoryZones>(&NoParams {}).await.unwrap();
+        let read = async || client.call::<HistoryTimeZones>(&NoParams {}).await.unwrap();
 
         assert_eq!(read().await.revision, 0);
         let first_key = key();
@@ -538,17 +575,17 @@ async fn what_an_agent_queues_names_the_agents_session() {
         scanned(&scratch, &local(&server, &data_dir).await).await;
         let client = as_client(&server, agent, SubjectKind::Agent).await;
         client
-            .call::<QueueAdd>(&QueueAddParams {
-                player: None,
-                idempotency_key: key(),
+            .call::<QueueEdit>(&QueueEditParams::Add(QueueAddParams {
+                player_id: None,
+                command_id: key().into(),
                 source: PlaySource::Tracks {
-                    ids: vec![row(&data_dir, "track")],
+                    track_ids: vec![(row(&data_dir, "track")).into()],
                 },
                 place: QueuePlace::End,
                 context: None,
                 play_if_empty: None,
                 expected_revision: None,
-            })
+            }))
             .await
             .unwrap();
         let queued: [u8; 16] = Connection::open(data_dir.join("server.db"))

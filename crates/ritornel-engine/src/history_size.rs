@@ -178,7 +178,7 @@ fn zone(library: &LibraryStore, listener: Id) {
         .history()
         .set_zone_periods(
             WriteRequest {
-                method: "history.setZones",
+                method: "history.setTimeZones",
                 command: None,
                 client: None,
             },
@@ -341,11 +341,11 @@ fn imported_size() {
     });
     // What Lean back reads for a song of the record played most: its facts,
     // with every play's hour of the listener's to hold the record's against.
-    let song = store.album_page(album).unwrap().unwrap().tracks[0].appearance_id;
+    let song = store.album_page(album).unwrap().unwrap().tracks[0].track_id;
     let lean_back = slowest(5, || {
         store
             .history()
-            .track_history(listener, song, today)
+            .track_history(listener, song.into(), today)
             .unwrap()
             .unwrap();
     });

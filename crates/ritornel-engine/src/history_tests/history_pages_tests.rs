@@ -174,7 +174,11 @@ fn a_page_counts_the_bound_plays_of_its_artist_and_its_album_as_counting_by_hand
     assert_eq!(
         store
             .history()
-            .album_history(listener, AlbumRef::ReleaseGroup { id: nobody }, TODAY)
+            .album_history(
+                listener,
+                AlbumRef::ReleaseGroup { id: nobody.into() },
+                TODAY
+            )
             .unwrap(),
         None
     );
@@ -373,7 +377,7 @@ fn played_most_skips_a_record_the_albums_list_no_longer_has() {
     let groups: Vec<String> = albums
         .iter()
         .map(|album| match album {
-            AlbumRef::ReleaseGroup { id } => blob(*id),
+            AlbumRef::ReleaseGroup { id } => blob((*id).into()),
             AlbumRef::Release { .. } => panic!("a tile is of a record"),
         })
         .collect();

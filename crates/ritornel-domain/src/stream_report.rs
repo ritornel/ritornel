@@ -10,7 +10,7 @@ use ritornel_contract::{
     ImportProblem, ImportReport, ImportYear, JoinSample, SpotifyStream, StreamTier, TierJoins,
 };
 
-use crate::history::{Correction, Outcome, ZonePeriod, assumed_zone};
+use crate::history::{Correction, Outcome, TimeZonePeriod, assumed_zone};
 use crate::key::{ListenerKey, ObservationKey};
 use crate::streams::{
     Event, Matched, Scrobble, Stream, Tier, Tiers, judge_alone, kept, lengths, match_streams,
@@ -49,7 +49,7 @@ pub struct DryRunInput<'a> {
     /// Whose streams these are.
     pub listener: ListenerKey,
     /// The zones listeners were in.
-    pub zone_periods: &'a [ZonePeriod],
+    pub zone_periods: &'a [TimeZonePeriod],
     /// Every correction, of which the `join` and `split` corrections that
     /// stand pin a stored stream to a scrobble, as derivation reads them.
     pub corrections: &'a [Correction],
@@ -737,7 +737,7 @@ mod tests {
             offline_timestamp: None,
             incognito: Some(false),
             platform: None,
-            device_kind: None,
+            hardware_kind: None,
             via: None,
         }
     }
@@ -1264,7 +1264,7 @@ mod tests {
         assert_eq!(report.samples[0].stream_title, "Night Ferry");
 
         // With a zone for the listener, nothing is without a date.
-        let zones = [ZonePeriod {
+        let zones = [TimeZonePeriod {
             listener: listener(1),
             zone: "Europe/London".to_owned(),
             from_ms: None,

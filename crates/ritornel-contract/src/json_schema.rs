@@ -361,13 +361,13 @@ fn the_rows_follow_the_method_table_and_the_topics() {
             "requiresCapability": "devices",
             "onSatellite": "refused",
             "since": MIN_CONTRACT_VERSION,
-            "params": { "$ref": "#/$defs/toServer/$defs/AddSyncFolderParams" },
-            "result": { "$ref": "#/$defs/fromServer/$defs/SyncDeviceUpdated" },
+            "params": { "$ref": "#/$defs/toServer/$defs/AddDeviceFolderParams" },
+            "result": { "$ref": "#/$defs/fromServer/$defs/DeviceUpdated" },
         })
     );
     assert_eq!(methods["list.open"]["onSatellite"], "forward");
-    assert_eq!(methods["link.tracks"]["onSatellite"], "local");
-    assert_eq!(methods["link.tracks"]["linkOnly"], true);
+    assert_eq!(methods["link.snapshot"]["onSatellite"], "local");
+    assert_eq!(methods["link.snapshot"]["linkOnly"], true);
     let topics: Vec<_> = document["topics"].as_object().unwrap().keys().collect();
     let mut all: Vec<_> = Topic::ALL.iter().map(|topic| topic.as_str()).collect();
     all.sort_unstable();
@@ -383,12 +383,9 @@ fn the_rows_follow_the_method_table_and_the_topics() {
 #[test]
 fn each_direction_is_the_type_as_serde_has_it_that_way() {
     let document = document(false);
-    for side in [TO_SERVER, FROM_SERVER] {
-        assert_eq!(definition(&document, side, "Id")["type"], "string");
-    }
 
     // A field with a default may be left out of what a server reads.
-    let sync = definition(&document, TO_SERVER, "SyncDeviceSyncParams");
+    let sync = definition(&document, TO_SERVER, "DeviceSyncParams");
     let (required, begin_again) = field(sync, "beginAgain");
     assert!(!required);
     assert_eq!(begin_again["type"], "boolean");
@@ -396,7 +393,7 @@ fn each_direction_is_the_type_as_serde_has_it_that_way() {
     assert!(field(sync, "planRevision").0);
 
     // A field that is told from one left out when it is `null` is both.
-    let set = definition(&document, TO_SERVER, "SetSyncDeviceParams");
+    let set = definition(&document, TO_SERVER, "SetDeviceParams");
     let (required, icon_key) = field(set, "iconKey");
     assert!(!required);
     assert_eq!(icon_key["type"], json!(["string", "null"]));
@@ -413,7 +410,7 @@ fn each_direction_is_the_type_as_serde_has_it_that_way() {
     // An enum flattened into a struct is the struct's fields and one of
     // the enum's variants.
     let item = definition(&document, FROM_SERVER, "TranscodeItem");
-    assert!(field(item, "appearanceId").0);
+    assert!(field(item, "trackId").0);
     let outcomes: Vec<_> = item["oneOf"]
         .as_array()
         .unwrap()

@@ -1,11 +1,11 @@
 //! The Last.fm calls: status, sign-in and sign-out, the sync, scrobbling
 //! and the report. On a server built without Last.fm, `lastfm.status` says
-//! so and every other call answers `unavailable`.
+//! so and every other call answers `unsupported` with the reason `not_built`.
 
 use ritornel_contract::{
-    ErrorCode, KeyParams, LastfmReport, LastfmReportParams, LastfmStatus, LastfmSyncParams,
-    LastfmSyncStarted, RpcError, ScrobblingParams, ScrobblingSet, SignInFinishParams,
-    SignInFinished, SignInStarted, SignedOut,
+    KeyParams, LastfmReport, LastfmReportParams, LastfmStatus, LastfmSyncParams, LastfmSyncStarted,
+    RpcError, ScrobblingParams, ScrobblingSet, SignInFinishParams, SignInFinished, SignInStarted,
+    SignedOut,
 };
 
 use super::{Core, Stores};
@@ -36,15 +36,15 @@ impl Core {
         let Some(lastfm) = self.lastfm() else { return };
         match report {
             LinkPlayerEvent::Began {
-                appearance_id,
+                track_id: appearance_id,
                 duration_ms,
-            } => lastfm.began(player, *appearance_id, *duration_ms),
+            } => lastfm.began(player, (*appearance_id).into(), *duration_ms),
             LinkPlayerEvent::Playback(e) if e.state.status != PlaybackStatus::Playing => {
                 lastfm.cancel_now_playing(player);
             }
             LinkPlayerEvent::Playback(e) => {
                 if let Some(track) = &e.state.track {
-                    lastfm.still_playing(player, track.appearance_id);
+                    lastfm.still_playing(player, track.track_id.into());
                 }
             }
             _ => {}
@@ -54,11 +54,7 @@ impl Core {
 
 #[cfg(not(feature = "lastfm"))]
 fn not_built() -> RpcError {
-    RpcError::new(
-        ErrorCode::Unavailable,
-        "this server was built without Last.fm",
-    )
-    .with_detail("reason", "not_built")
+    RpcError::not_built("Last.fm")
 }
 
 #[cfg(not(feature = "lastfm"))]
@@ -129,8 +125,8 @@ impl Core {
 mod enabled {
     use ritornel_contract::methods::{LastfmSetScrobbling, LastfmSignOut, LastfmSync, Method};
     use ritornel_contract::{
-        DeliveryCount, DoubtfulTrack, ImportSchedule, LastImport, NearlyMatched, Receipt,
-        ReceiptStatus,
+        DeliveryCount, DoubtfulTrack, ErrorCode, ImportSchedule, LastImport, NearlyMatched,
+        Receipt, ReceiptStatus,
     };
     use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange};
 
@@ -190,11 +186,10 @@ mod enabled {
         session.account_name.to_lowercase()
     }
 
-    fn receipt(key: ritornel_contract::Id, status: ReceiptStatus) -> Receipt {
-        Receipt {
-            command_id: key,
-            status,
-            revision: None,
+    fn receipt(key: ritornel_contract::CommandId, status: ReceiptStatus) -> Receipt {
+        match status {
+            ReceiptStatus::Done => Receipt::done(key, None),
+            ReceiptStatus::Accepted => Receipt::accepted(key, None),
         }
     }
 
@@ -338,7 +333,7 @@ mod enabled {
                     .map_err(refused)
                     .and_then(|idempotency_key| {
                         let params = LastfmSyncParams {
-                            idempotency_key,
+                            command_id: idempotency_key.into(),
                             full: false,
                         };
                         self.start_sync(stores, &session, None, &params)
@@ -410,7 +405,7 @@ mod enabled {
             params: &LastfmSyncParams,
         ) -> Result<(ritornel_engine::Job, bool), RpcError> {
             let command = Command {
-                id: params.idempotency_key,
+                id: params.command_id.into(),
                 fingerprint: fingerprint::<LastfmSync>(params)?,
             };
             let asked = SyncJobParams {
@@ -483,7 +478,7 @@ mod enabled {
                 ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy).map_err(refused)?;
             let approval_url = lastfm.begin_sign_in(sign_in).await?;
             Ok(SignInStarted {
-                sign_in,
+                service_auth_id: sign_in.into(),
                 approval_url: ritornel_contract::SecretUrl::new(approval_url),
             })
         }
@@ -497,7 +492,7 @@ mod enabled {
             self.blocking_stores(|_, _| Ok(())).await?;
             let client = session.client();
             let account = lastfm
-                .finish_sign_in(params.sign_in, |account| async move {
+                .finish_sign_in(params.service_auth_id.into(), |account| async move {
                     self.blocking_stores(move |_, stores| {
                         Self::library(stores, |library| {
                             keep_session(stores.server(), library, &account, client)
@@ -514,7 +509,7 @@ mod enabled {
             }
             Ok(SignInFinished {
                 receipt: receipt(
-                    params.idempotency_key,
+                    params.command_id,
                     if account.is_some() {
                         ReceiptStatus::Done
                     } else {
@@ -530,7 +525,7 @@ mod enabled {
             params: KeyParams,
         ) -> Result<SignedOut, RpcError> {
             let command = Command {
-                id: params.idempotency_key,
+                id: params.command_id.into(),
                 fingerprint: fingerprint::<LastfmSignOut>(&params)?,
             };
             // Once this answers, nothing more is sent as the session ended.
@@ -562,7 +557,7 @@ mod enabled {
             }
             drop(change);
             Ok(SignedOut {
-                receipt: receipt(params.idempotency_key, ReceiptStatus::Done),
+                receipt: receipt(params.command_id, ReceiptStatus::Done),
                 was_signed_in: changed.found,
             })
         }
@@ -589,7 +584,7 @@ mod enabled {
             }
             let (started, _) = self.start_sync(stores, &session, caller.client(), params)?;
             Ok(LastfmSyncStarted {
-                receipt: receipt(params.idempotency_key, ReceiptStatus::Accepted),
+                receipt: receipt(params.command_id, ReceiptStatus::Accepted),
                 job: job_for(&started, show_paths),
             })
         }
@@ -599,7 +594,7 @@ mod enabled {
             params: ScrobblingParams,
         ) -> Result<ScrobblingSet, RpcError> {
             let command = Command {
-                id: params.idempotency_key,
+                id: params.command_id.into(),
                 fingerprint: fingerprint::<LastfmSetScrobbling>(&params)?,
             };
             // Turned off, nothing more is sent once this answers. Sent again
@@ -655,7 +650,7 @@ mod enabled {
                 self.wake_scrobbler();
             }
             Ok(ScrobblingSet {
-                receipt: receipt(params.idempotency_key, ReceiptStatus::Done),
+                receipt: receipt(params.command_id, ReceiptStatus::Done),
                 scrobbling_since,
             })
         }
@@ -715,6 +710,7 @@ mod enabled {
 /// runs: these look at which jobs are queued, and end them by hand.
 #[cfg(all(test, feature = "lastfm"))]
 mod tests {
+    use ritornel_contract::CommandId;
     mod now_playing;
     mod resend;
 
@@ -832,7 +828,7 @@ mod tests {
     }
 
     fn key(byte: u8) -> Value {
-        json!({ "idempotencyKey": ritornel_contract::Id::from_bytes([byte; 16]).to_string() })
+        json!({ "commandId": CommandId::from(ritornel_contract::Id::from_bytes([byte; 16])) })
     }
 
     /// Signs in as an invented account, as a sign-in Last.fm approved
@@ -853,7 +849,7 @@ mod tests {
     fn set_zone(core: &Core, session: &Session) {
         let mut zones = key(0x20);
         zones["periods"] = json!([{ "zone": "Europe/Helsinki" }]);
-        call(core, session, "history.setZones", zones).unwrap();
+        call(core, session, "history.setTimeZones", zones).unwrap();
     }
 
     /// A hub, signed in, with a zone.
@@ -1026,7 +1022,7 @@ mod tests {
         let watching = |byte: u8, on: bool| {
             let mut params = key(byte);
             params["on"] = json!(on);
-            call(&core, &cli, "library.setWatching", params).unwrap()
+            call(&core, &cli, "sources.setWatching", params).unwrap()
         };
         watching(0xa3, false);
         watching(0xb3, true);
@@ -1133,7 +1129,8 @@ mod tests {
         assert_eq!(tick(&core, false), Auto::Running);
         let jobs = syncs(&core);
         assert_eq!(jobs.len(), 1);
-        assert_eq!(manual["job"]["jobId"], jobs[0].public_id.to_string());
+        let job = ritornel_contract::JobId::from(jobs[0].public_id);
+        assert_eq!(manual["job"]["jobId"], job.to_string());
 
         // Once it has ended, it is the last import.
         end(&core, JobState::Succeeded, None);
@@ -1244,7 +1241,10 @@ mod tests {
         call(core, &opened, "server.hello", hello).unwrap();
         (
             opened,
-            Some((session.to_string(), kind.as_str().to_owned())),
+            Some((
+                ritornel_contract::SessionId::from(session).to_string(),
+                kind.as_str().to_owned(),
+            )),
         )
     }
 
@@ -1253,7 +1253,7 @@ mod tests {
 
     /// Who each revision of `method` was made for, newest first.
     fn revised(core: &Core, session: &Session, method: &str) -> Vec<Who> {
-        let page = call(core, session, "library.revisions", json!({})).unwrap();
+        let page = call(core, session, "ops.revisions", json!({})).unwrap();
         page["revisions"]
             .as_array()
             .unwrap()
@@ -1310,7 +1310,7 @@ mod tests {
             .await
             .unwrap();
         let mut finish = key(0x31);
-        finish["signIn"] = started["signIn"].clone();
+        finish["serviceAuthId"] = started["serviceAuthId"].clone();
         let done = call_async(&core, &agent, "lastfm.signInFinish", finish)
             .await
             .unwrap();
@@ -1343,7 +1343,7 @@ mod tests {
         let loves = call(
             &core,
             &cli,
-            "inspect.table",
+            "ops.table",
             json!({ "db": "library", "table": "listener_rating" }),
         )
         .unwrap();
@@ -1373,7 +1373,7 @@ mod tests {
     #[test]
     fn a_sync_job_an_older_server_queued_is_no_ones() {
         let old = json!({
-            "idempotencyKey": ritornel_contract::Id::from_bytes([1; 16]), "full": true
+            "commandId": CommandId::from(ritornel_contract::Id::from_bytes([1; 16])), "full": true
         });
         let read: crate::lastfm::SyncJobParams = serde_json::from_value(old).unwrap();
         assert!(read.params.full);
@@ -1633,22 +1633,22 @@ mod tests {
             // Stage two plays (two batches if limited, or verify one batch settles
             // cleanly on the single blocking thread while sign-out is waiting).
             let appearance: ritornel_contract::Id =
-                serde_json::from_value(h.songs[0]["appearanceId"].clone()).unwrap();
+                serde_json::from_value::<ritornel_contract::TrackId>(h.songs[0]["trackId"].clone())
+                    .unwrap()
+                    .into();
             let peer = h.peer(0x71, false);
             let copies = call(
                 &h.core,
                 &peer,
                 "link.copies",
-                json!({ "appearance": appearance }),
+                json!({ "trackId": ritornel_contract::TrackId::from(appearance) }),
             )
             .unwrap();
             let copy = &copies["copies"][0];
-            let id = |v: &Value| {
-                v.as_str()
-                    .unwrap()
-                    .parse::<ritornel_contract::Id>()
-                    .unwrap()
-            };
+            let asset: ritornel_contract::AudioAssetId =
+                serde_json::from_value(copy["audioAssetId"].clone()).unwrap();
+            let item: ritornel_contract::SourceItemId =
+                serde_json::from_value(copy["sourceItemId"].clone()).unwrap();
             let start = T0 + MINUTE;
             h.clock.set(start + MINUTE);
             h.core
@@ -1660,12 +1660,12 @@ mod tests {
                         actor_session: None,
                         played_on_server: h.core.server_id(),
                         appearance,
-                        asset: id(&copy["assetId"]),
+                        asset: asset.into(),
                         copy_kind: "master".to_owned(),
                         player: None,
                         device_kind: None,
                         via: None,
-                        source_item: id(&copy["sourceItemId"]),
+                        source_item: item.into(),
                         source_revision: copy["revision"].as_i64().unwrap(),
                         started_at_ms: start,
                         zone: Some("Europe/Helsinki".to_owned()),
@@ -1780,7 +1780,7 @@ mod tests {
             .await
             .unwrap();
         let mut finish = key(0x81);
-        finish["signIn"] = started["signIn"].clone();
+        finish["serviceAuthId"] = started["serviceAuthId"].clone();
         assert_eq!(
             call_async(&core, &cli, "lastfm.signInFinish", finish.clone()).await,
             Err(ErrorCode::Unavailable)
@@ -1797,7 +1797,7 @@ mod tests {
         // the already-spent token.
         call(&core, &cli, "library.create", key(0x82)).unwrap();
         let mut retry = key(0x83);
-        retry["signIn"] = started["signIn"].clone();
+        retry["serviceAuthId"] = started["serviceAuthId"].clone();
         let done = call_async(&core, &cli, "lastfm.signInFinish", retry)
             .await
             .unwrap();
@@ -1815,7 +1815,7 @@ mod tests {
             .unwrap();
         fake.approve_after(0);
         let mut finish_newer = key(0x86);
-        finish_newer["signIn"] = newer["signIn"].clone();
+        finish_newer["serviceAuthId"] = newer["serviceAuthId"].clone();
         // Reset fake token consumption so the newer sign-in can complete.
         fake.consume_token_once();
         assert_eq!(
@@ -1825,7 +1825,7 @@ mod tests {
             "someone"
         );
         let mut replay_abandoned = key(0x87);
-        replay_abandoned["signIn"] = stale_before_new["signIn"].clone();
+        replay_abandoned["serviceAuthId"] = stale_before_new["serviceAuthId"].clone();
         assert_eq!(
             call_async(&core, &cli, "lastfm.signInFinish", replay_abandoned).await,
             Err(ErrorCode::NotFound)
@@ -1838,7 +1838,7 @@ mod tests {
             .await
             .unwrap();
         let mut stale = key(0x85);
-        stale["signIn"] = abandoned["signIn"].clone();
+        stale["serviceAuthId"] = abandoned["serviceAuthId"].clone();
         assert_eq!(
             call_async(&core, &cli, "lastfm.signInFinish", stale).await,
             Err(ErrorCode::NotFound)
@@ -1897,7 +1897,7 @@ mod tests {
             .await
             .unwrap();
         let mut finish = key(0x95);
-        finish["signIn"] = started["signIn"].clone();
+        finish["serviceAuthId"] = started["serviceAuthId"].clone();
         let in_flight = tokio::spawn({
             let (core, cli) = (Arc::clone(&core), Arc::clone(&cli));
             async move { call_async(&core, &cli, "lastfm.signInFinish", finish).await }

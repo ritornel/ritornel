@@ -9,8 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::PlayerId;
 use crate::{
-    Id, Job, Permission, PlaybackEvent, ProgressEvent, QueueEvent, ServerInfo, SyncDevicesEvent,
+    DevicesEvent, Id, Job, Permission, PlaybackEvent, ProgressEvent, QueueEvent, ServerInfo,
 };
 
 /// The method of every event notification.
@@ -117,16 +118,16 @@ pub enum Event {
     /// The queue changed.
     Queue(QueueEvent),
     /// A portable player or a synced folder changed.
-    Devices(Box<SyncDevicesEvent>),
+    Devices(Box<DevicesEvent>),
 }
 
 impl Event {
     /// The player named on this event, or none for a local or unscoped event.
     pub fn player(&self) -> Option<Id> {
         match self {
-            Self::Playback(e) => e.player,
-            Self::Progress(e) => e.player,
-            Self::Queue(e) => e.player,
+            Self::Playback(e) => e.player_id.map(Id::from),
+            Self::Progress(e) => e.player_id.map(Id::from),
+            Self::Queue(e) => e.player_id.map(Id::from),
             _ => None,
         }
     }
@@ -134,9 +135,9 @@ impl Event {
     /// Expresses a player event relative to the server delivering it.
     pub fn set_player(&mut self, player: Option<Id>) {
         match self {
-            Self::Playback(e) => e.player = player,
-            Self::Progress(e) => e.player = player,
-            Self::Queue(e) => e.player = player,
+            Self::Playback(e) => e.player_id = player.map(PlayerId::from),
+            Self::Progress(e) => e.player_id = player.map(PlayerId::from),
+            Self::Queue(e) => e.player_id = player.map(PlayerId::from),
             _ => {}
         }
     }
@@ -255,7 +256,7 @@ pub struct TopicsParams {
     /// The selected player. Omitted for this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// The topics to add or to remove. Naming one twice, adding one the
     /// session has, or removing one it has not, changes nothing.
     pub topics: Vec<Topic>,
@@ -269,7 +270,7 @@ pub struct Subscriptions {
     /// The player ID from the request, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub player: Option<Id>,
+    pub player_id: Option<PlayerId>,
     /// Topics held for the requested player, or local topics when the request omitted the player.
     pub topics: Vec<Topic>,
     /// Current server and hub snapshot returned when subscribing to the local
@@ -290,7 +291,7 @@ mod tests {
     fn an_event_is_its_topic_and_a_full_copy_of_what_changed() {
         let event = Event::Servers(ServersEvent {
             server: ServerInfo {
-                server_id: Id::from_bytes([0x11; 16]),
+                server_id: (Id::from_bytes([0x11; 16])).into(),
                 name: "desk".to_owned(),
                 role: ServerRole::Unassigned,
                 is_this_server: true,
@@ -306,7 +307,7 @@ mod tests {
         let wire = json!({
             "topic": "servers",
             "server": {
-                "serverId": "11111111-1111-1111-1111-111111111111",
+                "serverId": "server_11111111111111111111111111111111",
                 "name": "desk",
                 "role": "unassigned",
                 "isThisServer": true,
@@ -326,7 +327,7 @@ mod tests {
             assert_eq!(serde_json::to_value(topic).unwrap(), topic.as_str());
         }
         let params = TopicsParams {
-            player: None,
+            player_id: None,
             topics: vec![Topic::Servers],
         };
         assert_eq!(

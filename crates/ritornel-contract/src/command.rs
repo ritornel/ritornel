@@ -1,15 +1,15 @@
 //! Commands: the calls that change something lasting. See "Commands,
 //! playback, and jobs" in docs/internals/contract.md.
 //!
-//! A command carries an `idempotencyKey`, a UUID its client makes, and
-//! returns a [`Receipt`]. Sending the same key again with the same params
-//! returns the same receipt and does the work no second time, so a client
-//! that does not know what became of a command sends it again. The same key
-//! with other params fails with `idempotency_mismatch`.
+//! A command carries a `commandId`, an ID its client makes, and returns a
+//! [`Receipt`]. Sending the same ID again with the same params returns the
+//! same receipt and does the work no second time, so a client that does not
+//! know what became of a command sends it again. The same ID with other
+//! params fails with `idempotency_mismatch`.
 
 use serde::{Deserialize, Serialize};
 
-use crate::Id;
+use crate::{CommandId, LibraryId};
 
 /// What a command returns: that its intent was recorded, and what is known
 /// of it so far. A command's own result has these fields and whatever else
@@ -21,15 +21,50 @@ use crate::Id;
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Receipt {
-    /// The command's ID: the idempotency key it was sent with.
-    pub command_id: Id,
+    /// The command's ID, as it was sent.
+    pub command_id: CommandId,
     /// How far the command has got.
     pub status: ReceiptStatus,
     /// The library revision the command was committed at. It is left out
     /// for a command that changes no library.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub revision: Option<u64>,
+    pub library_revision: Option<u64>,
+    /// The catalog revision the command's change is projected at, for a
+    /// command that changes what the catalog shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub catalog_revision: Option<u64>,
+    /// Whether the catalog shows the change yet, for a command that changes
+    /// what it shows: `false` when the decision is kept but its projection
+    /// is still to come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub projected: Option<bool>,
+}
+
+impl Receipt {
+    /// The receipt of a finished command that changed no catalog.
+    pub const fn done(command_id: CommandId, library_revision: Option<u64>) -> Self {
+        Self {
+            command_id,
+            status: ReceiptStatus::Done,
+            library_revision,
+            catalog_revision: None,
+            projected: None,
+        }
+    }
+
+    /// The receipt of a command whose work is still to do or under way.
+    pub const fn accepted(command_id: CommandId, library_revision: Option<u64>) -> Self {
+        Self {
+            command_id,
+            status: ReceiptStatus::Accepted,
+            library_revision,
+            catalog_revision: None,
+            projected: None,
+        }
+    }
 }
 
 /// How far a command has got.
@@ -81,10 +116,10 @@ impl_command_result!(
     LastfmSyncStarted,
     LibraryCreated,
     LibrarySettingsSet,
-    LinkListened,
+    LinkObserved,
     LinkManaged,
     LookupDone,
-    PicturesImported,
+    ImagesImported,
     PlaybackChanged,
     RatingSet,
     ScanStarted,
@@ -93,11 +128,11 @@ impl_command_result!(
     SignInFinished,
     SignedOut,
     SourceAdded,
-    SyncDeviceDone,
-    SyncDeviceStarted,
-    SyncDeviceUpdated,
+    DeviceDone,
+    DeviceStarted,
+    DeviceUpdated,
     WatchingSet,
-    ZonesSet,
+    TimeZonesSet,
 );
 
 /// The params of `library.create`.
@@ -106,7 +141,7 @@ impl_command_result!(
 #[serde(rename_all = "camelCase")]
 pub struct LibraryCreateParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
 }
 
 /// The result of `library.create`: the receipt, and the library that now
@@ -119,7 +154,7 @@ pub struct LibraryCreated {
     #[serde(flatten)]
     pub receipt: Receipt,
     /// The new library's ID.
-    pub library_id: Id,
+    pub library_id: LibraryId,
 }
 
 #[cfg(test)]
@@ -131,18 +166,14 @@ mod tests {
     #[test]
     fn a_commands_result_is_its_receipt_and_what_else_it_returns_in_one_object() {
         let created = LibraryCreated {
-            receipt: Receipt {
-                command_id: Id::from_bytes([0xc0; 16]),
-                status: ReceiptStatus::Done,
-                revision: Some(1),
-            },
-            library_id: Id::from_bytes([0x1b; 16]),
+            receipt: Receipt::done(CommandId::from_bytes([0xc0; 16]), Some(1)),
+            library_id: LibraryId::from_bytes([0x1b; 16]),
         };
         let wire = json!({
-            "commandId": "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0",
+            "commandId": "command_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
             "status": "done",
-            "revision": 1,
-            "libraryId": "1b1b1b1b-1b1b-1b1b-1b1b-1b1b1b1b1b1b",
+            "libraryRevision": 1,
+            "libraryId": "library_1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
         });
         assert_eq!(serde_json::to_value(created).unwrap(), wire);
         assert_eq!(
@@ -158,13 +189,9 @@ mod tests {
 
     #[test]
     fn a_receipt_leaves_out_a_revision_it_has_none_of() {
-        let receipt = Receipt {
-            command_id: Id::from_bytes([0xc0; 16]),
-            status: ReceiptStatus::Accepted,
-            revision: None,
-        };
+        let receipt = Receipt::accepted(CommandId::from_bytes([0xc0; 16]), None);
         let wire = json!({
-            "commandId": "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0",
+            "commandId": "command_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
             "status": "accepted",
         });
         assert_eq!(serde_json::to_value(receipt).unwrap(), wire);
@@ -173,17 +200,19 @@ mod tests {
 
     #[test]
     fn the_key_of_a_command_is_an_id_and_nothing_else_will_do() {
-        let params = json!({ "idempotencyKey": "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0" });
+        let params = json!({ "commandId": "command_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0" });
         assert_eq!(
             serde_json::from_value::<LibraryCreateParams>(params).unwrap(),
             LibraryCreateParams {
-                idempotency_key: Id::from_bytes([0xc0; 16])
+                command_id: CommandId::from_bytes([0xc0; 16])
             }
         );
         for wrong in [
             json!({}),
-            json!({ "idempotencyKey": "again" }),
-            json!({ "idempotencyKey": 7 }),
+            json!({ "commandId": "again" }),
+            json!({ "commandId": "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0" }),
+            json!({ "commandId": "job_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0" }),
+            json!({ "commandId": 7 }),
         ] {
             assert!(serde_json::from_value::<LibraryCreateParams>(wrong).is_err());
         }

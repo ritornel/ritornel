@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use ritornel_contract::{DeviceKind, ImportReport, Platform, PlayedVia, SpotifyStream};
+use ritornel_contract::{HardwareKind, ImportReport, Platform, PlayedVia, SpotifyStream};
 use ritornel_domain::history::{Correction, StreamImport};
 use ritornel_domain::stream_report::{DryRunInput, OtherListener, dry_run, keyed};
 use ritornel_domain::streams::{Scrobble, Stream, kept, repeat_order};
@@ -26,7 +26,7 @@ struct Read {
     echoes: u64,
     plays_by_year: BTreeMap<i32, (u64, u64)>,
     listener: ListenerKey,
-    zone_periods: Vec<ritornel_domain::history::ZonePeriod>,
+    zone_periods: Vec<ritornel_domain::history::TimeZonePeriod>,
     stored: HashMap<Vec<u8>, SpotifyStream>,
     observations: HashMap<Vec<u8>, ObservationKey>,
     owners: HashMap<Vec<u8>, ListenerKey>,
@@ -537,7 +537,7 @@ fn apply_in(
             row,
             observation,
             stream.record.platform.map(Platform::as_str),
-            stream.record.device_kind.map(DeviceKind::as_str),
+            stream.record.hardware_kind.map(HardwareKind::as_str),
             stream.record.via.map(stream_via),
             write.rev(),
         ])?;

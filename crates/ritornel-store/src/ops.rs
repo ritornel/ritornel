@@ -15,9 +15,9 @@
 use std::collections::HashMap;
 
 use ritornel_contract::{
-    ColumnSchema, DbSummary, Id, IndexSchema, InspectDb, InspectOrder, InspectTableParams,
-    InspectedOutboxItem, MAX_INSPECT_ROWS, MigrationSummary, TableLayer, TableObjectKind,
-    TablePage, TableSchema, hex,
+    ColumnSchema, DbSummary, Id, IndexSchema, InspectedOutboxItem, MAX_INSPECT_ROWS,
+    MigrationSummary, OpsDb, OpsOrder, OpsTableParams, TableLayer, TableObjectKind, TablePage,
+    TableSchema, hex,
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::types::Value as SqlValue;
@@ -34,7 +34,7 @@ use crate::{Error, LibraryStore, ServerStore};
 pub struct TableManifest {
     /// SQLite table name.
     pub name: &'static str,
-    /// Inspection layer reported by `ops.db` / `inspect.db`.
+    /// Inspection layer reported by `ops.db`.
     pub layer: TableLayer,
     /// Columns holding keys, token hashes, or service secrets (always blocked on ops).
     pub secret_columns: &'static [&'static str],
@@ -72,7 +72,7 @@ pub struct LibraryTableManifest {
     pub name: &'static str,
     /// Durability and projector ownership role.
     pub role: LibraryTableRole,
-    /// Inspection layer reported by `inspect.db` / `inspect.table`.
+    /// Inspection layer reported by `ops.db` / `ops.table`.
     pub layer: TableLayer,
 }
 
@@ -198,7 +198,7 @@ fn run_ops_snapshot<T>(
     sqlite::snapshot(connection, |conn| Ok(work(conn)))?
 }
 
-/// Validates and defaults a page limit for `ops.table` and `inspect.*`.
+/// Validates and defaults a page limit for `ops.table` and `ops.*`.
 pub fn clamp_limit(limit: Option<u32>) -> Result<u32, OpsTableError> {
     let value = limit.unwrap_or(DEFAULT_OPS_LIMIT);
     if value == 0 || value > MAX_INSPECT_ROWS {
@@ -262,6 +262,7 @@ fn path_carrying_receipt_method(method: &str) -> bool {
     matches!(
         method,
         "sources.add"
+            | "sources.items"
             | "sources.tracks"
             | "server.backup"
             | "history.export"
@@ -465,7 +466,7 @@ fn table_triggers(connection: &Connection, table: &str) -> Result<Vec<String>, E
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// One table's or view's `ops.db` / `inspect.db` entry, leaving out indexes
+/// One table's or view's `ops.db` entry, leaving out indexes
 /// over `blocked_columns`. A table that is not browsable is neither counted nor
 /// has its indexes listed.
 fn table_schema(
@@ -512,11 +513,11 @@ fn table_schema(
     })
 }
 
-/// The `ops.db` / `inspect.db` summary of one database: its sizes and pages,
+/// The `ops.db` summary of one database: its sizes and pages,
 /// its migrations, and `tables`.
 fn db_summary(
     connection: &Connection,
-    db: InspectDb,
+    db: OpsDb,
     schema_version: u32,
     file_sizes: Option<(u64, u64)>,
     tables: Vec<TableSchema>,
@@ -652,7 +653,7 @@ impl ServerStore {
         })
     }
 
-    /// Introspects `server.db` for `ops.db` / `inspect.db`: sizes, migrations,
+    /// Introspects `server.db` for `ops.db`: sizes, migrations,
     /// tables, public columns (omitting all five `secret_*` columns), public
     /// indexes, triggers, and row counts.
     pub fn ops_db(&self, file_sizes: Option<(u64, u64)>) -> Result<DbSummary, Error> {
@@ -678,7 +679,7 @@ impl ServerStore {
                 }
                 db_summary(
                     connection,
-                    InspectDb::Server,
+                    OpsDb::Server,
                     schema_version,
                     file_sizes,
                     tables,
@@ -692,10 +693,10 @@ impl ServerStore {
     /// `ops_public_columns` and redacting host paths when `!show_paths`.
     pub fn ops_table(
         &self,
-        params: &InspectTableParams,
+        params: &OpsTableParams,
         show_paths: bool,
     ) -> Result<TablePage, OpsTableError> {
-        if params.db != InspectDb::Server {
+        if params.db != OpsDb::Server {
             return Err(OpsTableError::Invalid(format!(
                 "server ops_table cannot read {}",
                 params.db.as_str()
@@ -760,7 +761,7 @@ impl ServerStore {
         run_ops_snapshot(&ops.connection, |conn| {
             read_page(
                 conn,
-                InspectDb::Server,
+                OpsDb::Server,
                 params,
                 manifest.layer,
                 columns,
@@ -778,14 +779,14 @@ sql_row! {
     }
 }
 
-/// Whether `inspect.table` may browse a `library.db` table or view: every one
+/// Whether `ops.table` may browse a `library.db` table or view: every one
 /// but the FTS5 search index and its shadow tables, and SQLite's own. The
 /// library holds no `secret_*` column (`scripts/check-schema.py` checks it).
 fn library_browsable(name: &str) -> bool {
     is_safe_ident(name) && !name.starts_with("search_text") && !name.starts_with("sqlite_")
 }
 
-/// Which layer a `library.db` table belongs to, for `inspect.db` and `inspect.table`.
+/// Which layer a `library.db` table belongs to, for `ops.db` and `ops.table`.
 fn library_table_layer(name: &str) -> TableLayer {
     library_table(name).map_or(TableLayer::Rebuildable, |entry| entry.layer)
 }
@@ -828,7 +829,7 @@ impl LibraryStore {
             }
             db_summary(
                 connection,
-                InspectDb::Library,
+                OpsDb::Library,
                 schema_version,
                 file_sizes,
                 tables,
@@ -838,8 +839,8 @@ impl LibraryStore {
 
     /// Reads one page of a browsable `library.db` table or view, ordered by its
     /// primary key (or by every column when it has none).
-    pub fn ops_table(&self, params: &InspectTableParams) -> Result<TablePage, OpsTableError> {
-        if params.db != InspectDb::Library {
+    pub fn ops_table(&self, params: &OpsTableParams) -> Result<TablePage, OpsTableError> {
+        if params.db != OpsDb::Library {
             return Err(OpsTableError::Invalid(format!(
                 "library ops_table cannot read {}",
                 params.db.as_str()
@@ -849,7 +850,7 @@ impl LibraryStore {
         let not_found = || {
             OpsTableError::NotFound(format!(
                 "table '{table}' is not available in {}",
-                InspectDb::Library.as_str()
+                OpsDb::Library.as_str()
             ))
         };
         if !library_browsable(table) {
@@ -883,7 +884,7 @@ impl LibraryStore {
             };
             Ok(read_page(
                 connection,
-                InspectDb::Library,
+                OpsDb::Library,
                 params,
                 library_table_layer(table),
                 columns,
@@ -895,13 +896,13 @@ impl LibraryStore {
 }
 
 /// Runs the fixed-template count and page queries behind `ops.table` and
-/// `inspect.table`: `columns` in the order given, an optional `column = equals`
+/// `ops.table`: `columns` in the order given, an optional `column = equals`
 /// filter bound by the column's type, and `order_by` (trusted SQL terms) in the
 /// requested direction. `redact` sees each row's cells before they are kept.
 fn read_page(
     connection: &Connection,
-    db: InspectDb,
-    params: &InspectTableParams,
+    db: OpsDb,
+    params: &OpsTableParams,
     layer: TableLayer,
     columns: Vec<ColumnSchema>,
     order_by: &[impl AsRef<str>],
@@ -927,8 +928,8 @@ fn read_page(
     };
 
     let dir = match params.order.unwrap_or_default() {
-        InspectOrder::Asc => "ASC",
-        InspectOrder::Desc => "DESC",
+        OpsOrder::Asc => "ASC",
+        OpsOrder::Desc => "DESC",
     };
     let order_sql = order_by
         .iter()
@@ -1210,12 +1211,12 @@ mod tests {
 
             let asc = store
                 .ops_table(
-                    &InspectTableParams {
-                        db: InspectDb::Server,
+                    &OpsTableParams {
+                        db: OpsDb::Server,
                         table: "session".to_owned(),
                         offset: 0,
                         limit: Some(10),
-                        order: Some(InspectOrder::Asc),
+                        order: Some(OpsOrder::Asc),
                         column: None,
                         equals: None,
                     },
@@ -1235,12 +1236,12 @@ mod tests {
 
             let desc = store
                 .ops_table(
-                    &InspectTableParams {
-                        db: InspectDb::Server,
+                    &OpsTableParams {
+                        db: OpsDb::Server,
                         table: "session".to_owned(),
                         offset: 0,
                         limit: Some(10),
-                        order: Some(InspectOrder::Desc),
+                        order: Some(OpsOrder::Desc),
                         column: None,
                         equals: None,
                     },
@@ -1299,12 +1300,12 @@ mod tests {
             ] {
                 let page = store
                     .ops_table(
-                        &InspectTableParams {
-                            db: InspectDb::Server,
+                        &OpsTableParams {
+                            db: OpsDb::Server,
                             table: tbl.to_owned(),
                             offset: 0,
                             limit: Some(10),
-                            order: Some(InspectOrder::Asc),
+                            order: Some(OpsOrder::Asc),
                             column: None,
                             equals: None,
                         },
@@ -1322,8 +1323,8 @@ mod tests {
 
                 let filter_err = store
                     .ops_table(
-                        &InspectTableParams {
-                            db: InspectDb::Server,
+                        &OpsTableParams {
+                            db: OpsDb::Server,
                             table: tbl.to_owned(),
                             offset: 0,
                             limit: Some(10),
@@ -1344,8 +1345,8 @@ mod tests {
 
             let hidden = store
                 .ops_table(
-                    &InspectTableParams {
-                        db: InspectDb::Server,
+                    &OpsTableParams {
+                        db: OpsDb::Server,
                         table: "server_setting".to_owned(),
                         offset: 0,
                         limit: Some(20),
@@ -1371,8 +1372,8 @@ mod tests {
 
             let shown = store
                 .ops_table(
-                    &InspectTableParams {
-                        db: InspectDb::Server,
+                    &OpsTableParams {
+                        db: OpsDb::Server,
                         table: "server_setting".to_owned(),
                         offset: 0,
                         limit: Some(20),
@@ -1402,8 +1403,8 @@ mod tests {
             for bad in ["sqlite_schema", "sync_plan", "session; DROP TABLE session"] {
                 let err = store
                     .ops_table(
-                        &InspectTableParams {
-                            db: InspectDb::Server,
+                        &OpsTableParams {
+                            db: OpsDb::Server,
                             table: bad.to_owned(),
                             offset: 0,
                             limit: Some(5),

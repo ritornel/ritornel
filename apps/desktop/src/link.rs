@@ -810,7 +810,7 @@ mod tests {
                 params: Some(json!({
                     "topic": "servers",
                     "server": {
-                        "serverId": "00000000-0000-7000-8000-000000000001",
+                        "serverId": "server_00000000000070008000000000000001",
                         "name": "Hub",
                         "role": "hub",
                         "isThisServer": false,

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::Fingerprint;
+use crate::playback::KeptMovement;
 use crate::playback::queue::{GAP, QueueWrite};
 use ritornel_contract::{
     ContextKind as Kind, HandoffEntry, HandoffResult, HandoffSnapshot, LinkHandoffParams,
@@ -10,8 +11,8 @@ use ritornel_contract::{
 
 fn step(movement: PlaybackMoveParams, n: i64, name: &str) -> Result<Command, Error> {
     Ok(Command {
-        id: crate::step_command(movement.idempotency_key, n),
-        fingerprint: Fingerprint::of(name, &serde_json::to_vec(&movement)?),
+        id: crate::step_command(movement.command_id.into(), n),
+        fingerprint: Fingerprint::of(name, &serde_json::to_vec(&KeptMovement::from(movement))?),
     })
 }
 
@@ -63,10 +64,10 @@ impl Player {
                     // Serialize the probe and the load under the player lock. A
                     // load arriving after its probe must never replace the queue.
                     let probe = Command {
-                        id: attempt,
+                        id: attempt.into(),
                         fingerprint: Fingerprint::of(
                             "link.handoff.probe",
-                            &serde_json::to_vec(&movement)?,
+                            &serde_json::to_vec(&KeptMovement::from(movement))?,
                         ),
                     };
                     if server.stored_result(probe)?.is_some() {
@@ -98,10 +99,8 @@ impl Player {
                     // Once more, so that the take is judged on the last the
                     // output said before its track is let go.
                     self.sync(server, events);
-                    let held = matches!(
-                        server.taken(self.setup.player_id, take)?,
-                        Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot)
-                    );
+                    let held = (server.taken_at(self.setup.player_id, take.id)?)
+                        .is_some_and(|(entry, revision)| self.still_at(entry, revision));
                     if held {
                         self.recorder.handoff_end = self.taken_at.take();
                         let done =
@@ -119,10 +118,14 @@ impl Player {
     }
 
     fn still_taken(&self, s: &HandoffSnapshot) -> bool {
+        self.still_at(s.entry_id.into(), s.queue_revision)
+    }
+
+    fn still_at(&self, entry: Id, revision: u64) -> bool {
         self.status() == Status::Paused
             && !self.went_on
-            && u64::try_from(self.queue_revision).ok() == Some(s.queue_revision)
-            && self.entry().is_some_and(|e| e.entry_id == s.entry_id)
+            && u64::try_from(self.queue_revision).ok() == Some(revision)
+            && self.entry().is_some_and(|e| e.entry_id == entry)
     }
 
     fn take(
@@ -134,7 +137,7 @@ impl Player {
     ) -> Result<HandoffResult, Error> {
         if self.phase.active().is_some_and(|a| a.ran_out.is_some())
             || self.status() == Status::Stopped
-            || self.entry().is_none_or(|e| e.entry_id != m.entry_id)
+            || self.entry().is_none_or(|e| e.entry_id != m.entry_id.into())
         {
             return Err(Error::Invalid(
                 "that entry is no longer active at the source",
@@ -151,12 +154,11 @@ impl Player {
             .queue
             .iter()
             .map(|e| HandoffEntry {
-                entry_id: e.entry_id,
-                appearance_id: e.appearance,
+                entry_id: e.entry_id.into(),
+                track_id: e.appearance.into(),
                 shuffle_position: e.shuffle_position,
-                context: PlayContext {
-                    reference: e.context_ref,
-                    kind: match e.context_kind {
+                context: PlayContext::of(
+                    match e.context_kind {
                         ContextKind::Manual => Kind::Manual,
                         ContextKind::Album => Kind::Album,
                         ContextKind::Artist => Kind::Artist,
@@ -164,7 +166,8 @@ impl Player {
                         ContextKind::Query => Kind::Query,
                         ContextKind::Agent => Kind::Agent,
                     },
-                },
+                    e.context_ref,
+                ),
             })
             .collect();
         let mut snapshot = HandoffSnapshot {
@@ -178,8 +181,8 @@ impl Player {
                 Repeat::One => WireRepeat::One,
                 Repeat::All => WireRepeat::All,
             },
-            listen: self.open_listen().or(self.resume_listen),
-            listener: self.listener,
+            observation_id: self.open_listen().or(self.resume_listen).map(Into::into),
+            listener_id: self.listener.map(Into::into),
             queue_revision: self.queue_revision.unsigned_abs(),
         };
         // Leave room for the load envelope, IDs, and the final position.
@@ -188,9 +191,9 @@ impl Player {
                 "the queue exceeds the handoff message limit",
             ));
         }
-        self.pause_output(server, events, Some(m.entry_id))?;
+        self.pause_output(server, events, Some(m.entry_id.into()))?;
         snapshot.position_ms = self.position().unsigned_abs();
-        snapshot.listen = self.open_listen().or(self.resume_listen);
+        snapshot.observation_id = self.open_listen().or(self.resume_listen).map(Into::into);
         let result = HandoffResult::Taken { snapshot };
         self.receipt(
             server,
@@ -247,12 +250,12 @@ impl Player {
                 }
                 Entry {
                     row,
-                    entry_id: e.entry_id,
-                    appearance: e.appearance_id,
+                    entry_id: e.entry_id.into(),
+                    appearance: e.track_id.into(),
                     position: nth * GAP,
                     shuffle_position: e.shuffle_position,
-                    context_ref: e.context.reference,
-                    context_kind: match e.context.kind {
+                    context_ref: e.context.reference(),
+                    context_kind: match e.context.kind() {
                         Kind::Manual => ContextKind::Manual,
                         Kind::Album => ContextKind::Album,
                         Kind::Artist => ContextKind::Artist,
@@ -269,11 +272,11 @@ impl Player {
         let change = Change {
             command: None,
             expected: None,
-            listener: s.listener,
+            listener: s.listener_id.map(Into::into),
             repeat: Some(repeat),
             volume: None,
             bump: true,
-            place: (current, position, s.listen),
+            place: (current, position, s.observation_id.map(Into::into)),
             queue: QueueWrite {
                 clear: true,
                 insert: entries,
@@ -282,10 +285,13 @@ impl Player {
             },
         };
         let request = receipt_request(command, "link.handoff.load", &HandoffResult::Loaded)?;
-        self.commit(server, Some(request), change, Some(s.entry_id))?;
-        self.listener = s.listener.or(self.listener);
+        self.commit(server, Some(request), change, Some(s.entry_id.into()))?;
+        self.listener = s
+            .listener_id
+            .or(self.listener.map(Into::into))
+            .map(Into::into);
         self.repeat = repeat;
-        self.resume_listen = s.listen;
+        self.resume_listen = s.observation_id.map(Into::into);
         self.position_ms = position;
         self.display = None;
         self.fetched.clear();

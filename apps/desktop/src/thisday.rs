@@ -202,7 +202,7 @@ mod tests {
 
     fn play(year: i32, artist: &str, hour: u32, album: &str) -> Play {
         Play {
-            play_id: Id::new_v7(0, [0; 10]),
+            play_id: (Id::new_v7(0, [0; 10])).into(),
             // November 16th of that year, near enough: the order is what counts.
             at: Some(i64::from(year - 1970) * 31_556_952_000 + i64::from(hour) * 3_600_000),
             local_date: Some(format!("{year}-11-16")),
@@ -211,7 +211,7 @@ mod tests {
             utc_offset_minutes: None,
             clock_basis: "source_utc".to_owned(),
             track: PlayedTrack {
-                appearance_id: None,
+                track_id: None,
                 recording_id: None,
                 title: Some("Song".to_owned()),
                 artist: Some(artist.to_owned()),

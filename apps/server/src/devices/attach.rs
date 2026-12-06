@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ritornel_contract::{
-    Id, SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind, SyncDeviceProblemReason,
-    SyncDeviceSetup,
+    DeviceActivity, DeviceChange, DeviceKind, DeviceProblemReason, DeviceSetup, Id,
 };
 use ritornel_engine::sync::{
     FolderDriver, KnownFolder, MtpIdentity, NewTarget, SyncTarget, TargetIdentity, find_folder,
@@ -115,7 +114,7 @@ type Player = (Attachment, Arc<dyn DeviceDriver>);
 /// Where a target is now.
 enum Place {
     Here(Box<Here>),
-    Away(Option<SyncDeviceProblemReason>),
+    Away(Option<DeviceProblemReason>),
 }
 
 /// Every target, with one for each player attached that was not known.
@@ -195,7 +194,7 @@ fn with_new_players(
         let description = driver.description();
         let persistent = description.key_kind == ObjectKeyKind::Persistent;
         let new = NewTarget {
-            kind: SyncDeviceKind::Player,
+            kind: DeviceKind::Portable,
             family: description.family.to_owned(),
             removable: true,
             name,
@@ -229,30 +228,30 @@ fn with_new_players(
 }
 
 /// What a player starts with, chosen from the codecs its family plays.
-fn player_format(plays: &[&str]) -> ritornel_contract::SyncDeviceFormat {
+fn player_format(plays: &[&str]) -> ritornel_contract::DeviceFormat {
     use ritornel_contract::transcode::{Mp3, Vbr};
-    use ritornel_contract::{SyncDeviceFormat, SyncDeviceHiRes, SyncDeviceLossyTarget};
+    use ritornel_contract::{DeviceFormat, DeviceHiRes, DeviceLossyTarget};
     if !plays.contains(&"flac") && plays.contains(&"mp3") {
-        SyncDeviceFormat::Encode {
-            target: SyncDeviceLossyTarget::Mp3 { mode: Mp3::V0 },
+        DeviceFormat::Encode {
+            target: DeviceLossyTarget::Mp3 { mode: Mp3::V0 },
         }
     } else if !plays.contains(&"flac") && plays.contains(&"opus") {
-        SyncDeviceFormat::Encode {
-            target: SyncDeviceLossyTarget::Opus {
+        DeviceFormat::Encode {
+            target: DeviceLossyTarget::Opus {
                 bitrate_kbps: 160,
                 complexity: 10,
                 vbr: Vbr::Variable,
             },
         }
     } else {
-        SyncDeviceFormat::Lossless {
-            hi_res: SyncDeviceHiRes::Cd,
+        DeviceFormat::Lossless {
+            hi_res: DeviceHiRes::Cd,
         }
     }
 }
 
 fn is_mtp_target(target: &SyncTarget) -> bool {
-    target.kind == SyncDeviceKind::Player && target.identities.iter().any(|one| one.mtp.is_some())
+    target.kind == DeviceKind::Portable && target.identities.iter().any(|one| one.mtp.is_some())
 }
 
 fn is_player_on(
@@ -260,7 +259,7 @@ fn is_player_on(
     driver: &Arc<dyn DeviceDriver>,
     attachment: &Attachment,
 ) -> bool {
-    if target.kind != SyncDeviceKind::Player || target.family != driver.description().family {
+    if target.kind != DeviceKind::Portable || target.family != driver.description().family {
         return false;
     }
     match attachment {
@@ -291,7 +290,7 @@ fn place(
     volumes: &[Volume],
     players: &[Player],
 ) -> Result<Place, Error> {
-    if target.kind == SyncDeviceKind::Player {
+    if target.kind == DeviceKind::Portable {
         let here = players
             .iter()
             .find(|(attachment, driver)| is_player_on(target, driver, attachment))
@@ -306,10 +305,10 @@ fn place(
         core.synced().eject(),
     ));
     let Some(identity) = target.identities.first() else {
-        return Ok(Place::Away(Some(SyncDeviceProblemReason::RootUnbound)));
+        return Ok(Place::Away(Some(DeviceProblemReason::RootUnbound)));
     };
     let Some(root) = identity.root else {
-        return Ok(Place::Away(Some(SyncDeviceProblemReason::RootUnbound)));
+        return Ok(Place::Away(Some(DeviceProblemReason::RootUnbound)));
     };
     if let Some(relative) = &identity.relative_path {
         let Some((path, volume)) = removable_folder(target, root, identity, relative, volumes)
@@ -333,7 +332,7 @@ fn place(
         .filter(|path| path.is_dir());
     let (Some(path), Some(true)) = (bound, identity.host.map(|host| host == core.server_id()))
     else {
-        return Ok(Place::Away(Some(SyncDeviceProblemReason::RootUnbound)));
+        return Ok(Place::Away(Some(DeviceProblemReason::RootUnbound)));
     };
     Ok(Place::Here(Box::new(Here {
         attachment: Attachment::Mounted(Volume {
@@ -414,7 +413,7 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                     return;
                 }
                 let state = device.state();
-                if state.activity() == SyncDeviceActivity::Ejecting {
+                if state.activity() == DeviceActivity::Ejecting {
                     return;
                 }
                 !state
@@ -446,7 +445,7 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                     return;
                 }
                 let mut state = device.state();
-                if state.activity() == SyncDeviceActivity::Ejecting {
+                if state.activity() == DeviceActivity::Ejecting {
                     return;
                 }
                 let same = state
@@ -470,7 +469,7 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                     (true, true)
                 }
             };
-            let wanted = target.setup != SyncDeviceSetup::Ignored;
+            let wanted = target.setup != DeviceSetup::Ignored;
             if !came {
                 // What was read of it is let go of and it is here still, as
                 // after an eject that failed.
@@ -480,7 +479,7 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                 return;
             }
             info!(device = %target.id, name = %target.name, "a device is attached");
-            devices.changed(&device, &[SyncDeviceChange::State]);
+            devices.changed(&device, &[DeviceChange::State]);
             if wanted {
                 read::start(core, &device, read::Trigger::Attached);
             }
@@ -507,7 +506,7 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                 info!(device = %target.id, name = %target.name, "a device is away");
             }
             if went || said {
-                devices.changed(&device, &[SyncDeviceChange::State]);
+                devices.changed(&device, &[DeviceChange::State]);
             }
             if (went || first) && !running {
                 let _ = core.with_library(|server, library| {

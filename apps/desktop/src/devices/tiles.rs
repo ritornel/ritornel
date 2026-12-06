@@ -7,8 +7,7 @@
 //! bytes and room the bar's.
 
 use ritornel_contract::{
-    SyncDeviceDetail, SyncDeviceOutcome, SyncDeviceRole, SyncDeviceRuleSpec, SyncDeviceSettings,
-    SyncDeviceStepName, SyncDeviceUnit,
+    DeviceDetail, DeviceOutcome, DeviceRole, DeviceSettings, DeviceUnit, SyncRuleSpec, SyncStepName,
 };
 
 use super::changes;
@@ -65,9 +64,9 @@ impl Tile {
 /// History.
 pub(super) fn of(
     open: &Open,
-    detail: &SyncDeviceDetail,
-    settings: &SyncDeviceSettings,
-    specs: &[SyncDeviceRuleSpec],
+    detail: &DeviceDetail,
+    settings: &DeviceSettings,
+    specs: &[SyncRuleSpec],
     clock: &Clock,
 ) -> Vec<Tile> {
     // What was last seen of a device that is away is said, and said quietly.
@@ -89,12 +88,12 @@ pub(super) fn of(
     tiles
 }
 
-fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
+fn changes(open: &Open, detail: &DeviceDetail) -> Tile {
     let tile = |value: String, sub: String| Tile::new(View::Changes, "Changes", value, sub);
     if let Some(run) = open.running() {
         let step = words::step(run);
-        let copying = step == Some(SyncDeviceStepName::Copy);
-        let written = copying || step == Some(SyncDeviceStepName::Finish);
+        let copying = step == Some(SyncStepName::Copy);
+        let written = copying || step == Some(SyncStepName::Finish);
         let (value, of) = if run.bytes_total == 0 && run.actions_total > 0 {
             (
                 if written {
@@ -140,7 +139,7 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
     let failed = detail
         .device
         .last_sync
-        .filter(|last| last.outcome != SyncDeviceOutcome::Complete)
+        .filter(|last| last.outcome != DeviceOutcome::Complete)
         .map(|last| last.actions_failed)
         .filter(|failed| *failed > 0);
     // Said in place of what the tile would say, and before how long the
@@ -219,7 +218,7 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
     tile("None".to_owned(), sub)
 }
 
-fn on_device(detail: &SyncDeviceDetail) -> Tile {
+fn on_device(detail: &DeviceDetail) -> Tile {
     let facts = &detail.facts;
     if facts.albums > 0 {
         Tile::new(
@@ -240,10 +239,10 @@ fn on_device(detail: &SyncDeviceDetail) -> Tile {
     }
 }
 
-fn rules(detail: &SyncDeviceDetail, specs: &[SyncDeviceRuleSpec]) -> Tile {
+fn rules(detail: &DeviceDetail, specs: &[SyncRuleSpec]) -> Tile {
     let rules = specs
         .iter()
-        .filter(|spec| spec.role != SyncDeviceRole::Exclude)
+        .filter(|spec| spec.role != DeviceRole::Exclude)
         .count() as u64;
     let value = if rules > 0 {
         plural(rules, "rule")
@@ -271,11 +270,11 @@ fn rules(detail: &SyncDeviceDetail, specs: &[SyncDeviceRuleSpec]) -> Tile {
     if plan.wanted.tracks == 0 {
         return tile("nothing chosen".to_owned());
     }
-    let count = words::amount(&plan.wanted, SyncDeviceUnit::Albums);
+    let count = words::amount(&plan.wanted, DeviceUnit::Albums);
     tile(format!("{count} · {}", size(plan.wanted.bytes)))
 }
 
-fn history(detail: &SyncDeviceDetail, settings: &SyncDeviceSettings, clock: &Clock) -> Tile {
+fn history(detail: &DeviceDetail, settings: &DeviceSettings, clock: &Clock) -> Tile {
     let tile = |value: String, sub: String| Tile::new(View::History, "History", value, sub);
     if !settings.read_plays {
         return tile("Off".to_owned(), "plays not imported".to_owned());

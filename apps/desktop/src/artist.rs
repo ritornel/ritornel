@@ -13,7 +13,7 @@
 //! stays as they scroll; otherwise it goes under them. With no plays of
 //! theirs there is none.
 //!
-//! What it reads: `artist.get`, their records and their songs on no record
+//! What it reads: `artists.get`, their records and their songs on no record
 //! as whole lists read through views closed at once, and `history.artist`;
 //! again when the library changes, and after a change of plays alone only
 //! their songs and your history with them.
@@ -31,7 +31,7 @@ use gpui::{
 };
 use ritornel_client::Client;
 use ritornel_contract::methods::{
-    ArtistGet, HistoryArtist, ListClose, ListOpen, ListSectionsCall, ListWindowCall,
+    ArtistsGet, HistoryArtist, ListClose, ListOpen, ListSectionsCall, ListWindowCall,
 };
 use ritornel_contract::{
     AlbumTile, ArtistGetParams, ArtistPage, ContextKind, Event, FILTER_VERSION, Filter,
@@ -500,19 +500,26 @@ impl Artist {
         let client = Arc::clone(&self.net.client);
         let artist_id = self.artist_id;
         let read = self.net.rt().spawn(async move {
-            let params = ArtistGetParams { artist_id };
+            let params = ArtistGetParams {
+                artist_id: artist_id.into(),
+            };
             let loose = read_whole(
                 &client,
                 ListKind::Songs,
                 Query {
                     filter: filter(Predicate::All {
-                        of: vec![Predicate::ByArtist { artist_id }, Predicate::NoRecord],
+                        of: vec![
+                            Predicate::ByArtist {
+                                artist_id: artist_id.into(),
+                            },
+                            Predicate::NoRecord,
+                        ],
                     }),
                     ..Query::default()
                 },
             );
             let of = HistoryArtistParams {
-                artist_id: Some(artist_id),
+                artist_id: Some(artist_id.into()),
                 key: None,
             };
             let history = client.call::<HistoryArtist>(&of);
@@ -532,7 +539,9 @@ impl Artist {
                 &client,
                 ListKind::Albums,
                 Query {
-                    filter: filter(Predicate::WithArtist { artist_id }),
+                    filter: filter(Predicate::WithArtist {
+                        artist_id: artist_id.into(),
+                    }),
                     sort: Some(vec![Sort {
                         key: SortKey::Discography,
                     }]),
@@ -540,7 +549,7 @@ impl Artist {
                 },
             );
             let (artist, records, loose, history) =
-                tokio::join!(client.call::<ArtistGet>(&params), records, loose, history);
+                tokio::join!(client.call::<ArtistsGet>(&params), records, loose, history);
             let (artist, records, loose) = (artist?, records?, loose?);
             Ok(Read {
                 revision: artist
@@ -602,10 +611,7 @@ impl Artist {
             self.shelves = shelves;
             self.measured_area = 0.;
         }
-        let context = PlayContext {
-            kind: ContextKind::Artist,
-            reference: Some(self.artist_id),
-        };
+        let context = PlayContext::of(ContextKind::Artist, Some(self.artist_id));
         self.tracks.update(cx, |tracks, cx| {
             tracks.set(read.songs, read.songs_revision, None, context, cx)
         });
@@ -736,30 +742,30 @@ impl Artist {
     /// for the banner and the wash; with no picture, soft colour from their name.
     fn pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(artist) = &self.page else { return };
-        let (art, wants_portrait) = (artist.artist.art_id, artist.artist.portrait);
+        let (art, wants_portrait) = (artist.artist.image_id, artist.artist.portrait);
         let scale = window.scale_factor();
-        if self.pictured_for == Some((art, wants_portrait)) {
+        if self.pictured_for == Some((art.map(Into::into), wants_portrait)) {
             // On another display, read sharp there first, so that what is
             // asked for again below is asked for at its scale, and once.
             let sharpened = self.pictured_scale != scale;
-            let portrait_read = sharpened && self.sharpen(art, scale, window, cx);
+            let portrait_read = sharpened && self.sharpen(art.map(Into::into), scale, window, cx);
             // Those that failed this time, and only those, are asked for
             // again, once.
             let again = std::mem::take(&mut self.read_unread);
             if let Some(art) = art {
                 if again.face && !sharpened {
-                    self.read_face(art, scale, cx);
+                    self.read_face(art.into(), scale, cx);
                 }
                 if again.portrait && !portrait_read {
-                    self.read_portrait(art, scale, cx);
+                    self.read_portrait(art.into(), scale, cx);
                 }
                 if again.blurs {
-                    self.read_blurs(art, window, cx);
+                    self.read_blurs(art.into(), window, cx);
                 }
             }
             return;
         }
-        self.pictured_for = Some((art, wants_portrait));
+        self.pictured_for = Some((art.map(Into::into), wants_portrait));
         self.pictured_scale = scale;
         self.unread = Unread::default();
         self.read_unread = Unread::default();
@@ -774,9 +780,9 @@ impl Artist {
             self.soft_pictures(blur_radii(window), Some(window), cx);
             return;
         };
-        self.read_face(art, scale, cx);
-        self.read_portrait(art, scale, cx);
-        self.read_blurs(art, window, cx);
+        self.read_face(art.into(), scale, cx);
+        self.read_portrait(art.into(), scale, cx);
+        self.read_blurs(art.into(), window, cx);
     }
 
     /// A read of `picture` came back, `failed` this time or not, having
@@ -1044,8 +1050,8 @@ impl Artist {
     /// Whether it is ready to be seen: what it shows read, and its picture there.
     pub(crate) fn ready(&self) -> bool {
         self.page.as_ref().is_some_and(|page| {
-            (page.artist.art_id.is_none() || self.blur.is_some())
-                && (page.artist.art_id.is_none() || self.melted.is_some() || self.picture_failed)
+            (page.artist.image_id.is_none() || self.blur.is_some())
+                && (page.artist.image_id.is_none() || self.melted.is_some() || self.picture_failed)
         }) || self.problem.is_some()
     }
 
@@ -1054,7 +1060,7 @@ impl Artist {
     pub(crate) fn expects_portrait(&self) -> bool {
         self.page
             .as_ref()
-            .is_some_and(|page| page.artist.art_id.is_some())
+            .is_some_and(|page| page.artist.image_id.is_some())
             && !self.picture_failed
     }
 
@@ -1065,7 +1071,7 @@ impl Artist {
 
     /// What its colour is borrowed from: the same again changes nothing.
     pub(crate) fn wash_key(&self) -> String {
-        match self.page.as_ref().and_then(|page| page.artist.art_id) {
+        match self.page.as_ref().and_then(|page| page.artist.image_id) {
             Some(art) => format!("art:{art}"),
             None => format!("artist:{}", self.artist_id),
         }
@@ -1078,7 +1084,9 @@ impl Artist {
             return;
         };
         let row = Arc::new(TileRow::of_album(tile.clone()));
-        let image = tile.art_id.and_then(|art| self.covers.get_any(art));
+        let image = tile
+            .image_id
+            .and_then(|art| self.covers.get_any(art.into()));
         let lift = record::Lift::of(&self.landings, row.id, image);
         cx.emit(ArtistEvent::Open(row, lift));
     }
@@ -1136,7 +1144,7 @@ impl Artist {
             .collect::<Vec<_>>()
             .join(" · ")
         };
-        let picture = match tile.art_id {
+        let picture = match tile.image_id {
             // The first shelf's covers are read at 220 points, the rest at 140.
             // Cards far outside the viewport keep no image reference so their
             // covers age out and stay inside the page's cover byte budget.
@@ -1147,7 +1155,7 @@ impl Artist {
                     SHELF_COVER
                 };
                 let px = (read_at * scale).ceil() as u32;
-                self.want(art, px, cx)
+                self.want(art.into(), px, cx)
             }
             Some(_) => None,
             None => fetch.then(|| {
@@ -1333,7 +1341,7 @@ impl Artist {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let title = format!("You and {}", self.name);
-        let color = self.page.as_ref().and_then(|page| page.art_color);
+        let color = self.page.as_ref().and_then(|page| page.dominant_color);
         let picture = pictured(Some(history)).map(|(history, span)| {
             record::years(title.clone(), &history.years, span, color, window)
         });
@@ -1381,8 +1389,8 @@ impl Artist {
         for (at, played) in records.iter().enumerate() {
             let tile = &played.tile;
             let title = tile.title.clone().unwrap_or_else(|| "Untitled".to_owned());
-            let picture = match tile.art_id {
-                Some(art) => self.want(art, (SMALL_COVER * scale).ceil() as u32, cx),
+            let picture = match tile.image_id {
+                Some(art) => self.want(art.into(), (SMALL_COVER * scale).ceil() as u32, cx),
                 None => Some(theme::soft_cached(
                     &format!(
                         "{title}{}",
@@ -1644,7 +1652,7 @@ impl Render for Artist {
             playable: artist.is_some_and(|artist| artist.artist.track_count > 0),
             round: true,
             backdrop: self.banner_blur.clone(),
-            color: theme::deep(artist.and_then(|artist| artist.art_color)),
+            color: theme::deep(artist.and_then(|artist| artist.dominant_color)),
             face: self.face.clone(),
             hung: None,
             portrait: self
@@ -1692,6 +1700,7 @@ impl Render for Artist {
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::{ArtistId, ImageId};
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1773,7 +1782,7 @@ mod tests {
                         break;
                     }
                 }
-                // `GET /v1/art/{art}/{size}?token= HTTP/1.1`
+                // `GET /v1/art/{imageId}/{size}?token= HTTP/1.1`
                 let path = first.split(' ').nth(1).unwrap_or_default();
                 let path = path.split('?').next().unwrap_or_default();
                 let mut parts = path.rsplit('/');
@@ -1782,7 +1791,7 @@ mod tests {
                 // What it answers is settled as the request comes, before
                 // it is counted: a test that sees it counted can change
                 // what the next is answered.
-                let (status, body) = if art == NONE.to_string() {
+                let (status, body) = if art == ImageId::from(NONE).to_string() {
                     ("404 Not Found", Vec::new())
                 } else if lock(&self.failing).contains(&size) {
                     ("503 Service Unavailable", Vec::new())
@@ -1817,7 +1826,7 @@ mod tests {
         /// How often `art` was asked for at `size`.
         fn asked(&self, art: Id, size: u32) -> usize {
             lock(&self.asked)
-                .get(&(art.to_string(), size))
+                .get(&(ImageId::from(art).to_string(), size))
                 .copied()
                 .unwrap_or(0)
         }
@@ -1858,15 +1867,15 @@ mod tests {
                     continue;
                 };
                 let outcome = match request.method.as_str() {
-                    "artist.get" => Ok(json!({
-                        "artistId": ARTIST.to_string(),
+                    "artists.get" => Ok(json!({
+                        "artistId": ArtistId::from(ARTIST),
                         "name": "Invented Artist",
                         "sortName": null,
                         "albumCount": 0,
                         "trackCount": 0,
-                        "artId": art.to_string(),
+                        "imageId": ImageId::from(art),
                         "portrait": true,
-                        "artColor": null,
+                        "dominantColor": null,
                         "libraryRevision": 1,
                     })),
                     "list.open" => Ok(json!({
@@ -2162,7 +2171,7 @@ mod tests {
         id[..8].copy_from_slice(&(n as u64).to_be_bytes());
         AlbumTile {
             album: ritornel_contract::AlbumRef::ReleaseGroup {
-                id: Id::from_bytes(id),
+                id: Id::from_bytes(id).into(),
             },
             title: Some(format!("Invented Album {n}")),
             artist_credit: None,
@@ -2170,7 +2179,7 @@ mod tests {
             track_count: 10,
             duration_ms: 0,
             version_count: 1,
-            art_id: None,
+            image_id: None,
             quality: None,
         }
     }
@@ -2280,7 +2289,7 @@ mod tests {
         assert!(button.is_some() && cx.debug_bounds("notice").is_some());
         cx.simulate_click(button.unwrap_or_default().center(), gpui::Modifiers::none());
         until(&page, cx, "read it again and failed", |page| {
-            asked.of("artist.get").len() == 2 && failed(page)
+            asked.of("artists.get").len() == 2 && failed(page)
         });
         let during = page.update(cx, |page, cx| {
             page.read(false, cx);

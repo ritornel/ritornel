@@ -4,7 +4,7 @@
 //! that fetches each file.
 
 use ritornel_contract::{
-    DeviceKind, HandoffResult, LinkHandoffParams, OutputMode, OutputProblemReason,
+    HandoffResult, HardwareKind, LinkHandoffParams, OutputMode, OutputProblemReason,
     PlaybackMoveParams, PlayedVia,
 };
 use ritornel_domain::history::{CopyKind, EndReason};
@@ -35,7 +35,7 @@ impl Device {
         }
         let setup = PlayerSetup {
             player_id: KITCHEN,
-            device: Some((DeviceKind::Speaker, PlayedVia::Upnp)),
+            device: Some((HardwareKind::Speaker, PlayedVia::Upnp)),
             ..setup(
                 &rig.identity,
                 rig.run,
@@ -209,7 +209,7 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
         (
             KITCHEN,
             own,
-            (Some(DeviceKind::Speaker), Some(PlayedVia::Upnp)),
+            (Some(HardwareKind::Speaker), Some(PlayedVia::Upnp)),
             CopyKind::StreamMaster,
         )
     );
@@ -351,10 +351,10 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
     let entry = rig.entry();
     let queue = rig.queue();
     let movement = PlaybackMoveParams {
-        idempotency_key: id(0xd0),
-        from: own,
-        to: KITCHEN,
-        entry_id: entry,
+        command_id: id(0xd0).into(),
+        from: own.into(),
+        to: KITCHEN.into(),
+        entry_id: entry.into(),
     };
     let take = LinkHandoffParams::Take { movement };
     let taken = rig
@@ -366,7 +366,7 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
     };
     let load = LinkHandoffParams::Load {
         movement,
-        attempt: id(0xb4),
+        attempt: id(0xb4).into(),
         snapshot: Some(snapshot),
     };
     assert_eq!(device.handoff(&rig, load.clone()), HandoffResult::Loaded);
@@ -409,10 +409,10 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
 
     // And back, to the player it came from.
     let back = PlaybackMoveParams {
-        idempotency_key: id(0xd1),
-        from: KITCHEN,
-        to: own,
-        entry_id: entry,
+        command_id: id(0xd1).into(),
+        from: KITCHEN.into(),
+        to: own.into(),
+        entry_id: entry.into(),
     };
     let HandoffResult::Taken { snapshot } =
         device.handoff(&rig, LinkHandoffParams::Take { movement: back })
@@ -423,7 +423,7 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
         .handoff(
             LinkHandoffParams::Load {
                 movement: back,
-                attempt: id(0xb5),
+                attempt: id(0xb5).into(),
                 snapshot: Some(snapshot),
             },
             &rig.server,
@@ -603,10 +603,10 @@ fn a_device_played_on_after_its_queue_was_taken_keeps_its_queue() {
     device.play(&mut rig, 0);
     device.pass(&mut rig, 10_000);
     let movement = PlaybackMoveParams {
-        idempotency_key: id(0xd0),
-        from: KITCHEN,
-        to: rig.identity.server_id,
-        entry_id: device.player.state().current.unwrap().entry_id,
+        command_id: id(0xd0).into(),
+        from: KITCHEN.into(),
+        to: rig.identity.server_id.into(),
+        entry_id: device.player.state().current.unwrap().entry_id.into(),
     };
     device.handoff(&rig, LinkHandoffParams::Take { movement });
     assert_eq!(device.player.status(), Status::Paused);
@@ -632,10 +632,10 @@ fn a_device_played_on_as_its_release_arrives_is_left_playing() {
         device.pass(&mut rig, 10_000);
         let listen = device.player.open_listen().unwrap();
         let movement = PlaybackMoveParams {
-            idempotency_key: id(0xc0 + u8::try_from(drains).unwrap()),
-            from: KITCHEN,
-            to: rig.identity.server_id,
-            entry_id: device.player.state().current.unwrap().entry_id,
+            command_id: (id(0xc0 + u8::try_from(drains).unwrap())).into(),
+            from: KITCHEN.into(),
+            to: rig.identity.server_id.into(),
+            entry_id: device.player.state().current.unwrap().entry_id.into(),
         };
         device.handoff(&rig, LinkHandoffParams::Take { movement });
         device.fake.remote_after(drains, Event::RemoteResumed);

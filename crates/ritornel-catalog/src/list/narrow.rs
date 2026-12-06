@@ -17,10 +17,8 @@ pub(super) fn check(predicate: &Predicate) -> Result<(), ListError> {
     let refused = match predicate {
         Predicate::RatedAtLeast { rating } => !(1..=100).contains(rating),
         Predicate::AddedWithin { days } | Predicate::PlayedWithin { days } => *days == 0,
-        Predicate::Artists { artist_ids: ids }
-        | Predicate::Tracks {
-            appearance_ids: ids,
-        } => ids.len() > MAX_FILTER_IDS,
+        Predicate::Artists { artist_ids } => artist_ids.len() > MAX_FILTER_IDS,
+        Predicate::Tracks { track_ids } => track_ids.len() > MAX_FILTER_IDS,
         Predicate::Albums { albums } => albums.len() > MAX_FILTER_IDS,
         _ => false,
     };
@@ -69,11 +67,11 @@ fn keys_json(
 /// The groups and the releases a set of records names, each as a JSON array.
 fn album_keys(connection: &Connection, albums: &[AlbumRef]) -> Result<(String, String), Error> {
     let groups = albums.iter().filter_map(|album| match album {
-        AlbumRef::ReleaseGroup { id } => Some(*id),
+        AlbumRef::ReleaseGroup { id } => Some(Id::from(*id)),
         AlbumRef::Release { .. } => None,
     });
     let releases = albums.iter().filter_map(|album| match album {
-        AlbumRef::Release { id } => Some(*id),
+        AlbumRef::Release { id } => Some(Id::from(*id)),
         AlbumRef::ReleaseGroup { .. } => None,
     });
     Ok((
@@ -152,7 +150,7 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             &[&kind_name(*kind)],
         ),
         Predicate::Artists { artist_ids } => {
-            let keys = keys_json(connection, "artist", artist_ids.iter().copied())?;
+            let keys = keys_json(connection, "artist", artist_ids.iter().map(|&id| id.into()))?;
             found(
                 connection,
                 &format!(
@@ -176,8 +174,8 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
                 &[&groups, &releases],
             )
         }
-        Predicate::Tracks { appearance_ids } => {
-            let keys = keys_json(connection, "track", appearance_ids.iter().copied())?;
+        Predicate::Tracks { track_ids } => {
+            let keys = keys_json(connection, "track", track_ids.iter().map(|&id| id.into()))?;
             found(
                 connection,
                 "SELECT id, release_id FROM track
@@ -257,7 +255,7 @@ impl Records {
                 )
             }
             Predicate::Artists { artist_ids } => {
-                let keys = keys_json(connection, "artist", artist_ids.iter().copied())?;
+                let keys = keys_json(connection, "artist", artist_ids.iter().map(|&id| id.into()))?;
                 let mut statement = connection.prepare(&format!(
                     "SELECT id FROM release WHERE display_artist_credit_id IN ({CREDITS})"
                 ))?;

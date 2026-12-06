@@ -16,9 +16,9 @@ use ritornel_client::contract::methods::{
     LastfmStatusCall, LastfmSync, TracksGet,
 };
 use ritornel_client::contract::{
-    Id, Job, JobState, KeyParams, LastfmReport, LastfmReportParams, LastfmStatus, LastfmSyncParams,
+    Job, JobState, KeyParams, LastfmReport, LastfmReportParams, LastfmStatus, LastfmSyncParams,
     NoParams, ReceiptStatus, ScrobblingParams, ScrobblingSet, SignInFinishParams, SignedOut,
-    SyncSummary, TrackDetail, TrackGetParams,
+    SyncSummary, TrackDetail, TrackGetParams, TrackId,
 };
 use ritornel_client::local;
 
@@ -287,7 +287,7 @@ fn render_track(track: &TrackDetail) -> String {
 }
 
 pub(crate) fn show(args: &ShowArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
-    let track_id: Id = args
+    let track_id: TrackId = args
         .track
         .parse()
         .map_err(|_| Error::Usage("show needs a track's ID"))?;
@@ -330,8 +330,8 @@ pub(crate) fn lastfm(
                 loop {
                     let finished = client
                         .call::<LastfmSignInFinish>(&SignInFinishParams {
-                            idempotency_key: ritornel_client::idempotency_key()?,
-                            sign_in: started.sign_in,
+                            command_id: (ritornel_client::idempotency_key()?).into(),
+                            service_auth_id: started.service_auth_id,
                         })
                         .await?;
                     if finished.receipt.status == ReceiptStatus::Done {
@@ -351,7 +351,7 @@ pub(crate) fn lastfm(
             let gone = server::ask(args, env, async |client| {
                 client
                     .call::<LastfmSignOut>(&KeyParams {
-                        idempotency_key: ritornel_client::idempotency_key()?,
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                     })
                     .await
             })?;
@@ -372,7 +372,7 @@ pub(crate) fn lastfm(
                 async |client| {
                     let job = client
                         .call::<LastfmSync>(&LastfmSyncParams {
-                            idempotency_key: ritornel_client::idempotency_key()?,
+                            command_id: (ritornel_client::idempotency_key()?).into(),
                             full,
                         })
                         .await?
@@ -391,7 +391,7 @@ pub(crate) fn lastfm(
                             job.label.as_deref().unwrap_or("")
                         )
                     });
-                    crate::jobs::wait(client, job.job_id, show, |_| {}).await
+                    crate::jobs::wait(client, job.job_id.into(), show, |_| {}).await
                 },
             )?;
             server::print(&args.server, out, &job, render_job)?;
@@ -418,7 +418,7 @@ pub(crate) fn lastfm(
             let set = server::ask(&args.server, env, async |client| {
                 client
                     .call::<LastfmSetScrobbling>(&ScrobblingParams {
-                        idempotency_key: ritornel_client::idempotency_key()?,
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                         on,
                     })
                     .await

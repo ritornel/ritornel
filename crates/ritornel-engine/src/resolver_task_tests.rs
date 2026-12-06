@@ -1,4 +1,5 @@
-use ritornel_contract::DryRunParams;
+use ritornel_catalog::dry_run::DryRunParams;
+use ritornel_contract::ProposalId;
 use ritornel_domain::library::Kind;
 
 use crate::scan_tests::Rig;
@@ -645,11 +646,11 @@ fn worker_panic_recovers_without_hanging_explicit_resolve() {
 fn concurrent_decline_during_projection_is_not_skipped() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.proposals().unwrap();
+    let props = store.curation_list().unwrap();
     assert!(!props.proposals.is_empty());
     let prop = props.proposals[0].clone();
     let cand = prop.candidates[0].clone();
-    let (_, detail) = store.proposal(prop.proposal_id).unwrap();
+    let (_, detail) = store.proposal(prop.proposal_id.into()).unwrap();
     let mut items: Vec<i64> = store
         .read(|conn| {
             let mut rows = conn.prepare(
@@ -698,7 +699,7 @@ fn concurrent_decline_during_projection_is_not_skipped() {
             .unwrap_or_else(|| cand.release_group.clone());
         let record = serde_json::json!({
             "proposalKind": prop.kind,
-            "proposalId": prop.proposal_id.to_string(),
+            "proposalId": ProposalId::from(prop.proposal_id),
             "proposalFingerprint": prop.fingerprint,
             "candidate": candidate_id,
             "items": items,
@@ -724,7 +725,7 @@ fn concurrent_decline_during_projection_is_not_skipped() {
         assert!(edit.projected);
     });
 
-    let after = store.proposals().unwrap();
+    let after = store.curation_list().unwrap();
     let still_offered = after.proposals.iter().any(|p| {
         p.proposal_id == prop.proposal_id
             && p.candidates
@@ -743,7 +744,7 @@ fn confirm_rejects_stale_evidence_after_replacement_lookup_or_stop_asking() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.proposals().unwrap();
+    let props = store.curation_list().unwrap();
     let prop = props
         .proposals
         .iter()
@@ -758,7 +759,7 @@ fn confirm_rejects_stale_evidence_after_replacement_lookup_or_stop_asking() {
         .decline(
             req("corrections.stopAsking"),
             DeclineParams {
-                idempotency_key: Id::new_v7(20_000, [2; 10]),
+                command_id: (Id::new_v7(20_000, [2; 10])).into(),
                 proposal_id: prop.proposal_id,
                 fingerprint: prop.fingerprint.clone(),
                 release_group: None,
@@ -790,7 +791,7 @@ fn decline_command_replay_returns_original_receipt_after_proposal_vanishes() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.proposals().unwrap();
+    let props = store.curation_list().unwrap();
     let prop = props.proposals[0].clone();
     let cand = prop.candidates[0].clone();
     let cmd_id = Id::new_v7(30_000, [3; 10]);
@@ -803,7 +804,7 @@ fn decline_command_replay_returns_original_receipt_after_proposal_vanishes() {
         client: None,
     };
     let params = DeclineParams {
-        idempotency_key: cmd_id,
+        command_id: cmd_id.into(),
         proposal_id: prop.proposal_id,
         fingerprint: prop.fingerprint.clone(),
         release_group: Some(cand.release_group.clone()),
@@ -819,7 +820,7 @@ fn decline_command_replay_returns_original_receipt_after_proposal_vanishes() {
     // Proposal is now gone (sole candidate declined).
     assert!(
         !store
-            .proposals()
+            .curation_list()
             .unwrap()
             .proposals
             .iter()
@@ -839,7 +840,7 @@ fn replayed_confirm_preserves_original_catalog_revision() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.proposals().unwrap();
+    let props = store.curation_list().unwrap();
     let prop = props
         .proposals
         .iter()
@@ -1522,7 +1523,7 @@ fn replayed_confirm_recovers_from_paused_transient_projection_failure() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
     let prop = store
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()
@@ -1798,7 +1799,7 @@ fn confirm_rejects_stale_projection_without_writing_decision() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
     let prop = store
-        .proposals()
+        .curation_list()
         .unwrap()
         .proposals
         .into_iter()

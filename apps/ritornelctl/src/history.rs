@@ -6,18 +6,19 @@
 //! `history.onThisDay`, until list views arrive with `list.open` and
 //! `kind: "history"`.
 
+use std::fmt;
 use std::io::Write;
 
 use ritornel_client::contract::methods::{
     HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists, HistoryOnThisDay, HistoryRebuild,
-    HistoryRecent, HistorySetZones, HistoryZones, ListClose, ListOpen, ListWindowCall,
+    HistoryRecent, HistorySetTimeZones, HistoryTimeZones, ListClose, ListOpen, ListWindowCall,
 };
 use ritornel_client::contract::{
-    AlbumRef, ErrorCode, Heard, HeardAlbums, HeardArtists, HeardListParams, HeardOrder,
+    AlbumRef, ArtistId, Heard, HeardAlbums, HeardArtists, HeardListParams, HeardOrder,
     HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryRebuildParams, HistoryRebuilt,
-    HistoryRecentParams, Id, ListKind, ListOpenParams, ListWindowParams, NoParams, OnThisDay,
-    OnThisDayParams, Play, PlayOutcome, Query, RecentPlays, Row, SetZonesParams, ViewParams,
-    Window, ZonePeriod, ZonePeriods,
+    HistoryRecentParams, ListKind, ListOpenParams, ListWindowParams, NoParams, OnThisDay,
+    OnThisDayParams, Play, PlayOutcome, Query, RecentPlays, Row, SetTimeZonesParams,
+    TimeZonePeriod, TimeZonePeriods, ViewParams, Window,
 };
 use ritornel_client::{Client, local};
 
@@ -139,7 +140,7 @@ fn render_rebuilt(rebuilt: &HistoryRebuilt) -> String {
     )
 }
 
-fn render_zones(zones: &ZonePeriods) -> String {
+fn render_zones(zones: &TimeZonePeriods) -> String {
     if zones.periods.is_empty() {
         return "No zones: a play whose source gave no zone has no local date.\n".to_owned();
     }
@@ -229,10 +230,28 @@ fn render_of(of: &HistoryOf) -> String {
 /// How many search results to fetch at a time.
 const LOOKUP: u64 = 50;
 
-/// A single match, or the IDs and labels offered for disambiguation.
+/// What a name or an ID found: an artist, or an album by its ref.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Artist(ArtistId),
+    Album(AlbumRef),
+}
+
+/// Its ID, as it is typed back to name it.
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Artist(id) => id.fmt(f),
+            Self::Album(AlbumRef::ReleaseGroup { id }) => id.fmt(f),
+            Self::Album(AlbumRef::Release { id }) => id.fmt(f),
+        }
+    }
+}
+
+/// A single match, or those offered for disambiguation with their labels.
 enum Named {
-    One(Id),
-    Choose(Vec<(Id, String)>),
+    One(Target),
+    Choose(Vec<(Target, String)>),
 }
 
 /// Finds an artist or an album by its ID, or by its name: the one whose
@@ -242,7 +261,17 @@ async fn named(
     kind: ListKind,
     name: &str,
 ) -> Result<Named, ritornel_client::Error> {
-    if let Ok(id) = name.parse::<Id>() {
+    let id = match kind {
+        ListKind::Artists => name.parse().map(Target::Artist),
+        _ => (name
+            .parse()
+            .map(|id| Target::Album(AlbumRef::ReleaseGroup { id })))
+        .or_else(|_| {
+            name.parse()
+                .map(|id| Target::Album(AlbumRef::Release { id }))
+        }),
+    };
+    if let Ok(id) = id {
         return Ok(Named::One(id));
     }
     let opened = client
@@ -305,7 +334,7 @@ async fn named(
 }
 
 struct Candidate {
-    id: Id,
+    id: Target,
     name: String,
     label: String,
 }
@@ -315,7 +344,7 @@ fn candidate(row: Row) -> Option<Candidate> {
         Row::Artist(artist) => {
             let name = artist.name.unwrap_or_default();
             Some(Candidate {
-                id: artist.artist_id,
+                id: Target::Artist(artist.artist_id),
                 name: name.clone(),
                 label: name,
             })
@@ -327,7 +356,7 @@ fn candidate(row: Row) -> Option<Candidate> {
                 .map(|credit| format!(" — {}", credit.text))
                 .unwrap_or_default();
             Some(Candidate {
-                id: tile.album.id(),
+                id: Target::Album(tile.album),
                 label: format!("{title}{by}"),
                 name: title,
             })
@@ -433,37 +462,25 @@ fn history_of(
         ListKind::Artists
     };
     let answer = server::ask(&args.server, env, async |client| {
-        let id = match named(client, kind, &args.name).await? {
-            Named::One(id) => id,
+        let target = match named(client, kind, &args.name).await? {
+            Named::One(target) => target,
             Named::Choose(choices) => return Ok(Err(choices)),
         };
-        if !album {
-            return client
+        match target {
+            Target::Artist(artist_id) => client
                 .call::<HistoryArtist>(&HistoryArtistParams {
-                    artist_id: Some(id),
+                    artist_id: Some(artist_id),
                     key: None,
                 })
                 .await
-                .map(Ok);
-        }
-        // An album's ID is its record's or one release's: the record's first.
-        let record = client
-            .call::<HistoryAlbum>(&HistoryAlbumParams {
-                album: Some(AlbumRef::ReleaseGroup { id }),
-                ..HistoryAlbumParams::default()
-            })
-            .await;
-        match record {
-            Err(ritornel_client::Error::Call(error)) if error.data.code == ErrorCode::NotFound => {
-                client
-                    .call::<HistoryAlbum>(&HistoryAlbumParams {
-                        album: Some(AlbumRef::Release { id }),
-                        ..HistoryAlbumParams::default()
-                    })
-                    .await
-                    .map(Ok)
-            }
-            answered => answered.map(Ok),
+                .map(Ok),
+            Target::Album(album) => client
+                .call::<HistoryAlbum>(&HistoryAlbumParams {
+                    album: Some(album),
+                    ..HistoryAlbumParams::default()
+                })
+                .await
+                .map(Ok),
         }
     })?;
     match answer {
@@ -471,7 +488,7 @@ fn history_of(
         Err(choices) => {
             let rows: Vec<_> = choices
                 .iter()
-                .map(|(id, label)| serde_json::json!({"id": id, "label": label}))
+                .map(|(id, label)| serde_json::json!({"id": id.to_string(), "label": label}))
                 .collect();
             server::print(
                 &args.server,
@@ -498,18 +515,18 @@ fn set_zones(
     args: &ServerArgs,
     env: local::Env<'_>,
     out: &mut dyn Write,
-    change: impl FnOnce(Vec<ZonePeriod>) -> Vec<ZonePeriod>,
+    change: impl FnOnce(Vec<TimeZonePeriod>) -> Vec<TimeZonePeriod>,
 ) -> Result<(), Error> {
     let (set, zones) = server::ask(args, env, async |client| {
-        let now = client.call::<HistoryZones>(&NoParams {}).await?;
+        let now = client.call::<HistoryTimeZones>(&NoParams {}).await?;
         let set = client
-            .call::<HistorySetZones>(&SetZonesParams {
-                idempotency_key: ritornel_client::idempotency_key()?,
+            .call::<HistorySetTimeZones>(&SetTimeZonesParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 expected_revision: Some(now.revision),
                 periods: change(now.periods),
             })
             .await?;
-        Ok((set, client.call::<HistoryZones>(&NoParams {}).await?))
+        Ok((set, client.call::<HistoryTimeZones>(&NoParams {}).await?))
     })?;
     server::print(args, out, &set, |set| {
         format!(
@@ -563,12 +580,12 @@ pub(crate) fn history(
         }
         Some(HistoryCommand::Zones(zones)) => {
             let found = server::ask(zones, env, async |client| {
-                client.call::<HistoryZones>(&NoParams {}).await
+                client.call::<HistoryTimeZones>(&NoParams {}).await
             })?;
             server::print(zones, out, &found, render_zones)
         }
         Some(HistoryCommand::Zone(ZoneCommand::Add(add))) => {
-            let period = ZonePeriod {
+            let period = TimeZonePeriod {
                 zone: add.zone.clone(),
                 from: add.from.clone(),
                 until: add.until.clone(),
@@ -586,7 +603,7 @@ pub(crate) fn history(
             let rebuilt = server::ask(&rebuild.server, env, async |client| {
                 client
                     .call::<HistoryRebuild>(&HistoryRebuildParams {
-                        idempotency_key: ritornel_client::idempotency_key()?,
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                         dry_run,
                     })
                     .await
@@ -599,6 +616,7 @@ pub(crate) fn history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ritornel_client::contract::{Id, PlayId};
     use serde_json::{Value, json};
 
     #[test]
@@ -621,7 +639,8 @@ mod tests {
             ("none", undated, None, None, "on a player   "),
         ] {
             let play: Play = serde_json::from_value(json!({
-                "playId": Id::from_bytes([1; 16]), "at": at, "localDate": date, "clockBasis": basis,
+                "playId": PlayId::from(Id::from_bytes([1; 16])), "at": at, "localDate": date,
+                "clockBasis": basis,
                 "track": {"title": "Test track"}, "msPlayed": ms_played,
                 "durationMs": duration, "outcome": "listened", "counts": true,
                 "excluded": false, "listens": [],
@@ -641,7 +660,16 @@ mod tests {
         let (replies, incoming) = tokio::sync::mpsc::channel(2);
         let client = Client::over_memory(outgoing, incoming);
         let wanted = Id::from_bytes([42; 16]);
-        let artist = |name: &str, id: Id| json!({"type":"artist","artistId":id,"name":name,"albumCount":0,"trackCount":0,"portrait":false});
+        let artist = |name: &str, id: Id| {
+            json!({
+                "type":"artist",
+                "artistId":ArtistId::from(id),
+                "name":name,
+                "albumCount":0,
+                "trackCount":0,
+                "portrait":false,
+            })
+        };
         let serve = async {
             while let Some(text) = requests.recv().await {
                 let call: Value = serde_json::from_str(&text).unwrap();
@@ -666,6 +694,7 @@ mod tests {
             }
         };
         let (found, ()) = tokio::join!(named(&client, ListKind::Artists, "Match"), serve);
-        assert!(matches!(found.unwrap(), Named::One(id) if id == wanted));
+        let found = found.unwrap();
+        assert!(matches!(found, Named::One(Target::Artist(id)) if Id::from(id) == wanted));
     }
 }

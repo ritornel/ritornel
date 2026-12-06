@@ -298,7 +298,7 @@ pub(crate) struct Server {
     child: Child,
     stdout: Receiver<String>,
     stderr: Option<Receiver<String>>,
-    /// The server ID from the ready line.
+    /// The server ID from the ready line, as the wire writes it.
     pub(crate) server_id: String,
 }
 
@@ -352,8 +352,9 @@ impl Server {
             }
             panic!("no ready line within {WAIT:?}: {ready:?}");
         };
+        let id = server_id.parse::<ritornel_client::contract::Id>().unwrap();
         Self {
-            server_id: server_id.to_owned(),
+            server_id: ritornel_client::contract::ServerId::from(id).to_string(),
             child,
             stdout,
             stderr,

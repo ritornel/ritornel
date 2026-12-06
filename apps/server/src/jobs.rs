@@ -20,7 +20,7 @@ use ritornel_engine::{
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
-use crate::dispatch::Core;
+use crate::dispatch::{Core, ENCODE_JOB, PRUNE_JOB};
 
 /// How often a job's counters are saved, and sent to subscribers, while it
 /// reads files. Each step's end is saved and sent as well.
@@ -225,7 +225,7 @@ fn run(
         // It goes on on a thread of its own, and this one takes the next.
         return crate::devices::start_run(core, job, shutdown);
     }
-    if matches!(job.kind.as_str(), "transcode.start" | "transcode.prune") {
+    if matches!(job.kind.as_str(), ENCODE_JOB | PRUNE_JOB) {
         return core.run_transcode(job, shutdown);
     }
     if job.kind == crate::lastfm::SYNC_JOB {
@@ -447,6 +447,7 @@ impl From<Option<Client>> for AskedBy {
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::CommandId;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -470,8 +471,8 @@ mod tests {
         response.outcome.unwrap()
     }
 
-    fn id(byte: u8) -> String {
-        Id::from_bytes([byte; 16]).to_string()
+    fn id(byte: u8) -> Id {
+        Id::from_bytes([byte; 16])
     }
 
     #[test]
@@ -494,7 +495,7 @@ mod tests {
             &core,
             &session,
             "library.create",
-            json!({ "idempotencyKey": id(1) }),
+            json!({ "commandId": CommandId::from(id(1)) }),
         );
         let root = scratch.path().join("music");
         std::fs::create_dir_all(&root).unwrap();
@@ -504,7 +505,7 @@ mod tests {
             &session,
             "sources.add",
             json!({
-                "idempotencyKey": id(2),
+                "commandId": CommandId::from(id(2)),
                 "name": "main",
                 "path": root.to_str().unwrap(),
             }),
@@ -513,8 +514,8 @@ mod tests {
         let started = call(
             &core,
             &session,
-            "scan.start",
-            json!({ "idempotencyKey": id(3), "sourceId": source_id }),
+            "library.scan",
+            json!({ "commandId": CommandId::from(id(3)), "sourceId": source_id }),
         );
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         let before_revision = core
@@ -540,7 +541,7 @@ mod tests {
                         &core,
                         &session,
                         "jobs.cancel",
-                        json!({ "idempotencyKey": id(4), "jobId": job_id }),
+                        json!({ "commandId": CommandId::from(id(4)), "jobId": job_id }),
                     );
                     assert_eq!(cancelled["job"]["state"], "cancelling");
                 }
@@ -561,7 +562,11 @@ mod tests {
             0
         );
         let stored = core
-            .with_stores(|stores| stores.server().job(job_id.parse().unwrap()))
+            .with_stores(|stores| {
+                stores
+                    .server()
+                    .job(job_id.parse::<ritornel_contract::JobId>().unwrap().into())
+            })
             .unwrap()
             .unwrap()
             .unwrap();

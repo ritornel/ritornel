@@ -1,28 +1,32 @@
 //! Read-only database inspection, provenance, conflicts, and revision log
-//! types (`inspect.*` and `library.revisions`). See "Database inspection" in
+//! types (`ops.*` and `ops.revisions`). See "Database inspection" in
 //! docs/internals/contract.md.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Id;
+use crate::{
+    AudioAssetId, CommandId, ListenerId, PlayId, RecordingId, ReleaseId, ServerId, SessionId,
+    SourceItemId, TrackId,
+};
 
-/// The most rows a single `inspect.table`, `inspect.conflicts`, or
-/// `library.revisions` call may return.
+/// The most rows a single `ops.table`, `ops.conflicts`, or
+/// `ops.revisions` call may return.
 pub const MAX_INSPECT_ROWS: u32 = 200;
 
 /// Which SQLite database an inspection call addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum InspectDb {
+pub enum OpsDb {
     /// The portable library database (`library.db`).
     Library,
     /// The machine-local server database (`server.db`).
     Server,
 }
 
-impl InspectDb {
+impl OpsDb {
     /// The wire name of this database.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -58,11 +62,11 @@ pub enum TableLayer {
     Rebuildable,
 }
 
-/// Row sort order for `inspect.table`.
+/// Row sort order for `ops.table`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum InspectOrder {
+pub enum OpsOrder {
     /// Ascending by primary key / rowid.
     #[default]
     Asc,
@@ -138,7 +142,7 @@ pub struct TableSchema {
     pub kind: TableObjectKind,
     /// Architectural durability layer.
     pub layer: TableLayer,
-    /// Whether `inspect.table` permits reading rows from this table.
+    /// Whether `ops.table` permits reading rows from this table.
     pub browsable: bool,
     /// Current row count, when cheaply readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,7 +162,7 @@ pub struct TableSchema {
 #[serde(rename_all = "camelCase")]
 pub struct DbSummary {
     /// Which database this describes.
-    pub db: InspectDb,
+    pub db: OpsDb,
     /// Current migration version.
     pub schema_version: u32,
     /// Size of the main database file on disk in bytes. Left out for in-memory databases.
@@ -202,7 +206,7 @@ pub struct QueueDepths {
     pub history_ingest_conflicts: u64,
 }
 
-/// The result of `inspect.db`: schema, sizes, migrations, and queue depths.
+/// The result of `ops.db`: schema, sizes, migrations, and queue depths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -221,13 +225,13 @@ pub struct DbInspection {
     pub queues: QueueDepths,
 }
 
-/// The params of `inspect.table`: paged read of one allowlisted table.
+/// The params of `ops.table`: paged read of one allowlisted table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct InspectTableParams {
+pub struct OpsTableParams {
     /// Which database holds the table.
-    pub db: InspectDb,
+    pub db: OpsDb,
     /// Exact allowlisted table or view name.
     pub table: String,
     /// Row offset (defaults to 0).
@@ -240,7 +244,7 @@ pub struct InspectTableParams {
     /// Row order by primary key / rowid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub order: Option<InspectOrder>,
+    pub order: Option<OpsOrder>,
     /// Optional column name to filter by exact equality (paired with `equals`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -251,13 +255,13 @@ pub struct InspectTableParams {
     pub equals: Option<String>,
 }
 
-/// The result of `inspect.table`: one page of redacted rows.
+/// The result of `ops.table`: one page of redacted rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TablePage {
     /// Database queried.
-    pub db: InspectDb,
+    pub db: OpsDb,
     /// Table or view queried.
     pub table: String,
     /// Architectural durability layer.
@@ -277,15 +281,15 @@ pub struct TablePage {
     pub rows: Vec<Vec<Value>>,
 }
 
-/// Which entity kind `inspect.entity` resolves provenance for.
+/// Which entity kind `ops.entity` resolves provenance for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum InspectEntityKind {
+pub enum OpsEntityKind {
     /// A canonical or redirected recording (`recording.public_id`).
     Recording,
-    /// A track appearance on a release (`track_appearance.public_id`).
-    Appearance,
+    /// A track on a release (`track_appearance.public_id`).
+    Track,
     /// A release (`release.public_id`).
     Release,
     /// A scanned file or external source item (`source_item.public_id`).
@@ -294,15 +298,85 @@ pub enum InspectEntityKind {
     AudioAsset,
 }
 
-/// The params of `inspect.entity`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The params of `ops.entity`: the entity to resolve provenance for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct InspectEntityParams {
-    /// The kind of entity `id` names.
-    pub kind: InspectEntityKind,
-    /// The entity's public UUID.
-    pub id: Id,
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum OpsEntityParams {
+    /// A canonical or redirected recording.
+    Recording {
+        /// The recording.
+        recording_id: RecordingId,
+    },
+    /// A track on a release.
+    Track {
+        /// The track.
+        track_id: TrackId,
+    },
+    /// A release.
+    Release {
+        /// The release.
+        release_id: ReleaseId,
+    },
+    /// A scanned file or external source item.
+    SourceItem {
+        /// The source item.
+        source_item_id: SourceItemId,
+    },
+    /// A hashed audio stream.
+    AudioAsset {
+        /// The audio asset.
+        audio_asset_id: AudioAssetId,
+    },
+}
+
+impl OpsEntityParams {
+    /// The entity of this kind with this ID.
+    pub fn of(kind: OpsEntityKind, id: Id) -> Self {
+        match kind {
+            OpsEntityKind::Recording => Self::Recording {
+                recording_id: id.into(),
+            },
+            OpsEntityKind::Track => Self::Track {
+                track_id: id.into(),
+            },
+            OpsEntityKind::Release => Self::Release {
+                release_id: id.into(),
+            },
+            OpsEntityKind::SourceItem => Self::SourceItem {
+                source_item_id: id.into(),
+            },
+            OpsEntityKind::AudioAsset => Self::AudioAsset {
+                audio_asset_id: id.into(),
+            },
+        }
+    }
+
+    /// Its kind.
+    pub const fn kind(self) -> OpsEntityKind {
+        match self {
+            Self::Recording { .. } => OpsEntityKind::Recording,
+            Self::Track { .. } => OpsEntityKind::Track,
+            Self::Release { .. } => OpsEntityKind::Release,
+            Self::SourceItem { .. } => OpsEntityKind::SourceItem,
+            Self::AudioAsset { .. } => OpsEntityKind::AudioAsset,
+        }
+    }
+
+    /// Its ID, as the library stores it.
+    pub fn id(self) -> Id {
+        match self {
+            Self::Recording { recording_id } => recording_id.into(),
+            Self::Track { track_id } => track_id.into(),
+            Self::Release { release_id } => release_id.into(),
+            Self::SourceItem { source_item_id } => source_item_id.into(),
+            Self::AudioAsset { audio_asset_id } => audio_asset_id.into(),
+        }
+    }
 }
 
 /// One immutable snapshot in `source_item_revision`.
@@ -319,7 +393,7 @@ pub struct InspectedSourceRevision {
     /// Audio asset linked to this revision, if audio was decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub audio_asset_id: Option<Id>,
+    pub audio_asset_id: Option<AudioAssetId>,
 }
 
 /// Hashed audio stream properties from `audio_asset`.
@@ -328,7 +402,7 @@ pub struct InspectedSourceRevision {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedAudioAsset {
     /// Public UUID of the audio asset.
-    pub audio_asset_id: Id,
+    pub audio_asset_id: AudioAssetId,
     /// Hash scheme version.
     pub hash_scheme: u32,
     /// Lowercase BLAKE3 hex digest of the decoded/packet audio stream.
@@ -395,11 +469,11 @@ pub struct InspectedAssignment {
     /// Internal assignment row ID.
     pub id: i64,
     /// Bound recording's public ID.
-    pub recording_id: Id,
+    pub recording_id: RecordingId,
     /// Bound track appearance's public ID, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub appearance_id: Option<Id>,
+    pub track_id: Option<TrackId>,
     /// `identity_decision.id` that created this assignment.
     pub decision_id: i64,
     /// When this assignment took effect.
@@ -440,7 +514,7 @@ pub struct InspectedIdentityDecision {
     /// Public ID of the session it was made through, when made through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub actor_session_id: Option<Id>,
+    pub actor_session_id: Option<SessionId>,
     /// Optional human/resolver rationale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -459,14 +533,14 @@ pub struct InspectedIdentityExclusion {
     /// Internal exclusion row ID.
     pub id: i64,
     /// Excluded recording's public ID.
-    pub recording_id: Id,
+    pub recording_id: RecordingId,
     /// Who recorded the exclusion (`person`, `agent`, `server`).
     pub actor_kind: String,
     /// Public ID of the session it was recorded through, when recorded
     /// through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub actor_session_id: Option<Id>,
+    pub actor_session_id: Option<SessionId>,
     /// Optional reason text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -481,7 +555,7 @@ pub struct InspectedIdentityExclusion {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedSourceItem {
     /// Public UUID of the source item.
-    pub source_item_id: Id,
+    pub source_item_id: SourceItemId,
     /// Source instance name (for example the folder name or Last.fm account).
     pub source_name: String,
     /// Source instance kind (`folder`, `lastfm`, ...).
@@ -491,7 +565,7 @@ pub struct InspectedSourceItem {
     /// Server holding the root, when backed by a library root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub server_id: Option<Id>,
+    pub server_id: Option<ServerId>,
     /// Display name of the server holding the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -543,19 +617,17 @@ pub struct InspectedSourceItem {
     pub exclusions: Vec<InspectedIdentityExclusion>,
 }
 
-/// The result of `inspect.entity`.
+/// The result of `ops.entity`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EntityProvenance {
-    /// Requested entity kind.
-    pub kind: InspectEntityKind,
-    /// Requested entity public ID.
-    pub id: Id,
-    /// Canonical entity public ID when the requested entity was merged/redirected.
+    /// The requested entity.
+    pub entity: OpsEntityParams,
+    /// The canonical entity when the requested entity was merged/redirected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub canonical_id: Option<Id>,
+    pub canonical: Option<OpsEntityParams>,
     /// Display title of the entity, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -571,13 +643,13 @@ pub struct EntityProvenance {
     pub entity_decisions: Vec<InspectedIdentityDecision>,
 }
 
-/// The params of `inspect.play`.
+/// The params of `ops.play`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct InspectPlayParams {
+pub struct OpsPlayParams {
     /// Public ID of the `play_event` to inspect.
-    pub play_id: Id,
+    pub play_id: PlayId,
 }
 
 /// One raw `history_observation` attached to a derived `play_event`.
@@ -702,38 +774,38 @@ pub struct InspectedPlayCorrection {
     /// Target recording public ID for `set_recording`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub recording_id: Option<Id>,
+    pub recording_id: Option<RecordingId>,
     /// Public ID of the session it was made through, when made through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub actor_session_id: Option<Id>,
+    pub actor_session_id: Option<SessionId>,
     /// When the correction observation was recorded.
     pub created_at_ms: i64,
 }
 
-/// The result of `inspect.play`.
+/// The result of `ops.play`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayProvenance {
     /// Public ID of the derived `play_event`.
-    pub play_id: Id,
+    pub play_id: PlayId,
     /// Listener public ID.
-    pub listener_id: Id,
+    pub listener_id: ListenerId,
     /// Listener display name.
     pub listener_name: String,
     /// Bound canonical recording public ID, if bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub recording_id: Option<Id>,
+    pub recording_id: Option<RecordingId>,
     /// Bound track appearance public ID, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub appearance_id: Option<Id>,
+    pub track_id: Option<TrackId>,
     /// Source item public ID, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub source_item_id: Option<Id>,
+    pub source_item_id: Option<SourceItemId>,
     /// Display title of the bound recording, if bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -788,11 +860,11 @@ pub struct PlayProvenance {
     pub corrections: Vec<InspectedPlayCorrection>,
 }
 
-/// The params of `inspect.conflicts`.
+/// The params of `ops.conflicts`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct InspectConflictsParams {
+pub struct OpsConflictsParams {
     /// Offset into each list (defaults to 0).
     #[serde(default)]
     pub offset: u64,
@@ -848,7 +920,7 @@ pub struct InspectedOutboxItem {
     pub created_at_ms: i64,
 }
 
-/// The result of `inspect.conflicts`.
+/// The result of `ops.conflicts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -867,11 +939,11 @@ pub struct ConflictsReport {
     pub outbox: Vec<InspectedOutboxItem>,
 }
 
-/// The params of `library.revisions`.
+/// The params of `ops.revisions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct LibraryRevisionsParams {
+pub struct OpsRevisionsParams {
     /// Offset from the newest revision (defaults to 0).
     #[serde(default)]
     pub offset: u64,
@@ -891,13 +963,13 @@ pub struct LibraryRevisionEntry {
     /// Client command ID, if the write came from an idempotent command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub command_id: Option<Id>,
-    /// Contract method or internal writer name (`scan.step`, `ratings.set`, ...).
+    pub command_id: Option<CommandId>,
+    /// Contract method or internal writer name (`scan.step`, `library.setRating`, ...).
     pub method: String,
     /// Handling session's public ID, when initiated by a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub client_session_id: Option<Id>,
+    pub client_session_id: Option<SessionId>,
     /// Handling session's subject kind (`person`, `agent`, `server`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -906,7 +978,7 @@ pub struct LibraryRevisionEntry {
     pub committed_at_ms: i64,
 }
 
-/// The result of `library.revisions`.
+/// The result of `ops.revisions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -919,16 +991,16 @@ pub struct LibraryRevisionsPage {
     pub revisions: Vec<LibraryRevisionEntry>,
 }
 
-/// The params of `inspect.runtime`.
+/// The params of `ops.runtime`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct InspectRuntimeParams {
+pub struct OpsRuntimeParams {
     /// Target satellite server ID when asking a hub to inspect a linked
     /// satellite. Omitting it (or naming this server) inspects this server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub server_id: Option<Id>,
+    pub server_id: Option<ServerId>,
 }
 
 /// Outbox row counts by delivery readiness.
@@ -960,7 +1032,7 @@ pub struct RuntimeCounter {
 }
 
 /// Bounded disk-room and data-directory storage breakdown on
-/// `inspect.runtime`. Only inspects the server's own data directory paths,
+/// `ops.runtime`. Only inspects the server's own data directory paths,
 /// never music roots.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -1051,7 +1123,7 @@ pub struct MasterPullSample {
     pub duration_ms: u64,
 }
 
-/// Satellite uplink and master-pull telemetry (`inspect.runtime`).
+/// Satellite uplink and master-pull telemetry (`ops.runtime`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -1085,13 +1157,13 @@ pub struct LinkRuntime {
 }
 
 /// On-demand runtime, storage, audio pipeline, link, and outbox telemetry
-/// (`inspect.runtime`).
+/// (`ops.runtime`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {
     /// Server ID of the server that produced this snapshot.
-    pub server_id: Id,
+    pub server_id: ServerId,
     /// Display name of the server that produced this snapshot.
     pub name: String,
     /// Role of the server (`unassigned`, `hub`, `satellite`).

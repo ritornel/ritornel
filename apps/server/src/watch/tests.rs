@@ -2,6 +2,7 @@
 //! of change becomes, when a rescan goes, and what it never does. The scans
 //! the watcher queues are run here, one at a time, as the worker would.
 
+use ritornel_contract::{CommandId, SourceId};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -150,12 +151,14 @@ impl Rig {
         let mut add = rig.key();
         add["name"] = json!("music");
         add["path"] = json!(rig.music().to_str().unwrap());
-        rig.source =
-            serde_json::from_value(rig.call("sources.add", add)["source"]["sourceId"].clone())
-                .unwrap();
+        rig.source = serde_json::from_value::<SourceId>(
+            rig.call("sources.add", add)["source"]["sourceId"].clone(),
+        )
+        .unwrap()
+        .into();
         let mut scan = rig.key();
-        scan["sourceId"] = json!(rig.source);
-        rig.call("scan.start", scan);
+        scan["sourceId"] = json!(SourceId::from(rig.source));
+        rig.call("library.scan", scan);
         rig.run_jobs();
         // The hub starts: its root was scanned a moment ago.
         rig.look();
@@ -178,7 +181,7 @@ impl Rig {
 
     fn key(&mut self) -> Value {
         self.keys += 1;
-        json!({ "idempotencyKey": Id::from_bytes([self.keys; 16]).to_string() })
+        json!({ "commandId": CommandId::from(Id::from_bytes([self.keys; 16])) })
     }
 
     fn music(&self) -> PathBuf {
@@ -295,7 +298,7 @@ impl Rig {
     /// The tracks of the files under `path`, by title, with the track each
     /// is.
     fn tracks(&self, path: &Path) -> Vec<(String, String)> {
-        let found = self.call("sources.tracks", json!({ "path": path.to_str().unwrap() }));
+        let found = self.call("sources.items", json!({ "path": path.to_str().unwrap() }));
         found["tracks"]
             .as_array()
             .unwrap()
@@ -303,7 +306,7 @@ impl Rig {
             .map(|track| {
                 (
                     track["title"].as_str().unwrap().to_owned(),
-                    track["appearanceId"].as_str().unwrap().to_owned(),
+                    track["trackId"].as_str().unwrap().to_owned(),
                 )
             })
             .collect()
@@ -499,8 +502,8 @@ fn a_manual_scan_queued_or_running_since_the_changes_is_joined() {
     let boot = Id::from_bytes([0xb1; 16]);
     let scan = |rig: &mut Rig| {
         let mut params = rig.key();
-        params["sourceId"] = json!(rig.source);
-        rig.call("scan.start", params);
+        params["sourceId"] = json!(SourceId::from(rig.source));
+        rig.call("library.scan", params);
     };
 
     // Queued by hand: it will see the changes.
@@ -571,8 +574,8 @@ fn a_change_after_a_running_scan_began_is_not_passed_over_when_the_clock_goes_ba
     let mut rig = Rig::new();
     rig.at(T0 + 10 * SECOND);
     let mut params = rig.key();
-    params["sourceId"] = json!(rig.source);
-    rig.call("scan.start", params);
+    params["sourceId"] = json!(SourceId::from(rig.source));
+    rig.call("library.scan", params);
     let running = rig.claim(Id::from_bytes([0xb1; 16]));
     // The scan has walked the folder when the wall clock goes back a
     // little, and a file changes: by the wall clock, before the scan began.
@@ -602,8 +605,8 @@ fn a_change_after_a_running_scan_began_is_not_passed_over_when_the_clock_goes_ba
 fn a_job_that_panics_ends_as_failed_and_says_why() {
     let mut rig = Rig::new();
     let mut start = rig.key();
-    start["sourceId"] = json!(rig.source);
-    rig.call("scan.start", start);
+    start["sourceId"] = json!(SourceId::from(rig.source));
+    rig.call("library.scan", start);
     let boot = Id::from_bytes([0xb0; 16]);
     let job = rig
         .core
@@ -743,7 +746,7 @@ fn a_picture_folder_with_a_music_roots_name_is_watched_beside_it() {
     let mut import = rig.key();
     import["name"] = json!("music");
     import["path"] = json!(rig.music().to_str().unwrap());
-    rig.call("artists.importPictures", import);
+    rig.call("images.import", import);
     let mut imports = 0;
     for minute in 0..4 {
         rig.at(T0 + minute * 60 * SECOND);
@@ -906,7 +909,7 @@ fn a_picture_import_runs_apart_and_changes_meanwhile_wait_for_it() {
     let mut import = rig.key();
     import["name"] = json!("pictures");
     import["path"] = json!(pictures.to_str().unwrap());
-    rig.call("artists.importPictures", import);
+    rig.call("images.import", import);
     rig.look();
     let portrait = pictures.join(MOSS_ARCADE).join("portrait.png");
 
@@ -1037,7 +1040,7 @@ fn a_picture_added_to_a_picture_folder_is_imported() {
     let mut import = rig.key();
     import["name"] = json!("pictures");
     import["path"] = json!(pictures.to_str().unwrap());
-    rig.call("artists.importPictures", import);
+    rig.call("images.import", import);
     rig.look();
     let folders = rig.status()["folders"].clone();
     // Walls of artists and records and a list of songs are open, and the
@@ -1253,15 +1256,14 @@ mod running {
 
     use ritornel_client::Client;
     use ritornel_client::contract::methods::{
-        ArtistsImportPictures, HistoryRecent, LibraryCreate, PlaybackGet, PlaybackPause,
-        PlaybackPlay, PlaybackResume, QueueWindow, ScanStart, ServerStatus, SourcesAdd,
-        SourcesTracks,
+        HistoryRecent, ImagesImport, LibraryCreate, LibraryScan, PlaybackGet, PlaybackPause,
+        PlaybackPlay, PlaybackResume, QueueWindow, ServerStatus, SourcesAdd, SourcesItems,
     };
     use ritornel_client::contract::{
         AutoTrigger, CONTRACT_VERSION, ClientKind, Event, HelloParams, HistoryRecentParams, Id,
-        ImportPicturesParams, LibraryCreateParams, NoParams, PlaySource, PlaybackCommandParams,
+        ImportImagesParams, LibraryCreateParams, NoParams, PlaySource, PlaybackCommandParams,
         PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, QueueWindowParams, ScanStartParams,
-        SourcesAddParams, SourcesTracksParams, TokenRole, Topic, WatchState, WatchedFolder,
+        SourcesAddParams, SourcesItemsParams, TokenRole, Topic, WatchState, WatchedFolder,
         WatchedKind,
     };
     use ritornel_engine::playback::Output;
@@ -1318,7 +1320,7 @@ mod running {
     async fn ended(client: &mut Client, job: Id) {
         loop {
             if let Event::Jobs(event) = client.next_event().await.unwrap().unwrap()
-                && event.job.job_id == job
+                && event.job.job_id == job.into()
                 && event.job.state.ended()
             {
                 return;
@@ -1342,13 +1344,13 @@ mod running {
             let folder = folder.canonicalize().unwrap();
             client
                 .call::<LibraryCreate>(&LibraryCreateParams {
-                    idempotency_key: key(),
+                    command_id: key().into(),
                 })
                 .await
                 .unwrap();
             let source = client
                 .call::<SourcesAdd>(&SourcesAddParams {
-                    idempotency_key: key(),
+                    command_id: key().into(),
                     name: "music".to_owned(),
                     path: folder.to_str().unwrap().to_owned(),
                 })
@@ -1357,18 +1359,18 @@ mod running {
                 .source;
             client.subscribe(&[Topic::Jobs]).await.unwrap();
             let job = client
-                .call::<ScanStart>(&ScanStartParams {
-                    idempotency_key: key(),
+                .call::<LibraryScan>(&ScanStartParams {
+                    command_id: key().into(),
                     source_id: source.source_id,
                 })
                 .await
                 .unwrap()
                 .job;
-            ended(&mut client, job.job_id).await;
+            ended(&mut client, job.job_id.into()).await;
             let mut tracks = Vec::new();
             for file in ["Tin Weather/01.flac", "Tin Weather/02.mp3"] {
                 let found = client
-                    .call::<SourcesTracks>(&SourcesTracksParams {
+                    .call::<SourcesItems>(&SourcesItemsParams {
                         path: folder.join(file).to_str().unwrap().to_owned(),
                     })
                     .await
@@ -1382,10 +1384,10 @@ mod running {
             // playing when the rescan has ended.
             client
                 .call::<PlaybackPlay>(&PlaybackPlayParams {
-                    player: None,
-                    idempotency_key: key(),
+                    player_id: None,
+                    command_id: key().into(),
                     source: PlaySource::Tracks {
-                        ids: tracks.iter().map(|track| track.appearance_id).collect(),
+                        track_ids: tracks.iter().map(|track| track.track_id).collect(),
                     },
                     start: None,
                     context: None,
@@ -1395,8 +1397,8 @@ mod running {
                 .unwrap();
             client
                 .call::<PlaybackPause>(&PlaybackCommandParams {
-                    player: None,
-                    idempotency_key: key(),
+                    player_id: None,
+                    command_id: key().into(),
                 })
                 .await
                 .unwrap();
@@ -1437,15 +1439,15 @@ mod running {
                 (before.index, before.entry_id)
             );
             assert_eq!(
-                after.track.as_ref().map(|track| track.appearance_id),
-                Some(tracks[0].appearance_id)
+                after.track.as_ref().map(|track| track.track_id),
+                Some(tracks[0].track_id)
             );
 
             // It plays on to the end, as it was, and is heard as it was.
             client
                 .call::<PlaybackResume>(&PlaybackCommandParams {
-                    player: None,
-                    idempotency_key: key(),
+                    player_id: None,
+                    command_id: key().into(),
                 })
                 .await
                 .unwrap();
@@ -1461,7 +1463,7 @@ mod running {
             }
             let window = client
                 .call::<QueueWindow>(&QueueWindowParams {
-                    player: None,
+                    player_id: None,
                     offset: 0,
                     limit: None,
                     order: None,
@@ -1491,9 +1493,12 @@ mod running {
             let heard: Vec<Option<Id>> = recent
                 .plays
                 .iter()
-                .map(|play| play.track.appearance_id)
+                .map(|play| play.track.track_id.map(Into::into))
                 .collect();
-            assert!(heard.contains(&Some(tracks[0].appearance_id)), "{heard:?}");
+            assert!(
+                heard.contains(&Some(tracks[0].track_id.into())),
+                "{heard:?}"
+            );
             assert!(Path::new(&playing).exists());
             server.stop().await.unwrap();
         })
@@ -1526,7 +1531,7 @@ mod running {
             let (server, client) = hub(&scratch, PlaybackRun::default()).await;
             client
                 .call::<LibraryCreate>(&LibraryCreateParams {
-                    idempotency_key: key(),
+                    command_id: key().into(),
                 })
                 .await
                 .unwrap();
@@ -1539,8 +1544,8 @@ mod running {
             .unwrap();
             let pictures = pictures.canonicalize().unwrap();
             client
-                .call::<ArtistsImportPictures>(&ImportPicturesParams {
-                    idempotency_key: key(),
+                .call::<ImagesImport>(&ImportImagesParams {
+                    command_id: key().into(),
                     name: "pictures".to_owned(),
                     path: pictures.to_str().unwrap().to_owned(),
                 })
@@ -1581,7 +1586,7 @@ fn fast_off_on_watching_toggle_between_passes_rotates_epoch_and_discards_old_imp
     let mut import = rig.key();
     import["name"] = json!("pictures");
     import["path"] = json!(pictures.to_str().unwrap());
-    rig.call("artists.importPictures", import);
+    rig.call("images.import", import);
 
     let epoch = AtomicU64::new(0);
     let pass = WatchPass {
@@ -1648,7 +1653,7 @@ fn queued_picture_import_does_not_start_after_watcher_stop() {
         let mut import = rig.key();
         import["name"] = json!("pictures");
         import["path"] = json!(pictures.to_str().unwrap());
-        rig.call("artists.importPictures", import);
+        rig.call("images.import", import);
 
         let core = Arc::new(rig.core);
         let expected_disabled = core.watching().unwrap().disabled_generation();

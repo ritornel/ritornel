@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 14,
+  "contractVersion": 15,
   "name": "out_of_order_responses",
   "description": "Real ritornel-server responses delivered out of request order for concurrent players.list and jobs.list calls.",
   "sessions": [
@@ -13,9 +13,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 14,
+              "contractVersion": 15,
               "kind": "cli",
-              "minContractVersion": 14,
+              "minContractVersion": 15,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -47,10 +47,10 @@
                 "players",
                 "devices",
                 "playback",
-                "corrections.lookup",
+                "curation.lookup",
                 "lastfm"
               ],
-              "contractVersion": 14,
+              "contractVersion": 15,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxViews": 16,
@@ -108,7 +108,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 14,
+              "minContractVersion": 15,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",
@@ -123,7 +123,7 @@
               "publicKey": "0000000000000000000000000000000000000000000000000000000000000000",
               "revision": 2,
               "role": "hub",
-              "serverId": "00000000-0000-7000-8000-000000000001",
+              "serverId": "server_00000000000070008000000000000001",
               "tokenRole": "owner"
             }
           }
@@ -192,9 +192,9 @@
                   "isLocal": true,
                   "kind": "server",
                   "name": "Conformance Hub",
-                  "playerId": "00000000-0000-7000-8000-000000000001",
+                  "playerId": "player_00000000000070008000000000000001",
                   "reachable": true,
-                  "serverId": "00000000-0000-7000-8000-000000000001",
+                  "serverId": "server_00000000000070008000000000000001",
                   "sinceMs": 1764000000000,
                   "status": "stopped"
                 }

@@ -9,8 +9,8 @@
 //! each, `history.artist` and `history.album`, answered with a
 //! [`HistoryOf`]: the sentence in its banner and the plays by year for its
 //! picture ("Album and artist pages" in docs/internals/desktop.md). What
-//! Lean back says about the song that is playing is `history.track`,
-//! answered with a [`TrackHistory`].
+//! Lean back says about the song that is playing is `history.recording`,
+//! answered with a [`RecordingHistory`].
 //!
 //! Every artist and every album heard, with files or not, are listed by
 //! `history.artists` and `history.albums`. One that has no files is named by
@@ -19,7 +19,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumRef, AlbumTile, Id, Receipt};
+use crate::{AlbumRef, AlbumTile, Receipt};
+use crate::{ArtistId, CommandId, ObservationId, PlayId, RecordingId, ReleaseGroupId, TrackId};
 
 /// What became of a play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,11 +48,11 @@ pub struct PlayedTrack {
     /// was heard is bound to no track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub appearance_id: Option<Id>,
+    pub track_id: Option<TrackId>,
     /// The recording the play is bound to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub recording_id: Option<Id>,
+    pub recording_id: Option<RecordingId>,
     /// The title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -72,7 +73,7 @@ pub struct PlayedTrack {
 #[serde(rename_all = "camelCase")]
 pub struct PlayedListen {
     /// The listen.
-    pub listen_id: Id,
+    pub observation_id: ObservationId,
     /// When it began, by the playing server's clock.
     pub started_at: i64,
     /// When it ended, by the same clock.
@@ -91,7 +92,7 @@ pub struct PlayedListen {
     /// The listen it continues after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub continues: Option<Id>,
+    pub continues: Option<ObservationId>,
     /// The zone the playing server was in at its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -105,7 +106,7 @@ pub struct PlayedListen {
 pub struct Play {
     /// The play. Its ID is computed, and a client that meets one it does
     /// not know reads again.
-    pub play_id: Id,
+    pub play_id: PlayId,
     /// When it was: when it began for a listen, or worked out from its end
     /// for a stream or a player's log. Left out for a play with no date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,7 +165,7 @@ pub struct PlayCursor {
     #[cfg_attr(test, ts(optional))]
     pub at: Option<i64>,
     /// The play's ID.
-    pub play_id: Id,
+    pub play_id: PlayId,
 }
 
 /// The params of `history.recent`.
@@ -227,7 +228,7 @@ pub struct OnThisDay {
 #[serde(rename_all = "camelCase")]
 pub struct HistoryExportParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// The folder, on the server's own disk, an absolute path, that the
     /// export's own folder is made in. It must be there.
     pub folder: String,
@@ -263,7 +264,7 @@ pub struct HistoryExported {
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRebuildParams {
     /// The command's ID, made by the client.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// Say what would change, and change nothing.
     #[serde(default)]
     pub dry_run: bool,
@@ -402,7 +403,7 @@ pub struct HistoryArtistParams {
     /// The library's artist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub artist_id: Option<Id>,
+    pub artist_id: Option<ArtistId>,
     /// An artist heard, by their name's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -501,7 +502,7 @@ pub struct HeardArtist {
     /// The library's artist, when they are one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub artist_id: Option<Id>,
+    pub artist_id: Option<ArtistId>,
     /// How often and when.
     #[serde(flatten)]
     pub heard: Heard,
@@ -531,10 +532,10 @@ pub struct HeardAlbum {
     /// Its artist's name and its own.
     pub artist_name: String,
     pub name: String,
-    /// The library's record, when it is one.
+    /// The library's release group, when it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub album_id: Option<Id>,
+    pub release_group_id: Option<ReleaseGroupId>,
     /// How often and when.
     #[serde(flatten)]
     pub heard: Heard,
@@ -553,14 +554,14 @@ pub struct HeardAlbums {
     pub library_revision: u64,
 }
 
-/// The params of `history.track`.
+/// The params of `history.recording`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct TrackHistoryParams {
+pub struct RecordingHistoryParams {
     /// The track: the appearance that is playing, which names its song and
     /// its record.
-    pub appearance_id: Id,
+    pub track_id: TrackId,
 }
 
 /// What a fact Lean back shows is about, so that a client can tell them
@@ -601,7 +602,7 @@ pub struct Fact {
     pub more: Option<String>,
 }
 
-/// The result of `history.track`: what Lean back says about the song that
+/// The result of `history.recording`: what Lean back says about the song that
 /// is playing and its record, one fact at a time ("History tab and Lean
 /// back" in docs/internals/desktop.md).
 ///
@@ -613,7 +614,7 @@ pub struct Fact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct TrackHistory {
+pub struct RecordingHistory {
     /// The facts, in the order they are shown.
     pub facts: Vec<Fact>,
     /// The library revision this was read at.

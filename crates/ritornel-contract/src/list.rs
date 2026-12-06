@@ -23,6 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{ArtistId, ImageId, RecordingId, ReleaseGroupId, ReleaseId, ServerId, TrackId};
 use crate::{Id, RecordType};
 
 /// What a list holds.
@@ -173,7 +174,7 @@ pub enum Predicate {
     ByArtist {
         /// The artist.
         #[serde(rename = "artistId")]
-        artist_id: Id,
+        artist_id: ArtistId,
     },
     /// Records whose artist credit names this artist, or that have a song
     /// whose credit does: everything of theirs, and the records of others
@@ -181,7 +182,7 @@ pub enum Predicate {
     WithArtist {
         /// The artist.
         #[serde(rename = "artistId")]
-        artist_id: Id,
+        artist_id: ArtistId,
     },
     /// Songs on no record: files that name no album. Songs only.
     NoRecord,
@@ -214,7 +215,7 @@ pub enum Predicate {
     Artists {
         /// The artists, at most 1000.
         #[serde(rename = "artistIds")]
-        artist_ids: Vec<Id>,
+        artist_ids: Vec<ArtistId>,
     },
     /// These records, or the songs on them.
     Albums {
@@ -224,8 +225,8 @@ pub enum Predicate {
     /// These songs. Songs only.
     Tracks {
         /// The track appearances, at most 1000.
-        #[serde(rename = "appearanceIds")]
-        appearance_ids: Vec<Id>,
+        #[serde(rename = "trackIds")]
+        track_ids: Vec<TrackId>,
     },
     /// Every one of these holds. At most one of them may name an artist.
     All {
@@ -326,7 +327,7 @@ pub struct Replaces {
     pub view: String,
     /// The ID of the row the client wants to keep where it is on screen,
     /// such as the first one visible: an `artistId`, an album's `ref` ID
-    /// or an `appearanceId`.
+    /// or a `trackId`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub anchor: Option<String>,
@@ -493,8 +494,7 @@ pub struct ListSections {
 pub struct ListLocateParams {
     /// The view.
     pub view: String,
-    /// The row's ID: an `artistId`, an album's `ref` ID or an
-    /// `appearanceId`.
+    /// The row's ID: an `artistId`, an album's `ref` ID or a `trackId`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub id: Option<String>,
@@ -557,7 +557,7 @@ pub struct Credit {
     /// The whole credit as one string, such as "Simon & Garfunkel".
     pub text: String,
     /// The artists it names, in order.
-    pub artist_ids: Vec<Id>,
+    pub artist_ids: Vec<ArtistId>,
 }
 
 /// One artist.
@@ -566,7 +566,7 @@ pub struct Credit {
 #[serde(rename_all = "camelCase")]
 pub struct ArtistRow {
     /// The artist.
-    pub artist_id: Id,
+    pub artist_id: ArtistId,
     /// Their name, as displayed. `null` until the library has one.
     pub name: Option<String>,
     /// The name they are filed under, where it differs from how it is
@@ -580,8 +580,8 @@ pub struct ArtistRow {
     pub track_count: u64,
     /// Their picture: their portrait where the library has one, else the
     /// cover of their earliest record that has one. `null` when neither.
-    pub art_id: Option<Id>,
-    /// Whether `artId` is their portrait, not a cover.
+    pub image_id: Option<ImageId>,
+    /// Whether `imageId` is their portrait, not a cover.
     pub portrait: bool,
 }
 
@@ -593,20 +593,21 @@ pub enum AlbumRef {
     /// A release group shown as one tile.
     ReleaseGroup {
         /// The release group.
-        id: Id,
+        id: ReleaseGroupId,
     },
     /// One release of a group shown expanded.
     Release {
         /// The release.
-        id: Id,
+        id: ReleaseId,
     },
 }
 
 impl AlbumRef {
     /// The ID, whichever kind it is.
-    pub const fn id(&self) -> Id {
-        match self {
-            Self::ReleaseGroup { id } | Self::Release { id } => *id,
+    pub fn id(&self) -> Id {
+        match *self {
+            Self::ReleaseGroup { id } => id.into(),
+            Self::Release { id } => id.into(),
         }
     }
 }
@@ -663,7 +664,7 @@ pub struct AlbumTile {
     /// How many versions its group has. 1 for a record with one.
     pub version_count: u64,
     /// Its cover, for `GET /v1/art/{artId}/{size}`. `null` when it has none.
-    pub art_id: Option<Id>,
+    pub image_id: Option<ImageId>,
     /// The best copy across its tracks. `null` when none of its tracks has
     /// a copy the library has read.
     pub quality: Option<Quality>,
@@ -687,7 +688,7 @@ pub enum CopyRole {
 pub struct TrackCopy {
     /// The server that has it. `servers.list` says whether it can be
     /// reached.
-    pub server: Id,
+    pub server_id: ServerId,
     /// Which copy it is.
     pub role: CopyRole,
     /// Its format.
@@ -701,11 +702,11 @@ pub struct TrackCopy {
 #[serde(rename_all = "camelCase")]
 pub struct SongRow {
     /// The track appearance.
-    pub appearance_id: Id,
+    pub track_id: TrackId,
     /// The recording it is of.
-    pub recording_id: Id,
+    pub recording_id: RecordingId,
     /// The release it is on. `null` for a loose file.
-    pub release_id: Option<Id>,
+    pub release_id: Option<ReleaseId>,
     /// Its title.
     pub title: Option<String>,
     /// Who it is by.
@@ -780,7 +781,10 @@ mod tests {
             "kind": "albums",
             "query": {
                 "text": "night",
-                "filter": { "version": 1, "where": { "is": "by_artist", "artistId": id(0xa1) } },
+                "filter": {
+                    "version": 1,
+                    "where": { "is": "by_artist", "artistId": ArtistId::from(id(0xa1)) },
+                },
                 "sort": [{ "key": "year" }],
             },
             "window": { "offset": 0, "limit": 100 },
@@ -791,7 +795,7 @@ mod tests {
         assert_eq!(
             params.query.filter.as_ref().unwrap().predicate,
             Predicate::ByArtist {
-                artist_id: id(0xa1)
+                artist_id: id(0xa1).into()
             }
         );
         assert_eq!(serde_json::to_value(&params).unwrap(), wire);
@@ -811,20 +815,23 @@ mod tests {
         let gone = serde_json::to_value(Row::Gone(GoneRow { gone: true })).unwrap();
         assert_eq!(gone, json!({ "type": "gone", "gone": true }));
         let tile = Row::Album(AlbumTile {
-            album: AlbumRef::ReleaseGroup { id: id(1) },
+            album: AlbumRef::ReleaseGroup { id: id(1).into() },
             title: Some("Night".to_owned()),
             artist_credit: None,
             year: Some(1997),
             track_count: 12,
             duration_ms: 2_700_000,
             version_count: 2,
-            art_id: None,
+            image_id: None,
             quality: None,
         });
         let wire = serde_json::to_value(&tile).unwrap();
         assert_eq!(wire["type"], "album");
-        assert_eq!(wire["ref"], json!({ "type": "release_group", "id": id(1) }));
-        assert_eq!(wire["artId"], json!(null));
+        assert_eq!(
+            wire["ref"],
+            json!({ "type": "release_group", "id": ReleaseGroupId::from(id(1)) })
+        );
+        assert_eq!(wire["imageId"], json!(null));
         assert_eq!(serde_json::from_value::<Row>(wire).unwrap(), tile);
     }
 
@@ -871,21 +878,24 @@ mod tests {
             ),
             (
                 Predicate::Artists {
-                    artist_ids: vec![id(1)],
+                    artist_ids: vec![id(1).into()],
                 },
-                json!({ "is": "artists", "artistIds": [id(1)] }),
+                json!({ "is": "artists", "artistIds": [ArtistId::from(id(1))] }),
             ),
             (
                 Predicate::Albums {
-                    albums: vec![AlbumRef::ReleaseGroup { id: id(2) }],
+                    albums: vec![AlbumRef::ReleaseGroup { id: id(2).into() }],
                 },
-                json!({ "is": "albums", "albums": [{ "type": "release_group", "id": id(2) }] }),
+                json!({
+                    "is": "albums",
+                    "albums": [{ "type": "release_group", "id": ReleaseGroupId::from(id(2)) }],
+                }),
             ),
             (
                 Predicate::Tracks {
-                    appearance_ids: vec![id(3)],
+                    track_ids: vec![id(3).into()],
                 },
-                json!({ "is": "tracks", "appearanceIds": [id(3)] }),
+                json!({ "is": "tracks", "trackIds": [TrackId::from(id(3))] }),
             ),
         ] {
             assert_eq!(serde_json::to_value(&predicate).unwrap(), wire);
@@ -900,14 +910,16 @@ mod tests {
     fn predicates_nest_and_a_discography_section_names_its_shelf() {
         let wire = json!({
             "is": "all",
-            "of": [{ "is": "by_artist", "artistId": id(1) }, { "is": "no_record" }],
+            "of": [{ "is": "by_artist", "artistId": ArtistId::from(id(1)) }, { "is": "no_record" }],
         });
         let predicate: Predicate = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(
             predicate,
             Predicate::All {
                 of: vec![
-                    Predicate::ByArtist { artist_id: id(1) },
+                    Predicate::ByArtist {
+                        artist_id: id(1).into()
+                    },
                     Predicate::NoRecord
                 ]
             }

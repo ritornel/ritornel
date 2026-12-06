@@ -329,14 +329,14 @@ pub(crate) fn release_row(
     art: Option<Id>,
 ) -> Arc<TileRow> {
     Arc::new(TileRow::of_album(ritornel_contract::AlbumTile {
-        album: AlbumRef::Release { id: release },
+        album: AlbumRef::Release { id: release.into() },
         title,
         artist_credit: credit,
         year: None,
         track_count: 0,
         duration_ms: 0,
         version_count: 0,
-        art_id: art,
+        image_id: art.map(Into::into),
         quality: None,
     }))
 }
@@ -359,7 +359,9 @@ fn go_to_artist(credit: Option<&Credit>) -> Option<Entry> {
     let name: gpui::SharedString = credit.text.clone().into();
     item("Go to Artist", move |window, cx| {
         if let Some(shell) = shell(cx) {
-            shell.update(cx, |shell, cx| shell.open_artist(artist, name, window, cx));
+            shell.update(cx, |shell, cx| {
+                shell.open_artist(artist.into(), name, window, cx)
+            });
         }
     })
 }
@@ -387,7 +389,9 @@ pub(crate) fn song_menu(song: Song, play: Run) -> Vec<Option<Entry>> {
                 player
                     .update(cx, |player, cx| {
                         player.add(
-                            PlaySource::Tracks { ids: vec![id] },
+                            PlaySource::Tracks {
+                                track_ids: vec![id.into()],
+                            },
                             place,
                             name,
                             context,
@@ -400,18 +404,18 @@ pub(crate) fn song_menu(song: Song, play: Run) -> Vec<Option<Entry>> {
     };
     let context = song.context;
     let on_album = context.is_some_and(|context| {
-        context.kind == ritornel_contract::ContextKind::Album
-            && context.reference.is_some()
-            && context.reference == song.release
+        context.kind() == ritornel_contract::ContextKind::Album
+            && context.reference().is_some()
+            && context.reference() == song.release
     });
     let first_artist = song
         .credit
         .as_ref()
         .and_then(|credit| credit.artist_ids.first().copied());
     let on_artist = context.is_some_and(|context| {
-        context.kind == ritornel_contract::ContextKind::Artist
-            && context.reference.is_some()
-            && context.reference == first_artist
+        context.kind() == ritornel_contract::ContextKind::Artist
+            && context.reference().is_some()
+            && context.reference() == first_artist.map(Into::into)
     });
     vec![
         item("Play Next", add(QueuePlace::Next)),
@@ -443,7 +447,7 @@ fn open_artist_of(track: &TrackSummary, window: &mut Window, cx: &mut App) {
     let Some(net) = shell.read(cx).net(cx) else {
         return;
     };
-    let appearance = track.appearance_id;
+    let appearance = track.track_id;
     let named = track.artist.clone();
     let handle = window.window_handle();
     let client = Arc::clone(&net.client);
@@ -452,7 +456,7 @@ fn open_artist_of(track: &TrackSummary, window: &mut Window, cx: &mut App) {
             album: AlbumRef::Release { id: release },
         };
         client
-            .call::<ritornel_contract::methods::AlbumGet>(&params)
+            .call::<ritornel_contract::methods::AlbumsGet>(&params)
             .await
     });
     cx.spawn(async move |cx| {
@@ -461,7 +465,7 @@ fn open_artist_of(track: &TrackSummary, window: &mut Window, cx: &mut App) {
         let credit = album
             .tracks
             .iter()
-            .find(|song| song.appearance_id == appearance)
+            .find(|song| song.track_id == appearance)
             .and_then(|song| song.artist_credit.clone())
             .or(album.tile.artist_credit);
         let Some(artist) = credit
@@ -476,7 +480,7 @@ fn open_artist_of(track: &TrackSummary, window: &mut Window, cx: &mut App) {
             .unwrap_or_default();
         let _ = handle.update(cx, |_, window, cx| {
             shell.update(cx, |shell, cx| {
-                shell.open_artist(artist, name.into(), window, cx)
+                shell.open_artist(artist.into(), name.into(), window, cx)
             });
         });
     })
@@ -486,7 +490,11 @@ fn open_artist_of(track: &TrackSummary, window: &mut Window, cx: &mut App) {
 fn track_places(track: &TrackSummary) -> [Option<Entry>; 2] {
     let of = track.clone();
     [
-        go_to_album(track.release_id, track.album.clone(), track.art_id),
+        go_to_album(
+            track.release_id.map(Into::into),
+            track.album.clone(),
+            track.image_id.map(Into::into),
+        ),
         track.release_id.and_then(|_| {
             item("Go to Artist", move |window, cx| {
                 open_artist_of(&of, window, cx)
@@ -546,7 +554,7 @@ pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
     let mut entries: Vec<Option<Entry>> = track_places(track).into_iter().collect();
     entries.push(SEPARATOR);
     if let (Some(recording), Some(player)) = (track.recording_id, player(cx)) {
-        let own = player.read(cx).own(recording, track.rating, None);
+        let own = player.read(cx).own(recording.into(), track.rating, None);
         let stars = crate::player::stars_of(own, false);
         let rate = |to: Option<u32>| {
             let checked = match to {
@@ -560,7 +568,7 @@ pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
                 enabled: true,
                 checked,
                 run: Box::new(move |_, cx| {
-                    player.update(cx, |player, cx| player.rate(recording, to, cx));
+                    player.update(cx, |player, cx| player.rate(recording.into(), to, cx));
                 }),
             })
         };
@@ -611,7 +619,7 @@ pub(crate) fn record_entries(
         name: title.to_owned(),
     });
     entries.push(SEPARATOR);
-    if here.is_none() || here != first {
+    if here.is_none() || here != first.map(Into::into) {
         entries.push(go_to_artist(credit));
     }
     entries

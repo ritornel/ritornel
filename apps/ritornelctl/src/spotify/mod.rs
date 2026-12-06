@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 
-use ritornel_client::contract::{DeviceKind, Platform, PlayedVia, SpotifyStream};
+use ritornel_client::contract::{HardwareKind, Platform, PlayedVia, SpotifyStream};
 use serde_json::json;
 
 use self::rows::{NotMusic, Row};
@@ -134,7 +134,7 @@ impl Archive {
                 .or_default() += 1;
             *tally
                 .devices
-                .entry(stream.device_kind.map_or(UNKNOWN, DeviceKind::as_str))
+                .entry(stream.hardware_kind.map_or(UNKNOWN, HardwareKind::as_str))
                 .or_default() += 1;
             tally.span = Some(match tally.span {
                 None => (stream.ended_at, stream.ended_at),
@@ -498,7 +498,7 @@ mod tests {
             "offlineTimestamp",
             "incognito",
             "platform",
-            "deviceKind",
+            "hardwareKind",
             "via",
         ];
         for stream in &read.streams {

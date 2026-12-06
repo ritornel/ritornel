@@ -2,10 +2,10 @@
 //! apply and its undo, each a job; the run with its report; and the runs
 //! the library holds. See "Spotify streams" in docs/internals/history.md.
 
-use ritornel_contract::methods::{ImportsApply, ImportsDryRun, ImportsUndo, Method};
+use ritornel_contract::methods::{ImportsRun, Method};
 use ritornel_contract::{
-    AppliedRun, ErrorCode, ImportRun, ImportRuns, ImportsGetParams, ImportsJobStarted,
-    ImportsRunParams, ImportsStageParams, ImportsStaged, Receipt, ReceiptStatus, RpcError,
+    AppliedRun, ErrorCode, ImportAction, ImportRun, ImportRuns, ImportsGetParams,
+    ImportsJobStarted, ImportsRunParams, ImportsStageParams, ImportsStaged, Receipt, RpcError,
 };
 use ritornel_engine::{Command, NewJob, StoredRun};
 
@@ -45,7 +45,7 @@ fn unsigned(number: i64) -> u64 {
 /// A run as the contract carries it.
 fn applied(stored: StoredRun) -> AppliedRun {
     AppliedRun {
-        run_id: stored.run,
+        import_run_id: stored.run.into(),
         streams: unsigned(stored.streams),
         new_streams: unsigned(stored.new_streams),
         in_force: stored.in_force,
@@ -71,7 +71,7 @@ impl Core {
         let run = self
             .staging
             .stage(
-                params.run_id,
+                params.import_run_id.into(),
                 params.piece,
                 params.pieces,
                 &params.reader,
@@ -87,11 +87,7 @@ impl Core {
                 Refused::Disk(error) => internal(error),
             })?;
         Ok(ImportsStaged {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+            receipt: Receipt::done(params.command_id, None),
             run,
         })
     }
@@ -99,30 +95,26 @@ impl Core {
     /// The job this command started before, if it did: a command sent again
     /// is answered with it before anything it needed is looked at again,
     /// since the staged run may have gone since.
-    fn replayed<M: Method<Params = ImportsRunParams>>(
+    fn replayed(
         &self,
         stores: &Stores,
         params: &ImportsRunParams,
         show_paths: bool,
     ) -> Result<Option<ImportsJobStarted>, RpcError> {
         let command = Command {
-            id: params.idempotency_key,
-            fingerprint: fingerprint::<M>(params)?,
+            id: params.command_id.into(),
+            fingerprint: fingerprint::<ImportsRun>(params)?,
         };
         let found = stores.server().job_of_command(command).map_err(refused)?;
         Ok(found.map(|started| ImportsJobStarted {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: ReceiptStatus::Accepted,
-                revision: None,
-            },
+            receipt: Receipt::accepted(params.command_id, None),
             job: job_for(&started, show_paths),
         }))
     }
 
     /// Starts a run's job, or returns the one of that kind running for it,
     /// or the one this command started before.
-    fn start_run_job<M: Method<Params = ImportsRunParams>>(
+    fn start_run_job(
         &self,
         stores: &Stores,
         session: &Session,
@@ -131,16 +123,16 @@ impl Core {
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
         let command = Command {
-            id: params.idempotency_key,
-            fingerprint: fingerprint::<M>(params)?,
+            id: params.command_id.into(),
+            fingerprint: fingerprint::<ImportsRun>(params)?,
         };
         let new = NewJob {
             kind,
-            dedupe_key: params.run_id.to_string(),
+            dedupe_key: ritornel_contract::Id::from(params.import_run_id).to_string(),
             target_kind: "import_run",
-            target: params.run_id,
+            target: params.import_run_id.into(),
             params_json: serde_json::to_string(&RunJobParams {
-                run_id: params.run_id,
+                run_id: params.import_run_id.into(),
                 asked_by: session.client().into(),
             })
             .unwrap_or_default(),
@@ -148,18 +140,14 @@ impl Core {
         };
         let (started, created) = stores
             .server()
-            .start_job(command, M::NAME, new)
+            .start_job(command, ImportsRun::NAME, new)
             .map_err(refused)?;
         if created {
             self.publish_stored_job(stores, &started);
         }
         self.jobs.wake();
         Ok(ImportsJobStarted {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: ReceiptStatus::Accepted,
-                revision: None,
-            },
+            receipt: Receipt::accepted(params.command_id, None),
             job: job_for(&started, show_paths),
         })
     }
@@ -168,7 +156,7 @@ impl Core {
     fn whole_run(&self, params: &ImportsRunParams) -> Result<ImportRun, RpcError> {
         let run = self
             .staging
-            .run(params.run_id, self.clock.now_ms())
+            .run(params.import_run_id.into(), self.clock.now_ms())
             .map_err(internal)?
             .ok_or_else(no_run)?;
         if run.received != run.pieces {
@@ -182,7 +170,7 @@ impl Core {
         Ok(run)
     }
 
-    pub(super) fn imports_dry_run(
+    fn imports_dry_run(
         &self,
         stores: &Stores,
         session: &Session,
@@ -190,14 +178,14 @@ impl Core {
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
         no_library(stores)?;
-        if let Some(replayed) = self.replayed::<ImportsDryRun>(stores, params, show_paths)? {
+        if let Some(replayed) = self.replayed(stores, params, show_paths)? {
             return Ok(replayed);
         }
         // An applied run keeps the report it was applied with.
         let applied = Self::library(stores, |library| {
             library
                 .history()
-                .stored_run(params.run_id)
+                .stored_run(params.import_run_id.into())
                 .map_err(internal)
         })?;
         if applied.is_some() {
@@ -208,10 +196,10 @@ impl Core {
             .with_detail("reason", "applied"));
         }
         self.whole_run(params)?;
-        self.start_run_job::<ImportsDryRun>(stores, session, params, DRY_RUN_JOB, show_paths)
+        self.start_run_job(stores, session, params, DRY_RUN_JOB, show_paths)
     }
 
-    pub(super) fn imports_apply(
+    fn imports_apply(
         &self,
         stores: &Stores,
         session: &Session,
@@ -219,7 +207,7 @@ impl Core {
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
         no_library(stores)?;
-        if let Some(replayed) = self.replayed::<ImportsApply>(stores, params, show_paths)? {
+        if let Some(replayed) = self.replayed(stores, params, show_paths)? {
             return Ok(replayed);
         }
         let run = self.whole_run(params)?;
@@ -227,7 +215,7 @@ impl Core {
         let applied = Self::library(stores, |library| {
             library
                 .history()
-                .stored_run(params.run_id)
+                .stored_run(params.import_run_id.into())
                 .map_err(internal)
         })?;
         if applied.is_none()
@@ -235,10 +223,10 @@ impl Core {
         {
             return Err(RpcError::new(ErrorCode::Invalid, why).with_detail("reason", "dry_run"));
         }
-        self.start_run_job::<ImportsApply>(stores, session, params, APPLY_JOB, show_paths)
+        self.start_run_job(stores, session, params, APPLY_JOB, show_paths)
     }
 
-    pub(super) fn imports_undo(
+    fn imports_undo(
         &self,
         stores: &Stores,
         session: &Session,
@@ -246,13 +234,13 @@ impl Core {
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
         no_library(stores)?;
-        if let Some(replayed) = self.replayed::<ImportsUndo>(stores, params, show_paths)? {
+        if let Some(replayed) = self.replayed(stores, params, show_paths)? {
             return Ok(replayed);
         }
         let stored = Self::library(stores, |library| {
             library
                 .history()
-                .stored_run(params.run_id)
+                .stored_run(params.import_run_id.into())
                 .map_err(internal)
         })?;
         if stored.is_none() {
@@ -261,7 +249,22 @@ impl Core {
                 "no run of that ID was applied to this library",
             ));
         }
-        self.start_run_job::<ImportsUndo>(stores, session, params, UNDO_JOB, show_paths)
+        self.start_run_job(stores, session, params, UNDO_JOB, show_paths)
+    }
+
+    /// `imports.run`: a run's dry run, apply or undo, each a job.
+    pub(super) fn imports_run(
+        &self,
+        stores: &Stores,
+        session: &Session,
+        params: &ImportsRunParams,
+        show_paths: bool,
+    ) -> Result<ImportsJobStarted, RpcError> {
+        match params.action {
+            ImportAction::DryRun => self.imports_dry_run(stores, session, params, show_paths),
+            ImportAction::Apply => self.imports_apply(stores, session, params, show_paths),
+            ImportAction::Undo => self.imports_undo(stores, session, params, show_paths),
+        }
     }
 
     pub(super) fn imports_get(
@@ -272,20 +275,20 @@ impl Core {
         no_library(stores)?;
         let mut run = self
             .staging
-            .run(params.run_id, self.clock.now_ms())
+            .run(params.import_run_id.into(), self.clock.now_ms())
             .map_err(internal)?
             .ok_or_else(no_run)?;
         run.applied = Self::library(stores, |library| {
             library
                 .history()
-                .stored_run(params.run_id)
+                .stored_run(params.import_run_id.into())
                 .map_err(internal)
         })?
         .map(applied);
         // An applied run shows what its apply did, or nothing: never its
         // dry run.
         if run.applied.is_some() {
-            run.report = self.staging.applied_report(params.run_id);
+            run.report = self.staging.applied_report(params.import_run_id.into());
         }
         Ok(run)
     }
@@ -303,6 +306,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::{CommandId, ImportRunId};
     use std::sync::Arc;
 
     use ritornel_contract::{
@@ -357,8 +361,8 @@ mod tests {
         response.outcome.map_err(|error| error.data.code)
     }
 
-    fn id(byte: u8) -> String {
-        Id::from_bytes([byte; 16]).to_string()
+    fn id(byte: u8) -> Id {
+        Id::from_bytes([byte; 16])
     }
 
     /// A server with a library, a session on it, and one stream staged as
@@ -378,11 +382,12 @@ mod tests {
             &core,
             &session,
             "library.create",
-            json!({ "idempotencyKey": id(1) }),
+            json!({ "commandId": CommandId::from(id(1)) }),
         )
         .unwrap();
         let stage = json!({
-            "idempotencyKey": id(2), "runId": id(9), "piece": 0, "pieces": pieces,
+            "commandId": CommandId::from(id(2)), "importRunId": ImportRunId::from(id(9)),
+            "piece": 0, "pieces": pieces,
             "reader": "ritornelctl 0.1.0", "streams": [stream()],
         });
         call(&core, &session, "imports.stage", stage).unwrap();
@@ -414,7 +419,15 @@ mod tests {
     }
 
     fn apply(key: u8) -> Value {
-        json!({ "idempotencyKey": id(key), "runId": id(9) })
+        acting("apply", key)
+    }
+
+    fn acting(action: &str, key: u8) -> Value {
+        json!({
+            "commandId": CommandId::from(id(key)),
+            "importRunId": ImportRunId::from(id(9)),
+            "action": action,
+        })
     }
 
     #[test]
@@ -422,24 +435,24 @@ mod tests {
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, session) = staged(&clock, 2);
         assert_eq!(
-            call(&core, &session, "imports.apply", apply(3)),
+            call(&core, &session, "imports.run", apply(3)),
             Err(ErrorCode::Invalid),
             "a piece is missing"
         );
         let (core, _scratch, session) = staged(&clock, 1);
         assert_eq!(
-            call(&core, &session, "imports.apply", apply(3)),
+            call(&core, &session, "imports.run", apply(3)),
             Err(ErrorCode::Invalid),
             "no dry run"
         );
         dry_run(&core, ritornel_engine::GROUPER_VERSION - 1);
         assert_eq!(
-            call(&core, &session, "imports.apply", apply(4)),
+            call(&core, &session, "imports.run", apply(4)),
             Err(ErrorCode::Invalid),
             "a dry run by another grouper"
         );
         dry_run(&core, ritornel_engine::GROUPER_VERSION);
-        assert!(call(&core, &session, "imports.apply", apply(5)).is_ok());
+        assert!(call(&core, &session, "imports.run", apply(5)).is_ok());
     }
 
     #[test]
@@ -464,18 +477,24 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            call(&core, &session, "imports.dryRun", apply(6)),
+            call(&core, &session, "imports.run", acting("dry_run", 6)),
             Err(ErrorCode::Invalid)
         );
         // Its apply's report was never kept: it shows none, and not its
         // dry run's.
-        let got = call(&core, &session, "imports.get", json!({ "runId": id(9) })).unwrap();
+        let got = call(
+            &core,
+            &session,
+            "imports.get",
+            json!({ "importRunId": ImportRunId::from(id(9)) }),
+        )
+        .unwrap();
         assert!(got["applied"].is_object());
         assert!(got.get("report").is_none(), "{got}");
         // Applied again, it needs no dry run of this grouper, and its job
         // ends as done.
         dry_run(&core, ritornel_engine::GROUPER_VERSION - 1);
-        assert!(call(&core, &session, "imports.apply", apply(7)).is_ok());
+        assert!(call(&core, &session, "imports.run", apply(7)).is_ok());
     }
 
     #[test]
@@ -483,7 +502,7 @@ mod tests {
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, session) = staged(&clock, 1);
         dry_run(&core, ritornel_engine::GROUPER_VERSION);
-        let started = call(&core, &session, "imports.apply", apply(4)).unwrap();
+        let started = call(&core, &session, "imports.run", apply(4)).unwrap();
         // The write is made, and then the server stops: the restart
         // removes the staged run, and the job is taken up again.
         let run = Id::from_bytes([9; 16]);
@@ -523,16 +542,16 @@ mod tests {
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, session) = staged(&clock, 1);
         dry_run(&core, ritornel_engine::GROUPER_VERSION);
-        let started = call(&core, &session, "imports.apply", apply(4)).unwrap();
+        let started = call(&core, &session, "imports.run", apply(4)).unwrap();
 
         // A day later the staged run is gone. The command sent again is
         // answered with the job it started; a new one finds no run.
         clock.set(T0 + KEEP_MS + 1);
         core.staging().sweep(T0 + KEEP_MS + 1);
-        let again = call(&core, &session, "imports.apply", apply(4)).unwrap();
+        let again = call(&core, &session, "imports.run", apply(4)).unwrap();
         assert_eq!(again["job"]["jobId"], started["job"]["jobId"]);
         assert_eq!(
-            call(&core, &session, "imports.apply", apply(5)),
+            call(&core, &session, "imports.run", apply(5)),
             Err(ErrorCode::NotFound)
         );
     }
@@ -544,7 +563,7 @@ mod tests {
             core,
             session,
             "history.export",
-            json!({ "idempotencyKey": id(key), "folder": dir.to_str().unwrap() }),
+            json!({ "commandId": CommandId::from(id(key)), "folder": dir.to_str().unwrap() }),
         )
         .unwrap();
         exported["observations"].as_u64().unwrap()
@@ -559,7 +578,7 @@ mod tests {
         let before_revision = core
             .with_library(|_, library| library.meta().unwrap().revision)
             .unwrap();
-        let started = call(&core, &session, "imports.apply", apply(4)).unwrap();
+        let started = call(&core, &session, "imports.run", apply(4)).unwrap();
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         let claimed = core
             .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0xb0; 16])))
@@ -575,7 +594,7 @@ mod tests {
                     &core,
                     &session,
                     "jobs.cancel",
-                    json!({ "idempotencyKey": id(5), "jobId": job_id }),
+                    json!({ "commandId": CommandId::from(id(5)), "jobId": job_id }),
                 )
                 .unwrap();
                 assert_eq!(cancelled["job"]["state"], "cancelling");
@@ -612,7 +631,7 @@ mod tests {
         let clock = Arc::new(SetClock::at(T0));
         let (core, scratch, session) = staged(&clock, 1);
         dry_run(&core, ritornel_engine::GROUPER_VERSION);
-        let started = call(&core, &session, "imports.apply", apply(4)).unwrap();
+        let started = call(&core, &session, "imports.run", apply(4)).unwrap();
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         let claimed = core
             .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0xb0; 16])))
@@ -631,7 +650,7 @@ mod tests {
                             &core_hook,
                             &session_hook,
                             "jobs.cancel",
-                            json!({ "idempotencyKey": id(5), "jobId": job_id_hook }),
+                            json!({ "commandId": CommandId::from(id(5)), "jobId": job_id_hook }),
                         )
                         .unwrap();
                         assert_eq!(cancelled["job"]["state"], "cancelling");
@@ -666,7 +685,7 @@ mod tests {
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, session) = staged(&clock, 1);
         dry_run(&core, ritornel_engine::GROUPER_VERSION);
-        let started = call(&core, &session, "imports.apply", apply(4)).unwrap();
+        let started = call(&core, &session, "imports.run", apply(4)).unwrap();
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         let claimed = core
             .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0xb0; 16])))
@@ -678,7 +697,7 @@ mod tests {
             &core,
             &session,
             "jobs.cancel",
-            json!({ "idempotencyKey": id(5), "jobId": job_id }),
+            json!({ "commandId": CommandId::from(id(5)), "jobId": job_id }),
         )
         .unwrap();
         assert_eq!(cancelled["job"]["state"], "cancelling");
@@ -697,7 +716,7 @@ mod tests {
         let clock = Arc::new(SetClock::at(T0));
         let (core, scratch, session) = staged(&clock, 1);
         dry_run(&core, ritornel_engine::GROUPER_VERSION);
-        let started = call(&core, &session, "imports.apply", apply(4)).unwrap();
+        let started = call(&core, &session, "imports.run", apply(4)).unwrap();
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         let claimed = core
             .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0xb0; 16])))
@@ -750,7 +769,7 @@ mod tests {
         let before_revision = core
             .with_library(|_, library| library.meta().unwrap().revision)
             .unwrap();
-        let started = call(&core, &session, "imports.undo", apply(4)).unwrap();
+        let started = call(&core, &session, "imports.run", acting("undo", 4)).unwrap();
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         let claimed = core
             .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0xb0; 16])))
@@ -766,7 +785,7 @@ mod tests {
                     &core,
                     &session,
                     "jobs.cancel",
-                    json!({ "idempotencyKey": id(5), "jobId": job_id }),
+                    json!({ "commandId": CommandId::from(id(5)), "jobId": job_id }),
                 )
                 .unwrap();
                 assert_eq!(cancelled["job"]["state"], "cancelling");
@@ -790,7 +809,7 @@ mod tests {
     fn a_cancelled_dry_run_saves_no_report_and_ends_cancelled() {
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, session) = staged(&clock, 1);
-        let started = call(&core, &session, "imports.dryRun", apply(4)).unwrap();
+        let started = call(&core, &session, "imports.run", acting("dry_run", 4)).unwrap();
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         let claimed = core
             .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0xb0; 16])))
@@ -806,7 +825,7 @@ mod tests {
                     &core,
                     &session,
                     "jobs.cancel",
-                    json!({ "idempotencyKey": id(5), "jobId": job_id }),
+                    json!({ "commandId": CommandId::from(id(5)), "jobId": job_id }),
                 )
                 .unwrap();
                 assert_eq!(cancelled["job"]["state"], "cancelling");
@@ -861,7 +880,7 @@ mod tests {
             .unwrap()
         };
         let revised = |method: &str| {
-            let page = call(&core, &session, "library.revisions", json!({})).unwrap();
+            let page = call(&core, &session, "ops.revisions", json!({})).unwrap();
             let found = page["revisions"]
                 .as_array()
                 .unwrap()

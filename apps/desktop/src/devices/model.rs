@@ -22,17 +22,15 @@ use ritornel_contract::methods::{
     DevicesUnmanaged, JobsCancel, ListClose, ListOpen, Method,
 };
 use ritornel_contract::{
-    AddSyncFolderParams, ErrorCode, Event, Id, JobCancelParams, ListOpenParams, NoParams, Patch,
-    Predicate, ResolveSyncDeviceParams, Row, SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind,
-    SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAmount,
-    SyncDeviceAttentionLevel, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams,
-    SyncDeviceDetail, SyncDeviceFigures, SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceIcon,
-    SyncDeviceKind, SyncDeviceMusicParams, SyncDeviceMusicRow, SyncDeviceMusicTrackRow,
-    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePlan, SyncDevicePlay,
-    SyncDevicePurpose, SyncDeviceResolution, SyncDeviceRow, SyncDeviceRule, SyncDeviceRuleSpec,
-    SyncDeviceRun, SyncDeviceRunState, SyncDeviceSettings, SyncDeviceSetup, SyncDeviceSpace,
-    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceTrackRow,
-    SyncDeviceUnmanagedFile, SyncDevicesEvent, Topic, ViewParams, Window as ListRows,
+    AddDeviceFolderParams, Device, DeviceActivity, DeviceAmount, DeviceAttentionLevel,
+    DeviceChange, DeviceChoice, DeviceCommandParams, DeviceDetail, DeviceFigures,
+    DeviceFormatOffer, DeviceGroupBy, DeviceIcon, DeviceKind, DeviceMusicParams, DeviceMusicRow,
+    DeviceMusicTrackRow, DeviceOutcome, DevicePageParams, DeviceParams, DevicePlay, DevicePurpose,
+    DeviceResolution, DeviceRow, DeviceSettings, DeviceSetup, DeviceSpace, DeviceSyncParams,
+    DeviceTrackRow, DeviceUnmanagedFile, DevicesEvent, ErrorCode, Event, Id, JobCancelParams,
+    ListOpenParams, NoParams, Patch, Predicate, ResolveDeviceParams, Row, SetDeviceParams,
+    SyncActionKind, SyncActionState, SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun,
+    SyncRunState, SyncStepName, SyncStepState, Topic, ViewParams, Window as ListRows,
 };
 
 use super::words;
@@ -98,9 +96,9 @@ pub(crate) enum View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shown {
     All,
-    Kind(SyncDeviceActionKind),
+    Kind(SyncActionKind),
     /// Of the last run: what failed, or what is not known to have been done.
-    State(SyncDeviceActionState),
+    State(SyncActionState),
 }
 
 /// Whose actions are listed.
@@ -138,7 +136,7 @@ impl<R, T, M> GroupData<R, T, M> {
 }
 
 /// The actions listed, as last read.
-pub(crate) type Rows = GroupData<SyncDeviceRow, SyncDeviceTrackRow, Whose>;
+pub(crate) type Rows = GroupData<DeviceRow, DeviceTrackRow, Whose>;
 
 impl Rows {
     pub(crate) fn whose(&self) -> Whose {
@@ -147,14 +145,14 @@ impl Rows {
 }
 
 /// The music on a device, as last read.
-pub(crate) type Music = GroupData<SyncDeviceMusicRow, SyncDeviceMusicTrackRow>;
+pub(crate) type Music = GroupData<DeviceMusicRow, DeviceMusicTrackRow>;
 
 /// A grouped list read a page at a time, with expandable groups.
 pub(crate) struct Grouped<R, T, M = ()> {
     pub(crate) data: Option<GroupData<R, T, M>>,
     pub(crate) problem: Option<Problem>,
     reading: Reading,
-    pub(crate) by: SyncDeviceGroupBy,
+    pub(crate) by: DeviceGroupBy,
     want: u64,
     pub(crate) expanded: BTreeSet<String>,
 }
@@ -165,7 +163,7 @@ impl<R, T, M> Default for Grouped<R, T, M> {
             data: None,
             problem: None,
             reading: Reading::default(),
-            by: SyncDeviceGroupBy::Album,
+            by: DeviceGroupBy::Album,
             want: PAGE,
             expanded: BTreeSet::new(),
         }
@@ -221,20 +219,20 @@ struct FormatKey {
     id3v1: bool,
     reserve_bytes: Option<u64>,
     limit_bytes: Option<u64>,
-    folder_purpose: Option<SyncDevicePurpose>,
-    room: Option<(u64, SyncDeviceSpace)>,
-    wanted: Option<SyncDeviceAmount>,
+    folder_purpose: Option<DevicePurpose>,
+    room: Option<(u64, DeviceSpace)>,
+    wanted: Option<DeviceAmount>,
 }
 
 /// What each format would come to, as last read, and the inputs it was read
 /// beside: another plan's or room's are not this one's.
 struct Formats {
     of: FormatKey,
-    read: Result<Vec<SyncDeviceFormatOffer>, String>,
+    read: Result<Vec<DeviceFormatOffer>, String>,
 }
 
 /// What is done with the formats once they are read.
-type Offered = Box<dyn FnOnce(Vec<SyncDeviceFormatOffer>, &mut gpui::AsyncApp)>;
+type Offered = Box<dyn FnOnce(Vec<DeviceFormatOffer>, &mut gpui::AsyncApp)>;
 
 /// A list read a page at a time from its start.
 pub(crate) struct Pages<T> {
@@ -284,9 +282,9 @@ pub(crate) struct Left {
 }
 
 impl Left {
-    fn of(&self, state: SyncDeviceActionState) -> u64 {
+    fn of(&self, state: SyncActionState) -> u64 {
         match state {
-            SyncDeviceActionState::InDoubt => self.in_doubt,
+            SyncActionState::InDoubt => self.in_doubt,
             _ => self.failed,
         }
     }
@@ -296,7 +294,7 @@ impl Left {
 #[derive(Debug, Clone)]
 struct Live {
     revision: u64,
-    run: SyncDeviceRun,
+    run: SyncRun,
     /// Whether the device has been read since and said less.
     behind: bool,
 }
@@ -304,7 +302,7 @@ struct Live {
 /// The device chosen.
 pub(crate) struct Open {
     pub(crate) id: Id,
-    pub(crate) detail: Option<SyncDeviceDetail>,
+    pub(crate) detail: Option<DeviceDetail>,
     /// Whether that was read through this session, so that its revision
     /// tells what is newer.
     read_here: bool,
@@ -321,7 +319,7 @@ pub(crate) struct Open {
     /// Whether a run was under way when that was settled.
     ran: bool,
     pub(crate) shown: Shown,
-    pub(crate) rows: Grouped<SyncDeviceRow, SyncDeviceTrackRow, Whose>,
+    pub(crate) rows: Grouped<DeviceRow, DeviceTrackRow, Whose>,
     /// A plan whose rows the server said it no longer has: they are not
     /// asked for again until it names another.
     gone: Option<u64>,
@@ -332,12 +330,12 @@ pub(crate) struct Open {
     /// Whether the plan changed under the person as they acted on it.
     pub(crate) plan_changed: bool,
     /// The music on it, once it is looked at.
-    pub(crate) music: Grouped<SyncDeviceMusicRow, SyncDeviceMusicTrackRow>,
+    pub(crate) music: Grouped<DeviceMusicRow, DeviceMusicTrackRow>,
     /// Whether the files that are not Ritornel's are listed in its place.
     pub(crate) other_files: bool,
-    pub(crate) plays: Pages<SyncDevicePlay>,
+    pub(crate) plays: Pages<DevicePlay>,
     /// The files on it that are not Ritornel's, once they are looked at.
-    pub(crate) unmanaged: Option<Pages<SyncDeviceUnmanagedFile>>,
+    pub(crate) unmanaged: Option<Pages<DeviceUnmanagedFile>>,
     /// What each format comes to, read ahead of its menu.
     formats: Option<Formats>,
     /// Bumped on every `Plan` event so even a same-revision replan refreshes
@@ -357,7 +355,7 @@ pub(crate) struct Open {
 /// whichever is chosen meanwhile.
 #[derive(Default)]
 struct Sets {
-    queue: VecDeque<SetSyncDeviceParams>,
+    queue: VecDeque<SetDeviceParams>,
     sending: bool,
     /// Moves with every change made, so that a read begun before one, and
     /// landing after it was answered, is not taken for what came of it.
@@ -366,8 +364,8 @@ struct Sets {
     /// local overlay, pinned when the first rule edit is created so an
     /// intermediate refresh cannot silently overwrite concurrent server edits.
     rules_revision: Option<u64>,
-    settings: Option<SyncDeviceSettings>,
-    rules: Option<Vec<SyncDeviceRuleSpec>>,
+    settings: Option<DeviceSettings>,
+    rules: Option<Vec<SyncRuleSpec>>,
     name: Option<String>,
     icon: Option<Option<String>>,
 }
@@ -423,7 +421,7 @@ impl Open {
     /// A device as it was read, with nothing else known of it, for tests of
     /// what is said of one.
     #[cfg(test)]
-    pub(crate) fn for_tests(detail: SyncDeviceDetail) -> Self {
+    pub(crate) fn for_tests(detail: DeviceDetail) -> Self {
         Self {
             detail: Some(detail),
             ..Self::new(Id::from_bytes([0; 16]))
@@ -466,9 +464,9 @@ impl Open {
             && detail.plan.is_none()
             && matches!(
                 detail.device.activity,
-                SyncDeviceActivity::Syncing | SyncDeviceActivity::Reading
+                DeviceActivity::Syncing | DeviceActivity::Reading
             )
-            && (self.ran || (self.auto.is_none() && detail.device.setup == SyncDeviceSetup::Ready));
+            && (self.ran || (self.auto.is_none() && detail.device.setup == DeviceSetup::Ready));
         if waiting_for_plan {
             return;
         }
@@ -480,7 +478,7 @@ impl Open {
 
     /// What each format would come to, where that was read beside the current
     /// plan and its room/settings inputs.
-    pub(crate) fn formats(&self) -> Option<&[SyncDeviceFormatOffer]> {
+    pub(crate) fn formats(&self) -> Option<&[DeviceFormatOffer]> {
         let key = self.format_key();
         let formats = self.formats.as_ref().filter(|formats| formats.of == key)?;
         formats.read.as_deref().ok()
@@ -503,8 +501,8 @@ impl Open {
         let run = self
             .detail
             .as_ref()
-            .and_then(|detail| detail.run.as_ref().map(|run| run.run_id));
-        Some((plan, run))
+            .and_then(|detail| detail.run.as_ref().map(|run| run.sync_run_id));
+        Some((plan, run.map(Into::into)))
     }
 
     /// Whether retags are skipped for the plan currently shown.
@@ -514,7 +512,7 @@ impl Open {
     }
 
     /// The plan's figures as shown, respecting whether retags are skipped.
-    pub(crate) fn figures<'a>(&self, plan: &'a SyncDevicePlan) -> &'a SyncDeviceFigures {
+    pub(crate) fn figures<'a>(&self, plan: &'a SyncPlan) -> &'a DeviceFigures {
         if self.skips_retags() {
             &plan.figures_skipping_retags
         } else {
@@ -549,24 +547,22 @@ impl Open {
 
     /// What the actions are grouped by. A choice is made, and a reason said,
     /// for one track at a time.
-    pub(crate) fn grouped(&self) -> SyncDeviceGroupBy {
+    pub(crate) fn grouped(&self) -> DeviceGroupBy {
         match self.shown {
-            Shown::Kind(SyncDeviceActionKind::Conflict) | Shown::State(_) => {
-                SyncDeviceGroupBy::Track
-            }
+            Shown::Kind(SyncActionKind::Conflict) | Shown::State(_) => DeviceGroupBy::Track,
             _ => self.rows.by,
         }
     }
 
     /// The run under way.
-    pub(crate) fn running(&self) -> Option<&SyncDeviceRun> {
+    pub(crate) fn running(&self) -> Option<&SyncRun> {
         self.detail.as_ref().and_then(active_run)
     }
 
     /// Takes in a run as an event has it, unless what is shown is newer: an
     /// event may be taken up after a read that was answered later. Returns
     /// whether it was taken.
-    fn hear(&mut self, revision: u64, run: &SyncDeviceRun) -> bool {
+    fn hear(&mut self, revision: u64, run: &SyncRun) -> bool {
         let Some(detail) = &mut self.detail else {
             return false;
         };
@@ -575,10 +571,9 @@ impl Open {
                 .live
                 .as_ref()
                 .is_some_and(|live| revision < live.revision);
-        let over = detail
-            .run
-            .as_ref()
-            .is_some_and(|now| now.run_id == run.run_id && now.state == SyncDeviceRunState::Ended);
+        let over = detail.run.as_ref().is_some_and(|now| {
+            now.sync_run_id == run.sync_run_id && now.state == SyncRunState::Ended
+        });
         if older || over {
             return false;
         }
@@ -600,18 +595,19 @@ impl Open {
     pub(crate) fn whose(&self) -> Option<Whose> {
         let detail = self.detail.as_ref()?;
         if let Shown::State(_) = self.shown {
-            return detail.run.as_ref().map(|run| Whose::Run(run.run_id));
+            return detail
+                .run
+                .as_ref()
+                .map(|run| Whose::Run(run.sync_run_id.into()));
         }
         // A run has rows of its own once it has settled on them.
         if let Some(run) = self.running()
             && run.steps.iter().any(|step| {
-                matches!(
-                    step.step,
-                    SyncDeviceStepName::Copy | SyncDeviceStepName::Finish
-                ) && step.state != SyncDeviceStepState::ToCome
+                matches!(step.step, SyncStepName::Copy | SyncStepName::Finish)
+                    && step.state != SyncStepState::ToCome
             })
         {
-            return Some(Whose::Run(run.run_id));
+            return Some(Whose::Run(run.sync_run_id.into()));
         }
         detail
             .plan
@@ -621,34 +617,34 @@ impl Open {
 }
 
 /// The active (non-ended) run on a device, if any.
-pub(crate) fn active_run(detail: &SyncDeviceDetail) -> Option<&SyncDeviceRun> {
+pub(crate) fn active_run(detail: &DeviceDetail) -> Option<&SyncRun> {
     detail
         .run
         .as_ref()
-        .filter(|run| run.state != SyncDeviceRunState::Ended)
+        .filter(|run| run.state != SyncRunState::Ended)
 }
 
 /// The part a device opens on, where the work is: Changes while a run is under
 /// way, its rules before it is set up, Changes while anything is to be done,
 /// went wrong, or the plan is absent after an unfinished run, and otherwise
 /// what is on it.
-fn opens_on(detail: &SyncDeviceDetail) -> View {
+fn opens_on(detail: &DeviceDetail) -> View {
     if active_run(detail).is_some() {
         return View::Changes;
     }
-    if detail.device.setup == SyncDeviceSetup::New {
+    if detail.device.setup == DeviceSetup::New {
         return View::Rules;
     }
     let pending = detail
         .plan
         .as_ref()
         .is_some_and(|plan| super::changes::all(&plan.counts) > 0);
-    let asks = detail.device.attention.level != SyncDeviceAttentionLevel::None;
+    let asks = detail.device.attention.level != DeviceAttentionLevel::None;
     let unfinished = detail.plan.is_none()
         && detail.run.as_ref().is_some_and(|run| {
             !matches!(
                 run.outcome,
-                Some(SyncDeviceOutcome::Complete | SyncDeviceOutcome::NotStarted)
+                Some(DeviceOutcome::Complete | DeviceOutcome::NotStarted)
             )
         });
     if pending || asks || unfinished {
@@ -694,24 +690,23 @@ impl MainButton {
     /// The button of a device being asked to do `doing`. A sync is only
     /// asked for on a plan made from the device as it is now, while nothing
     /// else is done with it.
-    pub(crate) fn of(detail: &SyncDeviceDetail, doing: Option<Doing>, skip_retags: bool) -> Self {
+    pub(crate) fn of(detail: &DeviceDetail, doing: Option<Doing>, skip_retags: bool) -> Self {
         if let Some(run) = active_run(detail) {
-            let stopping =
-                run.state == SyncDeviceRunState::Stopping || doing == Some(Doing::Stopping);
+            let stopping = run.state == SyncRunState::Stopping || doing == Some(Doing::Stopping);
             return Self {
                 does: Primary::Stop,
                 enabled: doing.is_none() && !stopping,
                 busy: stopping,
             };
         }
-        if detail.device.setup == SyncDeviceSetup::Ignored {
+        if detail.device.setup == DeviceSetup::Ignored {
             return Self {
                 does: Primary::Use,
                 enabled: doing.is_none(),
                 busy: false,
             };
         }
-        let does = if detail.device.setup == SyncDeviceSetup::New {
+        let does = if detail.device.setup == DeviceSetup::New {
             Primary::SetUp
         } else if detail.start.requires_begin_again {
             Primary::StartFresh
@@ -736,12 +731,12 @@ impl MainButton {
 }
 
 /// Whether a sync of the plan shown may be asked for.
-pub(crate) fn may_sync(detail: &SyncDeviceDetail) -> bool {
+pub(crate) fn may_sync(detail: &DeviceDetail) -> bool {
     detail.start.can_sync && detail.device.connection.problem.is_none()
 }
 
 /// Whether a device can be ejected now. `None` where it never is.
-pub(crate) fn may_eject(detail: &SyncDeviceDetail, doing: Option<Doing>) -> Option<bool> {
+pub(crate) fn may_eject(detail: &DeviceDetail, doing: Option<Doing>) -> Option<bool> {
     detail
         .capabilities
         .eject
@@ -749,41 +744,39 @@ pub(crate) fn may_eject(detail: &SyncDeviceDetail, doing: Option<Doing>) -> Opti
 }
 
 /// Whether a device can be ignored or forgotten now.
-pub(crate) fn may_let_go(detail: &SyncDeviceDetail, doing: Option<Doing>) -> bool {
+pub(crate) fn may_let_go(detail: &DeviceDetail, doing: Option<Doing>) -> bool {
     doing.is_none()
-        && detail.device.activity == SyncDeviceActivity::Idle
+        && detail.device.activity == DeviceActivity::Idle
         && active_run(detail).is_none()
 }
 
 /// Whether an event only says how far a run already shown has come: the
 /// same run, at the same step, and nothing else of its device. A read would
 /// say no more.
-fn only_progress(
-    event: &SyncDevicesEvent,
-    device: &SyncDevice,
-    run: Option<&SyncDeviceRun>,
-) -> bool {
+fn only_progress(event: &DevicesEvent, device: &Device, run: Option<&SyncRun>) -> bool {
     let Some(said) = &event.run else {
         return false;
     };
-    device.activity == SyncDeviceActivity::Syncing
+    device.activity == DeviceActivity::Syncing
         && event
             .changed
             .iter()
-            .all(|what| matches!(what, SyncDeviceChange::State | SyncDeviceChange::Actions))
+            .all(|what| matches!(what, DeviceChange::State | DeviceChange::Actions))
         && run.is_none_or(|run| {
-            run.run_id == said.run_id && run.state == said.state && run.steps == said.steps
+            run.sync_run_id == said.sync_run_id
+                && run.state == said.state
+                && run.steps == said.steps
         })
 }
 
 /// The devices as the column has them: players, then folders, and those
 /// ignored last, each by name.
-pub(crate) fn in_order(devices: &[SyncDevice]) -> Vec<&SyncDevice> {
-    let mut sorted: Vec<&SyncDevice> = devices.iter().collect();
+pub(crate) fn in_order(devices: &[Device]) -> Vec<&Device> {
+    let mut sorted: Vec<&Device> = devices.iter().collect();
     sorted.sort_by_cached_key(|device| {
         (
-            device.setup == SyncDeviceSetup::Ignored,
-            device.kind == SyncDeviceKind::Folder,
+            device.setup == DeviceSetup::Ignored,
+            device.kind == DeviceKind::Folder,
             device.name.to_lowercase(),
             device.device_id,
         )
@@ -793,26 +786,26 @@ pub(crate) fn in_order(devices: &[SyncDevice]) -> Vec<&SyncDevice> {
 
 /// The worst of what the devices ask for, for the tab's badge. One that is
 /// only new is announced by its place in the list, not by a badge.
-pub(crate) fn badge(devices: &[SyncDevice]) -> Option<Status> {
+pub(crate) fn badge(devices: &[Device]) -> Option<Status> {
     let mut worst = None;
     for device in devices {
         match device.attention.level {
-            SyncDeviceAttentionLevel::Failed => return Some(Status::Fail),
-            SyncDeviceAttentionLevel::NeedsYou => worst = Some(Status::Need),
-            SyncDeviceAttentionLevel::None => {}
+            DeviceAttentionLevel::Failed => return Some(Status::Fail),
+            DeviceAttentionLevel::NeedsYou => worst = Some(Status::Need),
+            DeviceAttentionLevel::None => {}
         }
     }
     worst
 }
 
 /// Keeps that a device's last run wrote something since it was connected.
-fn note_written(written: &mut HashMap<Id, i64>, device: &SyncDevice) {
+fn note_written(written: &mut HashMap<Id, i64>, device: &Device) {
     if let (Some(since), Some(last)) = (device.connection.since_ms, device.last_sync)
         && device.connection.attached
         && last.actions_done > 0
         && since <= last.at_ms
     {
-        written.insert(device.device_id, since);
+        written.insert(device.device_id.into(), since);
     }
 }
 
@@ -820,7 +813,7 @@ pub(crate) struct Devices {
     link: Entity<Link>,
     notices: Entity<Notices>,
     net: Option<Arc<Net>>,
-    pub(crate) list: Option<Vec<SyncDevice>>,
+    pub(crate) list: Option<Vec<Device>>,
     /// Whether `list` was read through the current session, so its revisions
     /// can be compared against `devices.get` answers.
     list_here: bool,
@@ -924,7 +917,7 @@ impl Devices {
         self.open.as_ref().map(|open| open.id)
     }
 
-    pub(crate) fn detail(&self) -> Option<&SyncDeviceDetail> {
+    pub(crate) fn detail(&self) -> Option<&DeviceDetail> {
         self.open.as_ref().and_then(|open| open.detail.as_ref())
     }
 
@@ -935,7 +928,7 @@ impl Devices {
     }
 
     /// The hub a device is on, where this server is not it.
-    pub(crate) fn host_name(&self, device: &SyncDevice) -> Option<String> {
+    pub(crate) fn host_name(&self, device: &Device) -> Option<String> {
         let hub = self.net.as_ref()?.hub.as_ref()?;
         (device.connection.attached && device.connection.host_server_id == Some(hub.server_id))
             .then(|| hub.name.clone())
@@ -1016,7 +1009,7 @@ impl Devices {
 
     /// The settings of the device chosen as they are shown: with what was
     /// just changed.
-    pub(crate) fn settings(&self) -> Option<&SyncDeviceSettings> {
+    pub(crate) fn settings(&self) -> Option<&DeviceSettings> {
         let open = self.open.as_ref()?;
         self.sets
             .get(&open.id)
@@ -1026,7 +1019,7 @@ impl Devices {
 
     /// Its rules as they are shown, with what each comes to where that is
     /// known.
-    pub(crate) fn rules(&self) -> Vec<(SyncDeviceRuleSpec, Option<&SyncDeviceRule>)> {
+    pub(crate) fn rules(&self) -> Vec<(SyncRuleSpec, Option<&SyncRule>)> {
         let Some((id, detail)) = self
             .open
             .as_ref()
@@ -1053,17 +1046,17 @@ impl Devices {
     }
 
     /// A device's name as it is shown.
-    pub(crate) fn name(&self, device: &SyncDevice) -> String {
+    pub(crate) fn name(&self, device: &Device) -> String {
         self.sets
-            .get(&device.device_id)
+            .get(&Id::from(device.device_id))
             .and_then(|sets| sets.name.clone())
             .unwrap_or_else(|| device.name.clone())
     }
 
     /// A device's drawing as it is shown.
-    pub(crate) fn icon(&self, device: &SyncDevice) -> SyncDeviceIcon {
+    pub(crate) fn icon(&self, device: &Device) -> DeviceIcon {
         let mut icon = device.icon.clone();
-        let sets = self.sets.get(&device.device_id);
+        let sets = self.sets.get(&Id::from(device.device_id));
         if let Some(key) = sets.and_then(|sets| sets.icon.clone()) {
             icon.key = key;
         }
@@ -1140,20 +1133,20 @@ impl Devices {
     }
 
     /// Something of a device changed.
-    pub(crate) fn heard(&mut self, event: &SyncDevicesEvent, cx: &mut Context<Self>) {
-        let before = self.percent(event.device_id);
+    pub(crate) fn heard(&mut self, event: &DevicesEvent, cx: &mut Context<Self>) {
+        let before = self.percent(event.device_id.into());
         match event
             .run
             .as_ref()
-            .filter(|run| run.state != SyncDeviceRunState::Ended)
+            .filter(|run| run.state != SyncRunState::Ended)
         {
             Some(run) => {
                 let progress = words::run_progress(run);
-                self.progress.insert(event.device_id, progress);
+                self.progress.insert(event.device_id.into(), progress);
             }
-            None => drop(self.progress.remove(&event.device_id)),
+            None => drop(self.progress.remove(&Id::from(event.device_id))),
         }
-        let progress_changed = self.percent(event.device_id) != before;
+        let progress_changed = self.percent(event.device_id.into()) != before;
         let listed = self
             .list
             .iter()
@@ -1165,7 +1158,11 @@ impl Devices {
             self.read_list(cx);
         }
         let watched = self.watched;
-        let Some(open) = self.open.as_mut().filter(|open| open.id == event.device_id) else {
+        let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|open| open.id == event.device_id.into())
+        else {
             if progress_changed {
                 cx.notify();
             }
@@ -1173,10 +1170,10 @@ impl Devices {
         };
         let changed = |what| event.changed.contains(&what);
         let (actions, music, plays, plan) = (
-            changed(SyncDeviceChange::Actions),
-            changed(SyncDeviceChange::Music),
-            changed(SyncDeviceChange::Plays),
-            changed(SyncDeviceChange::Plan),
+            changed(DeviceChange::Actions),
+            changed(DeviceChange::Music),
+            changed(DeviceChange::Plays),
+            changed(DeviceChange::Plan),
         );
         if plan {
             open.formats_epoch = open.formats_epoch.wrapping_add(1);
@@ -1184,7 +1181,7 @@ impl Devices {
         if let Some(run) = &event.run
             && open
                 .skip_retags
-                .is_some_and(|(_, seen)| seen != Some(run.run_id))
+                .is_some_and(|(_, seen)| seen != Some(run.sync_run_id.into()))
         {
             open.skip_retags = None;
         }
@@ -1307,7 +1304,7 @@ impl Devices {
     }
 
     /// The devices there are. The one chosen stays, or else the first is.
-    fn listed(&mut self, mut list: Vec<SyncDevice>, cx: &mut Context<Self>) {
+    fn listed(&mut self, mut list: Vec<Device>, cx: &mut Context<Self>) {
         self.list_here = true;
         self.list_problem = None;
         // The one read by itself may be newer than the list has it.
@@ -1328,24 +1325,24 @@ impl Devices {
         // What was being changed of one that is gone goes with it, and how
         // far a run had come with the run.
         self.sets
-            .retain(|id, _| list.iter().any(|device| device.device_id == *id));
+            .retain(|id, _| list.iter().any(|device| device.device_id == (*id).into()));
         self.progress.retain(|id, _| {
             list.iter().any(|device| {
-                device.device_id == *id && device.activity == SyncDeviceActivity::Syncing
+                device.device_id == (*id).into() && device.activity == DeviceActivity::Syncing
             })
         });
         self.written
-            .retain(|id, _| list.iter().any(|device| device.device_id == *id));
+            .retain(|id, _| list.iter().any(|device| device.device_id == (*id).into()));
         for device in &list {
             note_written(&mut self.written, device);
         }
         let chosen = self.open_id();
-        let kept = chosen.filter(|id| list.iter().any(|device| device.device_id == *id));
+        let kept = chosen.filter(|id| list.iter().any(|device| device.device_id == (*id).into()));
         let first = in_order(&list).first().map(|device| device.device_id);
         self.list = Some(list);
         if kept.is_none() {
             match first {
-                Some(id) => self.choose(id, cx),
+                Some(id) => self.choose(id.into(), cx),
                 None => self.open = None,
             }
         }
@@ -1381,7 +1378,9 @@ impl Devices {
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
             let detail = client
-                .call::<DevicesGet>(&SyncDeviceParams { device_id: id })
+                .call::<DevicesGet>(&DeviceParams {
+                    device_id: id.into(),
+                })
                 .await?;
             let left = left_by(&client, &detail, before).await;
             Ok::<_, Error>((detail, left))
@@ -1414,7 +1413,7 @@ impl Devices {
     fn have(
         &mut self,
         id: Id,
-        detail: SyncDeviceDetail,
+        detail: DeviceDetail,
         left: Option<Left>,
         settled: Option<u64>,
         cx: &mut Context<Self>,
@@ -1429,7 +1428,7 @@ impl Devices {
             .list
             .iter_mut()
             .flatten()
-            .find(|device| device.device_id == id)
+            .find(|device| device.device_id == id.into())
             && (!self.list_here || detail.device.device_revision >= listed.device_revision)
         {
             *listed = detail.device.clone();
@@ -1453,7 +1452,8 @@ impl Devices {
         open.problem = None;
         open.left = left;
         let revision = detail.plan.as_ref().map(|plan| plan.plan_revision);
-        let skip_key = revision.map(|plan| (plan, detail.run.as_ref().map(|run| run.run_id)));
+        let skip_key =
+            revision.map(|plan| (plan, detail.run.as_ref().map(|run| run.sync_run_id.into())));
         if open.gone.is_some() && open.gone != revision {
             open.gone = None;
         }
@@ -1545,7 +1545,7 @@ impl Devices {
         self.drop_formats_menu();
     }
 
-    pub(crate) fn group(&mut self, by: SyncDeviceGroupBy, cx: &mut Context<Self>) {
+    pub(crate) fn group(&mut self, by: DeviceGroupBy, cx: &mut Context<Self>) {
         self.relist(cx, |open| open.rows.by = by);
     }
 
@@ -1618,7 +1618,7 @@ impl Devices {
                 expanded,
                 move |parent_id, offset, limit| {
                     let client = Arc::clone(&client);
-                    let params = SyncDeviceActionsParams {
+                    let params = SyncActionsParams {
                         parent_id,
                         offset,
                         limit,
@@ -1630,8 +1630,8 @@ impl Devices {
                     }
                 },
                 |row| match row {
-                    SyncDeviceRow::Track(track) => Some(*track),
-                    SyncDeviceRow::Group(_) => None,
+                    DeviceRow::Track(track) => Some(*track),
+                    DeviceRow::Group(_) => None,
                 },
             )
             .await?
@@ -1660,8 +1660,8 @@ impl Devices {
         match answer {
             Ok(Ok(rows)) => {
                 open.rows.finish(rows, |row| match row {
-                    SyncDeviceRow::Group(group) => Some(group.group_id.as_str()),
-                    SyncDeviceRow::Track(_) => None,
+                    DeviceRow::Group(group) => Some(group.group_id.as_str()),
+                    DeviceRow::Track(_) => None,
                 });
                 // The plan moved, or the run settled, while they were read.
                 if open.whose().is_some_and(|now| now != whose) {
@@ -1729,8 +1729,8 @@ impl Devices {
                 expanded,
                 move |parent_id, offset, limit| {
                     let client = Arc::clone(&client);
-                    let params = SyncDeviceMusicParams {
-                        device_id: id,
+                    let params = DeviceMusicParams {
+                        device_id: id.into(),
                         group_by: Some(by),
                         parent_id,
                         offset,
@@ -1742,8 +1742,8 @@ impl Devices {
                     }
                 },
                 |row| match row {
-                    SyncDeviceMusicRow::Track(track) => Some(*track),
-                    SyncDeviceMusicRow::Group(_) => None,
+                    DeviceMusicRow::Track(track) => Some(*track),
+                    DeviceMusicRow::Group(_) => None,
                 },
             )
             .await
@@ -1759,8 +1759,8 @@ impl Devices {
                 match flat(answer) {
                     Ok(Some(music)) => {
                         open.music.finish(music, |row| match row {
-                            SyncDeviceMusicRow::Group(group) => Some(group.group_id.as_str()),
-                            SyncDeviceMusicRow::Track(_) => None,
+                            DeviceMusicRow::Group(group) => Some(group.group_id.as_str()),
+                            DeviceMusicRow::Track(_) => None,
                         });
                     }
                     // The device moved between pages or open groups: keep
@@ -1777,7 +1777,7 @@ impl Devices {
     }
 
     /// Groups the music on it otherwise: from the first again.
-    pub(crate) fn group_music(&mut self, by: SyncDeviceGroupBy, cx: &mut Context<Self>) {
+    pub(crate) fn group_music(&mut self, by: DeviceGroupBy, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
         };
@@ -1870,7 +1870,7 @@ impl Devices {
         &mut self,
         cx: &mut Context<Self>,
         pages: fn(&mut Open) -> Option<&mut Pages<T>>,
-        call: fn(Arc<Client>, SyncDevicePageParams) -> Fut,
+        call: fn(Arc<Client>, DevicePageParams) -> Fut,
         again: fn(&mut Self, &mut Context<Self>),
     ) where
         T: Send + 'static,
@@ -1892,8 +1892,8 @@ impl Devices {
         let read = net.rt().spawn(async move {
             let page = fetch_pages(want, move |offset, limit| {
                 let client = Arc::clone(&client);
-                let params = SyncDevicePageParams {
-                    device_id: id,
+                let params = DevicePageParams {
+                    device_id: id.into(),
                     offset,
                     limit,
                 };
@@ -2100,9 +2100,9 @@ impl Devices {
             Doing::Starting,
             None,
             cx,
-            |idempotency_key| SyncDeviceSyncParams {
-                idempotency_key,
-                device_id: id,
+            |idempotency_key| DeviceSyncParams {
+                command_id: idempotency_key.into(),
+                device_id: id.into(),
                 plan_revision: revision,
                 begin_again,
                 accept_cut,
@@ -2165,7 +2165,7 @@ impl Devices {
             None,
             cx,
             |idempotency_key| JobCancelParams {
-                idempotency_key,
+                command_id: idempotency_key.into(),
                 job_id: job,
             },
             move |devices, answer, cx| {
@@ -2178,10 +2178,10 @@ impl Devices {
 
     /// Whether a run was seen to write something to a device since it was
     /// connected, as long as it is.
-    pub(crate) fn wrote(&self, device: &SyncDevice) -> bool {
+    pub(crate) fn wrote(&self, device: &Device) -> bool {
         device.connection.attached
             && device.connection.since_ms.is_some()
-            && self.written.get(&device.device_id).copied() == device.connection.since_ms
+            && self.written.get(&Id::from(device.device_id)).copied() == device.connection.since_ms
     }
 
     pub(crate) fn eject(&mut self, cx: &mut Context<Self>) {
@@ -2206,9 +2206,9 @@ impl Devices {
             Doing::Ejecting,
             Some(DEVICE_IO_TIMEOUT),
             cx,
-            |idempotency_key| SyncDeviceCommandParams {
-                idempotency_key,
-                device_id: id,
+            |idempotency_key| DeviceCommandParams {
+                command_id: idempotency_key.into(),
+                device_id: id.into(),
             },
             move |devices, answer, cx| match answer {
                 Ok(_) => {
@@ -2240,9 +2240,9 @@ impl Devices {
             Doing::Forgetting,
             Some(DEVICE_IO_TIMEOUT),
             cx,
-            |idempotency_key| SyncDeviceCommandParams {
-                idempotency_key,
-                device_id: id,
+            |idempotency_key| DeviceCommandParams {
+                command_id: idempotency_key.into(),
+                device_id: id.into(),
             },
             move |devices, answer, cx| match answer {
                 Ok(_) => {
@@ -2250,7 +2250,7 @@ impl Devices {
                     if let Some(list) = devices.list.take() {
                         let rest = list
                             .into_iter()
-                            .filter(|device| device.device_id != id)
+                            .filter(|device| device.device_id != id.into())
                             .collect();
                         devices.listed(rest, cx);
                     } else if devices.opened(id).is_some() {
@@ -2266,7 +2266,7 @@ impl Devices {
     pub(crate) fn resolve(
         &mut self,
         one: Option<(Id, String)>,
-        choice: SyncDeviceChoice,
+        choice: DeviceChoice,
         cx: &mut Context<Self>,
     ) {
         if self.doing().is_some() || !self.may_change() {
@@ -2283,8 +2283,8 @@ impl Devices {
         let id = open.id;
         let (choices, all) = match one {
             Some((action_id, signature)) => (
-                vec![SyncDeviceResolution {
-                    action_id,
+                vec![DeviceResolution {
+                    sync_action_id: action_id.into(),
                     signature,
                     choice,
                 }],
@@ -2297,9 +2297,9 @@ impl Devices {
             Doing::Resolving,
             None,
             cx,
-            move |idempotency_key| ResolveSyncDeviceParams {
-                idempotency_key,
-                device_id: id,
+            move |idempotency_key| ResolveDeviceParams {
+                command_id: idempotency_key.into(),
+                device_id: id.into(),
                 plan_revision,
                 choices,
                 all,
@@ -2331,8 +2331,8 @@ impl Devices {
     pub(crate) fn set(
         &mut self,
         cx: &mut Context<Self>,
-        shown: impl FnOnce(&mut SyncDeviceSettings),
-        change: impl FnOnce(&mut SetSyncDeviceParams),
+        shown: impl FnOnce(&mut DeviceSettings),
+        change: impl FnOnce(&mut SetDeviceParams),
     ) {
         let (Some(id), Some(mut settings)) = (self.changeable(), self.settings().cloned()) else {
             return;
@@ -2348,8 +2348,8 @@ impl Devices {
         &mut self,
         id: Id,
         cx: &mut Context<Self>,
-        shown: impl FnOnce(&mut SyncDeviceSettings),
-        change: impl FnOnce(&mut SetSyncDeviceParams),
+        shown: impl FnOnce(&mut DeviceSettings),
+        change: impl FnOnce(&mut SetDeviceParams),
     ) {
         if self.open_id() == Some(id) {
             self.set(cx, shown, change);
@@ -2382,13 +2382,12 @@ impl Devices {
     pub(crate) fn set_rules(
         &mut self,
         cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Vec<SyncDeviceRuleSpec>),
+        change: impl FnOnce(&mut Vec<SyncRuleSpec>),
     ) {
         let Some(id) = self.changeable().filter(|_| self.detail().is_some()) else {
             return;
         };
-        let before: Vec<SyncDeviceRuleSpec> =
-            self.rules().into_iter().map(|(spec, _)| spec).collect();
+        let before: Vec<SyncRuleSpec> = self.rules().into_iter().map(|(spec, _)| spec).collect();
         let mut rules = before.clone();
         change(&mut rules);
         if rules == before {
@@ -2446,12 +2445,7 @@ impl Devices {
         }
     }
 
-    fn queue(
-        &mut self,
-        id: Id,
-        change: impl FnOnce(&mut SetSyncDeviceParams),
-        cx: &mut Context<Self>,
-    ) {
+    fn queue(&mut self, id: Id, change: impl FnOnce(&mut SetDeviceParams), cx: &mut Context<Self>) {
         let mut params = changes(id);
         change(&mut params);
         if let Some(open) = self.opened(id) {
@@ -2478,7 +2472,7 @@ impl Devices {
             None,
             cx,
             |key| {
-                params.idempotency_key = key;
+                params.command_id = key.into();
                 params
             },
             move |devices, answer, cx| {
@@ -2506,7 +2500,7 @@ impl Devices {
     pub(crate) fn add_folder(
         &mut self,
         path: String,
-        purpose: Option<SyncDevicePurpose>,
+        purpose: Option<DevicePurpose>,
         cx: &mut Context<Self>,
     ) {
         if !self.may_add() || self.adding {
@@ -2517,8 +2511,8 @@ impl Devices {
         self.send::<DevicesAddFolder>(
             None,
             cx,
-            |idempotency_key| AddSyncFolderParams {
-                idempotency_key,
+            |idempotency_key| AddDeviceFolderParams {
+                command_id: idempotency_key.into(),
                 path,
                 name,
                 purpose,
@@ -2531,17 +2525,17 @@ impl Devices {
                         let id = device.device_id;
                         // A new one is drawn as what it is for.
                         let icon = purpose.and_then(super::drawings::of_purpose).filter(|_| {
-                            device.setup == SyncDeviceSetup::New && device.icon.key.is_none()
+                            device.setup == DeviceSetup::New && device.icon.key.is_none()
                         });
                         let mut list = devices.list.take().unwrap_or_default();
                         list.retain(|one| one.device_id != id);
                         list.push(device);
                         devices.list = Some(list);
-                        devices.choose(id, cx);
+                        devices.choose(id.into(), cx);
                         if icon.is_some() {
                             devices.set_icon(icon, cx);
                         }
-                        devices.read_after(id, cx);
+                        devices.read_after(id.into(), cx);
                     }
                     Err(error) => devices.say_failed(&error, cx),
                 }
@@ -2615,7 +2609,9 @@ impl Devices {
         let read = net.rt().spawn(async move {
             client
                 .call_with_timeout::<DevicesFormats>(
-                    &SyncDeviceParams { device_id: id },
+                    &DeviceParams {
+                        device_id: id.into(),
+                    },
                     Some(DEVICE_IO_TIMEOUT),
                 )
                 .await
@@ -2682,7 +2678,7 @@ impl Devices {
     pub(crate) fn with_formats(
         &mut self,
         cx: &mut Context<Self>,
-        then: impl FnOnce(Vec<SyncDeviceFormatOffer>, &mut gpui::AsyncApp) + 'static,
+        then: impl FnOnce(Vec<DeviceFormatOffer>, &mut gpui::AsyncApp) + 'static,
     ) {
         let Some(id) = self.open_id() else {
             return;
@@ -2721,18 +2717,18 @@ impl Devices {
             return;
         };
         let id = open.id;
-        let unnamed: Vec<SyncDeviceRuleSpec> = rules
+        let unnamed: Vec<SyncRuleSpec> = rules
             .into_iter()
             .map(|(spec, _)| spec)
             .filter(|spec| {
                 names_things(spec)
-                    && !open.names.contains_key(&spec.rule_id)
-                    && !open.naming.contains_key(&spec.rule_id)
+                    && !open.names.contains_key(&Id::from(spec.sync_rule_id))
+                    && !open.naming.contains_key(&Id::from(spec.sync_rule_id))
             })
             .collect();
         for spec in unnamed {
             let client = Arc::clone(&net.client);
-            let rule_id = spec.rule_id;
+            let rule_id = spec.sync_rule_id;
             let read = net.rt().spawn(async move { name_of(&client, spec).await });
             let task = cx.spawn(async move |this, cx| {
                 let answer = read.await;
@@ -2742,19 +2738,19 @@ impl Devices {
                     };
                     match answer {
                         Ok(Ok(Some(name))) => {
-                            open.names.insert(rule_id, name);
+                            open.names.insert(rule_id.into(), name);
                             cx.notify();
                         }
                         // It has none, and is not asked for again.
                         Ok(Ok(None)) => {}
                         // It is, with the device.
-                        _ => drop(open.naming.remove(&rule_id)),
+                        _ => drop(open.naming.remove(&Id::from(rule_id))),
                     }
                 })
                 .ok();
             });
             if let Some(open) = self.opened(id) {
-                open.naming.insert(rule_id, task);
+                open.naming.insert(rule_id.into(), task);
             }
         }
     }
@@ -2768,10 +2764,10 @@ impl Devices {
 }
 
 /// A change of a device's settings that changes nothing yet.
-fn changes(device_id: Id) -> SetSyncDeviceParams {
-    SetSyncDeviceParams {
-        idempotency_key: device_id,
-        device_id,
+fn changes(device_id: Id) -> SetDeviceParams {
+    SetDeviceParams {
+        command_id: device_id.into(),
+        device_id: device_id.into(),
         name: None,
         icon_key: Patch::Omit,
         ignored: None,
@@ -2817,8 +2813,8 @@ fn action_params(
     whose: Whose,
     shown: Shown,
     exclude_done: bool,
-    group_by: SyncDeviceGroupBy,
-) -> SyncDeviceActionsParams {
+    group_by: DeviceGroupBy,
+) -> SyncActionsParams {
     let (plan_revision, run_id) = match whose {
         Whose::Plan(revision) => (Some(revision), None),
         Whose::Run(run) => (None, Some(run)),
@@ -2828,14 +2824,14 @@ fn action_params(
         Shown::Kind(kind) => (Some(kind), None),
         Shown::State(state) => (None, Some(state)),
     };
-    SyncDeviceActionsParams {
-        device_id,
+    SyncActionsParams {
+        device_id: device_id.into(),
         plan_revision,
-        run_id,
+        sync_run_id: run_id.map(Into::into),
         kind,
         state,
         exclude_done,
-        rule_id: None,
+        sync_rule_id: None,
         group_by: Some(group_by),
         parent_id: None,
         offset: 0,
@@ -2915,30 +2911,30 @@ where
 
 /// How many actions the last run left failed or in doubt, where it did not
 /// do everything. One counted before is not counted again.
-async fn left_by(client: &Client, detail: &SyncDeviceDetail, before: Option<Left>) -> Option<Left> {
+async fn left_by(client: &Client, detail: &DeviceDetail, before: Option<Left>) -> Option<Left> {
     let run = detail
         .run
         .as_ref()
-        .filter(|run| run.state == SyncDeviceRunState::Ended)?;
+        .filter(|run| run.state == SyncRunState::Ended)?;
     if matches!(
         run.outcome,
-        None | Some(SyncDeviceOutcome::Complete | SyncDeviceOutcome::NotStarted)
+        None | Some(DeviceOutcome::Complete | DeviceOutcome::NotStarted)
     ) {
         return None;
     }
-    let before = before.filter(|before| before.run == run.run_id);
+    let before = before.filter(|before| before.run == run.sync_run_id.into());
     if before.is_some_and(|before| before.counted) {
         return before;
     }
     let count = async |state| {
-        let params = SyncDeviceActionsParams {
+        let params = SyncActionsParams {
             limit: 1,
             ..action_params(
-                detail.device.device_id,
-                Whose::Run(run.run_id),
+                detail.device.device_id.into(),
+                Whose::Run(run.sync_run_id.into()),
                 Shown::State(state),
                 false,
-                SyncDeviceGroupBy::Track,
+                DeviceGroupBy::Track,
             )
         };
         match client.call::<DevicesActions>(&params).await {
@@ -2948,10 +2944,10 @@ async fn left_by(client: &Client, detail: &SyncDeviceDetail, before: Option<Left
             Err(_) => None,
         }
     };
-    let failed = count(SyncDeviceActionState::Failed).await;
-    let in_doubt = count(SyncDeviceActionState::InDoubt).await;
+    let failed = count(SyncActionState::Failed).await;
+    let in_doubt = count(SyncActionState::InDoubt).await;
     Some(Left {
-        run: run.run_id,
+        run: run.sync_run_id.into(),
         failed: failed.unwrap_or_else(|| before.map_or(0, |before| before.failed)),
         in_doubt: in_doubt.unwrap_or_else(|| before.map_or(0, |before| before.in_doubt)),
         counted: failed.is_some() && in_doubt.is_some(),
@@ -2959,7 +2955,7 @@ async fn left_by(client: &Client, detail: &SyncDeviceDetail, before: Option<Left
 }
 
 /// Whether a rule is of things named one by one.
-fn names_things(spec: &SyncDeviceRuleSpec) -> bool {
+fn names_things(spec: &SyncRuleSpec) -> bool {
     spec.query.filter.as_ref().is_some_and(|filter| {
         matches!(
             filter.predicate,
@@ -2973,7 +2969,7 @@ fn names_things(spec: &SyncDeviceRuleSpec) -> bool {
 }
 
 /// What the first thing a rule names is called.
-async fn name_of(client: &Client, spec: SyncDeviceRuleSpec) -> Result<Option<String>, Error> {
+async fn name_of(client: &Client, spec: SyncRuleSpec) -> Result<Option<String>, Error> {
     let artist = spec.query.filter.as_ref().is_some_and(|filter| {
         matches!(
             filter.predicate,

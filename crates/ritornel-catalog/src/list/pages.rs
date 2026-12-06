@@ -96,7 +96,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
     // The group, and the release shown.
     let (group_key, release_key) = match album {
         AlbumRef::ReleaseGroup { id } => {
-            let Some(key) = super::canonical_id(connection, "release_group", id)? else {
+            let Some(key) = super::canonical_id(connection, "release_group", id.into())? else {
                 return Ok(None);
             };
             let Some(group) = group(connection, key)? else {
@@ -151,7 +151,9 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         |row| Ok(Id::from_bytes(row.get(0)?)),
     )?;
     if let AlbumRef::Release { .. } = album {
-        tile.album = AlbumRef::Release { id: release_id };
+        tile.album = AlbumRef::Release {
+            id: release_id.into(),
+        };
     }
 
     // Its tracks, in disc and track order; a track with no number after
@@ -212,7 +214,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         .into_iter()
         .filter(|(key, ..)| *key != release_key)
         .map(|(key, id, title, year)| AlbumVersion {
-            release_id: id,
+            release_id: id.into(),
             title,
             year,
             track_count: counts.get(&key).map_or(0, |(count, _)| *count),
@@ -225,13 +227,13 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
     let marks = discography::marks(group.marks.as_deref());
     Ok(Some(AlbumPage {
         tile,
-        release_id,
-        release_group_id: group.public_id,
+        release_id: release_id.into(),
+        release_group_id: group.public_id.into(),
         record_type,
         shelf: discography::shelf(record_type, &marks, true),
         tracks,
         versions,
-        art_color: None,
+        dominant_color: None,
         library_revision: revision(connection)?,
     }))
 }

@@ -35,9 +35,9 @@ use gpui::{
     Subscription, Task, Window, canvas, deferred, div, px, relative,
 };
 use ritornel_contract::{
-    Id, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState, SyncDeviceActivity,
-    SyncDeviceAttentionCode, SyncDeviceDetail, SyncDeviceKind, SyncDeviceOnConnect,
-    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceSetup, SyncDeviceUnit,
+    Device, DeviceActivity, DeviceAttentionCode, DeviceDetail, DeviceKind, DeviceOnConnect,
+    DeviceProblemReason, DevicePurpose, DeviceRole, DeviceSetup, DeviceUnit, Id, SyncActionKind,
+    SyncActionState,
 };
 use ritornel_ui::{InteractiveExt as _, step_focus};
 
@@ -92,7 +92,7 @@ enum Typing {
     Reserve,
     Limit,
     /// What to add to the music, and as what.
-    Find(SyncDeviceRole),
+    Find(DeviceRole),
 }
 
 pub(crate) struct DevicesPage {
@@ -357,7 +357,7 @@ impl DevicesPage {
     /// Asks for a folder with the system's chooser, and adds it.
     fn choose_folder(
         &self,
-        purpose: Option<SyncDevicePurpose>,
+        purpose: Option<DevicePurpose>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -434,7 +434,7 @@ impl DevicesPage {
                     }),
                 })
             };
-        let ignored = detail.device.setup == SyncDeviceSetup::Ignored;
+        let ignored = detail.device.setup == DeviceSetup::Ignored;
         let settings = devices.settings();
         // What a player does as it is plugged in. A folder that is always
         // here has no such moment.
@@ -443,16 +443,16 @@ impl DevicesPage {
             items: setting_entries(
                 &self.devices,
                 &[
-                    SyncDeviceOnConnect::Nothing,
-                    SyncDeviceOnConnect::Ask,
-                    SyncDeviceOnConnect::Sync,
+                    DeviceOnConnect::Nothing,
+                    DeviceOnConnect::Ask,
+                    DeviceOnConnect::Sync,
                 ],
                 Some(now),
                 change,
                 |one| words::on_connect(one).to_owned(),
                 move |d, v, cx| {
                     d.set_on(
-                        id,
+                        id.into(),
                         cx,
                         |s| s.on_connect = Some(v),
                         |p| p.on_connect = Some(v),
@@ -471,7 +471,12 @@ impl DevicesPage {
                 change,
                 |one| words::log_clock(one).to_owned(),
                 move |d, v, cx| {
-                    d.set_on(id, cx, |s| s.log_clock = Some(v), |p| p.log_clock = Some(v));
+                    d.set_on(
+                        id.into(),
+                        cx,
+                        |s| s.log_clock = Some(v),
+                        |p| p.log_clock = Some(v),
+                    );
                 },
             ),
         });
@@ -492,7 +497,7 @@ impl DevicesPage {
                     page.devices.update(cx, |devices, cx| {
                         let ignored = devices
                             .detail()
-                            .is_some_and(|detail| detail.device.setup == SyncDeviceSetup::Ignored);
+                            .is_some_and(|detail| detail.device.setup == DeviceSetup::Ignored);
                         devices.ignore(!ignored, cx);
                     });
                 },
@@ -525,18 +530,18 @@ impl DevicesPage {
 
     // ------------------------------------------------------------ the column
 
-    fn column(&self, list: &[SyncDevice], clock: &Clock, cx: &Context<Self>) -> Div {
+    fn column(&self, list: &[Device], clock: &Clock, cx: &Context<Self>) -> Div {
         let chosen = self.devices.read(cx).open_id();
         let ordered = model::in_order(list);
-        let group = |device: &SyncDevice| match (device.setup, device.kind) {
-            (SyncDeviceSetup::Ignored, _) => "Ignored",
-            (_, SyncDeviceKind::Player) => "Players",
-            (_, SyncDeviceKind::Folder) => "Folders",
+        let group = |device: &Device| match (device.setup, device.kind) {
+            (DeviceSetup::Ignored, _) => "Ignored",
+            (_, DeviceKind::Portable) => "Players",
+            (_, DeviceKind::Folder) => "Folders",
         };
         let mixed = ordered
             .first()
             .is_some_and(|first| ordered.iter().any(|one| group(one) != group(first)));
-        let ids: Rc<[Id]> = ordered.iter().map(|d| d.device_id).collect();
+        let ids: Rc<[Id]> = ordered.iter().map(|d| d.device_id.into()).collect();
         let mut column = div().flex().flex_col().gap(px(3.));
         let mut last = None;
         for (at, device) in ordered.into_iter().enumerate() {
@@ -554,7 +559,7 @@ impl DevicesPage {
                 );
             }
             last = Some(of);
-            let here = chosen == Some(device.device_id);
+            let here = chosen == Some(device.device_id.into());
             column = column.child(self.tab(device, here, at, Rc::clone(&ids), clock, cx));
         }
         let may_add = self.devices.read(cx).may_add();
@@ -573,7 +578,7 @@ impl DevicesPage {
     /// wraps rather than being cut. One that is away is drawn quietly.
     fn tab(
         &self,
-        device: &SyncDevice,
+        device: &Device,
         chosen: bool,
         at: usize,
         ids: Rc<[Id]>,
@@ -587,16 +592,16 @@ impl DevicesPage {
             (
                 devices.name(device),
                 devices.icon(device),
-                devices.percent(id),
+                devices.percent(id.into()),
             )
         };
-        let words = if device.activity == SyncDeviceActivity::Syncing {
+        let words = if device.activity == DeviceActivity::Syncing {
             words::syncing(percent)
         } else {
             state.column().to_owned()
         };
         let gone = away(device, &state);
-        let quiet = gone || device.setup == SyncDeviceSetup::Ignored;
+        let quiet = gone || device.setup == DeviceSetup::Ignored;
         let selector = format!("device-{name}");
         div()
             .id(SharedString::from(format!("device-{id}")))
@@ -629,7 +634,7 @@ impl DevicesPage {
                     cx.stop_propagation();
                 }
             }))
-            .on_click(cx.listener(move |page, _, _, cx| page.open(id, cx)))
+            .on_click(cx.listener(move |page, _, _, cx| page.open(id.into(), cx)))
             .child(
                 div()
                     .flex_none()
@@ -675,7 +680,7 @@ impl DevicesPage {
     fn header(
         &mut self,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         tiles: Vec<tiles::Tile>,
         clock: &Clock,
         cx: &Context<Self>,
@@ -689,7 +694,7 @@ impl DevicesPage {
         let eject = model::may_eject(detail, doing);
         let last = words::last_run(detail, clock);
         let gone = away(device, &state);
-        let quiet = gone || device.setup == SyncDeviceSetup::Ignored;
+        let quiet = gone || device.setup == DeviceSetup::Ignored;
         let name = self.field_for(Typing::Name, 260., cx).map_or_else(
             || {
                 div()
@@ -1047,7 +1052,7 @@ impl DevicesPage {
     /// told by how it looks, and the line under them names the one the
     /// pointer is on, or else the one the keys are on, or else the one it
     /// has.
-    fn icons(&self, detail: &SyncDeviceDetail, cx: &Context<Self>) -> Div {
+    fn icons(&self, detail: &DeviceDetail, cx: &Context<Self>) -> Div {
         let now = {
             let devices = self.devices.read(cx);
             drawings::key(&devices.icon(&detail.device), detail.device.kind)
@@ -1194,7 +1199,7 @@ impl DevicesPage {
     fn asked(
         &self,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> Vec<Div> {
@@ -1205,8 +1210,8 @@ impl DevicesPage {
         let problem = detail.device.connection.problem;
         if let Some(problem) = &problem {
             let (what, then) = words::problem(problem.reason, detail.device.kind);
-            let find = (problem.reason == SyncDeviceProblemReason::RootUnbound
-                && detail.device.kind == SyncDeviceKind::Folder
+            let find = (problem.reason == DeviceProblemReason::RootUnbound
+                && detail.device.kind == DeviceKind::Folder
                 && may_add)
                 .then(|| self.choose_again("find-folder", cx));
             asked.push(Asked {
@@ -1219,12 +1224,12 @@ impl DevicesPage {
         }
         for one in &detail.device.attention.reasons {
             // Said above, as a problem of the connection.
-            if one.reason == SyncDeviceAttentionCode::RootUnbound && problem.is_some() {
+            if one.reason == DeviceAttentionCode::RootUnbound && problem.is_some() {
                 continue;
             }
             let (what, then) = words::attention(one.reason);
             let then = match one.since_ms {
-                Some(since) if one.reason != SyncDeviceAttentionCode::Connect => {
+                Some(since) if one.reason != DeviceAttentionCode::Connect => {
                     format!(
                         "{then} Since {}.",
                         crate::settings::words::when(since, clock)
@@ -1235,7 +1240,7 @@ impl DevicesPage {
             let name = format!("attention-{}", words::attention_id(one.reason));
             let status = words::attention_status(one.level);
             let (what, then, actions) = match self.cut(detail, doing, cx) {
-                Some(cut) if one.reason == SyncDeviceAttentionCode::DoesNotFit => cut,
+                Some(cut) if one.reason == DeviceAttentionCode::DoesNotFit => cut,
                 _ => (
                     what.to_owned(),
                     then,
@@ -1361,7 +1366,7 @@ impl DevicesPage {
     /// of it side by side.
     fn cut(
         &self,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         doing: Option<Doing>,
         cx: &Context<Self>,
     ) -> Option<(String, String, Vec<Button>)> {
@@ -1373,7 +1378,7 @@ impl DevicesPage {
         };
         let then = format!(
             "Filled in order, {} would be left out, {} of music. Sync what fits, or choose less or a smaller format.",
-            words::amount(&plan.cut, SyncDeviceUnit::Albums),
+            words::amount(&plan.cut, DeviceUnit::Albums),
             words::size(plan.cut.bytes),
         );
         let may_change = self.devices.read(cx).may_change();
@@ -1400,11 +1405,11 @@ impl DevicesPage {
     /// The button that does what a reason asks, where one can.
     fn way_out(
         &self,
-        reason: SyncDeviceAttentionCode,
+        reason: DeviceAttentionCode,
         open: &Open,
         cx: &Context<Self>,
     ) -> Option<Button> {
-        use SyncDeviceAttentionCode as Code;
+        use DeviceAttentionCode as Code;
         // Several reasons may have one at once.
         let id = SharedString::from(format!("way-out-{}", words::attention_id(reason)));
         let btn = |label: &'static str| Button::new(id.clone(), label, Role::Secondary).compact();
@@ -1422,11 +1427,11 @@ impl DevicesPage {
             })
         };
         match reason {
-            Code::Conflict => list("Review", Shown::Kind(SyncDeviceActionKind::Conflict)),
-            Code::PathsBlocked => list("Show blocked", Shown::Kind(SyncDeviceActionKind::Blocked)),
+            Code::Conflict => list("Review", Shown::Kind(SyncActionKind::Conflict)),
+            Code::PathsBlocked => list("Show blocked", Shown::Kind(SyncActionKind::Blocked)),
             Code::SyncFailedInPart | Code::SyncFailed | Code::SyncCutOff => {
                 open.left.filter(|left| left.failed > 0)?;
-                list("Show failed", Shown::State(SyncDeviceActionState::Failed))
+                list("Show failed", Shown::State(SyncActionState::Failed))
             }
             Code::ManyChanges | Code::AskToSync => show("Show changes", View::Changes),
             Code::BadRule => show("Show rules", View::Rules),
@@ -1449,7 +1454,7 @@ impl DevicesPage {
     /// (`script.rs`).
     #[cfg(feature = "dev-tools")]
     pub(crate) fn scripted(&mut self, words: &[&str], cx: &mut Context<Self>) {
-        use ritornel_contract::SyncDeviceGroupBy as By;
+        use ritornel_contract::DeviceGroupBy as By;
         match words {
             ["choose", name @ ..] => {
                 let name = name.join(" ");
@@ -1461,7 +1466,7 @@ impl DevicesPage {
                     .find(|device| devices.name(device) == name)
                     .map(|device| device.device_id);
                 if let Some(id) = found {
-                    self.open(id, cx);
+                    self.open(id.into(), cx);
                 }
             }
             ["show", part] => {
@@ -1656,7 +1661,7 @@ fn lit_edge() -> gpui::Rgba {
 
 /// Whether a device is away, and drawn quietly: not one that was ejected a
 /// moment ago, which is still in the person's hand.
-fn away(device: &SyncDevice, state: &words::State) -> bool {
+fn away(device: &Device, state: &words::State) -> bool {
     !device.connection.attached && !state.ejected
 }
 
@@ -1774,11 +1779,11 @@ fn facts(rows: &[(&'static str, String)]) -> Div {
 }
 
 /// What a folder may be for, as its menu has them.
-const PURPOSES: [(SyncDevicePurpose, &str); 4] = [
-    (SyncDevicePurpose::CarStereo, "For a Car Stereo…"),
-    (SyncDevicePurpose::Phone, "For a Phone…"),
-    (SyncDevicePurpose::OtherPlayer, "For Another Player…"),
-    (SyncDevicePurpose::PlainCopy, "As a Plain Copy…"),
+const PURPOSES: [(DevicePurpose, &str); 4] = [
+    (DevicePurpose::CarStereo, "For a Car Stereo…"),
+    (DevicePurpose::Phone, "For a Phone…"),
+    (DevicePurpose::OtherPlayer, "For Another Player…"),
+    (DevicePurpose::PlainCopy, "As a Plain Copy…"),
 ];
 
 /// A disabled informational row inside a popup menu.

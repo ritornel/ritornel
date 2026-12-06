@@ -1,5 +1,5 @@
 //! Whether the listening record is advancing, for `server.status`, and
-//! `record.dismiss`. Music can go on while the record stops: a disk that is
+//! `health.dismiss`. Music can go on while the record stops: a disk that is
 //! full fails a listen's save, a scrobble can end unanswered, an import can
 //! fail. Each is said here, with since when, until it is put right. A
 //! scrobble that ended unanswered is put right when an import brings it
@@ -10,8 +10,7 @@
 use std::collections::BTreeMap;
 
 use ritornel_contract::{
-    DismissParams, Dismissed, Id, Receipt, ReceiptStatus, RecordProblem, RecordProblemKind,
-    RecordStatus, RpcError,
+    DismissParams, Dismissed, HealthProblem, HealthProblemKind, HealthReport, Id, Receipt, RpcError,
 };
 use ritornel_engine::{
     Dismissal, Failing, dismiss_record, failing_deliveries, failing_jobs, record_dismissal,
@@ -37,14 +36,14 @@ const SERVICE: &str = "lastfm";
 /// What one source says: what is wrong, which is added to the problems,
 /// or why it could not be read, which is added to `unread`.
 fn add(
-    problems: &mut Vec<RecordProblem>,
+    problems: &mut Vec<HealthProblem>,
     unread: &mut Vec<String>,
-    kind: RecordProblemKind,
+    kind: HealthProblemKind,
     found: Result<Option<Failing>, String>,
     dismissable: bool,
 ) {
     match found {
-        Ok(Some(failing)) => problems.push(RecordProblem {
+        Ok(Some(failing)) => problems.push(HealthProblem {
             kind,
             since: failing.since_ms,
             count: failing.count,
@@ -63,9 +62,9 @@ fn add(
 
 /// One problem for all that could not be read: whether the record
 /// advances is not known. None when everything was read.
-fn unreadable(unread: &[String], since: i64) -> Option<RecordProblem> {
-    (!unread.is_empty()).then(|| RecordProblem {
-        kind: RecordProblemKind::Unreadable,
+fn unreadable(unread: &[String], since: i64) -> Option<HealthProblem> {
+    (!unread.is_empty()).then(|| HealthProblem {
+        kind: HealthProblemKind::Unreadable,
         since,
         count: 1,
         detail: Some(unread.join("; ")),
@@ -96,7 +95,7 @@ impl Core {
     }
 
     /// What stops the record now, oldest first.
-    pub(super) fn record_status(&self, stores: &Stores) -> RecordStatus {
+    pub(super) fn record_status(&self, stores: &Stores) -> HealthReport {
         let now_ms = self.clock.now_ms();
         let (mut problems, mut unread) = (Vec::new(), Vec::new());
         let unsaved = {
@@ -110,7 +109,7 @@ impl Core {
         add(
             &mut problems,
             &mut unread,
-            RecordProblemKind::ListenUnsaved,
+            HealthProblemKind::ListenUnsaved,
             Ok(unsaved.map(|(since_ms, detail, count)| Failing {
                 since_ms,
                 count,
@@ -123,7 +122,7 @@ impl Core {
         add(
             &mut problems,
             &mut unread,
-            RecordProblemKind::ListensUndelivered,
+            HealthProblemKind::ListensUndelivered,
             failing_deliveries(server).map_err(text),
             false,
         );
@@ -146,14 +145,14 @@ impl Core {
         add(
             &mut problems,
             &mut unread,
-            RecordProblemKind::ImportFailed,
+            HealthProblemKind::ImportFailed,
             imports,
             false,
         );
         add(
             &mut problems,
             &mut unread,
-            RecordProblemKind::SignInNeeded,
+            HealthProblemKind::SignInNeeded,
             session_refused(server, SERVICE)
                 .map(|since| {
                     since.map(|since_ms| Failing {
@@ -185,21 +184,21 @@ impl Core {
                     add(
                         &mut problems,
                         &mut unread,
-                        RecordProblemKind::ScrobblesUnknown,
+                        HealthProblemKind::ScrobblesUnknown,
                         Ok(lost.unknown),
                         true,
                     );
                     add(
                         &mut problems,
                         &mut unread,
-                        RecordProblemKind::ScrobblesWithdrawn,
+                        HealthProblemKind::ScrobblesWithdrawn,
                         Ok(lost.withdrawn),
                         true,
                     );
                     add(
                         &mut problems,
                         &mut unread,
-                        RecordProblemKind::ScrobblesRefused,
+                        HealthProblemKind::ScrobblesRefused,
                         Ok(lost.refused),
                         true,
                     );
@@ -207,7 +206,7 @@ impl Core {
                 Err(error) => add(
                     &mut problems,
                     &mut unread,
-                    RecordProblemKind::ScrobblesUnknown,
+                    HealthProblemKind::ScrobblesUnknown,
                     Err(error),
                     true,
                 ),
@@ -230,13 +229,13 @@ impl Core {
         let (notes, problems) = problems.into_iter().partition(|problem| {
             matches!(
                 problem.kind,
-                RecordProblemKind::ScrobblesUnknown | RecordProblemKind::ScrobblesWithdrawn
+                HealthProblemKind::ScrobblesUnknown | HealthProblemKind::ScrobblesWithdrawn
             )
         });
-        RecordStatus { problems, notes }
+        HealthReport { problems, notes }
     }
 
-    /// `record.dismiss`: the scrobbles that ended unknown, withdrawn or refused by
+    /// `health.dismiss`: the scrobbles that ended unknown, withdrawn or refused by
     /// the library's revision now are set aside. The same command again
     /// changes nothing, so a retry hides nothing that ended since, and the
     /// receipt is made and not stored.
@@ -261,7 +260,7 @@ impl Core {
                 stores.server(),
                 Dismissal {
                     through_revision: revision,
-                    command: params.idempotency_key,
+                    command: params.command_id.into(),
                 },
             )
             .map_err(crate::Error::Store)
@@ -272,11 +271,7 @@ impl Core {
             );
         }
         Ok(Dismissed {
-            receipt: Receipt {
-                command_id: params.idempotency_key,
-                status: ReceiptStatus::Done,
-                revision: None,
-            },
+            receipt: Receipt::done(params.command_id, None),
             record: self.record_status(stores),
         })
     }
@@ -292,14 +287,14 @@ mod tests {
         add(
             &mut problems,
             &mut unread,
-            RecordProblemKind::ImportFailed,
+            HealthProblemKind::ImportFailed,
             Ok(None),
             false,
         );
         assert!(unreadable(&unread, 5).is_none());
         for kind in [
-            RecordProblemKind::ListensUndelivered,
-            RecordProblemKind::ImportFailed,
+            HealthProblemKind::ListensUndelivered,
+            HealthProblemKind::ImportFailed,
         ] {
             add(
                 &mut problems,
@@ -312,8 +307,8 @@ mod tests {
         assert!(problems.is_empty());
         assert_eq!(
             unreadable(&unread, 5),
-            Some(RecordProblem {
-                kind: RecordProblemKind::Unreadable,
+            Some(HealthProblem {
+                kind: HealthProblemKind::Unreadable,
                 since: 5,
                 count: 1,
                 detail: Some("disk I/O error".to_owned()),

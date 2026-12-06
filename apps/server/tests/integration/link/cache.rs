@@ -52,12 +52,14 @@ pub(super) async fn state(client: &Client) -> PlaybackState {
         .unwrap()
 }
 
-pub(super) async fn play(client: &Client, ids: &[Id]) {
+pub(super) async fn play(client: &Client, ids: &[TrackId]) {
     client
         .call::<PlaybackPlay>(&PlaybackPlayParams {
-            player: None,
-            idempotency_key: key(),
-            source: PlaySource::Tracks { ids: ids.to_vec() },
+            player_id: None,
+            command_id: key().into(),
+            source: PlaySource::Tracks {
+                track_ids: ids.to_vec(),
+            },
             start: None,
             context: None,
             shuffle: None,
@@ -69,8 +71,8 @@ pub(super) async fn play(client: &Client, ids: &[Id]) {
 pub(super) async fn pause(client: &Client) {
     client
         .call::<PlaybackPause>(&PlaybackCommandParams {
-            player: None,
-            idempotency_key: key(),
+            player_id: None,
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -79,8 +81,8 @@ pub(super) async fn pause(client: &Client) {
 pub(super) async fn resume(client: &Client) {
     client
         .call::<PlaybackResume>(&PlaybackCommandParams {
-            player: None,
-            idempotency_key: key(),
+            player_id: None,
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -102,14 +104,14 @@ pub(super) async fn until(
 }
 
 /// Waits until `client`'s player plays `track`, and some of it is heard.
-pub(super) async fn heard(client: &Client, track: Id) {
+pub(super) async fn heard(client: &Client, track: TrackId) {
     until(client, |state| {
         state.status == PlaybackStatus::Playing
             && state.position_ms > 0
             && state
                 .track
                 .as_ref()
-                .is_some_and(|shown| shown.appearance_id == track)
+                .is_some_and(|shown| shown.track_id == track)
     })
     .await;
 }
@@ -177,7 +179,7 @@ async fn a_restarted_satellite_says_what_it_is_paused_on() {
         let again = state(&desk_client).await;
         assert_eq!(again.status, PlaybackStatus::Paused);
         let track = again.track.unwrap();
-        assert_eq!((track.appearance_id, &track.title), (ids[0], &shown.title));
+        assert_eq!((track.track_id, &track.title), (ids[0], &shown.title));
         assert_eq!(again.duration_ms, shown.duration_ms);
 
         // The hub away, and the master let go of.
@@ -255,7 +257,7 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -283,7 +285,7 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             .rows
             .iter()
             .filter_map(|row| match row {
-                Row::Album(album) => album.art_id,
+                Row::Album(album) => album.image_id,
                 _ => None,
             })
             .collect();
@@ -294,7 +296,7 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             .unwrap()
             .token
             .into_inner();
-        let cover = async |art: Id, size: u32| {
+        let cover = async |art: ImageId, size: u32| {
             let path = format!("{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={token}", route::ART);
             let answer = ritornel_client::get_media(desk.endpoint(), &path, None, 1 << 20)
                 .await
@@ -308,7 +310,7 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             }
         }
         // One there is not says so, and leaves the connection open.
-        assert_eq!(cover(Id::from_bytes([1; 16]), 128).await, 404);
+        assert_eq!(cover(Id::from_bytes([1; 16]).into(), 128).await, 404);
         assert_eq!(relay.requests(route::ART), [7]);
         // One kept here is not asked for again.
         assert_eq!(cover(arts[0], 128).await, 200);
@@ -316,8 +318,8 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
 
         // A connection made with a token since replaced is not used again.
         changes::rotate(&desk_client, key()).await.unwrap();
-        assert_eq!(cover(Id::from_bytes([2; 16]), 128).await, 404);
-        assert_eq!(cover(Id::from_bytes([3; 16]), 128).await, 404);
+        assert_eq!(cover(Id::from_bytes([2; 16]).into(), 128).await, 404);
+        assert_eq!(cover(Id::from_bytes([3; 16]).into(), 128).await, 404);
         assert_eq!(relay.requests(route::ART), [7, 2]);
     })
     .await;
@@ -331,7 +333,9 @@ async fn a_damaged_master_of_the_same_length_is_pulled_again() {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
         let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
-        let first = || PlaySource::Tracks { ids: vec![ids[0]] };
+        let first = || PlaySource::Tracks {
+            track_ids: vec![ids[0]],
+        };
         play_to_the_end(&mut desk_client, first()).await;
         let pulled = kept_whole(&scratch, 1).await;
         let (path, whole) = &pulled[0];
@@ -367,7 +371,7 @@ async fn a_damaged_master_of_the_same_length_is_pulled_again() {
         assert_eq!(kept(&scratch), []);
         let window = desk_client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -393,7 +397,7 @@ async fn the_master_playing_outlasts_a_pull_that_trims_the_cache() {
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gpui::{
     App, Context, Div, InteractiveElement, ParentElement, Pixels, Styled, StyledImage, div, img, px,
 };
-use ritornel_contract::{Id, SyncDeviceGroupBy};
+use ritornel_contract::{DeviceGroupBy, Id};
 
 use super::DevicesPage;
 use crate::covers::ImageCache;
@@ -47,9 +47,9 @@ impl Thumbs {
 
     /// What leads a group of rows: an artist's portrait where the rows are
     /// grouped by artist, and otherwise a cover.
-    pub(crate) fn of_group(&mut self, by: SyncDeviceGroupBy, art: Option<Id>) -> Div {
+    pub(crate) fn of_group(&mut self, by: DeviceGroupBy, art: Option<Id>) -> Div {
         match by {
-            SyncDeviceGroupBy::Artist => self.portrait(art),
+            DeviceGroupBy::Artist => self.portrait(art),
             _ => self.cover(art),
         }
     }

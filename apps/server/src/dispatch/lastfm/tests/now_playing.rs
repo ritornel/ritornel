@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use ritornel_contract::{CONTRACT_VERSION, Id, TokenRole};
+use ritornel_contract::{CONTRACT_VERSION, Id, RecordingId, TokenRole, TrackId};
 use ritornel_engine::{JobState, ScanSettings, run_scan};
 use ritornel_lastfm::fake::FakeLastfm;
 use serde_json::{Value, json};
@@ -43,10 +43,16 @@ impl Hub {
             &core,
             &cli,
             "sources.add",
-            json!({"idempotencyKey":key(2)["idempotencyKey"], "name":"Music", "path":folder}),
+            json!({"commandId":key(2)["commandId"], "name":"Music", "path":folder}),
         )
         .unwrap();
-        call(&core, &cli, "scan.start", json!({"idempotencyKey":key(3)["idempotencyKey"],"sourceId":added["source"]["sourceId"]})).unwrap();
+        call(
+            &core,
+            &cli,
+            "library.scan",
+            json!({"commandId":key(3)["commandId"],"sourceId":added["source"]["sourceId"]}),
+        )
+        .unwrap();
         core.with_library(|server, library| {
             let job = server.claim_job(Id::from_bytes([4; 16])).unwrap().unwrap();
             let row = job.id;
@@ -84,7 +90,7 @@ impl Hub {
             .await
             .unwrap();
         let mut finish = key(byte);
-        finish["signIn"] = start["signIn"].clone();
+        finish["serviceAuthId"] = start["serviceAuthId"].clone();
         let done = call_async(&self.core, &self.cli, "lastfm.signInFinish", finish)
             .await
             .unwrap();
@@ -121,13 +127,13 @@ impl Hub {
 
     fn began(&self, peer: &Session, song: usize) {
         let report = json!({
-            "topic": "began", "appearanceId": self.songs[song]["appearanceId"], "durationMs": 43_100
+            "topic": "began", "trackId": self.songs[song]["trackId"], "durationMs": 43_100
         });
         call(&self.core, peer, "link.event", report).unwrap();
     }
 
     fn state(&self, peer: &Session, status: &str, song: Option<usize>) {
-        let track = song.map(|index| json!({"appearanceId": self.songs[index]["appearanceId"]}));
+        let track = song.map(|index| json!({"trackId": self.songs[index]["trackId"]}));
         let report = json!({"topic": "playback", "state": {
             "status": status, "revision": 1, "positionMs": 0, "volume": 1, "muted": false,
             "track": track, "shuffle": false, "repeat": "off", "queueRevision": 1, "queueLength": 1,
@@ -326,8 +332,13 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
     h.sign_in().await;
     h.switch(6, true).await;
     let desk = h.peer(10, false);
-    let id =
-        |i: usize, field: &str| serde_json::from_value::<Id>(h.songs[i][field].clone()).unwrap();
+    let id = |i: usize, field: &str| -> Id {
+        let value = h.songs[i][field].clone();
+        match field {
+            "trackId" => serde_json::from_value::<TrackId>(value).unwrap().into(),
+            _ => serde_json::from_value::<RecordingId>(value).unwrap().into(),
+        }
+    };
     let db = rusqlite::Connection::open(h.dir.path().join("data/library.db")).unwrap();
     // An old queue still names the redirected appearance. The canonical
     // appearance in turn takes its display names from a redirected recording.
@@ -336,10 +347,7 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
          SELECT b.id, 'track', a.id, 1
          FROM track a, track b
          WHERE a.public_id = ?1 AND b.public_id = ?2",
-        (
-            id(0, "appearanceId").as_bytes(),
-            id(1, "appearanceId").as_bytes(),
-        ),
+        (id(0, "trackId").as_bytes(), id(1, "trackId").as_bytes()),
     )
     .unwrap();
     db.execute(
@@ -356,7 +364,7 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
     db.execute(
         "UPDATE track SET display_title=NULL, display_artist_credit_id=NULL
         WHERE public_id=?1",
-        [id(0, "appearanceId").as_bytes()],
+        [id(0, "trackId").as_bytes()],
     )
     .unwrap();
     for snapshot in [Some(0), None] {
@@ -382,7 +390,9 @@ async fn shutdown_of_the_local_player_cancels_only_its_start() {
     let store = CoreScrobbleStore(Arc::clone(&h.core));
     lastfm.began(
         h.core.server_id(),
-        serde_json::from_value(h.songs[1]["appearanceId"].clone()).unwrap(),
+        serde_json::from_value::<TrackId>(h.songs[1]["trackId"].clone())
+            .unwrap()
+            .into(),
         40_000,
     );
     let settled = Instant::now() + Duration::from_secs(2);

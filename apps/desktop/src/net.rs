@@ -255,9 +255,9 @@ impl Net {
             versions: None,
             holds: true,
             hub: Some(ritornel_contract::HubStatus {
-                server_id: id,
+                server_id: id.into(),
                 name: "Studio Mac".to_owned(),
-                library_id: id,
+                library_id: id.into(),
                 epoch: 1,
                 routes: Vec::new(),
                 linked_at_ms: 0,
@@ -433,8 +433,9 @@ impl ArtHttp {
     > {
         sender.ready().await.map_err(|_| NoArt::Failed)?;
         let path = format!(
-            "{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={}",
+            "{}/{}/{size}?{MEDIA_TOKEN_PARAM}={}",
             route::ART,
+            ritornel_contract::ImageId::from(art),
             self.token
         );
         let request = hyper::Request::get(path)
@@ -578,11 +579,11 @@ mod tests {
                             let head = String::from_utf8_lossy(buf.get(..end).unwrap_or_default())
                                 .into_owned();
                             buf.drain(..end + 4);
-                            let status = if head.contains("/01010101") {
+                            let status = if head.contains("/image_01010101") {
                                 "404 Not Found"
-                            } else if head.contains("/05050505") {
+                            } else if head.contains("/image_05050505") {
                                 "500 Internal Server Error"
-                            } else if head.contains("/06060606") {
+                            } else if head.contains("/image_06060606") {
                                 "503 Service Unavailable"
                             } else {
                                 "200 OK"

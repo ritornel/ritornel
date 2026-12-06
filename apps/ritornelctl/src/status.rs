@@ -3,9 +3,9 @@
 
 use std::io::Write;
 
-use ritornel_client::contract::methods::{RecordDismiss, ServerStatus as ServerStatusCall};
+use ritornel_client::contract::methods::{HealthDismiss, ServerStatus as ServerStatusCall};
 use ritornel_client::contract::{
-    BackupStatus, DismissParams, NoParams, RecordProblem, RecordStatus, ServerStatus, WatchStatus,
+    BackupStatus, DismissParams, HealthProblem, HealthReport, NoParams, ServerStatus, WatchStatus,
     WatchedFolder, WatchedKind,
 };
 use ritornel_client::{local, record};
@@ -22,8 +22,8 @@ pub(crate) fn status(
     let status = server::ask(&args.server, env, async |client| {
         if dismiss {
             client
-                .call::<RecordDismiss>(&DismissParams {
-                    idempotency_key: ritornel_client::idempotency_key()?,
+                .call::<HealthDismiss>(&DismissParams {
+                    command_id: (ritornel_client::idempotency_key()?).into(),
                 })
                 .await?;
         }
@@ -88,7 +88,7 @@ fn render(status: &ServerStatus) -> String {
 
 /// Whether the record advances, and if not, a line for each thing that
 /// stops it, with since when.
-fn recording(record: &RecordStatus, lines: &mut Vec<(&str, String)>) {
+fn recording(record: &HealthReport, lines: &mut Vec<(&str, String)>) {
     if record.problems.is_empty() {
         lines.push(("Record", "advancing".to_owned()));
     }
@@ -111,7 +111,7 @@ const WORDS: record::Words<'static> = record::Words {
 };
 
 /// One thing that stops the record, or a note: what, since when and why.
-fn stopped(problem: &RecordProblem) -> String {
+fn stopped(problem: &HealthProblem) -> String {
     let mut line = format!(
         "{}, since {}",
         record::what(problem),
@@ -233,7 +233,7 @@ pub(crate) fn size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use ritornel_client::contract::{
-        FreeDisk, Id, LibraryStatus, RecordProblemKind, ServerRole, Versions,
+        FreeDisk, HealthProblemKind, Id, LibraryStatus, ServerRole, Versions,
     };
 
     use super::*;
@@ -241,7 +241,7 @@ mod tests {
     fn example() -> ServerStatus {
         ServerStatus {
             transcode: None,
-            server_id: Id::from_bytes([0x11; 16]),
+            server_id: (Id::from_bytes([0x11; 16])).into(),
             name: "desk".to_owned(),
             role: ServerRole::Unassigned,
             versions: Versions {
@@ -270,13 +270,13 @@ mod tests {
         let mut status = example();
         status.role = ServerRole::Satellite;
         status.library = Some(ritornel_client::contract::LibraryStatus {
-            library_id: Id::from_bytes([0x22; 16]),
+            library_id: (Id::from_bytes([0x22; 16])).into(),
             revision: 0,
         });
         status.hub = Some(ritornel_client::contract::HubStatus {
-            server_id: Id::from_bytes([0x33; 16]),
+            server_id: (Id::from_bytes([0x33; 16])).into(),
             name: "Studio Mac".to_owned(),
-            library_id: Id::from_bytes([0x22; 16]),
+            library_id: (Id::from_bytes([0x22; 16])).into(),
             epoch: 1,
             routes: vec!["studio-mac.local:4747".to_owned()],
             linked_at_ms: 0,
@@ -287,7 +287,7 @@ mod tests {
         });
         let text = render(&status);
         assert!(
-            text.contains("Library ID        22222222-2222-2222-2222-222222222222"),
+            text.contains("Library ID        library_22222222222222222222222222222222"),
             "{text}"
         );
         assert!(!text.contains("Library revision"), "{text}");
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(
             render(&example()),
             "\
-Server ID         11111111-1111-1111-1111-111111111111
+Server ID         server_11111111111111111111111111111111
 Name              desk
 Role              unassigned
 Server version    0.1.0
@@ -389,7 +389,7 @@ Backup failed     2025-11-22 17:01 UTC: the backup folder /Volumes/Backups/Ritor
 
     #[test]
     fn the_record_says_what_stops_it_and_since_when() {
-        let tail = |record: RecordStatus| {
+        let tail = |record: HealthReport| {
             let mut status = example();
             status.record = Some(record);
             render(&status)
@@ -399,14 +399,14 @@ Backup failed     2025-11-22 17:01 UTC: the backup folder /Volumes/Backups/Ritor
                 .to_owned()
         };
         assert_eq!(
-            tail(RecordStatus {
+            tail(HealthReport {
                 problems: vec![],
                 notes: vec![]
             }),
             "Record            advancing\n"
         );
         let at = 1_763_744_462_000;
-        let problem = |kind, count, detail: Option<&str>, dismissable| RecordProblem {
+        let problem = |kind, count, detail: Option<&str>, dismissable| HealthProblem {
             kind,
             since: at,
             count,
@@ -414,33 +414,33 @@ Backup failed     2025-11-22 17:01 UTC: the backup folder /Volumes/Backups/Ritor
             dismissable,
         };
         assert_eq!(
-            tail(RecordStatus {
+            tail(HealthReport {
                 problems: vec![
                     problem(
-                        RecordProblemKind::ListenUnsaved,
+                        HealthProblemKind::ListenUnsaved,
                         1,
                         Some("disk I/O error"),
                         false
                     ),
-                    problem(RecordProblemKind::ListensUndelivered, 3, None, false),
+                    problem(HealthProblemKind::ListensUndelivered, 3, None, false),
                     problem(
-                        RecordProblemKind::ScrobblesRefused,
+                        HealthProblemKind::ScrobblesRefused,
                         4,
                         Some("Invalid API key"),
                         true
                     ),
-                    problem(RecordProblemKind::SignInNeeded, 1, None, false),
+                    problem(HealthProblemKind::SignInNeeded, 1, None, false),
                     problem(
-                        RecordProblemKind::ImportFailed,
+                        HealthProblemKind::ImportFailed,
                         1,
                         Some("Last.fm did not answer"),
                         false
                     ),
                 ],
                 notes: vec![
-                    problem(RecordProblemKind::ScrobblesUnknown, 1, None, true),
+                    problem(HealthProblemKind::ScrobblesUnknown, 1, None, true),
                     problem(
-                        RecordProblemKind::ScrobblesWithdrawn,
+                        HealthProblemKind::ScrobblesWithdrawn,
                         2,
                         Some("its play is excluded"),
                         true
@@ -466,9 +466,9 @@ Note              1 scrobble may not have reached Last.fm, since 2025-11-21 17:0
         );
         // Notes alone: the record advances, and they are said all the same.
         assert!(
-            tail(RecordStatus {
+            tail(HealthReport {
                 problems: vec![],
-                notes: vec![problem(RecordProblemKind::ScrobblesUnknown, 1, None, true)],
+                notes: vec![problem(HealthProblemKind::ScrobblesUnknown, 1, None, true)],
             })
             .starts_with("Record            advancing\nNote              1 scrobble")
         );
@@ -477,17 +477,17 @@ Note              1 scrobble may not have reached Last.fm, since 2025-11-21 17:0
     #[test]
     fn the_record_says_when_it_cannot_tell_and_how_often_an_import_failed() {
         let mut status = example();
-        status.record = Some(RecordStatus {
+        status.record = Some(HealthReport {
             problems: vec![
-                RecordProblem {
-                    kind: RecordProblemKind::ImportFailed,
+                HealthProblem {
+                    kind: HealthProblemKind::ImportFailed,
                     since: 1_763_744_462_000,
                     count: 3,
                     detail: None,
                     dismissable: false,
                 },
-                RecordProblem {
-                    kind: RecordProblemKind::Unreadable,
+                HealthProblem {
+                    kind: HealthProblemKind::Unreadable,
                     since: 1_763_744_462_000,
                     count: 1,
                     detail: Some("disk I/O error".to_owned()),
@@ -518,13 +518,13 @@ Record            Importing from Last.fm failed 3 times in a row, since 2025-11-
         status.role = ServerRole::Hub;
         status.versions.library_schema = Some(1);
         status.library = Some(LibraryStatus {
-            library_id: Id::from_bytes([0x1b; 16]),
+            library_id: (Id::from_bytes([0x1b; 16])).into(),
             revision: 58,
         });
         assert_eq!(
             render(&status),
             "\
-Server ID         11111111-1111-1111-1111-111111111111
+Server ID         server_11111111111111111111111111111111
 Name              desk
 Role              hub
 Server version    0.1.0
@@ -532,7 +532,7 @@ Contract version  0
 SQLite version    3.54.1
 Server schema     2
 Library schema    1
-Library ID        1b1b1b1b-1b1b-1b1b-1b1b-1b1b1b1b1b1b
+Library ID        library_1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b
 Library revision  58
 Free disk, data   412.3 GB
 Log path          /srv/ritornel/logs

@@ -32,6 +32,7 @@ pub use audio::{
     Readied, VolumeCurve, ready,
 };
 pub use catalog::{Catalog, Copy, TrackDisplay};
+use move_store::KeptMovement;
 pub use move_store::PendingMove;
 pub use outbox::{
     Delivered, Destination, Ingest, MAX_BACKOFF_MS, SendStamps, deliver_listens,

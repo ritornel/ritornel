@@ -8,10 +8,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use ritornel_contract::{
-    Id, SyncDeviceActionError, SyncDeviceActionErrorCode, SyncDeviceActionKind,
-    SyncDeviceActionState, SyncDeviceChoice, SyncDeviceConflict, SyncDeviceConflictSide,
-    SyncDeviceCounts, SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceGroupRow, SyncDeviceMode,
-    SyncDeviceRow, SyncDeviceTrackRow,
+    DeviceChoice, DeviceConflict, DeviceConflictSide, DeviceCounts, DeviceDetail, DeviceGroupBy,
+    DeviceGroupRow, DeviceMode, DeviceRow, DeviceTrackRow, Id, SyncActionError,
+    SyncActionErrorCode, SyncActionKind, SyncActionState,
 };
 use ritornel_ui::InteractiveExt as _;
 
@@ -29,54 +28,54 @@ use crate::words::{plural, thousands};
 const LARGE: u64 = 4_000_000_000;
 
 /// How many actions a plan has in one kind.
-fn counted(counts: &SyncDeviceCounts, kind: SyncDeviceActionKind) -> u64 {
+fn counted(counts: &DeviceCounts, kind: SyncActionKind) -> u64 {
     match kind {
-        SyncDeviceActionKind::Add => counts.add.tracks,
-        SyncDeviceActionKind::Replace => {
+        SyncActionKind::Add => counts.add.tracks,
+        SyncActionKind::Replace => {
             let replace = &counts.replace;
             replace.tags.tracks
                 + replace.cover.tracks
                 + replace.audio.tracks
                 + replace.format.tracks
         }
-        SyncDeviceActionKind::Retag => counts.retag.tracks,
-        SyncDeviceActionKind::Remove => counts.remove.tracks,
-        SyncDeviceActionKind::Conflict => counts.conflict.tracks,
-        SyncDeviceActionKind::Blocked => counts.blocked.tracks,
+        SyncActionKind::Retag => counts.retag.tracks,
+        SyncActionKind::Remove => counts.remove.tracks,
+        SyncActionKind::Conflict => counts.conflict.tracks,
+        SyncActionKind::Blocked => counts.blocked.tracks,
     }
 }
 
 /// How many actions a plan has in all.
-pub(super) fn all(counts: &SyncDeviceCounts) -> u64 {
+pub(super) fn all(counts: &DeviceCounts) -> u64 {
     KINDS.iter().map(|kind| counted(counts, *kind)).sum()
 }
 
 /// The kinds of action, in the order their filters are in.
-const KINDS: [SyncDeviceActionKind; 6] = [
-    SyncDeviceActionKind::Add,
-    SyncDeviceActionKind::Remove,
-    SyncDeviceActionKind::Replace,
-    SyncDeviceActionKind::Retag,
-    SyncDeviceActionKind::Conflict,
-    SyncDeviceActionKind::Blocked,
+const KINDS: [SyncActionKind; 6] = [
+    SyncActionKind::Add,
+    SyncActionKind::Remove,
+    SyncActionKind::Replace,
+    SyncActionKind::Retag,
+    SyncActionKind::Conflict,
+    SyncActionKind::Blocked,
 ];
 
 /// The tracks sent again for their tags or cover alone, and their bytes:
 /// what a sync can leave for another day.
-pub(super) fn retags(counts: &SyncDeviceCounts) -> (u64, u64) {
+pub(super) fn retags(counts: &DeviceCounts) -> (u64, u64) {
     let (tags, cover) = (&counts.replace.tags, &counts.replace.cover);
     (tags.tracks + cover.tracks, tags.bytes + cover.bytes)
 }
 
 /// Whether a plan has changes and every single one is a tag or cover retag.
-pub(super) fn only_retags(counts: &SyncDeviceCounts) -> bool {
+pub(super) fn only_retags(counts: &DeviceCounts) -> bool {
     let total = all(counts);
     total > 0 && total.saturating_sub(retags(counts).0) == 0
 }
 
 /// The filters there are, with how many each lists. All and one that is
 /// chosen are there however few that is.
-pub(super) fn filters(open: &Open, detail: &SyncDeviceDetail) -> Vec<(Shown, &'static str, u64)> {
+pub(super) fn filters(open: &Open, detail: &DeviceDetail) -> Vec<(Shown, &'static str, u64)> {
     let counts = detail
         .plan
         .as_ref()
@@ -91,20 +90,16 @@ pub(super) fn filters(open: &Open, detail: &SyncDeviceDetail) -> Vec<(Shown, &'s
     let mut filters = vec![(Shown::All, "All", all)];
     for kind in KINDS {
         let label = match kind {
-            SyncDeviceActionKind::Replace if only_retags => "Retag",
-            SyncDeviceActionKind::Conflict => "Conflicts",
+            SyncActionKind::Replace if only_retags => "Retag",
+            SyncActionKind::Conflict => "Conflicts",
             kind => words::kind(kind, None),
         };
         filters.push((Shown::Kind(kind), label, counted(&counts, kind)));
     }
     if let Some(left) = open.left {
+        filters.push((Shown::State(SyncActionState::Failed), "Failed", left.failed));
         filters.push((
-            Shown::State(SyncDeviceActionState::Failed),
-            "Failed",
-            left.failed,
-        ));
-        filters.push((
-            Shown::State(SyncDeviceActionState::InDoubt),
+            Shown::State(SyncActionState::InDoubt),
             "To be checked",
             left.in_doubt,
         ));
@@ -114,7 +109,7 @@ pub(super) fn filters(open: &Open, detail: &SyncDeviceDetail) -> Vec<(Shown, &'s
 }
 
 /// What two sides of a conflict are told apart by.
-fn side(side: &SyncDeviceConflictSide, clock: &Clock) -> String {
+fn side(side: &DeviceConflictSide, clock: &Clock) -> String {
     let mut parts = vec![words::size(side.bytes)];
     parts.extend(side.format.as_ref().map(words::codec));
     parts.extend(side.at_ms.map(|at| when(at, clock)));
@@ -122,7 +117,7 @@ fn side(side: &SyncDeviceConflictSide, clock: &Clock) -> String {
 }
 
 /// The choices on a conflict, in words for what each does to it.
-pub(super) fn choices(conflict: &SyncDeviceConflict) -> [(SyncDeviceChoice, &'static str); 3] {
+pub(super) fn choices(conflict: &DeviceConflict) -> [(DeviceChoice, &'static str); 3] {
     let keep_library = if conflict.library.is_some() {
         "Use the library’s"
     } else {
@@ -130,9 +125,9 @@ pub(super) fn choices(conflict: &SyncDeviceConflict) -> [(SyncDeviceChoice, &'st
         "Remove it"
     };
     [
-        (SyncDeviceChoice::KeepLibrary, keep_library),
-        (SyncDeviceChoice::KeepDevice, "Keep the device’s"),
-        (SyncDeviceChoice::Skip, "Skip"),
+        (DeviceChoice::KeepLibrary, keep_library),
+        (DeviceChoice::KeepDevice, "Keep the device’s"),
+        (DeviceChoice::Skip, "Skip"),
     ]
 }
 
@@ -141,7 +136,7 @@ impl DevicesPage {
         &mut self,
         model: &Devices,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> Div {
@@ -208,7 +203,7 @@ impl DevicesPage {
         });
         // There is nothing to group where no plan or run is listed.
         let grouped = matches!(open.shown, Shown::All | Shown::Kind(_))
-            && open.shown != Shown::Kind(SyncDeviceActionKind::Conflict)
+            && open.shown != Shown::Kind(SyncActionKind::Conflict)
             && open.whose().is_some();
         let groups =
             grouped.then(|| self.group_pop_up("device-group", open.rows.by, Devices::group, cx));
@@ -273,7 +268,7 @@ impl DevicesPage {
                 .debug_selector(|| "no-changes".into()),
             );
         }
-        if open.shown == Shown::Kind(SyncDeviceActionKind::Conflict) {
+        if open.shown == Shown::Kind(SyncActionKind::Conflict) {
             view = view.child(self.for_all(model, rows, cx));
         }
         view.child(self.rows(model, open, detail, rows, clock, cx))
@@ -283,7 +278,7 @@ impl DevicesPage {
     fn for_all(&self, model: &Devices, rows: &Rows, cx: &Context<Self>) -> Div {
         let may = model.may_change() && model.doing().is_none();
         let plan = matches!(rows.whose(), Whose::Plan(_));
-        let one = |id: &'static str, text: &'static str, made: SyncDeviceChoice| {
+        let one = |id: &'static str, text: &'static str, made: DeviceChoice| {
             Button::new(id, text, Role::Secondary)
                 .compact()
                 .disabled(!may || !plan)
@@ -302,21 +297,21 @@ impl DevicesPage {
             .child(one(
                 "all-library",
                 "Use the library’s",
-                SyncDeviceChoice::KeepLibrary,
+                DeviceChoice::KeepLibrary,
             ))
             .child(one(
                 "all-device",
                 "Keep the device’s",
-                SyncDeviceChoice::KeepDevice,
+                DeviceChoice::KeepDevice,
             ))
-            .child(one("all-skip", "Skip", SyncDeviceChoice::Skip))
+            .child(one("all-skip", "Skip", DeviceChoice::Skip))
     }
 
     fn rows(
         &mut self,
         model: &Devices,
         open: &Open,
-        detail: &SyncDeviceDetail,
+        detail: &DeviceDetail,
         rows: &Rows,
         clock: &Clock,
         cx: &Context<Self>,
@@ -327,7 +322,7 @@ impl DevicesPage {
         let mut list = div().flex().flex_col();
         for row in &rows.rows {
             match row {
-                SyncDeviceRow::Group(group) => {
+                DeviceRow::Group(group) => {
                     let expanded = open.rows.expanded.contains(&group.group_id);
                     list = list.child(self.group_row(open, detail, group, expanded, run, cx));
                     if !expanded {
@@ -344,7 +339,7 @@ impl DevicesPage {
                         list = list.children(rows::more_tracks(tracks.total, tracks.rows.len()));
                     }
                 }
-                SyncDeviceRow::Track(track) => {
+                DeviceRow::Track(track) => {
                     list = list.child(self.track_row(track, None, run, may_choose, clock, cx));
                 }
             }
@@ -359,8 +354,8 @@ impl DevicesPage {
     fn group_row(
         &mut self,
         open: &Open,
-        detail: &SyncDeviceDetail,
-        group: &SyncDeviceGroupRow,
+        detail: &DeviceDetail,
+        group: &DeviceGroupRow,
         expanded: bool,
         run: bool,
         cx: &Context<Self>,
@@ -377,7 +372,7 @@ impl DevicesPage {
         let id = group.group_id.clone();
         let label = title.clone();
         let row = Row::new(title)
-            .lead(self.thumbs.of_group(by, group.art_id))
+            .lead(self.thumbs.of_group(by, group.image_id.map(Into::into)))
             .sub(Some(sub))
             .pill(pill, tone);
         let row = match bytes(group.bytes, group.kind) {
@@ -406,8 +401,8 @@ impl DevicesPage {
     pub(super) fn group_pop_up(
         &self,
         id: &'static str,
-        by: SyncDeviceGroupBy,
-        on_pick: fn(&mut Devices, SyncDeviceGroupBy, &mut Context<Devices>),
+        by: DeviceGroupBy,
+        on_pick: fn(&mut Devices, DeviceGroupBy, &mut Context<Devices>),
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         self.menu_pop_up(
@@ -433,7 +428,7 @@ impl DevicesPage {
     /// group's tracks do different things, and each then says its own.
     fn track_row(
         &mut self,
-        track: &SyncDeviceTrackRow,
+        track: &DeviceTrackRow,
         within: Option<bool>,
         run: bool,
         may_choose: bool,
@@ -455,7 +450,7 @@ impl DevicesPage {
                 if mixed { row.pill(pill, tone) } else { row }
             }
             None => Row::new(title)
-                .lead(self.thumbs.cover(track.art_id))
+                .lead(self.thumbs.cover(track.image_id.map(Into::into)))
                 .sub(track.artist.clone())
                 .pill(pill, tone),
         };
@@ -494,7 +489,7 @@ impl DevicesPage {
         }
         if let Some(conflict) = &track.conflict {
             whole = whole.child(conflict_row(
-                track.action_id,
+                track.sync_action_id.into(),
                 conflict,
                 may_choose,
                 clock,
@@ -507,8 +502,8 @@ impl DevicesPage {
 
 /// The wire name of an action error code, to detect details that merely repeat
 /// the code without allocating per draw.
-fn error_code_id(code: SyncDeviceActionErrorCode) -> &'static str {
-    use SyncDeviceActionErrorCode as Code;
+fn error_code_id(code: SyncActionErrorCode) -> &'static str {
+    use SyncActionErrorCode as Code;
     match code {
         Code::Undecided => "undecided",
         Code::Blocked => "blocked",
@@ -535,32 +530,32 @@ fn error_code_id(code: SyncDeviceActionErrorCode) -> &'static str {
 /// What the server said of why an action was not done, where that says more
 /// than its code does. Of a file that changed on the device it is the file's
 /// signature, which says nothing to a person.
-pub(super) fn error_detail(error: &SyncDeviceActionError) -> Option<&str> {
+pub(super) fn error_detail(error: &SyncActionError) -> Option<&str> {
     let detail = error.detail.trim();
     let said = !detail.is_empty()
         && detail != error_code_id(error.code)
-        && error.code != SyncDeviceActionErrorCode::ChangedOnDevice;
+        && error.code != SyncActionErrorCode::ChangedOnDevice;
     said.then_some(detail)
 }
 
 /// What rows can be grouped by, in their menu's order.
-const GROUPS: [SyncDeviceGroupBy; 4] = [
-    SyncDeviceGroupBy::Album,
-    SyncDeviceGroupBy::Artist,
-    SyncDeviceGroupBy::Track,
-    SyncDeviceGroupBy::Rule,
+const GROUPS: [DeviceGroupBy; 4] = [
+    DeviceGroupBy::Album,
+    DeviceGroupBy::Artist,
+    DeviceGroupBy::Track,
+    DeviceGroupBy::Rule,
 ];
 
 /// A group's display title, resolving rule IDs and missing-title fallbacks.
 pub(super) fn group_title(
     open: &Open,
-    detail: &SyncDeviceDetail,
-    by: SyncDeviceGroupBy,
+    detail: &DeviceDetail,
+    by: DeviceGroupBy,
     id: &str,
     title: Option<&str>,
 ) -> String {
     match by {
-        SyncDeviceGroupBy::Rule => rule_of(open, detail, id),
+        DeviceGroupBy::Rule => rule_of(open, detail, id),
         _ => title.map(str::to_owned),
     }
     .unwrap_or_else(|| no_group(by).to_owned())
@@ -568,13 +563,13 @@ pub(super) fn group_title(
 
 /// A group's second line: artist + track count for albums, or track count alone.
 pub(super) fn group_sub(
-    by: SyncDeviceGroupBy,
+    by: DeviceGroupBy,
     artist: Option<&str>,
     tracks: u64,
     album_tracks: Option<u64>,
 ) -> String {
     let tracks = tracks_of(tracks, album_tracks);
-    match artist.filter(|_| by == SyncDeviceGroupBy::Album) {
+    match artist.filter(|_| by == DeviceGroupBy::Album) {
         Some(artist) => format!("{artist} · {tracks}"),
         None => tracks,
     }
@@ -597,20 +592,20 @@ pub(super) fn group_button(
 }
 
 /// One of what a list is grouped by, for its button for more.
-pub(super) fn group_noun(by: SyncDeviceGroupBy) -> &'static str {
+pub(super) fn group_noun(by: DeviceGroupBy) -> &'static str {
     match by {
-        SyncDeviceGroupBy::Album => "album",
-        SyncDeviceGroupBy::Artist => "artist",
-        SyncDeviceGroupBy::Rule => "rule",
-        SyncDeviceGroupBy::Track => "track",
+        DeviceGroupBy::Album => "album",
+        DeviceGroupBy::Artist => "artist",
+        DeviceGroupBy::Rule => "rule",
+        DeviceGroupBy::Track => "track",
     }
 }
 
 /// What a group with no title of its own is called.
-pub(super) fn no_group(by: SyncDeviceGroupBy) -> &'static str {
+pub(super) fn no_group(by: DeviceGroupBy) -> &'static str {
     match by {
-        SyncDeviceGroupBy::Album => "On no album",
-        SyncDeviceGroupBy::Artist => "No artist",
+        DeviceGroupBy::Album => "On no album",
+        DeviceGroupBy::Artist => "No artist",
         _ => "Not in a rule",
     }
 }
@@ -627,12 +622,12 @@ pub(super) fn tracks_of(tracks: u64, album: Option<u64>) -> String {
 
 /// Where a run's row is, once it is anywhere: after its mark, and by how
 /// much while it is copied.
-fn state(run: bool, state: SyncDeviceActionState, done: u64, total: u64) -> Option<Div> {
-    if !run || state == SyncDeviceActionState::Waiting {
+fn state(run: bool, state: SyncActionState, done: u64, total: u64) -> Option<Div> {
+    if !run || state == SyncActionState::Waiting {
         return None;
     }
     let words = match state {
-        SyncDeviceActionState::Copying if total > 0 => {
+        SyncActionState::Copying if total > 0 => {
             format!("{}%", (done as f64 / total as f64 * 100.).floor() as u64)
         }
         state => words::action_state(state).to_owned(),
@@ -646,14 +641,14 @@ fn state(run: bool, state: SyncDeviceActionState, done: u64, total: u64) -> Opti
 /// run's rows leave out what is done, and a group's bytes are then only
 /// those of the tracks still to come: the share would fall back with every
 /// track that ends.
-fn group_state(state: SyncDeviceActionState) -> Option<Div> {
+fn group_state(state: SyncActionState) -> Option<Div> {
     let words = group_words(state)?;
     Some(stated(state, words.to_owned()))
 }
 
 /// The same, in words.
-pub(super) fn group_words(state: SyncDeviceActionState) -> Option<&'static str> {
-    use SyncDeviceActionState::{Copying, Preparing, Verifying, Waiting};
+pub(super) fn group_words(state: SyncActionState) -> Option<&'static str> {
+    use SyncActionState::{Copying, Preparing, Verifying, Waiting};
     match state {
         Waiting => None,
         Preparing | Copying | Verifying => Some("Syncing"),
@@ -662,22 +657,25 @@ pub(super) fn group_words(state: SyncDeviceActionState) -> Option<&'static str> 
 }
 
 /// A row's state, after its mark.
-fn stated(state: SyncDeviceActionState, words: String) -> Div {
+fn stated(state: SyncActionState, words: String) -> Div {
     said(words::action_status(state).into(), words).debug_selector(|| "row-state".into())
 }
 
 /// The rule a group of rows is of. Its ID ends in the rule's.
-pub(super) fn rule_of(open: &Open, detail: &SyncDeviceDetail, group: &str) -> Option<String> {
+pub(super) fn rule_of(open: &Open, detail: &DeviceDetail, group: &str) -> Option<String> {
     let rule = detail
         .rules
         .iter()
-        .find(|rule| group.ends_with(&rule.spec.rule_id.to_string()))?;
-    let name = open.names.get(&rule.spec.rule_id).map(String::as_str);
+        .find(|rule| group.ends_with(&rule.spec.sync_rule_id.to_string()))?;
+    let name = open
+        .names
+        .get(&Id::from(rule.spec.sync_rule_id))
+        .map(String::as_str);
     Some(words::rule(&rule.spec, name))
 }
 
 /// Anything the device said of itself that is worth knowing.
-pub(super) fn notes(detail: &SyncDeviceDetail) -> Vec<String> {
+pub(super) fn notes(detail: &DeviceDetail) -> Vec<String> {
     let mut lines: Vec<String> = detail
         .probe
         .iter()
@@ -690,7 +688,7 @@ pub(super) fn notes(detail: &SyncDeviceDetail) -> Vec<String> {
         .plan
         .as_ref()
         .is_some_and(|plan| plan.figures.to_copy_bytes >= LARGE);
-    if large && detail.device.connection.mode == Some(SyncDeviceMode::RockboxUsb) {
+    if large && detail.device.connection.mode == Some(DeviceMode::RockboxUsb) {
         lines.push(
             "This is a lot to copy over Rockbox’s own USB. Apple’s Disk Mode is safer for it. Stop playback on the player first, since starting in Disk Mode loses plays Rockbox hasn’t written yet.".to_owned(),
         );
@@ -699,11 +697,11 @@ pub(super) fn notes(detail: &SyncDeviceDetail) -> Vec<String> {
 }
 
 /// What a row takes, or gives back. Zero-byte in-place retags show no size.
-pub(super) fn bytes(bytes: u64, kind: Option<SyncDeviceActionKind>) -> Option<String> {
-    if kind == Some(SyncDeviceActionKind::Retag) && bytes == 0 {
+pub(super) fn bytes(bytes: u64, kind: Option<SyncActionKind>) -> Option<String> {
+    if kind == Some(SyncActionKind::Retag) && bytes == 0 {
         return None;
     }
-    if kind == Some(SyncDeviceActionKind::Remove) {
+    if kind == Some(SyncActionKind::Remove) {
         Some(format!("−{}", words::size(bytes)))
     } else {
         Some(words::size(bytes))
@@ -713,7 +711,7 @@ pub(super) fn bytes(bytes: u64, kind: Option<SyncDeviceActionKind>) -> Option<St
 /// Both sides of a conflict, and the choices on it.
 fn conflict_row(
     action: Id,
-    conflict: &SyncDeviceConflict,
+    conflict: &DeviceConflict,
     may_choose: bool,
     clock: &Clock,
     cx: &Context<DevicesPage>,
@@ -729,9 +727,9 @@ fn conflict_row(
     let buttons = choices(conflict).map(|(made, text)| {
         let signature = conflict.signature.clone();
         let name = match made {
-            SyncDeviceChoice::KeepLibrary => "library",
-            SyncDeviceChoice::KeepDevice => "device",
-            SyncDeviceChoice::Skip => "skip",
+            DeviceChoice::KeepLibrary => "library",
+            DeviceChoice::KeepDevice => "device",
+            DeviceChoice::Skip => "skip",
         };
         let button = Button::new(
             SharedString::from(format!("choose-{name}-{action}")),

@@ -577,7 +577,7 @@ mod tests {
         answer(
             listener,
             &PublicDescriptor {
-                server_id,
+                server_id: server_id.into(),
                 name: "Old".to_owned(),
                 role: ServerRole::Hub,
                 revision: 1,

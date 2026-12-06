@@ -5,6 +5,7 @@ use ritornel_client::contract::{
     LibraryCreateParams, LinkManageParams, LinkRenewParams, MIN_CONTRACT_VERSION, NoParams,
     PlayerInfo, SecretUrl, link_renew_proof,
 };
+use ritornel_contract::CommandId;
 
 use super::*;
 
@@ -55,8 +56,8 @@ async fn unlink_as(
 ) -> Result<LinkStatus, ritornel_client::Error> {
     client
         .call::<LinkManage>(&LinkManageParams::Unlink {
-            idempotency_key,
-            server_id,
+            command_id: idempotency_key.into(),
+            server_id: server_id.map(Into::into),
         })
         .await
         .map(|managed| managed.link_status)
@@ -74,7 +75,9 @@ pub(super) async fn rotate(
     idempotency_key: Id,
 ) -> Result<LinkStatus, ritornel_client::Error> {
     client
-        .call::<LinkManage>(&LinkManageParams::Rotate { idempotency_key })
+        .call::<LinkManage>(&LinkManageParams::Rotate {
+            command_id: idempotency_key.into(),
+        })
         .await
         .map(|managed| managed.link_status)
 }
@@ -136,7 +139,7 @@ async fn present(hub_client: &Client, player: Id) {
     while !players(hub_client)
         .await
         .iter()
-        .any(|row| row.player_id == player && row.reachable)
+        .any(|row| row.player_id == player.into() && row.reachable)
     {
         // sleep: between looks; the test's WAIT bounds them.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -174,7 +177,7 @@ fn request_of_desk(scratch: &Scratch, invite: &InviteLink, desk: Id) -> LinkRequ
         name: "desk".to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
-            invite.hub,
+            invite.hub.into(),
             desk,
             CONTRACT_VERSION,
             MIN_CONTRACT_VERSION,
@@ -203,7 +206,7 @@ async fn renew_as(
     greeted(hub, held)
         .await
         .call::<LinkRenew>(&LinkRenewParams {
-            attempt,
+            attempt: attempt.into(),
             proof: proof(scratch, hub.server_id(), desk, held, attempt),
         })
         .await
@@ -220,7 +223,13 @@ async fn a_hub_unlinks_a_satellite_and_keeps_what_it_heard() {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
         let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: ids.clone().into_iter().collect::<Vec<_>>(),
+            },
+        )
+        .await;
         delivered(&scratch).await;
         present(&hub_client, desk.server_id()).await;
         let held = token(&scratch);
@@ -231,7 +240,7 @@ async fn a_hub_unlinks_a_satellite_and_keeps_what_it_heard() {
         let refused = socket
             .call_raw(
                 "link.manage",
-                serde_json::json!({ "type": "unlink", "idempotencyKey": key() }),
+                serde_json::json!({ "type": "unlink", "commandId": CommandId::from(key()) }),
             )
             .await
             .unwrap_err();
@@ -260,7 +269,7 @@ async fn a_hub_unlinks_a_satellite_and_keeps_what_it_heard() {
             players(&hub_client)
                 .await
                 .iter()
-                .all(|row| row.player_id != desk.server_id())
+                .all(|row| row.player_id != desk.server_id().into())
         );
         assert_eq!(announced(&scratch), 0);
         // Its listens, and its place in the registry, stay.
@@ -292,7 +301,13 @@ async fn a_hub_unlinks_a_satellite_and_keeps_what_it_heard() {
         let reused = unlink_as(&hub_client, command, None).await.unwrap_err();
         assert_eq!(code(&reused), Some(ErrorCode::IdempotencyMismatch));
         assert!(takes(&hub, &token(&scratch)).await);
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: ids.clone().into_iter().collect::<Vec<_>>(),
+            },
+        )
+        .await;
         delivered(&scratch).await;
         assert_eq!(at_hub(&scratch, desk.server_id()).len(), 2 * ids.len());
     })
@@ -317,7 +332,7 @@ async fn linked_to_a_slow_hub(
     let mut hub_client = client(scratch, "hub", &hub).await;
     hub_client
         .call::<LibraryCreate>(&LibraryCreateParams {
-            idempotency_key: key(),
+            command_id: key().into(),
         })
         .await
         .unwrap();
@@ -335,9 +350,11 @@ async fn pulling(scratch: &Scratch, desk_client: &Client) {
     let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
     desk_client
         .call::<PlaybackPlay>(&PlaybackPlayParams {
-            player: None,
-            idempotency_key: key(),
-            source: PlaySource::Tracks { ids },
+            player_id: None,
+            command_id: key().into(),
+            source: PlaySource::Tracks {
+                track_ids: ids.into_iter().collect::<Vec<_>>(),
+            },
             start: None,
             context: None,
             shuffle: None,
@@ -372,7 +389,13 @@ async fn a_satellite_unlinks_itself_while_its_hub_is_away_and_joins_again() {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
         let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: ids.clone().into_iter().collect::<Vec<_>>(),
+            },
+        )
+        .await;
         delivered(&scratch).await;
         kept_masters(&scratch, &ids).await;
         assert!(!cached(&scratch).is_empty());
@@ -380,7 +403,13 @@ async fn a_satellite_unlinks_itself_while_its_hub_is_away_and_joins_again() {
         drop(hub_client);
         hub.stop().await.unwrap();
         // One more listen, which the hub has not.
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![ids[0]] }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: vec![ids[0]],
+            },
+        )
+        .await;
         assert_eq!(waiting(&scratch), 1);
 
         let other = unlink(&desk_client, Some(desk.server_id()))
@@ -415,7 +444,7 @@ async fn a_satellite_unlinks_itself_while_its_hub_is_away_and_joins_again() {
         // The queue stays.
         let window = desk_client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -444,7 +473,13 @@ async fn a_satellite_unlinks_itself_while_its_hub_is_away_and_joins_again() {
         // The listen that waited is delivered, and it plays.
         delivered(&scratch).await;
         assert_eq!(at_hub(&scratch, desk.server_id()).len(), ids.len() + 1);
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: ids.clone().into_iter().collect::<Vec<_>>(),
+            },
+        )
+        .await;
         unlink_as(&desk_client, command, None).await.unwrap();
         assert_eq!(status(&desk_client).await.role, ServerRole::Satellite);
     })
@@ -473,7 +508,7 @@ async fn a_satellite_unlinked_as_it_pulls_stops_and_may_make_a_library_of_its_ow
         while players(&hub_client)
             .await
             .iter()
-            .any(|row| row.player_id == desk.server_id() && row.reachable)
+            .any(|row| row.player_id == desk.server_id().into() && row.reachable)
         {
             // sleep: between looks; the test's WAIT bounds them.
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -481,7 +516,7 @@ async fn a_satellite_unlinked_as_it_pulls_stops_and_may_make_a_library_of_its_ow
         assert_eq!(status(&hub_client).await.satellites.len(), 1);
         desk_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -516,7 +551,7 @@ async fn a_satellite_joins_its_hub_again_after_the_hub_is_restored() {
         let other_client = client(&scratch, "other", &other).await;
         other_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -529,7 +564,7 @@ async fn a_satellite_joins_its_hub_again_after_the_hub_is_restored() {
         );
         // Nor one that gives itself the hub's ID.
         let mut posing = InviteLink::parse(&elsewhere).unwrap();
-        posing.hub = hub.server_id();
+        posing.hub = hub.server_id().into();
         let refused = join(&desk_client, &posing.to_string()).await.unwrap_err();
         assert_eq!(
             reason(&refused).as_deref(),
@@ -547,7 +582,7 @@ async fn a_satellite_joins_its_hub_again_after_the_hub_is_restored() {
         let again = async || {
             desk_client
                 .call::<LinkManage>(&LinkManageParams::Join {
-                    idempotency_key: command,
+                    command_id: command.into(),
                     link: SecretUrl::new(link.clone()),
                 })
                 .await
@@ -654,14 +689,26 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
         let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         // Pulled, so that it plays with the hub away.
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: ids.clone().into_iter().collect::<Vec<_>>(),
+            },
+        )
+        .await;
         kept_masters(&scratch, &ids).await;
         delivered(&scratch).await;
         let before = at_hub(&scratch, desk.server_id()).len();
         let port = hub.endpoint().port();
         drop(hub_client);
         hub.stop().await.unwrap();
-        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![ids[0]] }).await;
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                track_ids: vec![ids[0]],
+            },
+        )
+        .await;
         assert_eq!(waiting(&scratch), 1);
         unlink(&desk_client, None).await.unwrap();
 
@@ -670,7 +717,7 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         let mut other_client = client(&scratch, "other", &other).await;
         other_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();
@@ -684,7 +731,7 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {
-                ids: theirs.clone(),
+                track_ids: theirs.clone().into_iter().collect::<Vec<_>>(),
             },
         )
         .await;
@@ -725,7 +772,7 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {
-                ids: theirs.clone(),
+                track_ids: theirs.clone().into_iter().collect::<Vec<_>>(),
             },
         )
         .await;
@@ -861,7 +908,7 @@ async fn a_satellite_rotates_its_token_and_goes_on() {
 
         let command = key();
         let after = rotate(&desk_client, command).await.unwrap();
-        assert_eq!(after.hub.unwrap().server_id, hub.server_id());
+        assert_eq!(after.hub.unwrap().server_id, hub.server_id().into());
         let now = token(&scratch);
         assert_ne!(now, held);
         // The hub has ended the old token, with what it had open, and takes
@@ -943,7 +990,7 @@ async fn a_master_being_pulled_survives_a_rotation() {
         }
         let window = desk_client
             .call::<QueueWindow>(&QueueWindowParams {
-                player: None,
+                player_id: None,
                 offset: 0,
                 limit: None,
                 order: None,
@@ -990,7 +1037,7 @@ async fn both_tokens_work_until_the_new_one_is_used() {
         ] {
             let refused = socket
                 .call::<LinkRenew>(&LinkRenewParams {
-                    attempt,
+                    attempt: attempt.into(),
                     proof: wrong,
                 })
                 .await
@@ -1174,7 +1221,7 @@ async fn a_link_token_seen_in_plain_http_is_revoked_at_once() {
                 players(&hub_client)
                     .await
                     .iter()
-                    .all(|row| row.player_id != desk.server_id())
+                    .all(|row| row.player_id != desk.server_id().into())
             );
             // Again, it is any unknown token.
             let again = ritornel_client::get(hub.endpoint(), route::HEALTH, Some(&credential))
@@ -1236,7 +1283,7 @@ async fn a_rotation_its_hub_does_not_confirm_is_finished_later_and_holds_up_no_u
         let hub_client = client(&scratch, "hub", &hub).await;
         hub_client
             .call::<LibraryCreate>(&LibraryCreateParams {
-                idempotency_key: key(),
+                command_id: key().into(),
             })
             .await
             .unwrap();

@@ -81,7 +81,7 @@ fn device_read_clock_ok(
     connection: &Connection,
     observation: i64,
     listener: i64,
-    periods: &[ritornel_domain::history::ZonePeriod],
+    periods: &[ritornel_domain::history::TimeZonePeriod],
 ) -> Result<bool, Error> {
     struct ReadClock {
         device_ms: Option<i64>,

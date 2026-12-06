@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use ritornel_domain::history::{
     self as derive, Binding, ContextKind, CopyKind, Correction, DeviceCounter, DeviceLine,
     EndReason, Import, Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason,
-    Verb, Window, ZonePeriod,
+    TimeZonePeriod, Verb, Window,
 };
 use ritornel_domain::key::{
     EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey,
@@ -566,12 +566,12 @@ pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Er
 }
 
 /// Every listener's zone periods.
-pub fn zone_periods(connection: &Connection) -> Result<Vec<ZonePeriod>, Error> {
+pub fn zone_periods(connection: &Connection) -> Result<Vec<TimeZonePeriod>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT listener_id, zone_name, valid_from_ms, valid_to_ms FROM listener_zone_period",
     )?;
     let rows = statement.query_map([], |row| {
-        Ok(ZonePeriod {
+        Ok(TimeZonePeriod {
             listener: ListenerKey::from_raw(row.get(0)?),
             zone: row.get(1)?,
             from_ms: row.get(2)?,

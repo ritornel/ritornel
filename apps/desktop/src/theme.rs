@@ -760,7 +760,7 @@ pub(crate) fn soft_pixels(name: &str, side: u32) -> image::RgbaImage {
 
 /// A hue as the deep colour used to paint a banner while its picture loads,
 /// independent of palette.
-pub(crate) fn deep(color: Option<ritornel_contract::ArtColor>) -> Option<Rgba> {
+pub(crate) fn deep(color: Option<ritornel_contract::DominantColor>) -> Option<Rgba> {
     let color = color?;
     let saturation = f32::from(color.saturation.clamp(18, 58)) / 100.;
     let [r, g, b] = hsl(f32::from(color.hue), saturation, 0.22);

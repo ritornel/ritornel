@@ -10,13 +10,13 @@ use std::time::Duration;
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     PlaybackGet, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
-    PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod, SourcesTracks,
+    PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod, SourcesItems,
 };
 use ritornel_client::contract::{
-    ContextKind, Event, Id, OutputInfo, OutputMode, OutputProblem, OutputProblemReason,
-    PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams,
-    PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus,
-    PlayerInfo, QueueWindow, QueueWindowParams, Repeat, SkipDirection, SourcesTracksParams, Topic,
+    Event, Id, OutputInfo, OutputMode, OutputProblem, OutputProblemReason, PlayContext, PlaySource,
+    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSeekParams,
+    PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, PlayerInfo, QueueWindow,
+    QueueWindowParams, ReleaseId, Repeat, SkipDirection, SourcesItemsParams, Topic, TrackId,
     TrackSummary,
 };
 use ritornel_client::local;
@@ -227,7 +227,7 @@ fn named(players: &[PlayerInfo], target: &str) -> Result<Id, &'static str> {
             Err("that target matches one player's ID and another's name")
         }
         server::TargetMatch::One(player) if !player.reachable => Err("the named player is away"),
-        server::TargetMatch::One(player) => Ok(player.player_id),
+        server::TargetMatch::One(player) => Ok(player.player_id.into()),
     }
 }
 
@@ -260,7 +260,9 @@ async fn state(
     player: Option<Id>,
 ) -> Result<PlaybackState, ritornel_client::Error> {
     client
-        .call::<PlaybackGet>(&PlaybackGetParams { player })
+        .call::<PlaybackGet>(&PlaybackGetParams {
+            player_id: player.map(Into::into),
+        })
         .await
 }
 
@@ -270,8 +272,8 @@ fn key() -> Result<Id, ritornel_client::Error> {
 
 /// What `play` was given: IDs of tracks, or a folder of a root.
 enum Target {
-    Tracks(Vec<Id>),
-    Release(Id),
+    Tracks(Vec<TrackId>),
+    Release(ReleaseId),
     Folder(String),
 }
 
@@ -285,7 +287,7 @@ fn target(args: &PlayArgs) -> Result<Target, Error> {
             .map(Target::Release)
             .map_err(|_| Error::Usage("that is not a release's ID"));
     }
-    let ids: Result<Vec<Id>, _> = args.what.iter().map(|text| text.parse::<Id>()).collect();
+    let ids: Result<Vec<TrackId>, _> = args.what.iter().map(|text| text.parse()).collect();
     match (ids, args.what.as_slice()) {
         (_, []) => Err(Error::Usage("play needs a folder, track IDs or --album")),
         (Ok(ids), _) => Ok(Target::Tracks(ids)),
@@ -313,37 +315,32 @@ pub(crate) fn play(
     let limit = (!follow).then_some(server::ANSWER_WAIT);
     let state = ask_player(&args.server, on, env, limit, async |client, player| {
         let (source, context) = match target {
-            Target::Tracks(ids) => (PlaySource::Tracks { ids }, None),
-            Target::Release(id) => (PlaySource::Release { id }, None),
+            Target::Tracks(track_ids) => (PlaySource::Tracks { track_ids }, None),
+            Target::Release(release_id) => (PlaySource::Release { release_id }, None),
             Target::Folder(path) => {
                 let found = client
-                    .call::<SourcesTracks>(&SourcesTracksParams { path })
+                    .call::<SourcesItems>(&SourcesItemsParams { path })
                     .await?;
                 if found.tracks.is_empty() {
                     return Ok(None);
                 }
                 // A folder that is one album is played as that album.
-                let releases: std::collections::BTreeSet<Option<Id>> =
+                let releases: std::collections::BTreeSet<Option<ReleaseId>> =
                     found.tracks.iter().map(|track| track.release_id).collect();
                 let context = match releases.into_iter().collect::<Vec<_>>().as_slice() {
-                    [Some(release)] => Some(PlayContext {
-                        kind: ContextKind::Album,
-                        reference: Some(*release),
+                    [Some(release_id)] => Some(PlayContext::Album {
+                        release_id: *release_id,
                     }),
                     _ => None,
                 };
-                let ids = found
-                    .tracks
-                    .iter()
-                    .map(|track| track.appearance_id)
-                    .collect();
-                (PlaySource::Tracks { ids }, context)
+                let track_ids = found.tracks.iter().map(|track| track.track_id).collect();
+                (PlaySource::Tracks { track_ids }, context)
             }
         };
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player,
-                idempotency_key: key()?,
+                player_id: player.map(Into::into),
+                command_id: (key()?).into(),
                 source,
                 start,
                 context,
@@ -364,8 +361,8 @@ pub(crate) fn play(
         }
         let mut seen: Option<Id> = None;
         loop {
-            if now.entry_id != seen {
-                seen = now.entry_id;
+            if now.entry_id != seen.map(Into::into) {
+                seen = now.entry_id.map(Into::into);
                 if !quiet && let Some(track) = &now.track {
                     let place = now.index.map_or_else(String::new, |index| {
                         format!("{:>3}/{}  ", index + 1, now.queue_length)
@@ -407,8 +404,8 @@ pub(crate) fn transport(
         Some(server::ANSWER_WAIT),
         async |client, player| {
             let params = PlaybackCommandParams {
-                player,
-                idempotency_key: key()?,
+                player_id: player.map(Into::into),
+                command_id: (key()?).into(),
             };
             match which {
                 "pause" => client.call::<PlaybackPause>(&params).await?,
@@ -439,8 +436,8 @@ pub(crate) fn skip(
             if let Some(from_entry_id) = now.entry_id {
                 client
                     .call::<PlaybackSkip>(&PlaybackSkipParams {
-                        player,
-                        idempotency_key: key()?,
+                        player_id: player.map(Into::into),
+                        command_id: (key()?).into(),
                         from_entry_id,
                         direction,
                     })
@@ -485,8 +482,8 @@ pub(crate) fn seek(
             if let Some(entry_id) = now.entry_id {
                 client
                     .call::<PlaybackSeek>(&PlaybackSeekParams {
-                        player,
-                        idempotency_key: key()?,
+                        player_id: player.map(Into::into),
+                        command_id: (key()?).into(),
                         entry_id,
                         position_ms,
                     })
@@ -531,8 +528,8 @@ pub(crate) fn volume(
             if let Some((volume, muted)) = change {
                 client
                     .call::<PlaybackSet>(&PlaybackSetParams {
-                        player,
-                        idempotency_key: key()?,
+                        player_id: player.map(Into::into),
+                        command_id: (key()?).into(),
                         volume,
                         muted,
                         shuffle: None,
@@ -577,7 +574,7 @@ pub(crate) fn queue(
             whole_queue(async |offset| {
                 client
                     .call::<QueueWindowMethod>(&QueueWindowParams {
-                        player,
+                        player_id: player.map(Into::into),
                         offset,
                         limit: Some(500),
                         order: None,
@@ -615,6 +612,7 @@ async fn whole_queue<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ritornel_client::contract::{PlayerId, QueueEntryId, ServerId, TrackId};
 
     /// A queue of `total` invented entries at `revision`, read from
     /// `offset` at most 500 at a time.
@@ -622,9 +620,9 @@ mod tests {
         let entries = (offset..total.min(offset.saturating_add(500)))
             .map(|n| {
                 serde_json::from_value(serde_json::json!({
-                    "entryId": Id::from_bytes([0; 16]).to_string(),
+                    "entryId": QueueEntryId::from(Id::from_bytes([0; 16])),
                     "track": {
-                        "appearanceId": Id::from_bytes([0; 16]).to_string(),
+                        "trackId": TrackId::from(Id::from_bytes([0; 16])),
                         "title": format!("Song {n}"),
                     },
                 }))
@@ -797,7 +795,8 @@ mod tests {
         let player = |byte: u8, name: &str, kind: &str, reachable: bool| -> PlayerInfo {
             let id = Id::from_bytes([byte; 16]);
             serde_json::from_value(serde_json::json!({
-                "playerId": id, "name": name, "kind": kind, "serverId": id, "isLocal": false,
+                "playerId": PlayerId::from(id), "name": name, "kind": kind,
+                "serverId": ServerId::from(id), "isLocal": false,
                 "reachable": reachable, "sinceMs": 0,
             }))
             .unwrap()
@@ -812,15 +811,24 @@ mod tests {
         assert_eq!(named(&players, "Living Room"), Ok(Id::from_bytes([2; 16])));
         assert_eq!(named(&players, "living room"), Ok(Id::from_bytes([2; 16])));
         assert_eq!(
-            named(&players, &Id::from_bytes([4; 16]).to_string()),
+            named(
+                &players,
+                &PlayerId::from(Id::from_bytes([4; 16])).to_string()
+            ),
             Ok(Id::from_bytes([4; 16]))
         );
         assert_eq!(
-            named(&players, &Id::from_bytes([3; 16]).to_string()),
+            named(
+                &players,
+                &PlayerId::from(Id::from_bytes([3; 16])).to_string()
+            ),
             Err("the named player is away")
         );
         assert_eq!(
-            named(&players, &Id::from_bytes([99; 16]).to_string()),
+            named(
+                &players,
+                &PlayerId::from(Id::from_bytes([99; 16])).to_string()
+            ),
             Err("no player has that ID")
         );
         assert_eq!(named(&players, "Porch"), Err("the named player is away"));
@@ -836,7 +844,8 @@ mod tests {
         let player = |byte: u8, name: &str| -> PlayerInfo {
             let id = Id::from_bytes([byte; 16]);
             serde_json::from_value(serde_json::json!({
-                "playerId": id, "name": name, "kind": "server", "serverId": id, "isLocal": false,
+                "playerId": PlayerId::from(id), "name": name, "kind": "server",
+                "serverId": ServerId::from(id), "isLocal": false,
                 "reachable": true, "sinceMs": 0,
             }))
             .unwrap()
@@ -849,8 +858,8 @@ mod tests {
             Err("more than one player has that name: use its ID")
         );
 
-        let other_id = Id::from_bytes([99; 16]).to_string();
-        let b_id = Id::from_bytes([2; 16]).to_string();
+        let other_id = PlayerId::from(Id::from_bytes([99; 16])).to_string();
+        let b_id = PlayerId::from(Id::from_bytes([2; 16])).to_string();
         let uuid_named = [player(1, &other_id), player(2, "Living Room")];
         assert_eq!(named(&uuid_named, &other_id), Ok(Id::from_bytes([1; 16])));
         let colliding = [player(1, &b_id), player(2, "Living Room")];

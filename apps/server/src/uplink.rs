@@ -21,6 +21,7 @@
 //! checks that the server there proves it holds the hub's pinned key
 //! before it presents its link session.
 
+use ritornel_contract::PlayerId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,11 +94,11 @@ const RETRY_AFTER_MS: i64 = 2_000;
 /// `call_wait`.
 fn wait_for(method: &str, call_wait: std::time::Duration) -> std::time::Duration {
     match method {
-        "corrections.lookup" => call_wait.max(crate::bounds::HUB_LOOKUP_WAIT),
+        "curation.lookup" => call_wait.max(crate::bounds::HUB_LOOKUP_WAIT),
         "devices.eject" | "devices.forget" | "devices.formats" => {
             call_wait.max(crate::bounds::HUB_DEVICE_WAIT)
         }
-        "history.setZones" => call_wait.max(crate::bounds::HUB_REBUILD_WAIT),
+        "history.setTimeZones" => call_wait.max(crate::bounds::HUB_REBUILD_WAIT),
         _ => call_wait,
     }
 }
@@ -414,9 +415,9 @@ impl Uplink {
     pub(crate) fn status(&self) -> HubStatus {
         let reach = lock(&self.reach).clone();
         HubStatus {
-            server_id: self.link.hub,
+            server_id: self.link.hub.into(),
             name: self.link.hub_name.clone(),
-            library_id: self.link.library_id,
+            library_id: self.link.library_id.into(),
             epoch: self.link.hub_epoch,
             routes: self.link.routes.clone(),
             linked_at_ms: self.link.linked_at_ms,
@@ -622,7 +623,7 @@ impl Uplink {
             })?;
         // The handshake proved the key; the hub's own word says it is still
         // the hub of this link.
-        if descriptor.server.server_id != self.link.hub {
+        if descriptor.server.server_id != self.link.hub.into() {
             return Err("another server answered there, not the hub the link names".to_owned());
         }
         if descriptor.server.role != ServerRole::Hub {
@@ -870,7 +871,8 @@ impl Uplink {
             if matches!(subscribe, Subscribe::Player(selected) if selected != player) {
                 continue;
             }
-            let params = serde_json::json!({ "topics": topics, "player":player });
+            let params =
+                serde_json::json!({ "topics": topics, "playerId":player.map(PlayerId::from) });
             match self.ask(&client, "events.subscribe", params) {
                 (Ok(_), _) => {}
                 // The hub refused: asking again would be refused again.
@@ -995,7 +997,7 @@ impl Uplink {
         let Some(client) = lock(&self.sessions).get(&session.id()).cloned() else {
             return;
         };
-        let params = serde_json::json!({ "topics": topics, "player":player });
+        let params = serde_json::json!({ "topics": topics, "playerId":player.map(PlayerId::from) });
         if let (Err(error), _) = self.ask(&client, "events.unsubscribe", params) {
             warn!(%error, "the hub's events could not be unsubscribed from");
             if !matches!(error, ritornel_client::Error::Call(_)) {
@@ -1049,7 +1051,8 @@ impl Uplink {
     async fn subscribe_media_topics(&self, client: &Client, player: Id) -> bool {
         let wait = wait_for("events.subscribe", self.call_wait);
         for (scope, topic) in [(Some(player), Topic::Playback), (None, Topic::Players)] {
-            let params = serde_json::json!({ "topics": [topic], "player": scope });
+            let params =
+                serde_json::json!({ "topics": [topic], "playerId": scope.map(PlayerId::from) });
             let sent = self
                 .wait_async(Some(wait), client.call_raw("events.subscribe", params))
                 .await
@@ -1250,20 +1253,20 @@ async fn restore(uplink: &Arc<Uplink>) {
     let _ = tokio::task::spawn_blocking(move || uplink.restore()).await;
 }
 
-/// Maximum concurrent read-only diagnostic calls (`inspect.runtime`,
-/// `server.logs`) running off the satellite presence loop.
+/// Maximum concurrent read-only diagnostic calls (`ops.runtime`,
+/// `ops.logs`) running off the satellite presence loop.
 const MAX_CONCURRENT_DIAGNOSTICS: usize = 4;
 
 /// Handles incoming hub commands independently of the presence socket's reader:
 /// playback and handoff commands run strictly in arrival order, while read-only
-/// diagnostics (`inspect.runtime`, `server.logs`) run concurrently on bounded
+/// diagnostics (`ops.runtime`, `ops.logs`) run concurrently on bounded
 /// tasks so a slow log tail or disk walk cannot stall playback control.
 async fn answer_player_calls(
     core: &Arc<crate::dispatch::Core>,
     client: &Arc<Client>,
     mut requests: tokio::sync::mpsc::Receiver<ritornel_contract::Request>,
 ) {
-    use ritornel_contract::methods::{InspectRuntime, Method, ServerLogsCall};
+    use ritornel_contract::methods::{Method, OpsLogsCall, OpsRuntime};
     // A hub gets playback access on this satellite's player.
     // Its session has no library views or subscriptions from other clients,
     // and is none this server issued.
@@ -1280,7 +1283,7 @@ async fn answer_player_calls(
     while let Some(request) = requests.recv().await {
         if matches!(
             request.method.as_str(),
-            InspectRuntime::NAME | ServerLogsCall::NAME
+            OpsRuntime::NAME | OpsLogsCall::NAME
         ) {
             let Ok(permit) = Arc::clone(&diag_permits).try_acquire_owned() else {
                 let busy = ritornel_contract::Response {
@@ -1566,7 +1569,7 @@ pub(crate) mod wait_tests {
         let usual = Duration::from_secs(8);
         assert_eq!(super::wait_for("library.status", usual), usual);
         assert_eq!(
-            super::wait_for("corrections.lookup", usual),
+            super::wait_for("curation.lookup", usual),
             crate::bounds::HUB_LOOKUP_WAIT
         );
         assert_eq!(
@@ -1574,7 +1577,7 @@ pub(crate) mod wait_tests {
             crate::bounds::HUB_DEVICE_WAIT
         );
         assert_eq!(
-            super::wait_for("history.setZones", usual),
+            super::wait_for("history.setTimeZones", usual),
             crate::bounds::HUB_REBUILD_WAIT
         );
     }
@@ -1645,7 +1648,7 @@ mod relay_tests {
             params: Some(json!({
                 "topic": "servers",
                 "server": {
-                    "serverId": "00000000-0000-7000-8000-000000000001",
+                    "serverId": "server_00000000000070008000000000000001",
                     "name": "Hub",
                     "role": "hub",
                     "isThisServer": true,
@@ -1832,7 +1835,7 @@ mod relay_tests {
 
     #[tokio::test]
     async fn detached_diagnostic_releases_in_flight_guard_before_backpressured_respond() {
-        use ritornel_contract::methods::{InspectRuntime, Method};
+        use ritornel_contract::methods::{Method, OpsRuntime};
         use ritornel_contract::{Request, RequestId, Response};
 
         let (core, _scratch) = crate::testing::core();
@@ -1870,7 +1873,7 @@ mod relay_tests {
         req_tx
             .send(Request {
                 id: RequestId::Number(999),
-                method: InspectRuntime::NAME.to_owned(),
+                method: OpsRuntime::NAME.to_owned(),
                 params: None,
             })
             .await
@@ -1911,7 +1914,7 @@ mod relay_tests {
 
     #[tokio::test]
     async fn detached_diagnostic_registers_in_flight_before_spawn_returns() {
-        use ritornel_contract::methods::{InspectRuntime, Method};
+        use ritornel_contract::methods::{Method, OpsRuntime};
         use ritornel_contract::{Request, RequestId};
 
         let (core, _scratch) = crate::testing::core();
@@ -1923,13 +1926,13 @@ mod relay_tests {
         req_tx
             .try_send(Request {
                 id: RequestId::Number(1),
-                method: InspectRuntime::NAME.to_owned(),
+                method: OpsRuntime::NAME.to_owned(),
                 params: None,
             })
             .unwrap();
         drop(req_tx);
 
-        // Hold `core.stores` on a helper thread so the blocking `inspect.runtime`
+        // Hold `core.stores` on a helper thread so the blocking `ops.runtime`
         // call cannot finish before `wait_in_flight()` is polled (even under
         // CPU load), without holding an RwLock guard across `.await`.
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();

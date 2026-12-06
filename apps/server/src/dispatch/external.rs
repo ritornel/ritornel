@@ -30,7 +30,7 @@ use {
     crate::external::renderer::stream_endpoint,
     ritornel_contract::methods::{Method, PlaybackGet, QueueWindow},
     ritornel_contract::{
-        DeviceKind, Event, OutputInfo, OutputMode, PlaybackStatus, PlayedVia, PlayerKind,
+        Event, HardwareKind, OutputInfo, OutputMode, PlaybackStatus, PlayedVia, PlayerKind,
         PlayerSummary, Repeat,
     },
     ritornel_engine::Error as EngineError,
@@ -524,7 +524,7 @@ impl Core {
         let setup = PlayerSetup {
             server_id: self.server_id,
             player_id: id,
-            device: Some((DeviceKind::Speaker, PlayedVia::Upnp)),
+            device: Some((HardwareKind::Speaker, PlayedVia::Upnp)),
             run,
             clock: Arc::clone(&self.clock),
             timekeeper: Arc::new(SystemTimekeeper),
@@ -703,10 +703,10 @@ impl Core {
                 None => (PlaybackStatus::Stopped, None, None),
             };
             PlayerInfo {
-                player_id: id,
+                player_id: id.into(),
                 name: seen.name,
                 kind: PlayerKind::External,
-                server_id: self.server_id,
+                server_id: self.server_id.into(),
                 is_local: false,
                 reachable: device.is_some_and(|device| device.reachable),
                 since_ms: seen.since_ms,
@@ -865,6 +865,7 @@ pub(crate) async fn follow_devices(core: Arc<Core>) {
 #[cfg(test)]
 #[cfg(feature = "upnp")]
 mod tests {
+    use ritornel_contract::{CommandId, PlayerId, QueueEntryId};
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::{Duration, Instant};
 
@@ -900,8 +901,11 @@ mod tests {
         async fn new() -> Self {
             let (core, scratch) = crate::testing::core_with(Self::services());
             let hub = Self::on(core, scratch).await;
-            hub.call("library.create", json!({ "idempotencyKey": key(1) }))
-                .await;
+            hub.call(
+                "library.create",
+                json!({ "commandId": CommandId::from(key(1)) }),
+            )
+            .await;
             hub
         }
 
@@ -947,7 +951,8 @@ mod tests {
 
         async fn mute(&self, byte: u8) {
             let mute = json!({
-                "player": self.device.player_id, "idempotencyKey": key(byte), "muted": true
+                "playerId": PlayerId::from(self.device.player_id),
+                "commandId": CommandId::from(key(byte)), "muted": true
             });
             self.call("playback.set", mute).await;
         }
@@ -1079,7 +1084,10 @@ mod tests {
         let hub = Hub::new().await;
         let player = hub.device.player_id;
         let set = |byte: u8, what: Value| {
-            let mut params = json!({ "player": player, "idempotencyKey": key(byte) });
+            let mut params = json!({
+                "playerId": PlayerId::from(player),
+                "commandId": CommandId::from(key(byte)),
+            });
             params
                 .as_object_mut()
                 .unwrap()
@@ -1087,7 +1095,13 @@ mod tests {
             let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
             tokio::task::spawn_blocking(move || core.call(&session, "playback.set", Some(params)))
         };
-        let state = async || hub.call("playback.get", json!({ "player": player })).await;
+        let state = async || {
+            hub.call(
+                "playback.get",
+                json!({ "playerId": PlayerId::from(player) }),
+            )
+            .await
+        };
         let accepted = set(3, json!({ "volume": 0.5 })).await.unwrap().unwrap();
         assert_eq!(state().await["volume"], 0.5);
 
@@ -1146,7 +1160,11 @@ mod tests {
             ..hub.device.clone()
         }));
         let id = hub.device.player_id;
-        let set = json!({ "player": id, "idempotencyKey": key(3), "volume": 0.2 });
+        let set = json!({
+            "playerId": PlayerId::from(id),
+            "commandId": CommandId::from(key(3)),
+            "volume": 0.2,
+        });
         let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
         let refused =
             tokio::task::spawn_blocking(move || core.call(&session, "playback.set", Some(set)))
@@ -1194,8 +1212,9 @@ mod tests {
         device.control.device.renderer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
         hub.finds(Some(device));
         let movement = json!({
-            "from": hub.core.server_id(), "to": hub.device.player_id, "entryId": entry,
-            "idempotencyKey": key(5)
+            "from": PlayerId::from(hub.core.server_id()),
+            "to": PlayerId::from(hub.device.player_id), "entryId": QueueEntryId::from(entry),
+            "commandId": CommandId::from(key(5))
         });
         let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
         let refused = tokio::task::spawn_blocking(move || {
@@ -1209,7 +1228,11 @@ mod tests {
         let state = hub.call("playback.get", json!({})).await;
         assert_eq!(
             (&state["status"], &state["entryId"], &state["queueLength"]),
-            (&json!("playing"), &json!(entry), &json!(2))
+            (
+                &json!("playing"),
+                &json!(QueueEntryId::from(entry)),
+                &json!(2)
+            )
         );
         // Nothing was journaled, nor made for the device.
         let pending = hub
@@ -1231,7 +1254,11 @@ mod tests {
             task.await.unwrap();
         }
         let id = hub.device.player_id;
-        let mute = json!({ "player": id, "idempotencyKey": key(4), "muted": false });
+        let mute = json!({
+            "playerId": PlayerId::from(id),
+            "commandId": CommandId::from(key(4)),
+            "muted": false,
+        });
         let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
         let refused =
             tokio::task::spawn_blocking(move || core.call(&session, "playback.set", Some(mute)))
@@ -1280,9 +1307,10 @@ mod tests {
             let clear_thread = std::thread::spawn(move || {
                 core_clear.call(
                     &session_clear,
-                    "queue.clear",
+                    "queue.edit",
                     Some(json!({
-                        "idempotencyKey": key(41),
+                        "type": "clear",
+                        "commandId": CommandId::from(key(41)),
                         "expectedRevision": rev_before,
                     })),
                 )
@@ -1364,11 +1392,11 @@ mod tests {
                 let tracks = core
                     .call(
                         &session,
-                        "sources.tracks",
+                        "sources.items",
                         Some(json!({ "path": path.join("music").display().to_string() })),
                     )
                     .unwrap();
-                (step, tracks["tracks"][0]["appearanceId"].clone())
+                (step, tracks["tracks"][0]["trackId"].clone())
             })
             .await
             .unwrap()
@@ -1384,8 +1412,8 @@ mod tests {
                 &session,
                 "playback.play",
                 Some(json!({
-                    "idempotencyKey": key(42),
-                    "source": { "type": "tracks", "ids": [track_id] },
+                    "commandId": CommandId::from(key(42)),
+                    "source": { "type": "tracks", "trackIds": [track_id] },
                 })),
             )
             .unwrap();
@@ -1423,7 +1451,7 @@ mod tests {
             core.call(
                 &session,
                 "playback.pause",
-                Some(json!({ "idempotencyKey": key(43) })),
+                Some(json!({ "commandId": CommandId::from(key(43)) })),
             )
             .unwrap();
             let mut saw_paused = false;

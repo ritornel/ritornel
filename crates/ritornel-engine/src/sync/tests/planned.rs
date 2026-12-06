@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{
-    Format, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceBasis,
-    SyncDeviceChoice, SyncDeviceHow, SyncDeviceWhenFull,
+    DeviceBasis, DeviceChoice, DeviceHow, DeviceWhenFull, Format, SyncActionKind as Kind,
+    SyncActionReason as Reason,
 };
 use ritornel_device::{Digest, Object, ObjectKey, ObjectKeyKind, ObjectPath, Signature, Storage};
 
@@ -51,7 +51,7 @@ fn made(n: i64, bytes: u64) -> Made {
     Made {
         key: key(n, "Kites", Codec::Flac, 1),
         codec: Codec::Flac,
-        how: SyncDeviceHow::AsIs,
+        how: DeviceHow::AsIs,
         size: FileSize { bytes, exact: true },
         encode_ms: 0,
         item: n,
@@ -112,7 +112,7 @@ impl States {
             settings: Settings {
                 reserve_bytes: Some(0),
                 limit_bytes: None,
-                when_full: SyncDeviceWhenFull::Ask,
+                when_full: DeviceWhenFull::Ask,
             },
             choices: Vec::new(),
             masters: HashMap::new(),
@@ -208,7 +208,7 @@ impl States {
             tracks: &self.tracks,
             baselines: &self.baselines,
             seen: &self.seen,
-            basis: SyncDeviceBasis::Live,
+            basis: DeviceBasis::Live,
             storage: self.storage,
             settings: self.settings,
             choices: &self.choices,
@@ -227,7 +227,7 @@ impl States {
         told(&self.plan())
     }
 
-    fn choose(&mut self, choice: SyncDeviceChoice) {
+    fn choose(&mut self, choice: DeviceChoice) {
         let conflict = self
             .plan()
             .actions
@@ -436,12 +436,12 @@ fn a_changed_file_waits_for_a_choice_bound_to_the_file_that_was_shown() {
         states
     };
     // The library's takes its place, and destroys that file and no other.
-    let library = choose(SyncDeviceChoice::KeepLibrary);
+    let library = choose(DeviceChoice::KeepLibrary);
     let plan = library.plan();
     assert_eq!(told(&plan), [(Kind::Replace, Reason::ChangedOnDevice, 1)]);
     assert_eq!(plan.actions[0].expect_old, Some(sig(9_000, 50)));
     // The device's stays, and what is still wanted there is blocked by it.
-    let device = choose(SyncDeviceChoice::KeepDevice);
+    let device = choose(DeviceChoice::KeepDevice);
     let plan = device.plan();
     assert_eq!(told(&plan), [(Kind::Blocked, Reason::PathTaken, 1)]);
     assert_eq!(
@@ -453,7 +453,7 @@ fn a_changed_file_waits_for_a_choice_bound_to_the_file_that_was_shown() {
     );
     assert_eq!(plan.unmanaged.len(), 1);
     // Nothing, for now.
-    let skip = choose(SyncDeviceChoice::Skip);
+    let skip = choose(DeviceChoice::Skip);
     let plan = skip.plan();
     assert_eq!(told(&plan), changed);
     assert!(breakers(&plan, &skip.settings).is_empty());
@@ -525,13 +525,13 @@ fn a_conflict_over_a_file_that_is_not_wanted_is_settled_by_its_choice() {
         (true, sig(4_500, 1), Reason::MasterGone),
         (false, sig(9_000, 50), Reason::ChangedOnDevice),
     ] {
-        let removed = of(gone, SyncDeviceChoice::KeepLibrary);
+        let removed = of(gone, DeviceChoice::KeepLibrary);
         assert_eq!(told(&removed), [(Kind::Remove, reason, 1)]);
         assert_eq!(removed.actions[0].expect_old, Some(shown));
-        let kept = of(gone, SyncDeviceChoice::KeepDevice);
+        let kept = of(gone, DeviceChoice::KeepDevice);
         assert!(kept.actions.is_empty());
         assert_eq!(kept.close[0].reason, EndReason::Unmanaged);
-        let skipped = of(gone, SyncDeviceChoice::Skip);
+        let skipped = of(gone, DeviceChoice::Skip);
         assert_eq!(told(&skipped), [(Kind::Conflict, reason, 1)]);
         assert!(skipped.close.is_empty());
     }
@@ -646,7 +646,7 @@ fn of_two_files_of_a_track_the_one_that_is_as_it_would_be_written_is_its_own() {
 fn a_file_given_up_to_the_device_is_unmanaged_in_the_room_after() {
     let mut states = States::new();
     states.holds(1, 4_500).masters.insert(1, Master::Gone);
-    states.choose(SyncDeviceChoice::KeepDevice);
+    states.choose(DeviceChoice::KeepDevice);
     let plan = states.plan();
     assert_eq!(plan.room.now.managed_bytes, 5_000);
     let after = plan.room.after.unwrap();
@@ -752,7 +752,7 @@ fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
         plan.wanted,
         [(
             SOURCE,
-            ritornel_contract::SyncDeviceAmount {
+            ritornel_contract::DeviceAmount {
                 albums: 1,
                 tracks: 5,
                 bytes: 27_000,
@@ -761,7 +761,7 @@ fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
     );
     assert_eq!(
         plan.wanted_total,
-        ritornel_contract::SyncDeviceAmount {
+        ritornel_contract::DeviceAmount {
             albums: 1,
             tracks: 5,
             bytes: 27_000,
@@ -775,7 +775,7 @@ fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
     assert_eq!(split.wanted[0].1.albums + split.wanted[1].1.albums, 2);
     assert_eq!(
         split.wanted_total,
-        ritornel_contract::SyncDeviceAmount {
+        ritornel_contract::DeviceAmount {
             albums: 1,
             tracks: 5,
             bytes: 27_000,
@@ -783,7 +783,7 @@ fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
     );
     assert_eq!(plan.room.over_bytes, Some(29_000 - 15_000));
     assert_eq!(breakers(&plan, &states.settings), [Breaker::DoesNotFit]);
-    states.settings.when_full = SyncDeviceWhenFull::Fill;
+    states.settings.when_full = DeviceWhenFull::Fill;
     assert!(breakers(&states.plan(), &states.settings).is_empty());
     // An album goes whole: its second track does not fit, so it is cut.
     let mut states = States::new();
@@ -893,7 +893,7 @@ fn the_room_is_what_is_free_and_managed_less_the_reserve_and_what_must_stay() {
     let default = Settings {
         reserve_bytes: None,
         limit_bytes: None,
-        when_full: SyncDeviceWhenFull::Ask,
+        when_full: DeviceWhenFull::Ask,
     };
     let of = |total_bytes| {
         default.reserve(&Storage {
@@ -941,10 +941,10 @@ fn the_figures_say_what_is_estimated_and_what_skipping_retags_saves() {
     let mut states = States::new();
     let mut encoded = made(1, 30_000);
     encoded.size.exact = false;
-    encoded.how = SyncDeviceHow::Encode;
+    encoded.how = DeviceHow::Encode;
     encoded.encode_ms = 400_000;
     let mut cached = made(2, 10_000);
-    cached.how = SyncDeviceHow::Encode;
+    cached.how = DeviceHow::Encode;
     let mut retagged = made(3, 20_000);
     retagged.key = key(3, "Lanterns", Codec::Flac, 1);
     let mut recovered = made(4, 40_000);
@@ -1255,7 +1255,7 @@ fn persistent_key_conflicts_resolve_by_key_and_drop_without_path_taken() {
     };
 
     // KeepLibrary -> Replace with Assigned destination + old persistent key.
-    states.choices = vec![choice_for(SyncDeviceChoice::KeepLibrary)];
+    states.choices = vec![choice_for(DeviceChoice::KeepLibrary)];
     let keep_lib = states.plan_with_kind(ObjectKeyKind::Persistent);
     assert_eq!(
         told(&keep_lib),
@@ -1268,7 +1268,7 @@ fn persistent_key_conflicts_resolve_by_key_and_drop_without_path_taken() {
     ));
 
     // KeepDevice -> closes baseline as Unmanaged and adds a fresh copy (never PathTaken).
-    states.choices = vec![choice_for(SyncDeviceChoice::KeepDevice)];
+    states.choices = vec![choice_for(DeviceChoice::KeepDevice)];
     let keep_dev = states.plan_with_kind(ObjectKeyKind::Persistent);
     assert_eq!(told(&keep_dev), [(Kind::Add, Reason::Rule, 1)]);
     assert_eq!(
@@ -1287,7 +1287,7 @@ fn out_of_band_metadata_plans_zero_byte_retag_for_tags_and_cover_and_replace_for
     let mp3 = |n: i64, title: &str, cover: u8, bytes: u64, encode_ms: u64| Made {
         key: key(n, title, Codec::Mp3, cover),
         codec: Codec::Mp3,
-        how: SyncDeviceHow::AsIs,
+        how: DeviceHow::AsIs,
         size: FileSize { bytes, exact: true },
         encode_ms,
         item: n,

@@ -74,7 +74,7 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
                 .filter_map(|row| match row {
                     Row::Song(s) => {
                         let codec = s.copies.first().map(|copy| copy.format.codec.clone());
-                        Some((codec.unwrap(), s.appearance_id.to_string()))
+                        Some((codec.unwrap(), s.track_id.to_string()))
                     }
                     _ => None,
                 })
@@ -125,7 +125,7 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
     let items = sent["transcodes"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     for (item, id) in items.iter().zip([mp3, flac]) {
-        assert_eq!(item["appearanceId"], id);
+        assert_eq!(item["trackId"], id);
         assert_eq!(item["outcome"], "passed_through");
     }
     // One that cannot be sent says nothing of the others, and the command

@@ -1,6 +1,7 @@
 //! Moving an existing queue and listen between players.
 
-use crate::{Id, PlayContext, Repeat};
+use crate::{CommandId, HandoffId, ListenerId, ObservationId, PlayerId, QueueEntryId, TrackId};
+use crate::{PlayContext, Repeat};
 use serde::{Deserialize, Serialize};
 
 /// A move of one current queue entry between two places from `players.list`.
@@ -9,13 +10,13 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackMoveParams {
     /// Retry this move using the same key.
-    pub idempotency_key: Id,
+    pub command_id: CommandId,
     /// Player currently holding the queue.
-    pub from: Id,
+    pub from: PlayerId,
     /// Player that should receive the queue.
-    pub to: Id,
+    pub to: PlayerId,
     /// Stable ID of the current entry.
-    pub entry_id: Id,
+    pub entry_id: QueueEntryId,
 }
 
 /// An entry in queue order. Shuffle positions preserve the separate play order.
@@ -24,9 +25,9 @@ pub struct PlaybackMoveParams {
 #[serde(rename_all = "camelCase")]
 pub struct HandoffEntry {
     /// Stable ID of the current entry.
-    pub entry_id: Id,
+    pub entry_id: QueueEntryId,
     /// Track appearance to play.
-    pub appearance_id: Id,
+    pub track_id: TrackId,
     /// How this track was queued.
     pub context: PlayContext,
     /// Position in the shuffled play order, when enabled.
@@ -41,7 +42,7 @@ pub struct HandoffSnapshot {
     /// All entries in ordinary queue order.
     pub entries: Vec<HandoffEntry>,
     /// Stable ID of the current entry.
-    pub entry_id: Id,
+    pub entry_id: QueueEntryId,
     /// Playback position within the current entry.
     pub position_ms: u64,
     /// Whether to start playback when the queue arrives.
@@ -51,9 +52,9 @@ pub struct HandoffSnapshot {
     /// Repeat mode to carry with the queue.
     pub repeat: Repeat,
     /// Source listen to continue when audio starts.
-    pub listen: Option<Id>,
+    pub observation_id: Option<ObservationId>,
     /// Library listener for the continued listen.
-    pub listener: Option<Id>,
+    pub listener_id: Option<ListenerId>,
     /// Source revision used to guard a delayed release.
     pub queue_revision: u64,
 }
@@ -69,7 +70,7 @@ pub enum LinkHandoffParams {
     /// A probe without a snapshot returns the load receipt or retires this attempt.
     Load {
         movement: PlaybackMoveParams,
-        attempt: Id,
+        attempt: HandoffId,
         snapshot: Option<HandoffSnapshot>,
     },
     Release {

@@ -21,8 +21,8 @@ struct ContractChecks {
             precondition(RitornelID<PlayKind>(rawValue: bad) == nil)
         }
 
-        let uuid = "01234567-89ab-cdef-8123-456789abcdef"
-        let ids = #""deviceId":"\#(uuid)","idempotencyKey":"\#(uuid)""#
+        let raw = "0123456789abcdef8123456789abcdef"
+        let ids = #""deviceId":"device_\#(raw)","commandId":"command_\#(raw)""#
         let resets: [(String, Patch<String>, Patch<Int64>)] = [
             ("", .omit, .omit),
             (#","iconKey":null,"coverPx":null,"reserveBytes":null,"limitBytes":null,"remindAfterDays":null"#, .clear, .clear),
@@ -30,7 +30,7 @@ struct ContractChecks {
         ]
         for (members, icon, number) in resets {
             let text = "{" + ids + members + "}"
-            let params = try read(SetSyncDeviceParams.self, text)
+            let params = try read(SetDeviceParams.self, text)
             precondition(params.iconKey == icon)
             precondition([params.coverPx, params.reserveBytes, params.limitBytes, params.remindAfterDays].allSatisfy { $0 == number })
             let encoded = try json(params)
@@ -38,7 +38,7 @@ struct ContractChecks {
             precondition(encoded == original)
         }
 
-        let minimal = #"{"appearanceId":"\#(uuid)"}"#
+        let minimal = #"{"trackId":"track_\#(raw)"}"#
         let summary = try read(ToServer.TrackSummary.self, minimal)
         precondition(!summary.loved)
         precondition((try? read(FromServer.TrackSummary.self, minimal)) == nil)
@@ -48,13 +48,13 @@ struct ContractChecks {
         let _: KeyPath<ToServer.PlaybackEvent, ToServer.PlaybackState> = \.state
         let _: KeyPath<FromServer.PlaybackEvent, FromServer.PlaybackState> = \.state
 
-        let sync = try read(SyncDeviceSyncParams.self, "{" + ids + #","planRevision":0}"#)
+        let sync = try read(DeviceSyncParams.self, "{" + ids + #","planRevision":0}"#)
         precondition(!sync.beginAgain && !sync.acceptCut && !sync.skipRetags)
         let future = try read(ServerRole.self, #""future""#)
         let encodedRole = try json(future)
         precondition(future == .unrecognized("future") && encodedRole == .string("future"))
         precondition((try? read(HealthStatus.self, #""future""#)) == nil)
-        for text in [#"{"type":"release_group","id":"\#(uuid)"}"#, #"{"type":"future","items":[3,true]}"#] {
+        for text in [#"{"type":"release_group","id":"releasegroup_\#(raw)"}"#, #"{"type":"future","items":[3,true]}"#] {
             let album = try read(AlbumRef.self, text)
             let encoded = try json(album)
             let original = try read(JSONValue.self, text)
@@ -66,7 +66,7 @@ struct ContractChecks {
         let headless = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
                                     capabilities: ["players"], permissions: Set(PERMISSIONS))
         let hubWithLookup = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
-                                         capabilities: ["lists", "corrections.lookup"], permissions: Set(PERMISSIONS))
+                                         capabilities: ["lists", "curation.lookup"], permissions: Set(PERMISSIONS))
         let hubWithLastfm = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
                                          capabilities: ["lastfm"], permissions: Set(PERMISSIONS))
         var older = peer
@@ -99,9 +99,9 @@ struct ContractChecks {
         precondition(canFeature(.lists, on: .satellite(peer, hub: hubWithLookup)))
         precondition(!canFeature(.lists, on: .satellite(peer, hub: nil)))
         precondition(!can(method: .listOpen, on: .satellite(peer, hub: nil)))
-        precondition(canFeature(.correctionsLookup, on: .satellite(peer, hub: hubWithLookup)))
-        precondition(!canFeature(.correctionsLookup, on: .satellite(peer, hub: peer)))
-        precondition(!canFeature(.correctionsLookup, on: .satellite(peer, hub: nil)))
+        precondition(canFeature(.curationLookup, on: .satellite(peer, hub: hubWithLookup)))
+        precondition(!canFeature(.curationLookup, on: .satellite(peer, hub: peer)))
+        precondition(!canFeature(.curationLookup, on: .satellite(peer, hub: nil)))
 
         let ticket = try read(SocketTicket.self, #"{"ticket":"SENTINEL_SWIFT_TICKET","expiresInMs":60000}"#)
         precondition(ticket.ticket.rawValue == "SENTINEL_SWIFT_TICKET")

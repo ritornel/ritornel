@@ -375,7 +375,7 @@ impl SyntheticPeer {
     /// One-time invite link pointing at this peer's loopback endpoint.
     pub fn invite_link(&self) -> InviteLink {
         InviteLink {
-            hub: self.core.server_id,
+            hub: self.core.server_id.into(),
             key: self.public_key(),
             routes: vec![self.endpoint.to_string()],
             secret: self.core.invite_secret,
@@ -425,7 +425,7 @@ impl PeerCore {
     fn public_descriptor_value(&self, state: &MutableState, nonce: Option<&[u8]>) -> Value {
         let range = self.config.contract_range;
         let desc = PublicDescriptor {
-            server_id: self.server_id,
+            server_id: self.server_id.into(),
             name: self.config.name.clone(),
             role: ServerRole::Hub,
             revision: state.revision,
@@ -443,7 +443,7 @@ impl PeerCore {
             public_key: Some(hex::encode(&self.signer.public_key())),
             proof: nonce.map(|bytes| {
                 hex::encode(&self.signer.sign(&descriptor_proof(
-                    self.server_id,
+                    self.server_id.into(),
                     range.version,
                     range.min,
                     bytes,
@@ -488,7 +488,7 @@ impl PeerCore {
     fn servers_event_struct(&self, state: &MutableState) -> ServersEvent {
         ServersEvent {
             server: ServerInfo {
-                server_id: self.server_id,
+                server_id: self.server_id.into(),
                 name: self.config.name.clone(),
                 role: ServerRole::Hub,
                 is_this_server: true,
@@ -652,7 +652,7 @@ async fn handle_link(
                 &key,
                 &link_request_proof(
                     core.server_id,
-                    asked.server_id,
+                    asked.server_id.into(),
                     asked.contract_version,
                     asked.min_contract_version,
                     &secret,
@@ -677,7 +677,7 @@ async fn handle_link(
 
     let granted = LinkGranted {
         token: SecretString::new(core.link_token.clone()),
-        library_id: core.library_id,
+        library_id: core.library_id.into(),
         epoch: 1,
     };
     let mut value = serde_json::to_value(granted).unwrap_or(Value::Null);
@@ -858,14 +858,15 @@ async fn dispatch_rpc(
                     topics.remove(topic);
                 }
             }
-            let server = if is_sub && parsed.player.is_none() && topics.contains(&Topic::Servers) {
+            let server = if is_sub && parsed.player_id.is_none() && topics.contains(&Topic::Servers)
+            {
                 let state = core.state.lock().await;
                 Some(core.servers_event_struct(&state))
             } else {
                 None
             };
             let result = Subscriptions {
-                player: parsed.player,
+                player_id: parsed.player_id,
                 topics: topics.iter().copied().collect(),
                 server,
             };
@@ -912,12 +913,12 @@ pub async fn probe_hub_descriptor(
         .as_deref()
         .and_then(hex::decode_array::<64>)
         .ok_or_else(|| PeerError::Verification("missing or malformed descriptor proof".into()))?;
-    let valid = desc.server_id == hub_id
+    let valid = desc.server_id == hub_id.into()
         && desc.public_key.as_deref() == Some(hex::encode(&key).as_str())
         && verify_signature(
             &key,
             &descriptor_proof(
-                hub_id,
+                hub_id.into(),
                 desc.contract_version,
                 desc.min_contract_version,
                 nonce,
@@ -944,11 +945,11 @@ pub async fn post_link_request(
 ) -> Result<(u16, String), PeerError> {
     let body = LinkRequest {
         secret: SecretString::new(hex::encode(&invite.secret)),
-        server_id: satellite_id,
+        server_id: satellite_id.into(),
         name: name.to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
-            invite.hub,
+            invite.hub.into(),
             satellite_id,
             range.version,
             range.min,

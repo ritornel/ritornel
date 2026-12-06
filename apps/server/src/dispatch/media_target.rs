@@ -19,13 +19,13 @@ use std::time::Duration;
 use ritornel_client::{Client, EventReceiver};
 use ritornel_contract::methods::{
     Method, PlaybackGet, PlaybackJump, PlaybackMove, PlaybackPlay, PlaybackResume, PlaybackSkip,
-    PlayersListCall, QueueAdd,
+    PlayersListCall, QueueEdit,
 };
 use ritornel_contract::{
-    ErrorCode, Event, Id, NoParams, PlaybackGetParams, PlaybackState, PlaybackStatus, RpcError,
-    TokenRole,
+    ErrorCode, Event, Id, NoParams, PlaybackGetParams, PlaybackState, PlaybackStatus, PlayerId,
+    RpcError, TokenRole,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinSet;
@@ -97,13 +97,22 @@ pub(super) fn plays_on(method: &str, params: Option<&Value>) -> Option<Option<Id
     let param = |name: &str| params.and_then(|params| params.get(name));
     let player = match method {
         PlaybackPlay::NAME | PlaybackResume::NAME | PlaybackSkip::NAME | PlaybackJump::NAME => {
-            "player"
+            "playerId"
         }
-        QueueAdd::NAME if param("playIfEmpty") == Some(&Value::Bool(true)) => "player",
+        QueueEdit::NAME
+            if param("type") == Some(&json!("add"))
+                && param("playIfEmpty") == Some(&Value::Bool(true)) =>
+        {
+            "playerId"
+        }
         PlaybackMove::NAME => "to",
         _ => return None,
     };
-    Some(param(player).and_then(|id| serde_json::from_value(id.clone()).ok()))
+    Some(
+        param(player)
+            .and_then(|id| serde_json::from_value::<PlayerId>(id.clone()).ok())
+            .map(Id::from),
+    )
 }
 
 impl Core {
@@ -299,7 +308,7 @@ impl Core {
             .is_ok_and(|list| {
                 list.players
                     .iter()
-                    .any(|row| row.player_id == player && row.reachable)
+                    .any(|row| row.player_id == player.into() && row.reachable)
             })
     }
 
@@ -457,8 +466,10 @@ impl Following {
     async fn take_event(&mut self, core: &Arc<Core>, event: Event) {
         match event {
             Event::Playback(playback)
-                if playback.player.or_else(|| core.uplink().map(|u| u.hub()))
-                    == Some(self.player) =>
+                if playback
+                    .player_id
+                    .or_else(|| (core.uplink().map(|u| u.hub())).map(Into::into))
+                    == Some(self.player.into()) =>
             {
                 if playback.state.status == PlaybackStatus::Stopped
                     || self.revision.is_some_and(|r| playback.state.revision < r)
@@ -506,7 +517,7 @@ impl Following {
     /// activity when hub event sessions are unavailable.
     async fn read(&mut self, core: &Arc<Core>) {
         let params = PlaybackGetParams {
-            player: Some(self.player),
+            player_id: Some(self.player.into()),
         };
         loop {
             let (player, plays) = (self.player, core.media_plays(self.id));

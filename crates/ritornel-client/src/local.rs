@@ -30,7 +30,7 @@ use std::time::Duration;
 /// How a program reads an environment variable.
 pub use ritornel_contract::local::Env;
 use ritornel_contract::local::{self, Preparing, PreparingJson, ServerJson};
-use ritornel_contract::{ContractRange, PublicDescriptor, SocketTicket};
+use ritornel_contract::{ContractRange, Id, PublicDescriptor, SocketTicket};
 use tokio::net::TcpStream;
 
 use crate::{Client, Credential, Error, NotRunning, http};
@@ -258,7 +258,7 @@ pub async fn find(data_dir: &Path) -> Result<LocalServer, Error> {
 
     let endpoint = named.endpoint;
     let descriptor = match tokio::time::timeout(ANSWER_WAIT, http::descriptor(endpoint)).await {
-        Ok(Ok(descriptor)) if descriptor.server_id == named.server_id => descriptor,
+        Ok(Ok(descriptor)) if Id::from(descriptor.server_id) == named.server_id => descriptor,
         Ok(Ok(_) | Err(Error::Protocol(_) | Error::Refused { .. })) => {
             return Err(not_running(NotRunning::AnotherServer(endpoint)));
         }

@@ -62,7 +62,7 @@ pub mod methods;
 pub mod transcode;
 pub use transcode::{
     JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome, TranscodeParams,
-    TranscodePruneParams,
+    TranscodePruneParams, TranscodeRunParams,
 };
 mod pages;
 mod patch;
@@ -91,13 +91,13 @@ pub use command::{CommandResult, LibraryCreateParams, LibraryCreated, Receipt, R
 pub use corrections::{
     AlbumShape, Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerParams, AnswerVerb,
     AnswerWritten, Answered, AnsweredCandidate, AnsweredLayout, AnsweredReply, AnswersParams,
-    CatalogueAlbum, Choice, ConfirmParams, Confirmation, CorrectionsSummary, DeclineParams, Disc,
-    DiscFile, DiscList, DiscLookup, DiscsParams, FileValue, KeepApartParams, LayoutMethod,
-    LookupDone, LookupOutcome, LookupParams, PreviewParams, PreviewShown, Proposal,
-    ProposalCandidate, ProposalChange, ProposalEvidence, ProposalGetParams, ProposalGot,
-    ProposalList, UndoParams,
+    CatalogueAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList,
+    CurationSummary, DeclineParams, Disc, DiscFile, DiscList, DiscLookup, DiscsParams, FileValue,
+    KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams, PreviewParams,
+    PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalEvidence, ProposalGetParams,
+    ProposalGot, UndoParams,
 };
-pub use device::{DeviceKind, Platform, PlayedVia};
+pub use device::{HardwareKind, Platform, PlayedVia};
 pub use error::{ErrorCode, ErrorData, RpcError};
 pub use event::{
     EVENT_METHOD, Event, JobsEvent, LibraryChange, LibraryEvent, ListEvent, ServersEvent,
@@ -109,51 +109,54 @@ pub use history::{
     HeardListParams, HeardOrder, HistoryAlbumParams, HistoryArtistParams, HistoryExportParams,
     HistoryExported, HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams,
     HistoryStream, MAX_HEARD, OnThisDay, OnThisDayParams, Phrase, Play, PlayCursor, PlayOutcome,
-    PlayedListen, PlayedTrack, RecentPlays, RecordPlayed, StreamLayer, TrackHistory,
-    TrackHistoryParams, YearPlays, YearSpan,
+    PlayedListen, PlayedTrack, RecentPlays, RecordPlayed, RecordingHistory, RecordingHistoryParams,
+    StreamLayer, YearPlays, YearSpan,
 };
-pub use id::{EntityId, Id, IdKind, NotAnId};
-pub use identity::{
-    Binding, DryRun, DryRunParams, FileFacts, ItemChange, ItemOutcome, Nearest, Penalties,
-    PolicyOverrides, PolicyValues, Review, ReviewCause, ReviewList,
+pub use id::{
+    ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,
+    HandoffId, Id, IdKind, ImageId, ImportRunId, JobId, LibraryId, ListenerId, NotAnId,
+    ObservationId, PlayId, PlayerId, ProposalId, QueueEntryId, RecordingId, ReleaseGroupId,
+    ReleaseId, ServerId, ServiceAccountId, ServiceAuthId, SessionId, SourceId, SourceItemId,
+    SyncActionId, SyncPlanId, SyncRuleId, SyncRunId, TrackId, kind,
 };
+pub use identity::{FileFacts, Nearest, Penalties, Review, ReviewCause, ReviewList};
 pub use imports::{
-    AppliedRun, ImportProblem, ImportReport, ImportRun, ImportRuns, ImportYear, ImportsGetParams,
-    ImportsJobStarted, ImportsRunParams, ImportsStageParams, ImportsStaged, JoinSample,
-    LATEST_STREAM_END, LONGEST_STREAM_MS, MAX_STREAMS_PER_PIECE, SpotifyStream, StreamTier,
-    TierJoins, is_track_uri,
+    AppliedRun, ImportAction, ImportProblem, ImportReport, ImportRun, ImportRuns, ImportYear,
+    ImportsGetParams, ImportsJobStarted, ImportsRunParams, ImportsStageParams, ImportsStaged,
+    JoinSample, LATEST_STREAM_END, LONGEST_STREAM_MS, MAX_STREAMS_PER_PIECE, SpotifyStream,
+    StreamTier, TierJoins, is_track_uri,
 };
 pub use inspect::{
     ActiveOutputRuntime, AudioRuntime, ColumnSchema, ConflictsReport, DbInspection, DbSummary,
-    EntityProvenance, IndexSchema, InspectConflictsParams, InspectDb, InspectEntityKind,
-    InspectEntityParams, InspectOrder, InspectPlayParams, InspectRuntimeParams, InspectTableParams,
-    InspectedAssignment, InspectedAudioAsset, InspectedDelivery, InspectedIdentifierClaim,
-    InspectedIdentityDecision, InspectedIdentityExclusion, InspectedIngestConflict,
-    InspectedMetadataClaim, InspectedObservation, InspectedOutboxItem, InspectedPlayCorrection,
-    InspectedSourceItem, InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage,
-    LibraryRevisionsParams, LinkRuntime, MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary,
-    OutboxDepths, PlayProvenance, QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus,
-    TableLayer, TableObjectKind, TablePage, TableSchema,
+    EntityProvenance, IndexSchema, InspectedAssignment, InspectedAudioAsset, InspectedDelivery,
+    InspectedIdentifierClaim, InspectedIdentityDecision, InspectedIdentityExclusion,
+    InspectedIngestConflict, InspectedMetadataClaim, InspectedObservation, InspectedOutboxItem,
+    InspectedPlayCorrection, InspectedSourceItem, InspectedSourceRevision, LibraryRevisionEntry,
+    LibraryRevisionsPage, LinkRuntime, MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary,
+    OpsConflictsParams, OpsDb, OpsEntityKind, OpsEntityParams, OpsOrder, OpsPlayParams,
+    OpsRevisionsParams, OpsRuntimeParams, OpsTableParams, OutboxDepths, PlayProvenance,
+    QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus, TableLayer, TableObjectKind,
+    TablePage, TableSchema,
 };
 pub use lastfm::{
     DeliveryCount, DoubtfulTrack, ImportSchedule, KeyParams, LastImport, LastfmReport,
     LastfmReportParams, LastfmStatus, LastfmSyncParams, LastfmSyncStarted, NearlyMatched,
-    ScrobblingParams, ScrobblingSet, SetZonesParams, SignInFinishParams, SignInFinished,
-    SignInStarted, SignedOut, SyncSummary, TrackDetail, TrackGetParams, TrackLove, ZonePeriod,
-    ZonePeriods, ZonesSet,
+    ScrobblingParams, ScrobblingSet, SetTimeZonesParams, SignInFinishParams, SignInFinished,
+    SignInStarted, SignedOut, SyncSummary, TimeZonePeriod, TimeZonePeriods, TimeZonesSet,
+    TrackDetail, TrackGetParams, TrackLove,
 };
 pub use library::{
-    Count, ImportPicturesParams, Job, JobCancelParams, JobCancelled, JobDetail, JobGetParams,
-    JobItem, JobState, JobTarget, JobsList, LibraryStats, PictureFolder, PictureFolders,
-    PicturesImported, ScanStartParams, ScanStarted, ScanSummary, Source, SourceAdded, SourceKind,
-    SourcesAddParams, SourcesList,
+    Count, EditMetadataParams, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams, Job,
+    JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget, JobsList,
+    LibraryStats, MetadataField, MetadataTarget, ScanStartParams, ScanStarted, ScanSummary, Source,
+    SourceAdded, SourceKind, SourcesAddParams, SourcesList,
 };
 pub use link::{
     Awake, HubCopy, HubStatus, InviteLink, LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite,
-    LinkInviteParams, LinkListenParams, LinkListened, LinkManageParams, LinkManaged,
+    LinkInviteParams, LinkManageParams, LinkManaged, LinkObservationParams, LinkObserved,
     LinkPingParams, LinkPinged, LinkPlayerEvent, LinkRenewParams, LinkRenewed, LinkRequest,
-    LinkStatus, LinkTracks, LinkTracksParams, ListenTaken, SatelliteStatus, link_renew_proof,
-    link_request_proof,
+    LinkSnapshot, LinkSnapshotParams, LinkStatus, ObservationTaken, SatelliteStatus,
+    link_renew_proof, link_request_proof,
 };
 pub use list::{
     AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, FILTER_VERSION, Filter, Format, GoneRow,
@@ -167,7 +170,7 @@ pub use methods::{
     visit_methods,
 };
 pub use pages::{
-    AlbumGetParams, AlbumPage, AlbumVersion, ArtColor, ArtistGetParams, ArtistPage, RecordType,
+    AlbumGetParams, AlbumPage, AlbumVersion, ArtistGetParams, ArtistPage, DominantColor, RecordType,
 };
 pub use patch::Patch;
 pub use permissions::{Permission, PermissionSet, TokenRole};
@@ -176,9 +179,9 @@ pub use playback::{
     OutputProblemReason, PlayContext, PlaySource, PlaybackChanged, PlaybackCommandParams,
     PlaybackEvent, PlaybackGetParams, PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams,
     PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent,
-    QueueAddParams, QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder,
-    QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Repeat, SkipDirection,
-    SourceTracks, SourcesTracksParams, TrackSummary,
+    QueueAddParams, QueueClearParams, QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams,
+    QueueOrder, QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Repeat,
+    SkipDirection, SourceItems, SourcesItemsParams, TrackSummary,
 };
 pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
 pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, SongFound};
@@ -186,9 +189,9 @@ pub use secret::{SecretString, SecretUrl};
 pub use server::{
     AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason,
     BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams, Dismissed, FreeDisk,
-    HelloParams, LibraryStatus, Limits, LogEntry, MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM,
-    NoParams, PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, PublicDescriptor,
-    RecordProblem, RecordProblemKind, RecordStatus, ServerInfo, ServerLogs, ServerLogsParams,
+    HealthProblem, HealthProblemKind, HealthReport, HelloParams, LibraryStatus, Limits, LogEntry,
+    MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM, NoParams, OpsLogs, OpsLogsParams, PlayerInfo,
+    PlayerKind, PlayerSummary, PlayersList, PresenceHello, PublicDescriptor, ServerInfo,
     ServerRole, ServerStatus, ServersList, Versions, WatchState, WatchStatus, WatchedFolder,
     WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
 };
@@ -204,12 +207,12 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 14;
+pub const CONTRACT_VERSION: u32 = 15;
 
 /// The oldest contract version this build accepts from a peer.
 ///
 /// Matches `min_contract_version` in `contract/version.toml`.
-pub const MIN_CONTRACT_VERSION: u32 = 14;
+pub const MIN_CONTRACT_VERSION: u32 = 15;
 
 /// A peer's advertised contract version and minimum accepted compatibility floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -287,8 +290,8 @@ pub enum Capability {
     Players,
     /// Portable device and folder sync (`devices.*`).
     Devices,
-    /// MusicBrainz disc lookup (`corrections.lookup`).
-    CorrectionsLookup,
+    /// MusicBrainz disc lookup (`curation.lookup`).
+    CurationLookup,
     /// Last.fm scrobbling, import, and sign-in (`lastfm.*`).
     Lastfm,
 }
@@ -304,7 +307,7 @@ impl Capability {
         Self::Playback,
         Self::Players,
         Self::Devices,
-        Self::CorrectionsLookup,
+        Self::CurationLookup,
         Self::Lastfm,
     ];
 
@@ -319,7 +322,7 @@ impl Capability {
             Self::Playback => capability::PLAYBACK,
             Self::Players => capability::PLAYERS,
             Self::Devices => capability::DEVICES,
-            Self::CorrectionsLookup => capability::CORRECTIONS_LOOKUP,
+            Self::CurationLookup => capability::CURATION_LOOKUP,
             Self::Lastfm => capability::LASTFM,
         }
     }
@@ -333,11 +336,7 @@ impl Capability {
     pub const fn is_forwarded(self) -> bool {
         matches!(
             self,
-            Self::EventsLibrary
-                | Self::Lists
-                | Self::Devices
-                | Self::CorrectionsLookup
-                | Self::Lastfm
+            Self::EventsLibrary | Self::Lists | Self::Devices | Self::CurationLookup | Self::Lastfm
         )
     }
 }
@@ -377,10 +376,10 @@ pub mod capability {
     pub const DEVICES: &str = "devices";
 
     /// The server can ask MusicBrainz about the library:
-    /// `corrections.lookup`. A server built without the catalogue refuses
-    /// it as `unavailable` ("MusicBrainz lookups" in
+    /// `curation.lookup`. A server built without the catalogue refuses
+    /// it as `unsupported` with the reason `not_built` ("MusicBrainz lookups" in
     /// docs/internals/corrections.md).
-    pub const CORRECTIONS_LOOKUP: &str = "corrections.lookup";
+    pub const CURATION_LOOKUP: &str = "curation.lookup";
 
     /// The server was built with Last.fm scrobbling and history import
     /// (`lastfm.*`). A server built without it answers `lastfm.status` with
@@ -413,7 +412,7 @@ pub mod route {
     /// credential: the invite's secret is the credential.
     pub const LINK: &str = "/v1/link";
 
-    /// A master, for a satellite to play: `GET /v1/audio/{appearanceId}/
+    /// A master, for a satellite to play: `GET /v1/audio/{trackId}/
     /// {sourceItemId}/{revision}` under this prefix, as `link.copies` names
     /// it. Only a link session reads it, with its token in the header.
     pub const AUDIO: &str = "/v1/audio";
@@ -424,7 +423,7 @@ pub mod route {
     /// Whether the server is up: a [`Health`]. It needs a credential.
     pub const HEALTH: &str = "/v1/health";
 
-    /// Covers: `GET /v1/art/{artId}/{size}` under this prefix. It takes the
+    /// Covers: `GET /v1/art/{imageId}/{size}` under this prefix. It takes the
     /// credential in a header, or a [media token](crate::MediaToken) in the
     /// query string, and nothing else takes a media token.
     pub const ART: &str = "/v1/art";

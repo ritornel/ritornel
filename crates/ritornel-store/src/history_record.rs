@@ -6,7 +6,7 @@
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use ritornel_contract::{DeviceKind, Id, Platform, PlayedVia};
+use ritornel_contract::{HardwareKind, Id, Platform, PlayedVia};
 
 use crate::{Error, cold};
 
@@ -81,7 +81,7 @@ pub struct ListenRecord {
     pub copy_kind: String,
     /// The hardware the sound came out of, where the player says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_kind: Option<DeviceKind>,
+    pub device_kind: Option<HardwareKind>,
     /// How that hardware played it, where the player says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<PlayedVia>,

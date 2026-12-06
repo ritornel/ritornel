@@ -5,8 +5,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use ritornel_contract::{
-    Format, ListKind, Query, SyncDeviceFormat, SyncDeviceHow, SyncDeviceRole, SyncDeviceUnit,
-    SyncDeviceWhenFull,
+    ArtistId, DeviceFormat, DeviceHow, DeviceRole, DeviceUnit, DeviceWhenFull, Format, ListKind,
+    Query, ReleaseGroupId, ReleaseId, TrackId,
 };
 use ritornel_device::{
     Description, Digest, Expected, MetadataMode, ObjectKey, ObjectKeyKind, ObjectPath, PlaySource,
@@ -16,6 +16,7 @@ use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::Candidate;
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::estimate::{FileSize, MasterFacts, NominalRatio, around, nominal_bytes};
 use super::names::Names;
@@ -52,11 +53,85 @@ pub struct SavedQuery {
     pub query: Query,
 }
 
+impl SavedQuery {
+    /// Reads one from `sync_rule.query_json`.
+    pub fn read(json: &str) -> Result<Self, serde_json::Error> {
+        let mut value: Value = serde_json::from_str(json)?;
+        if let Some(predicate) = value.pointer_mut("/query/filter/where") {
+            kept_ids(predicate, true);
+        }
+        serde_json::from_value(value)
+    }
+
+    /// Writes it as `sync_rule.query_json` keeps it.
+    pub fn stored(&self) -> Result<String, serde_json::Error> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(predicate) = value.pointer_mut("/query/filter/where") {
+            kept_ids(predicate, false);
+        }
+        serde_json::to_string(&value)
+    }
+}
+
+/// `sync_rule.query_json` keeps a filter's IDs bare and its songs as
+/// `appearanceIds`, as rules have always been written, while the wire names
+/// each ID's kind and its songs as `trackIds`. An ID already in the form
+/// asked for is left as it is.
+fn kept_ids(predicate: &mut Value, to_wire: bool) {
+    let Some(object) = predicate.as_object_mut() else {
+        return;
+    };
+    let (from, to) = if to_wire {
+        ("appearanceIds", "trackIds")
+    } else {
+        ("trackIds", "appearanceIds")
+    };
+    if let Some(songs) = object.remove(from) {
+        object.insert(to.to_owned(), songs);
+    }
+    for (key, value) in object.iter_mut() {
+        let each = value.as_array_mut().into_iter().flatten();
+        match key.as_str() {
+            "artistId" => kept_id::<ArtistId>(value, to_wire),
+            "artistIds" => each.for_each(|id| kept_id::<ArtistId>(id, to_wire)),
+            "trackIds" | "appearanceIds" => each.for_each(|id| kept_id::<TrackId>(id, to_wire)),
+            "albums" => each.for_each(|album| {
+                let release = album.get("type").and_then(Value::as_str) == Some("release");
+                match album.get_mut("id") {
+                    Some(id) if release => kept_id::<ReleaseId>(id, to_wire),
+                    Some(id) => kept_id::<ReleaseGroupId>(id, to_wire),
+                    None => {}
+                }
+            }),
+            "of" => each.for_each(|inner| kept_ids(inner, to_wire)),
+            _ => {}
+        }
+    }
+}
+
+/// One ID of [`kept_ids`], turned bare or typed.
+fn kept_id<T>(value: &mut Value, to_wire: bool)
+where
+    T: std::str::FromStr + std::fmt::Display + From<Id> + Into<Id>,
+{
+    let Some(text) = value.as_str() else {
+        return;
+    };
+    let swapped = if to_wire {
+        text.parse::<Id>().ok().map(|id| T::from(id).to_string())
+    } else {
+        text.parse::<T>().ok().map(|id| id.into().to_string())
+    };
+    if let Some(swapped) = swapped {
+        *value = Value::String(swapped);
+    }
+}
+
 /// A target's settings, as a plan needs them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncSettings {
     /// Its format.
-    pub format: SyncDeviceFormat,
+    pub format: DeviceFormat,
     /// The longest side of an embedded picture.
     pub cover_px: Option<u32>,
     /// Whether an MP3 also ends in an ID3v1 tag.
@@ -410,9 +485,9 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
                         reserve_bytes: unsigned(row, 4)?,
                         limit_bytes: unsigned(row, 5)?,
                         when_full: if when_full == "fill" {
-                            SyncDeviceWhenFull::Fill
+                            DeviceWhenFull::Fill
                         } else {
-                            SyncDeviceWhenFull::Ask
+                            DeviceWhenFull::Ask
                         },
                     },
                     unsigned(row, 7)?,
@@ -457,19 +532,19 @@ fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>,
     stored
         .into_iter()
         .map(|(id, role, unit, query, limit)| {
-            let saved: SavedQuery = serde_json::from_str(&query).map_err(Error::from)?;
+            let saved = SavedQuery::read(&query).map_err(Error::from)?;
             let limit = limit.and_then(|limit| usize::try_from(limit).ok());
             Ok(Rule {
                 id,
                 role: match role.as_str() {
-                    "always" => SyncDeviceRole::Always,
-                    "exclude" => SyncDeviceRole::Exclude,
-                    _ => SyncDeviceRole::InOrder,
+                    "always" => DeviceRole::Always,
+                    "exclude" => DeviceRole::Exclude,
+                    _ => DeviceRole::InOrder,
                 },
                 unit: if unit == "albums" {
-                    SyncDeviceUnit::Albums
+                    DeviceUnit::Albums
                 } else {
-                    SyncDeviceUnit::Tracks
+                    DeviceUnit::Tracks
                 },
                 rows: row_tracks(connection, saved.list, &saved.query, limit, now_ms)?,
             })
@@ -634,7 +709,7 @@ struct Chosen<'a> {
     copy: &'a CopyRow,
     codec: Codec,
     sent: Sent,
-    how: SyncDeviceHow,
+    how: DeviceHow,
     key: ProjectionKey,
     known: KnownEncode,
 }
@@ -816,7 +891,7 @@ fn build_tracks(
             .ok_or(Error::Corrupt("a source was chosen from no copy"))?;
         let gain = copy.gain.unwrap_or_default();
         let (sent, how, codec) = match pass {
-            Some(codec) => (Sent::AsIs(codec), SyncDeviceHow::AsIs, codec),
+            Some(codec) => (Sent::AsIs(codec), DeviceHow::AsIs, codec),
             None => {
                 let (sent, how) =
                     policy.encoded(&copy.codec, candidate.sample_rate_hz, candidate.bit_depth);
@@ -932,7 +1007,7 @@ impl SyncSnapshot {
     pub fn inputs_for(
         &self,
         plays: &[&str],
-        format: SyncDeviceFormat,
+        format: DeviceFormat,
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
         let mut settings = self.read.settings.clone();
@@ -1023,7 +1098,7 @@ impl LibraryStore {
         server: Id,
         roots: &HashMap<String, PathBuf>,
         device: &Description,
-        format: Option<SyncDeviceFormat>,
+        format: Option<DeviceFormat>,
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
         // A figure that came later would change the tags of every file sent.

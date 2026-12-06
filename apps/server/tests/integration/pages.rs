@@ -1,6 +1,6 @@
-//! Contract tests for an artist's page and an album's: `artist.get`,
-//! `album.get`, and the lists the pages read through views (an artist's
-//! discography and their songs on no record); and `history.track`, what
+//! Contract tests for an artist's page and an album's: `artists.get`,
+//! `albums.get`, and the lists the pages read through views (an artist's
+//! discography and their songs on no record); and `history.recording`, what
 //! Lean back says of a song. A real server inside the
 //! test, on an invented library with the hand-made showcase in it, talked
 //! to through `ritornel-client`.
@@ -13,14 +13,14 @@ use std::path::{Path, PathBuf};
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    AlbumGet, ArtistGet, ArtistsImportPictures, ArtistsPictureFolders, HistoryTrack, LibrarySearch,
-    ListOpen, ListSectionsCall,
+    AlbumsGet, ArtistsGet, HistoryRecording, ImagesFolders, ImagesImport, LibrarySearch, ListOpen,
+    ListSectionsCall,
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumRef, AlbumTile, ArtistGetParams, ArtistPage, ArtistRow, ErrorCode,
-    FILTER_VERSION, Filter, Id, ImportPicturesParams, ListKind, ListOpenParams, ListOpened,
-    MAX_SEARCH_RESULTS, NoParams, PictureFolder, Predicate, Query, RecordType, Row, SearchParams,
-    SearchResults, Shelf, SongRow, Sort, SortKey, TrackHistoryParams, ViewParams, Window,
+    FILTER_VERSION, Filter, Id, ImageFolder, ImportImagesParams, ListKind, ListOpenParams,
+    ListOpened, MAX_SEARCH_RESULTS, NoParams, Predicate, Query, RecordType, RecordingHistoryParams,
+    Row, SearchParams, SearchResults, Shelf, SongRow, Sort, SortKey, ViewParams, Window,
 };
 use ritornel_server::Bounds;
 
@@ -85,10 +85,12 @@ async fn coloured_artist(client: &Client, artist_id: Id) -> ArtistPage {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let page = client
-            .call::<ArtistGet>(&ArtistGetParams { artist_id })
+            .call::<ArtistsGet>(&ArtistGetParams {
+                artist_id: artist_id.into(),
+            })
             .await
             .unwrap();
-        if page.art_color.is_some() {
+        if page.dominant_color.is_some() {
             return page;
         }
         assert!(
@@ -453,13 +455,13 @@ async fn an_album_is_its_tracks_in_order_with_its_other_versions(via: Via) {
     // first, and names the other two.
     let window = tile("Northern Window");
     let page = client
-        .call::<AlbumGet>(&AlbumGetParams {
+        .call::<AlbumsGet>(&AlbumGetParams {
             album: window.album,
         })
         .await
         .unwrap();
     assert_eq!(page.tile.album, window.album);
-    assert_eq!(page.release_group_id, window.album.id());
+    assert_eq!(page.release_group_id, window.album.id().into());
     assert_eq!(page.tile.title.as_deref(), Some("Northern Window"));
     assert_eq!((page.tile.year, page.tile.track_count), (Some(1984), 11));
     assert_eq!(page.tracks.len(), 11);
@@ -507,13 +509,13 @@ async fn an_album_is_its_tracks_in_order_with_its_other_versions(via: Via) {
     // the one the group shows.
     let deluxe = page.versions[1].release_id;
     let page = client
-        .call::<AlbumGet>(&AlbumGetParams {
+        .call::<AlbumsGet>(&AlbumGetParams {
             album: AlbumRef::Release { id: deluxe },
         })
         .await
         .unwrap();
     assert_eq!(page.release_id, deluxe);
-    assert_eq!(page.release_group_id, window.album.id());
+    assert_eq!(page.release_group_id, window.album.id().into());
     assert_eq!(page.tile.album, AlbumRef::Release { id: deluxe });
     assert_eq!((page.tile.year, page.tracks.len()), (Some(2014), 16));
     assert_eq!(page.versions.len(), 2);
@@ -521,7 +523,7 @@ async fn an_album_is_its_tracks_in_order_with_its_other_versions(via: Via) {
 
     // Three discs, in disc and track order.
     let rooms = client
-        .call::<AlbumGet>(&AlbumGetParams {
+        .call::<AlbumsGet>(&AlbumGetParams {
             album: tile("Collected Rooms").album,
         })
         .await
@@ -552,7 +554,7 @@ async fn an_album_is_its_tracks_in_order_with_its_other_versions(via: Via) {
         .unwrap();
     let harbour = tiles(&harbour)[0].clone();
     let page = client
-        .call::<AlbumGet>(&AlbumGetParams {
+        .call::<AlbumsGet>(&AlbumGetParams {
             album: harbour.album,
         })
         .await
@@ -573,44 +575,44 @@ async fn an_artist_is_their_row_with_the_colour_of_their_picture(via: Via) {
     // No cover of the picture has been made: the call does not wait for
     // the picture to be read and decoded to answer.
     let first = client
-        .call::<ArtistGet>(&ArtistGetParams {
+        .call::<ArtistsGet>(&ArtistGetParams {
             artist_id: calla.artist_id,
         })
         .await
         .unwrap();
     assert_eq!(
-        (first.artist.clone(), first.art_color),
+        (first.artist.clone(), first.dominant_color),
         (calla.clone(), None)
     );
-    let page = coloured_artist(&client, calla.artist_id).await;
+    let page = coloured_artist(&client, calla.artist_id.into()).await;
     assert_eq!(page.artist, calla);
-    let art = page.artist.art_id.unwrap();
-    let color = page.art_color.expect("a painted cover has a colour");
+    let art = page.artist.image_id.unwrap();
+    let color = page.dominant_color.expect("a painted cover has a colour");
     assert!(color.hue < 360 && color.saturation <= 100);
     // Kept with the covers, and the same when asked again.
     let kept = running
         .scratch
         .data_dir()
         .join("cache/covers")
-        .join(format!("{art}.color"));
+        .join(format!("{}.color", Id::from(art)));
     assert!(kept.exists(), "{}", kept.display());
     let again = client
-        .call::<ArtistGet>(&ArtistGetParams {
+        .call::<ArtistsGet>(&ArtistGetParams {
             artist_id: calla.artist_id,
         })
         .await
         .unwrap();
-    assert_eq!(again.art_color, Some(color));
+    assert_eq!(again.dominant_color, Some(color));
 
     // An artist none of whose records has a cover has no colour either.
     let trio = artist(&client, "Bram Kowal Trio").await;
     let page = client
-        .call::<ArtistGet>(&ArtistGetParams {
+        .call::<ArtistsGet>(&ArtistGetParams {
             artist_id: trio.artist_id,
         })
         .await
         .unwrap();
-    assert_eq!((page.artist.art_id, page.art_color), (None, None));
+    assert_eq!((page.artist.image_id, page.dominant_color), (None, None));
     assert_eq!(page.artist.album_count, 2);
 
     // Names in other scripts are found and read back as written.
@@ -644,11 +646,8 @@ async fn an_artist_takes_their_portrait_from_a_picture_folder(via: Via) {
     let running = start().await;
     let client = running.greeted(via).await;
     let trio = artist(&client, "Bram Kowal Trio").await;
-    assert_eq!((trio.art_id, trio.portrait), (None, false));
-    let none = client
-        .call::<ArtistsPictureFolders>(&NoParams {})
-        .await
-        .unwrap();
+    assert_eq!((trio.image_id, trio.portrait), (None, false));
+    let none = client.call::<ImagesFolders>(&NoParams {}).await.unwrap();
     assert!(none.folders.is_empty() && none.last_import_at.is_none());
 
     // A picture folder whose one portrait is an invented cover.
@@ -666,28 +665,25 @@ async fn an_artist_takes_their_portrait_from_a_picture_folder(via: Via) {
         r#"{"format": 1, "chosen": {"portrait": {"file": "portrait.jpg", "by": "owner"}}}"#,
     )
     .unwrap();
-    let params = ImportPicturesParams {
-        idempotency_key: Id::from_bytes([9; 16]),
+    let params = ImportImagesParams {
+        command_id: (Id::from_bytes([9; 16])).into(),
         name: "artists".to_owned(),
         path: folder.to_str().unwrap().to_owned(),
     };
-    let imported = client.call::<ArtistsImportPictures>(&params).await.unwrap();
+    let imported = client.call::<ImagesImport>(&params).await.unwrap();
     assert_eq!(
         (imported.by_name, imported.by_mbid, imported.dropped),
         (1, 0, 0)
     );
     assert_eq!(
-        client.call::<ArtistsImportPictures>(&params).await.unwrap(),
+        client.call::<ImagesImport>(&params).await.unwrap(),
         imported
     );
     // The folder is listed with where it is, and the import with its counts.
-    let listed = client
-        .call::<ArtistsPictureFolders>(&NoParams {})
-        .await
-        .unwrap();
+    let listed = client.call::<ImagesFolders>(&NoParams {}).await.unwrap();
     assert_eq!(
         listed.folders,
-        [PictureFolder {
+        [ImageFolder {
             name: "artists".to_owned(),
             path: Some(params.path.clone()),
             portraits: 1,
@@ -698,18 +694,18 @@ async fn an_artist_takes_their_portrait_from_a_picture_folder(via: Via) {
 
     // Their row and their page draw them with it, in its colour.
     let trio = artist(&client, "Bram Kowal Trio").await;
-    assert!(trio.portrait && trio.art_id.is_some());
-    let page = coloured_artist(&client, trio.artist_id).await;
+    assert!(trio.portrait && trio.image_id.is_some());
+    let page = coloured_artist(&client, trio.artist_id.into()).await;
     assert_eq!(page.artist, trio);
 
     // A folder that is not a picture folder is refused.
-    let elsewhere = ImportPicturesParams {
-        idempotency_key: Id::from_bytes([10; 16]),
+    let elsewhere = ImportImagesParams {
+        command_id: (Id::from_bytes([10; 16])).into(),
         name: "music".to_owned(),
         path: running.scratch.root().to_str().unwrap().to_owned(),
     };
     assert_eq!(
-        refused(client.call::<ArtistsImportPictures>(&elsewhere).await),
+        refused(client.call::<ImagesImport>(&elsewhere).await),
         ErrorCode::Invalid
     );
 
@@ -717,7 +713,7 @@ async fn an_artist_takes_their_portrait_from_a_picture_folder(via: Via) {
     // no longer a picture folder.
     std::fs::remove_file(folder.join("index.json")).unwrap();
     assert_eq!(
-        client.call::<ArtistsImportPictures>(&params).await.unwrap(),
+        client.call::<ImagesImport>(&params).await.unwrap(),
         imported
     );
 
@@ -725,22 +721,18 @@ async fn an_artist_takes_their_portrait_from_a_picture_folder(via: Via) {
     let wrong = running.scratch.0.join("wrong");
     std::fs::create_dir_all(&wrong).unwrap();
     std::fs::write(wrong.join("index.json"), r#"{"format": 2}"#).unwrap();
-    let named = |key: u8, path: &Path| ImportPicturesParams {
-        idempotency_key: Id::from_bytes([key; 16]),
+    let named = |key: u8, path: &Path| ImportImagesParams {
+        command_id: (Id::from_bytes([key; 16])).into(),
         name: "faces".to_owned(),
         path: path.to_str().unwrap().to_owned(),
     };
     assert_eq!(
-        refused(
-            client
-                .call::<ArtistsImportPictures>(&named(11, &wrong))
-                .await
-        ),
+        refused(client.call::<ImagesImport>(&named(11, &wrong)).await),
         ErrorCode::Invalid
     );
     std::fs::write(folder.join("index.json"), r#"{"format": 1, "artists": []}"#).unwrap();
     let elsewhere = client
-        .call::<ArtistsImportPictures>(&named(12, &folder))
+        .call::<ImagesImport>(&named(12, &folder))
         .await
         .unwrap();
     assert_eq!(elsewhere.by_name, 1);
@@ -753,25 +745,27 @@ async fn what_the_library_does_not_have_is_not_found(via: Via) {
     assert_eq!(
         refused(
             client
-                .call::<ArtistGet>(&ArtistGetParams { artist_id: nothing })
+                .call::<ArtistsGet>(&ArtistGetParams {
+                    artist_id: nothing.into()
+                })
                 .await
         ),
         ErrorCode::NotFound
     );
     for album in [
-        AlbumRef::ReleaseGroup { id: nothing },
-        AlbumRef::Release { id: nothing },
+        AlbumRef::ReleaseGroup { id: nothing.into() },
+        AlbumRef::Release { id: nothing.into() },
     ] {
         assert_eq!(
-            refused(client.call::<AlbumGet>(&AlbumGetParams { album }).await),
+            refused(client.call::<AlbumsGet>(&AlbumGetParams { album }).await),
             ErrorCode::NotFound
         );
     }
     assert_eq!(
         refused(
             client
-                .call::<HistoryTrack>(&TrackHistoryParams {
-                    appearance_id: nothing
+                .call::<HistoryRecording>(&RecordingHistoryParams {
+                    track_id: nothing.into()
                 })
                 .await
         ),
@@ -794,14 +788,14 @@ async fn a_song_nobody_has_played_has_no_facts(via: Via) {
     .await
     .tiles();
     let page = client
-        .call::<AlbumGet>(&AlbumGetParams {
+        .call::<AlbumsGet>(&AlbumGetParams {
             album: records[0].album,
         })
         .await
         .unwrap();
     let history = client
-        .call::<HistoryTrack>(&TrackHistoryParams {
-            appearance_id: page.tracks[0].appearance_id,
+        .call::<HistoryRecording>(&RecordingHistoryParams {
+            track_id: page.tracks[0].track_id,
         })
         .await
         .unwrap();
@@ -857,7 +851,7 @@ async fn search_finds_names_as_they_are_typed_best_first(via: Via) {
     let titles: Vec<_> = found.albums.iter().map(|tile| tile.title.clone()).collect();
     assert_eq!(titles, [Some("Northern Window".to_owned())]);
     let page = client
-        .call::<AlbumGet>(&AlbumGetParams {
+        .call::<AlbumsGet>(&AlbumGetParams {
             album: found.albums[0].album,
         })
         .await

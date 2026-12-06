@@ -103,7 +103,7 @@ const LATE_CALLBACK_PROBLEM_THRESHOLD: u64 = 10;
 const MAX_WINDOW_BUCKETS: usize = 256;
 
 /// Since-boot audio pipeline diagnostic counters collected on the player's
-/// control thread and read by `inspect.runtime`, `server.status`, and
+/// control thread and read by `ops.runtime`, `server.status`, and
 /// satellite presence pings without taking the player lock.
 #[derive(Debug, Default)]
 pub(crate) struct AudioTelemetry {

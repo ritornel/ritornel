@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::Path;
 
 use ritornel_client::Client;
-use ritornel_client::contract::methods::{JobsGet, ScanStart, SourcesAdd, SourcesList};
+use ritornel_client::contract::methods::{JobsGet, LibraryScan, SourcesAdd, SourcesList};
 use ritornel_client::contract::{
     Id, Job, JobDetail, JobGetParams, JobState, NoParams, ScanStartParams, SourcesAddParams,
 };
@@ -54,25 +54,26 @@ async fn start(client: &Client, path: &str, name: &str) -> Result<Job, ritornel_
             .as_deref()
             .is_some_and(|root| same_folder(root, folder))
     }) {
-        Some(source) => source.source_id,
+        Some(source) => source.source_id.into(),
         None => {
             let idempotency_key = ritornel_client::idempotency_key()?;
-            client
+            (client
                 .call::<SourcesAdd>(&SourcesAddParams {
-                    idempotency_key,
+                    command_id: idempotency_key.into(),
                     name: name.to_owned(),
                     path: path.to_owned(),
                 })
                 .await?
                 .source
-                .source_id
+                .source_id)
+                .into()
         }
     };
     let idempotency_key = ritornel_client::idempotency_key()?;
     Ok(client
-        .call::<ScanStart>(&ScanStartParams {
-            idempotency_key,
-            source_id,
+        .call::<LibraryScan>(&ScanStartParams {
+            command_id: idempotency_key.into(),
+            source_id: source_id.into(),
         })
         .await?
         .job)
@@ -107,7 +108,7 @@ pub(crate) fn scan(args: &ScanArgs, env: local::Env<'_>, out: &mut dyn Write) ->
                 });
             }
             let show = jobs::progress(out, args.server.json, progress);
-            jobs::wait(client, job.job_id, show, |_| {}).await?;
+            jobs::wait(client, job.job_id.into(), show, |_| {}).await?;
             client
                 .call::<JobsGet>(&JobGetParams { job_id: job.job_id })
                 .await

@@ -2,8 +2,8 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use ritornel_contract::{
-    SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceDelivery,
-    SyncDeviceFormat, SyncDeviceKind, SyncDeviceLossyTarget, SyncDeviceNotSent,
+    DeviceDelivery, DeviceFormat, DeviceKind, DeviceLossyTarget, DeviceNotSent,
+    SyncActionKind as Kind, SyncActionReason as Reason,
 };
 use ritornel_device::{Digest, Expected, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token};
 use rusqlite::params;
@@ -56,7 +56,7 @@ fn probe() -> StoredProbe {
         model: Some("Zune".to_owned()),
         firmware: Some("03.30".to_owned()),
         mode: Some("mtpz".to_owned()),
-        logging: ritornel_contract::SyncDeviceLogging::On,
+        logging: ritornel_contract::DeviceLogging::On,
         device_ms: None,
         host_ms: None,
         log_clock: None,
@@ -157,12 +157,12 @@ fn add_zune_target(library: &LibraryStore, serial: &str) -> Id {
         .add_sync_target(
             request(),
             NewTarget {
-                kind: SyncDeviceKind::Player,
+                kind: DeviceKind::Portable,
                 family: "zune".to_owned(),
                 removable: true,
                 name: "Zune 120".to_owned(),
-                format: SyncDeviceFormat::Encode {
-                    target: SyncDeviceLossyTarget::Mp3 {
+                format: DeviceFormat::Encode {
+                    target: DeviceLossyTarget::Mp3 {
                         mode: ritornel_contract::transcode::Mp3::V0,
                     },
                 },
@@ -308,7 +308,7 @@ impl Rig {
         self.library
             .close_sync_run(
                 run,
-                ritornel_contract::SyncDeviceOutcome::Complete,
+                ritornel_contract::DeviceOutcome::Complete,
                 None,
                 None,
                 None,
@@ -411,7 +411,7 @@ impl Rig {
         self.library
             .close_sync_run(
                 run,
-                ritornel_contract::SyncDeviceOutcome::Complete,
+                ritornel_contract::DeviceOutcome::Complete,
                 None,
                 None,
                 None,
@@ -519,7 +519,7 @@ impl Rig {
         self.library
             .close_sync_run(
                 run,
-                ritornel_contract::SyncDeviceOutcome::Complete,
+                ritornel_contract::DeviceOutcome::Complete,
                 None,
                 None,
                 None,
@@ -711,8 +711,8 @@ fn counter_deltas_idle_narrowing_partial_reads_and_unmanaged_filtering() {
         assert_eq!(play.not_after_ms, Some(T0 + 2 * HOUR));
         assert_eq!(
             play.delivery,
-            SyncDeviceDelivery::NotSent {
-                why: SyncDeviceNotSent::Undated
+            DeviceDelivery::NotSent {
+                why: DeviceNotSent::Undated
             }
         );
     }
@@ -1029,7 +1029,7 @@ fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add()
     at.library
         .close_sync_run(
             run_replace,
-            ritornel_contract::SyncDeviceOutcome::CutOff,
+            ritornel_contract::DeviceOutcome::CutOff,
             None,
             None,
             None,
@@ -1128,7 +1128,7 @@ fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add()
                 written_key: None,
                 failed: Some((
                     "failed",
-                    ritornel_contract::SyncDeviceActionErrorCode::PrepareFailed,
+                    ritornel_contract::SyncActionErrorCode::PrepareFailed,
                     Some("transient encode failure".to_owned()),
                 )),
             }],
@@ -1138,7 +1138,7 @@ fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add()
     at.library
         .close_sync_run(
             run_prep_fail,
-            ritornel_contract::SyncDeviceOutcome::FailedInPart,
+            ritornel_contract::DeviceOutcome::FailedInPart,
             None,
             None,
             None,
@@ -1758,7 +1758,7 @@ fn counter_ingest_records_plays_read_on_open_sync_run_and_rejects_closed_run() {
     at.library
         .close_sync_run(
             run,
-            ritornel_contract::SyncDeviceOutcome::NotStarted,
+            ritornel_contract::DeviceOutcome::NotStarted,
             None,
             None,
             None,

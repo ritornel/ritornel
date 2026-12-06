@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, Entity};
 use ritornel_client::Error;
 use ritornel_client::launch::{Launcher, Program, STOP_WAIT};
-use ritornel_contract::methods::{LibraryCreate, PlaybackGet, PlaybackPlay, SourcesTracks};
+use ritornel_contract::methods::{LibraryCreate, PlaybackGet, PlaybackPlay, SourcesItems};
 use ritornel_contract::{
     CONTRACT_VERSION, ErrorCode, Event, Id, LibraryCreateParams, PlaySource, PlaybackGetParams,
-    PlaybackPlayParams, PlaybackStatus, ServerRole, SourcesTracksParams, Topic,
+    PlaybackPlayParams, PlaybackStatus, ServerRole, SourcesItemsParams, Topic,
 };
 
 use crate::link::{Link, LinkEvent, State, Why};
@@ -281,7 +281,9 @@ fn link_launches_real_server_via_readiness_pipe_and_restates_on_library_create(
         let idempotency_key = key()?;
         initial_net
             .client
-            .call::<LibraryCreate>(&LibraryCreateParams { idempotency_key })
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                command_id: idempotency_key.into(),
+            })
             .await
             .map_err(|err| err.to_string())
     });
@@ -535,7 +537,7 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
 
         let tracks = net
             .client
-            .call::<SourcesTracks>(&SourcesTracksParams {
+            .call::<SourcesItems>(&SourcesItemsParams {
                 path: album_dir.to_string_lossy().into_owned(),
             })
             .await
@@ -545,10 +547,10 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
 
         net.client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key()?,
+                player_id: None,
+                command_id: (key()?).into(),
                 source: PlaySource::Tracks {
-                    ids: tracks.iter().map(|t| t.appearance_id).collect(),
+                    track_ids: tracks.iter().map(|t| t.track_id).collect(),
                 },
                 start: None,
                 context: None,

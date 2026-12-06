@@ -27,7 +27,7 @@ fn arts(library: &Library) -> Vec<Id> {
         .unwrap()
         .into_iter()
         .filter_map(|row| match row {
-            Row::Album(album) => album.art_id,
+            Row::Album(album) => album.image_id.map(Into::into),
             _ => None,
         })
         .collect()

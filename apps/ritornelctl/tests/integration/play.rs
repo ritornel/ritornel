@@ -230,7 +230,7 @@ fn a_server_killed_mid_track_comes_back_paused_and_its_listen_reaches_history_on
     });
     let play = &recent["plays"][0];
     assert_eq!(play["listens"][1]["startReason"], "resume");
-    assert_eq!(play["listens"][1]["continues"], listen["listenId"]);
+    assert_eq!(play["listens"][1]["continues"], listen["observationId"]);
     assert_eq!(
         play["listens"][1]["startPositionMs"].as_u64(),
         Some(position)
