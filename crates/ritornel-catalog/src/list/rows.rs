@@ -12,7 +12,7 @@ use ritornel_contract::{
 };
 use rusqlite::Connection;
 
-use super::{fold, for_each_in, reached, reached_release};
+use super::{fold, for_each_in};
 use crate::Error;
 
 /// The rows with these keys, in order.
@@ -62,7 +62,7 @@ fn credits(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, Credit>
     // By `artist_credit_name (artist_credit_id, position)`, an index.
     for_each_in(
         connection,
-        "SELECT acn.artist_credit_id, ca.public_id
+        "SELECT acn.artist_credit_id, ca.public_uuid
          FROM artist_credit_name acn
          LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
          JOIN artist ca ON ca.id = coalesce(sa.successor_id, acn.artist_id)
@@ -105,7 +105,7 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut found: HashMap<i64, (Id, Option<String>, Option<String>)> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT id, public_id, display_name, display_sort_name FROM artist
+        "SELECT id, public_uuid, display_name, display_sort_name FROM artist
          WHERE id IN ({})
            AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = artist.id)",
         keys,
@@ -125,30 +125,23 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut records: HashMap<i64, Records> = HashMap::new();
     for_each_in(
         connection,
-        concat!(
-            "SELECT coalesce(sca.successor_id, acn.artist_id), r.id, r.release_group_id,
+        "SELECT coalesce(sca.successor_id, acn.artist_id), r.id, r.release_group_id,
                 rg.presentation, rg.display_release_id,
-                coalesce(rg.display_first_year, r.display_year), r.display_title, p.public_id
+                coalesce(rg.display_first_year, r.display_year), r.display_title, p.public_uuid
          FROM artist_credit_name acn
          LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
          JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
          JOIN release_group rg ON rg.id = r.release_group_id
          LEFT JOIN image p ON p.id = r.display_image_id
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-           AND coalesce(sca.successor_id, acn.artist_id) IN ({}) AND ",
-            reached_release!("r")
-        ),
+         WHERE r.tile_key IS NOT NULL
+           AND coalesce(sca.successor_id, acn.artist_id) IN ({})",
         &live,
         |row| {
-            let artist: i64 = row.get(0)?;
-            let release: i64 = row.get(1)?;
-            let group: i64 = row.get(2)?;
-            let presentation: Option<String> = row.get(3)?;
+            let (artist, release, group): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            let pres: Option<String> = row.get(3)?;
             let display: Option<i64> = row.get(4)?;
-            let year: Option<i64> = row.get(5)?;
             let title: Option<String> = row.get(6)?;
-            let art: Option<[u8; 16]> = row.get(7)?;
-            let tile = if presentation.as_deref() == Some("expanded") {
+            let tile = if pres.as_deref() == Some("expanded") {
                 -release
             } else {
                 group
@@ -156,9 +149,9 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
             let entry = records.entry(artist).or_default();
             let candidate = ArtistTile {
                 release,
-                year,
+                year: row.get(5)?,
                 title_key: fold::sort_text(title.as_deref().unwrap_or_default(), None),
-                art,
+                art: row.get(7)?,
             };
             match entry.tiles.get_mut(&tile) {
                 // A collapsed group shows the release it is set to show, or
@@ -183,7 +176,7 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut portraits: HashMap<i64, Id> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT ap.artist_id, p.public_id FROM artist_image ap
+        "SELECT ap.artist_id, p.public_uuid FROM artist_image ap
          JOIN image p ON p.id = ap.image_id
          WHERE ap.kind = 'portrait' AND ap.artist_id IN ({})",
         &live,
@@ -206,8 +199,7 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
             let Some((artist_id, name, sort_name)) = found.get(key) else {
                 return Ok(gone());
             };
-            let mine = records.get(key);
-            let tiles = mine.map(|records| &records.tiles);
+            let tiles = records.get(key).map(|records| &records.tiles);
             let album_count = tiles.map_or(0, HashMap::len) as u64;
             let track_count = tiles.map_or(0, |tiles| {
                 tiles
@@ -255,14 +247,9 @@ pub(super) fn track_counts(
     let mut counts = HashMap::new();
     for_each_in(
         connection,
-        concat!(
-            "SELECT release_id, count(*), total(display_duration_ms) FROM track
-             WHERE NOT EXISTS (
-               SELECT 1 FROM entity_successor WHERE entity_id = track.id
-             ) AND release_id IN ({}) AND ",
-            reached!("track"),
-            " GROUP BY release_id"
-        ),
+        "SELECT release_id, count(*), total(display_duration_ms) FROM track
+         WHERE release_id IN ({}) AND filed_title IS NOT NULL
+         GROUP BY release_id",
         releases,
         |row| {
             let duration: f64 = row.get(2)?;
@@ -298,7 +285,7 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut group_rows: HashMap<i64, (Id, Option<i64>, Option<i64>)> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT id, public_id, display_release_id, display_first_year FROM release_group
+        "SELECT id, public_uuid, display_release_id, display_first_year FROM release_group
          WHERE id IN ({})",
         &groups,
         |row| {
@@ -310,12 +297,9 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut release_rows: HashMap<i64, (Id, i64)> = HashMap::new();
     for_each_in(
         connection,
-        concat!(
-            "SELECT id, public_id, release_group_id FROM release
-             WHERE id IN ({})
-               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = release.id) AND ",
-            reached_release!("release")
-        ),
+        "SELECT id, public_uuid, release_group_id FROM release
+         WHERE id IN ({}) AND tile_key IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = release.id)",
         &expanded,
         |row| {
             release_rows.insert(row.get(0)?, (id(row.get(1)?), row.get(2)?));
@@ -332,13 +316,9 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut versions: HashMap<i64, Vec<i64>> = HashMap::new();
     for_each_in(
         connection,
-        concat!(
-            "SELECT release_group_id, id FROM release
-             WHERE NOT EXISTS (
-               SELECT 1 FROM entity_successor WHERE entity_id = release.id
-             ) AND release_group_id IN ({}) AND ",
-            reached_release!("release")
-        ),
+        "SELECT release_group_id, id FROM release
+         WHERE release_group_id IN ({}) AND tile_key IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = release.id)",
         &all_groups,
         |row| {
             versions.entry(row.get(0)?).or_default().push(row.get(1)?);
@@ -367,7 +347,7 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut shown: HashMap<i64, ShownRelease> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT r.id, r.display_title, r.display_year, r.display_artist_credit_id, p.public_id
+        "SELECT r.id, r.display_title, r.display_year, r.display_artist_credit_id, p.public_uuid
          FROM release r LEFT JOIN image p ON p.id = r.display_image_id
          WHERE r.id IN ({})",
         &shown_keys,
@@ -395,13 +375,8 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut tracks: HashMap<i64, (u64, u64)> = HashMap::new();
     for_each_in(
         connection,
-        concat!(
-            "SELECT id, release_id, display_duration_ms FROM track
-             WHERE NOT EXISTS (
-               SELECT 1 FROM entity_successor WHERE entity_id = track.id
-             ) AND release_id IN ({}) AND ",
-            reached!("track")
-        ),
+        "SELECT id, release_id, display_duration_ms FROM track
+         WHERE release_id IN ({}) AND filed_title IS NOT NULL",
         &shown_keys,
         |row| {
             let release: i64 = row.get(1)?;
@@ -493,10 +468,9 @@ pub(super) fn qualities(
     Ok(formats
         .into_iter()
         .filter_map(|(release, formats)| {
-            let varies = formats.windows(2).any(|pair| match pair {
-                [a, b] => a != b,
-                _ => false,
-            });
+            let varies = formats
+                .first()
+                .is_some_and(|first| formats.iter().any(|other| other != first));
             let best = formats.into_iter().max_by_key(grade)?;
             Some((release, Quality { best, varies }))
         })
@@ -511,9 +485,17 @@ fn for_each_formats(
     appearances: &[i64],
     mut each: impl FnMut(i64, Id, CopyRole, Format),
 ) -> Result<(), Error> {
+    let has_placement: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'placement')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_placement {
+        return Ok(());
+    }
     for_each_in(
         connection,
-        "SELECT asg.track_id, srv.public_id, lr.kind, aa.codec, aa.lossless,
+        "SELECT asg.track_id, srv.public_uuid, lr.kind, aa.codec, aa.lossless,
                 aa.bit_depth, aa.sample_rate_hz, aa.bitrate_kbps
          FROM placement asg
          JOIN source_item si ON si.id = asg.source_item_id
@@ -567,8 +549,7 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let mut found: HashMap<i64, Appearance> = HashMap::new();
     for_each_in(
         connection,
-        concat!(
-            "SELECT ta.id, ta.public_id, crc.id, crc.public_id, r.public_id, ta.display_title,
+        "SELECT ta.id, ta.public_uuid, crc.id, crc.public_uuid, r.public_uuid, ta.display_title,
                 ta.display_artist_credit_id, r.display_title, ta.display_disc_number,
                 ta.display_track_number, r.display_year, ta.display_duration_ms,
                 ta.display_added_at_ms
@@ -576,10 +557,8 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          JOIN recording crc ON crc.id = coalesce(sr.successor_id, ta.recording_id)
          LEFT JOIN release r ON r.id = ta.release_id
-         WHERE ta.id IN ({})
-           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-            reached!("ta")
-        ),
+         WHERE ta.id IN ({}) AND ta.filed_title IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)",
         keys,
         |row| {
             found.insert(
@@ -609,26 +588,28 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     // docs/internals/history.md).
     let recordings: Vec<i64> = found.values().map(|song| song.recording).collect();
     let mut plays: HashMap<i64, (u64, Option<i64>)> = HashMap::new();
+    let mut said: HashMap<i64, ritornel_store::ratings::Said> = HashMap::new();
     let listener: Option<i64> =
         connection.query_row("SELECT min(id) FROM listener", [], |row| row.get(0))?;
     if let Some(listener) = listener {
         for chunk in recordings.chunks(super::CHUNK) {
             let sql = format!(
-                "SELECT recording_id, count(*), max(event_at_utc_ms) FROM play_event
-                 WHERE listener_id = ? AND counts = 1 AND excluded = 0 AND recording_id IN ({})
-                 GROUP BY recording_id",
+                "SELECT recording_id, plays, last_played_at_ms, rating, loved
+                 FROM listener_recording_state
+                 WHERE listener_id = ? AND recording_id IN ({})",
                 super::placeholders(chunk.len())
             );
             let mut statement = connection.prepare(&sql)?;
             let parameters = std::iter::once(listener).chain(chunk.iter().copied());
             let mut rows = statement.query(rusqlite::params_from_iter(parameters))?;
             while let Some(row) = rows.next()? {
-                plays.insert(row.get(0)?, (count(row.get(1)?), row.get(2)?));
+                let rec: i64 = row.get(0)?;
+                plays.insert(rec, (count(row.get(1)?), row.get(2)?));
+                let (rating, loved) = (row.get(3)?, row.get::<_, i64>(4)? != 0);
+                said.insert(rec, ritornel_store::ratings::Said { rating, loved });
             }
         }
     }
-
-    let said = ritornel_store::ratings::said(connection, &recordings)?;
 
     let live: Vec<i64> = keys
         .iter()

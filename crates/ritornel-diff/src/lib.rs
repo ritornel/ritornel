@@ -167,6 +167,7 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
             &[
                 ("schema_migration", "applied_at_ms"),
                 ("artist_credit_name", "id"),
+                ("listener_recording_state", "loved"),
             ],
             &mut report,
         )?;

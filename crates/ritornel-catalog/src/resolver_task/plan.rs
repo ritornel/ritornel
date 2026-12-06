@@ -46,6 +46,7 @@ pub(crate) struct Plan {
     group_shows: Vec<bool>,
     releases: Vec<bool>,
     appearances: Vec<bool>,
+    app_tile_dirty: Vec<bool>,
     search: Vec<Option<(String, String, String)>>,
     unsearchable: Vec<TrackKey>,
     rekeyed: Vec<(ArtistIdKey, Option<String>)>,
@@ -54,10 +55,15 @@ pub(crate) struct Plan {
     successors_changed: bool,
     old_successors: HashMap<EntityKey, EntityKey>,
     before_live: EntityMembers,
+    stale_projected: Vec<(Kind, EntityKey)>,
     emptied_entities: HashSet<(Kind, EntityKey)>,
     unrecorded_empties: EntityMembers,
+    departed_artists: Vec<i64>,
+    returning_artists: Vec<i64>,
+    recredited_artists: Vec<i64>,
     history: HistoryInputs,
     versions: bool,
+    meta_stale: bool,
     resolver: i64,
 }
 
@@ -163,12 +169,16 @@ impl Plan {
                 .flatten()
             {
                 Some((k, m, d, y, s, p)) => {
+                    let presentation_changed = *p != o.presentation;
+                    if presentation_changed && let Some(r) = o.r.row() {
+                        history.entities.push(r.raw());
+                    }
                     groups.push(
                         *k != o.primary_type
                             || *m != marks
                             || *d != o.first_date
                             || *y != o.first_year
-                            || *p != o.presentation,
+                            || presentation_changed,
                     );
                     group_shows.push(!same_ref(release(o.display_release), *s));
                 }
@@ -178,6 +188,7 @@ impl Plan {
                 }
             }
         }
+        let mut recredited_artists = Vec::new();
         let releases = resolution
             .releases
             .iter()
@@ -189,6 +200,12 @@ impl Plan {
                     let recredited = held.is_some() && !same_ref(credit(o.credit), was);
                     if recredited {
                         history.credits.extend(was.map(|c| c.raw()));
+                        if let Some(c) = was
+                            && let Ok(i) = library.credits.binary_search_by_key(&c, |x| x.id)
+                            && let Some(cr) = library.credits.get(i)
+                        {
+                            recredited_artists.extend(cr.names.iter().map(|n| n.0.raw()));
+                        }
                     }
                     if held.is_none_or(|(hg, t, ..)| {
                         recredited || *t != o.title || !same_ref(grp, Some(*hg))
@@ -212,7 +229,8 @@ impl Plan {
                 }
             })
             .collect();
-        let (mut appearances, mut search) = (Vec::new(), Vec::new());
+        let (mut appearances, mut app_tile_dirty, mut search) =
+            (Vec::new(), Vec::new(), Vec::new());
         let fold = crate::list::fold::fold;
         for o in &resolution.appearances {
             let held = o.r.row().and_then(|r| shown.appearances.get(&r));
@@ -234,6 +252,12 @@ impl Plan {
                         }
                         None => true,
                     },
+            );
+            app_tile_dirty.push(
+                wipe_display
+                    || held.is_none_or(|(_, c, _, _, _, add)| {
+                        !same_ref(credit(o.credit), *c) || *add != o.added_at_ms
+                    }),
             );
             let text = (
                 fold(o.title.as_deref().unwrap_or_default()),
@@ -386,6 +410,7 @@ impl Plan {
             .map(|o| retired_by_id.get(&o.item).copied().unwrap_or(false))
             .collect();
         let before_live = shown.live_members.clone();
+        let stale_projected = shown.stale_projected.clone();
         let emptied_entities = library.emptied_memory.keys().copied().collect();
         let unrecorded_empties = shown.unrecorded_empties.clone();
         let existing_appearances = library.appearances.clone();
@@ -395,6 +420,19 @@ impl Plan {
             .map(|(&r, e)| (r, e.group))
             .collect();
 
+        let after_artists: HashSet<_> = resolution
+            .artists
+            .iter()
+            .filter_map(|o| o.r.row())
+            .collect();
+        let raw_diff = |a: &HashSet<ArtistIdKey>, b: &HashSet<ArtistIdKey>| -> Vec<i64> {
+            a.iter()
+                .filter(|k| !b.contains(k))
+                .map(|k| k.raw())
+                .collect()
+        };
+        let departed_artists = raw_diff(&shown.live_artists, &after_artists);
+        let returning_artists = raw_diff(&after_artists, &shown.live_artists);
         let mut plan = Self {
             resolution,
             item_retired,
@@ -408,6 +446,7 @@ impl Plan {
             group_shows,
             releases,
             appearances,
+            app_tile_dirty,
             search,
             unsearchable,
             rekeyed,
@@ -416,17 +455,25 @@ impl Plan {
             successors_changed,
             old_successors,
             before_live,
+            stale_projected,
             emptied_entities,
             unrecorded_empties,
+            departed_artists,
+            returning_artists,
+            recredited_artists,
             history,
             versions: false,
+            meta_stale: false,
             resolver,
         };
         let stale = shown
             .versions
             .as_ref()
             .is_some_and(|s| *s != versions(resolver));
+        let meta_stale = shown.normalizer_version != ritornel_store::NORMALIZER_VERSION
+            || shown.derived_schema_version != ritornel_store::DERIVED_SCHEMA_VERSION;
         plan.versions = stale || (shown.versions.is_none() && !plan.is_empty());
+        plan.meta_stale = meta_stale;
         plan
     }
 
@@ -435,6 +482,8 @@ impl Plan {
             && !self.wipe_display
             && self.facts_upserts.is_empty()
             && !self.versions
+            && !self.meta_stale
+            && self.stale_projected.is_empty()
             && self.unrecorded_empties.is_empty()
             && self.rekeyed.is_empty()
             && self.artist_key_writes.is_empty()
@@ -549,7 +598,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO artist (id, public_id, display_name, display_sort_name,
+                        "INSERT INTO artist (id, public_uuid, display_name, display_sort_name,
                                 match_name, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?
                     .execute((
@@ -623,7 +672,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO recording (id, public_id, display_title,
+                        "INSERT INTO recording (id, public_uuid, display_title,
                                 display_artist_credit_id, rev) VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?
                     .execute((
@@ -674,7 +723,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO release_group (id, public_id, display_primary_type,
+                        "INSERT INTO release_group (id, public_uuid, display_primary_type,
                                 display_secondary_types_json, display_first_date,
                                 display_first_year, presentation, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -727,7 +776,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO release (id, public_id, release_group_id, display_title,
+                        "INSERT INTO release (id, public_uuid, release_group_id, display_title,
                                 display_artist_credit_id, display_date, display_year,
                                 display_image_id, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -801,7 +850,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO track (id, public_id, recording_id, release_id,
+                        "INSERT INTO track (id, public_uuid, recording_id, release_id,
                                 display_title, display_artist_credit_id, display_disc_number,
                                 display_track_number, display_duration_ms, display_added_at_ms, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -975,6 +1024,131 @@ impl Plan {
             }
         }
 
+        let mut dirty_artists: HashSet<i64> = res
+            .artists
+            .iter()
+            .zip(&artist_rows)
+            .zip(&self.artists)
+            .filter_map(|((_, &aid), &d)| d.then_some(aid))
+            .chain(self.recredited_artists.iter().copied())
+            .chain(self.returning_artists.iter().copied())
+            .collect();
+        let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
+        let mut dt = (HashSet::new(), HashSet::new());
+        let mark =
+            |d: &mut (HashSet<i64>, HashSet<i64>), r: Option<i64>, g: Option<i64>, tr: bool| {
+                for k in r.map(|x| -x).into_iter().chain(g) {
+                    d.0.insert(k);
+                    if tr {
+                        d.1.insert(k);
+                    }
+                }
+            };
+        for (i, &gid) in group_rows.iter().enumerate() {
+            if flag(&self.groups, i) || flag(&self.group_shows, i) {
+                mark(&mut dt, None, Some(gid), true);
+            }
+        }
+        for (i, (rel, &rid)) in res.releases.iter().zip(&release_rows).enumerate() {
+            let gid = group_rows.get(rel.group).copied();
+            let rk = (Kind::Release, EntityKey::from_raw(rid));
+            let new_live = after_live.contains_key(&rk) && !self.before_live.contains_key(&rk);
+            let cred = rel.credit.and_then(|ci| res.credits.get(ci));
+            let c_dirty =
+                cred.is_some_and(|c| c.names.iter().any(|(a, ..)| flag(&self.artists, *a)));
+            let rel_dirty = flag(&self.releases, i) || new_live || c_dirty;
+            if rel_dirty || gid.is_some_and(|g| dt.0.contains(&g)) {
+                mark(&mut dt, Some(rid), gid, true);
+            }
+            if rel_dirty {
+                let og = rel
+                    .r
+                    .row()
+                    .and_then(|rk| self.existing_release_groups.get(&rk))
+                    .map(|g| g.raw())
+                    .filter(|&g| Some(g) != gid);
+                mark(&mut dt, None, og, true);
+                if let Some(c) = cred {
+                    dirty_artists.extend(c.names.iter().filter_map(|(a, ..)| artist_rows.get(*a)));
+                }
+            }
+        }
+        let mut dirty_tracks = HashSet::new();
+        let mut extra_history_entities = Vec::new();
+        for (i, (app, &app_id)) in res.appearances.iter().zip(&appearance_rows).enumerate() {
+            let ak = (Kind::TrackAppearance, EntityKey::from_raw(app_id));
+            let new_live = after_live.contains_key(&ak) && !self.before_live.contains_key(&ak);
+            let rel_id = app.release.and_then(|ri| release_rows.get(ri).copied());
+            let rec_id = recording(app.recording).ok();
+            let old = app.r.row().and_then(|k| self.existing_appearances.get(&k));
+            let moved = old.is_some_and(|&(o_rec, o_rel)| {
+                Some(o_rec.raw()) != rec_id || o_rel.map(ReleaseKey::raw) != rel_id
+            });
+            if flag(&self.appearances, i) || new_live || moved {
+                dirty_tracks.insert(app_id);
+                let gid = app
+                    .release
+                    .and_then(|ri| res.releases.get(ri))
+                    .and_then(|r| group_rows.get(r.group).copied());
+                let tdirty = new_live || moved || app.r.row().is_none();
+                if tdirty || flag(&self.app_tile_dirty, i) {
+                    mark(&mut dt, rel_id, gid, tdirty);
+                }
+                if let Some(&(_, Some(old_rel))) = old
+                    && Some(old_rel.raw()) != rel_id
+                {
+                    let og = self.existing_release_groups.get(&old_rel).map(|g| g.raw());
+                    mark(&mut dt, Some(old_rel.raw()), og, true);
+                    extra_history_entities.push(old_rel.raw());
+                }
+            }
+        }
+        let (mut departed_releases, mut departed_tracks) = (Vec::new(), Vec::new());
+        for &(kind, entity) in self.before_live.keys().chain(&self.stale_projected) {
+            if !after_live.contains_key(&(kind, entity)) {
+                match kind {
+                    Kind::Release => {
+                        departed_releases.push(entity.raw());
+                        let g = self
+                            .existing_release_groups
+                            .get(&ReleaseKey::from_raw(entity.raw()))
+                            .map(|g| g.raw());
+                        mark(&mut dt, Some(entity.raw()), g, true);
+                    }
+                    Kind::TrackAppearance => {
+                        departed_tracks.push(entity.raw());
+                        if let Some(&(_, Some(old_rel))) = self
+                            .existing_appearances
+                            .get(&TrackKey::from_raw(entity.raw()))
+                        {
+                            let og = self.existing_release_groups.get(&old_rel).map(|g| g.raw());
+                            mark(&mut dt, Some(old_rel.raw()), og, true);
+                            extra_history_entities.push(old_rel.raw());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (dirty_tiles, dirty_track_tiles) = dt;
+        let projected_rows = super::list_columns::ProjectedRows {
+            artists: &artist_rows,
+            credits: &credit_rows,
+            recordings: &recording_rows,
+            groups: &group_rows,
+            releases: &release_rows,
+            appearances: &appearance_rows,
+            full_sync: self.wipe_display || self.meta_stale,
+            departed_artists: &self.departed_artists,
+            departed_releases: &departed_releases,
+            departed_tracks: &departed_tracks,
+            dirty_artists: &dirty_artists,
+            dirty_tracks: &dirty_tracks,
+            dirty_track_tiles: &dirty_track_tiles,
+            dirty_tiles: &dirty_tiles,
+        };
+        super::list_columns::project(conn, rev, res, &projected_rows, &after_live)?;
+
         let mut origin_memory_inserts = Vec::new();
         for &(kind, entity) in &created_entities {
             for &item in after_live.get(&(kind, entity)).into_iter().flatten() {
@@ -1035,11 +1209,21 @@ impl Plan {
             .map(|(id, v)| (id.raw(), v.clone()))
             .collect();
         let versions_json = self.versions.then(|| versions(self.resolver));
-        // A release a file reaches now and did not, or the other way round.
+        // A release or track appearance a file reaches now and did not, or the other way round.
         let mut history = self.history;
+        history.everything |= self.meta_stale;
+        history.entities.extend(extra_history_entities);
         for key in self.before_live.keys().chain(after_live.keys()) {
-            if key.0 == Kind::Release
+            if matches!(key.0, Kind::Release | Kind::TrackAppearance)
                 && self.before_live.contains_key(key) != after_live.contains_key(key)
+            {
+                history.entities.push(key.1.raw());
+            }
+        }
+        for key in &self.stale_projected {
+            if matches!(key.0, Kind::Release | Kind::TrackAppearance)
+                && !self.before_live.contains_key(key)
+                && !after_live.contains_key(key)
             {
                 history.entities.push(key.1.raw());
             }
@@ -1053,6 +1237,8 @@ impl Plan {
             emptied_memory_deletes,
             emptied_memory_inserts,
             versions_json,
+            normalizer_version: (self.meta_stale || !self.rekeyed.is_empty() || self.wipe_display)
+                .then_some(ritornel_store::NORMALIZER_VERSION),
             touched,
             history,
             result_json: serde_json::to_string(&done)?,
@@ -1106,7 +1292,7 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
     for sql in [
         format!(
             "UPDATE artist SET display_name = NULL, display_sort_name = NULL,
-                    match_name = NULL, rev = ?1
+                    match_name = NULL, filed_name = NULL, listed = 0, rev = ?1
              WHERE id IN (
                SELECT acn.artist_id FROM artist_credit_name acn
                WHERE acn.artist_credit_id IN ({live_credits})
@@ -1135,18 +1321,23 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
         ),
         format!(
             "UPDATE release SET display_title = NULL, display_artist_credit_id = NULL,
-                    display_date = NULL, display_year = NULL, display_image_id = NULL, rev = ?1
+                    display_date = NULL, display_year = NULL, display_image_id = NULL,
+                    tile_key = NULL, listed = 0, filed_artist = NULL, filed_title = NULL,
+                    plain_title = NULL, sort_year = NULL, added_at_ms = NULL, rev = ?1
              WHERE id IN ({live_rels})"
         ),
         format!(
             "UPDATE track SET display_title = NULL, display_artist_credit_id = NULL,
                     display_disc_number = NULL, display_track_number = NULL,
-                    display_duration_ms = NULL, display_added_at_ms = NULL, rev = ?1
+                    display_duration_ms = NULL, display_added_at_ms = NULL,
+                    listed = 0, filed_title = NULL, filed_album_artist = NULL,
+                    album_year = NULL, album_title = NULL, rev = ?1
              WHERE id IN ({live_apps})"
         ),
     ] {
         conn.execute(&sql, [rev])?;
     }
+    conn.execute("DELETE FROM artist_tile_shelf", [])?;
     conn.execute("DELETE FROM search_text", [])?;
     Ok(())
 }

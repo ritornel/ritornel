@@ -4716,7 +4716,7 @@ async fn ejected_at_stamps_disk_siblings_skips_reattached_pullout_and_clears_on_
         let lib = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
         let ejected: Option<i64> = lib
             .query_row(
-                "SELECT ejected_at_ms FROM device WHERE public_id = ?1",
+                "SELECT ejected_at_ms FROM device WHERE public_uuid = ?1",
                 [two.as_bytes()],
                 |row| row.get(0),
             )
@@ -5352,12 +5352,14 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
         // Fix the listener's zone to UTC-10 (no DST) so Local vs UTC differs
         // deterministically by 10 hours on every machine and CI runner.
         {
-            let db =
-                rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
-            db.execute("DELETE FROM listener_zone_period", []).unwrap();
+            let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
-                "INSERT INTO listener_zone_period (listener_id, zone_name, valid_from_ms, valid_to_ms, rev)
-                 VALUES ((SELECT min(id) FROM listener), 'Pacific/Honolulu', NULL, NULL, 1)",
+                "UPDATE listener
+                 SET zone_periods_json =
+                     '[{\"zone\":\"Pacific/Honolulu\",\"fromMs\":null,\"toMs\":null}]',
+                     zones_rev = rev + 1,
+                     rev = rev + 1
+                 WHERE id = (SELECT min(id) FROM listener)",
                 [],
             )
             .unwrap();
@@ -5391,11 +5393,23 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
         };
         let first = rig.ready(device.into()).await;
         assert_eq!(first.settings.log_clock, Some(DeviceLogClock::Utc));
-        let utc_skew = first.probe.as_ref().unwrap().clock.unwrap().skew_ms.unwrap();
-        assert!(utc_skew.abs() < 5_000, "utc skew should be ~0, got {utc_skew}");
+        let utc_skew = first
+            .probe
+            .as_ref()
+            .unwrap()
+            .clock
+            .unwrap()
+            .skew_ms
+            .unwrap();
+        assert!(
+            utc_skew.abs() < 5_000,
+            "utc skew should be ~0, got {utc_skew}"
+        );
 
         rig.want_everything(device.into()).await;
-        let (outcome, _) = rig.synced(device.into(), |ask| ask.begin_again = true).await;
+        let (outcome, _) = rig
+            .synced(device.into(), |ask| ask.begin_again = true)
+            .await;
         assert_eq!(outcome, DeviceOutcome::Complete);
 
         // Write a UTC-stamped play line and replug to ingest it.
@@ -5403,8 +5417,10 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
         let utc_end_s = ritornel_engine::Clock::now_ms(&SystemClock).div_euclid(1000);
         log_line(&root, utc_end_s, 1);
         rig.machine.unplug();
-        rig.until(device.into(), "away", |found| !found.device.connection.attached)
-            .await;
+        rig.until(device.into(), "away", |found| {
+            !found.device.connection.attached
+        })
+        .await;
         rig.machine.plug(&root, "1234-ABCD");
         rig.until(device.into(), "play read", |found| {
             found.plays.as_ref().is_some_and(|plays| plays.count == 1)
@@ -5431,8 +5447,10 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
             .await
             .unwrap();
         while events.try_recv().is_some() {}
-        rig.set(device.into(), |set| set.name = Some("Hiby Renamed".to_owned()))
-            .await;
+        rig.set(device.into(), |set| {
+            set.name = Some("Hiby Renamed".to_owned())
+        })
+        .await;
         loop {
             match events.recv().await.expect("event stream open").unwrap() {
                 Event::Devices(ev)
@@ -5448,8 +5466,10 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
         }
         while events.try_recv().is_some() {}
 
-        rig.set(device.into(), |set| set.log_clock = Some(DeviceLogClock::Local))
-            .await;
+        rig.set(device.into(), |set| {
+            set.log_clock = Some(DeviceLogClock::Local)
+        })
+        .await;
         let (mut saw_plays, mut saw_library_stats) = (false, false);
         while !(saw_plays && saw_library_stats) {
             match events.recv().await.expect("event stream open").unwrap() {
@@ -5494,8 +5514,10 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
 
         // Switching back to `utc` restores both skew and derived play time, and
         // a subsequent non-hosted probe never overwrites stored `log_clock`.
-        rig.set(device.into(), |set| set.log_clock = Some(DeviceLogClock::Utc))
-            .await;
+        rig.set(device.into(), |set| {
+            set.log_clock = Some(DeviceLogClock::Utc)
+        })
+        .await;
         let restored = rig.get(device.into()).await;
         assert_eq!(restored.settings.log_clock, Some(DeviceLogClock::Utc));
         let restored_skew = restored
@@ -5524,14 +5546,13 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
         )
         .unwrap();
         rig.machine.unplug();
-        rig.until(device.into(), "away", |found| !found.device.connection.attached)
-            .await;
+        rig.until(device.into(), "away", |found| {
+            !found.device.connection.attached
+        })
+        .await;
         rig.machine.plug(&root, "1234-ABCD");
         let after_reprobe = rig.ready(device.into()).await;
-        assert_eq!(
-            after_reprobe.settings.log_clock,
-            Some(DeviceLogClock::Utc)
-        );
+        assert_eq!(after_reprobe.settings.log_clock, Some(DeviceLogClock::Utc));
 
         // Forgetting the player and re-adopting it starts a fresh endpoint:
         // its `log_clock` seeds from the probe (`local`) and the pre-existing
@@ -5556,7 +5577,9 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
         };
         let _ = rig.ready(reborn.into()).await;
         rig.want_everything(reborn.into()).await;
-        let (outcome, adopted) = rig.synced(reborn.into(), |ask| ask.begin_again = true).await;
+        let (outcome, adopted) = rig
+            .synced(reborn.into(), |ask| ask.begin_again = true)
+            .await;
         assert_eq!(outcome, DeviceOutcome::Complete);
         assert_eq!(adopted.settings.log_clock, Some(DeviceLogClock::Local));
         let plays_reborn = rig
@@ -5610,7 +5633,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
                 "INSERT INTO source
-                   (role, kind, public_id, server_id, name, created_at_ms, rev)
+                   (role, kind, public_uuid, server_id, name, created_at_ms, rev)
                  VALUES ('pictures', 'pictures', X'11111111111111111111111111111111',
                          (SELECT min(id) FROM server), 'artists', 1, 1)",
                 [],
@@ -5619,7 +5642,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             let folder = db.last_insert_rowid();
             db.execute(
                 "INSERT INTO image
-                  (id, public_id, content_hash, mime_type, width, height, size_bytes, rev)
+                  (id, public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
                  VALUES (900, ?1, randomblob(32), 'image/jpeg', 16, 16, 100, 1)",
                 [portrait_id.as_bytes()],
             )
@@ -5639,7 +5662,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             .unwrap();
             let raw: [u8; 16] = db
                 .query_row(
-                    "SELECT p.public_id
+                    "SELECT p.public_uuid
                      FROM release r
                      JOIN image p ON p.id = r.display_image_id
                      JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
@@ -5901,7 +5924,7 @@ async fn changed_file_plays(unreadable: bool) {
         let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
         let count: i64 = db
             .query_row(
-                "SELECT plays_read FROM sync_run WHERE public_id = ?1",
+                "SELECT plays_read FROM sync_run WHERE public_uuid = ?1",
                 [started.sync_run_id.as_bytes()],
                 |row| row.get(0),
             )
@@ -8313,7 +8336,7 @@ async fn zune_mtp_enabling_read_plays_mid_run_aborts_before_removing_unread_trac
         {
             let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
-                "UPDATE device SET read_plays = 1 WHERE public_id = ?1",
+                "UPDATE device SET read_plays = 1 WHERE public_uuid = ?1",
                 [device.as_bytes()],
             )
             .unwrap();
@@ -8405,7 +8428,7 @@ async fn zune_mtp_enabling_read_plays_after_planned_aborts_before_first_remove()
         {
             let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
-                "UPDATE device SET read_plays = 1 WHERE public_id = ?1",
+                "UPDATE device SET read_plays = 1 WHERE public_uuid = ?1",
                 [device.as_bytes()],
             )
             .unwrap();
@@ -8497,7 +8520,7 @@ async fn zune_mtp_changed_object_bytes_at_same_puoid_skips_counter_import() {
         let recorded: i64 = {
             let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.query_row(
-                "SELECT plays_read FROM sync_run WHERE public_id = ?1",
+                "SELECT plays_read FROM sync_run WHERE public_uuid = ?1",
                 [run_id.as_bytes()],
                 |row| row.get(0),
             )

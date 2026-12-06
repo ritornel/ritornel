@@ -99,6 +99,7 @@ test-support = []
 
 [dev-dependencies]
 lofty = "=0.25.5"
+rusqlite = { version = "=0.42.0", default-features = false, features = ["trace"] }
 ritornel-audio = { workspace = true, features = ["test-helpers"] }
 ritornel-catalog = { workspace = true, features = ["test-helpers"] }
 ritornel-store = { workspace = true, features = ["test-helpers"] }

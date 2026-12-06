@@ -671,8 +671,8 @@ mod tests {
             let lib = rusqlite::Connection::open(&library_path).unwrap();
             ritornel_store::cold::register(&lib).unwrap();
             lib.execute(
-                "INSERT INTO source (role, public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_id = ?2),
+                "INSERT INTO source (role, public_uuid, server_id, name, kind, created_at_ms, rev)
+                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_uuid = ?2),
                          'music', 'master', 0, 1)",
                 (
                     Id::from_bytes([0x21; 16]).as_bytes(),
@@ -681,7 +681,7 @@ mod tests {
             )
             .unwrap();
             lib.execute(
-                "INSERT INTO source (role, public_id, kind, name, root_id, created_at_ms, rev)
+                "INSERT INTO source (role, public_uuid, kind, name, root_id, created_at_ms, rev)
                  VALUES ('items', ?1, 'folder', 'music', 1, 0, 1)",
                 [Id::from_bytes([0x22; 16]).as_bytes()],
             )
@@ -701,7 +701,7 @@ mod tests {
             .unwrap();
             let group = lib.last_insert_rowid();
             lib.execute(
-                "INSERT INTO release_group (id, public_id, rev) VALUES (?1, ?2, 1)",
+                "INSERT INTO release_group (id, public_uuid, rev) VALUES (?1, ?2, 1)",
                 (group, group_pid.as_bytes()),
             )
             .unwrap();
@@ -713,7 +713,7 @@ mod tests {
             .unwrap();
             let release = lib.last_insert_rowid();
             lib.execute(
-                "INSERT INTO release (id, public_id, release_group_id, display_title, rev)
+                "INSERT INTO release (id, public_uuid, release_group_id, display_title, rev)
                  VALUES (?1, ?2, ?3, 'Tin Weather', 1)",
                 (release, release_pid.as_bytes(), group),
             )
@@ -726,7 +726,8 @@ mod tests {
             .unwrap();
             let recording = lib.last_insert_rowid();
             lib.execute(
-                "INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
+                "INSERT INTO recording
+                   (id, public_uuid, display_title, display_artist_credit_id, rev)
                  VALUES (?1, ?2, 'Paper Kites', ?3, 1)",
                 (recording, recording_pid.as_bytes(), credit),
             )
@@ -739,7 +740,7 @@ mod tests {
             let appearance = lib.last_insert_rowid();
             lib.execute(
                 "INSERT INTO track
-                   (id, public_id, recording_id, release_id, display_title,
+                   (id, public_uuid, recording_id, release_id, display_title,
                     display_artist_credit_id, display_disc_number, display_track_number,
                     display_duration_ms, rev)
                  VALUES (?1, ?2, ?3, ?4, 'Paper Kites', ?5, 1, 1, 240000, 1)",
@@ -748,7 +749,7 @@ mod tests {
             .unwrap();
             lib.execute(
                 "INSERT INTO audio_asset
-                   (public_id, hash_scheme, audio_hash, codec, sample_rate_hz, channel_layout,
+                   (public_uuid, hash_scheme, audio_hash, codec, sample_rate_hz, channel_layout,
                     bit_depth, lossless, duration_ms, rev)
                  VALUES (?1, 1, ?2, 'flac', 44100, 'stereo', 16, 1, 240000, 1)",
                 (asset_id.as_bytes(), Id::from_bytes([0x26; 16]).as_bytes()),
@@ -757,7 +758,7 @@ mod tests {
             let asset = lib.last_insert_rowid();
             lib.execute(
                 "INSERT INTO source_item
-                   (public_id, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
+                   (public_uuid, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
                     first_seen_at_ms, rev)
                  VALUES (?1, ?2, 'file', '01.flac', 1000, 0, 0, 1)",
                 (item_id.as_bytes(), source),

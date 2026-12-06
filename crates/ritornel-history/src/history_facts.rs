@@ -398,7 +398,7 @@ JOIN track cta ON cta.id = coalesce(sta.successor_id, ta.id)
 LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
 LEFT JOIN entity_successor srel ON srel.entity_id = cta.release_id
 LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, cta.release_id)
-WHERE ta.public_id = ?1";
+WHERE ta.public_uuid = ?1";
 
 /// A song's plays, wherever heard, and the last of them: the play with the
 /// latest instant not after now (`?3`), which is not always the one with
@@ -407,12 +407,12 @@ WHERE ta.public_id = ?1";
 /// local date. A play dated after now, by a clock that was wrong, is
 /// counted and is not the last.
 const SONG_PLAYS: &str = "
-SELECT count(*), last.event_at_utc_ms, last.local_date
+SELECT count(*), last.event_at_ms, last.local_date_ymd
 FROM play_event
-LEFT JOIN (SELECT event_at_utc_ms, local_date FROM play_event
+LEFT JOIN (SELECT event_at_ms, local_date_ymd FROM play_event
            WHERE listener_id = ?1 AND recording_id = ?2 AND counts = 1 AND excluded = 0
-             AND event_at_utc_ms <= ?3
-           ORDER BY event_at_utc_ms DESC, local_date IS NULL, id DESC LIMIT 1) last
+             AND event_at_ms <= ?3
+           ORDER BY event_at_ms DESC, local_date_ymd IS NULL, id DESC LIMIT 1) last
   ON true
 WHERE listener_id = ?1 AND recording_id = ?2 AND counts = 1 AND excluded = 0";
 
@@ -421,6 +421,13 @@ WHERE listener_id = ?1 AND recording_id = ?2 AND counts = 1 AND excluded = 0";
 /// record's release group and `?3` the release playing. A song on several
 /// versions comes once for each. The last column says whether a file reaches the song there: only one
 /// that does is the record's song played most.
+const REACHED_TA_SQL: &str = "EXISTS (
+    SELECT 1 FROM placement asg
+    JOIN source_item si ON si.id = asg.source_item_id
+    WHERE asg.track_id = ta.id
+      AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
+)";
+
 const RECORD_SONGS: &str = "
 SELECT cr.id, coalesce(ta.display_title, cr.display_title),
        (SELECT count(*) FROM play_event pe
@@ -475,13 +482,13 @@ fn read_record(
         .prepare_cached(&format!(
             "SELECT count(*) FROM track ta
              WHERE ta.release_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND {}",
-            ritornel_store::REACHED_TA
+               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+               AND {REACHED_TA_SQL}"
         ))?
         .query_row([release], |row| row.get(0))?;
     record.size = count(size);
-    let mut statement = connection
-        .prepare_cached(&RECORD_SONGS.replace("{reached}", ritornel_store::REACHED_TA))?;
+    let mut statement =
+        connection.prepare_cached(&RECORD_SONGS.replace("{reached}", REACHED_TA_SQL))?;
     let mut rows = statement.query(params![listener, group, release])?;
     while let Some(row) = rows.next()? {
         let (song, title, plays, reached): (i64, Option<String>, i64, bool) =

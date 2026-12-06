@@ -105,7 +105,8 @@ fn offered(
     let mut statement = connection.prepare(
         "SELECT o.id, o.external_key, o.record, o.endpoint_id
            FROM service_account a
-           JOIN history_observation o ON o.kind = 'import' AND o.endpoint_id = a.endpoint_id
+           JOIN history_observation o
+             ON o.kind = 'scrobble_import' AND o.endpoint_id = a.endpoint_id
           WHERE o.listener_id = ?1",
     )?;
     let mut rows = statement.query([listener.raw()])?;
@@ -138,10 +139,10 @@ fn offered(
 /// start in UTC. A play set aside is not one.
 fn plays_by_year(connection: &Connection) -> Result<BTreeMap<i32, (u64, u64)>, Error> {
     let mut statement = connection.prepare(
-        "SELECT CAST(strftime('%Y', event_at_utc_ms / 1000, 'unixepoch') AS INTEGER),
+        "SELECT CAST(strftime('%Y', event_at_ms / 1000, 'unixepoch') AS INTEGER),
                 count(*), sum(counts)
            FROM play_event
-          WHERE excluded = 0 AND event_at_utc_ms IS NOT NULL
+          WHERE excluded = 0 AND event_at_ms IS NOT NULL
           GROUP BY 1",
     )?;
     let rows = statement.query_map([], |row| {
@@ -314,7 +315,7 @@ fn spotify_rows(write: &Write<'_>) -> Result<(i64, i64), Error> {
         Some(endpoint) => endpoint,
         None => {
             connection.execute(
-                "INSERT INTO history_endpoint (public_id, kind, name, rev)
+                "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
                  VALUES (?1, 'import', ?2, ?3)",
                 (write.new_id()?.as_bytes(), SPOTIFY, write.rev()),
             )?;
@@ -330,7 +331,7 @@ fn spotify_rows(write: &Write<'_>) -> Result<(i64, i64), Error> {
         Some(instance) => instance,
         None => {
             connection.execute(
-                "INSERT INTO source (role, public_id, kind, name, created_at_ms, rev)
+                "INSERT INTO source (role, public_uuid, kind, name, created_at_ms, rev)
                  VALUES ('items', ?1, 'spotify', ?2, ?3, ?4)",
                 (
                     write.new_id()?.as_bytes(),
@@ -371,11 +372,8 @@ fn records_hash(streams: &[Stream]) -> Vec<u8> {
 fn stored_run(connection: &Connection, run: Id) -> Result<Option<StoredRun>, Error> {
     connection
         .query_row(
-            "SELECT r.streams, r.new_streams, r.reader,
-                    (SELECT min(at_ms) FROM import_run_event WHERE run_id = r.id AND state = 'applied'),
-                    (SELECT state FROM import_run_event WHERE run_id = r.id ORDER BY id DESC LIMIT 1),
-                    (SELECT max(at_ms) FROM import_run_event WHERE run_id = r.id AND state = 'undone')
-               FROM import_run r WHERE r.public_id = ?1",
+            "SELECT r.streams, r.new_streams, r.reader, r.applied_at_ms, r.state, r.undone_at_ms
+               FROM import_run r WHERE r.public_uuid = ?1",
             [run.as_bytes()],
             |row| {
                 Ok(StoredRun {
@@ -383,8 +381,8 @@ fn stored_run(connection: &Connection, run: Id) -> Result<Option<StoredRun>, Err
                     streams: row.get(0)?,
                     new_streams: row.get(1)?,
                     reader: row.get(2)?,
-                    applied_at_ms: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                    in_force: row.get::<_, Option<String>>(4)?.as_deref() == Some("applied"),
+                    applied_at_ms: row.get(3)?,
+                    in_force: row.get::<_, String>(4)? == "applied",
                     undone_at_ms: row.get(5)?,
                 })
             },
@@ -459,7 +457,7 @@ fn apply_in(
                         connection
                             .prepare_cached(
                                 "INSERT INTO source_item
-                                   (public_id, source_instance_id, item_kind, provider_key,
+                                   (public_uuid, source_instance_id, item_kind, provider_key,
                                     first_seen_at_ms, rev)
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                             )?
@@ -482,15 +480,18 @@ fn apply_in(
         // handed: the kept fields, and no other. What it was played on is
         // kept apart, where a later reader may say it again.
         let payload = serde_json::to_string(&kept(r))?;
+        let obs_id = crate::history_store::obs_uuid(connection, endpoint, &stream.key)?;
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
-                   (endpoint_id, external_key, kind, source_item_id, listener_id,
-                     captured_at_utc_ms,
-                    received_at_utc_ms, zone_basis, played_at_ms, record_version, record, rev)
-                 VALUES (?1, ?2, 'stream_import', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10)",
+                   (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                    captured_at_ms, received_at_ms, zone_basis, played_at_ms,
+                    ingested_at_revision, record_version, record, rev)
+                 VALUES (?1, ?2, ?3, 'stream_import', ?4, ?5, ?6, ?7, 'none', ?8, ?9, ?10,
+                         ?11, ?9)",
             )?
             .execute(rusqlite::params![
+                obs_id,
                 endpoint,
                 stream.key,
                 item,
@@ -498,9 +499,9 @@ fn apply_in(
                 r.ended_at,
                 write.now_ms(),
                 ritornel_domain::history::stream_start_ms(r),
+                write.rev(),
                 RECORD_VERSION,
                 payload,
-                write.rev(),
             ])?;
         let observation = connection.last_insert_rowid();
         observations.push(observation);
@@ -508,9 +509,9 @@ fn apply_in(
     }
     connection.execute(
         "INSERT INTO import_run
-           (public_id, endpoint_id, applied_by_server_id, session_uuid, reader, records_hash,
-            streams, new_streams, created_at_ms, rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+           (public_uuid, endpoint_id, applied_by_server_id, session_uuid, reader, records_hash,
+            streams, new_streams, state, applied_at_ms, created_at_ms, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'applied', ?9, ?9, ?10)",
         rusqlite::params![
             run.as_bytes(),
             endpoint,
@@ -542,10 +543,6 @@ fn apply_in(
             write.rev(),
         ])?;
     }
-    connection.execute(
-        "INSERT INTO import_run_event (run_id, state, at_ms, rev) VALUES (?1, 'applied', ?2, ?3)",
-        (row, write.now_ms(), write.rev()),
-    )?;
     stored_run(connection, run)?.ok_or(Error::Corrupt("a run that was just applied"))
 }
 
@@ -672,23 +669,16 @@ impl crate::History<'_> {
         let written = self.write_guarded(request, cancel, move |write| {
             write.mark_non_catalog();
             let connection = write.connection();
-            let row: i64 = connection.query_row(
-                "SELECT id FROM import_run WHERE public_id = ?1",
+            let (row, state): (i64, String) = connection.query_row(
+                "SELECT id, state FROM import_run WHERE public_uuid = ?1",
                 [run.as_bytes()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let state: Option<String> = connection
-                .query_row(
-                    "SELECT state FROM import_run_event WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
-                    [row],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if state.as_deref() == Some("applied") {
+            if state == "applied" {
                 let before = in_force(connection)?;
                 connection.execute(
-                    "INSERT INTO import_run_event (run_id, state, at_ms, rev)
-                     VALUES (?1, 'undone', ?2, ?3)",
+                    "UPDATE import_run SET state = 'undone', undone_at_ms = ?2, rev = ?3
+                     WHERE id = ?1",
                     (row, write.now_ms(), write.rev()),
                 )?;
                 // A run whose every stream another holds leaves them in force.
@@ -707,7 +697,7 @@ impl crate::History<'_> {
     pub fn stored_runs(&self) -> Result<Vec<StoredRun>, Error> {
         self.read(|connection| {
             let runs: Vec<[u8; 16]> = connection
-                .prepare("SELECT public_id FROM import_run ORDER BY id DESC")?
+                .prepare("SELECT public_uuid FROM import_run ORDER BY id DESC")?
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
             runs.into_iter()

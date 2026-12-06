@@ -31,13 +31,13 @@ const NAMED: usize = 3;
 /// song when it is bound, and otherwise its first observation's kind and
 /// record: the track a listen queued, or the artist an import named.
 const PLAYS: &str = "
-SELECT pe.local_date, r.display_artist_credit_id, po.kind, po.record
+SELECT pe.local_date_ymd, r.display_artist_credit_id, po.kind, po.record
 FROM play_event pe
 LEFT JOIN recording r ON r.id = pe.recording_id
 LEFT JOIN play_event_observation peo
   ON pe.recording_id IS NULL AND peo.play_event_id = pe.id AND peo.role = 'primary'
 LEFT JOIN history_observation po ON po.id = peo.observation_id
-WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_date IS NOT NULL";
+WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_date_ymd IS NOT NULL";
 
 /// What an unbound play's first observation names it by.
 #[derive(serde::Deserialize)]
@@ -69,14 +69,14 @@ fn month_of(date: i64) -> i64 {
 fn by_day(connection: &Connection, listener: i64) -> Result<HashMap<(i64, Credit), u64>, Error> {
     let mut statement = connection.prepare(PLAYS)?;
     let mut queued = connection
-        .prepare_cached("SELECT display_artist_credit_id FROM track WHERE public_id = ?1")?;
+        .prepare_cached("SELECT display_artist_credit_id FROM track WHERE public_uuid = ?1")?;
     let mut credits: HashMap<Id, Option<i64>> = HashMap::new();
     let mut rows = statement.query([listener])?;
     let mut counted: HashMap<(i64, Credit), u64> = HashMap::new();
     while let Some(row) = rows.next()? {
         let day: i64 = row.get(0)?;
         let named = match row.get::<_, Option<String>>(2)?.as_deref() {
-            Some("listen" | "import" | "stream_import") => {
+            Some("capture" | "scrobble_import" | "stream_import") => {
                 crate::history_store::record_of::<Named>(row, 3)?
             }
             _ => Named {
@@ -134,7 +134,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let library_revision = u64::try_from(revision).unwrap_or(0);
     let listener: Option<i64> = connection
         .query_row(
-            "SELECT id FROM listener WHERE public_id = ?1",
+            "SELECT id FROM listener WHERE public_uuid = ?1",
             [listener.as_bytes()],
             |row| row.get(0),
         )

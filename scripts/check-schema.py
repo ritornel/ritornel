@@ -10,6 +10,7 @@
 import argparse
 import pathlib
 import re
+import sqlite3
 import sys
 import tomllib
 
@@ -23,10 +24,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # a v0.1 library, that read JSON in SQL.
 LEGACY_SQL_JSON_PATHS = (
     "crates/ritornel-engine/",
-    # The queries in these three catalog files are removed in #475.
-    "crates/ritornel-catalog/src/scan_store.rs",
-    "crates/ritornel-catalog/src/stats.rs",
-    "crates/ritornel-catalog/src/resolver_task/resident.rs",
     "crates/ritornel-migrate/migrations/library/0005_artist_keys.sql",
     "crates/ritornel-migrate/migrations/library/0015_member_anchored_identity_and_curation_decision.sql",
 )
@@ -74,6 +71,24 @@ CREATE_TRIGGER_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 TABLE_CONSTRAINT_KEYWORDS = frozenset({"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"})
+SEARCH_TEXT_SHADOW_TABLES = frozenset({
+    "search_text_config",
+    "search_text_content",
+    "search_text_data",
+    "search_text_docsize",
+    "search_text_idx",
+})
+SHADOW_TABLE_DDL_RE = re.compile(
+    r"\bCREATE\s+TABLE\s+"
+    r"(?:\"search_text_(?:config|content|data|docsize|idx)\""
+    r"|'search_text_(?:config|content|data|docsize|idx)'"
+    r"|search_text_(?:config|content|data|docsize|idx)\b)\s*\([^;]+;",
+    re.IGNORECASE,
+)
+FTS_TOKENIZE_RE = re.compile(
+    r"""\btokenize\s*=\s*(?:'([^']*)'|"([^"]*)"|([A-Za-z0-9_]+))""",
+    re.IGNORECASE,
+)
 VALID_ROLES = frozenset({"durable_immutable", "durable_mutable"})
 VALID_LIBRARY_ROLES = frozenset(
     {"durable_immutable", "durable_mutable", "derived_catalog", "derived_history"}
@@ -131,15 +146,60 @@ def parse_sql_schema(sql_text: str) -> tuple[dict[str, list[str]], dict[str, set
     return tables, triggers, has_autoincrement
 
 
+def sqlite_table_columns(
+    sql_text: str,
+    rel_path: str,
+    errors: list[str],
+    allow_search_text_shadows: bool = False,
+) -> tuple[dict[str, list[str]], dict[str, tuple[list[str], str]]] | None:
+    """Execute SQL schema in memory and inspect tables and FTS5 definitions."""
+    cleaned = SHADOW_TABLE_DDL_RE.sub("", sql_text) if allow_search_text_shadows else sql_text
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(cleaned)
+        rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
+        ).fetchall()
+        tables: dict[str, list[str]] = {}
+        fts_defs: dict[str, tuple[list[str], str]] = {}
+        for name, ddl in rows:
+            if allow_search_text_shadows and name in SEARCH_TEXT_SHADOW_TABLES:
+                continue
+            escaped = name.replace('"', '""')
+            cols = [row[1] for row in conn.execute(f'PRAGMA table_xinfo("{escaped}")')]
+            if allow_search_text_shadows and name == "search_text":
+                tok_match = FTS_TOKENIZE_RE.search(ddl or "")
+                tok = " ".join(_unquote_ident(tok_match.groups()).split()) if tok_match else ""
+                fts_defs[name] = (cols, tok)
+            else:
+                tables[name] = cols
+        return tables, fts_defs
+    except sqlite3.Error as exc:
+        errors.append(f"{rel_path}: failed to load SQL schema in SQLite: {exc}")
+        return None
+    finally:
+        conn.close()
+
+
 def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
     server_sql = root / "schema" / "server.sql"
     library_sql = root / "schema" / "library.sql"
     manifest_path = root / "schema" / "tables.toml"
 
     lib_tables: dict[str, list[str]] = {}
+    lib_fts: dict[str, tuple[list[str], str]] = {}
     lib_triggers: dict[str, set[str]] = {}
+    lib_text = ""
     if library_sql.exists():
-        lib_tables, lib_triggers, _ = parse_sql_schema(library_sql.read_text(encoding="utf-8"))
+        lib_text = library_sql.read_text(encoding="utf-8")
+        _, lib_triggers, _ = parse_sql_schema(lib_text)
+        loaded = sqlite_table_columns(
+            lib_text, "schema/library.sql", errors, allow_search_text_shadows=True
+        )
+        if loaded is None:
+            return
+        lib_tables, lib_fts = loaded
         for tbl, cols in sorted(lib_tables.items()):
             for col in cols:
                 if col.startswith("secret_"):
@@ -150,7 +210,12 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
     if not server_sql.exists():
         return
 
-    srv_tables, srv_triggers, has_autoinc = parse_sql_schema(server_sql.read_text(encoding="utf-8"))
+    srv_text = server_sql.read_text(encoding="utf-8")
+    _, srv_triggers, has_autoinc = parse_sql_schema(srv_text)
+    loaded_srv = sqlite_table_columns(srv_text, "schema/server.sql", errors)
+    if loaded_srv is None:
+        return
+    srv_tables, _ = loaded_srv
     if has_autoinc:
         errors.append("schema/server.sql: AUTOINCREMENT is forbidden in server.db")
 
@@ -169,7 +234,7 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
         if not isinstance(lib_declared, dict):
             errors.append("schema/tables.toml: missing [library.<table>] entries")
         else:
-            actual_lib = {n for n in lib_tables if not n.startswith("search_text_")}
+            actual_lib = set(lib_tables)
             declared_lib = set(lib_declared)
             for missing in sorted(actual_lib - declared_lib):
                 errors.append(f"schema/tables.toml: library.db table '{missing}' is not classified")
@@ -201,6 +266,82 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
                                 f"schema/library.sql: durable_immutable table '{name}' "
                                 f"is missing trigger '{req}'"
                             )
+            replica_sql = root / "schema" / "replica.sql"
+            if replica_sql.exists():
+                rep_text = replica_sql.read_text(encoding="utf-8")
+                _, _, rep_autoinc = parse_sql_schema(rep_text)
+                loaded_rep = sqlite_table_columns(
+                    rep_text, "schema/replica.sql", errors, allow_search_text_shadows=True
+                )
+                if loaded_rep is None:
+                    rep_tables, rep_fts = {}, {}
+                else:
+                    rep_tables, rep_fts = loaded_rep
+                if rep_autoinc:
+                    errors.append("schema/replica.sql: AUTOINCREMENT is forbidden in replica")
+                expected_rep = {
+                    n
+                    for n, e in lib_declared.items()
+                    if isinstance(e, dict) and e.get("replica") is True and n != "search_text"
+                }
+                actual_rep = set(rep_tables)
+                for missing in sorted(expected_rep - actual_rep):
+                    errors.append(
+                        f"schema/replica.sql: missing replica=true table '{missing}'"
+                    )
+                for extra in sorted(actual_rep - expected_rep):
+                    errors.append(
+                        f"schema/replica.sql: table '{extra}' is not marked replica=true"
+                    )
+                for name in sorted(actual_rep & set(lib_tables)):
+                    extra_cols = set(rep_tables[name]) - set(lib_tables[name])
+                    if extra_cols:
+                        errors.append(
+                            f"schema/replica.sql: {name} has unknown columns {sorted(extra_cols)}"
+                        )
+                    entry = lib_declared.get(name)
+                    if isinstance(entry, dict) and entry.get("replica") is True:
+                        allowed = entry.get("replica_columns")
+                        if not isinstance(allowed, list) or not allowed or not all(isinstance(c, str) for c in allowed):
+                            errors.append(
+                                f"schema/tables.toml: [library.{name}] replica_columns must be a non-empty string list"
+                            )
+                            continue
+                        allowed_set = set(allowed)
+                        rep_set = set(rep_tables[name])
+                        if not allowed_set <= set(lib_tables[name]):
+                            errors.append(
+                                f"schema/tables.toml: [library.{name}] replica_columns has unknown columns "
+                                f"{sorted(allowed_set - set(lib_tables[name]))}"
+                            )
+                        if rep_set != allowed_set:
+                            errors.append(
+                                f"schema/replica.sql: {name} columns mismatch replica_columns "
+                                f"(extra={sorted(rep_set - allowed_set)}, missing={sorted(allowed_set - rep_set)})"
+                            )
+                lib_search = lib_fts.get("search_text")
+                rep_search = rep_fts.get("search_text")
+                if (rep_search is not None) != (lib_search is not None):
+                    errors.append("schema/replica.sql: search_text FTS5 disagrees with library.sql")
+                elif lib_search is not None and rep_search is not None:
+                    lib_cols, lib_tok = lib_search
+                    rep_cols, rep_tok = rep_search
+                    if rep_cols != lib_cols:
+                        errors.append(
+                            f"schema/replica.sql: search_text columns mismatch library.sql "
+                            f"(replica={rep_cols}, library={lib_cols})"
+                        )
+                    if rep_tok != lib_tok:
+                        errors.append(
+                            f"schema/replica.sql: search_text tokenizer mismatch library.sql "
+                            f"(replica={rep_tok!r}, library={lib_tok!r})"
+                        )
+                    tok_args = rep_tok.lower().split()
+                    if not tok_args or tok_args[0] != "trigram":
+                        errors.append(
+                            f"schema/replica.sql: search_text must use trigram tokenizer, "
+                            f"got {rep_tok!r}"
+                        )
 
     declared = manifest.get("server")
     if not isinstance(declared, dict):

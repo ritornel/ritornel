@@ -331,9 +331,17 @@ impl Copy {
     }
 }
 
-const DISPLAY_COLUMNS: &str = "ta.public_id, r.public_id, rel.public_id, ta.display_title,
+const DISPLAY_COLUMNS: &str = "ta.public_uuid, r.public_uuid, rel.public_uuid, ta.display_title,
     ac.display_text, rel.display_title, ta.display_disc_number, ta.display_track_number,
-    ta.display_duration_ms, pic.public_id, r.id";
+    ta.display_duration_ms, pic.public_uuid, r.id";
+
+const REACHED_TA_SQL: &str = "EXISTS (
+    SELECT 1 FROM placement asg
+    JOIN source_item si ON si.id = asg.source_item_id
+    WHERE asg.track_id = ta.id
+      AND si.item_kind = 'file'
+      AND si.retired_at_ms IS NULL
+)";
 
 const DISPLAY_JOINS: &str = "FROM track ta
     LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
@@ -393,7 +401,7 @@ fn track(connection: &Connection, appearance: Id) -> Result<Option<TrackDisplay>
                 "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
                  WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
                                 LEFT JOIN entity_successor s ON s.entity_id = x.id
-                                WHERE x.public_id = ?1)"
+                                WHERE x.public_uuid = ?1)"
             ),
             [appearance.as_bytes()],
             display,
@@ -432,12 +440,12 @@ impl LibraryStore {
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT p.public_id FROM track ta
+                    "SELECT p.public_uuid FROM track ta
                      JOIN release r ON r.id = ta.release_id
                      JOIN image p ON p.id = r.display_image_id
                      WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
                                     LEFT JOIN entity_successor s ON s.entity_id = x.id
-                                    WHERE x.public_id = ?1)",
+                                    WHERE x.public_uuid = ?1)",
                     [appearance.as_bytes()],
                     |row| row.get::<_, [u8; 16]>(0),
                 )
@@ -454,7 +462,7 @@ impl LibraryStore {
                 "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
                  WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
                                 LEFT JOIN entity_successor s ON s.entity_id = x.id
-                                WHERE x.public_id = ?1)"
+                                WHERE x.public_uuid = ?1)"
             ))?;
             let mut found = appearances
                 .iter()
@@ -477,8 +485,7 @@ impl LibraryStore {
                 "SELECT 1 FROM track x
                  LEFT JOIN entity_successor sx ON sx.entity_id = x.id
                  JOIN track ta ON ta.id = coalesce(sx.successor_id, x.id)
-                 WHERE x.public_id = ?1 AND {}",
-                ritornel_store::REACHED_TA
+                 WHERE x.public_uuid = ?1 AND {REACHED_TA_SQL}"
             ))?;
             for appearance in appearances {
                 if !statement.exists([appearance.as_bytes()])? {
@@ -510,7 +517,7 @@ impl LibraryStore {
     ) -> Result<Vec<(Candidate, Copy)>, Error> {
         let found: Vec<(Candidate, Copy)> = self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT si.id, si.public_id, sr.revision_no, aa.id, aa.public_id, aa.lossless,
+                "SELECT si.id, si.public_uuid, sr.revision_no, aa.id, aa.public_uuid, aa.lossless,
                         aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
                         si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
                         si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
@@ -525,12 +532,12 @@ impl LibraryStore {
                  WHERE si.retired_at_ms IS NULL
                    AND si.item_kind = 'file'
                    AND lr.kind = 'master'
-                   AND s.public_id = ?2
+                   AND s.public_uuid = ?2
                    AND a.track_id IS NOT NULL
                    AND coalesce(sta.successor_id, a.track_id) = (
                      SELECT coalesce(sx.successor_id, x.id) FROM track x
                      LEFT JOIN entity_successor sx ON sx.entity_id = x.id
-                     WHERE x.public_id = ?1)",
+                     WHERE x.public_uuid = ?1)",
             )?;
             let rows = statement.query_map((appearance.as_bytes(), server.as_bytes()), |row| {
                 let candidate = Candidate {
@@ -617,7 +624,7 @@ impl LibraryStore {
             let (audio, codec, container, gain) = self.read(|db| {
                 let (audio, codec) = db.query_row(
                     "SELECT hash_scheme, audio_hash, codec
-                     FROM audio_asset WHERE public_id = ?1",
+                     FROM audio_asset WHERE public_uuid = ?1",
                     [asset.as_bytes()],
                     |row| {
                         Ok((
@@ -633,7 +640,7 @@ impl LibraryStore {
                     "SELECT si.id, sr.container
                      FROM source_item si
                      JOIN source_item_revision sr ON sr.source_item_id = si.id
-                     WHERE si.public_id = ?1 AND sr.revision_no = ?2",
+                     WHERE si.public_uuid = ?1 AND sr.revision_no = ?2",
                     (item.as_bytes(), revision),
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
@@ -686,7 +693,7 @@ impl LibraryStore {
                 .query_row(
                     "SELECT coalesce(s.successor_id, r.id) FROM release r
                      LEFT JOIN entity_successor s ON s.entity_id = r.id
-                     WHERE r.public_id = ?1",
+                     WHERE r.public_uuid = ?1",
                     [release.as_bytes()],
                     |row| row.get(0),
                 )
@@ -700,8 +707,7 @@ impl LibraryStore {
                  LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
                  WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
                    AND coalesce(srel.successor_id, ta.release_id) = ?1
-                   AND {}",
-                ritornel_store::REACHED_TA
+                   AND {REACHED_TA_SQL}"
             ))?;
             let mut tracks: Vec<(TrackDisplay, String)> = statement
                 .query_map([canonical], display)?
@@ -735,9 +741,9 @@ impl LibraryStore {
                 (format!("{prefix}/"), format!("{prefix}0"))
             };
             let mut statement = connection.prepare(
-                "SELECT ta.public_id, r.public_id, rel.public_id, ta.display_title,
+                "SELECT ta.public_uuid, r.public_uuid, rel.public_uuid, ta.display_title,
                         ac.display_text, rel.display_title, ta.display_disc_number,
-                        ta.display_track_number, ta.display_duration_ms, pic.public_id, r.id,
+                        ta.display_track_number, ta.display_duration_ms, pic.public_uuid, r.id,
                         si.provider_key
                  FROM server s
                  JOIN source lr ON lr.server_id = s.id AND lr.name = ?1
@@ -753,7 +759,7 @@ impl LibraryStore {
                  LEFT JOIN release rel ON rel.id = ta.release_id
                  LEFT JOIN image pic ON pic.id = rel.display_image_id
                  LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
-                 WHERE s.public_id = ?2
+                 WHERE s.public_uuid = ?2
                    AND (si.provider_key = ?3 OR (si.provider_key >= ?4 AND si.provider_key < ?5))",
             )?;
             let mut rows: Vec<(TrackDisplay, String)> = statement

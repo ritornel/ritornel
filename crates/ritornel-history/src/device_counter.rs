@@ -88,7 +88,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
             "SELECT id, name, endpoint_id,
                     coalesce(listener_id, (SELECT min(id) FROM listener)),
                     setup = 'ready' AND read_plays = 1
-             FROM device WHERE public_id = ?1",
+             FROM device WHERE public_uuid = ?1",
             [target.as_bytes()],
             |row| {
                 Ok(Target {
@@ -124,7 +124,7 @@ pub(crate) fn ensure_counter_endpoint(
         return Ok(endpoint);
     }
     connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, name, rev)
+        "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
          VALUES (?1, 'device_log', ?2, ?3)",
         (write.new_id()?.as_bytes(), name, write.rev()),
     )?;
@@ -324,7 +324,7 @@ impl ToIngest {
         }
         let host: i64 = connection
             .query_row(
-                "SELECT id FROM server WHERE public_id = ?1",
+                "SELECT id FROM server WHERE public_uuid = ?1",
                 [self.host.as_bytes()],
                 |row| row.get(0),
             )
@@ -401,7 +401,7 @@ impl ToIngest {
         {
             let updated = connection.execute(
                 "UPDATE sync_run SET plays_read = plays_read + ?3, rev = ?4
-                 WHERE public_id = ?1 AND device_id = ?2 AND ended_at_ms IS NULL",
+                 WHERE public_uuid = ?1 AND device_id = ?2 AND ended_at_ms IS NULL",
                 (
                     run.as_bytes(),
                     target.row,
@@ -555,6 +555,8 @@ impl ToIngest {
         let not_after_ms = self.read_at_ms;
         for offset in 0..delta {
             let ordinal = prev_count.saturating_add(offset);
+            let ext_key = source_key(read_id, entry.object_key, ordinal);
+            let obs_id = crate::history_store::obs_uuid(connection, endpoint, &ext_key)?;
             let record = serde_json::json!({
                 "readId": read_id,
                 "snapshotId": snapshot_id,
@@ -569,24 +571,25 @@ impl ToIngest {
             connection
                 .prepare_cached(
                     "INSERT INTO history_observation
-                       (endpoint_id, external_key, kind, source_item_id, listener_id,
-                        captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
-                        device_object_id, record_version, record, rev)
-                     VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?6, 'none', ?7, ?8,
-                             ?9, ?10, ?11)",
+                       (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                        captured_at_ms, received_at_ms, zone_basis, device_read_id,
+                        device_object_id, ingested_at_revision, record_version, record, rev)
+                     VALUES (?1, ?2, ?3, 'device_counter', ?4, ?5, ?6, ?7, 'none', ?8, ?9,
+                             ?10, ?11, ?12, ?10)",
                 )?
                 .execute(params![
+                    obs_id,
                     endpoint,
-                    source_key(read_id, entry.object_key, ordinal),
+                    ext_key,
                     entry.live.source_item_id,
                     target.listener,
                     self.read_at_ms,
                     write.now_ms(),
                     read_id,
                     entry.live.id,
+                    write.rev(),
                     RECORD_VERSION,
                     record,
-                    write.rev(),
                 ])?;
             let observation_id = connection.last_insert_rowid();
             observations.insert(observation_id);
@@ -631,6 +634,12 @@ impl ToIngest {
                 heart_rating,
                 self.read_at_ms,
             )?;
+            crate::totals::sync_for_source_items(
+                write.connection(),
+                write.rev(),
+                target.listener,
+                &[entry.live.source_item_id],
+            )?;
             return Ok(());
         }
         write
@@ -648,6 +657,12 @@ impl ToIngest {
                 self.read_at_ms,
                 write.rev(),
             ])?;
+        crate::totals::sync_for_source_items(
+            write.connection(),
+            write.rev(),
+            target.listener,
+            &[entry.live.source_item_id],
+        )?;
         done.loves += 1;
         Ok(())
     }
@@ -885,7 +900,7 @@ impl crate::History<'_> {
         self.read_snapshot(move |connection| {
             let Some((target_row, Some(endpoint))): Option<(i64, Option<i64>)> = connection
                 .query_row(
-                    "SELECT id, endpoint_id FROM device WHERE public_id = ?1",
+                    "SELECT id, endpoint_id FROM device WHERE public_uuid = ?1",
                     [target.as_bytes()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )

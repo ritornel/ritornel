@@ -68,21 +68,24 @@ pub fn recorded_id(path: &Path, database: Database) -> Result<Option<Id>, Error>
     let Some(connection) = open_existing(path)? else {
         return Ok(None);
     };
-    let (table, query) = match database {
-        Database::Server => (
-            "server_identity",
-            "SELECT server_uuid FROM server_identity WHERE id = 1",
-        ),
-        Database::Library => (
-            "library_meta",
-            "SELECT library_id FROM library_meta WHERE id = 1",
-        ),
+    let (table, v2_col, v1_col) = match database {
+        Database::Server => ("server_identity", "server_uuid", "server_id"),
+        Database::Library => ("library_meta", "library_uuid", "library_id"),
     };
     if !has_table(&connection, table)? {
         return Ok(None);
     }
+    let has_v2: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, v2_col],
+        |row| row.get(0),
+    )?;
+    let query = format!(
+        "SELECT {} FROM {table} WHERE id = 1",
+        if has_v2 { v2_col } else { v1_col }
+    );
     let bytes = connection
-        .query_row(query, [], |row| row.get::<_, Option<Vec<u8>>>(0))
+        .query_row(&query, [], |row| row.get::<_, Option<Vec<u8>>>(0))
         .optional()?
         .flatten();
     Ok(bytes

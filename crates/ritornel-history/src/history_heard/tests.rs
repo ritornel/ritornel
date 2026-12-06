@@ -42,7 +42,7 @@ fn rig() -> Rig {
     let listener = library
         .read(|connection| {
             Ok(
-                connection.query_row("SELECT public_id FROM listener LIMIT 1", [], |row| {
+                connection.query_row("SELECT public_uuid FROM listener LIMIT 1", [], |row| {
                     Ok(Id::from_bytes(row.get(0)?))
                 })?,
             )
@@ -149,14 +149,14 @@ impl Rig {
                     Some(source) => source,
                     None => {
                         c.execute(
-                            "INSERT INTO source (role, public_id, server_id, name, kind,
+                            "INSERT INTO source (role, public_uuid, server_id, name, kind,
                                                  created_at_ms, rev)
                              VALUES ('root', ?1, (SELECT id FROM server LIMIT 1),
                                      'music', 'master', 0, ?2)",
                             (new()?, rev),
                         )?;
                         c.execute(
-                            "INSERT INTO source (role, public_id, kind, name, root_id,
+                            "INSERT INTO source (role, public_uuid, kind, name, root_id,
                                                     created_at_ms, rev)
                              VALUES ('items', ?1, 'folder', 'music', 1, 0, ?2)",
                             (new()?, rev),
@@ -177,7 +177,7 @@ impl Rig {
                     )?;
                     let artist = c.last_insert_rowid();
                     c.execute(
-                        "INSERT INTO artist (id, public_id, display_name, rev)
+                        "INSERT INTO artist (id, public_uuid, display_name, rev)
                          VALUES (?1, ?2, ?3, ?4)",
                         (artist, &artist_pid, name, rev),
                     )?;
@@ -201,7 +201,7 @@ impl Rig {
                 )?;
                 let group = c.last_insert_rowid();
                 c.execute(
-                    "INSERT INTO release_group (id, public_id, rev) VALUES (?1, ?2, ?3)",
+                    "INSERT INTO release_group (id, public_uuid, rev) VALUES (?1, ?2, ?3)",
                     (group, &group_pid, rev),
                 )?;
                 let release_pid = new()?;
@@ -211,7 +211,7 @@ impl Rig {
                 )?;
                 let release = c.last_insert_rowid();
                 c.execute(
-                    "INSERT INTO release (id, public_id, release_group_id,
+                    "INSERT INTO release (id, public_uuid, release_group_id,
                                           display_title, display_artist_credit_id, rev)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     (release, &release_pid, group, &title, credit, rev),
@@ -228,7 +228,7 @@ impl Rig {
                     )?;
                     let recording = c.last_insert_rowid();
                     c.execute(
-                        "INSERT INTO recording (id, public_id, display_title,
+                        "INSERT INTO recording (id, public_uuid, display_title,
                                                 display_artist_credit_id, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         (recording, &rec_pid, song, credit, rev),
@@ -241,7 +241,7 @@ impl Rig {
                     let appearance = c.last_insert_rowid();
                     c.execute(
                         "INSERT INTO track
-                           (id, public_id, recording_id, release_id, display_title,
+                           (id, public_uuid, recording_id, release_id, display_title,
                             display_artist_credit_id, display_disc_number, display_track_number,
                             display_duration_ms, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 200000, ?8)",
@@ -257,7 +257,7 @@ impl Rig {
                         ),
                     )?;
                     c.execute(
-                        "INSERT INTO source_item (public_id, source_instance_id, item_kind,
+                        "INSERT INTO source_item (public_uuid, source_instance_id, item_kind,
                                                   provider_key, size_bytes, mtime_ms,
                                                   first_seen_at_ms, current_recording_id, rev)
                          VALUES (?1, ?2, 'file', ?3, 1000, 0, 0, ?4, ?5)",
@@ -303,25 +303,25 @@ impl Rig {
         self.library
             .read(|connection| {
                 let mut statement = connection.prepare(
-                    "SELECT hex(pe.public_id) || ' ' || coalesce(ha.artist_id, ha.name_key)
+                    "SELECT hex(pe.public_uuid) || ' ' || coalesce(ha.artist_id, ha.name_key)
                             || ' ' || coalesce(ha.library_artist_id, '-')
                             || ' ' || coalesce(pa.spelling, '') || ' ' || pa.counted
-                            || ' ' || coalesce(pa.local_date, '-')
-                            || ' ' || coalesce(pa.event_at_utc_ms, '-')
+                            || ' ' || coalesce(pa.local_date_ymd, '-')
+                            || ' ' || coalesce(pa.event_at_ms, '-')
                      FROM play_event_artist pa
                      JOIN play_event pe ON pe.id = pa.play_event_id
                      JOIN heard_artist ha ON ha.id = pa.heard_artist_id
                      UNION ALL
-                     SELECT hex(pe.public_id) || ' album ' || coalesce(h.release_group_id,
+                     SELECT hex(pe.public_uuid) || ' album ' || coalesce(h.release_group_id,
                             (SELECT coalesce(ha.artist_id, ha.name_key) FROM heard_artist ha
                              WHERE ha.id = h.heard_artist_id) || '/' || h.name_key)
                             || ' ' || coalesce(h.library_group_id, '-')
-                            || ' ' || coalesce(pa.spelling, '') || ' ' || pa.counted
-                            || ' ' || coalesce(pa.local_date, '-')
-                            || ' ' || coalesce(pa.event_at_utc_ms, '-')
-                     FROM play_event_album pa
-                     JOIN play_event pe ON pe.id = pa.play_event_id
-                     JOIN heard_album h ON h.id = pa.heard_album_id
+                            || ' ' || coalesce(pe.album_spelling, '')
+                            || ' ' || (pe.counts = 1 AND pe.excluded = 0)
+                            || ' ' || coalesce(pe.local_date_ymd, '-')
+                            || ' ' || coalesce(pe.event_at_ms, '-')
+                     FROM play_event pe
+                     JOIN heard_album h ON h.id = pe.heard_album_id
                      ORDER BY 1",
                 )?;
                 let rows = statement.query_map([], |row| row.get(0))?;
@@ -350,7 +350,7 @@ impl Rig {
                 )?;
                 let artist = c.last_insert_rowid();
                 c.execute(
-                    "INSERT INTO artist (id, public_id, display_name, rev)
+                    "INSERT INTO artist (id, public_uuid, display_name, rev)
                      VALUES (?1, ?2, 'Odile Castellan', ?3)",
                     (artist, &artist_pid, rev),
                 )?;
@@ -878,7 +878,7 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
             )?;
             let merged = c.last_insert_rowid();
             c.execute(
-                "INSERT INTO recording (id, public_id, display_title,
+                "INSERT INTO recording (id, public_uuid, display_title,
                                         display_artist_credit_id, rev)
                  SELECT ?1, ?2, display_title, display_artist_credit_id, ?3
                  FROM recording WHERE display_title = 'Low Tide'",
@@ -1067,7 +1067,7 @@ mod scoped {
                     )?;
                     let artist = c.last_insert_rowid();
                     c.execute(
-                        "INSERT INTO artist (id, public_id, display_name, rev)
+                        "INSERT INTO artist (id, public_uuid, display_name, rev)
                          VALUES (?1, ?2, ?3, ?4)",
                         (artist, &pid, &name, rev),
                     )?;
@@ -1095,11 +1095,11 @@ mod scoped {
                 .library
                 .read(move |connection| {
                     Ok(connection.query_row(
-                        "SELECT e.public_id, o.external_key,
-                                (SELECT public_id FROM recording WHERE display_title = ?1)
+                        "SELECT e.public_uuid, o.external_key,
+                                (SELECT public_uuid FROM recording WHERE display_title = ?1)
                          FROM history_observation o
                          JOIN history_endpoint e ON e.id = o.endpoint_id
-                         WHERE o.kind = 'import'",
+                         WHERE o.kind = 'scrobble_import'",
                         [title],
                         |row| {
                             let id = |at| row.get(at).map(Id::from_bytes);
@@ -1266,8 +1266,8 @@ mod scoped {
                WHERE display_title = 'Glasshouse'"],
             history(entities(vec![glasshouse])),
         );
-        let heard_from = rig.id("SELECT h.release_group_id FROM play_event_album pa
-             JOIN heard_album h ON h.id = pa.heard_album_id");
+        let heard_from = rig.id("SELECT h.release_group_id FROM play_event pe
+             JOIN heard_album h ON h.id = pe.heard_album_id");
         assert_eq!(
             heard_from,
             rig.id("SELECT release_group_id FROM release WHERE display_title = 'Harbour'")
@@ -1389,7 +1389,7 @@ mod scoped {
                 )?;
                 c.execute(
                     "INSERT INTO track
-                       (id, public_id, recording_id, release_id, display_title,
+                       (id, public_uuid, recording_id, release_id, display_title,
                         display_artist_credit_id, rev)
                      SELECT ?1, (SELECT public_uuid FROM entity WHERE id = ?1), ta.recording_id,
                             r.id, ta.display_title, ta.display_artist_credit_id, ?2
@@ -1416,8 +1416,8 @@ mod scoped {
             needs_review: false,
             across_albums: false,
         };
-        let on_harbour = "SELECT count(*) FROM play_event_album pa
-                          JOIN heard_album h ON h.id = pa.heard_album_id
+        let on_harbour = "SELECT count(*) FROM play_event pe
+                          JOIN heard_album h ON h.id = pe.heard_album_id
                           JOIN release r ON r.release_group_id = h.release_group_id
                           WHERE r.display_title = 'Harbour'";
         // Same song, another record.

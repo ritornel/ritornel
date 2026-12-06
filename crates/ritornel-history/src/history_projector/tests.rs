@@ -232,13 +232,15 @@ fn last_attempt_derives_in_its_write_and_counts_each_play_once() {
 fn rebuild_mends_links_gone_astray() {
     let library = rig();
     let links = "SELECT (SELECT count(*) FROM play_event_artist)
-                        || '/' || (SELECT count(*) FROM play_event_album)";
+                        || '/'
+                        || (SELECT count(*) FROM play_event WHERE heard_album_id IS NOT NULL)";
     assert_eq!(one(&library, links), "Text(\"3/3\")");
     library
         .write(request("test.unlink"), |write| {
             write.connection().execute_batch(
                 "DELETE FROM play_event_artist WHERE id = (SELECT min(id) FROM play_event_artist);
-                 DELETE FROM play_event_album WHERE id = (SELECT max(id) FROM play_event_album);",
+                 UPDATE play_event SET heard_album_id = NULL, album_spelling = NULL
+                 WHERE id = (SELECT max(id) FROM play_event WHERE heard_album_id IS NOT NULL);",
             )?;
             Ok(String::new())
         })
@@ -282,7 +284,8 @@ fn batch_leaves_plays_stored_since_its_snapshot() {
     let written = History::new(&library)
         .write(request("test.batch"), move |write| {
             let changes = super::commit_batch(
-                write,
+                write.connection(),
+                write.rev(),
                 None,
                 None,
                 (&snapshot.stored, snapshot.last_observation),

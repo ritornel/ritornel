@@ -203,7 +203,7 @@ public func canFeature(_ feature: Capability, on endpoint: ContractEndpoint) -> 
     }
 }
 
-public let CONTRACT_VERSION = 15
+public let CONTRACT_VERSION = 16
 public let MIN_CONTRACT_VERSION = 15
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
