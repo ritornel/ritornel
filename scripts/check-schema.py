@@ -20,12 +20,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Legacy v0.1 SQL JSON queries retired during the v0.2 storage rewrite, and the
 # two frozen in-place migrations, which `ritornel-migrate` runs only on a copy of
-# a v0.1 library, that read JSON in SQL. `crates/ritornel-history/` is temporarily
-# allowlisted while existing scrobble-delivery json_extract queries move cleanly
-# out of ritornel-engine (removed in #473).
+# a v0.1 library, that read JSON in SQL.
 LEGACY_SQL_JSON_PATHS = (
     "crates/ritornel-engine/",
-    "crates/ritornel-history/",
     # The queries in these three catalog files are removed in #475.
     "crates/ritornel-catalog/src/scan_store.rs",
     "crates/ritornel-catalog/src/stats.rs",

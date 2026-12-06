@@ -35,7 +35,12 @@ SELECT o.id,o.endpoint_id,o.source_key,o.source_item_id,o.listener_id,o.captured
             WHEN c.observation_id IS NOT NULL THEN 'device_counter' ELSE o.kind END AS kind,
        coalesce(l.started_at_utc_ms,i.played_at_utc_ms,
             CASE typeof(d.device_ended_at*1000) WHEN 'integer' THEN d.device_ended_at*1000 END) AS played_at_ms,
-       l.continues_source_key,d.read_id AS device_read_id,coalesce(d.sync_object_id,c.sync_object_id) AS sync_object_id,
+       l.continues_source_key,
+       coalesce(
+           d.read_id,
+           c.read_id + (SELECT coalesce(max(id),0) FROM expected_device_read WHERE kind='log')
+       ) AS device_read_id,
+       coalesce(d.sync_object_id,c.sync_object_id) AS sync_object_id,
        o.payload_json,1 AS record_version,
        CASE
        WHEN s.observation_id IS NOT NULL THEN s.fields
@@ -47,7 +52,8 @@ SELECT o.id,o.endpoint_id,o.source_key,o.source_item_id,o.listener_id,o.captured
             'endedAt',d.device_ended_at,'positionMs',d.position_ms,'trackLengthMs',d.track_length_ms,
             'path',d.device_path,'possibleRepeat',json(iif(d.possible_repeat,'true','false')))
        WHEN c.observation_id IS NOT NULL THEN json_object(
-            'readId',c.read_id,'snapshotId',c.snapshot_id,'objectKey',c.object_key,
+            'readId',c.read_id+(SELECT coalesce(max(id),0) FROM expected_device_read WHERE kind='log'),
+            'snapshotId',c.snapshot_id,'objectKey',c.object_key,
             'playOrdinal',c.play_ordinal,'notBeforeMs',c.not_before_ms,'notAfterMs',c.not_after_ms)
        END AS fields
 FROM history_observation o

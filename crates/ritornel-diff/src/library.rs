@@ -1,7 +1,15 @@
 //! Independent read projections from the last v0.1 layout to the current library.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use ritornel_contract::SpotifyStream;
+use ritornel_domain::history::{
+    ContextKind, DeviceCounter, DeviceLine, EndReason, Import, Inputs, Listen, LogClock, PlayRule,
+    Received, Role, StreamImport, derive as derive_plays,
+};
+use ritornel_domain::key::{EndpointKey, ListenerKey, ObservationKey, SourceItemKey};
 use ritornel_migrate::library_db::{IN_PLACE, in_place};
 use ritornel_store::{Id, migrate};
 use rusqlite::backup::Backup;
@@ -307,6 +315,19 @@ pub(super) fn projection(
                  THEN t.object_key END"
                     .into()
             }
+            ("play_event", "is_ours") if version.is_some() => {
+                "EXISTS (SELECT 1 FROM play_event_observation peo
+                 JOIN expected_history_observation o ON o.id=peo.observation_id
+                 WHERE peo.play_event_id=t.id AND peo.role='primary'
+                   AND domain_play_is_ours(o.kind))"
+                    .into()
+            }
+            ("device_counter_snapshot", "read_id") if version.is_some() => {
+                "CASE WHEN t.read_id IS NOT NULL THEN
+                 t.read_id+(SELECT coalesce(max(id),0) FROM expected_device_read WHERE kind='log')
+                 END"
+                .into()
+            }
             ("history_observation", "record") if version.is_some() => {
                 "legacy_record(t.kind,t.payload_json,t.fields)".into()
             }
@@ -418,7 +439,8 @@ pub(super) fn projection(
         }
         "placement" if version.is_some() => PLACEMENT.into(),
         "device_skip_choice" if version.is_some() => skips(!before(14), hub),
-        "source"
+        "device_read"
+        | "source"
         | "sidecar"
         | "source_item_facts"
         | "history_observation"
@@ -504,6 +526,20 @@ pub(super) fn compare(
         Ok(ctx
             .get::<Option<[u8; 16]>>(0)?
             .map(|id| Id::from_bytes(id).to_string()))
+    })?;
+    old.create_scalar_function("legacy_read_group_uuid", 1, function_flags(), |ctx| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"ritornel-v01-device-log-read");
+        hash.update(&ctx.get::<i64>(0)?.to_le_bytes());
+        let mut uuid = [0_u8; 16];
+        uuid.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+        Ok(uuid)
+    })?;
+    old.create_scalar_function("domain_play_is_ours", 1, function_flags(), |ctx| {
+        let kind = ctx.get_raw(0).as_str()?;
+        domain_is_ours_by_kind().get(kind).copied().ok_or_else(|| {
+            rusqlite::Error::UserFunctionError(format!("unknown observation kind: {kind}").into())
+        })
     })?;
     if version < 15 {
         identity_helpers(&old)?;
@@ -640,4 +676,124 @@ pub(super) fn compare(
         )?;
     }
     coverage.finish(&old, "library", DISCARDS, report)
+}
+
+fn domain_is_ours_by_kind() -> &'static BTreeMap<&'static str, bool> {
+    static BY_KIND: OnceLock<BTreeMap<&'static str, bool>> = OnceLock::new();
+    BY_KIND.get_or_init(|| {
+        let endpoint = EndpointKey::from_raw(1);
+        let source_item = SourceItemKey::from_raw(1);
+        let kinds = [
+            (ObservationKey::from_raw(1), "listen"),
+            (ObservationKey::from_raw(2), "import"),
+            (ObservationKey::from_raw(3), "stream_import"),
+            (ObservationKey::from_raw(4), "device_log"),
+            (ObservationKey::from_raw(5), "device_counter"),
+        ];
+        let plays = derive_plays(&Inputs {
+            listens: &[Listen {
+                observation: ObservationKey::from_raw(1),
+                endpoint,
+                source_key: vec![1],
+                listener: ListenerKey::from_raw(1),
+                source_item,
+                received: Received {
+                    received_at_ms: 1_000,
+                    sent_mono_ms: None,
+                    sent_boot: None,
+                    clock_skew_ms: None,
+                },
+                zone: None,
+                started_at_ms: 1_000,
+                ended_at_ms: 201_000,
+                started_mono_ms: 100,
+                ended_mono_ms: Some(200_100),
+                handoff_mono_ms: None,
+                boot: [1; 16],
+                continues: None,
+                ms_played: 200_000,
+                track_duration_ms: 200_000,
+                end_reason: EndReason::Finished,
+                context_kind: ContextKind::Album,
+                context_ref: None,
+                shuffle: false,
+            }],
+            imports: &[Import {
+                observation: ObservationKey::from_raw(2),
+                endpoint,
+                listener: ListenerKey::from_raw(2),
+                source_item,
+                played_at_ms: 500_000,
+                echo_of: Vec::new(),
+                key: vec![2],
+                artist: "Artist".into(),
+                title: "Import".into(),
+            }],
+            device_lines: &[DeviceLine {
+                observation: ObservationKey::from_raw(4),
+                endpoint,
+                listener: ListenerKey::from_raw(4),
+                source_item,
+                ended_wall_s: Some(900),
+                position_ms: Some(180_000),
+                length_ms: Some(180_000),
+                written_at_ms: 1_000,
+                read_at_ms: 1_000_000,
+                log_clock: LogClock::Utc,
+                read_clock: None,
+                possible_repeat: false,
+                host_zone: None,
+            }],
+            device_counters: &[DeviceCounter {
+                observation: ObservationKey::from_raw(5),
+                endpoint,
+                listener: ListenerKey::from_raw(5),
+                source_item,
+                not_before_ms: 1_000,
+                not_after_ms: 2_000,
+            }],
+            bindings: &HashMap::new(),
+            corrections: &[],
+            zone_periods: &[],
+            rule: PlayRule::CURRENT,
+            streams: &[StreamImport {
+                observation: ObservationKey::from_raw(3),
+                endpoint,
+                listener: ListenerKey::from_raw(3),
+                source_item,
+                key: vec![3],
+                record: SpotifyStream {
+                    ended_at: 800_000,
+                    ms_played: 180_000,
+                    title: "Stream".into(),
+                    artist: "Artist".into(),
+                    album: None,
+                    track_uri: "spotify:track:1".into(),
+                    reason_start: None,
+                    reason_end: Some("trackdone".into()),
+                    shuffle: None,
+                    skipped: None,
+                    offline: None,
+                    offline_timestamp: None,
+                    incognito: None,
+                    hardware_kind: None,
+                    platform: None,
+                    via: None,
+                },
+            }],
+            lengths: &HashMap::new(),
+        });
+        let mut map = BTreeMap::new();
+        for play in plays {
+            if let Some((obs, _)) = play
+                .observations
+                .iter()
+                .find(|(_, role)| *role == Role::Primary)
+                && let Some((_, kind)) = kinds.iter().find(|(id, _)| id == obs)
+            {
+                map.insert(*kind, play.is_ours);
+            }
+        }
+        map
+    })
 }

@@ -14,9 +14,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use ritornel_contract::{
-    DeviceDelivery, DeviceDeliveryCount, DeviceNotSent, DevicePlay, DevicePlayCounts,
-};
+use ritornel_contract::{DeviceDelivery, DeviceDeliveryCount, DevicePlay, DevicePlayCounts};
 use ritornel_device::mounted::folded;
 use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, TimeZonePeriod};
@@ -119,6 +117,12 @@ struct Target {
     probe_log_clock: Option<derive::LogClock>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeLogClock {
+    log_clock: Option<String>,
+}
+
 fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
     connection
         .query_row(
@@ -126,12 +130,25 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     coalesce(listener_id, (SELECT min(id) FROM listener)),
                     setup = 'ready' AND read_plays = 1,
                     setup = 'forgotten',
-                    log_clock, json_extract(probe_json, '$.logClock'), music_root
+                    log_clock, probe_json, music_root
              FROM device WHERE public_id = ?1",
             [target.as_bytes()],
             |row| {
                 let log_clock: Option<String> = row.get(6)?;
-                let probe_log_clock: Option<String> = row.get(7)?;
+                let probe_json: Option<String> = row.get(7)?;
+                let probe_log_clock = probe_json
+                    .as_deref()
+                    .map(serde_json::from_str::<Option<ProbeLogClock>>)
+                    .transpose()
+                    .map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            7,
+                            rusqlite::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })?
+                    .flatten()
+                    .and_then(|probe| probe.log_clock);
                 Ok(Target {
                     row: row.get(0)?,
                     name: row.get(1)?,
@@ -180,7 +197,8 @@ fn ensure_endpoint(write: &Write<'_>, target: &mut Target) -> Result<i64, Error>
 /// none, where the log was found emptied.
 fn held(connection: &Connection, endpoint: i64, log: &str) -> Result<(i64, Vec<u8>), Error> {
     let newest: Option<i64> = connection.query_row(
-        "SELECT max(generation) FROM device_log_read WHERE endpoint_id = ?1 AND log_name = ?2",
+        "SELECT max(generation) FROM device_read
+         WHERE endpoint_id = ?1 AND kind = 'log' AND log_name = ?2",
         (endpoint, log),
         |row| row.get(0),
     )?;
@@ -200,8 +218,10 @@ fn generation_bytes(
     generation: i64,
 ) -> Result<Vec<u8>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT bytes FROM device_log_segment
-         WHERE endpoint_id = ?1 AND log_name = ?2 AND generation = ?3 ORDER BY byte_offset",
+        "SELECT bytes FROM device_read
+         WHERE endpoint_id = ?1 AND kind = 'log' AND log_name = ?2 AND generation = ?3
+           AND bytes IS NOT NULL
+         ORDER BY byte_offset",
     )?;
     let mut bytes = Vec::new();
     let mut rows = statement.query((endpoint, log, generation))?;
@@ -215,7 +235,8 @@ fn generation_bytes(
 /// first reads.
 fn generations(connection: &Connection, endpoint: i64) -> Result<Vec<(String, i64)>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT log_name, generation FROM device_log_read WHERE endpoint_id = ?1
+        "SELECT log_name, generation FROM device_read
+         WHERE endpoint_id = ?1 AND kind = 'log'
          GROUP BY log_name, generation ORDER BY min(id)",
     )?;
     let rows = statement.query_map([endpoint], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -482,7 +503,7 @@ fn held_before(connection: &Connection, target: &Target) -> Result<Before, Error
     let read_ms = connection.query_row(
         "SELECT max(at) FROM (
            SELECT last_read_at_ms AS at FROM device WHERE id = ?1
-           UNION ALL SELECT read_at_ms FROM device_log_read WHERE endpoint_id = ?2)",
+           UNION ALL SELECT read_at_ms FROM device_read WHERE endpoint_id = ?2 AND kind = 'log')",
         (target.row, target.endpoint),
         |row| row.get(0),
     )?;
@@ -627,6 +648,7 @@ impl ToIngest {
         endpoint: i64,
         log: &str,
         generation: i64,
+        segment: Option<(u64, &[u8])>,
     ) -> Result<i64, Error> {
         let connection = write.connection();
         let host: i64 = connection
@@ -637,18 +659,22 @@ impl ToIngest {
             )
             .optional()?
             .ok_or(Error::NotFound("the server that read the log"))?;
+        let group_uuid = write.new_id()?;
         connection.execute(
-            "INSERT INTO device_log_read
-               (endpoint_id, log_name, generation, file_hash, file_bytes,
-                read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
-                host_zone, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO device_read
+               (kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+                file_hash, file_bytes, byte_offset, bytes, read_at_ms, host_server_id,
+                device_clock_ms, host_clock_ms, host_zone, rev)
+             VALUES ('log', ?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             rusqlite::params![
                 endpoint,
+                group_uuid.as_bytes(),
                 log,
                 generation,
                 self.file_hash.as_bytes(),
                 sql_int(self.file_bytes),
+                segment.map(|(offset, _)| sql_int(offset)),
+                segment.map(|(_, bytes)| bytes),
                 self.read_at_ms,
                 host,
                 self.clock.map(|clock| clock.device_ms),
@@ -671,13 +697,13 @@ impl ToIngest {
         if held(connection, endpoint, &self.log)?.0 == 0
             && !generations(connection, endpoint)?.is_empty()
         {
-            self.record_read(write, endpoint, &self.log, 1)?;
+            self.record_read(write, endpoint, &self.log, 1, None)?;
         }
         Ok(())
     }
 
-    /// Stores one ordinary raw-byte baseline `device_log_read` + segment with
-    /// zero observations, regardless of `read_plays`, so pre-existing log
+    /// Stores one ordinary raw-byte baseline `device_read` (`kind = 'log'`)
+    /// with zero observations, regardless of `read_plays`, so pre-existing log
     /// bytes (including an unterminated trailing line) cannot leak into a new
     /// storage epoch as plays.
     fn store_baseline(&self, write: &Write<'_>) -> Result<(), Error> {
@@ -696,23 +722,8 @@ impl ToIngest {
         } = continues(connection, endpoint, &self.log, &self.raw)?;
         let added = self.raw.get(from..).unwrap_or_default();
         if newest == 0 || starts_over || !added.is_empty() {
-            let read = self.record_read(write, endpoint, &log, generation)?;
-            if !added.is_empty() {
-                connection.execute(
-                    "INSERT INTO device_log_segment
-                       (read_id, endpoint_id, log_name, generation, byte_offset, bytes, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![
-                        read,
-                        endpoint,
-                        log,
-                        generation,
-                        sql_int(from as u64),
-                        added,
-                        write.rev(),
-                    ],
-                )?;
-            }
+            let segment = (!added.is_empty()).then_some((from as u64, added));
+            self.record_read(write, endpoint, &log, generation, segment)?;
         }
         if target.read {
             connection.execute(
@@ -748,24 +759,11 @@ impl ToIngest {
         let periods = crate::history_store::zone_periods(connection)?;
         let host_zone = self.host_zone.as_deref().filter(|zone| !zone.is_empty());
         let epoch_id = open_epoch_of(connection, target.row)?;
-        let read = self.record_read(write, endpoint, &log, generation)?;
+        let segment = (!added.is_empty()).then_some((from as u64, added));
+        let read = self.record_read(write, endpoint, &log, generation, segment)?;
         if added.is_empty() {
             return Ok(());
         }
-        connection.execute(
-            "INSERT INTO device_log_segment
-               (read_id, endpoint_id, log_name, generation, byte_offset, bytes, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![
-                read,
-                endpoint,
-                log,
-                generation,
-                sql_int(from as u64),
-                added,
-                write.rev(),
-            ],
-        )?;
         let reading = Reading {
             connection,
             epoch_id,
@@ -912,14 +910,14 @@ fn sql_int(number: u64) -> i64 {
 const PLAYS: &str = "FROM device t
     JOIN history_observation o
       ON o.endpoint_id = t.endpoint_id AND o.kind IN ('device_log', 'device_counter')
-    LEFT JOIN device_log_read r ON r.id = o.device_read_id
+    LEFT JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'log'
     LEFT JOIN device_object held ON held.id = o.device_object_id
     LEFT JOIN play_event_observation peo ON peo.observation_id = o.id
     LEFT JOIN play_event pe ON pe.id = peo.play_event_id
     LEFT JOIN play_event_observation ppeo
       ON ppeo.play_event_id = pe.id AND ppeo.role = 'primary'
     LEFT JOIN history_observation po ON po.id = ppeo.observation_id
-    LEFT JOIN device_log_read pr ON pr.id = po.device_read_id
+    LEFT JOIN device_read pr ON pr.id = po.device_read_id AND pr.kind = 'log'
     LEFT JOIN device pt
       ON pt.endpoint_id = po.endpoint_id AND pt.setup <> 'forgotten'
     LEFT JOIN entity_successor s_heard
@@ -946,18 +944,12 @@ const PLAYS: &str = "FROM device t
       ORDER BY sent.state = 'withdrawn', sent.id LIMIT 1)
     WHERE t.public_id = ?1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClockState {
-    Ok,
-    Wrong,
-    Uncheckable,
-}
-
 /// What is asked of one row of [`PLAYS`] to say what became of it.
 struct Sent {
     matched: bool,
+    has_artist_and_title: bool,
     at_ms: Option<i64>,
-    clock_state: ClockState,
+    clock_state: derive::DeviceClockCheck,
     scrobbles: bool,
     state: Option<String>,
     excluded: bool,
@@ -983,7 +975,11 @@ const SENT: &str = concat!(
     CASE WHEN pe.id IS NOT NULL
          THEN coalesce(pt.scrobble_plays AND pt.read_plays AND pt.setup = 'ready', 0)
          ELSE t.scrobble_plays AND t.read_plays AND t.setup = 'ready' END,
-    del.state, coalesce(pe.excluded, 0), o.kind, o.record, pe.id IS NULL OR pe.counts = 1"
+    del.state, coalesce(pe.excluded, 0), o.kind, o.record, pe.id IS NULL OR pe.counts = 1,
+    CASE WHEN pe.id IS NOT NULL AND pe.track_id IS NULL
+         THEN rec.display_title IS NOT NULL AND rec.display_artist_credit_id IS NOT NULL
+         ELSE coalesce(ta.display_title, rec.display_title) IS NOT NULL
+              AND ac.display_text IS NOT NULL END"
 );
 
 fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[TimeZonePeriod]) -> rusqlite::Result<Sent> {
@@ -993,21 +989,15 @@ fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[TimeZonePeriod]) -> rusql
     let log_clock: String = row.get(at + 5)?;
     let listener: i64 = row.get(at + 6)?;
     let log_clock = derive::LogClock::parse(&log_clock).unwrap_or(derive::LogClock::Local);
-    let clock_state = match device_ms.zip(host_ms) {
-        None => ClockState::Ok,
-        Some((device_ms, host_ms)) => match derive::clock_agrees(
-            ritornel_domain::key::ListenerKey::from_raw(listener),
+    let clock_state = derive::device_read_clock_check(
+        derive::DeviceReadClock {
+            listener: ritornel_domain::key::ListenerKey::from_raw(listener),
             log_clock,
-            device_ms,
-            host_ms,
-            host_zone.as_deref(),
-            periods,
-        ) {
-            Some(true) => ClockState::Ok,
-            Some(false) => ClockState::Wrong,
-            None => ClockState::Uncheckable,
+            read_clock: device_ms.zip(host_ms),
+            host_zone: host_zone.as_deref(),
         },
-    };
+        periods,
+    );
     // A line's record says whether it may repeat one held before, and a
     // counter play's when it was.
     let (possible_repeat, path, bounds) = if row.get::<_, String>(at + 10)? == "device_log" {
@@ -1020,6 +1010,7 @@ fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[TimeZonePeriod]) -> rusql
     };
     Ok(Sent {
         matched: row.get::<_, Option<bool>>(at)?.unwrap_or(false),
+        has_artist_and_title: row.get::<_, Option<bool>>(at + 13)?.unwrap_or(false),
         at_ms: row
             .get::<_, Option<i64>>(at + 1)?
             .filter(|_| !possible_repeat),
@@ -1037,42 +1028,18 @@ fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[TimeZonePeriod]) -> rusql
 
 impl Sent {
     fn delivery(&self, sending: Option<SendingTo>, now_ms: i64) -> DeviceDelivery {
-        let not = |why| DeviceDelivery::NotSent { why };
-        match self.state.as_deref() {
-            // It is withdrawn when its turn comes.
-            Some("pending") if self.excluded => return DeviceDelivery::Withdrawn,
-            Some("pending") => return DeviceDelivery::Pending,
-            Some("sending") => return DeviceDelivery::Sending,
-            Some("accepted") => return DeviceDelivery::Accepted,
-            Some("ignored") => return DeviceDelivery::Ignored,
-            Some("refused") => return DeviceDelivery::Refused,
-            Some("unknown") => return DeviceDelivery::Unknown,
-            Some("withdrawn") => return DeviceDelivery::Withdrawn,
-            _ => {}
-        }
-        if !self.matched {
-            return not(DeviceNotSent::Unmatched);
-        }
-        let Some(at) = self.at_ms else {
-            return not(DeviceNotSent::Undated);
-        };
-        match self.clock_state {
-            ClockState::Ok => {}
-            ClockState::Wrong => return not(DeviceNotSent::ClockWrong),
-            ClockState::Uncheckable => return not(DeviceNotSent::Undated),
-        }
-        match sending {
-            Some(sending) if self.scrobbles && at >= sending.from_ms => {}
-            _ => return not(DeviceNotSent::ScrobblingOff),
-        }
-        if at < now_ms - SEND_WITHIN_MS {
-            return not(DeviceNotSent::TooOld);
-        }
-        if self.excluded {
-            return DeviceDelivery::Withdrawn;
-        }
-        // Recorded the next time deliveries are planned.
-        DeviceDelivery::Pending
+        derive::device_delivery_verdict(&derive::DeviceDeliveryInput {
+            state: self.state.as_deref(),
+            matched: self.matched,
+            has_artist_and_title: self.has_artist_and_title,
+            at_ms: self.at_ms,
+            clock_check: self.clock_state,
+            scrobbles: self.scrobbles,
+            sending_from_ms: sending.map(|s| s.from_ms),
+            excluded: self.excluded,
+            now_ms,
+            send_within_ms: SEND_WITHIN_MS,
+        })
     }
 }
 
@@ -1233,17 +1200,17 @@ impl crate::History<'_> {
             };
             let rows = statement.query_map((target.as_bytes(), endpoint), |row| {
                 let sent = sent(row, 0, &periods)?;
-                let appearance = id(row, 13)?;
-                let not_before_ms: Option<i64> = row.get(17)?;
-                let not_after_ms: Option<i64> = row.get(18)?;
+                let appearance = id(row, 14)?;
+                let not_before_ms: Option<i64> = row.get(18)?;
+                let not_after_ms: Option<i64> = row.get(19)?;
                 let bounds = not_before_ms.zip(not_after_ms).or(sent.bounds);
                 let undated = bounds.filter(|_| sent.at_ms.is_none());
                 let play = DevicePlay {
                     track_id: appearance.map(Into::into),
-                    title: row.get(14)?,
-                    artist: row.get(15)?,
+                    title: row.get(15)?,
+                    artist: row.get(16)?,
                     path: appearance.is_none().then(|| sent.path.clone()),
-                    image_id: id(row, 16)?.map(Into::into),
+                    image_id: id(row, 17)?.map(Into::into),
                     at_ms: sent.at_ms,
                     not_before_ms: undated.map(|(from, _)| from),
                     not_after_ms: undated.map(|(_, to)| to),

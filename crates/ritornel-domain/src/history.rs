@@ -52,7 +52,8 @@ use crate::key::{EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceI
 /// returning echoes 1-to-1 per `(endpoint, listen)` across distinct
 /// delivered listens.
 /// Version 5 joins explicit continuations between players.
-pub const GROUPER_VERSION: i64 = 5;
+/// Version 6 evaluates bounded recording windows on undated counter intervals.
+pub const GROUPER_VERSION: i64 = 6;
 
 /// How long after the end of a listen one that continues it may start and
 /// still be joined to it.
@@ -240,6 +241,16 @@ text_enum! {
         Query => "query",
         /// By an agent.
         Agent => "agent",
+    }
+}
+
+text_enum! {
+    /// How a play came into the library.
+    EvidenceClass {
+        /// A play recorded by an observer.
+        Observed => "observed",
+        /// A play entered by hand.
+        Manual => "manual",
     }
 }
 
@@ -602,23 +613,76 @@ pub struct Window {
     pub source_item: Option<SourceItemKey>,
 }
 
+/// The time of an observation checked against a [`Window`]: either a single
+/// reported instant (`None` if undated) or inclusive bounds
+/// `[not_before_ms, not_after_ms]` for an undated play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationWindowTime {
+    /// A point instant reported by the source, or `None` when undated.
+    At(Option<i64>),
+    /// Inclusive bounds `[not_before_ms, not_after_ms]` of an undated play.
+    Bounds(i64, i64),
+}
+
+impl ObservationWindowTime {
+    /// Derives the correction-window comparison time for a stored
+    /// `history_observation.kind`, matching `derive`.
+    pub fn for_stored_kind(
+        kind: &str,
+        obs_played_at_ms: Option<i64>,
+        play_event_at_ms: Option<i64>,
+        play_bounds_ms: Option<(i64, i64)>,
+    ) -> Option<Self> {
+        Some(match kind {
+            "listen" | "import" | "stream_import" => Self::At(obs_played_at_ms),
+            "device_log" => Self::At(play_event_at_ms),
+            "device_counter" => match play_bounds_ms {
+                Some((not_before_ms, not_after_ms)) => Self::Bounds(not_before_ms, not_after_ms),
+                None => Self::At(play_event_at_ms),
+            },
+            _ => return None,
+        })
+    }
+}
+
+impl From<Option<i64>> for ObservationWindowTime {
+    fn from(at: Option<i64>) -> Self {
+        Self::At(at)
+    }
+}
+
+impl From<i64> for ObservationWindowTime {
+    fn from(at: i64) -> Self {
+        Self::At(Some(at))
+    }
+}
+
 impl Window {
-    /// Whether an observation reported on `endpoint` for `source_item` at
-    /// `reported_at_ms` falls in this window. One with no instant falls only
-    /// in a window that is open at both ends.
+    /// Whether an observation reported on `endpoint` for `source_item` with
+    /// `reported_at` falls in this window. One with no instant falls only
+    /// in a window that is open at both ends; bounded undated intervals match
+    /// when completely inside `[from_ms, to_ms)`.
     pub fn matches(
         &self,
         endpoint: EndpointKey,
         source_item: SourceItemKey,
-        reported_at_ms: impl Into<Option<i64>>,
+        reported_at: impl Into<ObservationWindowTime>,
     ) -> bool {
-        let at = reported_at_ms.into();
-        self.endpoint == endpoint
-            && self.source_item.is_none_or(|item| item == source_item)
-            && self
-                .from_ms
-                .is_none_or(|from| at.is_some_and(|at| at >= from))
-            && self.to_ms.is_none_or(|to| at.is_some_and(|at| at < to))
+        if self.endpoint != endpoint || self.source_item.is_some_and(|item| item != source_item) {
+            return false;
+        }
+        match reported_at.into() {
+            ObservationWindowTime::At(at) => {
+                self.from_ms
+                    .is_none_or(|from| at.is_some_and(|at| at >= from))
+                    && self.to_ms.is_none_or(|to| at.is_some_and(|at| at < to))
+            }
+            ObservationWindowTime::Bounds(not_before_ms, not_after_ms) => {
+                let end = not_after_ms.max(not_before_ms);
+                self.from_ms.is_none_or(|from| not_before_ms >= from)
+                    && self.to_ms.is_none_or(|to| end < to)
+            }
+        }
     }
 }
 
@@ -749,6 +813,9 @@ pub struct Play {
     pub grouper_version: i64,
     /// Whether an active `exclude` targets one of its observations.
     pub excluded: bool,
+    /// Whether this library's own players or devices observed the primary play
+    /// (`listen`, `device_log`, `device_counter`).
+    pub is_ours: bool,
     /// Why its first listen was queued. Unknown for an import.
     pub context_kind: Option<ContextKind>,
     /// What it was queued from.
@@ -1138,6 +1205,222 @@ pub fn clock_agrees(
     Some(skew.unsigned_abs() <= DEVICE_CLOCK_TOLERANCE_MS.unsigned_abs())
 }
 
+/// Which clocks are accepted when deciding whether a play may be scrobbled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrobbleClockScope {
+    /// Only clocks proved against the hub (`hub_age`, or `device_wall` whose
+    /// player is actively scrobbling and whose read clock agreed).
+    Trusted,
+    /// Also allows `server_wall` and unverified `device_wall` (used when
+    /// releasing a post-restore hold on older plays).
+    OrWall,
+}
+
+/// What a device log read's reported clock checked out as against the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceClockCheck {
+    /// No clock was reported at read time, or it agreed with the host.
+    Ok,
+    /// The reported clock disagreed with the host, or the device is missing.
+    Wrong,
+    /// The log uses local wall time and no time zone could interpret it.
+    Uncheckable,
+}
+
+/// One device log read's clock reading for domain verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceReadClock<'a> {
+    /// The listener whose zone periods interpret a `local` log clock.
+    pub listener: ListenerKey,
+    /// Whether the device writes `utc` or `local` log timestamps.
+    pub log_clock: LogClock,
+    /// `(device_clock_ms, host_clock_ms)` observed when the log was read.
+    pub read_clock: Option<(i64, i64)>,
+    /// The host's IANA time zone when read, if known.
+    pub host_zone: Option<&'a str>,
+}
+
+/// Evaluates whether a device read's clock allows scrobbling its plays.
+pub fn device_read_clock_check(
+    read: DeviceReadClock<'_>,
+    periods: &[TimeZonePeriod],
+) -> DeviceClockCheck {
+    let Some((device_ms, host_ms)) = read.read_clock else {
+        return DeviceClockCheck::Ok;
+    };
+    match clock_agrees(
+        read.listener,
+        read.log_clock,
+        device_ms,
+        host_ms,
+        read.host_zone,
+        periods,
+    ) {
+        Some(true) => DeviceClockCheck::Ok,
+        Some(false) => DeviceClockCheck::Wrong,
+        None => DeviceClockCheck::Uncheckable,
+    }
+}
+
+/// Everything the domain needs to decide if a play is eligible to scrobble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrobbleEligibilityInput {
+    /// Stored `play_event.is_ours` (led by `listen`, `device_log`, or
+    /// `device_counter`).
+    pub is_ours: bool,
+    /// Whether the play counts under the play rule / source verdict.
+    pub counts: bool,
+    /// Whether an active `exclude` targets any observation of the play.
+    pub excluded: bool,
+    /// How the play entered the library.
+    pub evidence_class: EvidenceClass,
+    /// Whether the play is bound to a recording.
+    pub has_recording: bool,
+    /// Whether the bound recording/track has both non-null artist and title.
+    pub has_artist_and_title: bool,
+    /// The play's derived start instant (`None` if undated).
+    pub event_at_ms: Option<i64>,
+    /// Which clock `event_at_ms` rests on.
+    pub clock_basis: ClockBasis,
+    /// For `device_wall` plays, whether the device is `ready`, `read_plays`,
+    /// and `scrobble_plays`.
+    pub device_scrobbles: bool,
+    /// For `device_wall` plays, the result of [`device_read_clock_check`].
+    pub device_clock: DeviceClockCheck,
+}
+
+/// Why a play is not eligible to be sent to an external scrobble service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrobbleIneligibleReason {
+    /// Led by an outside import or stream rather than our own players/devices.
+    NotOurs,
+    /// Has no derived start timestamp.
+    Undated,
+    /// Did not meet the play rule or device threshold.
+    DoesNotCount,
+    /// Excluded by a correction.
+    Excluded,
+    /// Device scrobbling is off or the device is not ready.
+    DeviceScrobblingOff,
+    /// The device's reported clock disagreed with the host.
+    DeviceClockWrong,
+    /// The device's local clock could not be checked without a time zone.
+    DeviceClockUncheckable,
+    /// Clock basis is not trusted under the requested [`ScrobbleClockScope`].
+    UntrustedClock,
+    /// Not an observed play.
+    NotObserved,
+    /// No recording is bound.
+    Unbound,
+    /// Bound track or recording lacks an artist or title.
+    MissingNames,
+}
+
+/// Decides whether a play is eligible to scrobble under `scope`, returning its
+/// derived start instant on success.
+pub fn scrobble_eligibility(
+    input: &ScrobbleEligibilityInput,
+    scope: ScrobbleClockScope,
+) -> Result<i64, ScrobbleIneligibleReason> {
+    if !input.is_ours {
+        return Err(ScrobbleIneligibleReason::NotOurs);
+    }
+    let at_ms = input.event_at_ms.ok_or(ScrobbleIneligibleReason::Undated)?;
+    if !input.counts {
+        return Err(ScrobbleIneligibleReason::DoesNotCount);
+    }
+    if input.excluded {
+        return Err(ScrobbleIneligibleReason::Excluded);
+    }
+    match (scope, input.clock_basis) {
+        (_, ClockBasis::HubAge) => {}
+        (ScrobbleClockScope::Trusted, ClockBasis::DeviceWall) => {
+            if !input.device_scrobbles {
+                return Err(ScrobbleIneligibleReason::DeviceScrobblingOff);
+            }
+            match input.device_clock {
+                DeviceClockCheck::Ok => {}
+                DeviceClockCheck::Wrong => return Err(ScrobbleIneligibleReason::DeviceClockWrong),
+                DeviceClockCheck::Uncheckable => {
+                    return Err(ScrobbleIneligibleReason::DeviceClockUncheckable);
+                }
+            }
+        }
+        (ScrobbleClockScope::OrWall, ClockBasis::ServerWall | ClockBasis::DeviceWall) => {}
+        _ => return Err(ScrobbleIneligibleReason::UntrustedClock),
+    }
+    if input.evidence_class != EvidenceClass::Observed {
+        return Err(ScrobbleIneligibleReason::NotObserved);
+    }
+    if !input.has_recording {
+        return Err(ScrobbleIneligibleReason::Unbound);
+    }
+    if !input.has_artist_and_title {
+        return Err(ScrobbleIneligibleReason::MissingNames);
+    }
+    Ok(at_ms)
+}
+
+/// Inputs to decide [`ritornel_contract::DeviceDelivery`] for a listed device play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceDeliveryInput<'a> {
+    pub state: Option<&'a str>,
+    pub matched: bool,
+    pub has_artist_and_title: bool,
+    pub at_ms: Option<i64>,
+    pub clock_check: DeviceClockCheck,
+    pub scrobbles: bool,
+    pub sending_from_ms: Option<i64>,
+    pub excluded: bool,
+    pub now_ms: i64,
+    pub send_within_ms: i64,
+}
+
+/// Decides what became of a listed device play with respect to scrobbling.
+pub fn device_delivery_verdict(
+    input: &DeviceDeliveryInput<'_>,
+) -> ritornel_contract::DeviceDelivery {
+    use ritornel_contract::{DeviceDelivery as Out, DeviceNotSent as NotSent};
+    let not_sent = |why| Out::NotSent { why };
+
+    match input.state {
+        Some("pending") if input.excluded => return Out::Withdrawn,
+        Some("pending") => return Out::Pending,
+        Some("sending") => return Out::Sending,
+        Some("accepted") => return Out::Accepted,
+        Some("ignored") => return Out::Ignored,
+        Some("refused") => return Out::Refused,
+        Some("unknown") => return Out::Unknown,
+        Some("withdrawn") => return Out::Withdrawn,
+        _ => {}
+    }
+    if !input.matched {
+        return not_sent(NotSent::Unmatched);
+    }
+    let Some(at) = input.at_ms else {
+        return not_sent(NotSent::Undated);
+    };
+    match input.clock_check {
+        DeviceClockCheck::Ok => {}
+        DeviceClockCheck::Wrong => return not_sent(NotSent::ClockWrong),
+        DeviceClockCheck::Uncheckable => return not_sent(NotSent::Undated),
+    }
+    match input.sending_from_ms {
+        Some(from_ms) if input.scrobbles && at >= from_ms => {}
+        _ => return not_sent(NotSent::ScrobblingOff),
+    }
+    if at < input.now_ms - input.send_within_ms {
+        return not_sent(NotSent::TooOld);
+    }
+    if input.excluded {
+        return Out::Withdrawn;
+    }
+    if !input.has_artist_and_title {
+        return not_sent(NotSent::Unmatched);
+    }
+    Out::Pending
+}
+
 /// When a device play started, worked out from its believed end instant less
 /// `min(position, length)` (clamped to `0..=24h`; returns `end_ms` when
 /// `length_ms` is absent so an uncapped position cannot corrupt the timestamp).
@@ -1314,6 +1597,10 @@ impl<'a> RecordingOverrides<'a> {
         Self { by_target, windows }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.by_target.is_empty() && self.windows.is_empty()
+    }
+
     /// The newest active `set_recording` correction that matches an
     /// observation, returning `(correction_observation_id, override)`.
     pub fn for_observation(
@@ -1321,9 +1608,9 @@ impl<'a> RecordingOverrides<'a> {
         observation: ObservationKey,
         endpoint: EndpointKey,
         source_item: SourceItemKey,
-        reported_at_ms: impl Into<Option<i64>>,
+        reported_at: impl Into<ObservationWindowTime>,
     ) -> Option<(ObservationKey, RecordingOverride)> {
-        let reported_at_ms = reported_at_ms.into();
+        let reported_at = reported_at.into();
         let mut best = self.by_target.get(&observation).copied();
         for correction in &self.windows {
             if best.is_some_and(|(best_id, _)| best_id >= correction.observation) {
@@ -1331,7 +1618,7 @@ impl<'a> RecordingOverrides<'a> {
             }
             if correction
                 .window
-                .is_some_and(|window| window.matches(endpoint, source_item, reported_at_ms))
+                .is_some_and(|window| window.matches(endpoint, source_item, reported_at))
                 && let Some(chosen) = correction.recording
             {
                 best = Some((correction.observation, chosen));
@@ -1340,6 +1627,76 @@ impl<'a> RecordingOverrides<'a> {
         }
         best
     }
+}
+
+/// One observation belonging to an already-derived play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredPlayMember {
+    pub observation: ObservationKey,
+    pub endpoint: EndpointKey,
+    pub source_item: Option<SourceItemKey>,
+    pub window_time: ObservationWindowTime,
+    pub primary: bool,
+    pub device_log: bool,
+    pub joined_repeat: bool,
+}
+
+/// Whether a derived play's stored `(recording, appearance)` disagrees with
+/// what [`derive()`] produces from current `bindings` and `overrides`.
+pub fn play_binding_stale<'a>(
+    stored: Option<Binding>,
+    play_source_item: Option<SourceItemKey>,
+    members: &[StoredPlayMember],
+    overrides: &RecordingOverrides<'a>,
+    mut binding_of: impl FnMut(SourceItemKey) -> Option<Binding>,
+) -> bool {
+    let mut primary_override: Option<ObservationKey> = None;
+    let mut primary_log_expected: Option<Option<Binding>> = None;
+    let mut first_repeat_rec: Option<Option<RecordingKey>> = None;
+    let mut chosen_override: Option<(ObservationKey, RecordingOverride)> = None;
+
+    for m in members {
+        let overridden = m.source_item.and_then(|item| {
+            overrides.for_observation(m.observation, m.endpoint, item, m.window_time)
+        });
+        let mut resolved = || {
+            overridden.map_or_else(
+                || m.source_item.and_then(&mut binding_of),
+                |(_, c)| c.binding,
+            )
+        };
+        if m.primary && m.device_log {
+            primary_override = overridden.map(|(id, _)| id);
+            primary_log_expected = Some(resolved());
+        } else if m.joined_repeat && m.device_log {
+            let rec = resolved().map(|b| b.recording);
+            match first_repeat_rec {
+                None => first_repeat_rec = Some(rec),
+                Some(first) if first != rec => return true,
+                Some(_) => {}
+            }
+        } else if let Some((corr_id, chosen)) = overridden
+            && chosen_override.is_none_or(|(best_id, _)| corr_id > best_id)
+        {
+            chosen_override = Some((corr_id, chosen));
+        }
+    }
+
+    let expected = if let Some(primary_expected) = primary_log_expected {
+        if first_repeat_rec.is_some_and(|rep| rep != primary_expected.map(|b| b.recording)) {
+            return true;
+        }
+        match chosen_override {
+            Some((id, chosen)) if primary_override.is_none_or(|pid| id > pid) => chosen.binding,
+            _ => primary_expected,
+        }
+    } else {
+        match chosen_override {
+            Some((_, chosen)) => chosen.binding,
+            None => play_source_item.and_then(&mut binding_of),
+        }
+    };
+    stored != expected
 }
 
 /// When a listen began and ended, on a timeline that does not take the
@@ -1685,6 +2042,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
             play_rule_version: inputs.rule.version,
             grouper_version: GROUPER_VERSION,
             excluded: excluded.contains(&import.observation),
+            is_ours: false,
             context_kind: None,
             context_ref: None,
             shuffle: None,
@@ -1694,14 +2052,16 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
     plays
 }
 
+/// When a Spotify stream began: its end instant less the time played.
+pub fn stream_start_ms(stream: &ritornel_contract::SpotifyStream) -> i64 {
+    stream.ended_at.saturating_sub(stream.ms_played)
+}
+
 /// When a stream was: its end less the time played, in UTC, read in the
 /// zone the listener was in then, and marked as dated from its end, since
 /// a pause would make the start it gives late.
 fn stream_time(stream: &StreamImport, periods: &[TimeZonePeriod]) -> PlayTime {
-    let start = stream
-        .record
-        .ended_at
-        .saturating_sub(stream.record.ms_played);
+    let start = stream_start_ms(&stream.record);
     let zone = assumed_zone(stream.listener, start, periods);
     let local = zone.and_then(|period| local_time(start, &period.zone));
     PlayTime {
@@ -1860,7 +2220,7 @@ fn derive_streams_of(
             );
             (counts, outcome, CountBasis::PlayRule)
         };
-        let start = record.ended_at.saturating_sub(record.ms_played);
+        let start = stream_start_ms(record);
         // Each record answers a correction's window by its own time, as
         // the store finds what a correction touches.
         let chosen = members
@@ -1906,6 +2266,7 @@ fn derive_streams_of(
             count_basis,
             play_rule_version: inputs.rule.version,
             grouper_version: GROUPER_VERSION,
+            is_ours: false,
             context_kind: None,
             context_ref: None,
             shuffle: record.shuffle,
@@ -2000,6 +2361,7 @@ fn derive_lines(
             play_rule_version: inputs.rule.version,
             grouper_version: GROUPER_VERSION,
             excluded: excluded.contains(&line.observation),
+            is_ours: true,
             context_kind: None,
             context_ref: None,
             shuffle: None,
@@ -2022,17 +2384,17 @@ fn derive_counters(
     let mut counters: Vec<&DeviceCounter> = inputs.device_counters.iter().collect();
     counters.sort_by_key(|counter| counter.observation);
     for counter in counters {
+        let end = counter.not_after_ms.max(counter.not_before_ms);
         let chosen = overrides.for_observation(
             counter.observation,
             counter.endpoint,
             counter.source_item,
-            None,
+            ObservationWindowTime::Bounds(counter.not_before_ms, end),
         );
         let binding = match chosen {
             Some((_, chosen)) => chosen.binding,
             None => inputs.bindings.get(&counter.source_item).copied(),
         };
-        let end = counter.not_after_ms.max(counter.not_before_ms);
         plays.push(Play {
             observations: vec![(counter.observation, Role::Primary)],
             listener: counter.listener,
@@ -2058,6 +2420,7 @@ fn derive_counters(
             play_rule_version: inputs.rule.version,
             grouper_version: GROUPER_VERSION,
             excluded: excluded.contains(&counter.observation),
+            is_ours: true,
             context_kind: None,
             context_ref: None,
             shuffle: None,
@@ -2136,6 +2499,7 @@ fn derive_listens(
             excluded: listens
                 .iter()
                 .any(|listen| excluded.contains(&listen.observation)),
+            is_ours: true,
             context_kind: Some(head.context_kind),
             context_ref: head.context_ref,
             shuffle: Some(head.shuffle),

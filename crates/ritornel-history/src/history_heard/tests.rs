@@ -1673,11 +1673,11 @@ mod scoped {
         rig.history()
             .revoke_correction(request("history.revoke"), correction, None)
             .unwrap();
-        let overrides = rig
+        let has_overrides = rig
             .library
-            .read(crate::history_store::recording_overrides)
+            .read(crate::history_store::has_active_recording_overrides)
             .unwrap();
-        assert_eq!(overrides, []);
+        assert!(!has_overrides);
         rig.rebuilds_alike();
     }
 
@@ -1761,12 +1761,8 @@ mod scoped {
                 for (sql, params) in [
                     (super::super::bound_plays_sql(true), vec!["[1]"]),
                     (
-                        crate::history_store::stale_bindings_sql(true, false),
+                        crate::history_store::SCOPED_PLAY_CANDIDATES.to_owned(),
                         vec!["[1]"],
-                    ),
-                    (
-                        crate::history_store::stale_bindings_sql(true, true),
-                        vec!["[[1,1,null]]", "[1]"],
                     ),
                     (crate::history_store::moved_repeats(true), vec!["[1]"]),
                     (super::super::NAMES_OF.to_owned(), vec![moved]),

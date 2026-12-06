@@ -2486,6 +2486,8 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "clap",
+ "ritornel-contract",
+ "ritornel-domain",
  "ritornel-history",
  "ritornel-migrate",
  "ritornel-store",

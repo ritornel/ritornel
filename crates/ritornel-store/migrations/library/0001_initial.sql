@@ -309,7 +309,7 @@ CREATE TABLE history_observation (
   -- What observations are looked up by. Everything else is in the record.
   played_at_ms          INTEGER,                              -- when the source says it played: a listen's start, an import's time, a log line's end by the device's wall clock; NULL for a counter play or a correction
   continues_external_key  BLOB CHECK (length(continues_external_key) = 16),   -- a listen's: the earlier listen it resumes
-  device_read_id        INTEGER REFERENCES device_log_read(id),   -- a log line's: the read that brought it in
+  device_read_id        INTEGER REFERENCES device_read(id),   -- a device observation's: the read that brought it in
   device_object_id        INTEGER REFERENCES device_object(id),       -- a device play's: the lifetime that held its file; NULL: matched to none
   host_zone             TEXT CHECK (host_zone IS NULL OR length(host_zone) > 0),   -- a log line's: the host's IANA zone when it was read, where known
 
@@ -320,7 +320,7 @@ CREATE TABLE history_observation (
   CHECK (kind <> 'listen' OR source_item_id IS NOT NULL),
   CHECK (kind <> 'correction' OR source_item_id IS NULL),
   CHECK (kind = 'listen' OR continues_external_key IS NULL),
-  CHECK ((kind = 'device_log') = (device_read_id IS NOT NULL)),
+  CHECK ((kind IN ('device_log', 'device_counter')) = (device_read_id IS NOT NULL)),
   CHECK (kind = 'device_log' OR host_zone IS NULL),
   CHECK (kind <> 'device_counter' OR device_object_id IS NOT NULL),
   CHECK (kind IN ('device_log', 'device_counter') OR device_object_id IS NULL),
@@ -464,6 +464,7 @@ CREATE TABLE play_event (
   context_kind        TEXT CHECK (context_kind IN ('manual', 'album', 'artist', 'playlist', 'query', 'agent')),
   context_ref         BLOB CHECK (length(context_ref) = 16),
   shuffle             INTEGER CHECK (shuffle IN (0, 1)),
+  is_ours             INTEGER NOT NULL CHECK (is_ours IN (0, 1)),
   rev                 INTEGER NOT NULL
 ) STRICT;
 
@@ -1077,38 +1078,42 @@ CREATE INDEX sync_action_device_state ON sync_action (device_id, state);
 
 CREATE INDEX sync_action_state ON sync_action (run_id, state, ordinal);
 
-CREATE TABLE device_log_read (
+CREATE TABLE device_read (
   id               INTEGER PRIMARY KEY,
+  kind             TEXT NOT NULL CHECK (kind IN ('log', 'counter')),
   endpoint_id      INTEGER NOT NULL REFERENCES history_endpoint(id),
-  log_name         TEXT NOT NULL CHECK (length(log_name) > 0),
-  generation       INTEGER NOT NULL CHECK (generation > 0),
-  file_hash        BLOB NOT NULL CHECK (length(file_hash) = 32),
-  file_bytes       INTEGER NOT NULL CHECK (file_bytes >= 0),
+  read_group_uuid  BLOB CHECK (read_group_uuid IS NULL OR length(read_group_uuid) = 16),
+  segment_ordinal  INTEGER CHECK (segment_ordinal IS NULL OR segment_ordinal >= 0),
+  log_name         TEXT CHECK (log_name IS NULL OR length(log_name) > 0),
+  generation       INTEGER CHECK (generation IS NULL OR generation > 0),
+  file_hash        BLOB CHECK (file_hash IS NULL OR length(file_hash) = 32),
+  file_bytes       INTEGER CHECK (file_bytes IS NULL OR file_bytes >= 0),
+  byte_offset      INTEGER CHECK (byte_offset IS NULL OR byte_offset >= 0),
+  bytes            BLOB CHECK (bytes IS NULL OR length(bytes) > 0),
   read_at_ms       INTEGER NOT NULL,                               -- the hub's clock
   host_server_id   INTEGER NOT NULL REFERENCES server(id),
   device_clock_ms  INTEGER,                                        -- as the device showed it, where it showed one
   host_clock_ms    INTEGER,                                        -- the host's at that moment
   host_zone        TEXT CHECK (host_zone IS NULL OR length(host_zone) > 0), -- the host's IANA time zone when read; NULL when unknown
   rev              INTEGER NOT NULL,
-  UNIQUE (id, endpoint_id, log_name, generation),
-  CHECK ((device_clock_ms IS NULL) = (host_clock_ms IS NULL))
-) STRICT;
-
-CREATE INDEX device_log_read_log ON device_log_read (endpoint_id, log_name, generation);
-
-CREATE TABLE device_log_segment (
-  id           INTEGER PRIMARY KEY,
-  read_id      INTEGER NOT NULL,
-  endpoint_id  INTEGER NOT NULL,
-  log_name     TEXT NOT NULL,
-  generation   INTEGER NOT NULL,
-  byte_offset  INTEGER NOT NULL CHECK (byte_offset >= 0),
-  bytes        BLOB NOT NULL CHECK (length(bytes) > 0),
-  rev          INTEGER NOT NULL,
-  FOREIGN KEY (read_id, endpoint_id, log_name, generation)
-    REFERENCES device_log_read (id, endpoint_id, log_name, generation),
+  CHECK ((device_clock_ms IS NULL) = (host_clock_ms IS NULL)),
+  CHECK ((byte_offset IS NULL) = (bytes IS NULL)),
+  CHECK (kind = 'log' OR (read_group_uuid IS NULL AND segment_ordinal IS NULL
+                          AND log_name IS NULL AND generation IS NULL
+                          AND file_hash IS NULL AND file_bytes IS NULL
+                          AND byte_offset IS NULL AND device_clock_ms IS NULL
+                          AND host_zone IS NULL)),
+  CHECK (kind = 'counter' OR (read_group_uuid IS NOT NULL AND segment_ordinal IS NOT NULL
+                              AND log_name IS NOT NULL AND generation IS NOT NULL
+                              AND file_hash IS NOT NULL AND file_bytes IS NOT NULL)),
+  UNIQUE (read_group_uuid, segment_ordinal),
   UNIQUE (endpoint_id, log_name, generation, byte_offset)
 ) STRICT;
+
+CREATE INDEX device_read_endpoint ON device_read (endpoint_id, read_at_ms);
+
+CREATE INDEX device_read_log ON device_read (endpoint_id, log_name, generation)
+  WHERE kind = 'log';
 
 CREATE TRIGGER device_endpoint_kind
 BEFORE INSERT ON device
@@ -1126,44 +1131,46 @@ BEGIN
   SELECT RAISE(ABORT, 'a device has the endpoint of a device log');
 END;
 
-CREATE TRIGGER history_endpoint_device_log_stays
+CREATE TRIGGER history_endpoint_device_stays
 BEFORE UPDATE OF kind ON history_endpoint
 WHEN OLD.kind = 'device_log' AND NEW.kind <> 'device_log'
   AND (EXISTS (SELECT 1 FROM device WHERE endpoint_id = OLD.id)
-       OR EXISTS (SELECT 1 FROM device_log_read WHERE endpoint_id = OLD.id))
+       OR EXISTS (SELECT 1 FROM device_read WHERE endpoint_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM device_counter_snapshot WHERE endpoint_id = OLD.id))
 BEGIN
-  SELECT RAISE(ABORT, 'an endpoint a device log is read from stays one');
+  SELECT RAISE(ABORT, 'an endpoint a device is read from stays one');
 END;
 
-CREATE TRIGGER device_log_endpoint_kind
-BEFORE INSERT ON device_log_read
+CREATE TRIGGER device_read_endpoint_kind
+BEFORE INSERT ON device_read
 WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
 BEGIN
-  SELECT RAISE(ABORT, 'a device log is read from an endpoint of its own kind');
+  SELECT RAISE(ABORT, 'a device read requires a device_log endpoint');
 END;
 
-CREATE TRIGGER device_log_read_no_update
-BEFORE UPDATE ON device_log_read
+CREATE TRIGGER device_read_group_consistent
+BEFORE INSERT ON device_read
+WHEN NEW.kind = 'log' AND EXISTS (
+  SELECT 1 FROM device_read other
+  WHERE other.read_group_uuid = NEW.read_group_uuid
+    AND (other.endpoint_id <> NEW.endpoint_id
+         OR other.log_name IS NOT NEW.log_name
+         OR other.generation IS NOT NEW.generation)
+)
 BEGIN
-  SELECT RAISE(ABORT, 'device_log_read is immutable: nothing is changed');
+  SELECT RAISE(ABORT, 'rows sharing a read_group_uuid must share endpoint, log_name, and generation');
 END;
 
-CREATE TRIGGER device_log_read_no_delete
-BEFORE DELETE ON device_log_read
+CREATE TRIGGER device_read_no_update
+BEFORE UPDATE ON device_read
 BEGIN
-  SELECT RAISE(ABORT, 'device_log_read is immutable: nothing is deleted');
+  SELECT RAISE(ABORT, 'device_read is immutable: nothing is changed');
 END;
 
-CREATE TRIGGER device_log_segment_no_update
-BEFORE UPDATE ON device_log_segment
+CREATE TRIGGER device_read_no_delete
+BEFORE DELETE ON device_read
 BEGIN
-  SELECT RAISE(ABORT, 'device_log_segment is immutable: nothing is changed');
-END;
-
-CREATE TRIGGER device_log_segment_no_delete
-BEFORE DELETE ON device_log_segment
-BEGIN
-  SELECT RAISE(ABORT, 'device_log_segment is immutable: nothing is deleted');
+  SELECT RAISE(ABORT, 'device_read is immutable: nothing is deleted');
 END;
 
 CREATE INDEX device_identity_mtp ON device_identity (mtp_serial)
@@ -1208,20 +1215,10 @@ BEGIN
   SELECT RAISE(ABORT, 'invalid retag or carried-usage columns on sync_action');
 END;
 
-CREATE TABLE device_counter_read (
-  id              INTEGER PRIMARY KEY,
-  endpoint_id     INTEGER NOT NULL REFERENCES history_endpoint(id),
-  read_at_ms      INTEGER NOT NULL,
-  host_server_id  INTEGER NOT NULL REFERENCES server(id),
-  rev             INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX device_counter_read_endpoint ON device_counter_read (endpoint_id, read_at_ms);
-
 CREATE TABLE device_counter_snapshot (
   id              INTEGER PRIMARY KEY,
   endpoint_id     INTEGER NOT NULL REFERENCES history_endpoint(id),
-  read_id         INTEGER REFERENCES device_counter_read(id),
+  read_id         INTEGER REFERENCES device_read(id),
   device_object_id  INTEGER NOT NULL REFERENCES device_object(id),
   object_key      TEXT NOT NULL CHECK (length(object_key) > 0),
   kind            TEXT NOT NULL CHECK (kind IN ('written', 'read')),
@@ -1239,13 +1236,6 @@ CREATE INDEX device_counter_snapshot_object ON device_counter_snapshot (device_o
 CREATE UNIQUE INDEX device_counter_snapshot_read_key ON device_counter_snapshot (read_id, object_key)
   WHERE read_id IS NOT NULL;
 
-CREATE TRIGGER device_counter_read_endpoint_kind
-BEFORE INSERT ON device_counter_read
-WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
-BEGIN
-  SELECT RAISE(ABORT, 'a device counter read requires a device_log endpoint');
-END;
-
 CREATE TRIGGER device_counter_snapshot_endpoint_kind
 BEFORE INSERT ON device_counter_snapshot
 WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
@@ -1255,8 +1245,10 @@ END;
 
 CREATE TRIGGER device_counter_snapshot_of_its_read
 BEFORE INSERT ON device_counter_snapshot
-WHEN NEW.read_id IS NOT NULL
-  AND (SELECT endpoint_id FROM device_counter_read WHERE id = NEW.read_id) IS NOT NEW.endpoint_id
+WHEN NEW.read_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM device_read r
+  WHERE r.id = NEW.read_id AND r.kind = 'counter' AND r.endpoint_id = NEW.endpoint_id
+)
 BEGIN
   SELECT RAISE(ABORT, 'a device counter snapshot must share its read''s endpoint');
 END;
@@ -1274,13 +1266,16 @@ BEGIN
   SELECT RAISE(ABORT, 'a device counter snapshot must match its device_object, target endpoint, and object_key');
 END;
 
-CREATE TRIGGER history_observation_line_of_its_read
+CREATE TRIGGER history_observation_device_read_matches
 BEFORE INSERT ON history_observation
-WHEN NEW.kind = 'device_log' AND NOT EXISTS (
-  SELECT 1 FROM device_log_read r WHERE r.id = NEW.device_read_id AND r.endpoint_id = NEW.endpoint_id
+WHEN NEW.kind IN ('device_log', 'device_counter') AND NOT EXISTS (
+  SELECT 1 FROM device_read r
+  WHERE r.id = NEW.device_read_id
+    AND r.kind = CASE NEW.kind WHEN 'device_log' THEN 'log' ELSE 'counter' END
+    AND r.endpoint_id = NEW.endpoint_id
 )
 BEGIN
-  SELECT RAISE(ABORT, 'a device log line is of the endpoint its read was of');
+  SELECT RAISE(ABORT, 'a device observation must reference a matching device_read of its endpoint');
 END;
 
 CREATE TRIGGER history_observation_counter_play_of_its_object
@@ -1294,27 +1289,6 @@ WHEN NEW.kind = 'device_counter' AND NOT EXISTS (
 )
 BEGIN
   SELECT RAISE(ABORT, 'a counter play is of its device_object''s file, at its target''s endpoint');
-END;
-
-CREATE TRIGGER history_endpoint_device_counter_stays
-BEFORE UPDATE OF kind ON history_endpoint
-WHEN OLD.kind = 'device_log' AND NEW.kind <> 'device_log'
-  AND (EXISTS (SELECT 1 FROM device_counter_read WHERE endpoint_id = OLD.id)
-       OR EXISTS (SELECT 1 FROM device_counter_snapshot WHERE endpoint_id = OLD.id))
-BEGIN
-  SELECT RAISE(ABORT, 'an endpoint with device counter reads or snapshots stays a device_log endpoint');
-END;
-
-CREATE TRIGGER device_counter_read_no_update
-BEFORE UPDATE ON device_counter_read
-BEGIN
-  SELECT RAISE(ABORT, 'device_counter_read is immutable: nothing is changed');
-END;
-
-CREATE TRIGGER device_counter_read_no_delete
-BEFORE DELETE ON device_counter_read
-BEGIN
-  SELECT RAISE(ABORT, 'device_counter_read is immutable: nothing is deleted');
 END;
 
 CREATE TRIGGER device_counter_snapshot_no_update

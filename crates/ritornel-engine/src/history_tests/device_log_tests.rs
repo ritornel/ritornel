@@ -301,7 +301,12 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
     let log = format!("{first}{}", &cut[..20]);
     let done = at.read(&log);
     assert_eq!((done.lines, done.matched, done.copies), (1, 1, 0));
-    let held = || at.rows("SELECT byte_offset, length(bytes) FROM device_log_segment ORDER BY id");
+    let held = || {
+        at.rows(
+            "SELECT byte_offset, length(bytes) FROM device_read
+             WHERE kind = 'log' AND bytes IS NOT NULL ORDER BY id",
+        )
+    };
     assert_eq!(held(), [format!("0 {}", first.len())]);
     // The read is told by all of it, its cut line included.
     let told = |log: &str| {
@@ -309,7 +314,10 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
         format!("{} {hash}", log.len())
     };
     let newest = || {
-        at.rows("SELECT file_bytes, hex(file_hash) FROM device_log_read ORDER BY id DESC LIMIT 1")
+        at.rows(
+            "SELECT file_bytes, hex(file_hash) FROM device_read
+             WHERE kind = 'log' ORDER BY id DESC LIMIT 1",
+        )
     };
     assert_eq!(newest(), [told(&log)]);
     // The same, then with the line it was cut in made whole.
@@ -327,7 +335,10 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
         ]
     );
     assert_eq!(
-        at.rows("SELECT generation, read_at_ms, host_zone FROM device_log_read ORDER BY id"),
+        at.rows(
+            "SELECT generation, read_at_ms, host_zone FROM device_read
+             WHERE kind = 'log' ORDER BY id",
+        ),
         [
             format!("1 {T0} Etc/UTC"),
             format!("1 {} Etc/UTC", T0 + 2 * MINUTE)
@@ -438,7 +449,10 @@ fn a_line_is_of_its_file_however_the_players_music_folder_was_spelled() {
             [format!("{} 1 device_wall listened", T0 - HOUR - 240_000)]
         );
         assert_eq!(
-            at.rows("SELECT CAST(bytes AS TEXT) FROM device_log_segment"),
+            at.rows(
+                "SELECT CAST(bytes AS TEXT) FROM device_read
+                 WHERE kind = 'log' AND bytes IS NOT NULL",
+            ),
             [line(T0 - HOUR, 240_000, &logged)]
         );
         at.stands();
@@ -483,7 +497,10 @@ fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
         "a time that says nothing does not tell a copy from a second play"
     );
     assert_eq!(
-        at.rows("SELECT generation, byte_offset FROM device_log_segment ORDER BY id"),
+        at.rows(
+            "SELECT generation, byte_offset FROM device_read
+             WHERE kind = 'log' AND byte_offset IS NOT NULL ORDER BY id",
+        ),
         ["1 0", "2 0"]
     );
     assert_eq!(
@@ -503,7 +520,7 @@ fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
     let done = at.read(&format!("# restarted\n{dated}"));
     assert_eq!((done.lines, done.copies), (0, 1));
     assert_eq!(
-        at.rows("SELECT max(generation) FROM device_log_segment"),
+        at.rows("SELECT max(generation) FROM device_read WHERE kind = 'log'"),
         ["3"]
     );
     // A possible repeat is neither counted nor sent.
@@ -575,7 +592,9 @@ fn a_log_found_emptied_is_a_new_generation_though_it_next_holds_the_same() {
         // Found so again, there is nothing more to say.
         assert_eq!(at.read(emptied), DeviceLogIngested::default());
         assert_eq!(
-            at.rows("SELECT generation, file_bytes FROM device_log_read ORDER BY id"),
+            at.rows(
+                "SELECT generation, file_bytes FROM device_read WHERE kind = 'log' ORDER BY id"
+            ),
             [format!("1 {}", log.len()), format!("2 {}", emptied.len())]
         );
         // The same lines again: the dated one is a copy, and the other may be
@@ -588,7 +607,10 @@ fn a_log_found_emptied_is_a_new_generation_though_it_next_holds_the_same() {
             "{emptied:?}"
         );
         assert_eq!(
-            at.rows("SELECT generation, byte_offset FROM device_log_segment ORDER BY id"),
+            at.rows(
+                "SELECT generation, byte_offset FROM device_read
+             WHERE kind = 'log' AND byte_offset IS NOT NULL ORDER BY id",
+            ),
             ["1 0", "2 0"]
         );
         assert_eq!(at.plays().len(), 3);
@@ -597,7 +619,10 @@ fn a_log_found_emptied_is_a_new_generation_though_it_next_holds_the_same() {
     // One that never held a line has none to lose.
     let at = rig();
     assert_eq!(at.read(""), DeviceLogIngested::default());
-    assert_eq!(at.rows("SELECT count(*) FROM device_log_read"), ["0"]);
+    assert_eq!(
+        at.rows("SELECT count(*) FROM device_read WHERE kind = 'log'"),
+        ["0"]
+    );
 }
 
 #[test]
@@ -726,7 +751,7 @@ fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
         device_ms: T0,
         host_ms: T0,
     });
-    let written = "SELECT (SELECT count(*) FROM device_log_read)
+    let written = "SELECT (SELECT count(*) FROM device_read WHERE kind = 'log')
          + (SELECT count(*) FROM history_endpoint WHERE kind = 'device_log')
          + (SELECT count(*) FROM history_observation)
          + (SELECT count(*) FROM device WHERE last_read_at_ms IS NOT NULL
@@ -1809,7 +1834,7 @@ fn baseline_archives_raw_bytes_including_partial_line_even_with_read_plays_off()
     let same = at.read_by(at.target, &baseline, None);
     assert_eq!(same, DeviceLogIngested::default());
     assert_eq!(
-        at.rows("SELECT max(generation) FROM device_log_read"),
+        at.rows("SELECT max(generation) FROM device_read WHERE kind = 'log'"),
         ["1"]
     );
 
@@ -2033,7 +2058,7 @@ fn a_log_found_with_nothing_in_it_holds_what_is_new_next() {
                 assert_eq!(attach(empty), (1, 0, 0));
                 assert_eq!(attach(empty), (0, 0, 0));
                 assert_eq!(
-                    at.rows("SELECT count(*) FROM device_log_read"),
+                    at.rows("SELECT count(*) FROM device_read WHERE kind = 'log'"),
                     ["2"],
                     "it is recorded once"
                 );
@@ -2050,7 +2075,10 @@ fn a_log_found_with_nothing_in_it_holds_what_is_new_next() {
     // With nothing in any of them there is nothing to tell them by.
     let at = rig();
     assert_eq!(at.attach(&[(ROCKBOX, ""), (PODBOX, "")]), (0, 0, 0));
-    assert_eq!(at.rows("SELECT count(*) FROM device_log_read"), ["0"]);
+    assert_eq!(
+        at.rows("SELECT count(*) FROM device_read WHERE kind = 'log'"),
+        ["0"]
+    );
     at.clock.set(T0 + HOUR);
     assert_eq!(
         at.attach(&[(ROCKBOX, ""), (PODBOX, &unset(1, KITES))]),
@@ -2070,5 +2098,807 @@ fn a_log_found_empty_to_which_anothers_lines_came_is_that_one() {
         assert_eq!(at.attach(&[(PODBOX, &moved)]), (kept, 0, 0));
     }
     assert_eq!(at.counted(), 2);
+    at.stands();
+}
+
+#[test]
+fn sql_vs_domain_scrobble_eligibility_parity() {
+    use ritornel_domain::history::{
+        ClockBasis, DeviceClockCheck, DeviceReadClock, EvidenceClass, LogClock, ScrobbleClockScope,
+        ScrobbleEligibilityInput, device_read_clock_check, scrobble_eligibility,
+    };
+    use ritornel_domain::key::ListenerKey;
+
+    let at = rig();
+    // Add a second player with scrobbling off and a third with a wrong clock.
+    let no_scrobble = Id::from_bytes([0xd2; 16]);
+    let wrong_clock = Id::from_bytes([0xd3; 16]);
+    at.player(2, no_scrobble, "no-scrobble");
+    at.player(3, wrong_clock, "wrong-clock");
+    at.sql(
+        "UPDATE device SET scrobble_plays = 0 WHERE id = 2;
+         UPDATE device SET scrobble_plays = 1 WHERE id IN (1, 3);"
+            .into(),
+    );
+    at.write_file(2, 1, KITES, T0 - DAY);
+    at.write_file(3, 2, LANTERN, T0 - DAY);
+
+    // 1) Eligible device_wall (clock agreed, scrobble_plays = 1)
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    // 2) Ineligible device_wall (scrobble_plays = 0)
+    at.read_by(
+        no_scrobble,
+        &line(T0 - 50 * MINUTE, 240_000, KITES),
+        Some(ClockPair {
+            device_ms: T0,
+            host_ms: T0,
+        }),
+    );
+    // 3) Ineligible device_wall (clock disagreed by 1 hour)
+    at.read_by(
+        wrong_clock,
+        &line(T0 - 40 * MINUTE, 240_000, LANTERN),
+        Some(ClockPair {
+            device_ms: T0 + HOUR,
+            host_ms: T0,
+        }),
+    );
+    // 4) Excluded device_wall play
+    let excl_obs = at.read(&line(T0 - 30 * MINUTE, 240_000, LANTERN)).lines;
+    assert_eq!(excl_obs, 1);
+    at.library
+        .write(request(), |write| {
+            let obs_id: i64 = write.connection().query_row(
+                "SELECT id FROM history_observation ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            ritornel_history::test_helpers::exclude(
+                write,
+                &[obs_id],
+                "test",
+                None,
+                PlayRule::CURRENT,
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+    // 5) Server-wall listen (`hub_age` disabled by mismatched boot) and `hub_age` listen
+    let (server_item, source_revision, track_ms): (Id, i64, i64) = at
+        .library
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT si.public_id, si.current_revision_id, t.display_duration_ms
+                 FROM placement a
+                 JOIN source_item si ON si.id = a.source_item_id
+                 JOIN track t ON t.id = a.track_id
+                 WHERE a.source_item_id = 1",
+                [],
+                |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    let listener: Id = at
+        .library
+        .read(|db| {
+            Ok(Id::from_bytes(db.query_row(
+                "SELECT public_id FROM listener ORDER BY id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?))
+        })
+        .unwrap();
+    let with_stamps = |record, sent_boot| {
+        (
+            record,
+            crate::SendStamps {
+                sent_at_ms: T0 - 15 * MINUTE,
+                sent_mono_ms: 500_000,
+                sent_boot,
+            },
+        )
+    };
+    let make_listen = |n: u8, started_mono_ms: i64, sent_boot: Id| {
+        with_stamps(
+            ritornel_store::history_record::ListenRecord {
+                v: ritornel_store::history_record::LISTEN_RECORD_VERSION,
+                listen_id: Id::from_bytes([n; 16]),
+                played_on_server: at.server,
+                actor_session: None,
+                listener,
+                source_item: server_item,
+                source_revision,
+                appearance: Id::from_bytes([0x01; 16]),
+                asset: Id::from_bytes([0x02; 16]),
+                copy_kind: "master".to_owned(),
+                started_at_ms: T0 - 20 * MINUTE,
+                zone: None,
+                ended_at_ms: T0 - 20 * MINUTE + 240_000,
+                started_mono_ms,
+                ended_mono_ms: Some(started_mono_ms + 240_000),
+                handoff_mono_ms: None,
+                boot: Id::from_bytes([0xb1; 16]),
+                start_reason: "user_pick".to_owned(),
+                continues: None,
+                start_position_ms: 0,
+                end_position_ms: 240_000,
+                max_position_ms: 240_000,
+                track_duration_ms: track_ms,
+                ms_played: 240_000,
+                heard_ranges: vec![[0, 240_000]],
+                heard_ranges_approximate: false,
+                seek_count: 0,
+                pause_count: 0,
+                end_reason: "finished".to_owned(),
+                context_kind: "manual".to_owned(),
+                context_ref: None,
+                shuffle: false,
+                player: None,
+                device_kind: None,
+                via: None,
+                output_name: None,
+                platform: None,
+            },
+            sent_boot,
+        )
+    };
+    let (hub_age_rec, hub_age_stamps) = make_listen(0xe1, 100_000, Id::from_bytes([0xb1; 16]));
+    let (wall_rec, wall_stamps) = make_listen(0xe2, 100_000, Id::from_bytes([0xb2; 16]));
+    at.library
+        .history()
+        .ingest(Observations::Listen {
+            record: &hub_age_rec,
+            stamps: hub_age_stamps,
+        })
+        .unwrap();
+    at.library
+        .history()
+        .ingest(Observations::Listen {
+            record: &wall_rec,
+            stamps: wall_stamps,
+        })
+        .unwrap();
+    // 6) Standalone foreign import (`is_ours = 0`)
+    at.scrobbled(T0 - 10 * MINUTE, "Another Song");
+
+    let planned = at.plan();
+    assert_eq!(planned, 2);
+
+    // Verify 100% SQL-vs-domain parity across every play_event row and assert
+    // the exact planned play set.
+    let (domain_ok_plays, sql_delivered_plays, mismatches) = at
+        .library
+        .read(|db| {
+            let periods = ritornel_history::zone_periods(db)?;
+            let mut stmt = db.prepare(
+                "SELECT pe.id, pe.is_ours, pe.counts, pe.excluded, pe.evidence_class,
+                        pe.recording_id IS NOT NULL,
+                        coalesce(ta.display_title, r.display_title) IS NOT NULL
+                          AND ac.display_text IS NOT NULL,
+                        pe.event_at_utc_ms, pe.clock_basis, pe.listener_id,
+                        coalesce(t.setup = 'ready' AND t.read_plays = 1
+                                 AND t.scrobble_plays = 1, 0),
+                        t.setup IS NOT NULL,
+                        dr.device_clock_ms, dr.host_clock_ms,
+                        coalesce(dr.host_zone, o.host_zone), t.log_clock,
+                        EXISTS (SELECT 1 FROM history_delivery d
+                                WHERE d.observation_id = peo.observation_id)
+                 FROM play_event pe
+                 JOIN play_event_observation peo
+                   ON peo.play_event_id = pe.id AND peo.role = 'primary'
+                 JOIN history_observation o ON o.id = peo.observation_id
+                 LEFT JOIN device_read dr ON dr.id = o.device_read_id AND dr.kind = 'log'
+                 LEFT JOIN device t ON t.endpoint_id = o.endpoint_id AND t.setup = 'ready'
+                 LEFT JOIN recording r ON r.id = pe.recording_id
+                 LEFT JOIN track ta ON ta.id = pe.track_id
+                 LEFT JOIN artist_credit ac
+                   ON ac.id = coalesce(ta.display_artist_credit_id, r.display_artist_credit_id)
+                 ORDER BY pe.id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let is_ours: bool = row.get(1)?;
+                let counts: bool = row.get(2)?;
+                let excluded: bool = row.get(3)?;
+                let evidence: String = row.get(4)?;
+                let has_recording: bool = row.get(5)?;
+                let has_names: bool = row.get(6)?;
+                let event_at_ms: Option<i64> = row.get(7)?;
+                let clock_basis_str: String = row.get(8)?;
+                let listener_id: i64 = row.get(9)?;
+                let device_scrobbles: bool = row.get(10)?;
+                let target_ready: bool = row.get(11)?;
+                let dev_ms: Option<i64> = row.get(12)?;
+                let host_ms: Option<i64> = row.get(13)?;
+                let host_zone: Option<String> = row.get(14)?;
+                let log_clock_str: Option<String> = row.get(15)?;
+                let has_delivery: bool = row.get(16)?;
+
+                let clock_basis = ClockBasis::parse(&clock_basis_str).unwrap_or(ClockBasis::None);
+                let device_clock = if clock_basis == ClockBasis::DeviceWall {
+                    if !target_ready {
+                        DeviceClockCheck::Wrong
+                    } else {
+                        let lc = log_clock_str
+                            .as_deref()
+                            .and_then(LogClock::parse)
+                            .unwrap_or(LogClock::Local);
+                        device_read_clock_check(
+                            DeviceReadClock {
+                                listener: ListenerKey::from_raw(listener_id),
+                                log_clock: lc,
+                                read_clock: dev_ms.zip(host_ms),
+                                host_zone: host_zone.as_deref(),
+                            },
+                            &periods,
+                        )
+                    }
+                } else {
+                    DeviceClockCheck::Ok
+                };
+                let domain_ok = scrobble_eligibility(
+                    &ScrobbleEligibilityInput {
+                        is_ours,
+                        counts,
+                        excluded,
+                        evidence_class: EvidenceClass::parse(&evidence)
+                            .unwrap_or(EvidenceClass::Manual),
+                        has_recording,
+                        has_artist_and_title: has_names,
+                        event_at_ms,
+                        clock_basis,
+                        device_scrobbles,
+                        device_clock,
+                    },
+                    ScrobbleClockScope::Trusted,
+                )
+                .is_ok();
+                Ok((id, domain_ok, has_delivery))
+            })?;
+            let mut domain_ok = Vec::new();
+            let mut sql_ok = Vec::new();
+            let mut bad = Vec::new();
+            for row in rows {
+                let (id, d, s) = row?;
+                if d {
+                    domain_ok.push(id);
+                }
+                if s {
+                    sql_ok.push(id);
+                }
+                if d != s {
+                    bad.push((id, d, s));
+                }
+            }
+            Ok((domain_ok, sql_ok, bad))
+        })
+        .unwrap();
+    assert_eq!(mismatches, Vec::<(i64, bool, bool)>::new());
+    assert_eq!(domain_ok_plays, sql_delivered_plays);
+    assert_eq!(sql_delivered_plays.len(), 2);
+}
+
+#[test]
+fn placement_split_regroups_when_corroborating_repeat_pinned_and_primary_moves() {
+    let at = rig();
+    let other = Id::from_bytes([0xd2; 16]);
+    at.player(2, other, "other");
+    at.write_file(2, 2, LANTERN, T0 - DAY);
+    let (catalog_rev, recording2, track2, item1_rec, item1_track): (i64, i64, i64, Id, Id) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, r1.public_id,
+                        ta1.public_id
+                 FROM library_meta m, placement p2, placement p1
+                 JOIN recording r1 ON r1.id = p1.recording_id
+                 JOIN track ta1 ON ta1.id = p1.track_id
+                 WHERE p2.source_item_id = 2 AND p1.source_item_id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        Id::from_bytes(r.get(3)?),
+                        Id::from_bytes(r.get(4)?),
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    at.sql(
+        "UPDATE placement SET (recording_id, track_id) =
+             (SELECT recording_id, track_id FROM placement WHERE source_item_id = 1)
+             WHERE source_item_id = 2"
+            .into(),
+    );
+    at.read_by(at.target, &line(T0 - HOUR, 240_000, KITES), None);
+    at.read_by(other, &line(T0 - HOUR, 240_000, LANTERN), None);
+    assert_eq!(at.counted(), 1);
+
+    // Pin the corroborating `joined_by = 'repeat'` observation (on `other`) to
+    // item 1's recording so only its recording is overridden.
+    let (repeat_ep, repeat_key): (Id, Vec<u8>) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT e.public_id, o.external_key
+                 FROM play_event_observation peo
+                 JOIN history_observation o ON o.id = peo.observation_id
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 WHERE peo.joined_by = 'repeat'",
+                [],
+                |r| Ok((Id::from_bytes(r.get(0)?), r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    at.library
+        .history()
+        .set_observation_recording(
+            request(),
+            crate::CorrectionTargets::Observations(vec![(repeat_ep, repeat_key)]),
+            Some(item1_rec),
+            Some(item1_track),
+            Some("pin repeat".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(at.counted(), 1);
+
+    // Move item 1 (the PRIMARY observation) to `recording2`. The play must
+    // split immediately into 2 plays and match a full rebuild!
+    at.library
+        .commit_catalog_projection(request(), catalog_rev, Vec::new(), None, move |_, _| {
+            Ok((
+                (),
+                ritornel_store::CatalogDurableDelta {
+                    bindings: vec![ritornel_store::BindingRecord {
+                        source_item_id: 1,
+                        recording_id: recording2,
+                        effective_recording_id: recording2,
+                        appearance_id: Some(track2),
+                        method: "new",
+                        needs_review: false,
+                        across_albums: false,
+                    }],
+                    ..Default::default()
+                },
+            ))
+        })
+        .unwrap();
+    assert_eq!(at.counted(), 2);
+    assert_eq!(
+        at.rows("SELECT count(DISTINCT recording_id) FROM play_event WHERE counts"),
+        ["2"]
+    );
+    at.stands();
+}
+
+#[test]
+fn placement_split_regroups_corroborating_device_line_with_active_override() {
+    let at = rig();
+    let other = Id::from_bytes([0xd2; 16]);
+    at.player(2, other, "other");
+    at.write_file(2, 2, LANTERN, T0 - DAY);
+    let (catalog_rev, recording, track, item1_rec, item1_track): (i64, i64, i64, Id, Id) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, r1.public_id,
+                        ta1.public_id
+                 FROM library_meta m, placement p2, placement p1
+                 JOIN recording r1 ON r1.id = p1.recording_id
+                 JOIN track ta1 ON ta1.id = p1.track_id
+                 WHERE p2.source_item_id = 2 AND p1.source_item_id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        Id::from_bytes(r.get(3)?),
+                        Id::from_bytes(r.get(4)?),
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    at.sql(
+        "UPDATE placement SET (recording_id, track_id) =
+             (SELECT recording_id, track_id FROM placement WHERE source_item_id = 1)
+             WHERE source_item_id = 2"
+            .into(),
+    );
+    at.read_by(at.target, &line(T0 - HOUR, 240_000, KITES), None);
+    at.read_by(other, &line(T0 - HOUR, 240_000, LANTERN), None);
+    // Add an unrelated active set_recording override so `stale_bindings` exercises the
+    // override-aware path alongside placement split regrouping.
+    at.read_by(at.target, &line(T0 - 2 * HOUR, 240_000, KITES), None);
+    let (ep, ext_key): (Id, Vec<u8>) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT e.public_id, o.external_key FROM history_observation o
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 WHERE o.played_at_ms = ?1",
+                [(T0 - 2 * HOUR) / 1000 * 1000],
+                |r| Ok((Id::from_bytes(r.get(0)?), r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    at.library
+        .history()
+        .set_observation_recording(
+            request(),
+            crate::CorrectionTargets::Observations(vec![(ep, ext_key)]),
+            Some(item1_rec),
+            Some(item1_track),
+            Some("keep override active".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(at.counted(), 2);
+
+    at.library
+        .commit_catalog_projection(request(), catalog_rev, Vec::new(), None, move |_, _| {
+            Ok((
+                (),
+                ritornel_store::CatalogDurableDelta {
+                    bindings: vec![ritornel_store::BindingRecord {
+                        source_item_id: 2,
+                        recording_id: recording,
+                        effective_recording_id: recording,
+                        appearance_id: Some(track),
+                        method: "new",
+                        needs_review: false,
+                        across_albums: false,
+                    }],
+                    ..Default::default()
+                },
+            ))
+        })
+        .unwrap();
+    assert_eq!(at.counted(), 3);
+    assert_eq!(
+        at.rows("SELECT count(DISTINCT recording_id) FROM play_event WHERE counts"),
+        ["2"]
+    );
+    at.stands();
+}
+
+#[test]
+fn delivery_store_fails_closed_while_history_rebuild_pending() {
+    let at = rig();
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    assert_eq!(at.plan(), 1);
+    let unknown = at.due();
+    assert_eq!(unknown.len(), 1);
+    at.library
+        .history()
+        .settle_deliveries(vec![(
+            unknown[0].delivery,
+            Settled::Unknown("timeout".to_owned()),
+        )])
+        .unwrap();
+    at.read(&line(T0 - 30 * MINUTE, 240_000, LANTERN));
+
+    at.library
+        .write(request(), |write| {
+            hold_sending(write.connection(), T0)?;
+            write
+                .connection()
+                .execute("UPDATE library_meta SET history_rebuild_pending = 1", [])?;
+            Ok(String::new())
+        })
+        .unwrap();
+
+    assert!(matches!(
+        at.library.history().plan_deliveries(at.account, 0),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        at.library.history().take_due_deliveries(at.account, 0, 50),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        at.library
+            .history()
+            .recheck_unknown_deliveries(at.account, None, Some(0), None),
+        Err(Error::HistoryRebuilding)
+    ));
+    assert!(matches!(
+        at.library.history().release_hold(at.account),
+        Err(Error::HistoryRebuilding)
+    ));
+}
+
+#[test]
+fn echo_pinned_primary_line_moving_onto_another_device_line_regroups() {
+    let at = rig();
+    let other = Id::from_bytes([0xd3; 16]);
+    at.player(2, other, "other");
+    at.write_file(2, 2, LANTERN, T0 - DAY);
+    at.sql(
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+         VALUES (990, 'recording', X'09900990099009900990099009900990', 1);
+         INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
+         SELECT 990, X'09900990099009900990099009900990', 'Echo Pin Target',
+                display_artist_credit_id, 1
+         FROM recording LIMIT 1;
+         INSERT INTO entity (id, kind, public_uuid, rev)
+         VALUES (991, 'track', X'09910991099109910991099109910991', 1);
+         INSERT INTO track (id, public_id, recording_id, release_id, display_title,
+                            display_artist_credit_id, display_disc_number,
+                            display_track_number, display_duration_ms, display_added_at_ms, rev)
+         SELECT 991, X'09910991099109910991099109910991', 990, release_id, 'Echo Pin Target',
+                display_artist_credit_id, 1, 9, 240000, 1, 1
+         FROM track LIMIT 1;"
+            .into(),
+    );
+
+    let (catalog_rev, rec_b, track_b, rec_c, track_c): (i64, i64, i64, Id, Id) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, rc.public_id,
+                        tc.public_id
+                 FROM library_meta m, placement p2, recording rc, track tc
+                 WHERE p2.source_item_id = 2 AND rc.id = 990 AND tc.id = 991",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        Id::from_bytes(r.get(3)?),
+                        Id::from_bytes(r.get(4)?),
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+
+    at.read_by(at.target, &line(T0 - HOUR, 240_000, KITES), None);
+    at.read_by(other, &line(T0 - HOUR, 240_000, LANTERN), None);
+    assert_eq!(at.plan(), 2);
+    for due in at.due() {
+        at.library
+            .history()
+            .settle_deliveries(vec![(
+                due.delivery,
+                Settled::Accepted {
+                    artist: due.artist,
+                    title: due.title,
+                },
+            )])
+            .unwrap();
+    }
+    at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
+
+    // Pin line 1's play via its returned echo import to recording C.
+    let (echo_ep, echo_key): (Id, Vec<u8>) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT e.public_id, o.external_key
+                 FROM play_event_observation peo
+                 JOIN history_observation o ON o.id = peo.observation_id
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 WHERE peo.joined_by = 'echo' LIMIT 1",
+                [],
+                |r| Ok((Id::from_bytes(r.get(0)?), r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    at.library
+        .history()
+        .set_observation_recording(
+            request(),
+            crate::CorrectionTargets::Observations(vec![(echo_ep, echo_key)]),
+            Some(rec_c),
+            Some(track_c),
+            Some("pin echo to C".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(at.counted(), 2);
+
+    // Move source_item 1's placement from A onto B: line 1 and line 2 must
+    // regroup onto B before applying the echo override C, leaving 1 play.
+    at.library
+        .commit_catalog_projection(request(), catalog_rev, Vec::new(), None, move |_, _| {
+            Ok((
+                (),
+                ritornel_store::CatalogDurableDelta {
+                    bindings: vec![ritornel_store::BindingRecord {
+                        source_item_id: 1,
+                        recording_id: rec_b,
+                        effective_recording_id: rec_b,
+                        appearance_id: Some(track_b),
+                        method: "new",
+                        needs_review: false,
+                        across_albums: false,
+                    }],
+                    ..Default::default()
+                },
+            ))
+        })
+        .unwrap();
+    assert_eq!(at.counted(), 1);
+    assert_eq!(
+        at.rows("SELECT recording_id FROM play_event WHERE counts"),
+        ["990"]
+    );
+    at.stands();
+}
+
+#[test]
+fn devices_plays_matches_planner_when_bound_recording_lacks_artist_or_title() {
+    let at = rig();
+    at.sql(
+        "UPDATE track SET display_artist_credit_id = NULL
+         WHERE id = (SELECT track_id FROM placement WHERE source_item_id = 1);
+         UPDATE recording SET display_artist_credit_id = NULL
+         WHERE id = (SELECT recording_id FROM placement WHERE source_item_id = 1);"
+            .into(),
+    );
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    assert_eq!(at.plan(), 0);
+    assert_eq!(
+        at.deliveries(),
+        [DeviceDelivery::NotSent {
+            why: DeviceNotSent::Unmatched,
+        }]
+    );
+    let counts = at
+        .library
+        .history()
+        .device_play_counts(
+            at.target,
+            Some(crate::SendingTo {
+                account: at.account,
+                from_ms: 0,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        counts.deliveries,
+        [ritornel_contract::DeviceDeliveryCount {
+            delivery: DeviceDelivery::NotSent {
+                why: DeviceNotSent::Unmatched,
+            },
+            count: 1,
+        }]
+    );
+}
+
+#[test]
+fn echo_pinned_primary_with_overridden_recording_merged_onto_another_line_regroups() {
+    let at = rig();
+    let other = Id::from_bytes([0xd4; 16]);
+    at.player(2, other, "other");
+    at.write_file(2, 2, LANTERN, T0 - DAY);
+    at.sql(
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+         VALUES (990, 'recording', X'09900990099009900990099009900990', 1),
+                (992, 'recording', X'09920992099209920992099209920992', 1);
+         INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
+         SELECT 990, X'09900990099009900990099009900990', 'Echo Pin Target',
+                display_artist_credit_id, 1
+         FROM recording LIMIT 1;
+         INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
+         SELECT 992, X'09920992099209920992099209920992', 'Line 1 Override X',
+                display_artist_credit_id, 1
+         FROM recording LIMIT 1;
+         INSERT INTO entity (id, kind, public_uuid, rev)
+         VALUES (991, 'track', X'09910991099109910991099109910991', 1);
+         INSERT INTO track (id, public_id, recording_id, release_id, display_title,
+                            display_artist_credit_id, display_disc_number,
+                            display_track_number, display_duration_ms, display_added_at_ms, rev)
+         SELECT 991, X'09910991099109910991099109910991', 990, release_id, 'Echo Pin Target',
+                display_artist_credit_id, 1, 9, 240000, 1, 1
+         FROM track LIMIT 1;"
+            .into(),
+    );
+
+    let (rec_b, rec_c, track_c, rec_x): (i64, Id, Id, Id) = at
+        .library
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT p2.recording_id, rc.public_id, tc.public_id, rx.public_id
+                 FROM placement p2, recording rc, track tc, recording rx
+                 WHERE p2.source_item_id = 2 AND rc.id = 990 AND tc.id = 991 AND rx.id = 992",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        Id::from_bytes(r.get(1)?),
+                        Id::from_bytes(r.get(2)?),
+                        Id::from_bytes(r.get(3)?),
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+
+    at.read_by(at.target, &line(T0 - HOUR, 240_000, KITES), None);
+    at.read_by(other, &line(T0 - HOUR, 240_000, LANTERN), None);
+    assert_eq!(at.plan(), 2);
+    for due in at.due() {
+        at.library
+            .history()
+            .settle_deliveries(vec![(
+                due.delivery,
+                Settled::Accepted {
+                    artist: due.artist,
+                    title: due.title,
+                },
+            )])
+            .unwrap();
+    }
+    at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
+
+    let (line1_ep, line1_key, echo_ep, echo_key): (Id, Vec<u8>, Id, Vec<u8>) = at
+        .library
+        .read(|c| {
+            let line1 = c.query_row(
+                "SELECT e.public_id, o.external_key FROM history_observation o
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 WHERE o.source_item_id = 1 AND o.kind = 'device_log'",
+                [],
+                |r| Ok((Id::from_bytes(r.get(0)?), r.get(1)?)),
+            )?;
+            let echo = c.query_row(
+                "SELECT e.public_id, o.external_key
+                 FROM play_event_observation peo
+                 JOIN history_observation o ON o.id = peo.observation_id
+                 JOIN history_endpoint e ON e.id = o.endpoint_id
+                 WHERE peo.joined_by = 'echo' LIMIT 1",
+                [],
+                |r| Ok((Id::from_bytes(r.get(0)?), r.get(1)?)),
+            )?;
+            Ok((line1.0, line1.1, echo.0, echo.1))
+        })
+        .unwrap();
+
+    // First override line 1 to recording X (992), then pin its echo to C (990).
+    at.library
+        .history()
+        .set_observation_recording(
+            request(),
+            crate::CorrectionTargets::Observations(vec![(line1_ep, line1_key)]),
+            Some(rec_x),
+            None,
+            Some("override line 1 to X".to_owned()),
+        )
+        .unwrap();
+    at.library
+        .history()
+        .set_observation_recording(
+            request(),
+            crate::CorrectionTargets::Observations(vec![(echo_ep, echo_key)]),
+            Some(rec_c),
+            Some(track_c),
+            Some("pin echo to C".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(at.counted(), 2);
+
+    // Merge recording X (992) into recording B via entity_successor at write.rev(),
+    // and trigger catalog_changed(None): line 1 must regroup onto B before applying C.
+    at.library
+        .write(request(), move |write| {
+            write.connection().execute(
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (992, 'recording', ?1, ?2)",
+                (rec_b, write.rev()),
+            )?;
+            ritornel_history::catalog_changed(write, None)?;
+            Ok(String::new())
+        })
+        .unwrap();
+    assert_eq!(at.counted(), 1);
+    assert_eq!(
+        at.rows("SELECT recording_id FROM play_event WHERE counts"),
+        ["990"]
+    );
     at.stands();
 }

@@ -497,7 +497,7 @@ fn apply_in(
                 listener,
                 r.ended_at,
                 write.now_ms(),
-                r.ended_at.saturating_sub(r.ms_played),
+                ritornel_domain::history::stream_start_ms(r),
                 RECORD_VERSION,
                 payload,
                 write.rev(),

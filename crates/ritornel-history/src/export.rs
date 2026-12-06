@@ -528,7 +528,7 @@ fn device_log(
         crate::history_store::endpoint_log_clock_sql!("o.endpoint_id"),
         ", held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
          FROM history_observation o
-         JOIN device_log_read r ON r.id = o.device_read_id
+         JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'log'
          JOIN server s ON s.id = r.host_server_id
          LEFT JOIN device_object held ON held.id = o.device_object_id
          LEFT JOIN track ta ON ta.id = held.track_id
@@ -602,7 +602,7 @@ fn device_counter(connection: &Connection, observation: i64, text: &str) -> Resu
         "SELECT s.play_count, s.rating, r.read_at_ms, srv.public_id,
                 held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
          FROM history_observation o
-         JOIN device_counter_read r ON r.id = ?2
+         JOIN device_read r ON r.id = ?2 AND r.kind = 'counter'
          JOIN device_counter_snapshot s ON s.id = ?3
          JOIN server srv ON srv.id = r.host_server_id
          LEFT JOIN device_object held ON held.id = o.device_object_id

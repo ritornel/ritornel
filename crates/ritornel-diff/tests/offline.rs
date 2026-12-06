@@ -738,6 +738,76 @@ fn replacement_points_to_the_previous_lifetime() {
     mismatches(&output(hub.run(&[]), false), "library.device_object");
 }
 
+#[test]
+fn pruned_retag_points_to_the_previous_lifetime() {
+    let hub = Hub::with_legacy(
+        16,
+        "UPDATE sync_object SET ended_at_ms=1794780010000,end_reason='replaced' WHERE id=1;
+        INSERT INTO sync_object
+            (id,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+             object_key,projection_key,size_bytes,sampled_hash,file_hash,written_at_ms,rev)
+        SELECT 2,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+               object_key,projection_key,size_bytes,sampled_hash,file_hash,ended_at_ms,rev
+        FROM sync_object WHERE id=1;",
+    );
+    output(hub.run(&[]), true);
+    change_evidence(
+        &hub.new,
+        "UPDATE device_object SET replaces_object_id=NULL WHERE id=2",
+    );
+    mismatches(&output(hub.run(&[]), false), "library.device_object");
+}
+
+#[test]
+fn dual_same_ms_retag_preserves_pruned_and_journal_lineage() {
+    let hub = Hub::with_legacy(
+        16,
+        "UPDATE sync_object SET ended_at_ms=1794780010000,end_reason='replaced' WHERE id=1;
+        INSERT INTO sync_object
+            (id,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+             object_key,projection_key,size_bytes,sampled_hash,file_hash,written_at_ms,
+             ended_at_ms,end_reason,rev)
+        SELECT 2,target_id,epoch_id,21,2,2,'Glass Harbor/Harbor Fog/01 Salt Lantern.flac',
+               projection_key,size_bytes,sampled_hash,file_hash,written_at_ms,
+               1794780010000,'replaced',rev
+        FROM sync_object WHERE id=1;
+        INSERT INTO sync_object
+            (id,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+             object_key,projection_key,size_bytes,sampled_hash,file_hash,written_at_ms,rev)
+        SELECT 3,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+               object_key,projection_key,size_bytes,sampled_hash,file_hash,1794780010000,rev
+        FROM sync_object WHERE id=1;
+        INSERT INTO sync_object
+            (id,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+             object_key,projection_key,size_bytes,sampled_hash,file_hash,written_at_ms,rev)
+        SELECT 4,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+               object_key,projection_key,size_bytes,sampled_hash,file_hash,1794780010000,rev
+        FROM sync_object WHERE id=2;
+        INSERT INTO sync_action
+            (id,public_id,run_id,target_id,ordinal,kind,reason,appearance_id,source_item_id,
+             source_revision_id,object_id,object_key,projection_key,bytes,expect_old_bytes,
+             expect_old_sampled,expect_new_bytes,expect_new_sampled,expect_new_hash,state,
+             detail_json,issued_at_ms,ended_at_ms,rev)
+        SELECT 2,randomblob(16),run_id,target_id,1,'retag','metadata',21,2,2,2,
+               'Glass Harbor/Harbor Fog/01 Salt Lantern.flac',projection_key,bytes,1000,
+               zeroblob(32),expect_new_bytes,expect_new_sampled,expect_new_hash,'done',
+               '{}',1794780010000,1794780010000,rev
+        FROM sync_action WHERE id=1;",
+    );
+    output(hub.run(&[]), true);
+    for id in [3, 4] {
+        let original = hub.dir.path().join(format!("orig-{id}.db"));
+        let library = hub.new.join("library.db");
+        fs::copy(&library, &original).unwrap();
+        change_evidence(
+            &hub.new,
+            &format!("UPDATE device_object SET replaces_object_id=NULL WHERE id={id}"),
+        );
+        mismatches(&output(hub.run(&[]), false), "library.device_object");
+        fs::copy(&original, &library).unwrap();
+    }
+}
+
 // Known v0.1 journal ID for run [a4;16] and plan action [bc;16].
 const PENDING: &str = "UPDATE sync_action SET kind='add',state='issued',ended_at_ms=NULL,
     public_id=x'd229d33f0a7bc6a74d7c9c87524e4274',
@@ -947,7 +1017,7 @@ fn history_records_preserve_lookup_columns_and_adjustments() {
     let hub = Hub::new();
     change_evidence(
         &hub.new,
-        "UPDATE history_observation SET record=json_set(record,'$.readId',2) WHERE id=920;
+        "UPDATE history_observation SET record=json_set(record,'$.readId',999) WHERE id=920;
         UPDATE history_observation SET played_at_ms=played_at_ms+1 WHERE id=4;
         UPDATE history_observation SET record=json_set(record,'$.reasonEnd','changed') WHERE id=910;
         UPDATE history_adjustment SET track_id=NULL WHERE observation_id=611;
@@ -992,4 +1062,40 @@ fn restore_detects_changed_raw_reply_on_both_legs() {
     for leg in ["source/backup", "backup/restored"] {
         mismatches(&out, &format!("{leg} library.history_observation_raw"));
     }
+}
+
+#[test]
+fn play_event_is_ours_matches_domain_by_primary_kind() {
+    let hub = Hub::with_legacy(
+        13,
+        "INSERT INTO play_event
+           (id, public_id, listener_id, recording_id, appearance_id, source_item_id,
+            event_at_utc_ms, time_anchor, clock_basis, zone_basis, calendar_basis,
+            not_before_ms, not_after_ms, evidence_class, outcome, counts, count_basis,
+            play_rule_version, grouper_version, excluded, rev)
+         VALUES
+           (1, randomblob(16), 1, 1, 1, 3, 1794776400000, 'start', 'source_utc',
+            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 3),
+           (2, randomblob(16), 1, 1, 1, 1, 1794776500000, 'start', 'hub_age',
+            'captured', 'zone', NULL, NULL, 'observed', 'listened', 1, 'play_rule', 1, 6, 0, 7),
+           (3, randomblob(16), 1, 1, 1, 1, 1794780004000, 'end', 'device_wall',
+            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'device_position', 1, 6, 0, 8),
+           (4, randomblob(16), 1, NULL, NULL, NULL, 1794779920000, 'end', 'source_utc',
+            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'play_rule', 1, 6, 0, 8),
+           (5, randomblob(16), 1, 1, 1, 1, NULL, 'none', 'none', 'none', 'none',
+            1794780002000, 1794780006000, 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 8);
+         INSERT INTO play_event_observation (id, play_event_id, observation_id, role, rev)
+         VALUES
+           (1, 1, 1, 'primary', 3),
+           (2, 2, 4, 'primary', 7),
+           (3, 3, 900, 'primary', 8),
+           (4, 4, 910, 'primary', 8),
+           (5, 5, 920, 'primary', 8);",
+    );
+    output(hub.run(&[]), true);
+    change_evidence(&hub.new, "UPDATE play_event SET is_ours=0 WHERE id=5");
+    mismatches(&output(hub.run(&[]), false), "library.play_event");
+    change_evidence(&hub.new, "UPDATE play_event SET is_ours=1 WHERE id=5");
+    change_evidence(&hub.new, "UPDATE play_event SET is_ours=1 WHERE id=1");
+    mismatches(&output(hub.run(&[]), false), "library.play_event");
 }

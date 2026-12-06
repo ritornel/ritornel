@@ -202,23 +202,34 @@ struct PreviousSnapshot {
     at_ms: i64,
 }
 
+const OBJECT_LINEAGE_CTE: &str = "WITH RECURSIVE lineage(id) AS (
+  SELECT ?3
+  UNION ALL
+  SELECT prev.id FROM device_object cur
+  JOIN lineage l ON cur.id = l.id
+  JOIN device_object prev ON prev.id = cur.replaces_object_id
+  WHERE prev.epoch_id = ?1 AND prev.object_key = ?2 AND prev.end_reason = 'replaced'
+)";
+
 fn previous_snapshot(
     connection: &Connection,
-    endpoint: i64,
+    endpoint_id: i64,
+    epoch_id: i64,
     object_key: &str,
+    live_object_id: i64,
 ) -> Result<Option<PreviousSnapshot>, Error> {
     connection
-        .prepare_cached(
-            "SELECT play_count, rating, at_ms FROM device_counter_snapshot
-             WHERE endpoint_id = ?1 AND object_key = ?2
-             ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row((endpoint, object_key), |row| {
-            let play_count: i64 = row.get(0)?;
-            let rating: i64 = row.get(1)?;
+        .prepare_cached(&format!(
+            "{OBJECT_LINEAGE_CTE}
+             SELECT s.play_count, s.rating, s.at_ms FROM device_counter_snapshot s
+             JOIN lineage l ON l.id = s.device_object_id
+             WHERE s.endpoint_id = ?4 AND s.object_key = ?2
+             ORDER BY s.id DESC LIMIT 1"
+        ))?
+        .query_row((epoch_id, object_key, live_object_id, endpoint_id), |row| {
             Ok(PreviousSnapshot {
-                play_count: u32::try_from(play_count).unwrap_or(u32::MAX),
-                rating: u16::try_from(rating).unwrap_or(u16::MAX),
+                play_count: u32::try_from(row.get::<_, i64>(0)?).unwrap_or(u32::MAX),
+                rating: u16::try_from(row.get::<_, i64>(1)?).unwrap_or(u16::MAX),
                 at_ms: row.get(2)?,
             })
         })
@@ -243,8 +254,7 @@ fn live_object(
 ) -> Result<Option<LiveObject>, Error> {
     connection
         .prepare_cached(
-            "SELECT id, epoch_id, track_id, source_item_id,
-                    written_at_ms, last_observed_at_ms
+            "SELECT id, epoch_id, track_id, source_item_id, written_at_ms, last_observed_at_ms
              FROM device_object
              WHERE device_id = ?1 AND object_key = ?2 AND ended_at_ms IS NULL
              ORDER BY id DESC LIMIT 1",
@@ -263,21 +273,22 @@ fn live_object(
         .map_err(Error::from)
 }
 
-/// Earliest `written_at_ms` across contiguous lifetimes of `object_key` in the
-/// same epoch (e.g. when a track was retagged before its first counter read).
+/// Earliest `written_at_ms` across contiguous replaced lifetimes in the
+/// object's same-key replacement lineage (e.g. when a track was retagged
+/// before its first counter read).
 fn earliest_written_at_ms(
     connection: &Connection,
-    target_row: i64,
     epoch_id: i64,
     object_key: &str,
+    live_object_id: i64,
     fallback: i64,
 ) -> Result<i64, Error> {
     let earliest: Option<i64> = connection
-        .prepare_cached(
-            "SELECT min(written_at_ms) FROM device_object
-             WHERE device_id = ?1 AND epoch_id = ?2 AND object_key = ?3",
-        )?
-        .query_row((target_row, epoch_id, object_key), |row| row.get(0))?;
+        .prepare_cached(&format!(
+            "{OBJECT_LINEAGE_CTE}
+             SELECT min(o.written_at_ms) FROM device_object o JOIN lineage l ON l.id = o.id"
+        ))?
+        .query_row((epoch_id, object_key, live_object_id), |row| row.get(0))?;
     Ok(earliest.unwrap_or(fallback))
 }
 
@@ -340,8 +351,8 @@ impl ToIngest {
                     .is_some_and(|prev| entry.play_count < prev.play_count)
             });
             connection.execute(
-                "INSERT INTO device_counter_read (endpoint_id, read_at_ms, host_server_id, rev)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO device_read (kind, endpoint_id, read_at_ms, host_server_id, rev)
+                 VALUES ('counter', ?1, ?2, ?3, ?4)",
                 params![endpoint, self.read_at_ms, host, write.rev()],
             )?;
             let read_id = connection.last_insert_rowid();
@@ -447,7 +458,8 @@ impl ToIngest {
         };
         let mut changed = Vec::new();
         for (object_key, play_count, rating, live) in live_entries {
-            let previous = previous_snapshot(connection, endpoint, object_key)?;
+            let previous =
+                previous_snapshot(connection, endpoint, live.epoch_id, object_key, live.id)?;
             let unchanged =
                 previous.is_some_and(|prev| prev.play_count == play_count && prev.rating == rating);
             if !unchanged {
@@ -532,9 +544,9 @@ impl ToIngest {
                 .max(entry.live.last_observed_at_ms.unwrap_or(i64::MIN)),
             None => earliest_written_at_ms(
                 connection,
-                target.row,
                 entry.live.epoch_id,
                 entry.object_key,
+                entry.live.id,
                 entry.live.written_at_ms,
             )?
             .max(entry.live.last_observed_at_ms.unwrap_or(i64::MIN)),
@@ -558,9 +570,10 @@ impl ToIngest {
                 .prepare_cached(
                     "INSERT INTO history_observation
                        (endpoint_id, external_key, kind, source_item_id, listener_id,
-                        captured_at_utc_ms, received_at_utc_ms, zone_basis, device_object_id,
-                        record_version, record, rev)
-                     VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10)",
+                        captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
+                        device_object_id, record_version, record, rev)
+                     VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?6, 'none', ?7, ?8,
+                             ?9, ?10, ?11)",
                 )?
                 .execute(params![
                     endpoint,
@@ -569,6 +582,7 @@ impl ToIngest {
                     target.listener,
                     self.read_at_ms,
                     write.now_ms(),
+                    read_id,
                     entry.live.id,
                     RECORD_VERSION,
                     record,
@@ -860,8 +874,8 @@ impl crate::History<'_> {
         })
     }
 
-    /// Returns the most recent `(play_count, rating)` recorded for `object_key`
-    /// on `target`'s endpoint, if any.
+    /// Returns the most recent `(play_count, rating)` recorded for the live
+    /// object at `object_key` on `target`, if any.
     pub fn latest_device_counter(
         &self,
         target: Id,
@@ -869,23 +883,24 @@ impl crate::History<'_> {
     ) -> Result<Option<LatestCounter>, Error> {
         let key = object_key.to_owned();
         self.read_snapshot(move |connection| {
-            let endpoint: Option<i64> = connection
+            let Some((target_row, Some(endpoint))): Option<(i64, Option<i64>)> = connection
                 .query_row(
-                    "SELECT endpoint_id FROM device WHERE public_id = ?1",
+                    "SELECT id, endpoint_id FROM device WHERE public_id = ?1",
                     [target.as_bytes()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
-                .flatten();
-            let Some(endpoint) = endpoint else {
+            else {
                 return Ok(None);
             };
-            Ok(
-                previous_snapshot(connection, endpoint, &key)?.map(|snap| LatestCounter {
-                    play_count: snap.play_count,
-                    rating: snap.rating,
-                }),
-            )
+            let Some(live) = live_object(connection, target_row, &key)? else {
+                return Ok(None);
+            };
+            let snap = previous_snapshot(connection, endpoint, live.epoch_id, &key, live.id)?;
+            Ok(snap.map(|s| LatestCounter {
+                play_count: s.play_count,
+                rating: s.rating,
+            }))
         })
     }
 }

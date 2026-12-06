@@ -27,7 +27,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension};
 
-use ritornel_domain::history::PlayRule;
+use ritornel_domain::history::{
+    ClockBasis, DeviceClockCheck, DeviceReadClock, EvidenceClass, LogClock, PlayRule,
+    ScrobbleClockScope, ScrobbleEligibilityInput, ScrobbleIneligibleReason, TimeZonePeriod,
+    device_read_clock_check, scrobble_eligibility,
+};
+use ritornel_domain::key::ListenerKey;
 use ritornel_domain::scrobble::{corrected_track, same_track};
 use ritornel_source::Span;
 
@@ -51,84 +56,6 @@ pub const SEND_WITHIN_MS: i64 = 13 * 24 * 60 * 60 * 1000;
 /// show that the service does not have it: a scrobble the service took
 /// without answering may take a while to be listed.
 pub const RECHECK_AFTER_MS: i64 = 60 * 60 * 1000;
-
-/// The SQL condition that the play `pe`, led by the observation `lead`, is
-/// eligible for scrobbling by its source: the hub's own measure of a listen's
-/// age, or a player's `device_wall` play for a player that is in use and whose
-/// plays are scrobbled. When the play is `device_wall`, callers also run
-/// [`device_read_clock_ok`] to withhold plays whose read reported a clock that
-/// disagreed with the host. A read that reported no clock passes.
-macro_rules! trusted_clock {
-    ($lead:literal) => {
-        concat!(
-            "(pe.clock_basis = 'hub_age' OR (pe.clock_basis = 'device_wall' AND EXISTS (
-               SELECT 1 FROM history_observation lo
-               JOIN device target ON target.endpoint_id = lo.endpoint_id
-                AND target.setup = 'ready' AND target.read_plays = 1
-                AND target.scrobble_plays = 1
-               WHERE lo.kind = 'device_log' AND lo.id = ",
-            $lead,
-            ")))"
-        )
-    };
-}
-
-/// Whether the read that brought in a `device_log` observation did not fail a
-/// clock check: `true` when the device reported no clock at read time, or when
-/// its reported clock agreed with the host under the target's `log_clock` and
-/// the listener's or host's time zone.
-fn device_read_clock_ok(
-    connection: &Connection,
-    observation: i64,
-    listener: i64,
-    periods: &[ritornel_domain::history::TimeZonePeriod],
-) -> Result<bool, Error> {
-    struct ReadClock {
-        device_ms: Option<i64>,
-        host_ms: Option<i64>,
-        host_zone: Option<String>,
-        log_clock: String,
-    }
-    let found = connection
-        .prepare_cached(
-            "SELECT r.device_clock_ms, r.host_clock_ms, coalesce(r.host_zone, lo.host_zone),
-                    target.log_clock
-             FROM history_observation lo
-             JOIN device_log_read r ON r.id = lo.device_read_id
-             JOIN device target ON target.endpoint_id = lo.endpoint_id
-              AND target.setup = 'ready'
-             WHERE lo.id = ?1",
-        )?
-        .query_row([observation], |row| {
-            Ok(ReadClock {
-                device_ms: row.get(0)?,
-                host_ms: row.get(1)?,
-                host_zone: row.get(2)?,
-                log_clock: row.get(3)?,
-            })
-        })
-        .optional()?;
-    let Some(read) = found else {
-        return Ok(false);
-    };
-    let Some((device_ms, host_ms)) = read.device_ms.zip(read.host_ms) else {
-        return Ok(true);
-    };
-    let log_clock = ritornel_domain::history::LogClock::parse(&read.log_clock)
-        .unwrap_or(ritornel_domain::history::LogClock::Local);
-    Ok(ritornel_domain::history::clock_agrees(
-        ritornel_domain::key::ListenerKey::from_raw(listener),
-        log_clock,
-        device_ms,
-        host_ms,
-        read.host_zone.as_deref(),
-        periods,
-    ) == Some(true))
-}
-
-/// The kinds of observation a play of this library's own is led by: what a
-/// scrobble is sent for, and what its echo joins.
-const OURS: &str = "('listen', 'device_log', 'device_counter')";
 
 /// One delivery whose turn has come, as it is to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +162,7 @@ const ECHO_IMPORTED: &str = "an import brought it back from the service";
 /// seconds a second apart, so no claim is missed at its edge.
 fn already_scrobbled(
     connection: &Connection,
+    whole: &HistorySnapshotToken,
     endpoint: i64,
     seconds: i64,
     artist: &str,
@@ -242,6 +170,7 @@ fn already_scrobbled(
 ) -> Result<bool, Error> {
     if foreign_scrobbles(
         connection,
+        whole,
         endpoint,
         seconds - 1,
         seconds + 1,
@@ -256,7 +185,8 @@ fn already_scrobbled(
     // claim can reach: each within a second of another, as far as they go.
     let (mut lo, mut hi) = (seconds, seconds);
     let (scrobbled, mut plays) = loop {
-        let scrobbled = foreign_scrobbles(connection, endpoint, lo - 1, hi + 1, artist, title)?;
+        let scrobbled =
+            foreign_scrobbles(connection, whole, endpoint, lo - 1, hi + 1, artist, title)?;
         let plays = withdrawn_plays(connection, endpoint, lo - 1, hi + 1, artist, title)?;
         let (wide_lo, wide_hi) = scrobbled
             .iter()
@@ -287,27 +217,24 @@ fn already_scrobbled(
 /// them.
 fn foreign_scrobbles(
     connection: &Connection,
+    _: &HistorySnapshotToken,
     endpoint: i64,
     lo: i64,
     hi: i64,
     artist: &str,
     title: &str,
 ) -> Result<Vec<i64>, Error> {
-    let mut statement = connection.prepare_cached(&format!(
+    let mut statement = connection.prepare_cached(
         "SELECT o.played_at_ms, o.record FROM history_observation o
          WHERE o.kind = 'import' AND o.endpoint_id = ?1 AND o.played_at_ms BETWEEN ?2 AND ?3
            AND NOT EXISTS (
              SELECT 1 FROM play_event_observation x
              JOIN play_event pe ON pe.id = x.play_event_id
              WHERE x.observation_id = o.id
-               AND (pe.excluded = 1
-                    OR EXISTS (SELECT 1 FROM play_event_observation y
-                               JOIN history_observation yo
-                                 ON yo.id = y.observation_id AND yo.kind IN {OURS}
-                               WHERE y.play_event_id = pe.id))
+               AND (pe.excluded = 1 OR pe.is_ours = 1)
            )
-         ORDER BY o.played_at_ms, o.id"
-    ))?;
+         ORDER BY o.played_at_ms, o.id",
+    )?;
     let rows = statement.query_map((endpoint, lo * 1000, hi * 1000 + 999), |row| {
         Ok((row.get::<_, i64>(0)?, record_of::<ScrobbleRecord>(row, 1)?))
     })?;
@@ -421,6 +348,107 @@ enum PendingCheck {
     Refresh(Snapshot),
 }
 
+const ELIGIBLE_COLS: &str = "pe.is_ours, pe.counts, pe.excluded, pe.event_at_utc_ms,
+    pe.clock_basis, pe.evidence_class, pe.listener_id, pe.recording_id IS NOT NULL,
+    coalesce(target.setup = 'ready' AND target.read_plays = 1 AND target.scrobble_plays = 1, 0),
+    target.setup IS NOT NULL, dr.device_clock_ms, dr.host_clock_ms,
+    coalesce(dr.host_zone, o.host_zone), target.log_clock";
+const ELIGIBLE_JOINS: &str =
+    "LEFT JOIN device_read dr ON dr.id = o.device_read_id AND dr.kind = 'log'
+    LEFT JOIN device target ON target.endpoint_id = o.endpoint_id AND target.setup = 'ready'";
+
+struct EligiblePlay {
+    is_ours: bool,
+    counts: bool,
+    excluded: bool,
+    at: Option<i64>,
+    clock_basis: String,
+    evidence: String,
+    listener: i64,
+    has_recording: bool,
+    device_scrobbles: bool,
+    target_ready: bool,
+    device_clock_ms: Option<i64>,
+    host_clock_ms: Option<i64>,
+    host_zone: Option<String>,
+    log_clock: Option<String>,
+}
+
+impl EligiblePlay {
+    fn read(row: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            is_ours: row.get(i)?,
+            counts: row.get(i + 1)?,
+            excluded: row.get(i + 2)?,
+            at: row.get(i + 3)?,
+            clock_basis: row.get(i + 4)?,
+            evidence: row.get(i + 5)?,
+            listener: row.get(i + 6)?,
+            has_recording: row.get(i + 7)?,
+            device_scrobbles: row.get(i + 8)?,
+            target_ready: row.get(i + 9)?,
+            device_clock_ms: row.get(i + 10)?,
+            host_clock_ms: row.get(i + 11)?,
+            host_zone: row.get(i + 12)?,
+            log_clock: row.get(i + 13)?,
+        })
+    }
+
+    fn check(
+        &self,
+        connection: &Connection,
+        periods: &mut Option<Vec<TimeZonePeriod>>,
+        has_artist_and_title: bool,
+        scope: ScrobbleClockScope,
+    ) -> Result<Result<i64, ScrobbleIneligibleReason>, Error> {
+        let clock_basis = ClockBasis::parse(&self.clock_basis).unwrap_or(ClockBasis::None);
+        let device_clock = if clock_basis != ClockBasis::DeviceWall
+            || !matches!(scope, ScrobbleClockScope::Trusted)
+        {
+            DeviceClockCheck::Ok
+        } else if !self.target_ready {
+            DeviceClockCheck::Wrong
+        } else if let Some(read_clock) = self.device_clock_ms.zip(self.host_clock_ms) {
+            let periods = match periods {
+                Some(periods) => periods,
+                None => periods.insert(crate::history_store::zone_periods(connection)?),
+            };
+            let log_clock = self
+                .log_clock
+                .as_deref()
+                .and_then(LogClock::parse)
+                .unwrap_or(LogClock::Local);
+            device_read_clock_check(
+                DeviceReadClock {
+                    listener: ListenerKey::from_raw(self.listener),
+                    log_clock,
+                    read_clock: Some(read_clock),
+                    host_zone: self.host_zone.as_deref(),
+                },
+                periods,
+            )
+        } else {
+            DeviceClockCheck::Ok
+        };
+        Ok(scrobble_eligibility(
+            &ScrobbleEligibilityInput {
+                is_ours: self.is_ours,
+                counts: self.counts,
+                excluded: self.excluded,
+                evidence_class: EvidenceClass::parse(&self.evidence)
+                    .unwrap_or(EvidenceClass::Manual),
+                has_recording: self.has_recording,
+                has_artist_and_title,
+                event_at_ms: self.at,
+                clock_basis,
+                device_scrobbles: self.device_scrobbles,
+                device_clock,
+            },
+            scope,
+        ))
+    }
+}
+
 /// Checks a delivery about to be sent, a pending one or an unknown one, against
 /// its play as it is now, its age against what Last.fm takes, and `from_ms`,
 /// the time scrobbling was last turned on.
@@ -433,82 +461,58 @@ enum PendingCheck {
 /// the service is never re-sent under different track metadata.
 fn check_pending(
     connection: &Connection,
+    whole: &HistorySnapshotToken,
     delivery: i64,
     endpoint: i64,
     from_ms: i64,
     now_ms: i64,
 ) -> Result<PendingCheck, Error> {
     struct PlayNow {
-        observation: i64,
-        listener: i64,
-        counts: bool,
-        excluded: bool,
-        at: Option<i64>,
-        trusted: bool,
-        from_device: bool,
-        evidence: String,
-        account_has_it: bool,
-        sent_from_another: bool,
-        recording_id: Option<i64>,
+        elig: EligiblePlay,
         title: Option<String>,
         artist: Option<String>,
         album: Option<String>,
         album_artist: Option<String>,
         track_number: Option<i64>,
         duration_ms: Option<i64>,
+        account_has_it: bool,
+        sent_from_another: bool,
     }
-    let mut play: Option<PlayNow> = connection
+    let play: Option<PlayNow> = connection
         .prepare_cached(&format!(
-            "SELECT pe.counts, pe.excluded, pe.event_at_utc_ms, {}, pe.evidence_class,
+            "SELECT {ELIGIBLE_COLS}, {NAMES}, pe.track_duration_ms,
                     EXISTS (SELECT 1 FROM play_event_observation x
                             JOIN history_observation xo ON xo.id = x.observation_id
                             WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2),
                     EXISTS (SELECT 1 FROM history_delivery other
                             JOIN play_event_observation y ON y.observation_id = other.observation_id
                             WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
-                              AND other.id <> d.id
-                              AND other.state NOT IN ('pending', 'withdrawn')),
-                    pe.recording_id, {NAMES}, pe.track_duration_ms,
-                    pe.clock_basis = 'device_wall', d.observation_id, pe.listener_id
+                              AND other.id <> d.id AND other.state NOT IN ('pending', 'withdrawn'))
              FROM history_delivery d
              JOIN play_event_observation peo
                ON peo.observation_id = d.observation_id AND peo.role = 'primary'
              JOIN play_event pe ON pe.id = peo.play_event_id
+             JOIN history_observation o ON o.id = d.observation_id
+             {ELIGIBLE_JOINS}
              LEFT JOIN recording r ON r.id = pe.recording_id
              LEFT JOIN track ta ON ta.id = pe.track_id
              {NAME_JOINS}
              WHERE d.id = ?1",
-            trusted_clock!("d.observation_id")
         ))?
         .query_row((delivery, endpoint), |row| {
             Ok(PlayNow {
-                counts: row.get(0)?,
-                excluded: row.get(1)?,
-                at: row.get(2)?,
-                trusted: row.get(3)?,
-                from_device: row.get(14)?,
-                observation: row.get(15)?,
-                listener: row.get(16)?,
-                evidence: row.get(4)?,
-                account_has_it: row.get(5)?,
-                sent_from_another: row.get(6)?,
-                recording_id: row.get(7)?,
-                title: row.get(8)?,
-                artist: row.get(9)?,
-                album: row.get(10)?,
-                album_artist: row.get(11)?,
-                track_number: row.get(12)?,
-                duration_ms: row.get(13)?,
+                elig: EligiblePlay::read(row, 0)?,
+                title: row.get(14)?,
+                artist: row.get(15)?,
+                album: row.get(16)?,
+                album_artist: row.get(17)?,
+                track_number: row.get(18)?,
+                duration_ms: row.get(19)?,
+                account_has_it: row.get(20)?,
+                sent_from_another: row.get(21)?,
             })
         })
         .optional()?;
-    if let Some(play) = play.as_mut()
-        && play.from_device
-        && play.trusted
-    {
-        let periods = crate::history_store::zone_periods(connection)?;
-        play.trusted = device_read_clock_ok(connection, play.observation, play.listener, &periods)?;
-    }
     struct Queued {
         attempts: i64,
         snapshot: Snapshot,
@@ -538,7 +542,7 @@ fn check_pending(
         .filter(|_| queued.attempts == 0)
         .and_then(|play| {
             Some((
-                play.at?.div_euclid(1000),
+                play.elig.at?.div_euclid(1000),
                 play.artist.as_deref()?,
                 play.title.as_deref()?,
             ))
@@ -550,6 +554,7 @@ fn check_pending(
         ));
     if already_scrobbled(
         connection,
+        whole,
         endpoint,
         check_seconds,
         check_artist,
@@ -566,36 +571,41 @@ fn check_pending(
             "its play is no longer derived from this listen",
         ));
     };
-    let Some(at) = play.at else {
-        return Ok(PendingCheck::Withdraw("its play has no date"));
+    let mut periods = None;
+    let has_names = play.artist.is_some() && play.title.is_some();
+    let at = match play.elig.check(
+        connection,
+        &mut periods,
+        has_names,
+        ScrobbleClockScope::Trusted,
+    )? {
+        Ok(at) => at,
+        Err(reason) => {
+            return Ok(PendingCheck::Withdraw(match reason {
+                ScrobbleIneligibleReason::Undated => "its play has no date",
+                ScrobbleIneligibleReason::DoesNotCount => "its play no longer counts",
+                ScrobbleIneligibleReason::Excluded => "its play is excluded",
+                ScrobbleIneligibleReason::DeviceScrobblingOff
+                | ScrobbleIneligibleReason::DeviceClockWrong
+                | ScrobbleIneligibleReason::DeviceClockUncheckable => {
+                    "its player's scrobbling is off, or its clock was wrong"
+                }
+                ScrobbleIneligibleReason::NotOurs
+                | ScrobbleIneligibleReason::UntrustedClock
+                | ScrobbleIneligibleReason::NotObserved => {
+                    "its play is not dated by a trusted clock"
+                }
+                ScrobbleIneligibleReason::Unbound => "its play is no longer bound to a recording",
+                ScrobbleIneligibleReason::MissingNames => "its play lacks artist or title",
+            }));
+        }
     };
-    if !play.counts {
-        return Ok(PendingCheck::Withdraw("its play no longer counts"));
-    }
-    if play.excluded {
-        return Ok(PendingCheck::Withdraw("its play is excluded"));
-    }
-    if play.from_device && !play.trusted {
-        return Ok(PendingCheck::Withdraw(
-            "its player's scrobbling is off, or its clock was wrong",
-        ));
-    }
-    if !play.trusted || play.evidence != "observed" {
-        return Ok(PendingCheck::Withdraw(
-            "its play is not dated by a trusted clock",
-        ));
-    }
     if play.account_has_it {
         return Ok(PendingCheck::Withdraw("the account already has this play"));
     }
     if play.sent_from_another {
         return Ok(PendingCheck::Withdraw(
             "its play was sent from another of its listens",
-        ));
-    }
-    if play.recording_id.is_none() {
-        return Ok(PendingCheck::Withdraw(
-            "its play is no longer bound to a recording",
         ));
     }
     let play_seconds = at.div_euclid(1000);
@@ -662,13 +672,14 @@ fn check_pending(
 /// for it.
 fn not_sent_again(
     connection: &Connection,
+    whole: &HistorySnapshotToken,
     delivery: i64,
     endpoint: i64,
     from_ms: i64,
     now_ms: i64,
 ) -> Result<Option<&'static str>, Error> {
     if let PendingCheck::Withdraw(why) =
-        check_pending(connection, delivery, endpoint, from_ms, now_ms)?
+        check_pending(connection, whole, delivery, endpoint, from_ms, now_ms)?
     {
         return Ok(Some(why));
     }
@@ -680,24 +691,23 @@ fn not_sent_again(
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     let unclaimed: bool = connection
-        .prepare_cached(&format!(
+        .prepare_cached(
             "SELECT EXISTS (
                SELECT 1 FROM history_observation o
                WHERE o.kind = 'import' AND o.endpoint_id = ?1
                  AND o.played_at_ms BETWEEN ?2 AND ?3
                  AND NOT EXISTS (
                    SELECT 1 FROM play_event_observation x
-                   JOIN play_event_observation y ON y.play_event_id = x.play_event_id
-                   JOIN history_observation yo
-                     ON yo.id = y.observation_id AND yo.kind IN {OURS}
-                   WHERE x.observation_id = o.id))"
-        ))?
+                   JOIN play_event pe ON pe.id = x.play_event_id
+                   WHERE x.observation_id = o.id AND pe.is_ours = 1))",
+        )?
         .query_row((endpoint, seconds * 1000, seconds * 1000 + 999), |row| {
             row.get(0)
         })?;
     let near = || {
         foreign_scrobbles(
             connection,
+            whole,
             endpoint,
             seconds - 1,
             seconds + 1,
@@ -743,6 +753,7 @@ enum Sends {
 /// have sent it until it went. With no `read` nothing is shown.
 fn recheck(
     connection: &Connection,
+    whole: &HistorySnapshotToken,
     endpoint: i64,
     read: Option<Span>,
     sends: Sends,
@@ -780,7 +791,7 @@ fn recheck(
     } in unknown
     {
         if let Some((import, artist, title)) =
-            echo_of(connection, delivery, endpoint, second, &claimed)?
+            echo_of(connection, whole, delivery, endpoint, second, &claimed)?
         {
             claimed.insert(import);
             found.push((delivery, Rechecked::Accepted { artist, title }));
@@ -805,7 +816,7 @@ fn recheck(
         if !waiting && !shown {
             continue;
         }
-        match not_sent_again(connection, delivery, endpoint, from_ms, now_ms)? {
+        match not_sent_again(connection, whole, delivery, endpoint, from_ms, now_ms)? {
             Some(why) if waiting => found.push((delivery, Rechecked::Kept(why))),
             None if !waiting => found.push((delivery, Rechecked::SendAgain)),
             Some(_) | None => {}
@@ -820,6 +831,7 @@ fn recheck(
 /// own.
 fn echo_of(
     connection: &Connection,
+    _: &HistorySnapshotToken,
     delivery: i64,
     endpoint: i64,
     second: i64,
@@ -895,20 +907,6 @@ struct UnplannedListen {
     duration_ms: Option<i64>,
 }
 
-/// Which clock bases `unplanned_listens` accepts.
-#[derive(Clone, Copy)]
-enum ClockScope {
-    /// Normal planning for outward sends: plays dated by a trusted clock.
-    Trusted,
-    /// Post-restore reconciliation: also include `server_wall` plays because
-    /// a staged/outbox listen closed after a reboot falls back to `server_wall`
-    /// even though the pre-restore server may have dated it `hub_age` and sent
-    /// it, and every play dated by a player's clock, whatever its read and its
-    /// player's settings are now: one that was sent before is known by its
-    /// second and its names.
-    OrWall,
-}
-
 /// The plays eligible to be sent to the account's endpoint that have no
 /// delivery there yet, played from `from_ms` on. A play that comes to be
 /// led by another of its listens, such as a resumed listen's predecessor
@@ -918,36 +916,98 @@ enum ClockScope {
 /// play, and the play is sent once, from the listen that does.
 fn eligible(
     connection: &Connection,
+    whole: &HistorySnapshotToken,
     endpoint: i64,
     listener: i64,
     from_ms: i64,
 ) -> Result<Vec<UnplannedListen>, Error> {
-    unplanned_listens(connection, endpoint, listener, from_ms, ClockScope::Trusted)
+    unplanned_listens(
+        connection,
+        whole,
+        endpoint,
+        listener,
+        from_ms,
+        ScrobbleClockScope::Trusted,
+    )
 }
 
+struct UnplannedRow {
+    elig: EligiblePlay,
+    observation: i64,
+    time_precision_ms: i64,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    album_artist: Option<String>,
+    track_number: Option<i64>,
+    duration_ms: Option<i64>,
+}
+
+impl UnplannedRow {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            elig: EligiblePlay::read(row, 0)?,
+            observation: row.get(14)?,
+            time_precision_ms: row.get(15)?,
+            title: row.get(16)?,
+            artist: row.get(17)?,
+            album: row.get(18)?,
+            album_artist: row.get(19)?,
+            track_number: row.get(20)?,
+            duration_ms: row.get(21)?,
+        })
+    }
+
+    fn into_listen(
+        self,
+        connection: &Connection,
+        periods: &mut Option<Vec<TimeZonePeriod>>,
+        scope: ScrobbleClockScope,
+    ) -> Result<Option<UnplannedListen>, Error> {
+        let has_names = self.title.is_some() && self.artist.is_some();
+        let Ok(at_ms) = self.elig.check(connection, periods, has_names, scope)? else {
+            return Ok(None);
+        };
+        let (Some(title), Some(artist)) = (self.title, self.artist) else {
+            return Ok(None);
+        };
+        Ok(Some(UnplannedListen {
+            observation: self.observation,
+            at_ms,
+            clock_basis: self.elig.clock_basis,
+            time_precision_ms: self.time_precision_ms,
+            artist,
+            title,
+            album: self.album,
+            album_artist: self.album_artist,
+            track_number: self.track_number,
+            duration_ms: self.duration_ms,
+        }))
+    }
+}
+
+/// Shared query for [`eligible`] and
+/// [`History::release_hold_with`](crate::History::release_hold_with), selecting
+/// plays under `scope` that are not yet planned on `endpoint`.
 fn unplanned_listens(
     connection: &Connection,
+    _: &HistorySnapshotToken,
     endpoint: i64,
     listener: i64,
     from_ms: i64,
-    scope: ClockScope,
+    scope: ScrobbleClockScope,
 ) -> Result<Vec<UnplannedListen>, Error> {
-    let clock_clause = match scope {
-        ClockScope::Trusted => trusted_clock!("peo.observation_id"),
-        ClockScope::OrWall => "pe.clock_basis IN ('hub_age', 'server_wall', 'device_wall')",
-    };
     let mut statement = connection.prepare(&format!(
-        "SELECT peo.observation_id, pe.event_at_utc_ms, pe.clock_basis, pe.time_precision_ms,
+        "SELECT {ELIGIBLE_COLS}, peo.observation_id, pe.time_precision_ms,
                 {NAMES}, pe.track_duration_ms
          FROM play_event pe
          JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
-         JOIN history_observation o ON o.id = peo.observation_id AND o.kind IN {OURS}
+         JOIN history_observation o ON o.id = peo.observation_id
+         {ELIGIBLE_JOINS}
          JOIN recording r ON r.id = pe.recording_id
          LEFT JOIN track ta ON ta.id = pe.track_id
          {NAME_JOINS}
-         WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms >= ?3
-           AND pe.counts = 1 AND pe.excluded = 0 AND pe.evidence_class = 'observed'
-           AND {clock_clause}
+         WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms >= ?3 AND pe.is_ours = 1
            AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                            JOIN history_observation xo ON xo.id = x.observation_id
                            WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2)
@@ -958,61 +1018,13 @@ fn unplanned_listens(
                                   OR d.state NOT IN ('pending', 'withdrawn')))
          ORDER BY pe.event_at_utc_ms, peo.observation_id"
     ))?;
-    struct RowData {
-        observation: i64,
-        at_ms: i64,
-        clock_basis: String,
-        time_precision_ms: i64,
-        title: Option<String>,
-        artist: Option<String>,
-        album: Option<String>,
-        album_artist: Option<String>,
-        track_number: Option<i64>,
-        duration_ms: Option<i64>,
-    }
-    let rows = statement.query_map((listener, endpoint, from_ms), |row| {
-        Ok(RowData {
-            observation: row.get(0)?,
-            at_ms: row.get(1)?,
-            clock_basis: row.get(2)?,
-            time_precision_ms: row.get(3)?,
-            title: row.get(4)?,
-            artist: row.get(5)?,
-            album: row.get(6)?,
-            album_artist: row.get(7)?,
-            track_number: row.get(8)?,
-            duration_ms: row.get(9)?,
-        })
-    })?;
+    let rows = statement.query_map((listener, endpoint, from_ms), UnplannedRow::read)?;
     let mut found = Vec::new();
     let mut periods = None;
     for row in rows {
-        let row = row?;
-        // A play whose track shows no artist or no title cannot be sent.
-        let (Some(title), Some(artist)) = (row.title, row.artist) else {
-            continue;
-        };
-        if matches!(scope, ClockScope::Trusted) && row.clock_basis == "device_wall" {
-            let periods = match periods.as_ref() {
-                Some(periods) => periods,
-                None => periods.insert(crate::history_store::zone_periods(connection)?),
-            };
-            if !device_read_clock_ok(connection, row.observation, listener, periods)? {
-                continue;
-            }
+        if let Some(listen) = row?.into_listen(connection, &mut periods, scope)? {
+            found.push(listen);
         }
-        found.push(UnplannedListen {
-            observation: row.observation,
-            at_ms: row.at_ms,
-            clock_basis: row.clock_basis,
-            time_precision_ms: row.time_precision_ms,
-            artist,
-            title,
-            album: row.album,
-            album_artist: row.album_artist,
-            track_number: row.track_number,
-            duration_ms: row.duration_ms,
-        });
     }
     Ok(found)
 }
@@ -1093,9 +1105,9 @@ impl crate::History<'_> {
     pub fn plan_deliveries(&self, account: Id, from_ms: i64) -> Result<usize, Error> {
         let from_ms = from_ms.max(self.clock_now_ms() - SEND_WITHIN_MS);
         let found = self.read_snapshot(move |connection| {
-            HistorySnapshotToken::take(connection)?;
+            let whole = HistorySnapshotToken::take(connection)?;
             let (endpoint, listener) = endpoint_of(connection, account)?;
-            eligible(connection, endpoint, listener, from_ms)
+            eligible(connection, &whole, endpoint, listener, from_ms)
         })?;
         if found.is_empty() {
             return Ok(0);
@@ -1110,7 +1122,7 @@ impl crate::History<'_> {
                 write.mark_non_catalog();
                 let connection = write.connection();
                 // Never plan from plays a rebuild has half derived.
-                HistorySnapshotToken::take(connection)?;
+                let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, listener) = endpoint_of(connection, account)?;
                 // While a restore hold is active for this account, defer the
                 // `already_scrobbled` withdrawal check until `release_hold`
@@ -1121,7 +1133,7 @@ impl crate::History<'_> {
                 let is_held = held_of(connection, account)?.is_some();
                 // Read again inside the transaction: what was eligible a
                 // moment ago and is still.
-                let found = eligible(connection, endpoint, listener, from_ms)?;
+                let found = eligible(connection, &whole, endpoint, listener, from_ms)?;
                 let mut pending = 0;
                 for play in &found {
                     // A play another player already scrobbled to the account
@@ -1131,6 +1143,7 @@ impl crate::History<'_> {
                     let (state, detail) = if !is_held
                         && already_scrobbled(
                             connection,
+                            &whole,
                             endpoint,
                             seconds,
                             &play.artist,
@@ -1189,9 +1202,9 @@ impl crate::History<'_> {
         limit: usize,
     ) -> Result<Vec<Due>, Error> {
         let now = self.clock_now_ms();
-        let due = move |connection: &Connection| -> Result<Vec<(i64, bool)>, Error> {
-            // Never send or withdraw against plays a rebuild has half derived.
-            HistorySnapshotToken::take(connection)?;
+        let due = move |connection: &Connection,
+                        _: &HistorySnapshotToken|
+              -> Result<Vec<(i64, bool)>, Error> {
             let (endpoint, _) = endpoint_of(connection, account)?;
             if held_of(connection, account)?.is_some() {
                 return Ok(Vec::new());
@@ -1209,7 +1222,11 @@ impl crate::History<'_> {
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
         };
-        if self.read_snapshot(due)?.is_empty() {
+        if self.read_snapshot(move |connection| {
+            // Never send or withdraw against plays a rebuild has half derived.
+            let whole = HistorySnapshotToken::take(connection)?;
+            Ok(due(connection, &whole)?.is_empty())
+        })? {
             return Ok(Vec::new());
         }
         let hub = self.hub();
@@ -1222,22 +1239,24 @@ impl crate::History<'_> {
             move |write| {
                 write.mark_non_catalog();
                 let connection = write.connection();
+                let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, _) = endpoint_of(connection, account)?;
                 let mut seconds = std::collections::BTreeSet::new();
                 let mut taken = Vec::new();
-                for (delivery, again) in due(connection)? {
+                for (delivery, again) in due(connection, &whole)? {
                     if taken.len() == limit {
                         break;
                     }
                     if again
                         && let Some(why) =
-                            not_sent_again(connection, delivery, endpoint, from_ms, now)?
+                            not_sent_again(connection, &whole, delivery, endpoint, from_ms, now)?
                     {
                         keep_unknown(write, delivery, why)?;
                         continue;
                     }
-                    let (timestamp_s, refresh) =
-                        match check_pending(connection, delivery, endpoint, from_ms, now)? {
+                    let (timestamp_s, refresh) = match check_pending(
+                        connection, &whole, delivery, endpoint, from_ms, now,
+                    )? {
                             PendingCheck::Withdraw(why) => {
                                 connection
                                     .prepare_cached(
@@ -1448,7 +1467,7 @@ impl crate::History<'_> {
         let now = self.clock_now_ms();
         let found = move |connection: &Connection| -> Result<Vec<(i64, Rechecked)>, Error> {
             // Never recheck against plays a rebuild has half derived.
-            HistorySnapshotToken::take(connection)?;
+            let whole = HistorySnapshotToken::take(connection)?;
             let (endpoint, _) = endpoint_of(connection, account)?;
             let sends = match (held_of(connection, account)?, from_ms) {
                 (Some(_), _) => Sends::Held,
@@ -1456,7 +1475,7 @@ impl crate::History<'_> {
                 (None, Some(from_ms)) => Sends::From(from_ms),
             };
             let restored = restored_at(connection, account)?;
-            recheck(connection, endpoint, read, sends, restored, now)
+            recheck(connection, &whole, endpoint, read, sends, restored, now)
         };
         if self.read_snapshot(move |connection| Ok(found(connection)?.is_empty()))? {
             return Ok(0);
@@ -1571,59 +1590,81 @@ fn service_accounts(connection: &Connection) -> Result<Vec<Id>, Error> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn held_row(connection: &Connection, key: &str) -> Result<Option<Held>, Error> {
-    Ok(connection
-        .query_row(
-            "SELECT json_extract(value_json, '$.takenAtMs'),
-                    json_extract(value_json, '$.sinceMs')
-             FROM library_setting WHERE key = ?1",
-            [key],
-            |row| {
-                Ok(Held {
-                    taken_at_ms: row.get(0)?,
-                    since_ms: row.get(1)?,
-                })
-            },
-        )
-        .optional()?)
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoredWindowSetting {
+    taken_at_ms: i64,
+    reconciled_at_ms: i64,
+}
+
+fn settings_in<T: serde::de::DeserializeOwned>(
+    connection: &Connection,
+    exact: Option<&str>,
+    prefix: &str,
+    end: &str,
+) -> Result<Vec<(String, T)>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT key, value_json FROM library_setting
+         WHERE (?1 IS NOT NULL AND key = ?1) OR (key >= ?2 AND key < ?3)
+         ORDER BY key",
+    )?;
+    let rows = statement.query_map((exact, prefix, end), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (key, raw) = row?;
+        found.push((key, serde_json::from_str(&raw)?));
+    }
+    Ok(found)
+}
+
+fn setting<T: serde::de::DeserializeOwned>(
+    connection: &Connection,
+    key: &str,
+) -> Result<Option<T>, Error> {
+    let raw: Option<String> = connection
+        .prepare_cached("SELECT value_json FROM library_setting WHERE key = ?1")?
+        .query_row([key], |row| row.get(0))
+        .optional()?;
+    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
+fn upsert_setting<T: serde::Serialize>(
+    connection: &Connection,
+    key: &str,
+    value: &T,
+    rev: i64,
+) -> Result<(), Error> {
+    connection
+        .prepare_cached(
+            "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
+             ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
+        )?
+        .execute((key, serde_json::to_string(value)?, rev))?;
+    Ok(())
 }
 
 fn held_of(connection: &Connection, account: Id) -> Result<Option<Held>, Error> {
-    if let Some(held) = held_row(connection, &held_key(account))? {
+    if let Some(held) = setting(connection, &held_key(account))? {
         return Ok(Some(held));
     }
-    held_row(connection, HELD_SETTING)
+    setting(connection, HELD_SETTING)
 }
 
 fn any_held(connection: &Connection) -> Result<Option<Held>, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT json_extract(value_json, '$.takenAtMs'),
-                json_extract(value_json, '$.sinceMs')
-         FROM library_setting
-         WHERE key = ?1 OR (key >= ?2 AND key < ?3)
-         ORDER BY key",
-    )?;
-    let rows: Vec<Held> = statement
-        .query_map((HELD_SETTING, HELD_PREFIX, HELD_PREFIX_END), |row| {
-            Ok(Held {
-                taken_at_ms: row.get(0)?,
-                since_ms: row.get(1)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?;
-    let Some(first) = rows.first().copied() else {
+    let rows = settings_in::<Held>(connection, Some(HELD_SETTING), HELD_PREFIX, HELD_PREFIX_END)?;
+    let Some(taken_at_ms) = rows.iter().map(|(_, h)| h.taken_at_ms).min() else {
         return Ok(None);
     };
-    let taken_at_ms = rows
+    let since_ms = rows
         .iter()
-        .map(|held| held.taken_at_ms)
-        .min()
-        .unwrap_or(first.taken_at_ms);
-    let since_ms = if rows.iter().any(|held| held.since_ms.is_none()) {
-        None
-    } else {
-        rows.iter().filter_map(|held| held.since_ms).min()
-    };
+        .map(|(_, h)| h.since_ms)
+        .try_fold(None, |acc: Option<i64>, s| {
+            let s = s?;
+            Some(Some(acc.map_or(s, |a| a.min(s))))
+        })
+        .flatten();
     Ok(Some(Held {
         taken_at_ms,
         since_ms,
@@ -1639,25 +1680,22 @@ fn upsert_hold(
     since_ms: Option<i64>,
     rev: i64,
 ) -> Result<(), Error> {
-    let existing = held_row(connection, key)?;
-    let taken = existing.map_or(taken_at_ms, |held| held.taken_at_ms.min(taken_at_ms));
-    let since = match (existing.and_then(|held| held.since_ms), since_ms) {
+    let existing: Option<Held> = setting(connection, key)?;
+    let taken_at_ms = existing.map_or(taken_at_ms, |h| h.taken_at_ms.min(taken_at_ms));
+    let since_ms = match (existing.and_then(|h| h.since_ms), since_ms) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
         (None, None) => None,
     };
-    let value = match since {
-        Some(since_ms) => serde_json::json!({ "takenAtMs": taken, "sinceMs": since_ms }),
-        None => serde_json::json!({ "takenAtMs": taken }),
-    };
-    connection
-        .prepare_cached(
-            "INSERT INTO library_setting (key, value_json, rev)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
-        )?
-        .execute((key, value.to_string(), rev))?;
-    Ok(())
+    upsert_setting(
+        connection,
+        key,
+        &Held {
+            taken_at_ms,
+            since_ms,
+        },
+        rev,
+    )
 }
 
 /// Expands a legacy global [`HELD_SETTING`] row into per-account holds for
@@ -1665,7 +1703,7 @@ fn upsert_hold(
 /// `sinceMs`, then deletes the global key.
 fn expand_legacy_hold(write: &crate::library_store::Write<'_>) -> Result<(), Error> {
     let connection = write.connection();
-    let Some(legacy) = held_row(connection, HELD_SETTING)? else {
+    let Some(legacy) = setting::<Held>(connection, HELD_SETTING)? else {
         return Ok(());
     };
     let accounts = service_accounts(connection)?;
@@ -1714,36 +1752,40 @@ pub fn hold_sending(connection: &Connection, taken_at_ms: i64) -> Result<bool, E
         [],
         |row| row.get(0),
     )?;
-    let legacy_taken = held_row(connection, HELD_SETTING)?.map(|held| held.taken_at_ms);
+    let legacy_taken = setting::<Held>(connection, HELD_SETTING)?.map(|h| h.taken_at_ms);
     let base_taken = legacy_taken.map_or(taken_at_ms, |legacy| legacy.min(taken_at_ms));
     let mut earliest_taken = base_taken;
     for account in accounts {
         let key = held_key(account);
-        let existing_taken = held_row(connection, &key)?.map(|held| held.taken_at_ms);
+        let existing_taken = setting::<Held>(connection, &key)?.map(|h| h.taken_at_ms);
         let effective_taken =
             existing_taken.map_or(base_taken, |existing| existing.min(base_taken));
         earliest_taken = earliest_taken.min(effective_taken);
         // On a fresh backup copy, clear any prior `sinceMs` so the restored
         // server stamps its own start time when opened.
-        connection
-            .prepare_cached(
-                "INSERT INTO library_setting (key, value_json, rev)
-                 VALUES (?1, json_object('takenAtMs', ?2), ?3)
-                 ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
-            )?
-            .execute((&key, effective_taken, rev))?;
+        upsert_setting(
+            connection,
+            &key,
+            &Held {
+                taken_at_ms: effective_taken,
+                since_ms: None,
+            },
+            rev,
+        )?;
     }
     unmark_restored(connection, None, taken_at_ms, rev)?;
     // Also write the legacy global hold key so older binaries (or a revert)
     // still hold scrobbling on restore; newer binaries expand and remove it
     // on first open (`opened_restored` / `release_hold`).
-    connection
-        .prepare_cached(
-            "INSERT INTO library_setting (key, value_json, rev)
-             VALUES (?1, json_object('takenAtMs', ?2), ?3)
-             ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
-        )?
-        .execute((HELD_SETTING, earliest_taken, rev))?;
+    upsert_setting(
+        connection,
+        HELD_SETTING,
+        &Held {
+            taken_at_ms: earliest_taken,
+            since_ms: None,
+        },
+        rev,
+    )?;
     // Clear any post-restore window from an earlier restore so a restore of
     // this new backup reconciles cleanly after its own import finishes.
     connection.execute(
@@ -1754,12 +1796,14 @@ pub fn hold_sending(connection: &Connection, taken_at_ms: i64) -> Result<bool, E
 }
 
 /// Scrobbling held back after a restore, until an import has run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Held {
     /// When the backup restored was taken.
     pub taken_at_ms: i64,
     /// When this server first opened the library restored: since then,
     /// nothing is sent. `None` until it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<i64>,
 }
 
@@ -1776,13 +1820,14 @@ struct UnmatchedImport {
 /// `[min_s, max_s]` that do not already corroborate any listen play.
 fn unmatched_imports_in(
     connection: &Connection,
+    _: &HistorySnapshotToken,
     endpoint: i64,
     min_s: i64,
     max_s: i64,
 ) -> Result<Vec<UnmatchedImport>, Error> {
     let min_ms = min_s.saturating_mul(1000);
     let max_ms = max_s.saturating_mul(1000);
-    let mut statement = connection.prepare_cached(&format!(
+    let mut statement = connection.prepare_cached(
         "SELECT o.id, o.played_at_ms, o.record
          FROM history_observation o
          WHERE o.kind = 'import' AND o.endpoint_id = ?1
@@ -1792,14 +1837,10 @@ fn unmatched_imports_in(
              SELECT 1 FROM play_event_observation x
              JOIN play_event pe ON pe.id = x.play_event_id
              WHERE x.observation_id = o.id
-               AND (pe.excluded = 1
-                    OR EXISTS (SELECT 1 FROM play_event_observation y
-                               JOIN history_observation yo
-                                 ON yo.id = y.observation_id AND yo.kind IN {OURS}
-                               WHERE y.play_event_id = pe.id))
+               AND (pe.excluded = 1 OR pe.is_ours = 1)
            )
-         ORDER BY o.id"
-    ))?;
+         ORDER BY o.id",
+    )?;
     let rows = statement.query_map((endpoint, min_ms, max_ms), |row| {
         let at_ms: i64 = row.get(1)?;
         let record: ScrobbleRecord = record_of(row, 2)?;
@@ -1817,6 +1858,7 @@ fn unmatched_imports_in(
 /// listen still leads a counted, non-excluded, bound, dated play.
 fn current_play_snapshot(
     connection: &Connection,
+    _: &HistorySnapshotToken,
     delivery: i64,
 ) -> Result<Option<Snapshot>, Error> {
     let found = connection
@@ -2147,27 +2189,21 @@ fn record_restored_window(
     let connection = write.connection();
     let now = write.now_ms();
     let key = restored_key(account);
-    let existing: Option<(i64, i64)> = connection
-        .query_row(
-            "SELECT json_extract(value_json, '$.takenAtMs'),
-                    json_extract(value_json, '$.reconciledAtMs')
-             FROM library_setting WHERE key = ?1",
-            [&key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+    let existing: Option<RestoredWindowSetting> = setting(connection, &key)?;
+    let (taken_at_ms, reconciled_at_ms) = existing.map_or((taken_at_ms, now), |prev| {
+        (
+            prev.taken_at_ms.min(taken_at_ms),
+            prev.reconciled_at_ms.max(now),
         )
-        .optional()?;
-    let (taken, reconciled) = existing.map_or((taken_at_ms, now), |(prev_taken, prev_rec)| {
-        (prev_taken.min(taken_at_ms), prev_rec.max(now))
     });
-    let value = serde_json::json!({
-        "takenAtMs": taken,
-        "reconciledAtMs": reconciled,
-    });
-    connection.execute(
-        "INSERT INTO library_setting (key, value_json, rev)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
-        (&key, value.to_string(), write.rev()),
+    upsert_setting(
+        connection,
+        &key,
+        &RestoredWindowSetting {
+            taken_at_ms,
+            reconciled_at_ms,
+        },
+        write.rev(),
     )?;
     prune_expired_restored_windows(connection, now)?;
     Ok(())
@@ -2176,14 +2212,10 @@ fn record_restored_window(
 /// When the account's last backup restore was reconciled, while its window
 /// is kept.
 fn restored_at(connection: &Connection, account: Id) -> Result<Option<i64>, Error> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT json_extract(value_json, '$.reconciledAtMs')
-             FROM library_setting WHERE key = ?1",
-        )?
-        .query_row([restored_key(account)], |row| row.get(0))
-        .optional()?
-        .flatten())
+    Ok(
+        setting::<RestoredWindowSetting>(connection, &restored_key(account))?
+            .map(|w| w.reconciled_at_ms),
+    )
 }
 
 /// Takes back every mark to send an `unknown` delivery again, to the account
@@ -2208,12 +2240,17 @@ fn unmark_restored(
 
 fn prune_expired_restored_windows(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     let cutoff = now_ms.saturating_sub(SEND_WITHIN_MS);
-    connection.execute(
-        "DELETE FROM library_setting
-         WHERE key >= ?1 AND key < ?2
-           AND json_extract(value_json, '$.reconciledAtMs') < ?3",
-        (RESTORED_PREFIX, RESTORED_PREFIX_END, cutoff),
-    )?;
+    let mut del = connection.prepare_cached("DELETE FROM library_setting WHERE key = ?1")?;
+    for (key, parsed) in settings_in::<RestoredWindowSetting>(
+        connection,
+        None,
+        RESTORED_PREFIX,
+        RESTORED_PREFIX_END,
+    )? {
+        if parsed.reconciled_at_ms < cutoff {
+            del.execute([&key])?;
+        }
+    }
     Ok(())
 }
 
@@ -2241,26 +2278,20 @@ pub(crate) fn reconcile_late_listens(
         return Ok(());
     }
     let connection = write.connection();
-    let windows: Vec<(String, i64, i64)> = connection
-        .prepare_cached(
-            "SELECT key,
-                    json_extract(value_json, '$.takenAtMs'),
-                    json_extract(value_json, '$.reconciledAtMs')
-             FROM library_setting
-             WHERE key >= ?1 AND key < ?2
-             ORDER BY key",
-        )?
-        .query_map((RESTORED_PREFIX, RESTORED_PREFIX_END), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<Result<_, _>>()?;
+    let windows = settings_in::<RestoredWindowSetting>(
+        connection,
+        None,
+        RESTORED_PREFIX,
+        RESTORED_PREFIX_END,
+    )?;
     if windows.is_empty() {
         return Ok(());
     }
     let now = write.now_ms();
     let cutoff = now.saturating_sub(SEND_WITHIN_MS);
     let mut had_expired = false;
-    for (key, taken_at_ms, reconciled_at_ms) in windows {
+    for (key, window) in windows {
+        let (taken_at_ms, reconciled_at_ms) = (window.taken_at_ms, window.reconciled_at_ms);
         if reconciled_at_ms < cutoff {
             had_expired = true;
             continue;
@@ -2280,29 +2311,27 @@ pub(crate) fn reconcile_late_listens(
             continue;
         };
         // Never reconcile against plays a rebuild has half derived.
-        HistorySnapshotToken::take(connection)?;
+        let whole = HistorySnapshotToken::take(connection)?;
         let min_at_ms = taken_at_ms.saturating_sub(SEND_WITHIN_MS);
         let mut seen_primary = BTreeSet::new();
         let mut candidates: Vec<ReconcileCandidate> = Vec::new();
+        let mut periods = None;
         for &observation in observations {
-            let listen = connection
+            let row = connection
                 .prepare_cached(&format!(
-                    "SELECT primary_peo.observation_id, pe.event_at_utc_ms, pe.clock_basis,
-                            pe.time_precision_ms, {NAMES}, pe.track_duration_ms
+                    "SELECT {ELIGIBLE_COLS}, primary_peo.observation_id, pe.time_precision_ms,
+                            {NAMES}, pe.track_duration_ms
                      FROM play_event_observation mine
                      JOIN play_event pe ON pe.id = mine.play_event_id
                      JOIN play_event_observation primary_peo
                        ON primary_peo.play_event_id = pe.id AND primary_peo.role = 'primary'
-                     JOIN history_observation o
-                       ON o.id = primary_peo.observation_id AND o.kind IN {OURS}
+                     JOIN history_observation o ON o.id = primary_peo.observation_id
+                     {ELIGIBLE_JOINS}
                      JOIN recording r ON r.id = pe.recording_id
                      LEFT JOIN track ta ON ta.id = pe.track_id
                      {NAME_JOINS}
-                     WHERE mine.observation_id = ?1
-                       AND pe.listener_id = ?2
+                     WHERE mine.observation_id = ?1 AND pe.listener_id = ?2 AND pe.is_ours = 1
                        AND pe.event_at_utc_ms BETWEEN ?4 AND ?5
-                       AND pe.counts = 1 AND pe.excluded = 0 AND pe.evidence_class = 'observed'
-                       AND pe.clock_basis IN ('hub_age', 'server_wall', 'device_wall')
                        AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                                        JOIN history_observation xo ON xo.id = x.observation_id
                                        WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?3)
@@ -2313,54 +2342,21 @@ pub(crate) fn reconcile_late_listens(
                 ))?
                 .query_row(
                     (observation, listener, endpoint, min_at_ms, reconciled_at_ms),
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, i64>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                            row.get::<_, Option<String>>(5)?,
-                            row.get::<_, Option<String>>(6)?,
-                            row.get::<_, Option<String>>(7)?,
-                            row.get::<_, Option<i64>>(8)?,
-                            row.get::<_, Option<i64>>(9)?,
-                        ))
-                    },
+                    UnplannedRow::read,
                 )
                 .optional()?;
-            let Some((
-                primary_obs,
-                at_ms,
-                clock_basis,
-                time_precision_ms,
-                Some(title),
-                Some(artist),
-                album,
-                album_artist,
-                track_number,
-                duration_ms,
-            )) = listen
+            let Some(row) = row else {
+                continue;
+            };
+            let Some(listen) =
+                row.into_listen(connection, &mut periods, ScrobbleClockScope::OrWall)?
             else {
                 continue;
             };
-            if !seen_primary.insert(primary_obs) {
+            if !seen_primary.insert(listen.observation) {
                 continue;
             }
-            candidates.push(ReconcileCandidate::Unplanned {
-                listen: UnplannedListen {
-                    observation: primary_obs,
-                    at_ms,
-                    clock_basis,
-                    time_precision_ms,
-                    artist,
-                    title,
-                    album,
-                    album_artist,
-                    track_number,
-                    duration_ms,
-                },
-            });
+            candidates.push(ReconcileCandidate::Unplanned { listen });
         }
         if candidates.is_empty() {
             continue;
@@ -2382,7 +2378,7 @@ pub(crate) fn reconcile_late_listens(
         let Some((min_s, max_s)) = bounds else {
             continue;
         };
-        let imports = unmatched_imports_in(connection, endpoint, min_s, max_s)?;
+        let imports = unmatched_imports_in(connection, &whole, endpoint, min_s, max_s)?;
         if imports.is_empty() {
             continue;
         }
@@ -2421,14 +2417,12 @@ pub(crate) fn reconcile_late_listens(
                 continue;
             }
             let plays: i64 = connection
-                .prepare_cached(&format!(
+                .prepare_cached(
                     "SELECT count(*) FROM play_event pe
-                     JOIN play_event_observation peo
-                       ON peo.play_event_id = pe.id AND peo.role = 'primary'
-                     JOIN history_observation o ON o.id = peo.observation_id AND o.kind IN {OURS}
-                     WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms BETWEEN ?2 AND ?3
-                       AND pe.counts = 1 AND pe.excluded = 0"
-                ))?
+                     WHERE pe.listener_id = ?1 AND pe.is_ours = 1
+                       AND pe.event_at_utc_ms BETWEEN ?2 AND ?3
+                       AND pe.counts = 1 AND pe.excluded = 0",
+                )?
                 .query_row((listener, play_s * 1000, play_s * 1000 + 999), |row| {
                     row.get(0)
                 })?;
@@ -2480,17 +2474,12 @@ impl crate::History<'_> {
     /// reporting a restore on every subsequent start.
     pub fn opened_restored(&self, active_account: Option<Id>) -> Result<Option<Held>, Error> {
         let needs_write = self.read(|connection| {
-            let has_legacy_to_expand = held_row(connection, HELD_SETTING)?.is_some()
+            let has_legacy_to_expand = setting::<Held>(connection, HELD_SETTING)?.is_some()
                 && !service_accounts(connection)?.is_empty();
-            let has_unstamped: bool = connection.query_row(
-                "SELECT EXISTS (
-                   SELECT 1 FROM library_setting
-                   WHERE (key = ?1 OR (key >= ?2 AND key < ?3))
-                     AND json_extract(value_json, '$.sinceMs') IS NULL
-                 )",
-                (HELD_SETTING, HELD_PREFIX, HELD_PREFIX_END),
-                |row| row.get(0),
-            )?;
+            let has_unstamped =
+                settings_in::<Held>(connection, Some(HELD_SETTING), HELD_PREFIX, HELD_PREFIX_END)?
+                    .into_iter()
+                    .any(|(_, held)| held.since_ms.is_none());
             Ok(has_legacy_to_expand || has_unstamped)
         })?;
         if needs_write {
@@ -2502,19 +2491,23 @@ impl crate::History<'_> {
                 },
                 |write| {
                     expand_legacy_hold(write)?;
-                    write.connection().execute(
-                        "UPDATE library_setting
-                         SET value_json = json_set(value_json, '$.sinceMs', ?4), rev = ?5
-                         WHERE (key = ?1 OR (key >= ?2 AND key < ?3))
-                           AND json_extract(value_json, '$.sinceMs') IS NULL",
-                        (
-                            HELD_SETTING,
-                            HELD_PREFIX,
-                            HELD_PREFIX_END,
-                            write.now_ms(),
-                            write.rev(),
-                        ),
+                    let connection = write.connection();
+                    let mut update = connection.prepare_cached(
+                        "UPDATE library_setting SET value_json = ?2, rev = ?3 WHERE key = ?1",
                     )?;
+                    let now = write.now_ms();
+                    let rev = write.rev();
+                    for (key, mut held) in settings_in::<Held>(
+                        connection,
+                        Some(HELD_SETTING),
+                        HELD_PREFIX,
+                        HELD_PREFIX_END,
+                    )? {
+                        if held.since_ms.is_none() {
+                            held.since_ms = Some(now);
+                            update.execute((key, serde_json::to_string(&held)?, rev))?;
+                        }
+                    }
                     Ok(String::new())
                 },
             )?;
@@ -2570,7 +2563,7 @@ impl crate::History<'_> {
             move |write| {
                 // Never reconcile against plays a rebuild has half derived:
                 // the hold stays until it can.
-                HistorySnapshotToken::take(write.connection())?;
+                let whole = HistorySnapshotToken::take(write.connection())?;
                 expand_legacy_hold(write)?;
                 let connection = write.connection();
                 let Some(held) = held_of(connection, account)? else {
@@ -2611,7 +2604,7 @@ impl crate::History<'_> {
                 let mut candidates = Vec::with_capacity(waiting.len());
                 for (delivery, attempts, queued_s, queued_artist, queued_title) in waiting {
                     let refresh = if attempts == 0 {
-                        current_play_snapshot(connection, delivery)?.filter(|current| {
+                        current_play_snapshot(connection, &whole, delivery)?.filter(|current| {
                             current.timestamp_s != queued_s
                                 || !same_track(
                                     &current.artist,
@@ -2634,10 +2627,11 @@ impl crate::History<'_> {
 
                 let unplanned = unplanned_listens(
                     connection,
+                    &whole,
                     endpoint,
                     listener,
                     held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
-                    ClockScope::OrWall,
+                    ScrobbleClockScope::OrWall,
                 )?;
                 for listen in unplanned {
                     candidates.push(ReconcileCandidate::Unplanned { listen });
@@ -2673,7 +2667,7 @@ impl crate::History<'_> {
 
                 let mut touched = Vec::new();
                 if let Some((min_s, max_s)) = bounds {
-                    let imports = unmatched_imports_in(connection, endpoint, min_s, max_s)?;
+                    let imports = unmatched_imports_in(connection, &whole, endpoint, min_s, max_s)?;
                     let mut by_second: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
                     for (idx, imp) in imports.iter().enumerate() {
                         by_second.entry(imp.seconds).or_default().push(idx);

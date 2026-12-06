@@ -665,7 +665,10 @@ fn counter_deltas_idle_narrowing_partial_reads_and_unmanaged_filtering() {
         },
     ]);
     assert_eq!(partial, DeviceCounterIngested::default());
-    assert_eq!(at.count("SELECT count(*) FROM device_counter_read"), 0);
+    assert_eq!(
+        at.count("SELECT count(*) FROM device_read WHERE kind = 'counter'"),
+        0
+    );
     assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 2);
 
     // At T0 + 2h, both tracks increment.
@@ -1543,15 +1546,16 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
         connection.execute(
             "INSERT INTO history_observation
                (endpoint_id, external_key, kind, source_item_id, listener_id,
-                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_object_id,
-                record_version, record, rev)
-             VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?5, 'none', ?6, 1, ?7, ?8)",
+                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
+                device_object_id, record_version, record, rev)
+             VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?5, 'none', ?6, ?7, 1, ?8, ?9)",
             params![
                 endpoint_id,
                 b"bad-source-key".as_slice(),
                 wrong_source_item, // wrong source_item_id for obj1!
                 listener_id,
                 T0 + 2 * HOUR,
+                read_id,
                 obj1,
                 serde_json::json!({
                     "readId": read_id,
@@ -1808,4 +1812,684 @@ fn counter_ingest_records_plays_read_on_open_sync_run_and_rejects_closed_run() {
         })
         .unwrap();
     assert_eq!(after_rollback, 3);
+}
+
+#[test]
+fn previous_snapshot_scopes_by_device_object_across_epochs() {
+    let at = rig();
+    let key = ObjectKey::Persistent(0x7777_0001).to_storage();
+    let obj1 = at.sync_add_item(1, true, at.first(), 0x7777_0001, [0xa1; 32], None);
+    at.clock.set(T0 + HOUR);
+    let first = at.ingest(&[CounterEntry {
+        object_key: key.clone(),
+        play_count: 5,
+        rating: TEST_HEART_RATING,
+    }]);
+    assert_eq!(first.plays, 5);
+    assert_eq!(first.loves, 1);
+
+    // End the first device_object and insert a fresh device_object in a new
+    // epoch reusing the exact same object_key without seeding a snapshot.
+    at.clock.set(T0 + 2 * HOUR);
+    at.library
+        .write(request(), move |write| {
+            let db = write.connection();
+            let (epoch1, epoch_num): (i64, i64) = db.query_row(
+                "SELECT o.epoch_id, e.number FROM device_object o
+                 JOIN device_epoch e ON e.id = o.epoch_id WHERE o.id = ?1",
+                [obj1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            db.execute(
+                "UPDATE device_object SET ended_at_ms = ?2, end_reason = 'removed', rev = ?3
+                 WHERE id = ?1",
+                (obj1, T0 + 2 * HOUR, write.rev()),
+            )?;
+            db.execute(
+                "UPDATE device_epoch SET ended_at_ms = ?2, rev = ?3 WHERE id = ?1",
+                (epoch1, T0 + 2 * HOUR, write.rev()),
+            )?;
+            db.execute(
+                "INSERT INTO device_epoch (device_id, number, root_uuid, started_at_ms, rev)
+                 VALUES ((SELECT device_id FROM device_object WHERE id = ?1),
+                         ?2, randomblob(16), ?3, ?4)",
+                (obj1, epoch_num + 1, T0 + 2 * HOUR, write.rev()),
+            )?;
+            let new_epoch = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO device_object
+                   (device_id, epoch_id, track_id, source_item_id, source_revision_id,
+                    object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                    written_at_ms, rev)
+                 SELECT device_id, ?2, track_id, source_item_id, source_revision_id,
+                        object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                        ?3, ?4
+                 FROM device_object WHERE id = ?1",
+                (obj1, new_epoch, T0 + 2 * HOUR, write.rev()),
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+
+    // Reading play_count = 3 on the new (device_object_id, epoch_id) must NOT
+    // see the old object's play_count = 5 snapshot as a reset: all 3 plays
+    // are ingested cleanly and latest_device_counter returns the live object.
+    at.clock.set(T0 + 3 * HOUR);
+    let second = at.ingest(&[CounterEntry {
+        object_key: key.clone(),
+        play_count: 3,
+        rating: 0,
+    }]);
+    assert_eq!(second.plays, 3);
+    assert_eq!(
+        at.library
+            .history()
+            .latest_device_counter(at.target, &key)
+            .unwrap(),
+        Some(LatestCounter {
+            play_count: 3,
+            rating: 0,
+        })
+    );
+    assert_eq!(at.count("SELECT count(*) FROM play_event WHERE counts"), 8);
+}
+
+#[test]
+fn undated_counter_set_recording_windows_on_rebind() {
+    let at = rig();
+    let key = ObjectKey::Persistent(0x8888_0001).to_storage();
+    at.sync_add_item(1, true, at.first(), 0x8888_0001, [0xb1; 32], None);
+    at.clock.set(T0 + HOUR);
+    let done = at.ingest(&[CounterEntry {
+        object_key: key,
+        play_count: 2,
+        rating: 0,
+    }]);
+    assert_eq!(done.plays, 2);
+
+    let (endpoint_pid, first_rec, second_rec, second_track): (Id, i64, Id, Id) = at
+        .library
+        .read(|db| {
+            let ep: [u8; 16] = db.query_row(
+                "SELECT e.public_id FROM history_endpoint e
+                 JOIN device t ON t.endpoint_id = e.id WHERE t.public_id = ?1",
+                [at.target.as_bytes()],
+                |r| r.get(0),
+            )?;
+            let first_rec: i64 = db.query_row(
+                "SELECT recording_id FROM placement WHERE track_id = ?1",
+                [at.appearance],
+                |r| r.get(0),
+            )?;
+            let (rec2, ta2): ([u8; 16], [u8; 16]) = db.query_row(
+                "SELECT r.public_id, ta.public_id FROM track ta
+                 JOIN recording r ON r.id = ta.recording_id WHERE ta.id = ?1",
+                [at.second_appearance],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((
+                Id::from_bytes(ep),
+                first_rec,
+                Id::from_bytes(rec2),
+                Id::from_bytes(ta2),
+            ))
+        })
+        .unwrap();
+
+    // A partially overlapping window (starts after `not_before_ms = written_at_ms = T0`)
+    // must NOT affect the counter plays (`[not_before_ms, not_after_ms] = [T0, T0 + HOUR]`).
+    at.library
+        .history()
+        .set_observation_recording(
+            request(),
+            CorrectionTargets::Window {
+                endpoint: endpoint_pid,
+                from_ms: Some(T0 + 1),
+                to_ms: Some(T0 + HOUR + 1),
+                source_item: None,
+            },
+            Some(second_rec),
+            Some(second_track),
+            Some("partial".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) FROM play_event WHERE recording_id = {first_rec}"
+        )),
+        2
+    );
+
+    // A bounded window covering `[not_before_ms, not_after_ms]` applies and
+    // stays applied across incremental `rebind` and full `rebuild_history`.
+    let (_, corr_id) = at
+        .library
+        .history()
+        .set_observation_recording(
+            request(),
+            CorrectionTargets::Window {
+                endpoint: endpoint_pid,
+                from_ms: Some(T0),
+                to_ms: Some(T0 + HOUR + 1),
+                source_item: None,
+            },
+            Some(second_rec),
+            Some(second_track),
+            Some("contained".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) FROM play_event WHERE recording_id = {first_rec}"
+        )),
+        0
+    );
+    at.library
+        .write(request(), move |write| {
+            ritornel_history::test_helpers::rebind(write)?;
+            Ok(String::new())
+        })
+        .unwrap();
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) FROM play_event WHERE recording_id = {first_rec}"
+        )),
+        0
+    );
+    let diff = at
+        .library
+        .history()
+        .rebuild_history(request(), true, |r| {
+            format!("{}:{}:{}", r.before, r.after, r.changed)
+        })
+        .unwrap();
+    assert_eq!(diff, "2:2:0");
+
+    // Revoking the contained-window correction restores the source item's placement.
+    at.library
+        .history()
+        .revoke_correction(request(), corr_id, Some("undo".to_owned()))
+        .unwrap();
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) FROM play_event WHERE recording_id = {first_rec}"
+        )),
+        2
+    );
+}
+
+#[test]
+fn retag_preserves_counter_and_rating_baseline() {
+    let at = rig();
+    let key = ObjectKey::Persistent(0x8888_0001).to_storage();
+    let obj1 = at.sync_add(1, true, 0x8888_0001, [0xaa; 32]);
+
+    at.clock.set(T0 + HOUR);
+    let first = at.ingest(&[CounterEntry {
+        object_key: key.clone(),
+        play_count: 2,
+        rating: TEST_HEART_RATING,
+    }]);
+    assert_eq!((first.plays, first.loves), (2, 1));
+
+    // A metadata-only retag replaces `obj1` with a new `device_object` carrying
+    // no `'written'` snapshot of its own. The next read must carry `(2, 8)`
+    // across the retag without double-counting plays or loves.
+    at.clock.set(T0 + 2 * HOUR);
+    let obj2 = at.sync_retag(2, obj1, 0x8888_0001, [0xbb; 32]);
+    assert_ne!(obj1, obj2);
+    assert_eq!(
+        at.library
+            .history()
+            .latest_device_counter(at.target, &key)
+            .unwrap(),
+        Some(LatestCounter {
+            play_count: 2,
+            rating: TEST_HEART_RATING,
+        })
+    );
+
+    at.clock.set(T0 + 3 * HOUR);
+    let same = at.ingest(&[CounterEntry {
+        object_key: key.clone(),
+        play_count: 2,
+        rating: TEST_HEART_RATING,
+    }]);
+    assert_eq!((same.plays, same.loves), (0, 0));
+
+    at.clock.set(T0 + 4 * HOUR);
+    let plus_one = at.ingest(&[CounterEntry {
+        object_key: key.clone(),
+        play_count: 3,
+        rating: TEST_HEART_RATING,
+    }]);
+    assert_eq!((plus_one.plays, plus_one.loves), (1, 0));
+
+    at.clock.set(T0 + 5 * HOUR);
+    let unhearted = at.ingest(&[CounterEntry {
+        object_key: key,
+        play_count: 3,
+        rating: 0,
+    }]);
+    assert_eq!((unhearted.plays, unhearted.loves), (0, 1));
+    assert_eq!(
+        at.count("SELECT count(*) FROM listener_rating WHERE kind = 'love' AND cleared = 1"),
+        1
+    );
+}
+
+#[test]
+fn migrated_v01_bounded_set_recording_on_counter_play_needs_rebuild_and_rederives() {
+    let scratch = Scratch::new();
+    let path = crate::testing::imported(scratch.path(), |db| {
+        crate::testing::library_at_schema_twelve(db);
+        crate::testing::in_place(db, 13);
+        db.execute_batch(include_str!(
+            "../../../ritornel-migrate/tests/fixtures/library/0013.sql"
+        ))
+        .unwrap();
+        crate::testing::in_place(db, 16);
+        db.execute_batch(
+            "INSERT INTO library_revision
+               (rev, command_id, method, client_session_pid, client_kind, committed_at_ms)
+             VALUES
+               (9, X'f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9', 'history.correct',
+                X'5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 'person', 1794780007000);
+             UPDATE library_meta SET rev = 9 WHERE id = 1;
+             INSERT INTO history_observation
+               (id, endpoint_id, source_key, kind, source_item_id, listener_id,
+                captured_at_utc_ms, received_at_utc_ms, zone_basis, payload_json, rev)
+             VALUES
+               (921, 90, X'c4c4c4c4', 'correction', NULL, 1,
+                1794780007000, 1794780007000, 'none', '{}', 9);
+             INSERT INTO observation_correction
+               (observation_id, verb, set_listener_id, target_endpoint_id,
+                target_from_utc_ms, target_to_utc_ms, clock_offset_ms, note,
+                actor_session_pid, rev)
+             VALUES
+               (921, 'set_recording', NULL, 90, 1794780002000, 1794780006001,
+                NULL, 'bounded counter window', X'5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 9);
+             INSERT INTO correction_recording
+               (correction_id, recording_id, appearance_id, source_item_id, rev)
+             VALUES (921, 18, NULL, NULL, 9);
+             INSERT INTO play_event
+               (id, public_id, listener_id, recording_id, appearance_id, source_item_id,
+                event_at_utc_ms, time_anchor, clock_basis, zone_basis, calendar_basis,
+                not_before_ms, not_after_ms, evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, rev)
+             VALUES
+               (1, X'0102030405060708090a0b0c0d0e0f10', 1, 10, 13, 1,
+                NULL, 'none', 'none', 'none', 'none',
+                1794780002000, 1794780006000, 'observed', 'listened', 1,
+                'device_position', 1, 5, 0, 8);
+             INSERT INTO play_event_observation (id, play_event_id, observation_id, role, rev)
+             VALUES (1, 1, 920, 'primary', 8);",
+        )
+        .unwrap();
+    });
+    let library = LibraryStore::open(
+        &path,
+        Id::from_bytes([0x01; 16]),
+        Arc::new(FixedClock::at(1_794_780_010_000)),
+        Arc::new(CountingEntropy::default()),
+    )
+    .unwrap();
+    assert!(library.history().history_needs_rebuild().unwrap());
+    library
+        .history()
+        .rebuild_history(request(), false, |r| {
+            format!("{}:{}:{}", r.before, r.after, r.changed)
+        })
+        .unwrap();
+    assert!(!library.history().history_needs_rebuild().unwrap());
+    let rec_id: i64 = library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT pe.recording_id FROM play_event pe
+                 JOIN play_event_observation peo ON peo.play_event_id = pe.id
+                 WHERE peo.observation_id = 920",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let second_rec: i64 = library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT id FROM recording WHERE display_title = 'Salt Lantern'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(rec_id, second_rec);
+}
+
+#[test]
+fn removed_object_does_not_widen_not_before_ms_for_readded_object() {
+    let at = rig();
+    at.set_read_plays(false);
+    let key = ObjectKey::Persistent(0x9999_0001).to_storage();
+    let obj1 = at.sync_add(1, true, 0x9999_0001, [0xa1; 32]);
+
+    // Remove the object at T0 + HOUR, then re-add the same object key at
+    // T0 + 2 * HOUR with read_plays still off (no snapshot seeded on either).
+    at.clock.set(T0 + HOUR);
+    at.library
+        .write(request(), move |write| {
+            write.connection().execute(
+                "UPDATE device_object SET ended_at_ms = ?2, end_reason = 'removed', rev = ?3
+                 WHERE id = ?1",
+                params![obj1, T0 + HOUR, write.rev()],
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+    at.clock.set(T0 + 2 * HOUR);
+    at.sync_add(2, false, 0x9999_0001, [0xa2; 32]);
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 3 * HOUR);
+    let done = at.ingest(&[CounterEntry {
+        object_key: key,
+        play_count: 1,
+        rating: 0,
+    }]);
+    assert_eq!(done.plays, 1);
+
+    let (not_before_ms, not_after_ms): (i64, i64) = at
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT not_before_ms, not_after_ms FROM play_event",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        (not_before_ms, not_after_ms),
+        (T0 + 2 * HOUR, T0 + 3 * HOUR)
+    );
+}
+
+#[test]
+fn missing_object_does_not_leak_snapshot_or_window_to_readded_object() {
+    let at = rig();
+    let key = ObjectKey::Persistent(0x9999_0002).to_storage();
+    let obj1 = at.sync_add(1, true, 0x9999_0002, [0xa3; 32]);
+
+    at.clock.set(T0 + HOUR);
+    let first = at.ingest(&[CounterEntry {
+        object_key: key.clone(),
+        play_count: 5,
+        rating: TEST_HEART_RATING,
+    }]);
+    assert_eq!((first.plays, first.loves), (5, 1));
+
+    // Close the first object as absent ('missing') at T0 + 2h, then re-add the
+    // same object key independently at T0 + 3h without seeding a snapshot.
+    at.clock.set(T0 + 2 * HOUR);
+    at.library
+        .write(request(), move |write| {
+            let db = write.connection();
+            db.execute(
+                "UPDATE device_object SET ended_at_ms = ?2, end_reason = 'missing', rev = ?3
+                 WHERE id = ?1",
+                params![obj1, T0 + 2 * HOUR, write.rev()],
+            )?;
+            db.execute(
+                "INSERT INTO device_object
+                   (device_id, epoch_id, track_id, source_item_id, source_revision_id,
+                    object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                    written_at_ms, rev)
+                 SELECT device_id, epoch_id, track_id, source_item_id, source_revision_id,
+                        object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                        ?2, ?3
+                 FROM device_object WHERE id = ?1",
+                params![obj1, T0 + 3 * HOUR, write.rev()],
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+
+    // Reading (2, 0) on the independent re-added object must NOT see the prior
+    // 'missing' object's play_count=5 snapshot as a reset or inherit T0: it
+    // emits 2 new plays bounded to [T0 + 3h, T0 + 4h].
+    at.clock.set(T0 + 4 * HOUR);
+    let second = at.ingest(&[CounterEntry {
+        object_key: key,
+        play_count: 2,
+        rating: 0,
+    }]);
+    assert_eq!((second.plays, second.loves), (2, 0));
+    let bounds: Vec<(i64, i64)> = at
+        .library
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT not_before_ms, not_after_ms FROM play_event
+                 WHERE not_before_ms >= ?1 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([T0 + 3 * HOUR], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(bounds, vec![(T0 + 3 * HOUR, T0 + 4 * HOUR); 2]);
+}
+
+#[test]
+fn retagged_away_key_readded_independently_starts_fresh_window() {
+    let at = rig();
+    at.set_read_plays(false);
+    let key_k = ObjectKey::Persistent(0x9999_0003).to_storage();
+    let obj_k1 = at.sync_add(1, true, 0x9999_0003, [0xb1; 32]);
+
+    // Replace K@T0 with L at T0 + HOUR, then independently add K again at
+    // T0 + 2 * HOUR (`replaces_object_id = NULL`). Reading K at T0 + 3 * HOUR
+    // must bound K@T2 to [T0 + 2h, T0 + 3h], NOT [T0, T0 + 3h].
+    at.clock.set(T0 + HOUR);
+    at.sync_replace(
+        2,
+        obj_k1,
+        (at.item, at.revision),
+        0x9999_0004,
+        [0xb2; 32],
+        None,
+    );
+    at.clock.set(T0 + 2 * HOUR);
+    at.sync_add(3, false, 0x9999_0003, [0xb3; 32]);
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 3 * HOUR);
+    let done = at.ingest(&[CounterEntry {
+        object_key: key_k,
+        play_count: 1,
+        rating: 0,
+    }]);
+    assert_eq!(done.plays, 1);
+
+    let (not_before_ms, not_after_ms): (i64, i64) = at
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT not_before_ms, not_after_ms FROM play_event",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        (not_before_ms, not_after_ms),
+        (T0 + 2 * HOUR, T0 + 3 * HOUR)
+    );
+}
+
+#[test]
+fn migrated_v01_pruned_retag_preserves_counter_and_rating_baseline() {
+    let scratch = Scratch::new();
+    let path = crate::testing::imported(scratch.path(), |db| {
+        crate::testing::library_at_schema_twelve(db);
+        crate::testing::in_place(db, 13);
+        db.execute_batch(include_str!(
+            "../../../ritornel-migrate/tests/fixtures/library/0013.sql"
+        ))
+        .unwrap();
+        crate::testing::in_place(db, 16);
+        db.execute_batch(
+            "UPDATE sync_object
+             SET ended_at_ms = written_at_ms, end_reason = 'replaced'
+             WHERE id = 1;
+             INSERT INTO sync_object
+               (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                written_at_ms, rev)
+             SELECT 2, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                    object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                    ended_at_ms, rev
+             FROM sync_object WHERE id = 1;",
+        )
+        .unwrap();
+    });
+    let library = LibraryStore::open(
+        &path,
+        Id::from_bytes([0x01; 16]),
+        Arc::new(FixedClock::at(1_794_780_020_000)),
+        Arc::new(CountingEntropy::default()),
+    )
+    .unwrap();
+    let (target_pid, object_key, replaces): (Id, String, Option<i64>) = library
+        .read(|conn| {
+            let pid = conn.query_row("SELECT public_id FROM device WHERE id = 1", [], |r| {
+                Ok(Id::from_bytes(r.get(0)?))
+            })?;
+            let (key, replaces) = conn.query_row(
+                "SELECT object_key, replaces_object_id FROM device_object WHERE id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((pid, key, replaces))
+        })
+        .unwrap();
+    assert_eq!(replaces, Some(1));
+
+    let done = library
+        .history()
+        .ingest_device_counters(&DeviceCounterRead {
+            target: target_pid,
+            host: Id::from_bytes([0x01; 16]),
+            heart_rating: NonZeroU16::new(TEST_HEART_RATING),
+            entries: &[CounterEntry {
+                object_key,
+                play_count: 1,
+                rating: 0,
+            }],
+            run: None,
+        })
+        .unwrap();
+    assert_eq!((done.plays, done.loves), (0, 0));
+}
+
+#[test]
+fn migrated_v01_dual_same_ms_retag_preserves_pruned_counter_delta() {
+    let scratch = Scratch::new();
+    let path = crate::testing::imported(scratch.path(), |db| {
+        crate::testing::library_at_schema_twelve(db);
+        crate::testing::in_place(db, 13);
+        db.execute_batch(include_str!(
+            "../../../ritornel-migrate/tests/fixtures/library/0013.sql"
+        ))
+        .unwrap();
+        crate::testing::in_place(db, 16);
+        db.execute_batch(
+            "INSERT INTO device_counter_read (id, endpoint_id, read_at_ms, host_server_id, rev)
+             VALUES (2, 90, 1794780008000, 1, 8);
+             INSERT INTO device_counter_snapshot
+               (id, endpoint_id, read_id, sync_object_id, object_key, kind, at_ms,
+                play_count, rating, rev)
+             VALUES (2, 90, 2, 1, 'Music/Moss Arcade/Tin Weather/01.flac', 'read',
+                     1794780008000, 7, 0, 8);
+             UPDATE sync_object
+             SET ended_at_ms = 1794780010000, end_reason = 'replaced'
+             WHERE id = 1;
+             INSERT INTO sync_object
+               (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                written_at_ms, ended_at_ms, end_reason, rev)
+             SELECT 2, target_id, epoch_id, 21, 2, 2,
+                    'Glass Harbor/Harbor Fog/01 Salt Lantern.flac', projection_key, size_bytes,
+                    sampled_hash, file_hash, written_at_ms, 1794780010000, 'replaced', rev
+             FROM sync_object WHERE id = 1;
+             INSERT INTO sync_object
+               (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                written_at_ms, rev)
+             SELECT 3, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                    object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                    1794780010000, rev
+             FROM sync_object WHERE id = 1;
+             INSERT INTO sync_object
+               (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                written_at_ms, rev)
+             SELECT 4, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                    object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                    1794780010000, rev
+             FROM sync_object WHERE id = 2;
+             INSERT INTO sync_action
+               (id, public_id, run_id, target_id, ordinal, kind, reason, appearance_id,
+                source_item_id, source_revision_id, object_id, object_key, projection_key, bytes,
+                expect_old_bytes, expect_old_sampled, expect_new_bytes, expect_new_sampled,
+                expect_new_hash, state, detail_json, issued_at_ms, ended_at_ms, rev)
+             SELECT 2, randomblob(16), run_id, target_id, 1, 'retag', 'metadata', 21, 2, 2, 2,
+                    'Glass Harbor/Harbor Fog/01 Salt Lantern.flac', projection_key, bytes, 1000,
+                    zeroblob(32), expect_new_bytes, expect_new_sampled, expect_new_hash, 'done',
+                    '{}', 1794780010000, 1794780010000, rev
+             FROM sync_action WHERE id = 1;",
+        )
+        .unwrap();
+    });
+    let library = LibraryStore::open(
+        &path,
+        Id::from_bytes([0x01; 16]),
+        Arc::new(FixedClock::at(1_794_780_020_000)),
+        Arc::new(CountingEntropy::default()),
+    )
+    .unwrap();
+    let (target_pid, object_key, lineage): (Id, String, Vec<(i64, Option<i64>)>) = library
+        .read(|conn| {
+            let pid = conn.query_row("SELECT public_id FROM device WHERE id = 1", [], |r| {
+                Ok(Id::from_bytes(r.get(0)?))
+            })?;
+            let key = conn.query_row(
+                "SELECT object_key FROM device_object WHERE id = 3",
+                [],
+                |r| r.get(0),
+            )?;
+            let lineage = conn
+                .prepare("SELECT id, replaces_object_id FROM device_object ORDER BY id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((pid, key, lineage))
+        })
+        .unwrap();
+    assert_eq!(
+        lineage,
+        vec![(1, None), (2, None), (3, Some(1)), (4, Some(2))]
+    );
+
+    let done = library
+        .history()
+        .ingest_device_counters(&DeviceCounterRead {
+            target: target_pid,
+            host: Id::from_bytes([0x01; 16]),
+            heart_rating: NonZeroU16::new(TEST_HEART_RATING),
+            entries: &[CounterEntry {
+                object_key,
+                play_count: 8,
+                rating: 0,
+            }],
+            run: None,
+        })
+        .unwrap();
+    assert_eq!((done.plays, done.loves), (1, 0));
 }

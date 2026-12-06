@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+ritornel-contract.workspace = true
+ritornel-domain.workspace = true
 ritornel-migrate.workspace = true
 ritornel-store.workspace = true
 rusqlite = { version = "=0.42.0", default-features = false, features = ["backup", "bundled", "functions", "hooks"] }
