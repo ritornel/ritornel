@@ -1,5 +1,8 @@
 //! Project tags and cover art onto a separate, seekable copy of the audio.
 
+use image::ImageDecoder;
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
 use lofty::TextEncoding;
 use lofty::config::WriteOptions;
 use lofty::error::{
@@ -14,11 +17,11 @@ use lofty::probe::Probe;
 use lofty::tag::{Tag, TagType};
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek};
+use std::io::{self, Cursor, Read, Seek};
 use std::path::Path;
 
-use crate::Id;
-use crate::playback::FileFacts;
+use ritornel_audio::{FileFacts, audio_end};
+use ritornel_store::Id;
 
 use super::{AudioAsset, CacheEntry, GainTag, GainTags, Profile};
 
@@ -33,6 +36,13 @@ pub const COVER_SIZES: [u32; 2] = [300, 500];
 
 /// The name of Ritornel's own tag.
 const RITORNEL_ID: &str = "RITORNEL_ID";
+
+/// Cover JPEG encoding quality.
+const COVER_QUALITY: u8 = 85;
+/// Maximum decoded image side length in pixels.
+const MAX_COVER_SIDE: u32 = 8_192;
+/// Maximum decoded image buffer size in bytes (64 MiB).
+const MAX_COVER_BYTES: u64 = 64 << 20;
 
 /// What a file Ritornel made says it was made from: a hint for a person, or
 /// a program, that has the file and nothing else. No plan, check or readback
@@ -64,14 +74,13 @@ pub enum Codec {
 
 impl Codec {
     /// The codec a file with this name's end holds.
-    #[cfg(feature = "portable-sync")]
-    pub(crate) fn named(name: &str) -> Option<Self> {
+    pub fn named(name: &str) -> Option<Self> {
         [Self::Mp3, Self::Opus, Self::Flac]
             .into_iter()
             .find(|codec| codec.extension() == name)
     }
 
-    pub(crate) fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             Self::Mp3 => "mp3",
             Self::Opus => "opus",
@@ -184,8 +193,36 @@ pub fn encode_cover_jpeg(bytes: &[u8], max_side: u32) -> io::Result<Vec<u8>> {
     if max_side == 0 {
         return Err(io::Error::other("cover size must be positive"));
     }
-    let decoded = crate::covers::decode(bytes).map_err(io::Error::other)?;
-    crate::covers::scale(&decoded, max_side).map_err(io::Error::other)
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(io::Error::other)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_SIDE);
+    limits.max_image_height = Some(MAX_COVER_SIDE);
+    limits.max_alloc = Some(MAX_COVER_BYTES);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(io::Error::other)?;
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(io::Error::other)?;
+    decoder.set_limits(limits).map_err(io::Error::other)?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
+    decoded.apply_orientation(orientation);
+    let longer = decoded.width().max(decoded.height());
+    let scaled = if longer > max_side {
+        decoded.resize(max_side, max_side, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgb = scaled.to_rgb8();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, COVER_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|error| io::Error::other(format!("the cover could not be written: {error}")))?;
+    Ok(jpeg)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -212,7 +249,7 @@ pub enum PackageSource<'a> {
     },
 }
 impl PackageSource<'_> {
-    pub(super) fn codec(self) -> Codec {
+    pub(crate) fn codec(self) -> Codec {
         match self {
             Self::Derivative(entry) => entry.codec(),
             Self::Master { codec, .. } => codec,
@@ -268,7 +305,7 @@ impl PackageSource<'_> {
         input.rewind()?;
         // The projection replaces any trailing ID3v1, APE or lyrics tags.
         let end = match self.codec() {
-            Codec::Mp3 | Codec::Flac => crate::media::audio_end(&mut input)?,
+            Codec::Mp3 | Codec::Flac => audio_end(&mut input)?,
             Codec::Opus => input.metadata()?.len(),
         };
         Ok((input, end))
@@ -307,7 +344,7 @@ impl Package<'_> {
         Ok(())
     }
 
-    pub(super) fn write(
+    pub(crate) fn write(
         &self,
         source: PackageSource<'_>,
         staged: &Path,

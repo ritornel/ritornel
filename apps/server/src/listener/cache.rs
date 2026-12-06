@@ -1,7 +1,7 @@
 //! Link-session downloads. Only decoded digests enter the cache lookup.
 
 use super::*;
-use ritornel_engine::transcode::Codec;
+use ritornel_transcode::Codec;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub(super) async fn cached(

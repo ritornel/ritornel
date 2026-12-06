@@ -7,18 +7,18 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Async admission and shared results for the dedicated transcode threads.
-tokio = { version = "1.54.1", features = ["sync", "time", "macros"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-# Private staging for seekable encoder output.
+# Async notification for arriving streams.
+tokio = { version = "1.54.1", features = ["sync"] }
+# Private staging for backups and test fixtures.
 tempfile = "3.27.0"
 # The public ID type: an ID is what a client sees, so the contract owns it.
 ritornel-contract.workspace = true
 ritornel-domain.workspace = true
 ritornel-audio.workspace = true
 ritornel-catalog.workspace = true
-ritornel-store.workspace = true
 ritornel-history = { workspace = true, default-features = false }
+ritornel-store.workspace = true
+ritornel-transcode.workspace = true
 # What a history source hands over: import records, a cursor and loves.
 ritornel-source.workspace = true
 # What a device family hands over, and what a file on a device must be.
@@ -41,36 +41,22 @@ rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled
 # real-time callback reads without locking or allocating. See "Audio pipeline"
 # in docs/internals/playback.md.
 rtrb = "=0.4.1"
-# Resampling a track to the output's rate, with the fixed-ratio FFT
-# resampler ("Audio pipeline" in docs/internals/playback.md). Pinned exactly:
-# three major versions came out in four months.
-rubato = "=5.1.0"
 # A stored payload, a decision's evidence and a job's checkpoint are JSON.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # SHA-256, for migration checksums and for the hash kept of a session token.
 sha2 = "0.11.1"
-# Demuxes a file without decoding it and reads its tags and pictures. Pinned
-# exactly: scheme 1 is defined as what this version's demuxers deliver, and
-# a fixture test fails if an upgrade moves any hash. The decoders it brings
-# are what the player needs.
-symphonia = { workspace = true, features = ["all", "opt-simd"] }
-# Decodes Ogg Opus packets demuxed by Symphonia, including on the null output.
-opus1 = { version = "=0.3.0", default-features = false, features = ["std", "heap"] }
 # Draws covers for invented libraries.
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 # Normalizes portable filenames using the same Unicode tables as the catalog.
 unicode-normalization = "=0.1.25"
-# Writes projected tags and pictures into a staged audio copy.
-lofty = "=0.25.5"
 # What log lines are written through: the server collects them.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 # The monotonic clock that keeps counting while the machine sleeps, which
 # every listen is stamped with: the standard library's does not on macOS.
-# The server builds it already. `process` lowers an encoder's priority.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["process", "time"] }
+rustix = { version = "1.1.6", features = ["time"] }
 
 # The interrupt clock that keeps counting on Windows.
 [target.'cfg(windows)'.dependencies]
@@ -98,7 +84,10 @@ sysctl = "0.7.1"
 
 [features]
 default = ["audio-output", "extra-image-formats", "portable-sync"]
-extra-image-formats = ["ritornel-catalog/extra-image-formats"]
+extra-image-formats = [
+    "ritornel-catalog/extra-image-formats",
+    "ritornel-transcode/extra-image-formats",
+]
 portable-sync = ["dep:ritornel-device", "ritornel-history/portable-sync"]
 # Plays through the system's default output where the platform has one
 # (macOS, iOS, Linux and Windows). Without it, a server can still play into the null
@@ -108,10 +97,12 @@ audio-output = ["dep:cpal"]
 test-support = []
 
 [dev-dependencies]
+lofty = "=0.25.5"
+ritornel-audio = { workspace = true, features = ["test-helpers"] }
 ritornel-catalog = { workspace = true, features = ["test-helpers"] }
 ritornel-store = { workspace = true, features = ["test-helpers"] }
 ritornel-history = { workspace = true, features = ["test-helpers"] }
-tokio = { version = "1.54.1", features = ["rt"] }
+tokio = { version = "1.54.1", features = ["rt", "time", "macros"] }
 # Reads a player's log as the server does, so that what is tested is a log.
 ritornel-device-rockbox.workspace = true
 # Brings a library saved at an older schema to this one, as the cutover does.

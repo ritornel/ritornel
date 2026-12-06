@@ -1,7 +1,7 @@
 //! Float samples to the raw integers an encoder is fed.
 
 /// Packs samples at one width, with dither where that loses what they hold.
-pub(super) struct Quantiser {
+pub(crate) struct Quantiser {
     width: u16,
     dither: Option<Box<blake3::OutputReader>>,
     noise: Vec<u8>,
@@ -9,7 +9,7 @@ pub(super) struct Quantiser {
 
 impl Quantiser {
     /// 24 bits, which loses nothing an encoder keeps.
-    pub(super) fn wide() -> Self {
+    pub(crate) fn wide() -> Self {
         Self {
             width: 24,
             dither: None,
@@ -20,7 +20,7 @@ impl Quantiser {
     /// `width` bits, 16 or 24, with dither made from `seed`: the same master
     /// is always the same samples. Nothing is added at 24 bits, which is
     /// beneath what any master holds.
-    pub(super) fn dithered(width: u16, seed: blake3::Hash) -> Self {
+    pub(crate) fn dithered(width: u16, seed: blake3::Hash) -> Self {
         let noise = (width == 16).then(|| {
             Box::new(
                 blake3::Hasher::new_derive_key("ritornel 2026-11 dither")
@@ -37,7 +37,7 @@ impl Quantiser {
 
     /// `width` bits, 16 or 24, with nothing added: for samples that are of
     /// that width already.
-    pub(super) fn exact(width: u16) -> Self {
+    pub(crate) fn exact(width: u16) -> Self {
         Self {
             width,
             ..Self::wide()
@@ -47,7 +47,7 @@ impl Quantiser {
     /// The samples as little-endian integers, in place of what `out` held.
     /// They saturate at full scale, as overshoot from resampling a source
     /// with no headroom must.
-    pub(super) fn pack(&mut self, samples: &[f32], out: &mut Vec<u8>) {
+    pub(crate) fn pack(&mut self, samples: &[f32], out: &mut Vec<u8>) {
         out.clear();
         let full = if self.width == 16 {
             32_768.0

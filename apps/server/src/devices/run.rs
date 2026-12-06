@@ -23,17 +23,17 @@ use ritornel_engine::sync::{
     Action, Destination, FrozenAction, FrozenRun, Issue, Issued, IssuedKind, Master, OpenRun,
     Settled, SyncInputs, WindowResult, check_adopt, delete_first, settle,
 };
-use ritornel_engine::transcode::{
-    Cover, EncodeItem, Encoding, PreparedTransfer, SYNC_WINDOW, Sent, TransferAudio, TransferItem,
-    encode_cover_jpeg,
-};
 use ritornel_engine::{
     Command, Error, Fingerprint, Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command,
 };
 use ritornel_sync::device::{
-    Authority, CarryUsage, DeviceError, Expected, Marker, MetadataMode, Object, ObjectKey,
+    Authority, CarryUsage, DeviceError, Digest, Expected, Marker, MetadataMode, Object, ObjectKey,
     ObjectKeyKind, PlaySource, Progress as DeviceProgress, Put, Replaces, RootMarker, Sidecars,
-    Token, TrackMetadata, mounted,
+    Signature, Token, TrackMetadata, mounted,
+};
+use ritornel_transcode::{
+    Cover, EncodeItem, Encoding, PreparedTransfer, SYNC_WINDOW, Sent, TransferAudio, TransferItem,
+    encode_cover_jpeg,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
@@ -42,6 +42,16 @@ use super::read::{self, ReadNow};
 use super::{Device, Live, Logs, Open, RunPoint, log_failed, plan};
 use crate::dispatch::{Core, Transcodes, track_row};
 use crate::jobs::SAVE_EVERY;
+
+fn expected_of(transfer: &PreparedTransfer) -> Expected {
+    Expected {
+        signature: Signature {
+            bytes: transfer.bytes(),
+            sampled: Digest(*transfer.sampled().as_bytes()),
+        },
+        digest: Digest(*transfer.digest().as_bytes()),
+    }
+}
 
 mod warming;
 use warming::{WarmWork, Warming};
@@ -1418,12 +1428,12 @@ impl<'r, 'a> Copying<'r, 'a> {
         Ok(TransferItem {
             master,
             audio,
-            packaging: Arc::new(ritornel_engine::transcode::Packaging {
+            packaging: Arc::new(ritornel_transcode::Packaging {
                 tags,
                 cover,
                 id3v1: !out_of_band
                     && self.inputs.settings.id3v1
-                    && file.codec == ritornel_engine::transcode::Codec::Mp3,
+                    && file.codec == ritornel_transcode::Codec::Mp3,
                 minimal_id3: out_of_band,
             }),
         })
@@ -1699,7 +1709,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         let mut issue = Vec::with_capacity(window.len());
         for asked in window.iter().flatten() {
             let carry = asked.metadata.as_ref().and_then(|meta| meta.carry);
-            let expect_new = asked.transfer.as_ref().map(PreparedTransfer::expected);
+            let expect_new = asked.transfer.as_ref().map(expected_of);
             let mut exclude_keys: Vec<ObjectKey> =
                 match (&asked.todo.action.destination, expect_new) {
                     (Some(Destination::Assigned(_)), Some(expected)) => self
@@ -1819,7 +1829,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             self.not_asked(&todo, state, code);
             return Ok(());
         }
-        let expected = transfer.as_ref().map(PreparedTransfer::expected);
+        let expected = transfer.as_ref().map(expected_of);
         let began = Instant::now();
         let done: Result<Option<ObjectKey>, PutError> = match todo.action.kind {
             Kind::Remove => self
@@ -1902,7 +1912,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         else {
             return Err(PutError::PreCall(DeviceError::NotAuthorised));
         };
-        let expected = transfer.expected();
+        let expected = expected_of(transfer);
         let storage = self.open.session.storage().map_err(PutError::PreCall)?;
         let takes = |bytes| mounted::on_disk(bytes, storage.cluster_bytes);
         let freed = action.expect_old.map_or(0, |old| takes(old.bytes));

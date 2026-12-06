@@ -44,7 +44,7 @@ use other_unix as system;
 
 #[cfg(test)]
 pub(crate) use system::{mode_of, seal};
-pub(crate) use system::{mono_ms, read_boot, spawn_hidden, spawn_in_background};
+pub(crate) use system::{mono_ms, read_boot};
 
 /// Other Unix systems share the monotonic clock. iOS also identifies its boot.
 #[cfg(all(
@@ -52,6 +52,7 @@ pub(crate) use system::{mono_ms, read_boot, spawn_hidden, spawn_in_background};
     not(any(target_os = "macos", target_os = "linux", target_os = "android"))
 ))]
 mod other_unix {
+    #[cfg(test)]
     pub(crate) use super::unix::*;
 
     #[cfg(target_os = "ios")]

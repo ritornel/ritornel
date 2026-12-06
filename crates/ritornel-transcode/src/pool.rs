@@ -7,12 +7,12 @@ mod workers;
 use super::cache::Object;
 use super::{
     Artwork, AudioAsset, CacheEntry, Codec, Derivative, Encoder, EncoderId, GainTags, Package,
-    PackageSource, Pcm, Pin, PinOwner, Profile, ReplayGain, Tags, TranscodeCache,
+    PackageSource, Pcm, Pin, PinOwner, Profile, ReplayGain, StoreAccess, Tags, TranscodeCache,
 };
-use crate::playback::FileFacts;
-use crate::{Error, Id, JobCancel, ServerStore};
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use futures_util::{StreamExt, stream};
+use ritornel_audio::FileFacts;
+use ritornel_store::{Error, Id, JobCancel};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
@@ -20,7 +20,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use workers::{JoinWorkers, Workers};
@@ -160,11 +160,10 @@ impl Drop for Lease {
         );
         let error = self.context.release_error.clone();
         self.context.index.release(move || {
-            if let Err(failed) = cache.release(&store, pin.id) {
-                error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_or_insert(failed);
+            if let Err(failed) = cache.release(store.store(), pin.id)
+                && let Ok(mut guard) = error.lock()
+            {
+                guard.get_or_insert(failed);
             }
         });
     }
@@ -183,10 +182,10 @@ struct KeyWork {
 
 impl Drop for KeyWork {
     fn drop(&mut self) {
-        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        if keys
-            .get(&self.key)
-            .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
+        if let Ok(mut keys) = self.keys.lock()
+            && keys
+                .get(&self.key)
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
         {
             keys.remove(&self.key);
         }
@@ -202,7 +201,7 @@ impl Drop for CancelOnDrop {
 }
 
 struct Context {
-    store: Arc<ServerStore>,
+    store: Arc<dyn StoreAccess>,
     cache: Arc<TranscodeCache>,
     keys: Arc<Keys>,
     workers: Workers,
@@ -223,7 +222,13 @@ impl Context {
         make: impl FnOnce(Arc<KeyWork>) -> F,
     ) -> Shared<Pending> {
         let slot = {
-            let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(mut keys) = self.keys.lock() else {
+                return futures_util::future::ready(Err(Arc::new(Error::Io(io::Error::other(
+                    "flight registry lock poisoned",
+                )))))
+                .boxed()
+                .shared();
+            };
             if let Some(slot) = keys.get(&key).and_then(Weak::upgrade) {
                 slot
             } else {
@@ -237,7 +242,13 @@ impl Context {
                 slot
             }
         };
-        let mut current = slot.future.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(mut current) = slot.future.lock() else {
+            return futures_util::future::ready(Err(Arc::new(Error::Io(io::Error::other(
+                "flight future lock poisoned",
+            )))))
+            .boxed()
+            .shared();
+        };
         if let Some(running) = current.as_ref().and_then(WeakShared::upgrade)
             && !matches!(running.peek(), Some(Err(_)))
         {
@@ -284,7 +295,7 @@ impl Context {
 
     fn pin(&self) -> Result<Pin, Error> {
         Ok(Pin {
-            id: self.store.new_id()?,
+            id: self.store.store().new_id()?,
             owner: PinOwner::SyncBatch,
         })
     }
@@ -310,7 +321,9 @@ impl Context {
                 let pin = ctx.pin()?;
                 let entry = ctx
                     .cache
-                    .ensure(&ctx.store, object, pin, cancel, |out| produce(out, cancel))?;
+                    .ensure(ctx.store.store(), object, pin, cancel, |out| {
+                        produce(out, cancel)
+                    })?;
                 Ok(ctx.lease(pin, entry))
             })
             .await?)
@@ -325,7 +338,7 @@ impl Context {
         self.index
             .run(Some(slot), move |_| {
                 let pin = ctx.pin()?;
-                let hit = ctx.cache.lookup(&ctx.store, object, pin)?;
+                let hit = ctx.cache.lookup(ctx.store.store(), object, pin)?;
                 Ok(hit.map(|entry| ctx.lease(pin, entry)))
             })
             .await
@@ -509,24 +522,23 @@ impl PreparedTransfer {
     pub fn codec(&self) -> Codec {
         self.codec
     }
-    /// What must be on the device once it is written.
-    #[cfg(feature = "portable-sync")]
-    pub fn expected(&self) -> ritornel_device::Expected {
-        use ritornel_device::{Digest, Expected, Signature};
-        Expected {
-            signature: Signature {
-                bytes: self.bytes,
-                sampled: Digest(*self.sampled.as_bytes()),
-            },
-            digest: Digest(*self.digest.as_bytes()),
-        }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn digest(&self) -> blake3::Hash {
+        self.digest
+    }
+    pub fn sampled(&self) -> blake3::Hash {
+        self.sampled
     }
 
     /// A reader of the copy that stands, if its file is still there.
     fn standing(&self) -> Result<Option<TransferReader>, TransferError> {
         // Opened before the lock is let go, so that the copy is only ever
         // held by this transfer and by readers of it.
-        let held = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = self.scratch.lock().map_err(|_| {
+            TransferError::engine(Error::Io(io::Error::other("scratch lock poisoned")))
+        })?;
         let Some(scratch) = held.as_ref() else {
             return Ok(None);
         };
@@ -546,12 +558,8 @@ impl PreparedTransfer {
     /// shares it with no other. A lost copy some reader has open is on the
     /// disk until that reader ends, and keeps its place until then.
     fn place_of_the_lost(&self) -> Option<Slot> {
-        let lost = self
-            .scratch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
-        Arc::try_unwrap(lost).ok().map(|lost| lost.slot)
+        let lost = self.scratch.lock().ok()?.take()?;
+        Arc::into_inner(lost).map(|lost| lost.slot)
     }
 
     /// The bytes, from the start. A copy whose file has gone is made again,
@@ -588,7 +596,9 @@ impl PreparedTransfer {
         let scratch = Arc::new(made.scratch);
         let file = File::open(scratch.file())
             .map_err(|failed| TransferError::engine(Error::Io(failed)))?;
-        *self.scratch.lock().unwrap_or_else(PoisonError::into_inner) = Some(scratch.clone());
+        *self.scratch.lock().map_err(|_| {
+            TransferError::engine(Error::Io(io::Error::other("scratch lock poisoned")))
+        })? = Some(scratch.clone());
         Ok(TransferReader { file, scratch })
     }
 }
@@ -650,7 +660,7 @@ impl TranscodePool {
 
     /// Threads start on demand. One pool owns all flights for the cache.
     pub fn new(
-        store: Arc<ServerStore>,
+        store: impl StoreAccess,
         cache: TranscodeCache,
         workers: NonZeroUsize,
     ) -> Result<Self, Error> {
@@ -664,7 +674,7 @@ impl TranscodePool {
             context: Arc::new(Context {
                 workers: threads,
                 index,
-                store,
+                store: Arc::new(store),
                 cache: Arc::new(cache),
                 release_error: Arc::default(),
                 keys: Arc::default(),
@@ -684,12 +694,12 @@ impl TranscodePool {
             .index
             .run(None, move |_| {
                 let pin = Pin {
-                    id: ctx.store.new_id()?,
+                    id: ctx.store.store().new_id()?,
                     owner: PinOwner::HttpTransfer,
                 };
                 Ok(ctx
                     .cache
-                    .transfer(&ctx.store, key, pin)?
+                    .transfer(ctx.store.store(), key, pin)?
                     .map(|entry| ctx.lease(pin, entry)))
             })
             .await?;
@@ -707,7 +717,10 @@ impl TranscodePool {
     pub fn close(self) -> Result<(), Error> {
         let error = self.context.release_error.clone();
         drop(self);
-        match error.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let mut guard = error
+            .lock()
+            .map_err(|_| Error::Io(io::Error::other("release error lock poisoned")))?;
+        match guard.take() {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -776,7 +789,7 @@ impl TranscodePool {
         });
         let made = self.make(recipe.clone(), slot).await?;
         Ok(PreparedTransfer {
-            id: self.context.store.new_id()?,
+            id: self.context.store.store().new_id()?,
             codec: recipe.source().codec(),
             bytes: made.bytes,
             digest: made.digest,

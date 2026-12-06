@@ -20,6 +20,9 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use crate::playback::arriving::Arriving;
 use crate::playback::renderer::FileFacts;
 use crate::{Error, Id, LibraryStore};
+use ritornel_transcode::{
+    AudioAsset, Codec, Master, MasterChoice, Profile, SourceChoice, SourceCopy, choose_source,
+};
 
 /// What a track shows: the displayed fields of an appearance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -587,6 +590,90 @@ impl LibraryStore {
                     .cloned()
             })
             .collect())
+    }
+
+    /// The copy of an appearance on `server` to send in `profile`, by
+    /// [`choose_source`], with what the scan recorded of it. A copy whose
+    /// file is not there now is passed over, and no file is opened.
+    pub fn transcode_master(
+        &self,
+        appearance: Id,
+        server: Id,
+        roots: &HashMap<String, PathBuf>,
+        profile: Profile,
+        accepts: impl Fn(Codec) -> bool,
+    ) -> Result<MasterChoice, Error> {
+        let copies = self.ranked_copies(appearance, server)?;
+        let mut found = Vec::new();
+        for (candidate, copy) in copies {
+            let Some(path) = copy.path(roots).filter(|path| path.is_file()) else {
+                continue;
+            };
+            let asset = copy.asset();
+            let item = copy.source_item();
+            let revision = copy.revision_no();
+            let (audio, codec, container, gain) = self.read(|db| {
+                let (audio, codec) = db.query_row(
+                    "SELECT hash_scheme, audio_hash, codec
+                     FROM audio_asset WHERE public_id = ?1",
+                    [asset.as_bytes()],
+                    |row| {
+                        Ok((
+                            AudioAsset {
+                                scheme: row.get(0)?,
+                                hash: row.get::<_, [u8; 32]>(1)?.into(),
+                            },
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )?;
+                let (row, container): (i64, Option<String>) = db.query_row(
+                    "SELECT si.id, sr.container
+                     FROM source_item si
+                     JOIN source_item_revision sr ON sr.source_item_id = si.id
+                     WHERE si.public_id = ?1 AND sr.revision_no = ?2",
+                    (item.as_bytes(), revision),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let gain = crate::replay_gain::of_revision(db, row, revision)?;
+                Ok((audio, codec, container, gain))
+            })?;
+            found.push((
+                candidate,
+                codec,
+                container,
+                Master {
+                    path,
+                    asset: audio,
+                    facts: copy.facts(),
+                    gain,
+                },
+            ));
+        }
+        let copies: Vec<_> = found
+            .iter()
+            .map(|(candidate, codec, container, _)| SourceCopy {
+                candidate,
+                codec,
+                container: container.as_deref(),
+            })
+            .collect();
+        let master = |chosen: &Candidate| {
+            found
+                .iter()
+                .find(|(candidate, ..)| candidate == chosen)
+                .map(|(.., master)| master.clone())
+                .ok_or(Error::Corrupt("a master was chosen from no copy"))
+        };
+        Ok(
+            match choose_source(&copies, profile, accepts).map_err(Error::Io)? {
+                SourceChoice::PassThrough(chosen, codec) => {
+                    MasterChoice::PassThrough(master(chosen)?, codec)
+                }
+                SourceChoice::Encode(chosen) => MasterChoice::Encode(master(chosen)?),
+                SourceChoice::Blocked(reason) => MasterChoice::Blocked(reason),
+            },
+        )
     }
 
     /// The tracks of a release, in disc and track order. `None` when there

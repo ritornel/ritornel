@@ -9,6 +9,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -201,14 +202,14 @@ fn flac_args(spec: PcmSpec, width: u16) -> io::Result<Vec<String>> {
 }
 
 /// What an encoder is fed.
-pub(super) struct Feed {
-    pub(super) pcm: Pcm,
-    pub(super) profile: Profile,
-    pub(super) samples: Quantiser,
+pub(crate) struct Feed {
+    pub(crate) pcm: Pcm,
+    pub(crate) profile: Profile,
+    pub(crate) samples: Quantiser,
 }
 
 /// Reads standard input and writes the file named last.
-pub(super) fn from_stdin(command: &mut Command, stage: &Path) {
+pub(crate) fn from_stdin(command: &mut Command, stage: &Path) {
     command.arg("-").arg(stage);
 }
 
@@ -297,10 +298,12 @@ fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
         other => other?,
     };
     let until = Instant::now() + Duration::from_secs(2);
-    let (send, read) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = send.send(probe_banner(banner));
-    });
+    let (send, read) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("transcode-probe".into())
+        .spawn(move || {
+            let _ = send.send(probe_banner(banner));
+        })?;
     let status = wait(&mut child, || {
         if Instant::now() >= until {
             Err(io::Error::new(
@@ -340,10 +343,16 @@ fn diagnostic(file: impl Read) -> io::Result<String> {
 }
 
 fn wait(child: &mut Child, check: impl Fn() -> io::Result<()>) -> io::Result<ExitStatus> {
+    let pause = Condvar::new();
+    let gate = Mutex::new(());
     loop {
         match check().and_then(|()| child.try_wait()) {
             Ok(Some(status)) => return Ok(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                if let Ok(guard) = gate.lock() {
+                    let _ = pause.wait_timeout(guard, Duration::from_millis(10));
+                }
+            }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -353,7 +362,7 @@ fn wait(child: &mut Child, check: impl Fn() -> io::Result<()>) -> io::Result<Exi
     }
 }
 
-pub(super) fn encode(
+pub(crate) fn encode(
     cmd: &mut Command,
     files: impl FnOnce(&mut Command, &Path),
     feed: Feed,
@@ -437,7 +446,7 @@ pub(super) fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcode::tests::{mp3, opus, pcm};
+    use crate::tests::{mp3, opus, pcm};
     #[test]
     fn raw_arguments_select_framing_channels_and_quality() {
         let spec = PcmSpec {
@@ -634,8 +643,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
-        let name =
-            "transcode::cli::tests::encoder_diagnostics_work_without_a_system_temp_directory";
+        let name = "cli::tests::encoder_diagnostics_work_without_a_system_temp_directory";
         let result = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
             .env(ATTEMPT, dir.path())
@@ -678,8 +686,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(60);
             while let Some(left) = dir.path().read_dir().unwrap().next() {
                 assert!(Instant::now() < deadline, "never removed {left:?}");
-                // sleep: between looks; the deadline bounds them.
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::park_timeout(Duration::from_millis(5));
             }
         }
     }

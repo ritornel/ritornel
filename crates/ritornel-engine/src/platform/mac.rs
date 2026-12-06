@@ -1,5 +1,6 @@
 //! macOS: a Unix, which names its boot through `sysctl`.
 
+#[cfg(test)]
 pub(crate) use super::unix::*;
 
 use crate::Id;

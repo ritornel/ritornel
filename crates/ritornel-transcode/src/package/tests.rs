@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::read_audio;
 use image::GenericImageView;
 use lofty::file::TaggedFileExt;
 use lofty::id3::v2::Id3v2Version;
@@ -14,15 +15,7 @@ fn fixture(codec: Codec) -> std::path::PathBuf {
 }
 
 fn audio_hash(path: &Path) -> String {
-    let payload = crate::media::read_file(
-        path.parent().unwrap(),
-        path.file_name().unwrap().to_str().unwrap(),
-        path.metadata().unwrap().len(),
-        0,
-        vec![],
-    );
-    assert!(payload.error.is_none(), "{:?}", payload.error);
-    payload.audio.unwrap().hash
+    read_audio(path).1.hash
 }
 
 fn picture(color: u8) -> Vec<u8> {
@@ -160,15 +153,8 @@ fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
         }
         // The scan reads back what was written, and Ritornel's own tag with
         // it.
-        let read = crate::media::read_file(
-            dir.path(),
-            path.file_name().unwrap().to_str().unwrap(),
-            0,
-            0,
-            vec![],
-        );
-        let ours: Vec<_> = read
-            .tags
+        let (_, _, tags) = read_audio(&path);
+        let ours: Vec<_> = tags
             .iter()
             .filter(|tag| tag.key == RITORNEL_ID || tag.sub.as_deref() == Some(RITORNEL_ID))
             .flat_map(|tag| tag.values.clone())
@@ -392,7 +378,7 @@ fn a_projection_follows_what_is_sent_and_neither_the_encoder_nor_the_hint() {
         hash: blake3::hash(b"audio"),
     };
     let art = Some((blake3::hash(b"art"), 500));
-    let mp3 = Sent::Encoded(crate::transcode::tests::mp3());
+    let mp3 = Sent::Encoded(crate::tests::mp3());
     let key =
         |sent, tags: &Tags, art, id3v1| projection_key(asset, sent, tags, art, id3v1).unwrap();
     let first = key(mp3, &tags(), art, false);
@@ -412,12 +398,7 @@ fn a_projection_follows_what_is_sent_and_neither_the_encoder_nor_the_hint() {
         key(mp3, &tags(), Some((blake3::hash(b"art"), 300)), false),
         key(mp3, &tags(), art, true),
         key(Sent::AsIs(Codec::Flac), &tags(), art, false),
-        key(
-            Sent::Encoded(crate::transcode::tests::opus()),
-            &tags(),
-            art,
-            false,
-        ),
+        key(Sent::Encoded(crate::tests::opus()), &tags(), art, false),
     ]);
     assert_eq!(changed.len(), 8);
 }
@@ -429,10 +410,7 @@ fn two_projections_say_what_changed_and_the_most_of_it() {
         hash: blake3::hash(of),
     };
     let art = Some((blake3::hash(b"art"), 500));
-    let (flac, mp3) = (
-        Sent::AsIs(Codec::Flac),
-        Sent::Encoded(crate::transcode::tests::mp3()),
-    );
+    let (flac, mp3) = (Sent::AsIs(Codec::Flac), Sent::Encoded(crate::tests::mp3()));
     let key =
         |asset, sent, tags: &Tags, art| projection_key(asset, sent, tags, art, false).unwrap();
     let old = key(asset(b"audio"), flac, &tags(), art);

@@ -24,6 +24,30 @@ pub struct GainTags {
     pub album: GainTag,
 }
 
+/// Which ReplayGain tag a track plays or encodes at. See "Audio pipeline" in
+/// docs/internals/playback.md.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayGain {
+    /// None: the samples as they are.
+    #[default]
+    Off,
+    /// The track's gain.
+    Track,
+    /// The album's gain, or the track's where the album has none.
+    Album,
+}
+
+impl ReplayGain {
+    pub fn select(self, tags: GainTags) -> GainTag {
+        match self {
+            Self::Off => GainTag::default(),
+            Self::Track => tags.track,
+            Self::Album => tags.album_or_track(),
+        }
+    }
+}
+
 impl GainTag {
     /// This pair, or `other` if this has no gain: a gain and its peak are
     /// measured together, so they are not taken from two tags. Where neither

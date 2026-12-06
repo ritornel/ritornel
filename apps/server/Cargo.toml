@@ -17,7 +17,10 @@ audio-output = ["ritornel-engine/audio-output"]
 # Mounted players and folder targets, including their platform volume watchers.
 portable-sync = ["dep:ritornel-sync", "dep:roxmltree", "ritornel-engine/portable-sync"]
 # Additional cover formats for collections with BMP, GIF or WebP artwork.
-extra-image-formats = ["ritornel-engine/extra-image-formats"]
+extra-image-formats = [
+    "ritornel-engine/extra-image-formats",
+    "ritornel-transcode/extra-image-formats",
+]
 # Last.fm: the import of a history, loved tracks, and scrobbling, through
 # `ritornel-lastfm`. A server built without it links no Last.fm code, and
 # CI builds it both ways. See docs/internals/plugins.md.
@@ -52,6 +55,7 @@ ritornel-engine = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }
 ritornel-source.workspace = true
+ritornel-transcode.workspace = true
 # The players and folders the library is synced to, and every device family,
 # through sync. A mounted volume needs no system library, so the hub links none
 # for it.

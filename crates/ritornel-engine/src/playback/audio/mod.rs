@@ -22,7 +22,6 @@ pub(crate) mod decode;
 ))]
 mod device;
 mod null;
-mod opus;
 pub(crate) mod output;
 
 use std::path::Path;

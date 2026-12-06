@@ -1,7 +1,10 @@
+// `#[tokio::test]` expands to `Builder::new_current_thread().block_on(...)`.
+#![allow(clippy::disallowed_methods)]
+
 use super::*;
-use crate::JobStop;
 use crate::testing::{CountingEntropy, FixedClock};
-use crate::transcode::{FakeEncoder, tests::mp3};
+use crate::{FakeEncoder, GainTag, tests::mp3};
+use ritornel_store::{JobStop, ServerStore};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -88,13 +91,13 @@ async fn batch<'pool>(
 }
 
 struct Started {
-    finish: mpsc::Sender<io::Result<()>>,
+    finish: mpsc::SyncSender<io::Result<()>>,
     thread: std::thread::ThreadId,
 }
 
 async fn wait_for_encoder(
     batch: &mut (impl Future + Unpin),
-    started: &mut tokio::sync::mpsc::UnboundedReceiver<Started>,
+    started: &mut tokio::sync::mpsc::Receiver<Started>,
 ) -> Started {
     tokio::time::timeout(WAIT, async {
         tokio::select! {
@@ -106,13 +109,10 @@ async fn wait_for_encoder(
     .unwrap()
 }
 
-struct Held(tokio::sync::mpsc::UnboundedSender<Started>);
+struct Held(tokio::sync::mpsc::Sender<Started>);
 
-fn held() -> (
-    Arc<dyn Encoder>,
-    tokio::sync::mpsc::UnboundedReceiver<Started>,
-) {
-    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+fn held() -> (Arc<dyn Encoder>, tokio::sync::mpsc::Receiver<Started>) {
+    let (send, receive) = tokio::sync::mpsc::channel(32);
     (Arc::new(Held(send)), receive)
 }
 
@@ -131,9 +131,9 @@ impl Encoder for Held {
         output: &Path,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
-        let (finish, result) = mpsc::channel();
+        let (finish, result) = mpsc::sync_channel(1);
         self.0
-            .send(Started {
+            .try_send(Started {
                 finish,
                 thread: std::thread::current().id(),
             })
@@ -313,7 +313,7 @@ fn titled(title: &str) -> Packaging {
         tags: Tags {
             title: Some(title.into()),
             replay_gain: GainTags {
-                track: crate::transcode::GainTag {
+                track: GainTag {
                     gain_db: Some(-3.0),
                     peak: Some(0.5),
                 },
@@ -537,10 +537,10 @@ async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done()
     }
     fs::remove_file(lost).unwrap();
 
-    let (begin, mut begun) = tokio::sync::mpsc::unbounded_channel();
-    let (finish, finished) = mpsc::channel::<()>();
+    let (begin, mut begun) = tokio::sync::mpsc::channel(4);
+    let (finish, finished) = mpsc::sync_channel::<()>(1);
     *context.before_copy.lock().unwrap() = Some(Box::new(move || {
-        begin.send(()).unwrap();
+        begin.try_send(()).unwrap();
         let _ = finished.recv_timeout(WAIT);
     }));
     let mut abandoned = Box::pin(copy.reader());
@@ -941,7 +941,7 @@ async fn cached_audio_is_available_with_every_encoder_busy() {
 async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
     struct Unwind {
         encoder: Held,
-        unwinding: tokio::sync::mpsc::UnboundedSender<mpsc::Sender<()>>,
+        unwinding: tokio::sync::mpsc::Sender<mpsc::SyncSender<()>>,
     }
     impl Encoder for Unwind {
         fn probe(&self) -> io::Result<Option<EncoderId>> {
@@ -960,8 +960,8 @@ async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
         ) -> io::Result<()> {
             let result = self.encoder.encode(pcm, p, k, out, cancel);
             if cancel.load(Ordering::Acquire) {
-                let (release, wait) = mpsc::channel();
-                self.unwinding.send(release).unwrap();
+                let (release, wait) = mpsc::sync_channel(1);
+                self.unwinding.try_send(release).unwrap();
                 let _ = wait.recv_timeout(WAIT);
             }
             result
@@ -969,8 +969,8 @@ async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
     }
     let setup = Setup::new(2, 0);
     let job = setup.job(1);
-    let (start, mut started) = tokio::sync::mpsc::unbounded_channel();
-    let (unwinding, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let (start, mut started) = tokio::sync::mpsc::channel(32);
+    let (unwinding, mut stopped) = tokio::sync::mpsc::channel(32);
     let encoder: Arc<dyn Encoder> = Arc::new(Unwind {
         encoder: Held(start),
         unwinding,

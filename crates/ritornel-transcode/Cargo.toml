@@ -1,0 +1,38 @@
+[package]
+name = "ritornel-transcode"
+description = "Content-addressed derivative cache, profiles, encoder pool, and ephemeral transfer packaging."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ritornel-audio.workspace = true
+ritornel-contract.workspace = true
+ritornel-domain.workspace = true
+ritornel-store.workspace = true
+blake3.workspace = true
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+lofty = "=0.25.5"
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "cache", "functions"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["sync", "time", "macros"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["process"] }
+
+[features]
+default = []
+extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
+
+[dev-dependencies]
+ritornel-audio = { workspace = true, features = ["test-helpers"] }
+ritornel-store = { workspace = true, features = ["test-helpers"] }
+tokio = { version = "1.54.1", features = ["rt"] }
+
+[lints]
+workspace = true

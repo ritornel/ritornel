@@ -168,14 +168,12 @@ impl From<Listen> for ritornel_contract::ListenOn {
 pub struct TranscodeConfig {
     pub workers: std::num::NonZeroUsize,
     pub budget: u64,
-    pub profiles: std::collections::BTreeMap<String, ritornel_engine::transcode::Profile>,
+    pub profiles: std::collections::BTreeMap<String, ritornel_transcode::Profile>,
 }
 
 impl Default for TranscodeConfig {
     fn default() -> Self {
-        use ritornel_engine::transcode::{
-            Dsp, Mp3, Profile, Target, TranscodeCache, TranscodePool, Vbr,
-        };
+        use ritornel_transcode::{Dsp, Mp3, Profile, Target, TranscodeCache, TranscodePool, Vbr};
         let opus = |bitrate_kbps| Target::Opus {
             bitrate_kbps,
             complexity: 10,
@@ -284,8 +282,7 @@ struct File {
     external_players: Vec<ManualPlayer>,
     transcode_workers: Option<u32>,
     transcode_cache_size: Option<String>,
-    transcode_profiles:
-        Option<std::collections::BTreeMap<String, ritornel_engine::transcode::Profile>>,
+    transcode_profiles: Option<std::collections::BTreeMap<String, ritornel_transcode::Profile>>,
     log_level: Option<String>,
     listen: Option<String>,
     backup_dir: Option<String>,
@@ -1263,7 +1260,7 @@ mod tests {
             transcode_profiles: Some(r#"{"travel":{"target":{"codec":"flac"}}}"#.into()),
             ..Flags::default()
         };
-        use ritornel_engine::transcode::{Mp3, Target};
+        use ritornel_transcode::{Mp3, Target};
         for (flags, vars, origin, workers, mib, target) in [
             (
                 &defaults,

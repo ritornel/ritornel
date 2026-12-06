@@ -115,31 +115,6 @@ pub(crate) fn cd_wav(sectors: u32, seed: u32) -> Vec<u8> {
     bytes
 }
 
-/// Stereo of `frames` frames at 24 bits and `rate`, a WAV file.
-pub(crate) fn hi_res_wav(rate: u32, frames: u32) -> Vec<u8> {
-    let data = frames * 6;
-    let mut bytes = b"RIFF".to_vec();
-    bytes.extend_from_slice(&(36 + data).to_le_bytes());
-    bytes.extend_from_slice(b"WAVEfmt ");
-    bytes.extend_from_slice(&16_u32.to_le_bytes());
-    for word in [1_u16, 2] {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    bytes.extend_from_slice(&rate.to_le_bytes());
-    bytes.extend_from_slice(&(rate * 6).to_le_bytes());
-    for word in [6_u16, 24] {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data.to_le_bytes());
-    for frame in 0..frames {
-        let wave = (f64::from(frame) * 0.02).sin() * 2_000_000.0;
-        let [a, b, c, _] = (wave as i32).to_le_bytes();
-        bytes.extend_from_slice(&[a, b, c, a, b, c]);
-    }
-    bytes
-}
-
 /// Makes `connection`, an empty database, the saved library at schema 9,
 /// with rows in every table that records who said them.
 pub(crate) fn library_at_schema_nine(connection: &mut rusqlite::Connection) {

@@ -2931,7 +2931,7 @@ mod tests {
 
     #[test]
     fn a_transcode_receipt_replays_after_cancellation_and_rejects_changed_params() {
-        use ritornel_engine::transcode::{TranscodeCache, TranscodePool};
+        use ritornel_transcode::{TranscodeCache, TranscodePool};
         let scratch = crate::testing::Scratch::new();
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
         let store = Arc::new(

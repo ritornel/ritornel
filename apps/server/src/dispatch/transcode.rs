@@ -9,12 +9,12 @@ use ritornel_contract::transcode::{
     TranscodeParams, TranscodeRunParams, TranscodeStatus,
 };
 use ritornel_contract::{ErrorCode, Id, Receipt, RpcError, Setting};
-use ritornel_engine::transcode::{
-    EncodeItem, Encoder, EncoderId, Encoding, FlacEncoder, LameEncoder, MasterChoice, OpusEncoder,
-    Profile, Target, TranscodePool,
-};
 use ritornel_engine::{
     Command, Error, JobCancel, JobState, JobStop, LibraryStore, NewJob, Progress, ServerStore,
+};
+use ritornel_transcode::{
+    EncodeItem, Encoder, EncoderId, Encoding, FlacEncoder, LameEncoder, MasterChoice, OpusEncoder,
+    Profile, Target, TranscodePool,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Weak, atomic::AtomicBool};

@@ -75,13 +75,21 @@ mod sync_schema_tests;
 #[cfg(test)]
 mod testing;
 mod timekeeping;
-pub mod transcode;
+pub use ritornel_transcode as transcode;
+
+impl ritornel_transcode::StoreAccess for ServerStore {
+    fn store(&self) -> &ritornel_store::ServerStore {
+        self
+    }
+}
 
 pub use ritornel_catalog::covers;
+#[cfg(test)]
+pub(crate) use ritornel_catalog::media;
 use ritornel_catalog::scan;
 pub(crate) use ritornel_catalog::{
-    artist_pictures, curation_store, list, lookup_store, media, replay_gain, resolver_task,
-    scan_store, walk,
+    artist_pictures, curation_store, list, lookup_store, replay_gain, resolver_task, scan_store,
+    walk,
 };
 
 pub(crate) use ritornel_store::{

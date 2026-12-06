@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use ritornel_engine::JobCancel;
 use ritornel_engine::sync::Speed;
-use ritornel_engine::transcode::{EncodeItem, SYNC_WINDOW};
+use ritornel_transcode::{EncodeItem, SYNC_WINDOW};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
-use ritornel_audio::gain::{GainTag, GainTags};
+pub use ritornel_audio::{FileFacts, decode::Format, gain::ReplayGain};
 use ritornel_contract::{Id, OutputMode, OutputProblemReason};
 
 use crate::playback::arriving::Arriving;
@@ -408,42 +408,6 @@ impl Played {
     }
 }
 
-/// What a loaded track is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Format {
-    /// The codec, as the decoder names it.
-    pub codec: String,
-    /// Its sample rate.
-    pub sample_rate_hz: u32,
-    /// Its channels.
-    pub channels: u32,
-    /// Its bit depth, where it has one.
-    pub bits: Option<u32>,
-    /// Its length, where the container says.
-    pub duration_ms: Option<u64>,
-}
-
-/// What the library last read of a file: the size and time a rescan
-/// compares to decide that a file is unchanged. A file is played under the
-/// identity the scan gave it only while it still has both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileFacts {
-    /// Its length in bytes, tags included.
-    pub size_bytes: u64,
-    /// Its modification time, as the scan reads it.
-    pub mtime_ms: i64,
-}
-
-impl FileFacts {
-    /// What a file's metadata says of it now, as the scan reads it.
-    pub fn of(metadata: &std::fs::Metadata) -> Self {
-        Self {
-            size_bytes: metadata.len(),
-            mtime_ms: crate::walk::mtime_ms(metadata),
-        }
-    }
-}
-
 /// What a track is, for a renderer whose device fetches the file itself and
 /// shows what it plays. A renderer that decodes the file ignores it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -635,30 +599,6 @@ pub struct Progress {
     pub lost: Option<&'static str>,
 }
 
-/// Which ReplayGain tag a track plays at. See "Audio pipeline" in
-/// docs/internals/playback.md.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplayGain {
-    /// None: the samples as they are.
-    #[default]
-    Off,
-    /// The track's gain.
-    Track,
-    /// The album's gain, or the track's where the album has none.
-    Album,
-}
-
-impl ReplayGain {
-    pub(crate) fn select(self, tags: GainTags) -> GainTag {
-        match self {
-            Self::Off => GainTag::default(),
-            Self::Track => tags.track,
-            Self::Album => tags.album_or_track(),
-        }
-    }
-}
-
 /// Why an output cannot be played through, where that is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputFault {
@@ -728,6 +668,12 @@ impl RenderError {
 impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.reason, self.message)
+    }
+}
+
+impl From<ritornel_audio::decode::DecodeError> for RenderError {
+    fn from(error: ritornel_audio::decode::DecodeError) -> Self {
+        Self::new(error.reason, error.message)
     }
 }
 

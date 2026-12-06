@@ -1,6 +1,6 @@
 # Fails if a dependency points the wrong way: contract <- domain <- {audio, store} <-
-# {catalog, history} <- engine <- server, and contract <- client <- each client program. See
-# "Workspace and tooling" in docs/internals/server.md.
+# {catalog, history, transcode} <- engine <- server, and contract <- client <- each client
+# program. See "Workspace and tooling" in docs/internals/server.md.
 #
 # A rule covers what a package is built with: its normal dependencies, direct
 # and transitive, on every platform and with every feature on. Dev and build
@@ -62,11 +62,11 @@ def only(package: str, *allowed: str, direct: bool = False) -> None:
     forbid(package, *(member for member in members if member != package and member not in allowed), direct=direct)
 
 
-# Clients do not link the engine, history layer, storage layer, audio reader, or SQLite.
-forbid("ritornelctl", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite")
-forbid("ritornel-client", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite")
-forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
-forbid("ritornel-ui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-store", "ritornel-audio", "rusqlite", "ritornel-client", manifest="apps/desktop/Cargo.toml")
+# Clients do not link the engine, history layer, transcode layer, storage layer, audio reader, or SQLite.
+forbid("ritornelctl", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite")
+forbid("ritornel-client", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite")
+forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-ui", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite", "ritornel-client", manifest="apps/desktop/Cargo.toml")
 
 # Domain itself reaches contract. Audio must only reach contract through domain.
 # Store is pure SQLite over domain and contract; history sits on store with no
@@ -79,6 +79,8 @@ only("ritornel-catalog", "ritornel-store", "ritornel-domain", "ritornel-contract
 forbid("ritornel-catalog", "tokio", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-history", "ritornel-store", "ritornel-domain", "ritornel-contract", "ritornel-source", "ritornel-device", "ritornel-windows")
 forbid("ritornel-history", "ritornel-engine", "ritornel-audio", "tokio", "symphonia", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
+only("ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-domain", "ritornel-contract")
+forbid("ritornel-transcode", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-build")
 only("ritornel-contract")
 only("ritornel-domain", "ritornel-contract")

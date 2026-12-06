@@ -1,10 +1,9 @@
-//! Windows boot identity, interrupt time and background processes.
+//! Windows boot identity and interrupt time.
 
 #[cfg(test)]
 use std::fs::Metadata;
 #[cfg(test)]
 use std::path::Path;
-use std::process::{Child, Command};
 
 use crate::Id;
 
@@ -44,29 +43,6 @@ fn reg_value(key: &str, name: &str) -> Option<String> {
     super::reg_line(&text, name)
 }
 
-/// `BELOW_NORMAL_PRIORITY_CLASS`: run below interactive programs.
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-/// `CREATE_NO_WINDOW`: start a console program with no console window.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Starts `command` with no console window of its own: a console program
-/// started by one without a console, as the background service is, gets one
-/// unless told not to. This replaces any creation flags the command was given.
-pub(crate) fn spawn_hidden(command: &mut Command) -> std::io::Result<Child> {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(CREATE_NO_WINDOW).spawn()
-}
-
-/// Starts `command` at a lower priority than the programs a person is
-/// using, and with no console window. This replaces any creation flags the
-/// command was given.
-pub(crate) fn spawn_in_background(command: &mut Command) -> std::io::Result<Child> {
-    use std::os::windows::process::CommandExt;
-    command
-        .creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW)
-        .spawn()
-}
-
 /// Whether a file is read-only, for a listing: Windows has no mode.
 #[cfg(test)]
 pub(crate) fn mode_of(metadata: &Metadata) -> String {
@@ -104,33 +80,4 @@ pub(crate) fn seal(root: &Path, sealed: bool) {
     }
     .unwrap();
     assert!(done.status.success() && done.stderr.is_empty(), "{done:?}");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_program_in_the_background_is_below_normal_priority() {
-        // A module path from PowerShell 7, when the tests run in it, would
-        // only confuse Windows PowerShell.
-        let done = spawn_in_background(
-            Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command"])
-                .arg("(Get-Process -Id $PID).PriorityClass")
-                .env_remove("PSModulePath")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped()),
-        )
-        .unwrap()
-        .wait_with_output()
-        .unwrap();
-        assert!(done.status.success(), "{done:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&done.stdout).trim(),
-            "BelowNormal",
-            "{done:?}"
-        );
-    }
 }

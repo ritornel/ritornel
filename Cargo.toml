@@ -8,6 +8,7 @@ members = [
     "crates/ritornel-store",
     "crates/ritornel-catalog",
     "crates/ritornel-history",
+    "crates/ritornel-transcode",
     "crates/ritornel-engine",
     "crates/ritornel-playback-alloc-test",
     "crates/ritornel-client",
@@ -36,10 +37,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
-# Dependencies point one way: contract <- domain <- {audio, store} <- {catalog, history} <-
-# engine <- server, and contract <- client <- each client program. A plugin stands beside
-# them: source <- {history, engine}, and source <- each plugin <- server, and no plugin
-# depends on history or the engine. A device family stands the same way on device, and
+# Dependencies point one way: contract <- domain <- {audio, store} <- {catalog, history,
+# transcode} <- engine <- server, and contract <- client <- each client program. A plugin
+# stands beside them: source <- {history, engine}, and source <- each plugin <- server, and no
+# plugin depends on history or the engine. A device family stands the same way on device, and
 # the server reaches the families through sync alone. `scripts/check-deps.py` enforces it.
 # See "Workspace and tooling" in docs/internals/server.md.
 [workspace.dependencies]
@@ -53,6 +54,7 @@ ritornel-domain = { path = "crates/ritornel-domain" }
 ritornel-store = { path = "crates/ritornel-store" }
 ritornel-catalog = { path = "crates/ritornel-catalog" }
 ritornel-history = { path = "crates/ritornel-history" }
+ritornel-transcode = { path = "crates/ritornel-transcode" }
 ritornel-engine = { path = "crates/ritornel-engine" }
 ritornel-client = { path = "crates/ritornel-client" }
 ritornel-source = { path = "crates/ritornel-source" }

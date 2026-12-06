@@ -26,11 +26,12 @@ The main Cargo workspace (`Cargo.toml`) holds the library crates, two binaries, 
 | `crates/ritornel-build` | Build-script dependency for all three binaries. Computes their display version from release tags or explicit build inputs. |
 | `crates/ritornel-contract` | Every RPC call, event, and wire type, defined once (`methods.rs`). Generates `contract/contract.ts` and `contract/contract.json`. |
 | `crates/ritornel-domain` | Pure logic: tag extraction, normalization, recording resolution, catalog projection, history derivation, scrobble matching, and copy selection. No I/O, clock, or SQLite. |
-| `crates/ritornel-audio` | Probes audio streams, hashes packets, preserves raw tags and reads playback gain. |
+| `crates/ritornel-audio` | Probes audio streams, hashes packets, preserves raw tags, reads playback gain, and decodes/resamples PCM streams with `FileFacts`. |
 | `crates/ritornel-store` | Pure-SQLite storage layer: connection pools, migrations, typed row decoding (`sql_row!`/`SelectSpec`), `ServerStore`, `LibraryStore`, jobs, links, service sessions, and `InvalidationSet`. No async runtime, audio, or networking. |
 | `crates/ritornel-catalog` | Scanning, artwork, ReplayGain persistence, list queries, lookup, curation, statistics, and the resident catalog resolver. |
 | `crates/ritornel-history` | Listening history, external imports, scrobble delivery, portable play logs and counters, ratings, export, and record health over `ritornel-store`. No async runtime, audio, networking, or `ritornel-engine` dependency. |
-| `crates/ritornel-engine` | Playback, backups, portable sync, and wiring between the catalog, history, and stores. No networking. |
+| `crates/ritornel-transcode` | Encoder profiles and probing, content-addressed derivative disk cache, worker pool, and ephemeral transfer packaging over `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract`. No `ritornel-engine`, device crates, or platform audio dependency. |
+| `crates/ritornel-engine` | Playback, backups, portable sync, and wiring between the catalog, history, transcode, and stores. No networking. |
 | `crates/ritornel-client` | Shared Rust client: server discovery/launch and typed contract calls. |
 | `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`). |
 | `crates/ritornel-device` | Traits and transport-independent types for the portable players and folders a library is synced to (`DeviceDriver`, `DeviceSession`, and the capabilities a session hands out: `MountedStorage` or `ObjectDbStorage`, `PlayLogSource` or `PlayCounterSource`), and the session every mounted volume shares. |
@@ -52,6 +53,7 @@ Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 ritornel-contract ◄── ritornel-domain ◄── ritornel-audio ◄── ritornel-catalog ◄── ritornel-engine ◄── ritornel-server
 ritornel-contract ◄── ritornel-domain ◄── ritornel-store ◄── ritornel-history ◄── ritornel-engine ◄── ritornel-server
 ritornel-store    ◄── ritornel-catalog, ritornel-migrate
+ritornel-store, ritornel-audio ◄── ritornel-transcode ◄── ritornel-engine, ritornel-server
 ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desktop-gpui
 ritornel-source   ◄── ritornel-history, ritornel-engine
 ritornel-device   ◄── ritornel-history (optional feature), ritornel-engine (optional feature)
@@ -63,11 +65,12 @@ ritornel-source   ◄── ritornel-musicbrainz ◄── ritornel-server (opti
 
 Key boundary rules:
 
-- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`) links `ritornel-engine`, `ritornel-catalog`, `ritornel-history`, `ritornel-store`, `ritornel-audio`, or `rusqlite`.
+- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`) links `ritornel-engine`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, or `rusqlite`.
 - `ritornel-audio` depends directly on `ritornel-domain` for payload types. It has no SQLite, async runtime, or platform audio dependency.
 - `ritornel-store` depends only on `ritornel-domain` and `ritornel-contract` among workspace crates. It has no async runtime (`tokio`), audio, or network dependency.
 - `ritornel-catalog` and `ritornel-history` read ratings through `ritornel-store`. Neither depends on the other. The engine supplies the scanner with history matching and name reconciliation at library open.
 - `ritornel-history` depends only on `ritornel-store`, `ritornel-domain`, `ritornel-contract`, `ritornel-source`, and (behind `portable-sync`) `ritornel-device` among workspace crates. It never depends on `ritornel-engine`, async runtimes (`tokio`), audio, or networking.
+- `ritornel-transcode` depends only on `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract` among workspace crates, with no `ritornel-engine`, device crates, or platform audio dependency.
 - `ritornel-domain` does no I/O and never links `rusqlite`.
 - The core engine never depends on any plugin crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-device-rockbox`, `ritornel-device-zune`, `scrobl`, `reqwest`), and among workspace crates a plugin depends only on `ritornel-source`, and a device family only on `ritornel-device` (plus `ritornel-windows` transitively on Windows).
 - `ritornel-server` never depends directly on `ritornel-device`, `ritornel-device-rockbox`, or `ritornel-device-zune`: it reaches them through `ritornel-sync`, which depends on nothing else among workspace crates and which the engine never depends on.
