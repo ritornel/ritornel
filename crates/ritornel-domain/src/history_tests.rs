@@ -1867,15 +1867,27 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
     assert_eq!(play.count_basis, CountBasis::SourceVerdict);
     assert!(!play.excluded);
 
-    // Open-window set_recording and direct exclude both apply; bounded windows do not.
-    let bounded_window = Correction {
+    // Open and fully containing windows apply; partially overlapping windows do not.
+    let partial_window = Correction {
         observation: obs(200),
         verb: Verb::SetRecording,
         targets: Vec::new(),
         window: Some(Window {
             endpoint: ep(80),
-            from_ms: Some(1_700_000_000_000),
+            from_ms: Some(1_700_000_000_001),
             to_ms: None,
+            source_item: None,
+        }),
+        recording: Some(RecordingOverride { binding: None }),
+    };
+    let contained_window = Correction {
+        observation: obs(203),
+        verb: Verb::SetRecording,
+        targets: Vec::new(),
+        window: Some(Window {
+            endpoint: ep(80),
+            from_ms: Some(1_700_000_000_000),
+            to_ms: Some(1_700_003_600_001),
             source_item: None,
         }),
         recording: Some(RecordingOverride { binding: None }),
@@ -1910,13 +1922,27 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
         device_lines: &[],
         device_counters: &[counter],
         bindings: &bound(),
-        corrections: &[bounded_window],
+        corrections: &[partial_window],
         zone_periods: &[],
         rule: PlayRule::V1,
         streams: &[],
         lengths: &HashMap::new(),
     });
     assert_eq!(plays[0].recording, Some(rec(7)));
+
+    let plays = derive(&Inputs {
+        listens: &[],
+        imports: &[],
+        device_lines: &[],
+        device_counters: &[counter],
+        bindings: &bound(),
+        corrections: &[contained_window],
+        zone_periods: &[],
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    });
+    assert_eq!(plays[0].recording, None);
 
     let plays = derive(&Inputs {
         listens: &[],
@@ -1933,4 +1959,500 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
     assert_eq!(plays[0].recording, Some(rec(555)));
     assert_eq!(plays[0].appearance, None);
     assert!(plays[0].excluded);
+    assert!(plays[0].is_ours);
+}
+
+#[test]
+fn derive_sets_is_ours_by_primary_observation_kind() {
+    let mut lis_item = listen(1, 1, 200_000);
+    lis_item.source_item = si(100);
+    let mut imp = import(2, WALL * 1000);
+    imp.source_item = si(100);
+    let dl = line(3);
+    let dc = DeviceCounter {
+        observation: obs(4),
+        endpoint: ep(80),
+        listener: lis(1),
+        source_item: si(100),
+        not_before_ms: WALL * 1000 - 1_000,
+        not_after_ms: WALL * 1000,
+    };
+    let stream = StreamImport {
+        observation: obs(5),
+        endpoint: ep(90),
+        key: vec![5],
+        listener: lis(1),
+        source_item: si(100),
+        record: ritornel_contract::SpotifyStream {
+            ended_at: WALL * 1000,
+            ms_played: 200_000,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            track_uri: "spotify:track:1".into(),
+            reason_start: None,
+            reason_end: Some("trackdone".into()),
+            shuffle: None,
+            skipped: None,
+            offline: None,
+            offline_timestamp: None,
+            incognito: None,
+            hardware_kind: None,
+            platform: None,
+            via: None,
+        },
+    };
+    let plays = derive(&Inputs {
+        listens: &[lis_item],
+        imports: &[imp],
+        device_lines: &[dl],
+        device_counters: &[dc],
+        bindings: &bound(),
+        corrections: &[],
+        zone_periods: &[],
+        rule: PlayRule::V1,
+        streams: &[stream],
+        lengths: &HashMap::new(),
+    });
+    assert_eq!(plays.len(), 5);
+    assert!(plays[0].is_ours); // listen
+    assert!(plays[1].is_ours); // device_log
+    assert!(plays[2].is_ours); // device_counter
+    assert!(!plays[3].is_ours); // stream_import
+    assert!(!plays[4].is_ours); // standalone import
+}
+
+#[test]
+fn scrobble_eligibility_covers_all_rules() {
+    let base = ScrobbleEligibilityInput {
+        is_ours: true,
+        counts: true,
+        excluded: false,
+        evidence_class: EvidenceClass::Observed,
+        has_recording: true,
+        has_artist_and_title: true,
+        event_at_ms: Some(WALL * 1000),
+        clock_basis: ClockBasis::HubAge,
+        device_scrobbles: false,
+        device_clock: DeviceClockCheck::Ok,
+    };
+    assert_eq!(
+        scrobble_eligibility(&base, ScrobbleClockScope::Trusted),
+        Ok(WALL * 1000)
+    );
+    assert_eq!(
+        scrobble_eligibility(
+            &ScrobbleEligibilityInput {
+                is_ours: false,
+                ..base
+            },
+            ScrobbleClockScope::Trusted
+        ),
+        Err(ScrobbleIneligibleReason::NotOurs)
+    );
+    assert_eq!(
+        scrobble_eligibility(
+            &ScrobbleEligibilityInput {
+                clock_basis: ClockBasis::ServerWall,
+                ..base
+            },
+            ScrobbleClockScope::Trusted
+        ),
+        Err(ScrobbleIneligibleReason::UntrustedClock)
+    );
+    assert_eq!(
+        scrobble_eligibility(
+            &ScrobbleEligibilityInput {
+                clock_basis: ClockBasis::ServerWall,
+                ..base
+            },
+            ScrobbleClockScope::OrWall
+        ),
+        Ok(WALL * 1000)
+    );
+    let device_ok = ScrobbleEligibilityInput {
+        clock_basis: ClockBasis::DeviceWall,
+        device_scrobbles: true,
+        device_clock: device_read_clock_check(
+            DeviceReadClock {
+                listener: lis(1),
+                log_clock: LogClock::Utc,
+                read_clock: Some((WALL * 1000, WALL * 1000)),
+                host_zone: None,
+            },
+            &[],
+        ),
+        ..base
+    };
+    assert_eq!(
+        scrobble_eligibility(&device_ok, ScrobbleClockScope::Trusted),
+        Ok(WALL * 1000)
+    );
+    let wrong_clock = device_read_clock_check(
+        DeviceReadClock {
+            listener: lis(1),
+            log_clock: LogClock::Utc,
+            read_clock: Some((WALL * 1000 + 3_600_000, WALL * 1000)),
+            host_zone: None,
+        },
+        &[],
+    );
+    assert_eq!(wrong_clock, DeviceClockCheck::Wrong);
+    assert_eq!(
+        scrobble_eligibility(
+            &ScrobbleEligibilityInput {
+                device_clock: wrong_clock,
+                ..device_ok
+            },
+            ScrobbleClockScope::Trusted
+        ),
+        Err(ScrobbleIneligibleReason::DeviceClockWrong)
+    );
+}
+
+#[test]
+fn device_delivery_verdict_covers_all_rules() {
+    use ritornel_contract::{DeviceDelivery, DeviceNotSent};
+
+    assert_eq!(
+        device_delivery_verdict(&DeviceDeliveryInput {
+            state: None,
+            matched: true,
+            has_artist_and_title: true,
+            at_ms: Some(WALL * 1000),
+            clock_check: DeviceClockCheck::Uncheckable,
+            scrobbles: true,
+            sending_from_ms: Some(WALL * 1000 - 1_000),
+            excluded: false,
+            now_ms: WALL * 1000 + 1_000,
+            send_within_ms: 13 * 86_400_000,
+        }),
+        DeviceDelivery::NotSent {
+            why: DeviceNotSent::Undated,
+        }
+    );
+    assert_eq!(
+        device_delivery_verdict(&DeviceDeliveryInput {
+            state: None,
+            matched: true,
+            has_artist_and_title: false,
+            at_ms: Some(WALL * 1000),
+            clock_check: DeviceClockCheck::Ok,
+            scrobbles: true,
+            sending_from_ms: Some(WALL * 1000 - 1_000),
+            excluded: false,
+            now_ms: WALL * 1000 + 1_000,
+            send_within_ms: 13 * 86_400_000,
+        }),
+        DeviceDelivery::NotSent {
+            why: DeviceNotSent::Unmatched,
+        }
+    );
+    assert_eq!(
+        device_delivery_verdict(&DeviceDeliveryInput {
+            state: Some("pending"),
+            matched: true,
+            has_artist_and_title: true,
+            at_ms: Some(WALL * 1000),
+            clock_check: DeviceClockCheck::Ok,
+            scrobbles: true,
+            sending_from_ms: Some(WALL * 1000 - 1_000),
+            excluded: true,
+            now_ms: WALL * 1000 + 1_000,
+            send_within_ms: 13 * 86_400_000,
+        }),
+        DeviceDelivery::Withdrawn
+    );
+}
+
+#[test]
+fn undated_counter_set_recording_window_requires_bounds_inside() {
+    let counter = DeviceCounter {
+        observation: obs(1),
+        endpoint: ep(1),
+        listener: lis(1),
+        source_item: si(1),
+        not_before_ms: 10_000,
+        not_after_ms: 20_000,
+    };
+    let bindings = HashMap::from([(
+        si(1),
+        Binding {
+            recording: rec(1),
+            appearance: None,
+        },
+    )]);
+    let inputs_with = |from_ms, to_ms| {
+        vec![Correction {
+            observation: obs(2),
+            verb: Verb::SetRecording,
+            targets: Vec::new(),
+            window: Some(Window {
+                endpoint: ep(1),
+                from_ms,
+                to_ms,
+                source_item: Some(si(1)),
+            }),
+            recording: Some(RecordingOverride {
+                binding: Some(Binding {
+                    recording: rec(9),
+                    appearance: None,
+                }),
+            }),
+        }]
+    };
+
+    // Open-ended and strictly containing bounds both match.
+    for (from_ms, to_ms, expect) in [
+        (None, None, rec(9)),
+        (Some(10_000), Some(20_001), rec(9)),
+        // Partially overlapping (`not_after_ms == to_ms` is outside `[from, to)`).
+        (Some(10_000), Some(20_000), rec(1)),
+        (Some(10_001), Some(30_000), rec(1)),
+    ] {
+        let corrs = inputs_with(from_ms, to_ms);
+        let plays = derive(&Inputs {
+            listens: &[],
+            imports: &[],
+            device_lines: &[],
+            device_counters: &[counter],
+            bindings: &bindings,
+            corrections: &corrs,
+            zone_periods: &[],
+            rule: PlayRule::CURRENT,
+            streams: &[],
+            lengths: &HashMap::new(),
+        });
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].recording, Some(expect));
+    }
+}
+
+#[test]
+fn play_binding_stale_catches_placement_split_with_pinned_repeat() {
+    let corrs = vec![Correction {
+        observation: obs(10),
+        verb: Verb::SetRecording,
+        targets: vec![obs(2)],
+        window: None,
+        recording: Some(RecordingOverride {
+            binding: Some(Binding {
+                recording: rec(1),
+                appearance: Some(app(1)),
+            }),
+        }),
+    }];
+    let overrides = RecordingOverrides::build(&corrs);
+    let stored = Some(Binding {
+        recording: rec(1),
+        appearance: Some(app(1)),
+    });
+    let members = [
+        StoredPlayMember {
+            observation: obs(1),
+            endpoint: ep(1),
+            source_item: Some(si(1)),
+            window_time: ObservationWindowTime::At(Some(100)),
+            primary: true,
+            device_log: true,
+            joined_repeat: false,
+        },
+        StoredPlayMember {
+            observation: obs(2),
+            endpoint: ep(2),
+            source_item: Some(si(2)),
+            window_time: ObservationWindowTime::At(Some(100)),
+            primary: false,
+            device_log: true,
+            joined_repeat: true,
+        },
+    ];
+    // When primary moves from `rec(1)` to `rec(2)`, even though repeat `obs(2)`
+    // is pinned to `rec(1)`, the play must be marked stale so it splits.
+    let moved_bindings = HashMap::from([
+        (
+            si(1),
+            Binding {
+                recording: rec(2),
+                appearance: Some(app(2)),
+            },
+        ),
+        (
+            si(2),
+            Binding {
+                recording: rec(1),
+                appearance: Some(app(1)),
+            },
+        ),
+    ]);
+    assert!(play_binding_stale(
+        stored,
+        Some(si(1)),
+        &members,
+        &overrides,
+        |item| moved_bindings.get(&item).copied(),
+    ));
+}
+
+#[test]
+fn play_binding_stale_catches_moved_primary_with_pinned_echo_on_repeat() {
+    let corrs = vec![Correction {
+        observation: obs(10),
+        verb: Verb::SetRecording,
+        targets: vec![obs(3)],
+        window: None,
+        recording: Some(RecordingOverride {
+            binding: Some(Binding {
+                recording: rec(1),
+                appearance: Some(app(1)),
+            }),
+        }),
+    }];
+    let overrides = RecordingOverrides::build(&corrs);
+    let stored = Some(Binding {
+        recording: rec(1),
+        appearance: Some(app(1)),
+    });
+    let members = [
+        StoredPlayMember {
+            observation: obs(1),
+            endpoint: ep(1),
+            source_item: Some(si(1)),
+            window_time: ObservationWindowTime::At(Some(100)),
+            primary: true,
+            device_log: true,
+            joined_repeat: false,
+        },
+        StoredPlayMember {
+            observation: obs(2),
+            endpoint: ep(2),
+            source_item: Some(si(2)),
+            window_time: ObservationWindowTime::At(Some(100)),
+            primary: false,
+            device_log: true,
+            joined_repeat: true,
+        },
+        StoredPlayMember {
+            observation: obs(3),
+            endpoint: ep(3),
+            source_item: Some(si(3)),
+            window_time: ObservationWindowTime::At(Some(100)),
+            primary: false,
+            device_log: false,
+            joined_repeat: false,
+        },
+    ];
+    // Primary moved to `rec(2)` while repeat + pinned echo stayed on `rec(1)`:
+    // full rebuild splits them before applying echo, so incremental check must
+    // mark this play stale.
+    let bindings = HashMap::from([
+        (
+            si(1),
+            Binding {
+                recording: rec(2),
+                appearance: Some(app(2)),
+            },
+        ),
+        (
+            si(2),
+            Binding {
+                recording: rec(1),
+                appearance: Some(app(1)),
+            },
+        ),
+        (
+            si(3),
+            Binding {
+                recording: rec(1),
+                appearance: Some(app(1)),
+            },
+        ),
+    ]);
+    assert!(play_binding_stale(
+        stored,
+        Some(si(1)),
+        &members,
+        &overrides,
+        |item| bindings.get(&item).copied(),
+    ));
+}
+
+#[test]
+fn play_binding_stale_keeps_device_log_with_repeat_and_newer_echo_override() {
+    let corrs = vec![Correction {
+        observation: obs(10),
+        verb: Verb::SetRecording,
+        targets: vec![obs(3)],
+        window: None,
+        recording: Some(RecordingOverride {
+            binding: Some(Binding {
+                recording: rec(9),
+                appearance: Some(app(9)),
+            }),
+        }),
+    }];
+    let overrides = RecordingOverrides::build(&corrs);
+    let stored = Some(Binding {
+        recording: rec(9),
+        appearance: Some(app(9)),
+    });
+    let members = [
+        StoredPlayMember {
+            observation: obs(1),
+            endpoint: ep(1),
+            source_item: Some(si(1)),
+            window_time: ObservationWindowTime::At(Some(100)),
+            primary: true,
+            device_log: true,
+            joined_repeat: false,
+        },
+        StoredPlayMember {
+            observation: obs(2),
+            endpoint: ep(2),
+            source_item: Some(si(2)),
+            window_time: ObservationWindowTime::At(Some(100)),
+            primary: false,
+            device_log: true,
+            joined_repeat: true,
+        },
+        StoredPlayMember {
+            observation: obs(3),
+            endpoint: ep(3),
+            source_item: Some(si(3)),
+            window_time: ObservationWindowTime::At(Some(100)),
+            primary: false,
+            device_log: false,
+            joined_repeat: false,
+        },
+    ];
+    let bindings = HashMap::from([
+        (
+            si(1),
+            Binding {
+                recording: rec(1),
+                appearance: Some(app(1)),
+            },
+        ),
+        (
+            si(2),
+            Binding {
+                recording: rec(1),
+                appearance: Some(app(1)),
+            },
+        ),
+        (
+            si(3),
+            Binding {
+                recording: rec(1),
+                appearance: Some(app(1)),
+            },
+        ),
+    ]);
+    assert!(!play_binding_stale(
+        stored,
+        Some(si(1)),
+        &members,
+        &overrides,
+        |item| bindings.get(&item).copied(),
+    ));
 }

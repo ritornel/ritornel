@@ -230,6 +230,36 @@ fn legacy_rows(table: &str) -> Option<&'static str> {
             "SELECT revision_id AS rowid, * FROM source_item_facts
              WHERE extractor_version <> 0"
         }
+        "device_log_read" => {
+            "SELECT r.id AS rowid, r.* FROM device_read r
+             WHERE r.kind = 'log' AND r.segment_ordinal = 0"
+        }
+        "device_log_segment" => {
+            "SELECT orig.id AS rowid, orig.id, r0.id AS read_id, r.*
+             FROM device_read r
+             JOIN device_read r0
+               ON r0.read_group_uuid = r.read_group_uuid AND r0.segment_ordinal = 0
+             JOIN original.device_log_segment orig
+               ON orig.read_id = r0.id AND orig.byte_offset = r.byte_offset
+             WHERE r.kind = 'log' AND r.bytes IS NOT NULL"
+        }
+        "device_counter_read" => {
+            "SELECT r.id - (SELECT coalesce(max(id), 0)
+                           FROM device_read WHERE kind = 'log') AS rowid,
+                    r.id - (SELECT coalesce(max(id), 0)
+                           FROM device_read WHERE kind = 'log') AS id,
+                    r.*
+             FROM device_read r WHERE r.kind = 'counter'"
+        }
+        "device_counter_snapshot" => {
+            "SELECT s.id AS rowid,
+                    CASE WHEN s.read_id IS NOT NULL
+                         THEN s.read_id - (SELECT coalesce(max(id), 0)
+                                           FROM device_read WHERE kind = 'log')
+                    END AS read_id,
+                    s.*
+             FROM device_counter_snapshot s"
+        }
         _ => return None,
     })
 }
@@ -298,21 +328,63 @@ fn schema(db: &Connection) -> Vec<String> {
         if COLLAPSED.contains(&table.as_str())
             || matches!(
                 canonical(&table).as_str(),
-                "device_identity" | "device_object" | "image" | "sync_action" | "sync_run"
+                "device_identity"
+                    | "device_object"
+                    | "device_read"
+                    | "device_log_read"
+                    | "device_log_segment"
+                    | "device_counter_read"
+                    | "image"
+                    | "sync_action"
+                    | "sync_run"
+            )
+            || matches!(
+                name.as_str(),
+                "device_counter_snapshot_of_its_read"
+                    | "history_endpoint_device_stays"
+                    | "history_endpoint_device_log_stays"
+                    | "history_endpoint_device_counter_stays"
             )
         {
             continue;
         }
         let sql = sql.map(|sql| {
-            sql.replace("REFERENCES source_instance(id)", "REFERENCES source(id)")
+            let mut sql = sql
+                .replace("REFERENCES source_instance(id)", "REFERENCES source(id)")
                 .replace("REFERENCES picture_folder(id)", "REFERENCES source(id)")
+                .replace(
+                    "REFERENCES device_counter_read(id)",
+                    "REFERENCES device_read(id)",
+                );
+            if kind == "table" && name == "play_event" {
+                sql = sql
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("is_ours "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            sql
         });
         said.push(format!("{kind} {name}: {sql:?}"));
         if kind == "table" {
-            said.extend(described("SELECT * FROM pragma_table_xinfo(?1)", &name));
+            let mut xinfo = described("SELECT * FROM pragma_table_xinfo(?1)", &name);
+            if name == "play_event" {
+                xinfo.retain(|line| !line.contains("\"is_ours\""));
+                let mut cid = 0_usize;
+                for line in &mut xinfo {
+                    if let Some(open) = line.find("[Integer(")
+                        && let Some(close) = line[open..].find("),")
+                    {
+                        line.replace_range(open..open + close + 1, &format!("[Integer({cid})"));
+                        cid += 1;
+                    }
+                }
+            }
+            said.extend(xinfo);
             said.extend(described(
                 "SELECT id, seq, CASE \"table\" WHEN 'source_instance' THEN 'source'
-                   WHEN 'picture_folder' THEN 'source' ELSE \"table\" END,
+                   WHEN 'picture_folder' THEN 'source'
+                   WHEN 'device_counter_read' THEN 'device_read' ELSE \"table\" END,
                         \"from\", \"to\", on_update, on_delete, match
                  FROM pragma_foreign_key_list(?1)",
                 &name,
@@ -569,8 +641,18 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
         counters,
         listed(
             v01,
-            "SELECT observation_id, sync_object_id, read_id, snapshot_id, object_key,
-                    play_ordinal, not_before_ms, not_after_ms
+            "SELECT observation_id, sync_object_id,
+                    read_id + (SELECT coalesce(max(id), 0) FROM device_log_read)
+                      + (SELECT coalesce(sum(
+                                  CASE WHEN split_header = 1 THEN segs
+                                       WHEN segs > 1 THEN segs - 1
+                                       ELSE 0 END), 0)
+                         FROM (SELECT count(s.id) AS segs,
+                                      max(coalesce(s.rev <> r.rev, 0)) AS split_header
+                               FROM device_log_read r
+                               LEFT JOIN device_log_segment s ON s.read_id = r.id
+                               GROUP BY r.id)),
+                    snapshot_id, object_key, play_ordinal, not_before_ms, not_after_ms
              FROM observation_device_counter ORDER BY observation_id"
         )
     );
@@ -1985,5 +2067,160 @@ fn refuses_log_line_whose_line_is_null() {
     assert!(
         why.contains("log line 900 holds a line that is not text"),
         "{why}"
+    );
+}
+
+#[test]
+fn migrates_consecutive_counter_reads_and_multi_rev_log_read_header() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "INSERT INTO device_counter_read (id, endpoint_id, read_at_ms, host_server_id, rev)
+         VALUES (2, 90, 1794780010000, 1, 9);
+         INSERT INTO device_counter_snapshot
+           (id, endpoint_id, read_id, sync_object_id, object_key, kind, at_ms,
+            play_count, rating, rev)
+         VALUES (2, 90, 2, 1, 'Music/Moss Arcade/Tin Weather/01.flac', 'read',
+                 1794780010000, 2, 0, 9);
+         UPDATE device_log_read SET rev = 10 WHERE id = 1;
+         UPDATE device_log_segment SET rev = 11 WHERE read_id = 1;
+         INSERT INTO device_log_segment
+           (id, read_id, endpoint_id, log_name, generation, byte_offset, bytes, rev)
+         SELECT 2, read_id, endpoint_id, log_name, generation, byte_offset + 100,
+                X'deadbeef', 12
+         FROM device_log_segment WHERE read_id = 1 LIMIT 1;",
+    );
+    let db = imported(dir.path(), &source);
+    let counter_snaps: Vec<(i64, i64, String)> = db
+        .prepare(
+            "SELECT id, read_id, object_key FROM device_counter_snapshot
+             WHERE read_id IS NOT NULL ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(counter_snaps.len(), 2);
+    assert_ne!(counter_snaps[0].1, counter_snaps[1].1);
+
+    let counter_obs_read: i64 = db
+        .query_row(
+            "SELECT device_read_id FROM history_observation WHERE kind = 'device_counter'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(counter_obs_read, counter_snaps[0].1);
+
+    let log_revs: Vec<(i64, Option<i64>, i64)> = db
+        .prepare(
+            "SELECT segment_ordinal, byte_offset, rev
+             FROM device_read WHERE kind = 'log' ORDER BY segment_ordinal",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        log_revs,
+        vec![(0, None, 10), (1, Some(0), 11), (2, Some(100), 12)]
+    );
+    let src = Connection::open(&source).unwrap();
+    history_is_lossless(&src, &db);
+}
+
+#[test]
+fn migrates_play_event_is_ours_including_device_counter() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "INSERT INTO play_event
+           (id, public_id, listener_id, recording_id, appearance_id, source_item_id,
+            event_at_utc_ms, time_anchor, clock_basis, zone_basis, calendar_basis,
+            not_before_ms, not_after_ms, evidence_class, outcome, counts, count_basis,
+            play_rule_version, grouper_version, excluded, rev)
+         VALUES
+           (1, randomblob(16), 1, 10, 13, 3, 1794776400000, 'start', 'source_utc',
+            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 3),
+           (2, randomblob(16), 1, 10, 13, 1, 1794776500000, 'start', 'hub_age',
+            'captured', 'zone', NULL, NULL, 'observed', 'listened', 1, 'play_rule', 1, 6, 0, 7),
+           (3, randomblob(16), 1, 10, 13, 1, 1794780004000, 'end', 'device_wall',
+            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'device_position', 1, 6, 0, 8),
+           (4, randomblob(16), 1, NULL, NULL, NULL, 1794779920000, 'end', 'source_utc',
+            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'play_rule', 1, 6, 0, 8),
+           (5, randomblob(16), 1, 10, 13, 1, NULL, 'none', 'none', 'none', 'none',
+            1794780002000, 1794780006000, 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 8);
+         INSERT INTO play_event_observation (id, play_event_id, observation_id, role, rev)
+         VALUES
+           (1, 1, 1, 'primary', 3),
+           (2, 2, 4, 'primary', 7),
+           (3, 3, 900, 'primary', 8),
+           (4, 4, 910, 'primary', 8),
+           (5, 5, 920, 'primary', 8);",
+    );
+    let db = imported(dir.path(), &source);
+    let rows: Vec<(i64, i64)> = db
+        .prepare("SELECT id, is_ours FROM play_event ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, vec![(1, 0), (2, 1), (3, 1), (4, 0), (5, 1)]);
+}
+
+#[test]
+fn dual_same_ms_retag_preserves_pruned_and_journal_lineage() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_rewritten(
+        &source,
+        "UPDATE sync_object SET ended_at_ms = 1794780010000, end_reason = 'replaced' WHERE id = 1;
+         INSERT INTO sync_object
+           (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms,
+            ended_at_ms, end_reason, rev)
+         SELECT 2, target_id, epoch_id, 21, 2, 2,
+                'Glass Harbor/Harbor Fog/01 Salt Lantern.flac', projection_key, size_bytes,
+                sampled_hash, file_hash, written_at_ms, 1794780010000, 'replaced', rev
+         FROM sync_object WHERE id = 1;
+         INSERT INTO sync_object
+           (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         SELECT 3, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                object_key, projection_key, size_bytes, sampled_hash, file_hash, 1794780010000, rev
+         FROM sync_object WHERE id = 1;
+         INSERT INTO sync_object
+           (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         SELECT 4, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                object_key, projection_key, size_bytes, sampled_hash, file_hash, 1794780010000, rev
+         FROM sync_object WHERE id = 2;
+         INSERT INTO sync_action
+           (id, public_id, run_id, target_id, ordinal, kind, reason, appearance_id, source_item_id,
+            source_revision_id, object_id, object_key, projection_key, bytes, expect_old_bytes,
+            expect_old_sampled, expect_new_bytes, expect_new_sampled, expect_new_hash, state,
+            detail_json, issued_at_ms, ended_at_ms, rev)
+         SELECT 2, randomblob(16), run_id, target_id, 1, 'retag', 'metadata', 21, 2, 2, 2,
+                'Glass Harbor/Harbor Fog/01 Salt Lantern.flac', projection_key, bytes, 1000,
+                zeroblob(32), expect_new_bytes, expect_new_sampled, expect_new_hash, 'done',
+                '{}', 1794780010000, 1794780010000, rev
+         FROM sync_action WHERE id = 1;",
+    );
+    let db = imported(dir.path(), &source);
+    let lineage: Vec<(i64, Option<i64>)> = db
+        .prepare("SELECT id, replaces_object_id FROM device_object ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        lineage,
+        vec![(1, None), (2, None), (3, Some(1)), (4, Some(2))]
     );
 }

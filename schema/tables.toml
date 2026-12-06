@@ -488,19 +488,7 @@ layer = "decision"
 backup = true
 replica = false
 
-[library.device_log_read]
-role = "durable_immutable"
-layer = "evidence"
-backup = true
-replica = false
-
-[library.device_log_segment]
-role = "durable_immutable"
-layer = "evidence"
-backup = true
-replica = false
-
-[library.device_counter_read]
+[library.device_read]
 role = "durable_immutable"
 layer = "evidence"
 backup = true

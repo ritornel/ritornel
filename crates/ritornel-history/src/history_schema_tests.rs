@@ -38,11 +38,11 @@ fn library() -> Connection {
                     (4, randomblob(16), 'device_log', NULL, 'one', 1, NULL),
                     (5, randomblob(16), 'device_log', NULL, 'two', 1, NULL),
                     (6, randomblob(16), 'manual', NULL, 'manual', 1, NULL);
-             INSERT INTO device_log_read
-               (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
-                host_server_id, rev)
-             VALUES (1, 4, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1),
-                    (2, 5, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1);
+             INSERT INTO device_read
+               (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+                file_hash, file_bytes, read_at_ms, host_server_id, rev)
+             VALUES (1, 'log', 4, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1),
+                    (2, 'log', 5, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {EACH})
              INSERT INTO history_observation
                (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_utc_ms,

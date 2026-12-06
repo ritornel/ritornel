@@ -24,7 +24,9 @@ use serde_json::{Map, json};
 use crate::{Error, refused};
 
 /// The tables this module fills, which the copy of the rest leaves alone.
-pub(crate) const TABLES: [&str; 5] = [
+pub(crate) const TABLES: [&str; 7] = [
+    "device_counter_snapshot",
+    "device_read",
     "history_adjustment",
     "history_adjustment_target",
     "history_observation",
@@ -40,9 +42,96 @@ const KEPT: &str = "id, endpoint_id, source_key, source_item_id, listener_id, ca
 /// How many of [`KEPT`] there are.
 const KEPT_COUNT: usize = 17;
 
+/// Deterministic 16-byte group UUID for one legacy `device_log_read` row.
+fn legacy_read_group_uuid(read_id: i64) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"ritornel-v01-device-log-read");
+    hash.update(&read_id.to_le_bytes());
+    let mut uuid = [0_u8; 16];
+    uuid.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+    uuid
+}
+
+fn device_reads(transaction: &Transaction<'_>) -> Result<i64, Error> {
+    transaction.create_scalar_function(
+        "legacy_read_group_uuid",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(legacy_read_group_uuid(ctx.get::<i64>(0)?)),
+    )?;
+    let log_fill = transaction.execute_batch(
+        "WITH log_max AS (SELECT coalesce(max(id), 0) AS m FROM v01.device_log_read),
+              segs AS (
+                SELECT r.id AS read_id, r.endpoint_id, r.log_name, r.generation, r.file_hash,
+                       r.file_bytes, r.read_at_ms, r.host_server_id, r.device_clock_ms,
+                       r.host_clock_ms, r.host_zone, r.rev AS read_rev, s.id AS seg_id,
+                       s.rev AS seg_rev, s.byte_offset, s.bytes,
+                       max(coalesce(s.rev <> r.rev, 0)) OVER (PARTITION BY r.id) AS split_header,
+                       row_number() OVER (PARTITION BY r.id ORDER BY s.byte_offset, s.id) AS rn
+                FROM v01.device_log_read r LEFT JOIN v01.device_log_segment s
+                  ON s.read_id = r.id AND s.endpoint_id = r.endpoint_id
+                 AND s.log_name = r.log_name AND s.generation = r.generation
+              ),
+              log_segs AS (
+                SELECT read_id, endpoint_id, log_name, generation, file_hash, file_bytes,
+                       read_at_ms, host_server_id, device_clock_ms, host_clock_ms, host_zone,
+                       read_rev AS rev, CAST(NULL AS INTEGER) AS byte_offset,
+                       CAST(NULL AS INTEGER) AS bytes, 0 AS ordinal, CAST(NULL AS INTEGER) AS seg_id
+                FROM segs WHERE split_header = 1 GROUP BY read_id
+                UNION ALL
+                SELECT read_id, endpoint_id, log_name, generation, file_hash, file_bytes,
+                       read_at_ms, host_server_id, device_clock_ms, host_clock_ms, host_zone,
+                       coalesce(seg_rev, read_rev), byte_offset, bytes,
+                       CASE WHEN split_header = 1 THEN rn ELSE rn - 1 END, seg_id
+                FROM segs
+              ),
+              extra_segs AS (
+                SELECT read_id, seg_id,
+                       (SELECT m FROM log_max) + row_number() OVER (ORDER BY read_id, ordinal)
+                         AS extra_id
+                FROM log_segs WHERE ordinal > 0
+              )
+         INSERT INTO main.device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+            file_hash, file_bytes, byte_offset, bytes, read_at_ms, host_server_id,
+            device_clock_ms, host_clock_ms, host_zone, rev)
+         SELECT coalesce(e.extra_id, l.read_id), 'log', l.endpoint_id,
+                legacy_read_group_uuid(l.read_id), l.ordinal, l.log_name, l.generation,
+                l.file_hash, l.file_bytes, l.byte_offset, l.bytes, l.read_at_ms,
+                l.host_server_id, l.device_clock_ms, l.host_clock_ms, l.host_zone, l.rev
+         FROM log_segs l LEFT JOIN extra_segs e ON e.read_id = l.read_id AND e.seg_id = l.seg_id;",
+    );
+    let _ = transaction.remove_function("legacy_read_group_uuid", 1);
+    log_fill?;
+    let counter_offset: i64 = transaction.query_row(
+        "SELECT coalesce(max(id), 0) FROM main.device_read",
+        [],
+        |r| r.get(0),
+    )?;
+    transaction.execute(
+        "INSERT INTO main.device_read
+           (id, kind, endpoint_id, read_at_ms, host_server_id, rev)
+         SELECT ?1 + id, 'counter', endpoint_id, read_at_ms, host_server_id, rev
+         FROM v01.device_counter_read",
+        [counter_offset],
+    )?;
+    transaction.execute(
+        "INSERT INTO main.device_counter_snapshot
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
+            play_count, rating, rev)
+         SELECT id, endpoint_id, CASE WHEN read_id IS NOT NULL THEN read_id + ?1 END,
+                sync_object_id, object_key, kind, at_ms, play_count, rating, rev
+         FROM v01.device_counter_snapshot",
+        [counter_offset],
+    )?;
+    Ok(counter_offset)
+}
+
 /// Fills [`TABLES`] from the attached `v01`.
 pub(crate) fn take(transaction: &Transaction<'_>) -> Result<(), Error> {
-    observations(transaction)?;
+    let counter_offset = device_reads(transaction)?;
+    observations(transaction, counter_offset)?;
     transaction.execute_batch(
         "INSERT INTO main.history_adjustment
            (observation_id, verb, set_listener_id, target_endpoint_id, target_from_utc_ms,
@@ -80,7 +169,7 @@ struct Detail {
     raw: Option<Vec<u8>>,
 }
 
-fn observations(transaction: &Transaction<'_>) -> Result<(), Error> {
+fn observations(transaction: &Transaction<'_>, counter_offset: i64) -> Result<(), Error> {
     let kept: String = KEPT
         .split(',')
         .map(|column| format!("o.{}", column.trim()))
@@ -126,7 +215,7 @@ fn observations(transaction: &Transaction<'_>) -> Result<(), Error> {
         let mut values = (0..KEPT_COUNT)
             .map(|at| row.get::<_, Value>(at))
             .collect::<Result<Vec<_>, _>>()?;
-        let detail = detail(transaction, row)?;
+        let detail = detail(transaction, row, counter_offset)?;
         let (id, rev) = (row.get::<_, i64>(0)?, row.get::<_, i64>(KEPT_COUNT - 1)?);
         values.extend([
             Value::from(detail.kind.to_owned()),
@@ -147,7 +236,11 @@ fn observations(transaction: &Transaction<'_>) -> Result<(), Error> {
 }
 
 /// The detail of the observation `row` reads, by what its detail row was.
-fn detail(transaction: &Transaction<'_>, row: &Row<'_>) -> Result<Detail, Error> {
+fn detail(
+    transaction: &Transaction<'_>,
+    row: &Row<'_>,
+    counter_offset: i64,
+) -> Result<Detail, Error> {
     let at = KEPT_COUNT;
     let id: i64 = row.get(0)?;
     let kind: String = row.get(at)?;
@@ -292,8 +385,9 @@ fn detail(transaction: &Transaction<'_>, row: &Row<'_>) -> Result<Detail, Error>
         "device_log" => {
             let mut record: Map<String, serde_json::Value> =
                 serde_json::from_str(&payload).map_err(|_| unreadable("counter play"))?;
+            let mapped_read = row.get::<_, i64>(at + 23)? + counter_offset;
+            record.insert("readId".to_owned(), json!(mapped_read));
             for (key, column) in [
-                ("readId", at + 23),
                 ("snapshotId", at + 24),
                 ("playOrdinal", at + 27),
                 ("notBeforeMs", at + 28),
@@ -306,6 +400,7 @@ fn detail(transaction: &Transaction<'_>, row: &Row<'_>) -> Result<Detail, Error>
                 json!(row.get::<_, String>(at + 26)?),
             );
             detail.kind = "device_counter";
+            detail.device_read = Some(mapped_read);
             detail.sync_object = Some(row.get(at + 25)?);
             detail.record = serde_json::Value::Object(record).to_string();
         }

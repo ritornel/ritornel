@@ -1502,3 +1502,57 @@ fn searching_by_joined_words_returns_a_merged_recording_once() {
         );
     }
 }
+
+#[test]
+fn played_within_fails_closed_while_history_rebuild_pending() {
+    let library = library(1);
+    library
+        .store
+        .write(
+            WriteRequest {
+                method: "test.pending",
+                command: None,
+                client: None,
+            },
+            |write| {
+                write
+                    .connection()
+                    .execute("UPDATE library_meta SET history_rebuild_pending = 1", [])?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let query = Query {
+        filter: Some(Filter {
+            version: FILTER_VERSION,
+            predicate: Predicate::PlayedWithin { days: 30 },
+        }),
+        ..Query::default()
+    };
+    let with_missing_artist = Query {
+        filter: Some(Filter {
+            version: FILTER_VERSION,
+            predicate: Predicate::All {
+                of: vec![
+                    Predicate::ByArtist {
+                        artist_id: crate::Id::from_bytes([0xee; 16]).into(),
+                    },
+                    Predicate::PlayedWithin { days: 30 },
+                ],
+            },
+        }),
+        ..Query::default()
+    };
+    for kind in [ListKind::Songs, ListKind::Albums] {
+        for q in [&query, &with_missing_artist] {
+            let err = library.store.list_open(kind, q).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::list::ListError::Engine(crate::Error::HistoryRebuilding)
+                ),
+                "expected HistoryRebuilding for {kind:?}, got {err:?}"
+            );
+        }
+    }
+}

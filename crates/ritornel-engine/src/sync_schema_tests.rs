@@ -389,10 +389,10 @@ fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
     // A target names it.
     refused(&db, change);
     db.execute_batch(
-        "INSERT INTO device_log_read
-           (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
-            host_server_id, rev)
-         VALUES (1, 90, 'playback.log', 1, zeroblob(32), 20, 5, 1, 8);
+        "INSERT INTO device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+            file_hash, file_bytes, read_at_ms, host_server_id, rev)
+         VALUES (1, 'log', 90, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 20, 5, 1, 8);
          UPDATE device SET endpoint_id = NULL;",
     )
     .unwrap();
@@ -411,37 +411,59 @@ fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
 #[test]
 fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind() {
     let (_scratch, db) = library();
-    let read = |endpoint: i64, clock: &str| {
+    let read = |id: i64, endpoint: i64, group: &str, ord: i64, off: &str, clock: &str| {
         format!(
-            "INSERT INTO device_log_read
-               (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
-                host_server_id, device_clock_ms, host_clock_ms, host_zone, rev)
-             VALUES (1, {endpoint}, 'playback.log', 1, zeroblob(32), 20, 5, 1, {clock}, 8)"
+            "INSERT INTO device_read
+               (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+                file_hash, file_bytes, byte_offset, bytes, read_at_ms, host_server_id,
+                device_clock_ms, host_clock_ms, host_zone, rev)
+             VALUES ({id}, 'log', {endpoint}, {group}, {ord}, 'playback.log', 1, zeroblob(32), 20,
+                     {off}, 5, 1, {clock}, 8)"
         )
     };
+    let group_a = "X'11111111111111111111111111111111'";
     // Endpoint 1 is a player's.
-    refused(&db, &read(1, "NULL, NULL, NULL"));
-    refused(&db, &read(90, "4, NULL, NULL"));
-    refused(&db, &read(90, "NULL, 5, NULL"));
-    refused(&db, &read(90, "NULL, NULL, ''"));
-    db.execute_batch(&read(90, "4, 5, 'America/New_York'"))
-        .unwrap();
+    refused(
+        &db,
+        &read(1, 1, group_a, 0, "NULL, NULL", "NULL, NULL, NULL"),
+    );
+    refused(&db, &read(1, 90, group_a, 0, "NULL, NULL", "4, NULL, NULL"));
+    refused(&db, &read(1, 90, group_a, 0, "NULL, NULL", "NULL, 5, NULL"));
+    refused(
+        &db,
+        &read(1, 90, group_a, 0, "NULL, NULL", "NULL, NULL, ''"),
+    );
+    refused(&db, &read(1, 90, group_a, 0, "0, NULL", "NULL, NULL, NULL"));
+    db.execute_batch(&read(
+        1,
+        90,
+        group_a,
+        0,
+        "0, X'6162'",
+        "4, 5, 'America/New_York'",
+    ))
+    .unwrap();
     db.execute_batch(
-        "INSERT INTO device_log_read
-           (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
-            host_server_id, device_clock_ms, host_clock_ms, host_zone, rev)
-         VALUES (2, 90, 'playback.log', 2, zeroblob(32), 20, 6, 1, NULL, NULL, 'America/New_York', 8)",
+        "INSERT INTO device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+            file_hash, file_bytes, read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
+            host_zone, rev)
+         VALUES (2, 'log', 90, randomblob(16), 0, 'playback.log', 2, zeroblob(32), 20, 6, 1,
+                 NULL, NULL, 'America/New_York', 8)",
     )
     .unwrap();
-    let segment = "INSERT INTO device_log_segment
-           (read_id, endpoint_id, log_name, generation, byte_offset, bytes, rev)
-         VALUES (1, 90, 'playback.log', 1, 0, X'6162', 8)";
-    db.execute_batch(segment).unwrap();
-    refused(&db, segment);
+    // Duplicate (endpoint, log, generation, byte_offset) or (read_group_uuid, segment_ordinal).
+    refused(
+        &db,
+        &read(3, 90, "randomblob(16)", 0, "0, X'6162'", "NULL, NULL, NULL"),
+    );
+    refused(
+        &db,
+        &read(3, 90, group_a, 0, "2, X'6364'", "NULL, NULL, NULL"),
+    );
     for sql in [
-        "UPDATE device_log_read SET host_zone = 'UTC'",
-        "DELETE FROM device_log_segment",
-        "UPDATE device_log_segment SET bytes = X'00'",
+        "UPDATE device_read SET host_zone = 'UTC'",
+        "DELETE FROM device_read",
     ] {
         refused(&db, sql);
     }
@@ -662,11 +684,11 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
     )
     .unwrap();
 
-    // Counter tables: endpoint kind checks, device_object matching, and immutability.
+    // Counter reads and snapshots: endpoint kind checks, device_object matching, and immutability.
     refused(
         &db,
-        "INSERT INTO device_counter_read (endpoint_id, read_at_ms, host_server_id, rev)
-         VALUES (1, 100, 1, 9)",
+        "INSERT INTO device_read (kind, endpoint_id, read_at_ms, host_server_id, rev)
+         VALUES ('counter', 1, 100, 1, 9)",
     );
     db.execute_batch(
         "INSERT INTO device_object
@@ -675,12 +697,12 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
          VALUES (2, 1, 1, (SELECT id FROM track LIMIT 1), 1, 1,
                  '0000000000000002', zeroblob(32), 1000, zeroblob(32),
                  zeroblob(32), 2, 9);
-         INSERT INTO device_counter_read (id, endpoint_id, read_at_ms, host_server_id, rev)
-         VALUES (1, 90, 100, 1, 9);
+         INSERT INTO device_read (id, kind, endpoint_id, read_at_ms, host_server_id, rev)
+         VALUES (10, 'counter', 90, 100, 1, 9);
          INSERT INTO device_counter_snapshot
            (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms, play_count,
              rating, rev)
-         VALUES (1, 90, 1, 2, '0000000000000002', 'read', 100, 2, 8, 9);",
+         VALUES (1, 90, 10, 2, '0000000000000002', 'read', 100, 2, 8, 9);",
     )
     .unwrap();
     // Contradictory object_key for device_object_id on snapshot must be rejected.
@@ -689,25 +711,86 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
         "INSERT INTO device_counter_snapshot
            (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms, play_count,
              rating, rev)
-         VALUES (2, 90, 1, 1, '0000000000000001', 'read', 100, 2, 8, 9)",
+         VALUES (2, 90, 10, 1, '0000000000000001', 'read', 100, 2, 8, 9)",
     );
-    // A counter play is of its file's source item, at its target's endpoint.
-    let play = |source_item: i64, device_object: &str| {
+    // A counter play references a matching counter read and its file's source item.
+    let play = |source_item: i64, device_object: &str, device_read: &str| {
         format!(
             "INSERT INTO history_observation
                (id, endpoint_id, external_key, kind, source_item_id, listener_id,
-                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_object_id,
-                record_version, record, rev)
+                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
+                device_object_id, record_version, record, rev)
              VALUES (950, 90, X'd1d1', 'device_counter', {source_item}, 1, 100, 100, 'none',
-                     {device_object}, 1, '{{}}', 9)"
+                     {device_read}, {device_object}, 1, '{{}}', 9)"
         )
     };
-    refused(&db, &play(2, "2"));
-    refused(&db, &play(1, "NULL"));
-    db.execute_batch(&play(1, "2")).unwrap();
+    // Cross-kind rejections: counter snapshot or counter observation cannot point
+    // at a 'log' device_read, nor can a device_log observation point at a 'counter' read.
+    db.execute_batch(
+        "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+         VALUES (99, randomblob(16), 'device_log', 'other.log', 9);
+         INSERT INTO device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name,
+            generation, file_hash, file_bytes, read_at_ms, host_server_id, rev)
+         VALUES
+           (11, 'log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0, 'playback.log',
+            1, randomblob(32), 10, 100, 1, 9);",
+    )
+    .unwrap();
+    refused(
+        &db,
+        "INSERT INTO device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name,
+            generation, file_hash, file_bytes, byte_offset, bytes, read_at_ms,
+            host_server_id, rev)
+         VALUES
+           (12, 'log', 99, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'playback.log',
+            1, randomblob(32), 10, 0, X'01', 100, 1, 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name,
+            generation, file_hash, file_bytes, byte_offset, bytes, read_at_ms,
+            host_server_id, rev)
+         VALUES
+           (12, 'log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'rotated.log',
+            1, randomblob(32), 10, 0, X'01', 100, 1, 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name,
+            generation, file_hash, file_bytes, byte_offset, bytes, read_at_ms,
+            host_server_id, rev)
+         VALUES
+           (12, 'log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'playback.log',
+            2, randomblob(32), 10, 0, X'01', 100, 1, 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO device_counter_snapshot
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
+            play_count, rating, rev)
+         VALUES (2, 90, 11, 2, '0000000000000002', 'read', 100, 2, 8, 9)",
+    );
+    refused(&db, &play(1, "2", "11"));
+    refused(
+        &db,
+        "INSERT INTO history_observation
+           (id, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
+            device_object_id, record_version, record, rev)
+         VALUES (951, 90, X'd2d2', 'device_log', 1, 1, 100, 100, 'none',
+                 10, 2, 1, '{}', 9)",
+    );
+    refused(&db, &play(2, "2", "10"));
+    refused(&db, &play(1, "NULL", "10"));
+    refused(&db, &play(1, "2", "NULL"));
+    db.execute_batch(&play(1, "2", "10")).unwrap();
     for sql in [
-        "UPDATE device_counter_read SET read_at_ms = 200",
-        "DELETE FROM device_counter_read",
+        "UPDATE device_read SET read_at_ms = 200",
+        "DELETE FROM device_read",
         "UPDATE device_counter_snapshot SET play_count = 3",
         "DELETE FROM device_counter_snapshot",
         "UPDATE history_observation SET record = '{}' WHERE id = 950",

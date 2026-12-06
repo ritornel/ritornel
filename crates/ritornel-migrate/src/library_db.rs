@@ -564,6 +564,7 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
     }
     copy_sources(transaction)?;
     let mut copied = Vec::new();
+    let mut play_event = None;
     for (table, kind, without_rowid) in tables {
         match table.as_str() {
             table if library_history::TABLES.contains(&table) => {}
@@ -598,7 +599,8 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
                         zstd_compress(body), body_hash, received_at_ms, rev
                  FROM v01.lookup_response",
             )?,
-            _ => copy_unchanged(transaction, &table, &kind, without_rowid)?,
+            "play_event" => play_event = Some((kind, without_rowid)),
+            _ => copy_unchanged_with(transaction, &table, &kind, without_rowid, &[])?,
         }
         copied.push(table);
     }
@@ -618,10 +620,51 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
          )
          UPDATE main.device_object SET replaces_object_id = c.object_id
          FROM candidates c WHERE device_object.id = c.id
-           AND c.new_matches = 1 AND c.action_matches = 1",
+           AND c.new_matches = 1 AND c.action_matches = 1;
+         WITH pruned AS (
+             SELECT o.id, old.id AS old_id,
+                    count(*) OVER (PARTITION BY o.id) AS new_matches,
+                    count(*) OVER (PARTITION BY old.id) AS old_matches
+             FROM main.device_object o
+             JOIN main.device_object old
+               ON old.device_id = o.device_id AND old.epoch_id = o.epoch_id
+              AND old.object_key = o.object_key AND old.end_reason = 'replaced'
+              AND old.ended_at_ms = o.written_at_ms AND old.id < o.id
+             WHERE o.replaces_object_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM main.device_object used
+                 WHERE used.replaces_object_id = old.id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM main.device_object other
+                 WHERE other.device_id = o.device_id AND other.epoch_id = o.epoch_id
+                   AND other.written_at_ms = old.ended_at_ms
+                   AND other.id <> o.id AND other.id > old.id
+                   AND other.replaces_object_id IS NULL
+               )
+         )
+         UPDATE main.device_object SET replaces_object_id = p.old_id
+         FROM pruned p WHERE device_object.id = p.id
+           AND p.new_matches = 1 AND p.old_matches = 1",
     )?;
     clear_pending_keys(transaction)?;
     library_history::take(transaction)?;
+    if let Some((kind, without_rowid)) = play_event {
+        copy_unchanged_with(
+            transaction,
+            "play_event",
+            &kind,
+            without_rowid,
+            &[(
+                "is_ours",
+                "EXISTS (SELECT 1 FROM main.play_event_observation peo
+                         JOIN main.history_observation o ON o.id = peo.observation_id
+                         WHERE peo.play_event_id = play_event.id
+                           AND peo.role = 'primary'
+                           AND o.kind IN ('listen', 'device_log', 'device_counter'))",
+            )],
+        )?;
+    }
     for (_, sql) in &triggers {
         transaction.execute_batch(sql)?;
     }
@@ -662,11 +705,12 @@ fn clear_pending_keys(tx: &Transaction<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn copy_unchanged(
+fn copy_unchanged_with(
     tx: &Transaction<'_>,
     table: &str,
     kind: &str,
     without_rowid: bool,
+    extra: &[(&str, &str)],
 ) -> Result<(), Error> {
     let old_table = match table {
         "device" => "sync_target",
@@ -693,6 +737,11 @@ fn copy_unchanged(
         from.push("rowid".to_owned());
     }
     for name in columns("main", table)? {
+        if let Some((_, expr)) = extra.iter().find(|&&(col, _)| col == name) {
+            into.push(format!("\"{name}\""));
+            from.push((*expr).to_owned());
+            continue;
+        }
         let source = match name.as_str() {
             "device_id" => "target_id",
             "device_object_id" => "sync_object_id",

@@ -765,7 +765,7 @@ pub(crate) fn catalog_changed(
         Some(inputs) => {
             // A play a correction that stands binds is found by no file's
             // placement.
-            let corrected = !crate::history_store::recording_overrides(connection)?.is_empty();
+            let corrected = crate::history_store::has_active_recording_overrides(connection)?;
             let entities = serde_json::to_string(&inputs.entities)?;
             bound_plays(connection, (!corrected).then_some(entities.as_str()))?
         }

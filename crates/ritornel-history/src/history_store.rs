@@ -346,7 +346,7 @@ const LINE_COLUMNS: &str = concat!(
     endpoint_log_clock_sql!("o.endpoint_id"),
     ", coalesce(r.host_zone, o.host_zone)
     FROM history_observation o
-    JOIN device_log_read r ON r.id = o.device_read_id
+    JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'log'
     JOIN device_object held ON held.id = o.device_object_id"
 );
 
@@ -452,21 +452,20 @@ pub enum CorrectionTargets {
 /// every source item, the recording and appearance read through their
 /// redirects. An appearance that leads to another recording's is no
 /// appearance of this one, as for a correction.
-pub(crate) fn bindings(
-    connection: &Connection,
-    only: Option<&BTreeSet<i64>>,
-) -> Result<HashMap<SourceItemKey, Binding>, Error> {
-    const BINDING: &str = "SELECT a.source_item_id,
-                coalesce(sr.successor_id, a.recording_id),
+const BINDING_SQL: &str = "SELECT a.source_item_id, coalesce(sr.successor_id, a.recording_id),
                 CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                           = coalesce(sr.successor_id, a.recording_id)
                      THEN coalesce(sta.successor_id, a.track_id) END
          FROM placement a
          LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
          LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-         LEFT JOIN track ta_canon
-           ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
+         LEFT JOIN track ta_canon ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
          LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id";
+
+pub(crate) fn bindings(
+    connection: &Connection,
+    only: Option<&BTreeSet<i64>>,
+) -> Result<HashMap<SourceItemKey, Binding>, Error> {
     let binding = |row: &Row<'_>| -> rusqlite::Result<(SourceItemKey, Binding)> {
         Ok((
             SourceItemKey::from_raw(row.get(0)?),
@@ -477,11 +476,12 @@ pub(crate) fn bindings(
         ))
     };
     let Some(only) = only else {
-        let mut statement = connection.prepare_cached(BINDING)?;
+        let mut statement = connection.prepare_cached(BINDING_SQL)?;
         let rows = statement.query_map([], binding)?;
         return Ok(rows.collect::<Result<_, _>>()?);
     };
-    let mut one = connection.prepare_cached(&format!("{BINDING} WHERE a.source_item_id = ?1"))?;
+    let mut one =
+        connection.prepare_cached(&format!("{BINDING_SQL} WHERE a.source_item_id = ?1"))?;
     let mut found = HashMap::new();
     for item in only {
         if let Some((item, bound)) = one.query_row([item], binding).optional()? {
@@ -972,7 +972,8 @@ pub(crate) const PLAY_COLUMNS: &str = "public_id, listener_id, recording_id, tra
     source_item_id, event_at_utc_ms, time_anchor, clock_basis, time_precision_ms, zone_name,
     zone_basis, utc_offset_minutes, local_date, month_day, local_hour, local_dow, calendar_basis,
     evidence_class, ms_played, track_duration_ms, outcome, counts, count_basis, play_rule_version,
-    grouper_version, excluded, context_kind, context_ref, shuffle, not_before_ms, not_after_ms";
+    grouper_version, excluded, context_kind, context_ref, shuffle, not_before_ms, not_after_ms,
+    is_ours";
 
 /// A play as its rows are written: [`PLAY_COLUMNS`] and its observations,
 /// the first first, each with its role and what joined it.
@@ -1029,6 +1030,7 @@ pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayR
         Value::from(play.shuffle),
         Value::from(time.bounds_ms.map(|(from, _)| from)),
         Value::from(time.bounds_ms.map(|(_, to)| to)),
+        Value::from(play.is_ours),
     ];
     let joined: HashMap<ObservationKey, derive::Joined> = play.joined.iter().copied().collect();
     let observations = play
@@ -1341,7 +1343,7 @@ pub(crate) fn derived_where(
                 pe.not_before_ms, pe.not_after_ms, pe.evidence_class, pe.ms_played,
                 pe.track_duration_ms, pe.outcome, pe.counts, pe.count_basis,
                 pe.play_rule_version, pe.grouper_version, pe.excluded, pe.context_kind,
-                hex(pe.context_ref), pe.shuffle,
+                hex(pe.context_ref), pe.shuffle, pe.is_ours,
                 (SELECT group_concat(observation_id || ':' || role || ':'
                                      || coalesce(joined_by, ''), ',')
                  FROM (SELECT observation_id, role, joined_by FROM play_event_observation
@@ -1385,10 +1387,14 @@ pub(crate) fn derived_where(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Builds a SQL `WHERE` predicate and parameter list for a window target on
-/// one observation table, omitting unconstrained clauses so SQLite can use
-/// indexes on `(endpoint_id, ...)`, `source_item_id`, and timestamps.
-fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::types::Value>) {
+/// Builds a SQL `WHERE` predicate and parameter list for a window target.
+/// Filters observations of an endpoint, optional source item, and half-open
+/// time bounds. Empty clauses are omitted so SQLite uses endpoint/time indexes.
+fn window_where(
+    window: Window,
+    from_col: &str,
+    to_col: &str,
+) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
     let mut clauses = vec!["o.endpoint_id = ?".to_owned()];
     let mut params = vec![Value::Integer(window.endpoint.raw())];
@@ -1397,24 +1403,30 @@ fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::typ
         params.push(Value::Integer(item.raw()));
     }
     if let Some(from) = window.from_ms {
-        clauses.push(format!("{time_column} >= ?"));
+        clauses.push(format!("{from_col} >= ?"));
         params.push(Value::Integer(from));
     }
     if let Some(to) = window.to_ms {
-        clauses.push(format!("{time_column} < ?"));
+        clauses.push(format!("{to_col} < ?"));
         params.push(Value::Integer(to));
     }
     (clauses.join(" AND "), params)
 }
 
-/// The observations matched by a window target on one endpoint: a listen
-/// or an import by when its source says it played; a device play, which its
-/// clock does not date, by when its play is dated, and one that is not dated
-/// by none.
+/// The observations matched by a window target on one endpoint: reported
+/// plays by when their source says they played, log plays by their derived
+/// instant, and undated counter plays when `[not_before_ms, not_after_ms]`
+/// lies inside the window.
 fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i64>, Error> {
-    let (reported, mut params) = window_where(window, "o.played_at_ms");
-    let (dated, dated_params) = window_where(window, "pe.event_at_utc_ms");
+    let (reported, mut params) = window_where(window, "o.played_at_ms", "o.played_at_ms");
+    let (dated, dated_params) = window_where(window, "pe.event_at_utc_ms", "pe.event_at_utc_ms");
+    let (bounded, bounded_params) = window_where(
+        window,
+        "pe.not_before_ms",
+        "max(pe.not_before_ms, pe.not_after_ms)",
+    );
     params.extend(dated_params);
+    params.extend(bounded_params);
     let mut statement = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          WHERE o.kind IN ('listen', 'import', 'stream_import') AND {reported}
@@ -1422,7 +1434,12 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
          SELECT o.id FROM history_observation o
          JOIN play_event_observation peo ON peo.observation_id = o.id
          JOIN play_event pe ON pe.id = peo.play_event_id
-         WHERE o.kind IN ('device_log', 'device_counter') AND {dated}"
+         WHERE o.kind = 'device_log' AND {dated}
+         UNION ALL
+         SELECT o.id FROM history_observation o
+         JOIN play_event_observation peo ON peo.observation_id = o.id
+         JOIN play_event pe ON pe.id = peo.play_event_id
+         WHERE o.kind = 'device_counter' AND {bounded}"
     ))?;
     let found = statement.query_map(rusqlite::params_from_iter(params), |row| row.get(0))?;
     Ok(found.collect::<Result<_, _>>()?)
@@ -1639,62 +1656,80 @@ fn correction_affected_observations(
     Ok(affected)
 }
 
-/// The plays with an observation of one of the source items the JSON array
-/// `param` names, as a condition on `pe`. A device line's source item is
-/// the one its sync object holds: every writer stores both from one row.
-pub(crate) fn plays_of_items(param: &str) -> String {
-    format!(
-        "pe.id IN (SELECT x.play_event_id FROM history_observation y
-                   JOIN play_event_observation x ON x.observation_id = y.id
-                   WHERE y.source_item_id IN (SELECT value FROM json_each({param}))) AND"
+/// Plays touched by any source item in the JSON array `?1`, with their
+/// member observations, read from `json_each(?1)` so SQLite never scans
+/// `play_event` or `history_observation`.
+pub(crate) const SCOPED_PLAY_CANDIDATES: &str = "WITH t AS (
+        SELECT DISTINCT x.play_event_id
+        FROM json_each(?1)
+        CROSS JOIN history_observation yo ON yo.source_item_id = json_each.value
+        CROSS JOIN play_event_observation x ON x.observation_id = yo.id
     )
-}
+    SELECT pe.id, pe.recording_id, pe.track_id,
+           pe.source_item_id, pe.event_at_utc_ms, pe.not_before_ms, pe.not_after_ms,
+           o.id, o.kind, peo.role, peo.joined_by,
+           o.endpoint_id, o.source_item_id, o.played_at_ms
+    FROM t
+    JOIN play_event pe ON pe.id = t.play_event_id
+    JOIN play_event_observation peo ON peo.play_event_id = pe.id
+    JOIN history_observation o ON o.id = peo.observation_id
+    ORDER BY pe.id, o.id";
 
-/// The device lines of moved source items that corroborate a play, which
-/// can move while the play's primary stays put or a correction holds it:
-/// of the JSON array `?1` when `scoped`, else of the items the write `?1`
-/// changed. Each `CROSS JOIN` keeps SQLite reading from the items.
+/// The device lines of moved source items that corroborate a play, or whose
+/// play has an echo observation whose correction may mask a placement move
+/// across `derive_lines`: of the JSON array `?1` when `scoped`, else of the
+/// items the write `?1` changed. Each `CROSS JOIN` keeps SQLite reading from
+/// the items.
 pub(crate) fn moved_repeats(scoped: bool) -> String {
     let moved = if scoped {
         "SELECT value AS id FROM json_each(?1)"
     } else {
-        "SELECT id FROM source_item WHERE rev = ?1"
+        "SELECT id FROM source_item WHERE rev = ?1
+         UNION SELECT source_item_id FROM placement WHERE rev = ?1
+         UNION SELECT p.source_item_id FROM entity_successor es
+               JOIN placement p ON p.recording_id = es.entity_id WHERE es.rev = ?1"
     };
-    format!(
+    let echo = "m.joined_by = 'repeat' OR (m.role = 'primary' AND EXISTS (
+        SELECT 1 FROM play_event_observation other
+        JOIN history_observation oo ON oo.id = other.observation_id
+        WHERE other.play_event_id = m.play_event_id AND oo.kind <> 'device_log'))";
+    let base = format!(
         "SELECT o.id FROM ({moved}) si
          CROSS JOIN history_observation o ON o.source_item_id = si.id
          CROSS JOIN play_event_observation m ON m.observation_id = o.id
-         WHERE m.joined_by = 'repeat' AND o.kind = 'device_log'"
+         WHERE o.kind = 'device_log' AND ({echo})"
+    );
+    if scoped {
+        return base;
+    }
+    format!(
+        "{base} UNION SELECT o.id FROM entity_successor es
+         JOIN history_adjustment adj
+           ON adj.recording_id = es.entity_id AND adj.verb = 'set_recording'
+         LEFT JOIN history_adjustment_target hat ON hat.adjustment_id = adj.observation_id
+         JOIN history_observation o ON o.kind = 'device_log'
+          AND (o.id = hat.target_observation_id OR (adj.target_endpoint_id = o.endpoint_id
+               AND (adj.source_item_id IS NULL OR adj.source_item_id = o.source_item_id)))
+         JOIN play_event_observation m ON m.observation_id = o.id
+         WHERE es.rev = ?1 AND ({echo})"
     )
 }
 
-/// A correction's observation, and the recording and appearance it binds to.
-type Override = (i64, Option<i64>, Option<i64>);
-
-/// Each `set_recording` correction that stands: none, unless one was made.
-pub(crate) fn recording_overrides(connection: &Connection) -> Result<Vec<Override>, Error> {
-    let made: bool = connection.query_row(
+fn load_set_recording_corrections(connection: &Connection) -> Result<Vec<Correction>, Error> {
+    if connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM history_adjustment WHERE verb = 'set_recording')",
         [],
         |row| row.get(0),
-    )?;
-    if !made {
-        return Ok(Vec::new());
+    )? {
+        corrections(connection)
+    } else {
+        Ok(Vec::new())
     }
-    let all = corrections(connection)?;
-    Ok(derive::active_recording_overrides(&all)
-        .into_iter()
-        .filter_map(|entry| {
-            let chosen = entry.recording?;
-            Some((
-                entry.observation.raw(),
-                chosen.binding.map(|binding| binding.recording.raw()),
-                chosen
-                    .binding
-                    .and_then(|binding| binding.appearance.map(TrackKey::raw)),
-            ))
-        })
-        .collect())
+}
+
+pub(crate) fn has_active_recording_overrides(connection: &Connection) -> Result<bool, Error> {
+    let all = load_set_recording_corrections(connection)?;
+    Ok(!derive::RecordingOverrides::build(&all).is_empty())
 }
 
 /// The plays whose binding is not what derivation would give them now: a
@@ -1702,27 +1737,10 @@ pub(crate) fn recording_overrides(connection: &Connection) -> Result<Vec<Overrid
 /// since they were derived. Of the plays of these source items alone, when
 /// `items` (a JSON array) is given.
 fn stale_bindings(connection: &Connection, items: Option<&str>) -> Result<BTreeSet<i64>, Error> {
-    let active = recording_overrides(connection)?;
-    let active = (!active.is_empty())
-        .then(|| serde_json::to_string(&active))
-        .transpose()?;
-    let sql = stale_bindings_sql(items.is_some(), active.is_some());
-    let params = rusqlite::params_from_iter(active.as_deref().into_iter().chain(items));
-    let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(params, |row| row.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-/// What [`stale_bindings`] asks: with the active corrections as `?1` when
-/// `overridden`, and then the source items when `scoped`.
-pub(crate) fn stale_bindings_sql(scoped: bool, overridden: bool) -> String {
-    let only = |param| match scoped {
-        true => plays_of_items(param),
-        false => String::new(),
-    };
-    if !overridden {
-        let only = only("?1");
-        return format!(
+    let all_corrections = load_set_recording_corrections(connection)?;
+    let overrides = derive::RecordingOverrides::build(&all_corrections);
+    if items.is_none() && overrides.is_empty() {
+        let mut statement = connection.prepare_cached(
             "SELECT peo.observation_id FROM play_event pe
              JOIN play_event_observation peo ON peo.play_event_id = pe.id
              LEFT JOIN placement a ON a.source_item_id = pe.source_item_id
@@ -1731,87 +1749,103 @@ pub(crate) fn stale_bindings_sql(scoped: bool, overridden: bool) -> String {
              LEFT JOIN track ta_canon
                ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
              LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
-             WHERE {only} (pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
+             WHERE pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
                 OR pe.track_id IS NOT
                    (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                               = coalesce(sr.successor_id, a.recording_id)
-                         THEN coalesce(sta.successor_id, a.track_id) END))"
-        );
+                         THEN coalesce(sta.successor_id, a.track_id) END)",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        return Ok(rows.collect::<Result<_, _>>()?);
     }
 
-    // With active `set_recording` corrections, compute the winning override
-    // per play set-wise in SQL and compare each play against its winner (or
-    // against its source item's assignment when no override matches it).
-    let only = only("?2");
-    format!(
-        "WITH active(corr_id, want_rec, want_app) AS (
-             SELECT CAST(json_extract(value, '$[0]') AS INTEGER),
-                    CAST(json_extract(value, '$[1]') AS INTEGER),
-                    CAST(json_extract(value, '$[2]') AS INTEGER)
-             FROM json_each(?1)
-         ),
-         active_win AS (
-             SELECT a.corr_id, a.want_rec, a.want_app,
-                    oc.target_endpoint_id AS endpoint_id,
-                    oc.source_item_id,
-                    oc.target_from_utc_ms AS from_ms,
-                    oc.target_to_utc_ms AS to_ms
-             FROM active a
-             JOIN history_adjustment oc ON oc.observation_id = a.corr_id
-             WHERE oc.target_endpoint_id IS NOT NULL
-         ),
-         matched(play_event_id, corr_id, want_rec, want_app) AS (
-             SELECT peo.play_event_id, a.corr_id, a.want_rec, a.want_app
-             FROM active a
-             JOIN history_adjustment_target ct ON ct.adjustment_id = a.corr_id
-             JOIN play_event_observation peo ON peo.observation_id = ct.target_observation_id
-             UNION ALL
-             SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
-             FROM active_win w
-             JOIN history_observation o
-               ON o.endpoint_id = w.endpoint_id
-              AND o.kind IN ('listen', 'import', 'stream_import')
-              AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
-              AND (w.from_ms IS NULL OR o.played_at_ms >= w.from_ms)
-              AND (w.to_ms IS NULL OR o.played_at_ms < w.to_ms)
-             JOIN play_event_observation peo ON peo.observation_id = o.id
-             UNION ALL
-             SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
-             FROM active_win w
-             JOIN history_observation o
-               ON o.endpoint_id = w.endpoint_id
-              AND o.kind IN ('device_log', 'device_counter')
-              AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
-             JOIN play_event_observation peo ON peo.observation_id = o.id
-             JOIN play_event pe
-               ON pe.id = peo.play_event_id
-              AND (w.from_ms IS NULL OR pe.event_at_utc_ms >= w.from_ms)
-              AND (w.to_ms IS NULL OR pe.event_at_utc_ms < w.to_ms)
-         ),
-         winner AS (
-             SELECT play_event_id, want_rec, want_app,
-                    ROW_NUMBER() OVER (PARTITION BY play_event_id ORDER BY corr_id DESC) AS rn
-             FROM matched
-         )
-         SELECT peo.observation_id
+    type Cand = (
+        i64,
+        Option<Binding>,
+        Option<SourceItemKey>,
+        Vec<derive::StoredPlayMember>,
+    );
+    let mut statement = connection.prepare_cached(if items.is_some() {
+        SCOPED_PLAY_CANDIDATES
+    } else {
+        "SELECT pe.id, pe.recording_id, pe.track_id, pe.source_item_id,
+                pe.event_at_utc_ms, pe.not_before_ms, pe.not_after_ms,
+                o.id, o.kind, peo.role, peo.joined_by,
+                o.endpoint_id, o.source_item_id, o.played_at_ms
          FROM play_event pe
-         LEFT JOIN winner w ON w.play_event_id = pe.id AND w.rn = 1
-         LEFT JOIN placement a ON a.source_item_id = pe.source_item_id
-         LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-         LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-         LEFT JOIN track ta_canon
-           ON ta_canon.id = coalesce(sta.successor_id, a.track_id)
-         LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
          JOIN play_event_observation peo ON peo.play_event_id = pe.id
-         WHERE {only} ((w.play_event_id IS NOT NULL
-                AND (pe.recording_id IS NOT w.want_rec OR pe.track_id IS NOT w.want_app))
-            OR (w.play_event_id IS NULL
-                AND (pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
-                     OR pe.track_id IS NOT
-                        (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
-                                   = coalesce(sr.successor_id, a.recording_id)
-                              THEN coalesce(sta.successor_id, a.track_id) END))))"
-    )
+         JOIN history_observation o ON o.id = peo.observation_id
+         ORDER BY pe.id, o.id"
+    })?;
+    let mut rows = statement.query(rusqlite::params_from_iter(items))?;
+    let mut candidates: Vec<Cand> = Vec::new();
+    let mut needed_items = BTreeSet::new();
+    let mut current: Option<Cand> = None;
+    while let Some(row) = rows.next()? {
+        let pe_id: i64 = row.get(0)?;
+        if current.as_ref().is_some_and(|c| c.0 != pe_id) {
+            candidates.extend(current.take());
+        }
+        let kind_str: String = row.get(8)?;
+        let bounds = row.get::<_, Option<i64>>(5)?.zip(row.get(6)?);
+        let Some(wt) = derive::ObservationWindowTime::for_stored_kind(
+            &kind_str,
+            row.get(13)?,
+            row.get(4)?,
+            bounds,
+        ) else {
+            continue;
+        };
+        if current.is_none() {
+            let source_item: Option<i64> = row.get(3)?;
+            if items.is_some() {
+                needed_items.extend(source_item);
+            }
+            let rec: Option<i64> = row.get(1)?;
+            let track = row.get::<_, Option<i64>>(2)?.map(TrackKey::from_raw);
+            let stored = rec.map(|r| Binding {
+                recording: RecordingKey::from_raw(r),
+                appearance: track,
+            });
+            current = Some((
+                pe_id,
+                stored,
+                source_item.map(SourceItemKey::from_raw),
+                Vec::new(),
+            ));
+        }
+        if let Some(entry) = current.as_mut() {
+            let member_si: Option<i64> = row.get(12)?;
+            if items.is_some() {
+                needed_items.extend(member_si);
+            }
+            entry.3.push(derive::StoredPlayMember {
+                observation: ObservationKey::from_raw(row.get(7)?),
+                endpoint: EndpointKey::from_raw(row.get(11)?),
+                source_item: member_si.map(SourceItemKey::from_raw),
+                window_time: wt,
+                primary: row.get::<_, String>(9)? == "primary",
+                device_log: kind_str == "device_log",
+                joined_repeat: row.get::<_, Option<String>>(10)?.as_deref() == Some("repeat"),
+            });
+        }
+    }
+    candidates.extend(current.take());
+
+    let item_bindings = if candidates.is_empty() || (items.is_some() && needed_items.is_empty()) {
+        HashMap::new()
+    } else {
+        bindings(connection, items.is_some().then_some(&needed_items))?
+    };
+    let mut stale = BTreeSet::new();
+    for (_, stored, source_item, members) in candidates {
+        if derive::play_binding_stale(stored, source_item, &members, &overrides, |item| {
+            item_bindings.get(&item).copied()
+        }) {
+            stale.extend(members.iter().map(|m| m.observation.raw()));
+        }
+    }
+    Ok(stale)
 }
 
 /// What a change to the catalog moves, in its write: plays follow their

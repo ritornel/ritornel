@@ -133,6 +133,13 @@ pub(super) fn resolve(connection: &Connection, plan: &Plan, now_ms: i64) -> Resu
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
             row.get(0)
         })?;
+    if plan
+        .narrow
+        .iter()
+        .any(|p| matches!(p, Predicate::PlayedWithin { .. }))
+    {
+        ritornel_store::HistorySnapshotToken::take(connection)?;
+    }
     let (ids, sections) = match plan.kind {
         ListKind::Artists => artists(connection, plan)?,
         ListKind::Albums => albums(connection, plan, now_ms)?,
