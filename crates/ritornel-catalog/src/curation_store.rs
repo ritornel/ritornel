@@ -116,10 +116,10 @@ struct AliasRecord {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EntityMergeRecord {
-    pub(crate) entity_kind: String,
-    pub(crate) from_entity_id: i64,
-    pub(crate) to_entity_id: i64,
+struct EntityMergeRecord {
+    entity_kind: String,
+    from_entity_id: i64,
+    to_entity_id: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

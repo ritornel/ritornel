@@ -413,22 +413,6 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     .collect();
 
     let wm = watermarks(connection)?;
-    let last_proj_rev: i64 = if wm.projected_catalog_rev == 0 {
-        connection.query_row(
-            "SELECT max(
-               coalesce((SELECT max(rev) FROM library_revision WHERE method = ?1), 0),
-               coalesce((SELECT max(a.rev) FROM placement a
-                         JOIN source_item si ON si.id = a.source_item_id
-                         WHERE si.item_kind = 'file'), 0),
-               coalesce((SELECT max(rev) FROM entity_emptied_memory), 0)
-             )",
-            [super::CATALOG_PROJECT_METHOD],
-            |r| r.get(0),
-        )?
-    } else {
-        0
-    };
-
     let mut current: HashMap<SourceItemKey, Current> = HashMap::new();
     let mut placement_groups: HashMap<ReleaseKey, ReleaseGroupKey> = HashMap::new();
     let mut disagreed_releases: HashSet<ReleaseKey> = HashSet::new();
@@ -437,7 +421,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     let mut placement_stmt = connection.prepare(
         "SELECT a.source_item_id, a.recording_id, a.track_id, a.release_id, a.release_group_id,
                 a.method, a.by_user, a.needs_review, a.across_albums,
-                si.item_kind, si.retired_at_ms, si.rev, a.rev, coalesce(lr.catalog_revision, 0)
+                si.item_kind, si.retired_at_ms, coalesce(lr.catalog_revision, 0)
          FROM placement a
          JOIN source_item si ON si.id = a.source_item_id
          LEFT JOIN library_revision lr ON lr.rev = si.rev
@@ -463,13 +447,8 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
             placement_apps.push((app, recording, release));
         }
         if let Some(at) = r.get::<_, Option<i64>>(10)? {
-            let (si_rev, a_rev, si_cat_rev): (i64, i64, i64) = (r.get(11)?, r.get(12)?, r.get(13)?);
-            let unprojected_retire = if wm.projected_catalog_rev > 0 {
-                si_cat_rev > wm.projected_catalog_rev
-            } else {
-                si_rev > last_proj_rev && a_rev <= last_proj_rev
-            };
-            if !unprojected_retire {
+            let si_cat_rev: i64 = r.get(11)?;
+            if wm.projected_catalog_rev == 0 || si_cat_rev <= wm.projected_catalog_rev {
                 retired_at_by_item.insert(item, at);
             }
         }
@@ -754,36 +733,21 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     )?;
 
     let ek = EntityKey::from_raw;
-    let mut pre_wipe: HashMap<EntityKey, EntityKey> = HashMap::new();
-    let eff_map = if shown.successors.is_empty() && !library.emptied_memory.is_empty() {
-        let merges: Vec<(String, i64, Option<i64>)> = rows(
-            connection,
-            "SELECT m.record, m.rev, w.rev FROM curation_decision m
-             LEFT JOIN curation_decision w ON w.withdraws_id = m.id
-             WHERE m.kind = 'entity_merge' ORDER BY m.id ASC",
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        for (json, mr, wr) in merges {
-            let m: crate::curation_store::EntityMergeRecord = serde_json::from_str(&json)?;
-            if Kind::parse_entity_kind(&m.entity_kind) == Some(Kind::Release)
-                && let Some(&(er, _)) = library
-                    .emptied_memory
-                    .get(&(Kind::Release, ek(m.from_entity_id)))
-                && wr.map_or(er >= mr, |w| w > er)
-            {
-                pre_wipe.insert(ek(m.from_entity_id), ek(m.to_entity_id));
-            }
-        }
-        &pre_wipe
-    } else {
-        &shown.successors
-    };
     let mut live_members: EntityMembers = HashMap::new();
     let mut retired_slots = Vec::new();
     for (&item, cur) in &current {
-        let r_eff = cur
-            .release
-            .map(|r| ReleaseKey::from_raw(follow_merge(eff_map, ek(r.raw())).raw()));
+        let r_eff = cur.release.map(|r| {
+            if !shown.successors.is_empty() {
+                ReleaseKey::from_raw(follow_merge(&shown.successors, ek(r.raw())).raw())
+            } else if library
+                .emptied_memory
+                .contains_key(&(Kind::Release, ek(r.raw())))
+            {
+                follow_merge(&library.release_merges, r)
+            } else {
+                r
+            }
+        });
         let g_eff = r_eff.and_then(|r| {
             shown
                 .releases
