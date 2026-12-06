@@ -20,6 +20,7 @@
 
 mod clock;
 pub mod cold;
+pub mod curation;
 mod entropy;
 mod error;
 pub mod history_record;
@@ -50,6 +51,7 @@ pub const LIBRARY_SCHEMA_VERSION: i64 = migrate::LIBRARY.len() as i64;
 pub const SERVER_SCHEMA_VERSION: i64 = migrate::SERVER.len() as i64;
 
 pub use clock::{Clock, SystemClock};
+pub use curation::{ExcludeRecord, active_curation_rows, active_exclusions};
 pub use entropy::{Entropy, OsEntropy};
 pub use error::Error;
 pub use history_record::HistorySnapshotToken;

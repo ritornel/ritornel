@@ -30,6 +30,7 @@ use ritornel_domain::propose::PROPOSER_VERSION;
 use ritornel_domain::reply::READER_VERSION;
 use ritornel_domain::values::{self, Value};
 use ritornel_domain::{EXTRACTOR_VERSION, Policy};
+use ritornel_store::{ExcludeRecord, active_curation_rows};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -96,13 +97,6 @@ struct MetadataEditRecord {
     entity_id: i64,
     field: String,
     value: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExcludeRecord {
-    source_item_id: i64,
-    recording_id: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,19 +171,6 @@ fn insert_decision_with_id<T: Serialize>(
             write.rev(),
         ])?;
     Ok((connection.last_insert_rowid(), id))
-}
-
-fn active_rows_of_kind(connection: &Connection, kind: &str) -> Result<Vec<(i64, String)>, Error> {
-    let mut stmt = connection.prepare_cached(
-        "SELECT d.id, d.record FROM curation_decision d
-         WHERE d.kind = ?1
-           AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
-         ORDER BY d.id ASC",
-    )?;
-    let out = stmt
-        .query_map([kind], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    Ok(out)
 }
 
 /// Applies pre-fetched active `(id, kind, record)` rows from `curation_decision`
@@ -375,7 +356,7 @@ pub(crate) fn apply_active_decision_rows(
 /// Active `release_id -> release_group_id` owner choices.
 fn release_group_choices(connection: &Connection) -> Result<HashMap<i64, i64>, Error> {
     let mut choices = HashMap::new();
-    for (_, record) in active_rows_of_kind(connection, "release_group_choice")? {
+    for (_, record) in active_curation_rows(connection, "release_group_choice")? {
         let rec: GroupChoiceRecord = serde_json::from_str(&record)?;
         if let Some(release_id) = rec.release_id {
             choices.insert(release_id, rec.release_group_id);
@@ -427,7 +408,7 @@ fn withdraw_edit(write: &Write<'_>, request: &WriteRequest, id: i64) -> Result<(
 /// confirm that transitively rests on one of them, oldest first.
 pub(crate) fn with_dependents(connection: &Connection, answers: &[i64]) -> Result<Vec<i64>, Error> {
     let mut edges: Vec<(i64, i64)> = Vec::new();
-    for (id, record) in active_rows_of_kind(connection, "confirm")? {
+    for (id, record) in active_curation_rows(connection, "confirm")? {
         let rec: AnswerRecord = serde_json::from_str(&record)?;
         edges.extend(rec.depends_on.into_iter().map(|dep| (id, dep)));
     }
@@ -750,7 +731,7 @@ fn find_active_metadata_edit(
     entity_id: i64,
     field: &str,
 ) -> Result<Option<i64>, Error> {
-    for (id, record) in active_rows_of_kind(connection, "metadata_edit")?
+    for (id, record) in active_curation_rows(connection, "metadata_edit")?
         .into_iter()
         .rev()
     {

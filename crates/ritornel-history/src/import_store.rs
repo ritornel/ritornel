@@ -22,7 +22,6 @@ use ritornel_domain::scrobble::{Appearance, Catalog, Recording, Scrobbled, Verdi
 use ritornel_domain::{ObservationKey, RecordingKey, TrackKey};
 use ritornel_source::{Batch, Love, LovesStored, Stored};
 use rusqlite::{Connection, OptionalExtension};
-use serde::Deserialize;
 
 use crate::history_store::{INGEST_METHOD, SHIFTED_READ, rebind, record_of, rederive_new};
 use crate::history_streams::IN_FORCE;
@@ -246,13 +245,6 @@ fn wanted(
 /// one.
 type Exclusions = HashMap<i64, HashSet<RecordingKey>>;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExcludeRecord {
-    source_item_id: i64,
-    recording_id: i64,
-}
-
 fn exclusions(connection: &Connection) -> Result<Exclusions, Error> {
     let mut succ_stmt = connection.prepare_cached(
         "SELECT entity_id, successor_id FROM entity_successor WHERE kind = 'recording'",
@@ -260,15 +252,8 @@ fn exclusions(connection: &Connection) -> Result<Exclusions, Error> {
     let succ: HashMap<i64, i64> = succ_stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut stmt = connection.prepare_cached(
-        "SELECT d.record FROM curation_decision d
-         WHERE d.kind = 'exclude'
-           AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
-         ORDER BY d.id",
-    )?;
     let mut found: Exclusions = HashMap::new();
-    for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
-        let rec: ExcludeRecord = serde_json::from_str(&row?)?;
+    for rec in ritornel_store::active_exclusions(connection)? {
         let canonical = succ
             .get(&rec.recording_id)
             .copied()
