@@ -32,7 +32,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ritornel_contract::Id;
+use ritornel_catalog::list::{discography, fold as list_fold};
+use ritornel_contract::{Id, RecordType, Shelf};
 use ritornel_domain::normalize::fold;
 use rusqlite::Connection;
 
@@ -653,12 +654,14 @@ impl Rows {
         statements
             .entity
             .execute((artist, "artist", public_id, write.rev()))?;
+        let filed = list_fold::filed_text(name, sort_name);
         statements.artist.execute((
             artist,
             public_id,
             name,
             sort_name,
             &match_name,
+            filed,
             write.rev(),
         ))?;
         if !match_name.is_empty() {
@@ -727,7 +730,7 @@ impl Rows {
             .artist
             .and_then(|index| artists.get(index))
             .unwrap_or(&various);
-        let (_, credit) =
+        let (owner_artist, credit) =
             self.artist(write, statements, &owner.name, owner.sort_name.as_deref())?;
         let picture = match painted {
             Some(painted) => Some(self.picture(write, statements, painted)?),
@@ -769,13 +772,18 @@ impl Rows {
 
         // The recordings, which every version shares.
         let mut recordings = Vec::with_capacity(album.recordings.len());
+        let mut guest_artists = Vec::new();
         for (title, _, by) in &album.recordings {
             let key = self.key("entity");
             let public_id = self.public_id();
             let track_credit = match by.and_then(|index| artists.get(index)) {
                 Some(by) => {
-                    self.artist(write, statements, &by.name, by.sort_name.as_deref())?
-                        .1
+                    let (aid, cid) =
+                        self.artist(write, statements, &by.name, by.sort_name.as_deref())?;
+                    if aid != owner_artist {
+                        guest_artists.push(aid);
+                    }
+                    cid
                 }
                 None => credit,
             };
@@ -790,6 +798,7 @@ impl Rows {
 
         let mut tracks = 0;
         let mut first_release: Option<i64> = None;
+        let shown_tracks = album.versions.first().map_or(0, |v| v.tracks);
         for (number, version) in album.versions.iter().enumerate() {
             let release = self.key("entity");
             if first_release.is_none() {
@@ -797,9 +806,13 @@ impl Rows {
             }
             let public_id = self.public_id();
             let year = album.dated.then_some(version.year);
+            let sort_year = first_year.or(year);
             statements
                 .entity
                 .execute((release, "release", public_id, rev))?;
+            let filed_artist = list_fold::filed_text(&owner.name, owner.sort_name.as_deref());
+            let filed_title = list_fold::filed_text(&version.title, None);
+            let plain_title = list_fold::sort_text(&version.title, None);
             statements.release.execute((
                 release,
                 public_id,
@@ -809,8 +822,48 @@ impl Rows {
                 year.map(|year| year.to_string()),
                 year,
                 picture,
+                group,
+                i64::from(number == 0),
+                filed_artist,
+                &filed_title,
+                plain_title,
+                sort_year,
+                album.added_ms,
                 rev,
             ))?;
+            if number == 0 {
+                let ptype = album.typed.then_some(match album.kind {
+                    Kind::Album => RecordType::Album,
+                    Kind::Ep => RecordType::Ep,
+                    Kind::Single => RecordType::Single,
+                });
+                let marks: Vec<String> = album.marks.iter().map(|m| (*m).to_owned()).collect();
+                let shelf = match discography::shelf(ptype, &marks, true) {
+                    Shelf::Albums => 0_i64,
+                    Shelf::Singles => 1,
+                    Shelf::Live => 2,
+                    Shelf::Collections => 3,
+                    Shelf::AppearsOn => 4,
+                };
+                statements.shelf.execute((
+                    owner_artist,
+                    shelf,
+                    first_year,
+                    &filed_title,
+                    group,
+                    rev,
+                ))?;
+                for &guest_artist in &guest_artists {
+                    statements.shelf.execute((
+                        guest_artist,
+                        4_i64,
+                        first_year,
+                        &filed_title,
+                        group,
+                        rev,
+                    ))?;
+                }
+            }
             let per_disc = album
                 .recordings
                 .len()
@@ -866,6 +919,8 @@ impl Rows {
                             .and_then(|index| artists.get(index))
                             .map(|artist| artist.name.as_str()),
                         album: &version.title,
+                        year: first_year.or(year),
+                        listed: number == 0 || index >= shown_tracks,
                     },
                 )?;
                 tracks += 1;
@@ -889,6 +944,13 @@ impl Rows {
         statements
             .entity
             .execute((appearance, "track", appearance_id, rev))?;
+        let filed_title = list_fold::filed_text(track.title, None);
+        let filed_album_artist = track
+            .release
+            .map(|_| list_fold::filed_text(track.album_artist.unwrap_or("Various Artists"), None));
+        let album_title = track
+            .release
+            .map(|_| list_fold::sort_text(track.album, None));
         statements.track.execute((
             appearance,
             appearance_id,
@@ -900,6 +962,11 @@ impl Rows {
             track.track,
             track.duration,
             track.added,
+            i64::from(track.listed),
+            filed_title,
+            filed_album_artist,
+            track.year,
+            album_title,
             rev,
         ))?;
         let asset = self.key("audio_asset");
@@ -1050,6 +1117,7 @@ struct Statements<'a> {
     revision_image: rusqlite::Statement<'a>,
     search_text: rusqlite::Statement<'a>,
     shows: rusqlite::Statement<'a>,
+    shelf: rusqlite::Statement<'a>,
     current_revision: rusqlite::Statement<'a>,
 }
 
@@ -1059,6 +1127,11 @@ impl<'a> Statements<'a> {
             shows: connection.prepare(
                 "UPDATE release_group SET display_release_id = ?1 WHERE id = ?2",
             )?,
+            shelf: connection.prepare(
+                "INSERT OR IGNORE INTO artist_tile_shelf
+                   (artist_id, shelf, year, filed_title, tile_key, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?,
             current_revision: connection.prepare(
                 "UPDATE source_item SET current_revision_id = ?1 WHERE id = ?2",
             )?,
@@ -1067,44 +1140,55 @@ impl<'a> Statements<'a> {
             )?,
             artist: connection.prepare(
                 "INSERT INTO artist
-                   (id, public_id, display_name, display_sort_name, match_name, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                   (id, public_uuid, display_name, display_sort_name, match_name, listed,
+                    filed_name, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
             )?,
             artist_credit: connection.prepare("INSERT INTO artist_credit (id, display_text, rev) VALUES (?1, ?2, ?3)")?,
             artist_credit_name: connection.prepare("INSERT INTO artist_credit_name (artist_credit_id, position, artist_id, credited_name, rev)
                  VALUES (?1, 0, ?2, ?3, ?4)")?,
             picture: connection.prepare("INSERT INTO image
-              (id, public_id, content_hash, mime_type, width, height, size_bytes, rev)
+              (id, public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
                  VALUES (?1, ?2, ?3, 'image/jpeg', ?4, ?4, ?5, ?6)")?,
-            release_group: connection.prepare("INSERT INTO release_group (id, public_id, display_release_id, display_primary_type,
-                                            display_first_date, display_first_year, rev,
-                                            display_secondary_types_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?,
+            release_group: connection.prepare(
+                "INSERT INTO release_group
+                   (id, public_uuid, display_release_id, display_primary_type,
+                    display_first_date, display_first_year, rev, display_secondary_types_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?,
             recording: connection.prepare(
                 "INSERT INTO recording
-                   (id, public_id, display_title, display_artist_credit_id, rev)
+                   (id, public_uuid, display_title, display_artist_credit_id, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?,
             release: connection.prepare(
                 "INSERT INTO release
-                   (id, public_id, release_group_id, display_title, display_artist_credit_id,
-                    display_date, display_year, display_image_id, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                   (id, public_uuid, release_group_id, display_title, display_artist_credit_id,
+                    display_date, display_year, display_image_id, tile_key, listed, filed_artist,
+                    filed_title, plain_title, sort_year, added_at_ms, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )?,
             track: connection.prepare(
                 "INSERT INTO track
-                   (id, public_id, recording_id, release_id, display_title,
+                   (id, public_uuid, recording_id, release_id, display_title,
                     display_artist_credit_id, display_disc_number, display_track_number,
-                    display_duration_ms, display_added_at_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    display_duration_ms, display_added_at_ms, listed, filed_title,
+                    filed_album_artist, album_year, album_title, plays, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16)",
             )?,
-            audio_asset: connection.prepare("INSERT INTO audio_asset (id, public_id, hash_scheme, audio_hash, codec, sample_rate_hz,
-                                          channel_layout, bit_depth, bitrate_kbps, lossless, duration_ms, rev)
-                 VALUES (?1, ?2, 1, ?3, ?4, ?5, 'stereo', ?6, ?7, ?8, ?9, ?10)")?,
-            source_item: connection.prepare("INSERT INTO source_item (id, public_id, source_instance_id, item_kind, provider_key,
-                                          current_revision_id, current_recording_id, size_bytes,
-                                          mtime_ms, first_seen_at_ms, rev)
-                 VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, ?7, ?8, ?8, ?9)")?,
+            audio_asset: connection.prepare(
+                "INSERT INTO audio_asset
+                   (id, public_uuid, hash_scheme, audio_hash, codec, sample_rate_hz,
+                    channel_layout, bit_depth, bitrate_kbps, lossless, duration_ms, rev)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5, 'stereo', ?6, ?7, ?8, ?9, ?10)",
+            )?,
+            source_item: connection.prepare(
+                "INSERT INTO source_item
+                   (id, public_uuid, source_instance_id, item_kind, provider_key,
+                    current_revision_id, current_recording_id, size_bytes,
+                    mtime_ms, first_seen_at_ms, rev)
+                 VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+            )?,
             source_item_revision: connection.prepare("INSERT INTO source_item_revision (id, source_item_id, revision_no, payload_hash,
                     payload_zstd, audio_asset_id, observed_at_ms, rev, container)
                  VALUES (?1, ?2, 1, ?3, zstd_compress(?4), ?5, ?6, ?7, ?8)")?,
@@ -1149,6 +1233,8 @@ struct Track<'a> {
     artist: &'a str,
     album_artist: Option<&'a str>,
     album: &'a str,
+    year: Option<i64>,
+    listed: bool,
 }
 
 /// Text as a JSON string.
@@ -1527,7 +1613,8 @@ impl Churn {
             let Some(rows) = held.as_mut() else {
                 return Ok(String::new());
             };
-            let picture = rows.picture(write, &mut Statements::new(write.connection())?, &painted)?;
+            let picture =
+                rows.picture(write, &mut Statements::new(write.connection())?, &painted)?;
             // The picture needs a file beside it to be read from: a source
             // item that holds it, as a scan would have found.
             let item = rows.key("source_item");
@@ -1535,8 +1622,9 @@ impl Churn {
             let item_id = rows.public_id();
             let connection = write.connection();
             connection.execute(
-                "INSERT INTO source_item (id, public_id, source_instance_id, item_kind, provider_key,
-                                          current_revision_id, first_seen_at_ms, rev)
+                "INSERT INTO source_item
+                   (id, public_uuid, source_instance_id, item_kind, provider_key,
+                    current_revision_id, first_seen_at_ms, rev)
                  VALUES (?1, ?2, ?3, 'file', ?4, NULL, ?5, ?6)",
                 (item, item_id, rows.instance, &path, now_ms, write.rev()),
             )?;
@@ -1591,6 +1679,10 @@ impl Churn {
                  VALUES (?3, 'release', ?1, ?2)",
                 (into, rev, release),
             )?;
+            connection.execute(
+                "UPDATE release SET listed = 0, tile_key = NULL WHERE id = ?1",
+                [release],
+            )?;
             for appearance in &appearances {
                 connection.execute(
                     "UPDATE entity_successor
@@ -1602,6 +1694,10 @@ impl Churn {
                     "INSERT OR IGNORE INTO entity_successor (entity_id, kind, successor_id, rev)
                      VALUES (?3, 'track', ?1, ?2)",
                     (into_appearance, rev, appearance),
+                )?;
+                connection.execute(
+                    "UPDATE track SET listed = 0, filed_title = NULL WHERE id = ?1",
+                    [appearance],
                 )?;
                 connection.execute("DELETE FROM search_text WHERE rowid = ?1", [appearance])?;
             }

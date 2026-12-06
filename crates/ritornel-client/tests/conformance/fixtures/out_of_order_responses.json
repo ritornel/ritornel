@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 15,
+  "contractVersion": 16,
   "name": "out_of_order_responses",
   "description": "Real ritornel-server responses delivered out of request order for concurrent players.list and jobs.list calls.",
   "sessions": [
@@ -13,7 +13,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 15,
+              "contractVersion": 16,
               "kind": "cli",
               "minContractVersion": 15,
               "name": "conformance-client",
@@ -50,7 +50,7 @@
                 "curation.lookup",
                 "lastfm"
               ],
-              "contractVersion": 15,
+              "contractVersion": 16,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxViews": 16,

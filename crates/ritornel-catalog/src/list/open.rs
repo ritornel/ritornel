@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use ritornel_contract::{FILTER_VERSION, Id, ListKind, Predicate, Query, Section, Shelf, SortKey};
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{ListError, View, discography, fold, narrow, reached, reached_release};
+use super::{ListError, View, discography, fold, narrow};
 use crate::Error;
 
 /// A query, checked against what its kind of list takes.
@@ -140,11 +140,12 @@ pub(super) fn resolve(connection: &Connection, plan: &Plan, now_ms: i64) -> Resu
     {
         ritornel_store::HistorySnapshotToken::take(connection)?;
     }
-    let (ids, sections) = match plan.kind {
+    let (mut ids, sections) = match plan.kind {
         ListKind::Artists => artists(connection, plan)?,
         ListKind::Albums => albums(connection, plan, now_ms)?,
         ListKind::Songs => songs(connection, plan, now_ms)?,
     };
+    ids.shrink_to_fit();
     let narrowed = |by: fn(&Predicate) -> bool| plan.narrow.iter().any(by);
     Ok(View {
         kind: plan.kind,
@@ -181,50 +182,206 @@ fn sections<T>(items: &[T], label: impl Fn(&T) -> String) -> Vec<Section> {
 
 // ---------------------------------------------------------------- artists
 
-struct ArtistEntry {
-    id: i64,
-    key: String,
-}
-
 fn artists(connection: &Connection, plan: &Plan) -> Result<(Vec<i64>, Vec<Section>), Error> {
-    // Those who have a record: the artists a release's credit names. A
-    // name that only appears in a song's credit ("Drake feat. Rihanna",
-    // which is never split) is not filed among them.
-    let mut statement = connection.prepare(concat!(
-        "SELECT a.id, a.display_name, a.display_sort_name
+    let mut statement = connection.prepare(
+        "SELECT a.id, a.display_name, a.display_sort_name, a.filed_name
          FROM artist a
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
-           AND a.id IN (
-             SELECT coalesce(sca.successor_id, acn.artist_id)
-             FROM release r
-             CROSS JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-             LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
-             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
-        reached_release!("r"),
-        ")"
-    ))?;
-    let mut entries = Vec::new();
+         WHERE a.listed = 1
+         ORDER BY a.filed_name, a.id",
+    )?;
+    let mut ids = Vec::new();
+    let mut keys = Vec::new();
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let name: Option<String> = row.get(1)?;
-        let sort_name: Option<String> = row.get(2)?;
-        let name = name.unwrap_or_default();
-        if let Some(needle) = &plan.text
-            && !fold::matches(&name, needle)
-            && !sort_name
-                .as_deref()
-                .is_some_and(|sort_name| fold::matches(sort_name, needle))
-        {
-            continue;
+        if let Some(needle) = &plan.text {
+            let name: Option<String> = row.get(1)?;
+            let sort_name: Option<String> = row.get(2)?;
+            let name = name.unwrap_or_default();
+            if !fold::matches(&name, needle)
+                && !sort_name
+                    .as_deref()
+                    .is_some_and(|sort_name| fold::matches(sort_name, needle))
+            {
+                continue;
+            }
         }
-        entries.push(ArtistEntry {
-            id: row.get(0)?,
-            key: fold::sort_text(&name, sort_name.as_deref()),
-        });
+        ids.push(row.get(0)?);
+        keys.push(row.get::<_, Option<String>>(3)?.unwrap_or_default());
     }
-    entries.sort_by(|a, b| by_name(&a.key, &b.key).then(a.id.cmp(&b.id)));
-    let sections = sections(&entries, |entry| fold::letter(&entry.key).to_string());
-    Ok((entries.iter().map(|entry| entry.id).collect(), sections))
+    let sections = sections(&keys, |key| fold::letter(key).to_string());
+    Ok((ids, sections))
+}
+
+fn discography_indexed(
+    connection: &Connection,
+    artist: i64,
+    appears: bool,
+) -> Result<(Vec<i64>, Vec<Section>), Error> {
+    let sql = if appears {
+        "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
+         WHERE s.artist_id = ?1
+         ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key"
+    } else {
+        "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
+         WHERE s.artist_id = ?1 AND s.shelf < 4
+         ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key"
+    };
+    let mut stmt = connection.prepare(sql)?;
+    let mut entries = Vec::new();
+    let mut rows = stmt.query([artist])?;
+    while let Some(row) = rows.next()? {
+        let key: i64 = row.get(0)?;
+        let shelf_idx: usize = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+        let shelf = Shelf::ALL.get(shelf_idx).copied().unwrap_or(Shelf::Albums);
+        entries.push((key, shelf));
+    }
+    let mut sections = sections(&entries, |(_, shelf)| shelf.label().to_owned());
+    for section in &mut sections {
+        section.shelf = Shelf::ALL
+            .iter()
+            .copied()
+            .find(|shelf| shelf.label() == section.label);
+    }
+    Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+}
+
+fn albums_indexed(
+    connection: &Connection,
+    sort: SortKey,
+    now_ms: i64,
+) -> Result<(Vec<i64>, Vec<Section>), Error> {
+    match sort {
+        SortKey::Title => {
+            let mut stmt = connection.prepare(
+                "SELECT r.tile_key, r.filed_title FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY r.filed_title, r.filed_artist, r.tile_key",
+            )?;
+            let mut entries = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let title = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+                entries.push((row.get::<_, i64>(0)?, fold::letter(&title).to_string()));
+            }
+            let sections = sections(&entries, |(_, label)| label.clone());
+            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+        }
+        SortKey::Year => {
+            let mut stmt = connection.prepare(
+                "SELECT r.tile_key, r.sort_year FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY (r.sort_year IS NULL), r.sort_year DESC,
+                          r.filed_artist, r.plain_title, r.tile_key",
+            )?;
+            let mut entries = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let year: Option<i64> = row.get(1)?;
+                let label = year.map_or_else(|| "No year".to_owned(), |y| y.to_string());
+                entries.push((row.get::<_, i64>(0)?, label));
+            }
+            let sections = sections(&entries, |(_, label)| label.clone());
+            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+        }
+        SortKey::Added => {
+            let mut stmt = connection.prepare(
+                "SELECT r.tile_key, r.added_at_ms FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY (r.added_at_ms IS NULL), r.added_at_ms DESC, r.filed_artist,
+                          (r.sort_year IS NULL), r.sort_year, r.plain_title, r.tile_key",
+            )?;
+            let mut entries = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let added: Option<i64> = row.get(1)?;
+                let label = added.map_or_else(|| "Earlier".to_owned(), |at| period(at, now_ms));
+                entries.push((row.get::<_, i64>(0)?, label));
+            }
+            let sections = sections(&entries, |(_, label)| label.clone());
+            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+        }
+        SortKey::Plays => {
+            let mut stmt = connection.prepare(
+                "SELECT r.tile_key FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY r.plays DESC, r.filed_artist, (r.sort_year IS NULL),
+                          r.sort_year, r.plain_title, r.tile_key",
+            )?;
+            let ids = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok((ids, Vec::new()))
+        }
+        _ => {
+            let mut stmt = connection.prepare(
+                "SELECT r.tile_key, r.filed_artist FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY r.filed_artist, (r.sort_year IS NULL), r.sort_year,
+                          r.plain_title, r.tile_key",
+            )?;
+            let mut entries = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let artist = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+                entries.push((row.get::<_, i64>(0)?, fold::letter(&artist).to_string()));
+            }
+            let sections = sections(&entries, |(_, label)| label.clone());
+            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+        }
+    }
+}
+
+fn songs_indexed(
+    connection: &Connection,
+    sort: SortKey,
+) -> Result<(Vec<i64>, Vec<Section>), Error> {
+    match sort {
+        SortKey::Plays => {
+            let mut stmt = connection.prepare(
+                "SELECT t.id FROM track t
+                 WHERE t.listed = 1
+                 ORDER BY (t.plays IS NULL), t.plays DESC, t.filed_title, t.id",
+            )?;
+            let ids = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok((ids, Vec::new()))
+        }
+        SortKey::Album => {
+            let mut stmt = connection.prepare(
+                "SELECT t.id, t.filed_album_artist FROM track t
+                 WHERE t.listed = 1
+                 ORDER BY (t.release_id IS NULL), t.filed_album_artist,
+                          (t.album_year IS NULL), t.album_year, t.album_title, t.release_id,
+                          (t.display_disc_number IS NULL), t.display_disc_number,
+                          (t.display_track_number IS NULL), t.display_track_number,
+                          (CASE WHEN t.release_id IS NULL THEN t.filed_title END), t.id",
+            )?;
+            let mut entries = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let artist = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+                entries.push((row.get::<_, i64>(0)?, fold::letter(&artist).to_string()));
+            }
+            let sections = sections(&entries, |(_, label)| label.clone());
+            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+        }
+        _ => {
+            let mut stmt = connection.prepare(
+                "SELECT t.id, t.filed_title FROM track t
+                 WHERE t.listed = 1
+                 ORDER BY t.filed_title, t.id",
+            )?;
+            let mut entries = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let title = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+                entries.push((row.get::<_, i64>(0)?, fold::letter(&title).to_string()));
+            }
+            let sections = sections(&entries, |(_, label)| label.clone());
+            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+        }
+    }
 }
 
 /// Filed names in order: A to Z, then `#`.
@@ -269,8 +426,7 @@ pub(super) struct Release {
 
 /// Live releases a file reaches, with their group and what each is filed
 /// under. `?1` is the artist a filter asks for, or null.
-const RELEASES: &str = concat!(
-    "SELECT r.id, r.release_group_id, rg.presentation, rg.display_release_id,
+const RELEASES: &str = "SELECT r.id, r.release_group_id, rg.presentation, rg.display_release_id,
         rg.display_first_year, r.display_year, r.display_title, ac.display_text,
         (SELECT a.display_sort_name
            FROM artist_credit_name acn JOIN artist a ON a.id = acn.artist_id
@@ -287,9 +443,7 @@ const RELEASES: &str = concat!(
  FROM release r
  JOIN release_group rg ON rg.id = r.release_group_id
  LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
- WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
-    reached_release!("r")
-);
+ WHERE r.tile_key IS NOT NULL";
 
 /// Every live release with its group and what it is filed under.
 pub(super) fn releases(
@@ -385,17 +539,15 @@ fn release(row: &rusqlite::Row<'_>) -> Result<Release, Error> {
 /// whole), and the releases of those credits by
 /// `release_display_artist_credit`.
 fn releases_by(connection: &Connection, artist: i64) -> Result<Vec<i64>, Error> {
-    let mut statement = connection.prepare(concat!(
+    let mut statement = connection.prepare(
         "SELECT r.id FROM release r
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+         WHERE r.tile_key IS NOT NULL
            AND r.display_artist_credit_id IN (
              SELECT acn.artist_credit_id
              FROM artist_credit_name acn
              LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
-             WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)
-           AND ",
-        reached_release!("r")
-    ))?;
+             WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)",
+    )?;
     let mut found = Vec::new();
     let mut rows = statement.query([artist])?;
     while let Some(row) = rows.next()? {
@@ -408,18 +560,16 @@ fn releases_by(connection: &Connection, artist: i64) -> Result<Vec<i64>, Error> 
 /// this key. There is no index on a song's credit, so this reads every
 /// song: measured at 100,000 records in the report of the pages' work.
 fn releases_crediting(connection: &Connection, artist: i64) -> Result<HashSet<i64>, Error> {
-    let mut statement = connection.prepare(concat!(
+    let mut statement = connection.prepare(
         "SELECT DISTINCT ta.release_id FROM track ta
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+         WHERE ta.filed_title IS NOT NULL
            AND ta.release_id IS NOT NULL
            AND ta.display_artist_credit_id IN (
              SELECT acn.artist_credit_id
              FROM artist_credit_name acn
              LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
-             WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)
-           AND ",
-        reached!("ta")
-    ))?;
+             WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)",
+    )?;
     let mut found = HashSet::new();
     let mut rows = statement.query([artist])?;
     while let Some(row) = rows.next()? {
@@ -511,14 +661,11 @@ fn shown_of(releases: &[Release], members: &[usize], display: Option<i64>) -> us
 
 /// When each release came into the library: the oldest of its tracks.
 fn added(connection: &Connection) -> Result<HashMap<i64, i64>, Error> {
-    let mut statement = connection.prepare(concat!(
+    let mut statement = connection.prepare(
         "SELECT release_id, min(display_added_at_ms) FROM track
-         WHERE NOT EXISTS (
-           SELECT 1 FROM entity_successor WHERE entity_id = track.id
-         ) AND release_id IS NOT NULL AND ",
-        reached!("track"),
-        " GROUP BY release_id"
-    ))?;
+         WHERE release_id IS NOT NULL AND filed_title IS NOT NULL
+         GROUP BY release_id",
+    )?;
     let mut added = HashMap::new();
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
@@ -570,6 +717,16 @@ fn albums(
         },
         None => None,
     };
+    if let Some(artist) = artist
+        && plan.sort == SortKey::Discography
+        && plan.text.is_none()
+        && plan.narrow.is_empty()
+    {
+        return discography_indexed(connection, artist, plan.appears);
+    }
+    if artist.is_none() && plan.text.is_none() && plan.narrow.is_empty() {
+        return albums_indexed(connection, plan.sort, now_ms);
+    }
     // An artist's records are found by their credits, and then every
     // version of each, rather than by reading every release there is;
     // with the records of others they are credited on a song of, the
@@ -862,6 +1019,9 @@ fn songs(
         },
         None => None,
     };
+    if artist.is_none() && plan.text.is_none() && plan.narrow.is_empty() && !plan.no_record {
+        return songs_indexed(connection, plan.sort);
+    }
     let mut matched = match &plan.text {
         Some(needle) => Some(matching(connection, needle)?),
         None => None,
@@ -872,9 +1032,8 @@ fn songs(
             None => narrowed,
         });
     }
-    let all = concat!(
-        "SELECT ta.id, ta.release_id, coalesce(sr.successor_id, ta.recording_id), ta.display_title,
-                      ta.display_disc_number, ta.display_track_number,
+    let all = "SELECT ta.id, ta.release_id, coalesce(sr.successor_id, ta.recording_id),
+                      ta.display_title, ta.display_disc_number, ta.display_track_number,
                       ?1 IS NULL OR EXISTS (
                         SELECT 1 FROM artist_credit_name acn
                         LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
@@ -882,9 +1041,7 @@ fn songs(
                            AND coalesce(sa.successor_id, acn.artist_id) = ?1)
                FROM track ta
                LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-               WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-        reached!("ta")
-    );
+               WHERE ta.filed_title IS NOT NULL";
     // Songs on no record are found by `track_release`.
     let loose = format!("{all} AND ta.release_id IS NULL");
     let columns = if plan.no_record { loose.as_str() } else { all };
@@ -1110,20 +1267,9 @@ fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Fil
         (ListKind::Songs, _) => "SELECT release_id FROM track WHERE id = ?1",
         (ListKind::Albums, _) if key < 0 => "SELECT ?1 * -1",
         // The release the tile shows, as `tiles` chooses it.
-        (ListKind::Albums, _) => concat!(
-            "SELECT coalesce(
-               (SELECT r.id FROM release r JOIN release_group rg ON rg.id = r.release_group_id
-                 WHERE rg.id = ?1 AND r.id = rg.display_release_id
-                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-                   AND ",
-            reached_release!("r"),
-            "),
-               (SELECT min(r.id) FROM release r
-                 WHERE r.release_group_id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
-            reached_release!("r"),
-            "))"
-        ),
+        (ListKind::Albums, _) => {
+            "SELECT r.id FROM release r WHERE r.tile_key = ?1 AND r.listed = 1"
+        }
     };
     let release: Option<Option<i64>> = connection
         .query_row(sql, [key], |row| row.get(0))

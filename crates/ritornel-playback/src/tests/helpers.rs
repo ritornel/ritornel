@@ -60,13 +60,13 @@ pub fn try_catalog(
         let (connection, rev) = (write.connection(), write.rev());
         let new = || write.new_id().map(|id| id.as_bytes().to_vec());
         connection.execute(
-            "INSERT INTO source (role, public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_id = ?2),
+            "INSERT INTO source (role, public_uuid, server_id, name, kind, created_at_ms, rev)
+                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_uuid = ?2),
                          'music', 'master', 0, ?3)",
             (new()?, server.as_bytes(), rev),
         )?;
         connection.execute(
-            "INSERT INTO source (role, public_id, kind, name, root_id, created_at_ms, rev)
+            "INSERT INTO source (role, public_uuid, kind, name, root_id, created_at_ms, rev)
                  VALUES ('items', ?1, 'folder', 'music', 1, 0, ?2)",
             (new()?, rev),
         )?;
@@ -83,7 +83,7 @@ pub fn try_catalog(
         )?;
         let group = connection.last_insert_rowid();
         connection.execute(
-            "INSERT INTO release_group (id, public_id, rev) VALUES (?1, ?2, ?3)",
+            "INSERT INTO release_group (id, public_uuid, rev) VALUES (?1, ?2, ?3)",
             (group, &group_pid, rev),
         )?;
         let release_pid = new()?;
@@ -93,8 +93,11 @@ pub fn try_catalog(
         )?;
         let release = connection.last_insert_rowid();
         connection.execute(
-            "INSERT INTO release (id, public_id, release_group_id, display_title, rev)
-                 VALUES (?1, ?2, ?3, 'Tin Weather', ?4)",
+            "INSERT INTO release
+               (id, public_uuid, release_group_id, display_title, tile_key, listed,
+                filed_artist, filed_title, plain_title, rev)
+             VALUES (?1, ?2, ?3, 'Tin Weather', ?3, 1, 'Moss Arcade', 'Tin Weather',
+                     'Tin Weather', ?4)",
             (release, &release_pid, group, rev),
         )?;
         let mut made = Vec::new();
@@ -109,7 +112,7 @@ pub fn try_catalog(
             let recording = connection.last_insert_rowid();
             connection.execute(
                 "INSERT INTO recording
-                       (id, public_id, display_title, display_artist_credit_id, rev)
+                       (id, public_uuid, display_title, display_artist_credit_id, rev)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                 (recording, &recording_pid, title, credit, rev),
             )?;
@@ -121,10 +124,12 @@ pub fn try_catalog(
             let appearance = connection.last_insert_rowid();
             connection.execute(
                 "INSERT INTO track
-                       (id, public_id, recording_id, release_id, display_title,
+                       (id, public_uuid, recording_id, release_id, display_title,
                         display_artist_credit_id, display_disc_number, display_track_number,
-                        display_duration_ms, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9)",
+                        display_duration_ms, listed, filed_title, filed_album_artist,
+                        album_title, rev)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, 1, ?5, 'Moss Arcade',
+                             'Tin Weather', ?9)",
                 (
                     appearance,
                     &appearance_pid,
@@ -139,15 +144,15 @@ pub fn try_catalog(
             )?;
             connection.execute(
                 "INSERT INTO audio_asset
-                       (public_id, hash_scheme, audio_hash, codec, sample_rate_hz, channel_layout,
-                        bit_depth, lossless, duration_ms, rev)
+                       (public_uuid, hash_scheme, audio_hash, codec, sample_rate_hz,
+                        channel_layout, bit_depth, lossless, duration_ms, rev)
                      VALUES (?1, 1, ?2, 'flac', 44100, 'stereo', 16, 1, ?3, ?4)",
                 (new()?, new()?, length, rev),
             )?;
             let asset = connection.last_insert_rowid();
             connection.execute(
                 "INSERT INTO source_item
-                       (public_id, source_instance_id, item_kind, provider_key, size_bytes,
+                       (public_uuid, source_instance_id, item_kind, provider_key, size_bytes,
                         mtime_ms, first_seen_at_ms, rev)
                      VALUES (?1, ?2, 'file', ?3, 1000, 0, 0, ?4)",
                 (new()?, source, file, rev),

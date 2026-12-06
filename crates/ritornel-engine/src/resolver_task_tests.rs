@@ -22,7 +22,7 @@ fn two_album_rig() -> (Rig, Id, Id) {
         .library
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT coalesce(display_title, ''), public_id
+                "SELECT coalesce(display_title, ''), public_uuid
                  FROM release ORDER BY id ASC",
             )?;
             Ok(stmt
@@ -597,7 +597,7 @@ fn invented_library_rebuilds_facts_from_payload_and_projects_edits() {
     let rel_id: Id = store
         .read(|c| {
             Ok(Id::from_bytes(c.query_row(
-                "SELECT public_id FROM release ORDER BY id LIMIT 1",
+                "SELECT public_uuid FROM release ORDER BY id LIMIT 1",
                 [],
                 |r| r.get(0),
             )?))
@@ -670,7 +670,7 @@ fn concurrent_decline_during_projection_is_not_skipped() {
     let rel_id: Id = store
         .read(|c| {
             Ok(Id::from_bytes(c.query_row(
-                "SELECT public_id FROM release ORDER BY id LIMIT 1",
+                "SELECT public_uuid FROM release ORDER BY id LIMIT 1",
                 [],
                 |r| r.get(0),
             )?))
@@ -875,7 +875,7 @@ fn replayed_confirm_preserves_original_catalog_revision() {
     let rel_id: Id = store
         .read(|c| {
             Ok(Id::from_bytes(c.query_row(
-                "SELECT public_id FROM release ORDER BY id LIMIT 1",
+                "SELECT public_uuid FROM release ORDER BY id LIMIT 1",
                 [],
                 |r| r.get(0),
             )?))
@@ -905,7 +905,7 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
                  SET value_json = excluded.value_json, rev = excluded.rev",
                 (
                     crate::scan_store::VERSIONS_SETTING,
-                    r#"{"extractor":1,"resolver":1,"normalizer":1,"catalog":1}"#,
+                    r#"{"extractor":1,"resolver":1,"catalog":1}"#,
                     write.rev(),
                 ),
             )?;
@@ -1809,7 +1809,7 @@ fn confirm_rejects_stale_projection_without_writing_decision() {
     let rel_id: Id = store
         .read(|c| {
             Ok(Id::from_bytes(c.query_row(
-                "SELECT public_id FROM release ORDER BY id ASC LIMIT 1",
+                "SELECT public_uuid FROM release ORDER BY id ASC LIMIT 1",
                 [],
                 |r| r.get(0),
             )?))

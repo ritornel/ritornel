@@ -39,17 +39,23 @@ fn folder() -> TempDir {
 
 /// The tables `v0.2` keeps listening history in otherwise than `v0.1` did,
 /// those it no longer has, and `library_meta`, which gained a column.
-const COLLAPSED: [&str; 18] = [
+const COLLAPSED: [&str; 25] = [
+    "album_play_totals",
+    "artist_tile_shelf",
     "correction_recording",
     "correction_target",
     "history_adjustment",
     "history_adjustment_target",
+    "history_cursor",
     "history_observation",
     "history_observation_raw",
+    "import_run_event",
     "import_run_stream",
     "library_meta",
     "library_command",
     "library_revision",
+    "listener_recording_state",
+    "listener_zone_period",
     "observation_correction",
     "observation_device_counter",
     "observation_device_log",
@@ -57,6 +63,7 @@ const COLLAPSED: [&str; 18] = [
     "observation_import_stream",
     "observation_listen",
     "play_effective",
+    "play_event_album",
     "stream_device",
 ];
 
@@ -109,8 +116,14 @@ fn canonical(text: &str) -> String {
         ("usb_vid", "usb_vendor_id"),
         ("usb_pid", "usb_product_id"),
         ("_pid", "_uuid"),
+        ("public_id", "public_uuid"),
+        ("library_id", "library_uuid"),
+        ("_utc_ms", "_ms"),
     ] {
         text = text.replace(old, new);
+    }
+    if !text.contains("local_date_ymd") {
+        text = text.replace("local_date", "local_date_ymd");
     }
     text
 }
@@ -141,7 +154,7 @@ fn rows(db: &Connection, schema: &Connection, folded: bool) -> BTreeMap<String, 
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            if folded && table != "placement" && table != "picture_folder" {
+            if folded && table != "placement" {
                 for column in &mut columns {
                     if !column.contains("picture_type") {
                         *column = canonical(column);
@@ -187,22 +200,24 @@ fn legacy_rows(table: &str) -> Option<&'static str> {
     Some(match table {
         "library_root" => {
             "SELECT old.id AS rowid, old.id, f.* FROM source f
-             LEFT JOIN original.library_root old USING (public_id) WHERE f.role = 'root'"
+             LEFT JOIN original.library_root old ON old.public_id = f.public_uuid
+             WHERE f.role = 'root'"
         }
         "picture_folder" => {
             "SELECT old.id AS rowid, old.id, f.* FROM source f
-             LEFT JOIN original.picture_folder old USING (public_id) WHERE f.role = 'pictures'"
+             LEFT JOIN original.picture_folder old ON old.public_id = f.public_uuid
+             WHERE f.role = 'pictures'"
         }
         "source_instance" => {
             "SELECT i.id AS rowid, old.id AS root_id, i.* FROM source i
              LEFT JOIN source r ON i.root_id = r.id AND r.role = 'root'
-             LEFT JOIN original.library_root old ON old.public_id = r.public_id
+             LEFT JOIN original.library_root old ON old.public_id = r.public_uuid
              WHERE i.role = 'items'"
         }
         "artist_picture" => {
             "SELECT p.id AS rowid, old.id AS folder_id, p.* FROM main.artist_image p
              LEFT JOIN source f ON f.id = p.folder_id AND f.role = 'pictures'
-             LEFT JOIN original.picture_folder old ON old.public_id = f.public_id"
+             LEFT JOIN original.picture_folder old ON old.public_id = f.public_uuid"
         }
         "source_item_revision" => {
             "SELECT id AS rowid, *,
@@ -337,6 +352,14 @@ fn schema(db: &Connection) -> Vec<String> {
                     | "image"
                     | "sync_action"
                     | "sync_run"
+                    | "artist"
+                    | "release"
+                    | "track"
+                    | "listener"
+                    | "history_endpoint"
+                    | "import_run"
+                    | "play_event"
+                    | "artist_credit_name"
             )
             || matches!(
                 name.as_str(),
@@ -363,7 +386,10 @@ fn schema(db: &Connection) -> Vec<String> {
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            sql
+            sql.lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+                .join("\n")
         });
         said.push(format!("{kind} {name}: {sql:?}"));
         if kind == "table" {
@@ -444,15 +470,26 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
         listed(v02, &canonical(&observations)),
         listed(v01, &observations)
     );
-    let meta = "SELECT id, library_id, hub_server_id, hub_epoch, rev, created_at_ms
-                FROM library_meta";
-    assert_eq!(listed(v02, meta), listed(v01, meta));
+    assert_eq!(
+        listed(
+            v02,
+            "SELECT id, library_uuid, hub_server_id, hub_epoch, rev, created_at_ms
+             FROM library_meta"
+        ),
+        listed(
+            v01,
+            "SELECT id, library_id, hub_server_id, hub_epoch, rev, created_at_ms
+             FROM library_meta"
+        )
+    );
     assert_eq!(
         listed(v02, "SELECT id, kind FROM history_observation ORDER BY id"),
         listed(
             v01,
             "SELECT o.id, CASE
+                 WHEN o.kind = 'listen' THEN 'capture'
                  WHEN s.observation_id IS NOT NULL THEN 'stream_import'
+                 WHEN o.kind = 'import' THEN 'scrobble_import'
                  WHEN c.observation_id IS NOT NULL THEN 'device_counter'
                  ELSE o.kind END
              FROM history_observation o
@@ -467,7 +504,7 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
         listed(
             v02,
             "SELECT id, record, played_at_ms, continues_external_key FROM history_observation
-             WHERE kind IN ('listen', 'correction') ORDER BY id"
+             WHERE kind IN ('capture', 'correction') ORDER BY id"
         ),
         listed(
             v01,
@@ -483,7 +520,7 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
         v02,
         "SELECT o.id, o.played_at_ms, o.record, r.raw_zstd FROM history_observation o
          LEFT JOIN history_observation_raw r ON r.observation_id = o.id
-         WHERE o.kind = 'import' ORDER BY o.id",
+         WHERE o.kind = 'scrobble_import' ORDER BY o.id",
     )
     .iter()
     .map(|row| {
@@ -662,7 +699,7 @@ fn history_is_lossless(v01: &Connection, v02: &Connection) {
         listed(
             v02,
             "SELECT observation_id, verb, set_listener_id, target_endpoint_id,
-                    target_from_utc_ms, target_to_utc_ms, clock_offset_ms, recording_id,
+                    target_from_ms, target_to_ms, clock_offset_ms, recording_id,
                     track_id, source_item_id, note, actor_session_uuid, rev
              FROM history_adjustment ORDER BY 1"
         ),
@@ -1557,7 +1594,7 @@ fn hub_takes_skip_choices_and_ejections_into_library() {
             "SELECT c.action_uuid, c.device_object_id, c.signature, c.updated_at_ms,
                     c.rev = (SELECT rev FROM library_meta)
              FROM device_skip_choice c JOIN device t ON t.id = c.device_id
-             WHERE t.public_id = ?1",
+             WHERE t.public_uuid = ?1",
             [PLAYER],
             |row| {
                 Ok((
@@ -1576,7 +1613,7 @@ fn hub_takes_skip_choices_and_ejections_into_library() {
     );
     let ejected: i64 = library
         .query_row(
-            "SELECT ejected_at_ms FROM device WHERE public_id = ?1",
+            "SELECT ejected_at_ms FROM device WHERE public_uuid = ?1",
             [PLAYER],
             |row| row.get(0),
         )
@@ -1696,7 +1733,7 @@ fn hub_stamps_new_ejection_with_library_revision() {
         let library = Connection::open(destination.join("library.db")).unwrap();
         let (rev, library_rev): (i64, i64) = library
             .query_row(
-                "SELECT t.rev, m.rev FROM device t, library_meta m WHERE t.public_id = ?1",
+                "SELECT t.rev, m.rev FROM device t, library_meta m WHERE t.public_uuid = ?1",
                 [PLAYER],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -2068,6 +2105,23 @@ fn refuses_log_line_whose_line_is_null() {
         why.contains("log line 900 holds a line that is not text"),
         "{why}"
     );
+}
+
+#[test]
+fn refuses_log_line_whose_source_item_disagrees_with_sync_object() {
+    for sql in [
+        "UPDATE history_observation SET source_item_id = NULL WHERE id = 900",
+        "UPDATE history_observation SET source_item_id = 2 WHERE id = 900",
+    ] {
+        let dir = folder();
+        let source = dir.path().join("v01.db");
+        v01_rewritten(&source, sql);
+        let why = refusal(dir.path(), &source);
+        assert!(
+            why.contains("device_log") || why.contains("other than its record"),
+            "{sql}: {why}"
+        );
+    }
 }
 
 #[test]

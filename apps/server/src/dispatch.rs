@@ -3624,7 +3624,8 @@ mod tests {
             rusqlite::Connection::open(scratch.path().join("data/library.db"))
                 .unwrap()
                 .query_row(
-                    "SELECT name, (SELECT rev FROM library_meta) FROM server WHERE public_id = ?1",
+                    "SELECT name, (SELECT rev FROM library_meta)
+                     FROM server WHERE public_uuid = ?1",
                     [core.server_id().as_bytes()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )

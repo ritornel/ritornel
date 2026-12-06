@@ -3,9 +3,10 @@ SELECT r.run_id,r.observation_id,r.rev,d.platform,d.device_kind,d.via FROM impor
 LEFT JOIN stream_device d ON d.run_id=r.run_id AND d.observation_id=r.observation_id;
 
 CREATE TEMP VIEW expected_history_adjustment AS
-SELECT c.observation_id,c.verb,c.set_listener_id,c.target_endpoint_id,c.target_from_utc_ms,
-       c.target_to_utc_ms,c.clock_offset_ms,r.recording_id,r.appearance_id,r.source_item_id,
-       c.note,c.actor_session_pid,c.rev
+SELECT c.observation_id,c.verb,c.set_listener_id,c.target_endpoint_id,
+       c.target_from_utc_ms AS target_from_ms,c.target_to_utc_ms AS target_to_ms,
+       c.clock_offset_ms,r.recording_id,r.appearance_id AS track_id,r.source_item_id,
+       c.note,c.actor_session_pid AS actor_session_uuid,c.rev
 FROM observation_correction c LEFT JOIN correction_recording r ON r.correction_id=c.observation_id;
 
 CREATE TEMP VIEW expected_history_adjustment_target AS
@@ -28,19 +29,23 @@ SELECT s.observation_id,json_object('endedAt',s.ended_at_utc_ms,'msPlayed',s.ms_
 FROM observation_import_stream s JOIN observation_import i USING(observation_id);
 
 CREATE TEMP VIEW expected_history_observation AS
-SELECT o.id,o.endpoint_id,o.source_key,o.source_item_id,o.listener_id,o.captured_at_utc_ms,
-       o.received_at_utc_ms,o.sent_at_utc_ms,o.sent_mono_ms,o.sent_boot_id,o.clock_skew_ms,
-       o.zone_name,o.zone_basis,o.utc_offset_minutes,o.local_date,o.local_hour,o.rev,
-       CASE WHEN s.observation_id IS NOT NULL THEN 'stream_import'
+SELECT o.id,o.endpoint_id,o.source_key AS external_key,o.source_item_id,o.listener_id,
+       o.captured_at_utc_ms AS captured_at_ms,o.received_at_utc_ms AS received_at_ms,
+       o.sent_at_utc_ms AS sent_at_ms,o.sent_mono_ms,o.sent_boot_id,o.clock_skew_ms,
+       o.zone_name,o.zone_basis,o.utc_offset_minutes,o.local_date AS local_date_ymd,
+       o.local_hour,o.rev,
+       CASE WHEN o.kind='listen' THEN 'capture'
+            WHEN s.observation_id IS NOT NULL THEN 'stream_import'
+            WHEN o.kind='import' THEN 'scrobble_import'
             WHEN c.observation_id IS NOT NULL THEN 'device_counter' ELSE o.kind END AS kind,
        coalesce(l.started_at_utc_ms,i.played_at_utc_ms,
             CASE typeof(d.device_ended_at*1000) WHEN 'integer' THEN d.device_ended_at*1000 END) AS played_at_ms,
-       l.continues_source_key,
+       l.continues_source_key AS continues_external_key,
        coalesce(
            d.read_id,
            c.read_id + (SELECT coalesce(max(id),0) FROM expected_device_read WHERE kind='log')
        ) AS device_read_id,
-       coalesce(d.sync_object_id,c.sync_object_id) AS sync_object_id,
+       coalesce(d.sync_object_id,c.sync_object_id) AS device_object_id,
        o.payload_json,1 AS record_version,
        CASE
        WHEN s.observation_id IS NOT NULL THEN s.fields

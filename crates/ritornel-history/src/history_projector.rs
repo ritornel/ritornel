@@ -69,7 +69,7 @@ fn snapshot(connection: &Connection, rule: PlayRule) -> Result<Snapshot, Error> 
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let stored = connection
-        .prepare("SELECT public_id FROM play_event")?
+        .prepare("SELECT public_uuid FROM play_event")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     let mut plays = BTreeMap::new();
@@ -159,17 +159,17 @@ fn count(changed: &Changed) -> i64 {
 
 /// The stored plays whose IDs are above `after` and at most `upto`, each
 /// unbounded when `None`, as a `WHERE` on `pe` that searches the index of
-/// `public_id`, and its parameters.
+/// `public_uuid`, and its parameters.
 pub(crate) fn range<'a>(
     after: Option<&'a [u8]>,
     upto: Option<&'a [u8]>,
 ) -> (&'static str, Vec<&'a [u8]>) {
     match (after, upto) {
         (None, None) => ("", vec![]),
-        (Some(after), None) => ("WHERE pe.public_id > ?1", vec![after]),
-        (None, Some(upto)) => ("WHERE pe.public_id <= ?1", vec![upto]),
+        (Some(after), None) => ("WHERE pe.public_uuid > ?1", vec![after]),
+        (None, Some(upto)) => ("WHERE pe.public_uuid <= ?1", vec![upto]),
         (Some(after), Some(upto)) => (
-            "WHERE pe.public_id > ?1 AND pe.public_id <= ?2",
+            "WHERE pe.public_uuid > ?1 AND pe.public_uuid <= ?2",
             vec![after, upto],
         ),
     }
@@ -219,7 +219,7 @@ fn commit_batch(
     let (mut live, mut held) = (BTreeSet::new(), BTreeSet::new());
     for row in connection
         .prepare_cached(&format!(
-            "SELECT pe.public_id, o.observation_id FROM play_event pe
+            "SELECT pe.public_uuid, o.observation_id FROM play_event pe
              JOIN play_event_observation o ON o.play_event_id = pe.id {LIVE}"
         ))?
         .query_map([last], |row| {
@@ -241,7 +241,7 @@ fn commit_batch(
     let before = derived_where(connection, clause, &params)?;
     let stored: Vec<(i64, Vec<u8>)> = connection
         .prepare_cached(&format!(
-            "SELECT pe.id, pe.public_id FROM play_event pe {clause}"
+            "SELECT pe.id, pe.public_uuid FROM play_event pe {clause}"
         ))?
         .query_map(params.as_slice(), |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
@@ -331,6 +331,7 @@ fn finish(
     }
     // A row the History lists that no play's link mends.
     mend(connection, write.rev())?;
+    crate::totals::sync_all(connection, write.rev())?;
     mark(write, false)?;
     Ok(count(&changed))
 }

@@ -39,7 +39,7 @@ fn library() -> (LibraryStore, Vec<(i64, Id)>) {
             let key = library
                 .read(move |connection| {
                     Ok(connection.query_row(
-                        "SELECT id FROM recording WHERE public_id = ?1",
+                        "SELECT id FROM recording WHERE public_uuid = ?1",
                         [id.as_bytes()],
                         |row| row.get::<_, i64>(0),
                     )?)

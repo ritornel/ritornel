@@ -30,7 +30,7 @@ fn favourite(store: &LibraryStore) -> Id {
     store
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT a.public_id FROM play_event pe
+                "SELECT a.public_uuid FROM play_event pe
                  JOIN recording r ON r.id = pe.recording_id
                  JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
                  JOIN artist a ON a.id = acn.artist_id
@@ -83,13 +83,13 @@ fn a_page_counts_the_bound_plays_of_its_artist_and_its_album_as_counting_by_hand
     let (by_hand, first, last): (i64, i64, i64) = store
         .read(move |connection| {
             Ok(connection.query_row(
-                "SELECT count(*), min(pe.local_date), max(pe.local_date) FROM play_event pe
+                "SELECT count(*), min(pe.local_date_ymd), max(pe.local_date_ymd) FROM play_event pe
                  JOIN recording r ON r.id = pe.recording_id
                  LEFT JOIN track ta ON ta.id = pe.track_id
                  JOIN artist_credit_name acn
                    ON acn.artist_credit_id = coalesce(ta.display_artist_credit_id,
                                                       r.display_artist_credit_id)
-                 WHERE acn.artist_id = (SELECT id FROM artist WHERE public_id = ?1)
+                 WHERE acn.artist_id = (SELECT id FROM artist WHERE public_uuid = ?1)
                    AND pe.counts = 1 AND pe.excluded = 0",
                 [artist.as_bytes()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -228,7 +228,7 @@ fn plays_of(artist: Id) -> String {
          JOIN artist_credit_name acn
            ON acn.artist_credit_id = coalesce(ta.display_artist_credit_id,
                                               r.display_artist_credit_id)
-         WHERE acn.artist_id = (SELECT id FROM artist WHERE public_id = {artist})
+         WHERE acn.artist_id = (SELECT id FROM artist WHERE public_uuid = {artist})
            AND pe.counts = 1 AND pe.excluded = 0"
     )
 }
@@ -241,15 +241,15 @@ fn the_span_holds_every_local_year_played_across_the_date_line() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET event_at_utc_ms = 1577788200000, local_date = 20200101
+            "UPDATE play_event SET event_at_ms = 1577788200000, local_date_ymd = 20200101
              WHERE id = ({of_artist} ORDER BY pe.id LIMIT 1);
-             UPDATE play_event SET event_at_utc_ms = 1577869200000, local_date = 20191231
+             UPDATE play_event SET event_at_ms = 1577869200000, local_date_ymd = 20191231
              WHERE id = ({of_artist} ORDER BY pe.id LIMIT 1 OFFSET 1);
-             UPDATE play_event SET event_at_utc_ms = 1798713000000, local_date = 20270101
+             UPDATE play_event SET event_at_ms = 1798713000000, local_date_ymd = 20270101
              WHERE id = ({of_artist} ORDER BY pe.id DESC LIMIT 1);
-             UPDATE play_event SET event_at_utc_ms = 1798714800000, local_date = 20261231
+             UPDATE play_event SET event_at_ms = 1798714800000, local_date_ymd = 20261231
              WHERE id = ({of_artist} ORDER BY pe.id DESC LIMIT 1 OFFSET 2);
-             UPDATE play_event SET event_at_utc_ms = 1830254400000, local_date = 20280101
+             UPDATE play_event SET event_at_ms = 1830254400000, local_date_ymd = 20280101
              WHERE id = ({of_artist} ORDER BY pe.id DESC LIMIT 1 OFFSET 1);"
         ),
     );
@@ -282,8 +282,8 @@ fn a_first_or_last_play_with_no_local_date_has_no_day_but_keeps_its_month() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET local_date = NULL
-             WHERE id = ({} ORDER BY pe.event_at_utc_ms DESC LIMIT 1)",
+            "UPDATE play_event SET local_date_ymd = NULL
+             WHERE id = ({} ORDER BY pe.event_at_ms DESC LIMIT 1)",
             plays_of(artist)
         ),
     );
@@ -298,8 +298,8 @@ fn a_first_or_last_play_with_no_local_date_has_no_day_but_keeps_its_month() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET local_date = NULL
-             WHERE id = ({} ORDER BY pe.event_at_utc_ms LIMIT 1)",
+            "UPDATE play_event SET local_date_ymd = NULL
+             WHERE id = ({} ORDER BY pe.event_at_ms LIMIT 1)",
             plays_of(artist)
         ),
     );
@@ -317,9 +317,9 @@ fn a_first_or_last_play_with_no_local_date_has_no_day_but_keeps_its_month() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET event_at_utc_ms =
-               (SELECT min(event_at_utc_ms) FROM play_event) - {DAY}
-             WHERE id = ({} ORDER BY pe.event_at_utc_ms LIMIT 1)",
+            "UPDATE play_event SET event_at_ms =
+               (SELECT min(event_at_ms) FROM play_event) - {DAY}
+             WHERE id = ({} ORDER BY pe.event_at_ms LIMIT 1)",
             plays_of(artist)
         ),
     );
@@ -328,7 +328,7 @@ fn a_first_or_last_play_with_no_local_date_has_no_day_but_keeps_its_month() {
         .unwrap()
         .unwrap();
     assert!(said(&before.sentence).contains("your first weeks"));
-    tamper(store, "UPDATE play_event SET local_date = NULL");
+    tamper(store, "UPDATE play_event SET local_date_ymd = NULL");
     let after = store
         .artist_history(listener, artist, TODAY)
         .unwrap()
@@ -352,7 +352,7 @@ fn played_most_skips_a_record_the_albums_list_no_longer_has() {
         &format!(
             "UPDATE recording SET display_artist_credit_id = (
                SELECT acn.artist_credit_id FROM artist_credit_name acn
-               JOIN artist a ON a.id = acn.artist_id WHERE a.public_id = {artist_blob} LIMIT 1)
+               JOIN artist a ON a.id = acn.artist_id WHERE a.public_uuid = {artist_blob} LIMIT 1)
              WHERE id IN (
                SELECT min(pe.recording_id) FROM play_event pe
                JOIN track ta ON ta.id = pe.track_id
@@ -389,8 +389,12 @@ fn played_most_skips_a_record_the_albums_list_no_longer_has() {
                JOIN track ta ON ta.id = a.track_id
                JOIN release rel ON rel.id = ta.release_id
                JOIN release_group rg ON rg.id = rel.release_group_id
-               WHERE rg.public_id IN ({}))",
-            groups.join(", ")
+               WHERE rg.public_uuid IN ({groups_sql}));
+             UPDATE release SET listed = 0, tile_key = NULL
+             WHERE release_group_id IN (
+               SELECT id FROM release_group WHERE public_uuid IN ({groups_sql})
+             )",
+            groups_sql = groups.join(", ")
         ),
     );
     let after = store

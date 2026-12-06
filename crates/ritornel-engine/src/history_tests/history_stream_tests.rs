@@ -28,7 +28,7 @@ fn the_stream_holds_every_counted_play_in_layers_by_the_year_each_artist_was_fou
     let counted: i64 = store
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT count(*) FROM play_event WHERE counts = 1 AND local_date IS NOT NULL",
+                "SELECT count(*) FROM play_event WHERE counts = 1 AND local_date_ymd IS NOT NULL",
                 [],
                 |row| row.get(0),
             )?)

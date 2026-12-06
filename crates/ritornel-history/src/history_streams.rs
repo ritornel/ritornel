@@ -22,9 +22,7 @@ use ritornel_store::history_record::ScrobbleRecord;
 /// The runs in force: those whose newest ledger entry is `applied`.
 macro_rules! runs_in_force {
     () => {
-        "SELECT r.id FROM import_run r
-         WHERE (SELECT e.state FROM import_run_event e WHERE e.run_id = r.id
-                ORDER BY e.id DESC LIMIT 1) = 'applied'"
+        "SELECT r.id FROM import_run r WHERE r.state = 'applied'"
     };
 }
 pub(crate) use runs_in_force;
@@ -72,6 +70,7 @@ pub(crate) fn streams(
         let mut statement = connection.prepare(&format!(
             "SELECT {columns} FROM ({IN_FORCE}) f
              JOIN history_observation o ON o.id = f.observation_id
+             WHERE o.source_item_id IS NOT NULL
              ORDER BY o.id"
         ))?;
         let rows = statement.query_map([], stream_row)?;
@@ -137,7 +136,7 @@ fn near(connection: &Connection, observation: i64) -> Result<Option<Near>, Error
         .prepare_cached(
             "SELECT o.record FROM history_observation o
              JOIN service_account a ON a.endpoint_id = o.endpoint_id
-             WHERE o.id = ?1 AND o.kind = 'import'",
+             WHERE o.id = ?1 AND o.kind = 'scrobble_import'",
         )?
         .query_row([observation], |row| record_of(row, 0))
         .optional()?;
@@ -168,7 +167,7 @@ fn could_join(stream: &SpotifyStream, at_ms: i64, names: &(String, String)) -> b
 /// window by `observation_time` with or without statistics.
 pub(crate) const STREAMS_NEAR: &str = "SELECT o.id FROM history_endpoint e
     CROSS JOIN history_observation o
-      ON o.kind IN ('import', 'stream_import') AND o.endpoint_id = e.id
+      ON o.kind IN ('scrobble_import', 'stream_import') AND o.endpoint_id = e.id
      AND o.played_at_ms BETWEEN ?1 AND ?2
     WHERE o.id <> ?3";
 
@@ -262,8 +261,9 @@ mod tests {
              CREATE TABLE history_observation (id INTEGER PRIMARY KEY, endpoint_id INTEGER,
                kind TEXT, played_at_ms INTEGER, external_key BLOB, record TEXT);
              INSERT INTO history_endpoint VALUES (1);
-             INSERT INTO history_observation VALUES (1, 1, 'import', 1000, x'01', '{}'),
-               (2, 1, 'import', 2000, x'02', '{}'), (3, 1, 'import', 3000, x'03', '{}');",
+             INSERT INTO history_observation VALUES (1, 1, 'scrobble_import', 1000, x'01', '{}'),
+               (2, 1, 'scrobble_import', 2000, x'02', '{}'),
+               (3, 1, 'scrobble_import', 3000, x'03', '{}');",
         )
         .unwrap();
         for stamp in [1000, 2000, 3000] {

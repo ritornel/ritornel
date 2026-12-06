@@ -31,7 +31,7 @@ fn library() -> Connection {
     connection
         .execute_batch(&format!(
             "PRAGMA foreign_keys = OFF;
-             INSERT INTO history_endpoint (id, public_id, kind, server_id, name, rev, player_uuid)
+             INSERT INTO history_endpoint (id, public_uuid, kind, server_id, name, rev, player_uuid)
              VALUES (1, randomblob(16), 'player', 1, 'player', 1, randomblob(16)),
                     (2, randomblob(16), 'service', NULL, 'service', 1, NULL),
                     (3, randomblob(16), 'import', NULL, 'streams', 1, NULL),
@@ -45,16 +45,16 @@ fn library() -> Connection {
                     (2, 'log', 5, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {EACH})
              INSERT INTO history_observation
-               (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_utc_ms,
-                received_at_utc_ms, zone_basis, played_at_ms, continues_external_key,
+               (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_ms,
+                received_at_ms, zone_basis, played_at_ms, continues_external_key,
                 device_read_id, record_version, record, rev)
-             SELECT 1, CAST(printf('%016d', i) AS BLOB), 'listen', 1, 1, 0, 0, 'none',
+             SELECT 1, CAST(printf('%016d', i) AS BLOB), 'capture', 1, 1, 0, 0, 'none',
                     i * 60000,
                     iif(i % 10 = 0, CAST(printf('%016d', i - 1) AS BLOB), NULL),
                     NULL, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 2, CAST(i AS BLOB), 'import', 1, 1, 0, 0, 'none', i * 60000, NULL, NULL,
-                    1, '{{}}', 1 FROM n
+             SELECT 2, CAST(i AS BLOB), 'scrobble_import', 1, 1, 0, 0, 'none', i * 60000, NULL,
+                    NULL, 1, '{{}}', 1 FROM n
              UNION ALL
              SELECT 3, CAST(i AS BLOB), 'stream_import', 1, 1, 0, 0, 'none', i * 60000, NULL,
                     NULL, 1, '{{}}', 1 FROM n
@@ -139,7 +139,7 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
 }
 
 /// A batch of a rebuild finds the plays of its range of IDs by the index of
-/// `public_id`, whichever of its ends are open, and reads them in its order.
+/// `public_uuid`, whichever of its ends are open, and reads them in its order.
 #[test]
 fn rebuild_batch_searches_play_ids_by_range() {
     let connection = library();
@@ -152,8 +152,8 @@ fn rebuild_batch_searches_play_ids_by_range() {
     ] {
         let (clause, _) = crate::history_projector::range(after, upto);
         for sql in [
-            format!("SELECT pe.id, pe.public_id FROM play_event pe {clause}"),
-            format!("SELECT pe.id FROM play_event pe {clause} ORDER BY pe.public_id"),
+            format!("SELECT pe.id, pe.public_uuid FROM play_event pe {clause}"),
+            format!("SELECT pe.id FROM play_event pe {clause} ORDER BY pe.public_uuid"),
         ] {
             let steps = plan(&connection, &sql);
             assert!(
@@ -162,10 +162,10 @@ fn rebuild_batch_searches_play_ids_by_range() {
             );
             let searched = match (after, upto) {
                 (None, None) => "SCAN pe USING COVERING INDEX sqlite_autoindex_play_event_1",
-                (Some(_), None) => "INDEX sqlite_autoindex_play_event_1 (public_id>?)",
-                (None, Some(_)) => "INDEX sqlite_autoindex_play_event_1 (public_id<?)",
+                (Some(_), None) => "INDEX sqlite_autoindex_play_event_1 (public_uuid>?)",
+                (None, Some(_)) => "INDEX sqlite_autoindex_play_event_1 (public_uuid<?)",
                 (Some(_), Some(_)) => {
-                    "INDEX sqlite_autoindex_play_event_1 (public_id>? AND public_id<?)"
+                    "INDEX sqlite_autoindex_play_event_1 (public_uuid>? AND public_uuid<?)"
                 }
             };
             assert!(
@@ -214,7 +214,7 @@ fn run_holds_streams_alone() {
     let connection = library();
     let insert = "INSERT INTO import_run_stream (run_id, observation_id, rev)
                   SELECT 1, id, 1 FROM history_observation WHERE kind = ?1 LIMIT 1";
-    let refused = connection.execute(insert, ["listen"]).unwrap_err();
+    let refused = connection.execute(insert, ["capture"]).unwrap_err();
     assert!(refused.to_string().contains("holds streams"), "{refused}");
     connection.execute(insert, ["stream_import"]).unwrap();
 }

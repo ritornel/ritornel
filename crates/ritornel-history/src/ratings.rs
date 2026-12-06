@@ -35,10 +35,10 @@ impl crate::History<'_> {
             let connection = write.connection();
             let found: Option<(i64, [u8; 16])> = connection
                 .query_row(
-                    "SELECT r.id, c.public_id FROM recording r
+                    "SELECT r.id, c.public_uuid FROM recording r
                      LEFT JOIN entity_successor s ON s.entity_id = r.id
                      JOIN recording c ON c.id = coalesce(s.successor_id, r.id)
-                     WHERE r.public_id = ?1",
+                     WHERE r.public_uuid = ?1",
                     [recording.as_bytes()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -65,6 +65,7 @@ impl crate::History<'_> {
                     write.rev(),
                 ],
             )?;
+            crate::totals::sync_all(connection, write.rev())?;
             Ok(answer(write.rev(), Id::from_bytes(now_id)))
         })
     }

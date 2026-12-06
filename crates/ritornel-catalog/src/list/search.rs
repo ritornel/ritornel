@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use ritornel_contract::{Id, ListKind, Row, SearchResults, SongFound};
 use rusqlite::Connection;
 
-use super::{CHUNK, fold, for_each_in, open, placeholders, reached, reached_release, rows};
+use super::{CHUNK, fold, for_each_in, placeholders, rows};
 use crate::{Catalog, Error};
 
 /// What was typed, read for matching.
@@ -179,12 +179,11 @@ fn plays_of(connection: &Connection, recordings: &[i64]) -> Result<HashMap<i64, 
         plays.insert(row.get(0)?, u64::try_from(count).unwrap_or(0));
         Ok(())
     };
-    let counted = "SELECT recording_id, count(*) FROM play_event
-                   WHERE listener_id = ?1 AND counts = 1 AND excluded = 0
-                     AND recording_id IS NOT NULL";
+    let counted = "SELECT recording_id, plays FROM listener_recording_state
+                   WHERE listener_id = ?1 AND plays > 0";
     if recordings.len() > 4 * CHUNK {
         // Most of the history: one pass over its index.
-        let mut statement = connection.prepare(&format!("{counted} GROUP BY recording_id"))?;
+        let mut statement = connection.prepare(counted)?;
         let mut rows = statement.query([listener])?;
         while let Some(row) = rows.next()? {
             each(row)?;
@@ -193,7 +192,7 @@ fn plays_of(connection: &Connection, recordings: &[i64]) -> Result<HashMap<i64, 
     }
     for chunk in recordings.chunks(CHUNK) {
         let sql = format!(
-            "{counted} AND recording_id IN ({}) GROUP BY recording_id",
+            "{counted} AND recording_id IN ({})",
             placeholders(chunk.len())
         );
         let mut statement = connection.prepare(&sql)?;
@@ -230,20 +229,11 @@ fn add_plays(
 }
 
 fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked, Error> {
-    // Those the Artists list has: whom a record's credit names.
-    let mut statement = connection.prepare(concat!(
+    let mut statement = connection.prepare(
         "SELECT a.id, a.display_name, a.display_sort_name
          FROM artist a
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
-           AND a.id IN (
-             SELECT coalesce(sca.successor_id, acn.artist_id)
-             FROM release r
-             CROSS JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-             LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
-             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
-        reached_release!("r"),
-        ")"
-    ))?;
+         WHERE a.listed = 1",
+    )?;
     let mut found = Vec::new();
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
@@ -277,19 +267,16 @@ fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranke
         connection,
         // In this order, by `release_display_artist_credit` and
         // `track_release`: left to itself SQLite reads every song.
-        concat!(
-            "SELECT coalesce(sa.successor_id, acn.artist_id),
-                    coalesce(srec.successor_id, ta.recording_id)
-             FROM artist_credit_name acn
-             LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
-             CROSS JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
-             CROSS JOIN track ta ON ta.release_id = r.id
-             LEFT JOIN entity_successor srec ON srec.entity_id = ta.recording_id
-             WHERE coalesce(sa.successor_id, acn.artist_id) IN ({})
-               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-            reached!("ta")
-        ),
+        "SELECT coalesce(sa.successor_id, acn.artist_id),
+                coalesce(srec.successor_id, ta.recording_id)
+         FROM artist_credit_name acn
+         LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+         CROSS JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
+         CROSS JOIN track ta ON ta.release_id = r.id
+         LEFT JOIN entity_successor srec ON srec.entity_id = ta.recording_id
+         WHERE coalesce(sa.successor_id, acn.artist_id) IN ({})
+           AND r.tile_key IS NOT NULL
+           AND ta.filed_title IS NOT NULL",
         &keys,
         |row| {
             pairs.push((row.get(0)?, row.get(1)?));
@@ -301,52 +288,26 @@ fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranke
 }
 
 fn albums(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked, Error> {
-    let releases = open::releases(connection, None)?;
+    let mut statement = connection.prepare(
+        "SELECT r.tile_key, r.display_title, r.plays
+         FROM release r
+         WHERE r.listed = 1",
+    )?;
     let mut found = Vec::new();
-    // The release each tile shows, by the tile's key.
-    let mut shown: HashMap<i64, i64> = HashMap::new();
-    for tile in open::tiles(&releases) {
-        let Some(release) = releases.get(tile.shown) else {
-            continue;
-        };
-        if let Some(tier) = typed.tier(&release.title) {
-            shown.insert(tile.key, release.id);
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let title = text(row.get_ref(1)?);
+        if let Some(tier) = typed.tier(title) {
+            let plays: i64 = row.get(2)?;
             found.push(Found {
-                key: tile.key,
+                key: row.get(0)?,
                 tier,
-                filed: release.title_key.clone(),
-                plays: 0,
+                filed: fold::sort_text(title, None),
+                plays: u64::try_from(plays).unwrap_or(0),
             });
         }
     }
-    let mut found = needed(found, limit);
-    let by_release: HashMap<i64, i64> = found
-        .iter()
-        .filter_map(|each| Some((*shown.get(&each.key)?, each.key)))
-        .collect();
-    let release_keys: Vec<i64> = by_release.keys().copied().collect();
-    let mut pairs = Vec::new();
-    for_each_in(
-        connection,
-        concat!(
-            "SELECT ta.release_id, coalesce(sr.successor_id, ta.recording_id)
-             FROM track ta
-             LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-             WHERE ta.release_id IN ({})
-               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-            reached!("ta")
-        ),
-        &release_keys,
-        |row| {
-            let release: i64 = row.get(0)?;
-            if let Some(key) = by_release.get(&release) {
-                pairs.push((*key, row.get(1)?));
-            }
-            Ok(())
-        },
-    )?;
-    add_plays(connection, &mut found, pairs)?;
-    Ok(rank(found, limit))
+    Ok(rank(needed(found, limit), limit))
 }
 
 /// A song kept for its recording.
@@ -369,10 +330,8 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
     // Match the display title: punctuation or spaces can split a typed word
     // anywhere in the stored title. Check liveness only for matching tiers.
     let mut titled = Vec::new();
-    let mut statement = connection.prepare(
-        "SELECT id, display_title FROM track
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = track.id)",
-    )?;
+    let mut statement =
+        connection.prepare("SELECT id, display_title FROM track WHERE filed_title IS NOT NULL")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let title = text(row.get_ref(1)?);
@@ -442,13 +401,10 @@ fn live_songs(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, (i64
         live.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
         Ok(())
     };
-    let columns = concat!(
-        "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id), ta.release_id IS NULL
+    let columns = "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id), ta.release_id IS NULL
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-        reached!("ta")
-    );
+         WHERE ta.filed_title IS NOT NULL";
     // A long list is most of the table, which one pass reads faster.
     if keys.len() > 4 * CHUNK {
         let wanted: HashSet<i64> = keys.iter().copied().collect();
@@ -476,6 +432,16 @@ impl Catalog {
     pub fn search(&self, text: &str, limit: usize) -> Result<SearchResults, Error> {
         let typed = Typed::of(text);
         self.read_snapshot(move |connection| search(connection, &typed, limit))
+    }
+
+    /// Runs [`Catalog::search`] directly against any `library.db` or `catalog.db`
+    /// replica connection.
+    pub fn search_connection(
+        connection: &Connection,
+        text: &str,
+        limit: usize,
+    ) -> Result<SearchResults, Error> {
+        search(connection, &Typed::of(text), limit)
     }
 }
 
@@ -520,7 +486,7 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
     let mut covers: HashMap<i64, Id> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT ta.id, p.public_id FROM track ta
+        "SELECT ta.id, p.public_uuid FROM track ta
          JOIN release r ON r.id = ta.release_id
          JOIN image p ON p.id = r.display_image_id
          WHERE ta.id IN ({})",
@@ -578,8 +544,8 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE listener(id); INSERT INTO listener VALUES(1);
-            CREATE TABLE play_event(listener_id, recording_id, counts, excluded);
-            INSERT INTO play_event VALUES(1, 7, 1, 0);",
+            CREATE TABLE listener_recording_state(listener_id, recording_id, plays);
+            INSERT INTO listener_recording_state VALUES(1, 7, 1);",
         )
         .unwrap();
         let mut matches: Vec<_> = [1, 2]

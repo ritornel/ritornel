@@ -37,7 +37,7 @@ fn favourite(store: &LibraryStore) -> (Id, Id) {
     store
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT rg.public_id, ta.public_id FROM play_event pe
+                "SELECT rg.public_uuid, ta.public_uuid FROM play_event pe
                  JOIN track ta ON ta.id = pe.track_id
                  JOIN release rel ON rel.id = ta.release_id
                  JOIN release_group rg ON rg.id = rel.release_group_id
@@ -59,7 +59,7 @@ fn lean_back_counts_a_record_as_its_page_does() {
     let any: Id = store
         .read(|connection| {
             Ok(
-                connection.query_row("SELECT public_id FROM track LIMIT 1", [], |row| {
+                connection.query_row("SELECT public_uuid FROM track LIMIT 1", [], |row| {
                     Ok(Id::from_bytes(row.get(0)?))
                 })?,
             )
@@ -149,7 +149,7 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
     let nth_play = |offset: u32| {
         format!(
             "(SELECT pe.id FROM play_event pe
-              JOIN track ta ON ta.public_id = x'{hex}'
+              JOIN track ta ON ta.public_uuid = x'{hex}'
               LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
               JOIN track cta ON cta.id = coalesce(sta.successor_id, ta.id)
               LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
@@ -172,8 +172,8 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET event_at_utc_ms = {}, local_date = 20261116 WHERE id = {};
-             UPDATE play_event SET event_at_utc_ms = {}, local_date = 20261115 WHERE id = {};",
+            "UPDATE play_event SET event_at_ms = {}, local_date_ymd = 20261116 WHERE id = {};
+             UPDATE play_event SET event_at_ms = {}, local_date_ymd = 20261115 WHERE id = {};",
             NOW - 90 * 60_000,
             nth_play(0),
             NOW - 60_000,
@@ -185,7 +185,7 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET event_at_utc_ms = {}, local_date = 20261225 WHERE id = {}",
+            "UPDATE play_event SET event_at_ms = {}, local_date_ymd = 20261225 WHERE id = {}",
             NOW + 40 * DAY,
             nth_play(2)
         ),
@@ -196,7 +196,7 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET local_date = NULL WHERE id = {}",
+            "UPDATE play_event SET local_date_ymd = NULL WHERE id = {}",
             nth_play(1)
         ),
     );
@@ -210,7 +210,7 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET event_at_utc_ms = {} WHERE {song}",
+            "UPDATE play_event SET event_at_ms = {} WHERE {song}",
             NOW + 40 * DAY
         ),
     );
@@ -226,7 +226,7 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
     tamper(
         store,
         &format!(
-            "UPDATE play_event SET event_at_utc_ms = NULL
+            "UPDATE play_event SET event_at_ms = NULL
              WHERE recording_id = (SELECT recording_id FROM play_event WHERE id = {})",
             nth_play(0)
         ),

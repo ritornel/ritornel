@@ -1625,7 +1625,7 @@ fn at_hub(scratch: &Scratch, satellite: ritornel_client::contract::Id) -> Vec<Ve
             "SELECT o.external_key FROM history_observation o
              JOIN history_endpoint e ON e.id = o.endpoint_id
              JOIN server s ON s.id = e.server_id
-             WHERE e.kind = 'player' AND s.public_id = ?1 ORDER BY o.id",
+             WHERE e.kind = 'player' AND s.public_uuid = ?1 ORDER BY o.id",
         )
         .unwrap();
     statement
@@ -1744,7 +1744,7 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
         let queued: Vec<Vec<u8>> =
             rusqlite::Connection::open(scratch.data_dir("hub").join("library.db"))
                 .unwrap()
-                .prepare("SELECT record FROM history_observation WHERE kind = 'listen'")
+                .prepare("SELECT record FROM history_observation WHERE kind = 'capture'")
                 .unwrap()
                 .query_map([], |row| row.get::<_, String>(0))
                 .unwrap()
@@ -1866,7 +1866,7 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
             rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
         let payload: String = hub_db
             .query_row(
-                "SELECT record FROM history_observation WHERE kind = 'listen' LIMIT 1",
+                "SELECT record FROM history_observation WHERE kind = 'capture' LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -2165,7 +2165,7 @@ async fn a_satellite_renamed_after_its_computer_is_listed_by_its_new_name() {
             rusqlite::Connection::open(scratch.data_dir("hub").join("library.db"))
                 .unwrap()
                 .query_row(
-                    "SELECT name FROM server WHERE public_id = ?1",
+                    "SELECT name FROM server WHERE public_uuid = ?1",
                     [desk_id.as_bytes()],
                     |row| row.get(0),
                 )
@@ -3342,14 +3342,19 @@ fn add_view_rows(scratch: &Scratch, count: u64) {
     tx.execute_batch(
         "INSERT INTO entity(id, kind, public_uuid, rev)
            SELECT id, 'track', randomblob(16), 1 FROM added;
-         INSERT INTO track(id, public_id, recording_id, display_title, rev)
-           SELECT e.id, e.public_uuid, (SELECT min(id) FROM recording), 'A fixture ' || e.id, 1
+         INSERT INTO track
+           (id, public_uuid, recording_id, display_title, listed, filed_title, rev)
+           SELECT e.id, e.public_uuid, (SELECT min(id) FROM recording),
+                  'A fixture ' || e.id, 1, 'a fixture ' || e.id, 1
            FROM entity e JOIN added a ON a.id = e.id;
-         INSERT INTO source_item(id, public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
-           SELECT id, randomblob(16), (SELECT min(source_instance_id) FROM source_item), 'file', 'row-' || id, 1, 1 FROM added;
+         INSERT INTO source_item
+           (id, public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+           SELECT id, randomblob(16), (SELECT min(source_instance_id) FROM source_item),
+                  'file', 'row-' || id, 1, 1 FROM added;
          INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
            SELECT id, (SELECT min(id) FROM recording), id, 'new', 1 FROM added;",
-    ).unwrap();
+    )
+    .unwrap();
     tx.commit().unwrap();
 }
 
@@ -3426,11 +3431,16 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
             let changed = db
                 .execute(
                     "UPDATE source_item SET retired_at_ms = 1
-                 WHERE id = (SELECT id FROM track WHERE public_id = ?1)",
+                 WHERE id = (SELECT id FROM track WHERE public_uuid = ?1)",
                     [id.as_bytes()],
                 )
                 .unwrap();
             assert_eq!(changed, 1);
+            db.execute(
+                "UPDATE track SET listed = 0, filed_title = NULL WHERE public_uuid = ?1",
+                [id.as_bytes()],
+            )
+            .unwrap();
         };
         retire(first.into());
         tracks.remove(gone);
@@ -4072,7 +4082,7 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
             rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
         while history
             .query_row(
-                "SELECT count(*) FROM history_observation WHERE kind = 'listen'",
+                "SELECT count(*) FROM history_observation WHERE kind = 'capture'",
                 [],
                 |r| r.get::<_, i64>(0),
             )
@@ -4094,7 +4104,7 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         let replaced: i64 = history
             .query_row(
                 "SELECT count(*) FROM history_observation
-                 WHERE kind = 'listen' AND record LIKE '%\"endReason\":\"replaced\"%'",
+                 WHERE kind = 'capture' AND record LIKE '%\"endReason\":\"replaced\"%'",
                 [],
                 |r| r.get(0),
             )
@@ -4748,7 +4758,7 @@ async fn a_conflicting_peer_key_does_not_consume_the_invite() {
             rusqlite::Connection::open(scratch.data_dir("hub").join("library.db"))
                 .unwrap()
                 .query_row(
-                    "SELECT name FROM server WHERE public_id = ?1",
+                    "SELECT name FROM server WHERE public_uuid = ?1",
                     [desk.server_id().as_bytes()],
                     |row| row.get(0),
                 )
@@ -5421,12 +5431,17 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
                      WHERE id IN (
                          SELECT a.source_item_id FROM placement a
                          JOIN track ta ON ta.id = a.track_id
-                         WHERE ta.public_id = ?1
+                         WHERE ta.public_uuid = ?1
                      )",
                     [first_id.as_bytes()],
                 )
                 .unwrap();
             assert!(retired > 0);
+            db.execute(
+                "UPDATE track SET listed = 0, filed_title = NULL WHERE public_uuid = ?1",
+                [first_id.as_bytes()],
+            )
+            .unwrap();
         }
 
         // Starting on the gone row returns NotFound ("that song is gone"), matching the hub.

@@ -43,7 +43,7 @@ pub(super) fn register_legacy(db: &Connection, flags: FunctionFlags) -> rusqlite
     })?;
     db.create_scalar_function("legacy_record", 3, flags, |ctx| {
         let kind = ctx.get_raw(0).as_str()?;
-        if matches!(kind, "correction" | "listen") {
+        if matches!(kind, "correction" | "capture") {
             return ctx.get(1);
         }
         let mut fields: Object = json(ctx, 2)?;
@@ -70,7 +70,7 @@ pub(super) fn register_legacy(db: &Connection, flags: FunctionFlags) -> rusqlite
                 payload.extend(fields);
                 fields = payload;
             }
-            "import" => {}
+            "scrobble_import" => {}
             other => {
                 return Err(Error::UserFunctionError(
                     format!("unknown observation kind: {other}").into(),

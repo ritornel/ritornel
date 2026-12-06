@@ -161,7 +161,7 @@ fn a_batch_is_stored_with_its_cursor_and_a_second_reading_writes_nothing() {
         Some(first.cursor.as_str())
     );
     assert_eq!(
-        rig.one("SELECT count(*) FROM history_observation WHERE kind = 'import'"),
+        rig.one("SELECT count(*) FROM history_observation WHERE kind = 'scrobble_import'"),
         "5"
     );
     // Two identical plays in one second are two plays.
@@ -203,7 +203,7 @@ fn a_scrobble_whose_album_was_filled_in_later_stays_one_play() {
     };
     let span = |records| batch(records, T0 - 4 * HOUR, T0);
     let counted = "SELECT count(*) FROM play_event WHERE counts = 1 AND excluded = 0";
-    let imports = "SELECT count(*) FROM history_observation WHERE kind = 'import'";
+    let imports = "SELECT count(*) FROM history_observation WHERE kind = 'scrobble_import'";
     assert_eq!(rig.ingest(&span(vec![read(None, 0)])).new, 1);
     assert_eq!(rig.one(counted), "1");
 
@@ -312,7 +312,7 @@ fn a_full_read_sets_aside_a_scrobble_an_earlier_read_stored_twice() {
     assert_eq!(rig.one(counted), "3");
     assert_eq!(rig.one(&corrections), "1");
     assert_eq!(
-        rig.one("SELECT count(*) FROM history_observation WHERE kind = 'import'"),
+        rig.one("SELECT count(*) FROM history_observation WHERE kind = 'scrobble_import'"),
         "4",
         "nothing is removed"
     );
@@ -507,7 +507,7 @@ fn a_full_read_never_leaves_fewer_counted_than_the_source_lists() {
         T0,
     ));
     // The first copy is already left out, by a correction of the owner's.
-    let first = rig.one("SELECT min(id) FROM history_observation WHERE kind = 'import'");
+    let first = rig.one("SELECT min(id) FROM history_observation WHERE kind = 'scrobble_import'");
     let first: i64 = first.parse().unwrap();
     rig.library
         .write(
@@ -600,7 +600,7 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
         at,
         at + 1000,
     ));
-    let date = || rig.one("SELECT local_date FROM play_event");
+    let date = || rig.one("SELECT local_date_ymd FROM play_event");
     assert_eq!(date(), "-", "no zone known, no local date");
     let listener = rig.library.history().default_listener().unwrap().unwrap();
     let set = |periods: Vec<ZonePeriodRow>| {
@@ -807,7 +807,7 @@ impl Rig {
                    JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
                    JOIN history_observation o ON o.id = peo.observation_id
                    LEFT JOIN track ta ON ta.id = pe.track_id
-                   WHERE o.kind IN ('import', 'stream_import')
+                   WHERE o.kind IN ('scrobble_import', 'stream_import')
                    ORDER BY json_extract(o.record, '$.title')";
         self.library
             .read(move |connection| {
@@ -933,7 +933,7 @@ fn a_recording_the_owner_excluded_is_never_bound_even_through_a_merge() {
                     (pid.as_bytes(), write.rev()),
                 )?;
                 connection.execute(
-                    "INSERT INTO recording (id, public_id, display_title, rev)
+                    "INSERT INTO recording (id, public_uuid, display_title, rev)
                      VALUES (900, ?1, 'Paper Kites', ?2)",
                     (pid.as_bytes(), write.rev()),
                 )?;
@@ -1056,7 +1056,7 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
     rig.exec(
         "INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (900, 'recording', X'09000900090009000900090009000900', ?1);
-         INSERT INTO recording (id, public_id, display_title, rev)
+         INSERT INTO recording (id, public_uuid, display_title, rev)
            VALUES (900, X'09000900090009000900090009000900', 'Paper Kites', ?1);
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 900, 'recording', recording_id, ?1
@@ -1064,11 +1064,11 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (901, 'track', X'09010901090109010901090109010901', ?1);
          INSERT INTO track
-           (id, public_id, recording_id, release_id, display_title, rev)
+           (id, public_uuid, recording_id, release_id, display_title, rev)
            SELECT 901, X'09010901090109010901090109010901', 900, release_id, 'Paper Kites', ?1
            FROM track WHERE display_title = 'Paper Kites' AND id <> 901;
          INSERT INTO source_item
-           (id, public_id, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
+           (id, public_uuid, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
             first_seen_at_ms, rev)
            SELECT 900, randomblob(16), source_instance_id, 'file', 'Moss Arcade/copy.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
@@ -1132,12 +1132,12 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
     rig.exec(
         "INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (950, 'recording', X'09500950095009500950095009500950', ?1);
-         INSERT INTO recording (id, public_id, display_title, rev)
+         INSERT INTO recording (id, public_uuid, display_title, rev)
            VALUES (950, X'09500950095009500950095009500950', 'Paper Kites', ?1);
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (951, 'track', X'09510951095109510951095109510951', ?1);
          INSERT INTO track
-           (id, public_id, recording_id, release_id, display_title, rev)
+           (id, public_uuid, recording_id, release_id, display_title, rev)
            SELECT 951, X'09510951095109510951095109510951', 950, release_id, 'Paper Kites', ?1
            FROM track WHERE display_title = 'Paper Kites' AND id NOT IN (901, 951);
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
@@ -1174,31 +1174,31 @@ fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
     rig.exec(
         "INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (971, 'recording', X'09710971097109710971097109710971', ?1);
-         INSERT INTO recording (id, public_id, display_title, rev)
+         INSERT INTO recording (id, public_uuid, display_title, rev)
            VALUES (971, X'09710971097109710971097109710971', 'Paper Kites', ?1);
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 971, 'recording', recording_id, ?1
            FROM track WHERE display_title = 'Paper Kites';
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (970, 'recording', X'09700970097009700970097009700970', ?1);
-         INSERT INTO recording (id, public_id, display_title, rev)
+         INSERT INTO recording (id, public_uuid, display_title, rev)
            VALUES (970, X'09700970097009700970097009700970', 'Paper Kites', ?1);
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 970, 'recording', recording_id, ?1
            FROM track WHERE display_title = 'Paper Kites';
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (972, 'release', X'09720972097209720972097209720972', ?1);
-         INSERT INTO release (id, public_id, release_group_id, display_title, rev)
+         INSERT INTO release (id, public_uuid, release_group_id, display_title, rev)
            SELECT 972, X'09720972097209720972097209720972', release_group_id, 'Night Drives', ?1
            FROM release
            WHERE id = (SELECT release_id FROM track WHERE display_title = 'Paper Kites');
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (973, 'track', X'09730973097309730973097309730973', ?1);
          INSERT INTO track
-           (id, public_id, recording_id, release_id, display_title, rev)
+           (id, public_uuid, recording_id, release_id, display_title, rev)
            VALUES (973, X'09730973097309730973097309730973', 970, 972, 'Paper Kites', ?1);
          INSERT INTO source_item
-           (id, public_id, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
+           (id, public_uuid, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
             first_seen_at_ms, rev)
            SELECT 970, randomblob(16), source_instance_id, 'file', 'Night Drives/07.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
@@ -1254,14 +1254,14 @@ fn a_play_bound_to_a_song_no_file_reaches_is_bound_again() {
     rig.exec(
         "INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (960, 'release', X'09600960096009600960096009600960', ?1);
-         INSERT INTO release (id, public_id, release_group_id, display_title, rev)
+         INSERT INTO release (id, public_uuid, release_group_id, display_title, rev)
            SELECT 960, X'09600960096009600960096009600960', release_group_id, 'Tin Weather', ?1
            FROM release
            WHERE id = (SELECT release_id FROM track WHERE display_title = 'Paper Kites');
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (961, 'track', X'09610961096109610961096109610961', ?1);
          INSERT INTO track
-           (id, public_id, recording_id, release_id, display_title, rev)
+           (id, public_uuid, recording_id, release_id, display_title, rev)
            SELECT 961, X'09610961096109610961096109610961', recording_id, 960, 'Paper Kites', ?1
            FROM track WHERE display_title = 'Paper Kites';
          UPDATE placement SET track_id = 961, method = 'tags_duration'
@@ -1356,20 +1356,20 @@ fn unmatched_scrobble_loses_placement() {
         "INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (990, 'recording', X'09900990099009900990099009900990', ?1);
          INSERT INTO recording
-           (id, public_id, display_title, display_artist_credit_id, rev)
+           (id, public_uuid, display_title, display_artist_credit_id, rev)
          SELECT 990, X'09900990099009900990099009900990', display_title,
                 display_artist_credit_id, ?1
          FROM recording WHERE display_title = 'Paper Kites' AND id <> 990;
          INSERT INTO entity (id, kind, public_uuid, rev)
            VALUES (991, 'track', X'09910991099109910991099109910991', ?1);
          INSERT INTO track
-           (id, public_id, recording_id, release_id, display_title,
+           (id, public_uuid, recording_id, release_id, display_title,
             display_artist_credit_id, rev)
          SELECT 991, X'09910991099109910991099109910991', 990, release_id, display_title,
                 display_artist_credit_id, ?1
          FROM track WHERE display_title = 'Paper Kites' AND id <> 991;
          INSERT INTO source_item
-           (id, public_id, source_instance_id, provider_key, item_kind, current_recording_id,
+           (id, public_uuid, source_instance_id, provider_key, item_kind, current_recording_id,
             first_seen_at_ms, rev)
          SELECT 990, randomblob(16), source_instance_id, 'extra/paper-kites-2.flac', 'file', 990, 1, ?1
          FROM source_item WHERE item_kind = 'file' LIMIT 1;
@@ -1588,8 +1588,8 @@ fn a_streams_track_binds_as_a_scrobble_of_its_names_does_and_is_held_back_off_it
 fn in_force(rig: &Rig) -> String {
     rig.one(
         "SELECT count(DISTINCT h.observation_id) FROM import_run_stream h
-         WHERE (SELECT state FROM import_run_event WHERE run_id = h.run_id
-                ORDER BY id DESC LIMIT 1) = 'applied'",
+         JOIN import_run r ON r.id = h.run_id
+         WHERE r.state = 'applied'",
     )
 }
 
@@ -1819,7 +1819,7 @@ fn a_later_reader_says_again_what_a_stream_played_on_and_stores_no_row() {
     assert_eq!(rig.one(device), "mac computer app 1");
     let payload = rig.one("SELECT record FROM history_observation WHERE kind = 'stream_import'");
     assert!(!payload.contains("mac"), "{payload}");
-    let plays = "SELECT group_concat(hex(public_id), ',' ORDER BY public_id) FROM play_event";
+    let plays = "SELECT group_concat(hex(public_uuid), ',' ORDER BY public_uuid) FROM play_event";
     let played = rig.one(plays);
     // A later reader says the same row otherwise, and Spotify marks it
     // skipped where it did not before: it is the same stream, which keeps
@@ -1862,8 +1862,8 @@ fn a_stored_stream_and_a_runs_rows_are_never_changed_or_removed() {
         "DELETE FROM history_observation WHERE kind = 'stream_import'",
         "UPDATE import_run SET streams = 9",
         "DELETE FROM import_run",
-        "UPDATE import_run_event SET state = 'undone'",
-        "DELETE FROM import_run_event",
+        "UPDATE import_run SET state = 'applied'",
+        "UPDATE import_run SET state = 'undone', undone_at_ms = NULL",
         "UPDATE import_run_stream SET rev = 0",
         "DELETE FROM import_run_stream",
     ] {
@@ -2029,7 +2029,7 @@ fn scrobbles_that_arrive_after_their_streams_join_them_as_a_rebuild_would() {
     // tracks' lengths.
     assert_eq!(
         rig.one(
-            "SELECT group_concat(pe.outcome || ':' || pe.counts, ',' ORDER BY pe.event_at_utc_ms)
+            "SELECT group_concat(pe.outcome || ':' || pe.counts, ',' ORDER BY pe.event_at_ms)
              FROM play_event pe"
         ),
         "listened:1,listened:1,listened:1,listened:1,skipped:0,listened:1"
@@ -2082,7 +2082,7 @@ fn scrobbles_that_arrive_after_their_streams_join_them_as_a_rebuild_would() {
         rig.one(
             "SELECT pe.time_anchor || ':' || pe.count_basis || ':' || pe.ms_played
              FROM play_event pe JOIN play_event_observation peo ON peo.play_event_id = pe.id
-             WHERE peo.joined_by = 'start' ORDER BY pe.event_at_utc_ms LIMIT 1"
+             WHERE peo.joined_by = 'start' ORDER BY pe.event_at_ms LIMIT 1"
         ),
         "end:source_verdict:200000"
     );
@@ -2147,7 +2147,7 @@ fn a_correction_by_time_finds_a_joined_scrobble_by_its_own_stamp() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT r.public_id, r.id FROM recording r
+                "SELECT r.public_uuid, r.id FROM recording r
                  JOIN track ta ON ta.recording_id = r.id
                  WHERE ta.display_title = 'Paper Kites'",
                 [],
@@ -2211,7 +2211,7 @@ fn a_later_archive_can_give_a_track_its_length_and_undoing_it_takes_it_away() {
     let mut left = stream(T0 - 5 * HOUR, 100_000, "Night Ferry");
     left.reason_end = Some("endplay".to_owned());
     apply(&rig, 1, vec![left.clone()]);
-    let judged = "SELECT outcome || ':' || counts FROM play_event ORDER BY event_at_utc_ms LIMIT 1";
+    let judged = "SELECT outcome || ':' || counts FROM play_event ORDER BY event_at_ms LIMIT 1";
     assert_eq!(rig.one(judged), "unknown:0");
     // A later archive holds it and the track played to its end, three
     // minutes long: half of that was heard.
@@ -2449,7 +2449,7 @@ fn plays_by_id(rig: &Rig) -> Vec<String> {
                         (SELECT group_concat(peo.observation_id || peo.role, ' '
                                              ORDER BY peo.observation_id)
                          FROM play_event_observation peo WHERE peo.play_event_id = pe.id))
-                 FROM play_event pe ORDER BY pe.public_id",
+                 FROM play_event pe ORDER BY pe.public_uuid",
                 columns.join(", ")
             ))?;
             let rows = statement.query_map([], |row| row.get(0))?;
@@ -2464,17 +2464,17 @@ fn heard_by_id(rig: &Rig) -> Vec<String> {
     rig.library
         .read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT 'artist ' || hex(pe.public_id) || ' ' || concat_ws(',', h.artist_id,
-                        h.name_key, l.spelling, l.listener_id, l.counted, l.local_date,
-                        l.event_at_utc_ms)
+                "SELECT 'artist ' || hex(pe.public_uuid) || ' ' || concat_ws(',', h.artist_id,
+                        h.name_key, l.spelling, l.listener_id, l.counted, l.local_date_ymd,
+                        l.event_at_ms)
                  FROM play_event_artist l JOIN play_event pe ON pe.id = l.play_event_id
                  JOIN heard_artist h ON h.id = l.heard_artist_id
                  UNION ALL
-                 SELECT 'album ' || hex(pe.public_id) || ' ' || concat_ws(',', h.release_group_id,
-                        a.name_key, h.name_key, l.spelling, l.listener_id, l.counted,
-                        l.local_date, l.event_at_utc_ms)
-                 FROM play_event_album l JOIN play_event pe ON pe.id = l.play_event_id
-                 JOIN heard_album h ON h.id = l.heard_album_id
+                 SELECT 'album ' || hex(pe.public_uuid) || ' ' || concat_ws(',', h.release_group_id,
+                        a.name_key, h.name_key, pe.album_spelling, pe.listener_id,
+                        pe.counts AND NOT pe.excluded, pe.local_date_ymd, pe.event_at_ms)
+                 FROM play_event pe
+                 JOIN heard_album h ON h.id = pe.heard_album_id
                  LEFT JOIN heard_artist a ON a.id = h.heard_artist_id
                  UNION ALL
                  SELECT 'heard artist ' || concat_ws(',', artist_id, name_key, name,
@@ -2650,7 +2650,7 @@ fn streams_of_one_track_keep_each_its_own_spelling() {
         .library
         .read(|connection| {
             Ok(
-                connection.query_row("SELECT public_id FROM listener", [], |row| {
+                connection.query_row("SELECT public_uuid FROM listener", [], |row| {
                     Ok(Id::from_bytes(row.get(0)?))
                 })?,
             )
@@ -2685,7 +2685,10 @@ fn streams_of_one_track_keep_each_its_own_spelling() {
         "CALLA BRANDT|Calla Brandt"
     );
     assert_eq!(
-        rig.one(&format!("{spellings} FROM play_event_album")),
+        rig.one(
+            "SELECT group_concat(album_spelling, '|' ORDER BY album_spelling)
+             FROM play_event WHERE album_spelling IS NOT NULL"
+        ),
         "LOW TIDE|Low Tide"
     );
     assert_eq!(rig.one("SELECT count(*) FROM heard_artist"), "1");

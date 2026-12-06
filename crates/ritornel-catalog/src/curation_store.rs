@@ -1309,7 +1309,7 @@ impl Catalog {
                     .query_row(
                         "SELECT coalesce(s.successor_id, r.id)
                          FROM release r LEFT JOIN entity_successor s ON s.entity_id = r.id
-                         WHERE r.public_id = ?1",
+                         WHERE r.public_uuid = ?1",
                         [release.as_bytes()],
                         |found| found.get(0),
                     )
@@ -1631,7 +1631,7 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
     )?;
     let items = rows(
         connection,
-        "SELECT id, public_id, provider_key FROM source_item WHERE item_kind = 'file'",
+        "SELECT id, public_uuid, provider_key FROM source_item WHERE item_kind = 'file'",
         |row| {
             Ok((
                 SourceItemKey::from_raw(row.get(0)?),
@@ -1639,7 +1639,7 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
             ))
         },
     )?;
-    let recordings = rows(connection, "SELECT id, public_id FROM recording", |row| {
+    let recordings = rows(connection, "SELECT id, public_uuid FROM recording", |row| {
         Ok((
             RecordingKey::from_raw(row.get(0)?),
             Id::from_bytes(row.get(1)?),
@@ -1647,7 +1647,7 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
     })?;
     let releases = rows(
         connection,
-        "SELECT id, public_id, display_title FROM release",
+        "SELECT id, public_uuid, display_title FROM release",
         |row| {
             Ok((
                 ReleaseKey::from_raw(row.get(0)?),

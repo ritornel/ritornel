@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use ritornel_contract::{AlbumRef, Id, MAX_FILTER_IDS, Predicate, RecordType};
 use rusqlite::{Connection, ToSql};
 
-use super::{ListError, reached};
+use super::ListError;
 use crate::Error;
 
 const DAY_MS: i64 = 86_400_000;
@@ -104,16 +104,11 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             let keys = serde_json::to_string(&rated)?;
             found(
                 connection,
-                concat!(
-                    "SELECT ta.id, ta.release_id FROM track ta
-                     LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-                     WHERE coalesce(sr.successor_id, ta.recording_id)
-                           IN (SELECT value FROM json_each(?1))
-                       AND NOT EXISTS (
-                         SELECT 1 FROM entity_successor WHERE entity_id = ta.id
-                       ) AND ",
-                    reached!("ta")
-                ),
+                "SELECT ta.id, ta.release_id FROM track ta
+                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+                 WHERE coalesce(sr.successor_id, ta.recording_id)
+                       IN (SELECT value FROM json_each(?1))
+                   AND ta.filed_title IS NOT NULL",
                 &[&keys],
             )
         }
@@ -127,17 +122,13 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             ritornel_store::HistorySnapshotToken::take(connection)?;
             found(
                 connection,
-                concat!(
-                    "SELECT ta.id, ta.release_id FROM track ta
-                     LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-                     WHERE coalesce(sr.successor_id, ta.recording_id) IN (
-                       SELECT recording_id FROM play_event
-                       WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1
-                         AND excluded = 0 AND event_at_utc_ms >= ?1)
-                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
-                       AND ",
-                    reached!("ta")
-                ),
+                "SELECT ta.id, ta.release_id FROM track ta
+                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+                 WHERE coalesce(sr.successor_id, ta.recording_id) IN (
+                   SELECT recording_id FROM listener_recording_state
+                   WHERE listener_id = (SELECT min(id) FROM listener)
+                     AND last_played_at_ms >= ?1)
+                   AND ta.filed_title IS NOT NULL",
                 &[&since(now_ms, *days)],
             )
         }
@@ -288,10 +279,8 @@ impl Records {
 /// How many plays of each recording count.
 pub(super) fn plays(connection: &Connection) -> Result<HashMap<i64, u64>, Error> {
     let mut statement = connection.prepare(
-        "SELECT recording_id, count(*) FROM play_event
-         WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1 AND excluded = 0
-           AND recording_id IS NOT NULL
-         GROUP BY recording_id",
+        "SELECT recording_id, plays FROM listener_recording_state
+         WHERE listener_id = (SELECT min(id) FROM listener) AND plays > 0",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -308,14 +297,13 @@ pub(super) fn played_on(
     plays: &HashMap<i64, u64>,
 ) -> Result<HashMap<i64, Vec<i64>>, Error> {
     let mut on: HashMap<i64, Vec<i64>> = HashMap::new();
-    let mut statement = connection.prepare(concat!(
+    let mut statement = connection.prepare(
         "SELECT DISTINCT ta.release_id, coalesce(sr.successor_id, ta.recording_id)
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          WHERE ta.release_id IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-        reached!("ta")
-    ))?;
+           AND ta.filed_title IS NOT NULL",
+    )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let recording: i64 = row.get(1)?;

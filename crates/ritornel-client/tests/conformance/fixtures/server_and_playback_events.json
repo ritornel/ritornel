@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 15,
+  "contractVersion": 16,
   "name": "server_and_playback_events",
   "description": "Real ritornel-server Servers, Library, Queue, and Playback event stream updating descriptor state and monotonic playback revisions.",
   "sessions": [
@@ -13,7 +13,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 15,
+              "contractVersion": 16,
               "kind": "cli",
               "minContractVersion": 15,
               "name": "conformance-client",
@@ -47,7 +47,7 @@
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 15,
+              "contractVersion": 16,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxViews": 16,

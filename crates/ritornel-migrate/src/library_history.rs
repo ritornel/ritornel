@@ -134,8 +134,8 @@ pub(crate) fn take(transaction: &Transaction<'_>) -> Result<(), Error> {
     observations(transaction, counter_offset)?;
     transaction.execute_batch(
         "INSERT INTO main.history_adjustment
-           (observation_id, verb, set_listener_id, target_endpoint_id, target_from_utc_ms,
-            target_to_utc_ms, clock_offset_ms, recording_id, track_id, source_item_id,
+           (observation_id, verb, set_listener_id, target_endpoint_id, target_from_ms,
+            target_to_ms, clock_offset_ms, recording_id, track_id, source_item_id,
             note, actor_session_uuid, rev)
          SELECT c.observation_id, c.verb, c.set_listener_id, c.target_endpoint_id,
                 c.target_from_utc_ms, c.target_to_utc_ms, c.clock_offset_ms, r.recording_id,
@@ -195,7 +195,10 @@ fn observations(transaction: &Transaction<'_>, counter_offset: i64) -> Result<()
          LEFT JOIN v01.observation_device_counter c ON c.observation_id = o.id
          ORDER BY o.id"
     ))?;
-    let into = KEPT.replace("source_key", "external_key");
+    let into = KEPT
+        .replace("source_key", "external_key")
+        .replace("_utc_ms", "_ms")
+        .replace("local_date", "local_date_ymd");
     let mut write = transaction.prepare(&format!(
         "INSERT INTO main.history_observation
            ({into}, kind, played_at_ms, continues_external_key, device_read_id, device_object_id,
@@ -269,7 +272,7 @@ fn detail(
             if !listen_agrees(transaction, id, &record)? {
                 return Err(damaged("listen"));
             }
-            detail.kind = "listen";
+            detail.kind = "capture";
             detail.played_at_ms = row.get(at + 2)?;
             detail.continues = row.get(at + 3)?;
         }
@@ -332,7 +335,7 @@ fn detail(
                 album_mbid: row.get(at + 9)?,
                 track_mbid: row.get(at + 10)?,
             };
-            detail.kind = "import";
+            detail.kind = "scrobble_import";
             detail.played_at_ms = Some(scrobble.played_at_ms);
             detail.record = serde_json::to_string(&scrobble).map_err(std::io::Error::from)?;
             detail.raw = Some(pack_raw(payload.as_bytes())?);
@@ -354,6 +357,16 @@ fn detail(
             detail.played_at_ms = ended_at.and_then(|wall_s| wall_s.checked_mul(1000));
             detail.device_read = row.get(at + 12)?;
             detail.sync_object = row.get(at + 21)?;
+            if let Some(object_id) = detail.sync_object {
+                let source_item_id: Option<i64> = row.get(3)?;
+                let object_item_id: Option<i64> = transaction
+                    .prepare_cached("SELECT source_item_id FROM v01.sync_object WHERE id = ?1")?
+                    .query_row([object_id], |r| r.get(0))
+                    .optional()?;
+                if source_item_id.is_none() || source_item_id != object_item_id {
+                    return Err(damaged("device_log"));
+                }
+            }
             detail.host_zone = said
                 .get("hostZone")
                 .and_then(serde_json::Value::as_str)
@@ -413,8 +426,8 @@ fn detail(
     }
     // Every record is read back as what derives from it reads it.
     let read = match detail.kind {
-        "listen" => serde_json::from_str::<ListenRecord>(&detail.record).map(drop),
-        "import" => serde_json::from_str::<ScrobbleRecord>(&detail.record).map(drop),
+        "capture" => serde_json::from_str::<ListenRecord>(&detail.record).map(drop),
+        "scrobble_import" => serde_json::from_str::<ScrobbleRecord>(&detail.record).map(drop),
         "stream_import" => serde_json::from_str::<SpotifyStream>(&detail.record).map(drop),
         "device_log" => serde_json::from_str::<LineRecord>(&detail.record).map(drop),
         "device_counter" => serde_json::from_str::<CounterRecord>(&detail.record).map(drop),

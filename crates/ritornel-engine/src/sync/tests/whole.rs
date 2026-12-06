@@ -96,7 +96,7 @@ fn rig() -> Rig {
     .unwrap();
     rig.sql(&format!(
         "INSERT INTO device
-           (id, public_id, kind, family, removable, name, setup, format_json, folder_purpose,
+           (id, public_uuid, kind, family, removable, name, setup, format_json, folder_purpose,
             cover_px, id3v1, layout, music_root, reserve_bytes, when_full, on_library_change,
             read_plays, scrobble_plays, created_at_ms, rev)
          VALUES (1, X'{target}', 'folder', 'folder', 0, 'Invented folder', 'ready', '{format}',
@@ -152,7 +152,7 @@ impl Rig {
         self.library
             .read(|connection| {
                 Ok(connection.query_row(
-                    "SELECT id FROM track WHERE public_id = ?1",
+                    "SELECT id FROM track WHERE public_uuid = ?1",
                     [public.as_bytes()],
                     |row| row.get(0),
                 )?)
@@ -203,7 +203,7 @@ impl Rig {
         let saved = SavedQuery { list, query }.stored().unwrap();
         self.sql(&format!(
             "INSERT INTO sync_rule
-               (public_id, device_id, role, position, query_json, unit, row_limit, rev)
+               (public_uuid, device_id, role, position, query_json, unit, row_limit, rev)
              VALUES (X'{}', 1, '{role}', {n}, '{saved}', '{unit}', {limit}, 1)",
             hex(&[n; 16])
         ));
@@ -358,7 +358,7 @@ impl Rig {
     fn cut_off(&mut self, run: i64, looked: &mut Looked, done: usize) {
         self.sql(&format!(
             "INSERT INTO sync_run
-               (id, public_id, device_id, command_uuid, job_uuid, host_server_id, epoch_id,
+               (id, public_uuid, device_id, command_uuid, job_uuid, host_server_id, epoch_id,
                 plan_revision, library_revision, begin_again, accept_cut, skip_retags, outcome,
                 opened_at_ms, ended_at_ms, rev)
              VALUES ({run}, X'{}', 1, randomblob(16), randomblob(16),
@@ -408,7 +408,7 @@ impl Rig {
         let number = |n: Option<u64>| n.map_or("NULL".to_owned(), |n| n.to_string());
         self.sql(&format!(
             "INSERT INTO sync_action
-               (public_id, run_id, device_id, ordinal, kind, reason, track_id, source_item_id,
+               (public_uuid, run_id, device_id, ordinal, kind, reason, track_id, source_item_id,
                 source_revision_id, object_id, object_key, projection_key, expect_old_bytes, expect_old_sampled,
                 expect_new_bytes, expect_new_hash, expect_new_sampled, bytes, state,
                 detail_json, issued_at_ms, rev)

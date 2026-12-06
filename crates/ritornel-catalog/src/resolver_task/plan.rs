@@ -58,6 +58,7 @@ pub(crate) struct Plan {
     unrecorded_empties: EntityMembers,
     history: HistoryInputs,
     versions: bool,
+    meta_stale: bool,
     resolver: i64,
 }
 
@@ -420,13 +421,17 @@ impl Plan {
             unrecorded_empties,
             history,
             versions: false,
+            meta_stale: false,
             resolver,
         };
         let stale = shown
             .versions
             .as_ref()
             .is_some_and(|s| *s != versions(resolver));
+        let meta_stale = shown.normalizer_version != ritornel_store::NORMALIZER_VERSION
+            || shown.derived_schema_version != ritornel_store::DERIVED_SCHEMA_VERSION;
         plan.versions = stale || (shown.versions.is_none() && !plan.is_empty());
+        plan.meta_stale = meta_stale;
         plan
     }
 
@@ -435,6 +440,7 @@ impl Plan {
             && !self.wipe_display
             && self.facts_upserts.is_empty()
             && !self.versions
+            && !self.meta_stale
             && self.unrecorded_empties.is_empty()
             && self.rekeyed.is_empty()
             && self.artist_key_writes.is_empty()
@@ -549,7 +555,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO artist (id, public_id, display_name, display_sort_name,
+                        "INSERT INTO artist (id, public_uuid, display_name, display_sort_name,
                                 match_name, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?
                     .execute((
@@ -623,7 +629,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO recording (id, public_id, display_title,
+                        "INSERT INTO recording (id, public_uuid, display_title,
                                 display_artist_credit_id, rev) VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?
                     .execute((
@@ -674,7 +680,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO release_group (id, public_id, display_primary_type,
+                        "INSERT INTO release_group (id, public_uuid, display_primary_type,
                                 display_secondary_types_json, display_first_date,
                                 display_first_year, presentation, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -727,7 +733,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO release (id, public_id, release_group_id, display_title,
+                        "INSERT INTO release (id, public_uuid, release_group_id, display_title,
                                 display_artist_credit_id, display_date, display_year,
                                 display_image_id, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -801,7 +807,7 @@ impl Plan {
                 Ref::New(_) => {
                     let e = next_alloc()?;
                     conn.prepare_cached(
-                        "INSERT INTO track (id, public_id, recording_id, release_id,
+                        "INSERT INTO track (id, public_uuid, recording_id, release_id,
                                 display_title, display_artist_credit_id, display_disc_number,
                                 display_track_number, display_duration_ms, display_added_at_ms, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -975,6 +981,16 @@ impl Plan {
             }
         }
 
+        let projected_rows = super::list_columns::ProjectedRows {
+            artists: &artist_rows,
+            credits: &credit_rows,
+            recordings: &recording_rows,
+            groups: &group_rows,
+            releases: &release_rows,
+            appearances: &appearance_rows,
+        };
+        super::list_columns::project(conn, rev, res, &projected_rows, &after_live)?;
+
         let mut origin_memory_inserts = Vec::new();
         for &(kind, entity) in &created_entities {
             for &item in after_live.get(&(kind, entity)).into_iter().flatten() {
@@ -1053,6 +1069,8 @@ impl Plan {
             emptied_memory_deletes,
             emptied_memory_inserts,
             versions_json,
+            normalizer_version: (self.meta_stale || !self.rekeyed.is_empty() || self.wipe_display)
+                .then_some(ritornel_store::NORMALIZER_VERSION),
             touched,
             history,
             result_json: serde_json::to_string(&done)?,
@@ -1106,7 +1124,7 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
     for sql in [
         format!(
             "UPDATE artist SET display_name = NULL, display_sort_name = NULL,
-                    match_name = NULL, rev = ?1
+                    match_name = NULL, filed_name = NULL, listed = 0, rev = ?1
              WHERE id IN (
                SELECT acn.artist_id FROM artist_credit_name acn
                WHERE acn.artist_credit_id IN ({live_credits})
@@ -1135,18 +1153,23 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
         ),
         format!(
             "UPDATE release SET display_title = NULL, display_artist_credit_id = NULL,
-                    display_date = NULL, display_year = NULL, display_image_id = NULL, rev = ?1
+                    display_date = NULL, display_year = NULL, display_image_id = NULL,
+                    tile_key = NULL, listed = 0, filed_artist = NULL, filed_title = NULL,
+                    plain_title = NULL, sort_year = NULL, added_at_ms = NULL, rev = ?1
              WHERE id IN ({live_rels})"
         ),
         format!(
             "UPDATE track SET display_title = NULL, display_artist_credit_id = NULL,
                     display_disc_number = NULL, display_track_number = NULL,
-                    display_duration_ms = NULL, display_added_at_ms = NULL, rev = ?1
+                    display_duration_ms = NULL, display_added_at_ms = NULL,
+                    listed = 0, filed_title = NULL, filed_album_artist = NULL,
+                    album_year = NULL, album_title = NULL, rev = ?1
              WHERE id IN ({live_apps})"
         ),
     ] {
         conn.execute(&sql, [rev])?;
     }
+    conn.execute("DELETE FROM artist_tile_shelf", [])?;
     conn.execute("DELETE FROM search_text", [])?;
     Ok(())
 }

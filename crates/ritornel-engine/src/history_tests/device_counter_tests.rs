@@ -116,7 +116,7 @@ fn rig() -> Rig {
                     i64,
                     i64,
                 ) = connection.query_row(
-                    "SELECT a.track_id, ta.public_id,
+                    "SELECT a.track_id, ta.public_uuid,
                             coalesce(sr.successor_id, a.recording_id), si.current_revision_id
                      FROM placement a
                      JOIN track ta ON ta.id = a.track_id
@@ -580,7 +580,8 @@ impl Rig {
                 let pid = write.new_id()?;
                 db.execute(
                     "INSERT INTO source_item
-                       (public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+                       (public_uuid, source_instance_id, item_kind, provider_key,
+                        first_seen_at_ms, rev)
                      VALUES (?1, ?2, 'file', ?3, ?4, ?5)",
                     params![pid.as_bytes(), src_inst, provider_key, T0, write.rev()],
                 )?;
@@ -1209,9 +1210,9 @@ fn counter_export_v5_rebuild_corrections_and_out_of_band_album_key() {
         .library
         .read(|db| {
             let bytes: [u8; 16] = db.query_row(
-                "SELECT e.public_id FROM history_endpoint e
+                "SELECT e.public_uuid FROM history_endpoint e
                  JOIN device t ON t.endpoint_id = e.id
-                 WHERE t.public_id = ?1",
+                 WHERE t.public_uuid = ?1",
                 [at.target.as_bytes()],
                 |r| r.get(0),
             )?;
@@ -1550,7 +1551,7 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
         connection.execute(
             "INSERT INTO history_observation
                (endpoint_id, external_key, kind, source_item_id, listener_id,
-                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
+                captured_at_ms, received_at_ms, zone_basis, device_read_id,
                 device_object_id, record_version, record, rev)
              VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?5, 'none', ?6, ?7, 1, ?8, ?9)",
             params![
@@ -1723,7 +1724,7 @@ fn counter_ingest_records_plays_read_on_open_sync_run_and_rejects_closed_run() {
         .library
         .read(move |db| {
             Ok(db.query_row(
-                "SELECT plays_read FROM sync_run WHERE public_id = ?1",
+                "SELECT plays_read FROM sync_run WHERE public_uuid = ?1",
                 [run.as_bytes()],
                 |row| row.get(0),
             )?)
@@ -1755,7 +1756,7 @@ fn counter_ingest_records_plays_read_on_open_sync_run_and_rejects_closed_run() {
         .library
         .read(move |db| {
             Ok(db.query_row(
-                "SELECT plays_read FROM sync_run WHERE public_id = ?1",
+                "SELECT plays_read FROM sync_run WHERE public_uuid = ?1",
                 [run.as_bytes()],
                 |row| row.get(0),
             )?)
@@ -1809,7 +1810,7 @@ fn counter_ingest_records_plays_read_on_open_sync_run_and_rejects_closed_run() {
         .library
         .read(move |db| {
             Ok(db.query_row(
-                "SELECT plays_read FROM sync_run WHERE public_id = ?1",
+                "SELECT plays_read FROM sync_run WHERE public_uuid = ?1",
                 [run.as_bytes()],
                 |row| row.get(0),
             )?)
@@ -1915,8 +1916,8 @@ fn undated_counter_set_recording_windows_on_rebind() {
         .library
         .read(|db| {
             let ep: [u8; 16] = db.query_row(
-                "SELECT e.public_id FROM history_endpoint e
-                 JOIN device t ON t.endpoint_id = e.id WHERE t.public_id = ?1",
+                "SELECT e.public_uuid FROM history_endpoint e
+                 JOIN device t ON t.endpoint_id = e.id WHERE t.public_uuid = ?1",
                 [at.target.as_bytes()],
                 |r| r.get(0),
             )?;
@@ -1926,7 +1927,7 @@ fn undated_counter_set_recording_windows_on_rebind() {
                 |r| r.get(0),
             )?;
             let (rec2, ta2): ([u8; 16], [u8; 16]) = db.query_row(
-                "SELECT r.public_id, ta.public_id FROM track ta
+                "SELECT r.public_uuid, ta.public_uuid FROM track ta
                  JOIN recording r ON r.id = ta.recording_id WHERE ta.id = ?1",
                 [at.second_appearance],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -2363,7 +2364,7 @@ fn migrated_v01_pruned_retag_preserves_counter_and_rating_baseline() {
     .unwrap();
     let (target_pid, object_key, replaces): (Id, String, Option<i64>) = library
         .read(|conn| {
-            let pid = conn.query_row("SELECT public_id FROM device WHERE id = 1", [], |r| {
+            let pid = conn.query_row("SELECT public_uuid FROM device WHERE id = 1", [], |r| {
                 Ok(Id::from_bytes(r.get(0)?))
             })?;
             let (key, replaces) = conn.query_row(
@@ -2461,7 +2462,7 @@ fn migrated_v01_dual_same_ms_retag_preserves_pruned_counter_delta() {
     .unwrap();
     let (target_pid, object_key, lineage): (Id, String, Vec<(i64, Option<i64>)>) = library
         .read(|conn| {
-            let pid = conn.query_row("SELECT public_id FROM device WHERE id = 1", [], |r| {
+            let pid = conn.query_row("SELECT public_uuid FROM device WHERE id = 1", [], |r| {
                 Ok(Id::from_bytes(r.get(0)?))
             })?;
             let key = conn.query_row(

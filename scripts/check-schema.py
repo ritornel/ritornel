@@ -23,10 +23,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # a v0.1 library, that read JSON in SQL.
 LEGACY_SQL_JSON_PATHS = (
     "crates/ritornel-engine/",
-    # The queries in these three catalog files are removed in #475.
-    "crates/ritornel-catalog/src/scan_store.rs",
-    "crates/ritornel-catalog/src/stats.rs",
-    "crates/ritornel-catalog/src/resolver_task/resident.rs",
     "crates/ritornel-migrate/migrations/library/0005_artist_keys.sql",
     "crates/ritornel-migrate/migrations/library/0015_member_anchored_identity_and_curation_decision.sql",
 )

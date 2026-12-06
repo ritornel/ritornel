@@ -87,7 +87,7 @@ fn rows_of(connection: &Connection, account: Id) -> Result<Rows, Error> {
     connection
         .query_row(
             "SELECT endpoint_id, source_instance_id, listener_id FROM service_account
-             WHERE public_id = ?1",
+             WHERE public_uuid = ?1",
             [account.as_bytes()],
             |row| {
                 Ok(Rows {
@@ -137,7 +137,7 @@ fn subject(
     connection
         .prepare_cached(
             "INSERT INTO source_item
-               (public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+               (public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
         .execute((
@@ -180,6 +180,12 @@ test_helper! {
         }
         // Only what a file reaches: a song or a record whose files were all
         // retagged onto another keeps its rows, and a play is not bound to it.
+        const REACHED_TA_SQL: &str = "EXISTS (
+            SELECT 1 FROM placement asg
+            JOIN source_item si ON si.id = asg.source_item_id
+            WHERE asg.track_id = ta.id
+              AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
+        )";
         let mut statement = connection.prepare(&format!(
             "SELECT ta.id, ta.recording_id, coalesce(sr.successor_id, ta.recording_id),
                     ta.display_title, ac.display_text, rel.display_title
@@ -187,8 +193,8 @@ test_helper! {
              LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
              LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
              LEFT JOIN release rel ON rel.id = ta.release_id
-             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND {}",
-            ritornel_store::REACHED_TA
+             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+               AND {REACHED_TA_SQL}"
         ))?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -475,7 +481,8 @@ fn gone(connection: &Connection, endpoint: i64, batch: &Batch) -> Result<u64, Er
         .collect();
     let mut statement = connection.prepare_cached(
         "SELECT external_key FROM history_observation
-         WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms >= ?2 AND played_at_ms < ?3",
+         WHERE kind = 'scrobble_import' AND endpoint_id = ?1
+           AND played_at_ms >= ?2 AND played_at_ms < ?3",
     )?;
     let held: Vec<Vec<u8>> = statement
         .query_map((endpoint, batch.span.from_ms, batch.span.to_ms), |row| {
@@ -523,7 +530,8 @@ struct Relisted {
 
 /// The imports of an endpoint in a span.
 pub(crate) const IMPORTS_IN: &str = "SELECT id, external_key, record FROM history_observation
-    WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms >= ?2 AND played_at_ms < ?3";
+    WHERE kind = 'scrobble_import' AND endpoint_id = ?1
+      AND played_at_ms >= ?2 AND played_at_ms < ?3";
 
 /// The batch's records that are scrobbles the library holds already under
 /// another key, because the source changed what one names after it was
@@ -713,10 +721,10 @@ fn recheck(
                                 JOIN play_event_observation other
                                   ON other.play_event_id = mine.play_event_id
                                 JOIN history_observation l
-                                  ON l.id = other.observation_id AND l.kind = 'listen'
+                                  ON l.id = other.observation_id AND l.kind = 'capture'
                                 WHERE mine.observation_id = o.id)
          FROM history_observation o
-         WHERE o.kind = 'import' AND o.endpoint_id = ?1
+         WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
            AND o.played_at_ms >= ?2 AND o.played_at_ms < ?3
          ORDER BY o.id",
     )?;
@@ -843,9 +851,9 @@ pub(crate) fn ingest_imports(
             .prepare_cached(
                 "INSERT INTO history_observation
                    (endpoint_id, external_key, kind, source_item_id, listener_id,
-                     captured_at_utc_ms,
-                    received_at_utc_ms, zone_basis, played_at_ms, record_version, record, rev)
-                 VALUES (?1, ?2, 'import', ?3, ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?9)",
+                    captured_at_ms, received_at_ms, zone_basis, played_at_ms,
+                    record_version, record, rev)
+                 VALUES (?1, ?2, 'scrobble_import', ?3, ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?9)",
             )?
             .execute(rusqlite::params![
                 rows.endpoint,
@@ -880,11 +888,9 @@ pub(crate) fn ingest_imports(
     rederive_new(write, &observations, rule)?;
     connection
         .prepare_cached(
-            "INSERT INTO history_cursor (endpoint_id, cursor_json, updated_at_ms, rev)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (endpoint_id) DO UPDATE
-               SET cursor_json = excluded.cursor_json, updated_at_ms = excluded.updated_at_ms,
-                   rev = excluded.rev",
+            "UPDATE history_endpoint
+             SET cursor_json = ?2, cursor_updated_at_ms = ?3, rev = ?4
+             WHERE id = ?1",
         )?
         .execute((rows.endpoint, &batch.cursor, write.now_ms(), write.rev()))?;
     Ok(observations.len() as u64)
@@ -994,7 +1000,7 @@ impl crate::History<'_> {
         let find = |connection: &Connection, service: &str, name: &str| {
             connection
                 .query_row(
-                    "SELECT public_id FROM service_account
+                    "SELECT public_uuid FROM service_account
                      WHERE service = ?1 AND account_name = ?2 COLLATE NOCASE",
                     (service, name),
                     |row| row.get::<_, [u8; 16]>(0),
@@ -1024,7 +1030,7 @@ impl crate::History<'_> {
                     .optional()?
                     .ok_or(Error::Corrupt("a library with no listener"))?;
                 connection.execute(
-                    "INSERT INTO history_endpoint (public_id, kind, name, rev)
+                    "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
                      VALUES (?1, 'service', ?2, ?3)",
                     (
                         write.new_id()?.as_bytes(),
@@ -1034,7 +1040,7 @@ impl crate::History<'_> {
                 )?;
                 let endpoint = connection.last_insert_rowid();
                 connection.execute(
-                    "INSERT INTO source (role, public_id, kind, name, created_at_ms, rev)
+                    "INSERT INTO source (role, public_uuid, kind, name, created_at_ms, rev)
                      VALUES ('items', ?1, ?2, ?3, ?4, ?5)",
                     (
                         write.new_id()?.as_bytes(),
@@ -1048,7 +1054,7 @@ impl crate::History<'_> {
                 let account = write.new_id()?;
                 connection.execute(
                     "INSERT INTO service_account
-                       (public_id, service, account_name, listener_id, endpoint_id,
+                       (public_uuid, service, account_name, listener_id, endpoint_id,
                         source_instance_id, created_at_ms, rev)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     rusqlite::params![
@@ -1076,11 +1082,11 @@ impl crate::History<'_> {
         self.read(move |connection| {
             Ok(connection
                 .query_row(
-                    "SELECT sa.service, sa.account_name, l.public_id, e.public_id
+                    "SELECT sa.service, sa.account_name, l.public_uuid, e.public_uuid
                      FROM service_account sa
                      JOIN listener l ON l.id = sa.listener_id
                      JOIN history_endpoint e ON e.id = sa.endpoint_id
-                     WHERE sa.public_id = ?1",
+                     WHERE sa.public_uuid = ?1",
                     [account.as_bytes()],
                     |row| {
                         Ok(ServiceAccount {
@@ -1101,7 +1107,8 @@ impl crate::History<'_> {
         self.read(move |connection| {
             let rows = rows_of(connection, account)?;
             Ok(connection.query_row(
-                "SELECT count(*) FROM history_observation WHERE endpoint_id = ?1 AND kind = 'import'",
+                "SELECT count(*) FROM history_observation
+                 WHERE endpoint_id = ?1 AND kind = 'scrobble_import'",
                 [rows.endpoint],
                 |row| row.get(0),
             )?)
@@ -1114,11 +1121,12 @@ impl crate::History<'_> {
             let rows = rows_of(connection, account)?;
             Ok(connection
                 .query_row(
-                    "SELECT cursor_json FROM history_cursor WHERE endpoint_id = ?1",
+                    "SELECT cursor_json FROM history_endpoint WHERE id = ?1",
                     [rows.endpoint],
-                    |row| row.get(0),
+                    |row| row.get::<_, Option<String>>(0),
                 )
-                .optional()?)
+                .optional()?
+                .flatten())
         })
     }
 
@@ -1326,6 +1334,7 @@ impl crate::History<'_> {
                 if !made.is_empty() {
                     match_items(write, &catalog(connection)?, &made)?;
                 }
+                crate::totals::sync_all(connection, write.rev())?;
                 Ok(serde_json::to_string(&(
                     stored.loved,
                     stored.new,
@@ -1651,7 +1660,7 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
     let mut report = ImportReport::default();
     (report.imported, report.first_ms, report.last_ms) = connection.query_row(
         "SELECT count(*), min(played_at_ms), max(played_at_ms) FROM history_observation
-         WHERE kind IN ('import', 'stream_import') AND endpoint_id = ?1",
+         WHERE kind IN ('scrobble_import', 'stream_import') AND endpoint_id = ?1",
         [rows.endpoint],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
@@ -1680,7 +1689,7 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
         "SELECT o.source_item_id, count(*) FROM history_observation o
          JOIN play_event_observation peo ON peo.observation_id = o.id AND peo.role = 'primary'
          JOIN play_event pe ON pe.id = peo.play_event_id
-         WHERE o.endpoint_id = ?1 AND o.kind = 'import' AND pe.excluded = 0
+         WHERE o.endpoint_id = ?1 AND o.kind = 'scrobble_import' AND pe.excluded = 0
          GROUP BY o.source_item_id",
     )?;
     for row in statement.query_map([rows.endpoint], |row| Ok((row.get(0)?, row.get(1)?)))? {
@@ -1766,7 +1775,7 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
 fn track_detail(connection: &Connection, appearance: Id) -> Result<Option<TrackDetail>, Error> {
     let found: Option<Shown> = connection
         .query_row(
-            "SELECT rc.id, rc.public_id,
+            "SELECT rc.id, rc.public_uuid,
                     coalesce(ta.display_title, rc.display_title), ac.display_text,
                     rel.display_title
              FROM track ta
@@ -1775,7 +1784,7 @@ fn track_detail(connection: &Connection, appearance: Id) -> Result<Option<TrackD
              LEFT JOIN artist_credit ac
                ON ac.id = coalesce(ta.display_artist_credit_id, rc.display_artist_credit_id)
              LEFT JOIN release rel ON rel.id = ta.release_id
-             WHERE ta.public_id = ?1",
+             WHERE ta.public_uuid = ?1",
             [appearance.as_bytes()],
             |row| {
                 Ok((
@@ -1792,7 +1801,7 @@ fn track_detail(connection: &Connection, appearance: Id) -> Result<Option<TrackD
         return Ok(None);
     };
     let (plays, last_played_ms) = connection.query_row(
-        "SELECT count(*), max(event_at_utc_ms) FROM play_event
+        "SELECT count(*), max(event_at_ms) FROM play_event
          WHERE listener_id = (SELECT id FROM listener ORDER BY id LIMIT 1)
            AND recording_id = ?1 AND counts = 1 AND excluded = 0",
         [recording],
