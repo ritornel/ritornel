@@ -453,7 +453,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
                 .map_or(id, EntityKey::raw)
         };
         let slots = [
-            Some((Kind::Recording, EntityKey::from_raw(succ(recording.raw())))),
+            Some((Kind::Recording, EntityKey::from_raw(recording.raw()))),
             appearance.map(|id| (Kind::TrackAppearance, EntityKey::from_raw(id.raw()))),
             release.map(|id| (Kind::Release, EntityKey::from_raw(succ(id.raw())))),
             release_group.map(|id| (Kind::ReleaseGroup, EntityKey::from_raw(succ(id.raw())))),
@@ -742,6 +742,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
             entry.1.push(item);
         }
     }
+    live_members.retain(|key, _| !library.emptied_memory.contains_key(key));
     let mut unrecorded: HashMap<(Kind, EntityKey), (i64, BTreeSet<SourceItemKey>)> = HashMap::new();
     for (item, retired_at, slots) in retired_slots {
         for key in slots.into_iter().flatten() {
