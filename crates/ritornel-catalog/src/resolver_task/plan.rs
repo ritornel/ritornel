@@ -57,6 +57,8 @@ pub(crate) struct Plan {
     stale_projected: Vec<(Kind, EntityKey)>,
     emptied_entities: HashSet<(Kind, EntityKey)>,
     unrecorded_empties: EntityMembers,
+    departed_artists: Vec<i64>,
+    recredited_artists: Vec<i64>,
     history: HistoryInputs,
     versions: bool,
     meta_stale: bool,
@@ -184,6 +186,7 @@ impl Plan {
                 }
             }
         }
+        let mut recredited_artists = Vec::new();
         let releases = resolution
             .releases
             .iter()
@@ -195,6 +198,12 @@ impl Plan {
                     let recredited = held.is_some() && !same_ref(credit(o.credit), was);
                     if recredited {
                         history.credits.extend(was.map(|c| c.raw()));
+                        if let Some(c) = was
+                            && let Ok(i) = library.credits.binary_search_by_key(&c, |x| x.id)
+                            && let Some(cr) = library.credits.get(i)
+                        {
+                            recredited_artists.extend(cr.names.iter().map(|n| n.0.raw()));
+                        }
                     }
                     if held.is_none_or(|(hg, t, ..)| {
                         recredited || *t != o.title || !same_ref(grp, Some(*hg))
@@ -402,6 +411,17 @@ impl Plan {
             .map(|(&r, e)| (r, e.group))
             .collect();
 
+        let after_artists: HashSet<_> = resolution
+            .artists
+            .iter()
+            .filter_map(|o| o.r.row())
+            .collect();
+        let departed_artists = shown
+            .artists
+            .keys()
+            .filter(|k| !after_artists.contains(k))
+            .map(|k| k.raw())
+            .collect();
         let mut plan = Self {
             resolution,
             item_retired,
@@ -426,6 +446,8 @@ impl Plan {
             stale_projected,
             emptied_entities,
             unrecorded_empties,
+            departed_artists,
+            recredited_artists,
             history,
             versions: false,
             meta_stale: false,
@@ -989,63 +1011,96 @@ impl Plan {
             }
         }
 
-        let mut dirty_tiles = HashSet::new();
+        let mut dirty_artists: HashSet<i64> = res
+            .artists
+            .iter()
+            .zip(&artist_rows)
+            .zip(&self.artists)
+            .filter_map(|((_, &aid), &d)| d.then_some(aid))
+            .chain(self.recredited_artists.iter().copied())
+            .collect();
+        let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
+        let mut dt = (HashSet::new(), HashSet::new());
+        let mark =
+            |d: &mut (HashSet<i64>, HashSet<i64>), r: Option<i64>, g: Option<i64>, tr: bool| {
+                for k in r.map(|x| -x).into_iter().chain(g) {
+                    d.0.insert(k);
+                    if tr {
+                        d.1.insert(k);
+                    }
+                }
+            };
         for (i, &gid) in group_rows.iter().enumerate() {
-            if self.groups.get(i).copied().unwrap_or(false)
-                || self.group_shows.get(i).copied().unwrap_or(false)
-            {
-                dirty_tiles.insert(gid);
+            if flag(&self.groups, i) || flag(&self.group_shows, i) {
+                mark(&mut dt, None, Some(gid), true);
             }
         }
         for (i, (rel, &rid)) in res.releases.iter().zip(&release_rows).enumerate() {
             let gid = group_rows.get(rel.group).copied();
-            if self.releases.get(i).copied().unwrap_or(false)
-                || gid.is_some_and(|g| dirty_tiles.contains(&g))
-            {
-                dirty_tiles.insert(-rid);
-                if let Some(g) = gid {
-                    dirty_tiles.insert(g);
+            let rk = (Kind::Release, EntityKey::from_raw(rid));
+            let new_live = after_live.contains_key(&rk) && !self.before_live.contains_key(&rk);
+            let cred = rel.credit.and_then(|ci| res.credits.get(ci));
+            let c_dirty =
+                cred.is_some_and(|c| c.names.iter().any(|(a, ..)| flag(&self.artists, *a)));
+            let rel_dirty = flag(&self.releases, i) || new_live || c_dirty;
+            if rel_dirty || gid.is_some_and(|g| dt.0.contains(&g)) {
+                mark(&mut dt, Some(rid), gid, true);
+            }
+            if rel_dirty {
+                let og = rel
+                    .r
+                    .row()
+                    .and_then(|rk| self.existing_release_groups.get(&rk))
+                    .map(|g| g.raw())
+                    .filter(|&g| Some(g) != gid);
+                mark(&mut dt, None, og, true);
+                if let Some(c) = cred {
+                    dirty_artists.extend(c.names.iter().filter_map(|(a, ..)| artist_rows.get(*a)));
                 }
             }
         }
+        let mut dirty_tracks = HashSet::new();
         let mut extra_history_entities = Vec::new();
-        for (i, app) in res.appearances.iter().enumerate() {
-            if self.appearances.get(i).copied().unwrap_or(false)
-                && let Some(r_idx) = app.release
-                && let Some(&rid) = release_rows.get(r_idx)
-            {
-                dirty_tiles.insert(-rid);
-                if let Some(rel) = res.releases.get(r_idx)
-                    && let Some(&gid) = group_rows.get(rel.group)
+        for (i, (app, &app_id)) in res.appearances.iter().zip(&appearance_rows).enumerate() {
+            let ak = (Kind::TrackAppearance, EntityKey::from_raw(app_id));
+            let new_live = after_live.contains_key(&ak) && !self.before_live.contains_key(&ak);
+            let rel_id = app.release.and_then(|ri| release_rows.get(ri).copied());
+            let rec_id = match app.recording {
+                Ref::Row(r) => Some(r.raw()),
+                Ref::New(ri) => recording_rows.get(ri).copied(),
+            };
+            let old = app.r.row().and_then(|k| self.existing_appearances.get(&k));
+            let moved = old.is_some_and(|&(o_rec, o_rel)| {
+                Some(o_rec.raw()) != rec_id || o_rel.map(ReleaseKey::raw) != rel_id
+            });
+            if flag(&self.appearances, i) || new_live || moved {
+                dirty_tracks.insert(app_id);
+                let gid = app
+                    .release
+                    .and_then(|ri| res.releases.get(ri))
+                    .and_then(|r| group_rows.get(r.group).copied());
+                let tdirty = new_live || moved || app.r.row().is_none();
+                mark(&mut dt, rel_id, gid, tdirty);
+                if let Some(&(_, Some(old_rel))) = old
+                    && Some(old_rel.raw()) != rel_id
                 {
-                    dirty_tiles.insert(gid);
-                }
-                if let Some(old_key) = app.r.row()
-                    && let Some(&(_, Some(old_rel))) = self.existing_appearances.get(&old_key)
-                    && old_rel.raw() != rid
-                {
-                    dirty_tiles.insert(-old_rel.raw());
+                    let og = self.existing_release_groups.get(&old_rel).map(|g| g.raw());
+                    mark(&mut dt, Some(old_rel.raw()), og, true);
                     extra_history_entities.push(old_rel.raw());
-                    if let Some(old_gid) = self.existing_release_groups.get(&old_rel) {
-                        dirty_tiles.insert(old_gid.raw());
-                    }
                 }
             }
         }
-        let mut departed_releases = Vec::new();
-        let mut departed_tracks = Vec::new();
+        let (mut departed_releases, mut departed_tracks) = (Vec::new(), Vec::new());
         for &(kind, entity) in self.before_live.keys().chain(&self.stale_projected) {
             if !after_live.contains_key(&(kind, entity)) {
                 match kind {
                     Kind::Release => {
                         departed_releases.push(entity.raw());
-                        dirty_tiles.insert(-entity.raw());
-                        if let Some(gid) = self
+                        let g = self
                             .existing_release_groups
                             .get(&ReleaseKey::from_raw(entity.raw()))
-                        {
-                            dirty_tiles.insert(gid.raw());
-                        }
+                            .map(|g| g.raw());
+                        mark(&mut dt, Some(entity.raw()), g, true);
                     }
                     Kind::TrackAppearance => {
                         departed_tracks.push(entity.raw());
@@ -1053,17 +1108,16 @@ impl Plan {
                             .existing_appearances
                             .get(&TrackKey::from_raw(entity.raw()))
                         {
-                            dirty_tiles.insert(-old_rel.raw());
+                            let og = self.existing_release_groups.get(&old_rel).map(|g| g.raw());
+                            mark(&mut dt, Some(old_rel.raw()), og, true);
                             extra_history_entities.push(old_rel.raw());
-                            if let Some(old_gid) = self.existing_release_groups.get(&old_rel) {
-                                dirty_tiles.insert(old_gid.raw());
-                            }
                         }
                     }
                     _ => {}
                 }
             }
         }
+        let (dirty_tiles, dirty_track_tiles) = dt;
         let projected_rows = super::list_columns::ProjectedRows {
             artists: &artist_rows,
             credits: &credit_rows,
@@ -1072,8 +1126,12 @@ impl Plan {
             releases: &release_rows,
             appearances: &appearance_rows,
             full_sync: self.wipe_display || self.meta_stale,
+            departed_artists: &self.departed_artists,
             departed_releases: &departed_releases,
             departed_tracks: &departed_tracks,
+            dirty_artists: &dirty_artists,
+            dirty_tracks: &dirty_tracks,
+            dirty_track_tiles: &dirty_track_tiles,
             dirty_tiles: &dirty_tiles,
         };
         super::list_columns::project(conn, rev, res, &projected_rows, &after_live)?;

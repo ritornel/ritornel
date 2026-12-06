@@ -296,5 +296,10 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
         good_server_sql + "CREATE TABLE search_text_data (id INTEGER PRIMARY KEY) STRICT;\n",
     )
     expect(False, "unclassified search_text_data table in server.sql")
+    write(
+        root / "schema/server.sql",
+        good_server_sql + "CREATE TABLE sqlitecache (id INTEGER PRIMARY KEY) STRICT;\n",
+    )
+    expect(False, "unclassified sqlitecache table in server.sql")
 
 sys.exit(1 if failed else 0)

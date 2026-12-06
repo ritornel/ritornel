@@ -159,7 +159,7 @@ def sqlite_table_columns(
         conn.executescript(cleaned)
         rows = conn.execute(
             "SELECT name, sql FROM sqlite_master "
-            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            "WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
         ).fetchall()
         tables: dict[str, list[str]] = {}
         fts_defs: dict[str, tuple[list[str], str]] = {}
