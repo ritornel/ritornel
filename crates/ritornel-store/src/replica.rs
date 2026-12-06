@@ -60,13 +60,11 @@ const REPLICA_TABLES: &[(&str, &str)] = &[
     ("listener", "id, public_uuid, name"),
     (
         "image",
-        "id, public_uuid, content_hash, dominant_color, mime_type, width, height, \
-         size_bytes, rev",
+        "id, public_uuid, content_hash, dominant_color, mime_type, width, height, size_bytes, rev",
     ),
     (
         "artist",
-        "id, public_uuid, display_name, display_sort_name, match_name, filed_name, \
-         listed, rev",
+        "id, public_uuid, display_name, display_sort_name, match_name, filed_name, listed, rev",
     ),
     ("artist_image", "id, artist_id, kind, image_id"),
     ("artist_credit", "id, display_text, rev"),
@@ -95,16 +93,15 @@ const REPLICA_TABLES: &[(&str, &str)] = &[
     ),
     (
         "track",
-        "id, public_uuid, recording_id, release_id, display_title, \
-         display_artist_credit_id, display_disc_number, display_track_number, \
-         display_duration_ms, display_added_at_ms, listed, filed_title, \
-         filed_album_artist, album_year, album_title, plays, rev",
+        "id, public_uuid, recording_id, release_id, display_title, display_artist_credit_id, \
+         display_disc_number, display_track_number, display_duration_ms, display_added_at_ms, \
+         listed, filed_title, filed_album_artist, album_year, album_title, plays, rev",
     ),
     ("entity_successor", "entity_id, kind, successor_id, rev"),
     (
         "listener_recording_state",
-        "listener_id, recording_id, plays, last_played_at_ms, last_played_date_ymd, \
-         rating, loved_sources, updated_at_revision, rev",
+        "listener_id, recording_id, plays, last_played_at_ms, last_played_date_ymd, rating, \
+         loved_sources, updated_at_revision, rev",
     ),
     (
         "album_play_totals",
@@ -287,83 +284,81 @@ pub fn sync_replica_totals(
         ));
     }
     let tx = replica.transaction()?;
-    {
-        let mut upsert_rec = tx.prepare_cached(
-            "INSERT INTO listener_recording_state
-               (listener_id, recording_id, plays, last_played_at_ms,
-                last_played_date_ymd, rating, loved_sources, updated_at_revision, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT (listener_id, recording_id) DO UPDATE SET
-               plays = excluded.plays,
-               last_played_at_ms = excluded.last_played_at_ms,
-               last_played_date_ymd = excluded.last_played_date_ymd,
-               rating = excluded.rating,
-               loved_sources = excluded.loved_sources,
-               updated_at_revision = excluded.updated_at_revision,
-               rev = excluded.rev
-             WHERE excluded.updated_at_revision > listener_recording_state.updated_at_revision
-                OR (excluded.updated_at_revision = listener_recording_state.updated_at_revision
-                    AND excluded.rev >= listener_recording_state.rev)",
-        )?;
-        let mut update_track = tx.prepare_cached(
-            "UPDATE track SET plays = ?1
-             WHERE plays IS NOT ?1
-               AND (recording_id = ?2
-                 OR recording_id IN (
-                   SELECT entity_id FROM entity_successor
-                   WHERE kind = 'recording' AND successor_id = ?2
-                 ))",
-        )?;
-        for row in recordings {
-            let changed = upsert_rec.execute((
-                row.listener_id,
-                row.recording_id,
-                row.plays,
-                row.last_played_at_ms,
-                row.last_played_date_ymd,
-                row.rating,
-                row.loved_sources,
-                row.updated_at_revision,
-                row.rev,
-            ))?;
-            if changed > 0 && row.listener_id == active_listener_id {
-                update_track.execute((row.plays, row.recording_id))?;
-            }
+    let mut upsert_rec = tx.prepare_cached(
+        "INSERT INTO listener_recording_state
+           (listener_id, recording_id, plays, last_played_at_ms,
+            last_played_date_ymd, rating, loved_sources, updated_at_revision, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (listener_id, recording_id) DO UPDATE SET
+           plays = excluded.plays,
+           last_played_at_ms = excluded.last_played_at_ms,
+           last_played_date_ymd = excluded.last_played_date_ymd,
+           rating = excluded.rating,
+           loved_sources = excluded.loved_sources,
+           updated_at_revision = excluded.updated_at_revision,
+           rev = excluded.rev
+         WHERE excluded.updated_at_revision > listener_recording_state.updated_at_revision
+            OR (excluded.updated_at_revision = listener_recording_state.updated_at_revision
+                AND excluded.rev >= listener_recording_state.rev)",
+    )?;
+    let mut update_track = tx.prepare_cached(
+        "UPDATE track SET plays = ?1
+         WHERE plays IS NOT ?1
+           AND (recording_id = ?2
+             OR recording_id IN (
+               SELECT entity_id FROM entity_successor
+               WHERE kind = 'recording' AND successor_id = ?2
+             ))",
+    )?;
+    for r in recordings {
+        let changed = upsert_rec.execute((
+            r.listener_id,
+            r.recording_id,
+            r.plays,
+            r.last_played_at_ms,
+            r.last_played_date_ymd,
+            r.rating,
+            r.loved_sources,
+            r.updated_at_revision,
+            r.rev,
+        ))?;
+        if changed > 0 && r.listener_id == active_listener_id {
+            update_track.execute((r.plays, r.recording_id))?;
         }
     }
-    {
-        let mut upsert_album = tx.prepare_cached(
-            "INSERT INTO album_play_totals
-               (listener_id, tile_key, plays, last_played_at_ms,
-                last_played_date_ymd, updated_at_revision, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (listener_id, tile_key) DO UPDATE SET
-               plays = excluded.plays,
-               last_played_at_ms = excluded.last_played_at_ms,
-               last_played_date_ymd = excluded.last_played_date_ymd,
-               updated_at_revision = excluded.updated_at_revision,
-               rev = excluded.rev
-             WHERE excluded.updated_at_revision > album_play_totals.updated_at_revision
-                OR (excluded.updated_at_revision = album_play_totals.updated_at_revision
-                    AND excluded.rev >= album_play_totals.rev)",
-        )?;
-        let mut update_release =
-            tx.prepare_cached("UPDATE release SET plays = ?1 WHERE tile_key = ?2")?;
-        for row in albums {
-            let changed = upsert_album.execute((
-                row.listener_id,
-                row.tile_key,
-                row.plays,
-                row.last_played_at_ms,
-                row.last_played_date_ymd,
-                row.updated_at_revision,
-                row.rev,
-            ))?;
-            if changed > 0 && row.listener_id == active_listener_id {
-                update_release.execute((row.plays, row.tile_key))?;
-            }
+    drop((upsert_rec, update_track));
+    let mut upsert_album = tx.prepare_cached(
+        "INSERT INTO album_play_totals
+           (listener_id, tile_key, plays, last_played_at_ms,
+            last_played_date_ymd, updated_at_revision, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (listener_id, tile_key) DO UPDATE SET
+           plays = excluded.plays,
+           last_played_at_ms = excluded.last_played_at_ms,
+           last_played_date_ymd = excluded.last_played_date_ymd,
+           updated_at_revision = excluded.updated_at_revision,
+           rev = excluded.rev
+         WHERE excluded.updated_at_revision > album_play_totals.updated_at_revision
+            OR (excluded.updated_at_revision = album_play_totals.updated_at_revision
+                AND excluded.rev >= album_play_totals.rev)",
+    )?;
+    let mut update_release =
+        tx.prepare_cached("UPDATE release SET plays = ?1 WHERE tile_key = ?2")?;
+    for a in albums {
+        let changed = upsert_album.execute((
+            a.listener_id,
+            a.tile_key,
+            a.plays,
+            a.last_played_at_ms,
+            a.last_played_date_ymd,
+            a.updated_at_revision,
+            a.rev,
+        ))?;
+        if changed > 0 && a.listener_id == active_listener_id {
+            update_release.execute((a.plays, a.tile_key))?;
         }
     }
+    drop((upsert_album, update_release));
     tx.execute(
         "UPDATE library_meta SET rev = max(rev, ?1) WHERE id = 1",
         [through_revision],

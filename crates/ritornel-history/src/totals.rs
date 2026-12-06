@@ -27,41 +27,18 @@ struct RecSync<'a> {
 pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
     let listeners = all_listeners(connection)?;
     let active = listeners.first().copied();
-    let mut live_tiles = BTreeSet::new();
-    let mut tile_stmt = connection
-        .prepare_cached("SELECT DISTINCT tile_key FROM release WHERE tile_key IS NOT NULL")?;
-    for row in tile_stmt.query_map([], |r| r.get::<_, i64>(0))? {
-        live_tiles.insert(row?);
-    }
+    let live_tiles: BTreeSet<i64> = connection
+        .prepare_cached("SELECT DISTINCT tile_key FROM release WHERE tile_key IS NOT NULL")?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<Result<_, _>>()?;
     for listener in listeners {
-        let ratings = ritornel_store::ratings::said_totals(connection, listener, None)?;
-        let plays = read_recording_plays(connection, listener, None)?;
-        let existing = read_existing_recording_state(connection, listener, None)?;
-        let mut keys: BTreeSet<i64> = plays.keys().copied().collect();
-        keys.extend(ratings.keys().copied());
-        keys.extend(existing.keys().copied());
-        let state = RecSync {
-            listener,
-            is_active: active == Some(listener),
-            plays: &plays,
-            ratings: &ratings,
-            existing: &existing,
-        };
-        apply_recording_rows(connection, rev, &keys, &state)?;
-
-        let albums = read_album_plays(connection, listener, None)?;
-        let existing_albums = read_existing_album_totals(connection, listener, None)?;
-        let mut tiles = live_tiles.clone();
-        tiles.extend(albums.keys().copied());
-        tiles.extend(existing_albums.keys().copied());
-        apply_album_rows(
+        sync_listener_with(
             connection,
             rev,
             listener,
             active == Some(listener),
-            &tiles,
-            &albums,
-            &existing_albums,
+            None,
+            &live_tiles,
         )?;
     }
     Ok(())
@@ -171,16 +148,11 @@ pub(crate) fn sync_for_catalog_change(
                 OR rel.release_group_id IN (SELECT value FROM json_each(?1))
                 OR rel.id IN (
                   SELECT t.release_id FROM track t
-                  WHERE t.id IN (SELECT value FROM json_each(?1))
-                    AND t.release_id IS NOT NULL
+                  WHERE t.id IN (SELECT value FROM json_each(?1)) AND t.release_id IS NOT NULL
                 )",
         )?;
         for row in tile_stmt.query_map([&json], |r| {
-            Ok((
-                r.get::<_, Option<i64>>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
+            Ok((r.get::<_, Option<i64>>(0)?, r.get(1)?, r.get(2)?))
         })? {
             let (tk, gid, neg_id) = row?;
             tiles.extend(tk);
@@ -203,19 +175,40 @@ fn sync_listener_scope(
     recordings: &[i64],
     extra_tiles: &[i64],
 ) -> Result<(), Error> {
-    let mut rec_set: BTreeSet<i64> = recordings.iter().copied().collect();
+    let rec_set: BTreeSet<i64> = recordings.iter().copied().collect();
     if rec_set.is_empty() && extra_tiles.is_empty() {
         return Ok(());
     }
-    let rec_list: Vec<i64> = rec_set.iter().copied().collect();
+    let rec_list: Vec<i64> = rec_set.into_iter().collect();
     let is_active = active_listener(connection)? == Some(listener);
+    let extra: BTreeSet<i64> = extra_tiles.iter().copied().collect();
+    sync_listener_with(
+        connection,
+        rev,
+        listener,
+        is_active,
+        Some(&rec_list),
+        &extra,
+    )
+}
 
-    let mut tiles: BTreeSet<i64> = extra_tiles.iter().copied().collect();
-    if !rec_list.is_empty() {
-        let json = serde_json::to_string(&rec_list)?;
-        let ratings = ritornel_store::ratings::said_totals(connection, listener, Some(&rec_list))?;
-        let plays = read_recording_plays(connection, listener, Some(&json))?;
-        let existing = read_existing_recording_state(connection, listener, Some(&json))?;
+fn sync_listener_with(
+    connection: &Connection,
+    rev: i64,
+    listener: i64,
+    is_active: bool,
+    scoped_recs: Option<&[i64]>,
+    base_tiles: &BTreeSet<i64>,
+) -> Result<(), Error> {
+    let mut tiles = base_tiles.clone();
+    if scoped_recs.is_none_or(|r| !r.is_empty()) {
+        let rec_json = scoped_recs.map(serde_json::to_string).transpose()?;
+        let ratings = ritornel_store::ratings::said_totals(connection, listener, scoped_recs)?;
+        let plays = read_recording_plays(connection, listener, rec_json.as_deref())?;
+        let existing = read_existing_recording_state(connection, listener, rec_json.as_deref())?;
+        let mut rec_set: BTreeSet<i64> = scoped_recs
+            .map(|r| r.iter().copied().collect())
+            .unwrap_or_else(|| plays.keys().chain(ratings.keys()).copied().collect());
         rec_set.extend(existing.keys().copied());
         let state = RecSync {
             listener,
@@ -225,43 +218,40 @@ fn sync_listener_scope(
             existing: &existing,
         };
         apply_recording_rows(connection, rev, &rec_set, &state)?;
-        let track_recs = expand_track_recordings(connection, &rec_list)?;
-        let track_json = serde_json::to_string(&track_recs)?;
-        let mut stmt = connection.prepare_cached(
-            "SELECT DISTINCT rel.tile_key
-             FROM track ta
-             JOIN release rel ON rel.id = ta.release_id
-             WHERE ta.filed_title IS NOT NULL AND rel.tile_key IS NOT NULL
-               AND ta.recording_id IN (SELECT value FROM json_each(?1))",
-        )?;
-        for row in stmt.query_map([track_json], |r| r.get::<_, i64>(0))? {
-            tiles.insert(row?);
+        if let Some(json) = rec_json.as_deref() {
+            let mut stmt = connection.prepare_cached(
+                "SELECT DISTINCT rel.tile_key
+                 FROM track ta
+                 JOIN release rel ON rel.id = ta.release_id
+                 LEFT JOIN entity_successor s
+                   ON s.entity_id = ta.recording_id AND s.kind = 'recording'
+                 WHERE ta.filed_title IS NOT NULL AND rel.tile_key IS NOT NULL
+                   AND coalesce(s.successor_id, ta.recording_id)
+                       IN (SELECT value FROM json_each(?1))",
+            )?;
+            for row in stmt.query_map([json], |r| r.get::<_, i64>(0))? {
+                tiles.insert(row?);
+            }
         }
     }
 
-    if !tiles.is_empty() {
-        let tile_list: Vec<i64> = tiles.iter().copied().collect();
-        let tile_json = serde_json::to_string(&tile_list)?;
-        let albums = read_album_plays(connection, listener, Some(&tile_json))?;
-        let existing = read_existing_album_totals(connection, listener, Some(&tile_json))?;
+    if scoped_recs.is_none() || !tiles.is_empty() {
+        let tile_json = if scoped_recs.is_some() {
+            let tile_list: Vec<i64> = tiles.iter().copied().collect();
+            Some(serde_json::to_string(&tile_list)?)
+        } else {
+            None
+        };
+        let albums = read_album_plays(connection, listener, tile_json.as_deref())?;
+        let existing = read_existing_album_totals(connection, listener, tile_json.as_deref())?;
+        if scoped_recs.is_none() {
+            tiles.extend(albums.keys().chain(existing.keys()).copied());
+        }
         apply_album_rows(
             connection, rev, listener, is_active, &tiles, &albums, &existing,
         )?;
     }
     Ok(())
-}
-
-fn expand_track_recordings(connection: &Connection, recordings: &[i64]) -> Result<Vec<i64>, Error> {
-    let json = serde_json::to_string(recordings)?;
-    let mut set: BTreeSet<i64> = recordings.iter().copied().collect();
-    let mut stmt = connection.prepare_cached(
-        "SELECT entity_id FROM entity_successor
-         WHERE kind = 'recording' AND successor_id IN (SELECT value FROM json_each(?1))",
-    )?;
-    for row in stmt.query_map([json], |r| r.get::<_, i64>(0))? {
-        set.insert(row?);
-    }
-    Ok(set.into_iter().collect())
 }
 
 fn all_listeners(connection: &Connection) -> Result<Vec<i64>, Error> {
@@ -285,6 +275,23 @@ fn active_listener(connection: &Connection) -> Result<Option<i64>, Error> {
         .flatten())
 }
 
+fn query_listener_map<V>(
+    connection: &Connection,
+    sql: &str,
+    listener: i64,
+    scope_json: Option<&str>,
+    mut map_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<(i64, V)>,
+) -> Result<HashMap<i64, V>, Error> {
+    let mut stmt = connection.prepare_cached(sql)?;
+    Ok(if let Some(json) = scope_json {
+        stmt.query_map((listener, json), &mut map_row)?
+            .collect::<Result<_, _>>()?
+    } else {
+        stmt.query_map([listener], &mut map_row)?
+            .collect::<Result<_, _>>()?
+    })
+}
+
 fn read_recording_plays(
     connection: &Connection,
     listener: i64,
@@ -306,17 +313,9 @@ fn read_recording_plays(
          WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 {filter}
          GROUP BY pe.recording_id"
     );
-    let mut stmt = connection.prepare_cached(&sql)?;
-    let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)));
-    if let Some(json) = rec_json {
-        Ok(stmt
-            .query_map((listener, json), map_row)?
-            .collect::<Result<_, _>>()?)
-    } else {
-        Ok(stmt
-            .query_map([listener], map_row)?
-            .collect::<Result<_, _>>()?)
-    }
+    query_listener_map(connection, &sql, listener, rec_json, |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+    })
 }
 
 fn read_existing_recording_state(
@@ -332,22 +331,12 @@ fn read_existing_recording_state(
                 rating, loved_sources
          FROM listener_recording_state WHERE listener_id = ?1 {filter}"
     );
-    let mut stmt = connection.prepare_cached(&sql)?;
-    let map_row = |r: &rusqlite::Row<'_>| {
+    query_listener_map(connection, &sql, listener, rec_json, |r| {
         Ok((
             r.get(0)?,
             (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
         ))
-    };
-    if let Some(json) = rec_json {
-        Ok(stmt
-            .query_map((listener, json), map_row)?
-            .collect::<Result<_, _>>()?)
-    } else {
-        Ok(stmt
-            .query_map([listener], map_row)?
-            .collect::<Result<_, _>>()?)
-    }
+    })
 }
 
 fn apply_recording_rows(
@@ -454,17 +443,9 @@ fn read_album_plays(
          LEFT JOIN ranked r
            ON r.tile_key = a.tile_key AND r.rn = 1 AND r.event_at_ms IS NOT NULL"
     );
-    let mut stmt = connection.prepare_cached(&sql)?;
-    let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)));
-    if let Some(json) = tile_json {
-        Ok(stmt
-            .query_map((listener, json), map_row)?
-            .collect::<Result<_, _>>()?)
-    } else {
-        Ok(stmt
-            .query_map([listener], map_row)?
-            .collect::<Result<_, _>>()?)
-    }
+    query_listener_map(connection, &sql, listener, tile_json, |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+    })
 }
 
 fn read_existing_album_totals(
@@ -479,17 +460,9 @@ fn read_existing_album_totals(
         "SELECT tile_key, plays, last_played_at_ms, last_played_date_ymd
          FROM album_play_totals WHERE listener_id = ?1 {filter}"
     );
-    let mut stmt = connection.prepare_cached(&sql)?;
-    let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)));
-    if let Some(json) = tile_json {
-        Ok(stmt
-            .query_map((listener, json), map_row)?
-            .collect::<Result<_, _>>()?)
-    } else {
-        Ok(stmt
-            .query_map([listener], map_row)?
-            .collect::<Result<_, _>>()?)
-    }
+    query_listener_map(connection, &sql, listener, tile_json, |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+    })
 }
 
 fn apply_album_rows(
