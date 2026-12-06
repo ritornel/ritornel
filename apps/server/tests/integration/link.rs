@@ -2738,7 +2738,7 @@ async fn a_satellites_client_that_unsubscribes_is_unsubscribed_at_the_hub() {
 #[cfg(feature = "transcode")]
 #[tokio::test(flavor = "multi_thread")]
 async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
-    use ritornel_engine::playback::FileFacts;
+    use ritornel_playback::FileFacts;
     use ritornel_transcode::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -5607,7 +5607,7 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
             to: away_id.into(),
             entry_id: key().into(),
         };
-        let stale_journal = ritornel_engine::playback::PendingMove {
+        let stale_journal = ritornel_playback::PendingMove {
             movement: stale_move,
             attempt: key(),
             created_at_ms: 1_000,
@@ -5631,13 +5631,15 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
                 "playback.move",
                 &serde_json::to_vec(&stale_move).unwrap(),
             );
-            store
-                .begin_move(ritornel_engine::Command {
+            ritornel_playback::begin_move(
+                &store,
+                ritornel_engine::Command {
                     id: stale_key,
                     fingerprint: fp,
-                })
-                .unwrap();
-            store.expect_load(stale_journal).unwrap();
+                },
+            )
+            .unwrap();
+            ritornel_playback::expect_load(&store, stale_journal).unwrap();
         }
 
         // A new move from hub to desk clears the stale unaccepted journal and succeeds.
@@ -5761,8 +5763,7 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
                     |r| r.get(0),
                 )
                 .unwrap();
-            let mut parsed: ritornel_engine::playback::PendingMove =
-                serde_json::from_str(&raw).unwrap();
+            let mut parsed: ritornel_playback::PendingMove = serde_json::from_str(&raw).unwrap();
             parsed.created_at_ms = 1_000;
             db.execute(
                 "UPDATE server_setting SET value_json = ?2 WHERE key = ?1",

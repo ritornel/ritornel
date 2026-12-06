@@ -632,6 +632,7 @@ impl Server {
                 task.abort();
             }
         }
+        self.core.wait_disposals().await;
         self.core.close_sessions();
         self.listening.stop().await;
         // Share one remaining stop-grace budget across transports, media
@@ -659,6 +660,7 @@ impl Server {
             warn!("the local player actor did not exit in time and was aborted");
             task.abort();
         }
+        self.core.wait_disposals().await;
         drop(self.transports);
         // What tells each device to stop has had the same grace from phase 1.
         for mut task in external_devices {

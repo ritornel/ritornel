@@ -17,8 +17,8 @@ use std::time::Instant;
 
 use rtrb::{Consumer, Producer};
 
-use crate::playback::arriving::Starving;
-use crate::playback::renderer::{End, Event, Played};
+use crate::arriving::Starving;
+use crate::renderer::{End, Event, Played};
 
 /// How long a fade in or out lasts.
 const RAMP_MS: u32 = 20;
@@ -925,14 +925,16 @@ mod tests {
     fn a_track_let_go_is_never_heard_however_its_decoder_races_the_callback() {
         const RACES: usize = 50_000;
         type Job = (Producer<f32>, Producer<Marker>, Arc<AtomicBool>);
-        let (jobs, work) = std::sync::mpsc::channel::<Job>();
-        let decoder = std::thread::spawn(move || {
-            while let Ok((mut producer, mut marks, done)) = work.recv() {
-                marks.push(Marker { at: 7, span: 4 }).unwrap();
-                producer.push(0.9).unwrap();
-                done.store(true, Ordering::Release);
-            }
-        });
+        let (jobs, work) = std::sync::mpsc::sync_channel::<Job>(64);
+        let decoder = std::thread::Builder::new()
+            .spawn(move || {
+                while let Ok((mut producer, mut marks, done)) = work.recv() {
+                    marks.push(Marker { at: 7, span: 4 }).unwrap();
+                    producer.push(0.9).unwrap();
+                    done.store(true, Ordering::Release);
+                }
+            })
+            .unwrap();
         let mut rig = Rig::new(1);
         let mut wrong = 0;
         for _ in 0..RACES {
@@ -1092,7 +1094,9 @@ mod tests {
         use super::super::{AudioDiagnostic, AudioRenderer, Output, Report};
         use std::cell::RefCell;
         use std::time::Duration;
-        thread_local! { static REPORTS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) }; }
+        thread_local! {
+            static REPORTS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+        }
         let mut output = AudioRenderer::open(Output::Null { speed: 1 }).unwrap();
         let mut rig = Rig::new(1);
         output.shared = Arc::clone(&rig.shared);

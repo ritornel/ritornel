@@ -1266,8 +1266,8 @@ mod running {
         SourcesAddParams, SourcesItemsParams, TokenRole, Topic, WatchState, WatchedFolder,
         WatchedKind,
     };
-    use ritornel_engine::playback::Output;
     use ritornel_engine::{OsEntropy, SystemClock};
+    use ritornel_playback::Output;
 
     use super::{Signal, WatchRun, fixture};
     use crate::testing::Scratch;

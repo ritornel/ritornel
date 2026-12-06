@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 
-use ritornel_engine::playback::{PlayerState, Status};
+use ritornel_playback::{PlayerState, Status};
 use ritornel_windows::media::{MediaControls, Playback, Request, Track};
 use tokio::runtime::Handle;
 use tracing::{debug, warn};

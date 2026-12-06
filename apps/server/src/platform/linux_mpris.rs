@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ritornel_engine::Id;
-use ritornel_engine::playback::{PlayerState, Status};
+use ritornel_playback::{PlayerState, Status};
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
@@ -604,7 +604,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use ritornel_engine::Id;
-    use ritornel_engine::playback::{NowPlaying, Repeat};
+    use ritornel_playback::{NowPlaying, Repeat};
 
     use super::*;
 

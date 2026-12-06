@@ -13,12 +13,12 @@ use std::collections::HashSet;
 use ritornel_domain::history::{ContextKind, EndReason, StartReason};
 
 use super::{Done, Phase, Player, PlayerEvent, Request, Summary, no_library};
-use crate::id::new_ids;
-use crate::playback::catalog::Catalog;
-use crate::playback::queue::{Queue, QueueWrite, Random, Repeat, Where};
-use crate::playback::renderer::VolumeAsked;
-use crate::playback::store::{Change, Entry, Wrote};
+use crate::catalog::Catalog;
+use crate::queue::{Queue, QueueWrite, Random, Repeat, Where};
+use crate::renderer::VolumeAsked;
+use crate::store::{Change, Entry, Wrote, playback_session, session_row, write_queue};
 use crate::{Error, Id, ServerStore};
+use ritornel_store::new_ids;
 
 /// Where `add` puts what it adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl Player {
         actor: Option<Id>,
     ) -> Result<Vec<Entry>, Error> {
         let added_by = match actor {
-            Some(actor) => server.session_row(actor)?,
+            Some(actor) => session_row(server, actor)?,
             None => None,
         };
         let ids = new_ids(
@@ -150,7 +150,7 @@ impl Player {
         }
         let row = change.place.0;
         let follows = change.bump || change.repeat.is_some();
-        let wrote = server.write_queue(self.setup.player_id, change, move |revision| {
+        let wrote = write_queue(server, self.setup.player_id, change, move |revision| {
             answer(Summary {
                 queue_revision: revision,
                 entry,
@@ -353,7 +353,7 @@ impl Player {
             Ok(Ok(answer)) => answer,
             Ok(Err(done)) => return Ok(done),
             Err(error) => {
-                self.repeat = server.playback_session(self.setup.player_id)?.repeat;
+                self.repeat = playback_session(server, self.setup.player_id)?.repeat;
                 return Err(error);
             }
         };

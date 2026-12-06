@@ -26,6 +26,7 @@ use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, Role, SQLITE_VERSION, ServerIdentity,
     ServerStore, SessionToken, WriteRequest, Written,
 };
+use ritornel_playback::reschedule_transient_deliveries;
 use serde_json::{Map, Value};
 use tokio::sync::watch as tokio_watch;
 use tokio::task::JoinSet;
@@ -289,6 +290,7 @@ pub(crate) struct Core {
     me: std::sync::Weak<Core>,
     shutdown: tokio_watch::Sender<bool>,
     in_flight: Arc<tokio_watch::Sender<usize>>,
+    disposals: Arc<tokio_watch::Sender<usize>>,
     #[cfg(feature = "upnp")]
     devices: tokio_watch::Sender<ExternalDevices>,
     /// The players and folders the library is synced to.
@@ -509,6 +511,7 @@ impl Core {
             me: me.clone(),
             shutdown: tokio_watch::Sender::new(false),
             in_flight: Arc::new(tokio_watch::Sender::new(0)),
+            disposals: Arc::new(tokio_watch::Sender::new(0)),
             fanout,
             #[cfg(feature = "portable-sync")]
             synced,
@@ -627,8 +630,16 @@ impl Core {
 
     /// Waits until every started RPC or satellite hub-call task has finished.
     pub(crate) async fn wait_in_flight(&self) {
-        let mut rx = self.in_flight.subscribe();
-        let _ = rx.wait_for(|&count| count == 0).await;
+        let _ = self.in_flight.subscribe().wait_for(|&c| c == 0).await;
+    }
+
+    pub(crate) fn enter_disposal(&self) -> InFlightGuard {
+        self.disposals.send_modify(|count| *count += 1);
+        InFlightGuard(Arc::clone(&self.disposals))
+    }
+
+    pub(crate) async fn wait_disposals(&self) {
+        let _ = self.disposals.subscribe().wait_for(|&c| c == 0).await;
     }
 
     #[cfg(test)]
@@ -694,10 +705,10 @@ impl Core {
             crate::external::renderer::UpnpBackend,
             tokio::task::JoinHandle<()>,
         ),
-        ritornel_engine::playback::RenderError,
+        ritornel_playback::RenderError,
     > {
         let runtime = self.runtime.as_ref().ok_or_else(|| {
-            ritornel_engine::playback::RenderError::output(
+            ritornel_playback::RenderError::output(
                 ritornel_contract::OutputProblemReason::Unreachable,
                 None,
                 "the hub runtime is unavailable",
@@ -850,7 +861,7 @@ impl Core {
     /// delivery worker. Must run on a blocking thread.
     pub(crate) fn reschedule_deliveries(&self) {
         let now = self.clock.now_ms();
-        match self.with_stores(|stores| stores.server.reschedule_transient_deliveries(now)) {
+        match self.with_stores(|stores| reschedule_transient_deliveries(&stores.server, now)) {
             Some(Ok(_)) => self.deliveries.wake(),
             Some(Err(error)) => {
                 warn!(%error, "could not reschedule outbox deliveries after hub returned");
@@ -926,8 +937,25 @@ impl Core {
 
     /// For a test: holds the player, as a call waiting on the hub does.
     #[cfg(test)]
-    pub(crate) fn hold_player(&self) -> MutexGuard<'_, Option<ritornel_engine::playback::Player>> {
+    pub(crate) fn hold_player(&self) -> MutexGuard<'_, Option<ritornel_playback::Player>> {
         lock(&self.own.player)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_open_for_test(&self) {
+        self.own
+            .open
+            .with_state_for_test(|| panic!("test poison OpenCancel"));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispose_local_for_test(&self) {
+        self.dispose_poisoned_slot(&self.own);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_local_actor_for_test(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.own.stop_actor()
     }
 
     /// The routes an invite offers when it is not told which, found as it
@@ -2239,15 +2267,14 @@ impl Core {
         &self,
         external: Option<Id>,
     ) -> Result<(StoreHandles, Arc<Slot>), RpcError> {
-        let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
-        let stores = stores
-            .as_ref()
-            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
-        let slot = match external {
-            Some(id) => self.external_player(stores, id)?,
-            None => Arc::clone(&self.own),
-        };
-        Ok((stores.handles(), slot))
+        self.with_stores(|stores| {
+            let slot = match external {
+                Some(id) => self.external_player(stores, id)?,
+                None => Arc::clone(&self.own),
+            };
+            Ok((stores.handles(), slot))
+        })
+        .ok_or_else(external::stopping)?
     }
 
     fn run_player<M: Method>(
@@ -2257,13 +2284,9 @@ impl Core {
         work: impl FnOnce(&Self, &StoreHandles, &Slot, &M::Params) -> Result<M::Result, RpcError>,
     ) -> Result<Value, RpcError> {
         if self.store_handles().is_none() {
-            return Err(RpcError::new(
-                ErrorCode::Unavailable,
-                "the server is stopping",
-            ));
+            return Err(external::stopping());
         }
-        if let Some(id) = external
-            && let Some(answer) = self.read_unused(id, M::NAME, params.as_ref())
+        if let Some(answer) = external.and_then(|id| self.read_unused(id, M::NAME, params.as_ref()))
         {
             return answer;
         }
@@ -3882,19 +3905,20 @@ mod tests {
     /// Gives the core a player on the null output, which opens nothing
     /// until a track is played.
     fn with_player(core: &Core) {
-        use ritornel_engine::playback::{LocalAudioBackend, Output, Player, PlayerSetup};
+        use ritornel_playback::{LocalAudioBackend, Output, Player, PlayerSetup, SystemTimekeeper};
         let player = core
             .with_stores(|stores| {
                 let setup = PlayerSetup {
                     server_id: core.server_id(),
                     player_id: core.server_id(),
                     device: None,
+                    platform: Some(ritornel_playback::current_platform()),
                     run: Id::from_bytes([0xb0; 16]),
                     clock: Arc::new(SystemClock),
-                    timekeeper: Arc::new(ritornel_engine::SystemTimekeeper),
+                    timekeeper: Arc::new(SystemTimekeeper),
                     entropy: Arc::new(OsEntropy),
-                    checkpoint_every_ms: ritornel_engine::playback::CHECKPOINT_EVERY_MS,
-                    close_output_after_ms: ritornel_engine::playback::CLOSE_OUTPUT_AFTER_MS,
+                    checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                    close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                     fail_at_position_ms: None,
                     fail_saves_after_ms: None,
                 };

@@ -5,6 +5,7 @@ use ritornel_contract::{
     AlbumRef, FILTER_VERSION, Filter, ListKind, Predicate, Query, Row, Sort, SortKey,
 };
 use ritornel_domain::normalize::fold;
+use ritornel_playback::Catalog;
 
 use crate::invent::testing::{Library, library};
 use crate::list::fold;
@@ -891,7 +892,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
         .map(|at| u8::from_str_radix(&public[at..at + 2], 16).unwrap())
         .collect();
     let public = ritornel_contract::Id::from_bytes(public.try_into().unwrap());
-    let tracks = rig.library.release_tracks(public).unwrap();
+    let tracks = ritornel_playback::release_tracks(rig.library.store(), public).unwrap();
     assert_eq!(tracks.as_ref().map(Vec::len), Some(1), "{tracks:?}");
     let page = rig
         .library

@@ -1,7 +1,8 @@
-//! Both stores, migrations, writers, jobs, outbox, scanner, playback and the
-//! sync module. A library with no listener: only `ritornel-server` links it.
+//! Backups, portable sync, inspection, and wiring over the catalog, history,
+//! transcode, and store crates. A library with no listener: only
+//! `ritornel-server` links it.
 //!
-//! What is here so far is the two stores and the first job:
+//! What is here:
 //!
 //! - How a database file is opened ([`SQLITE_VERSION`], one writer thread,
 //!   read-only readers), and the migration runner.
@@ -12,9 +13,7 @@
 //! - The scan ([`ScanRun`]): it walks a root, reads what is new or changed
 //!   without writing anything there, records it, and resolves the library
 //!   with the pure resolver in `ritornel-domain`.
-//! - The [`playback`] module: the player, its queue and session, the
-//!   listen recorder and the audio pipeline, and the outbox that delivers
-//!   each listen to the history ingest call in `ritornel-history`.
+//! - Backups, portable sync, and `library.db`/`server.db` inspection (`inspect`).
 //!
 //! Nothing reads the system clock or the system's random numbers directly.
 //! A store is given a [`Clock`] and an [`Entropy`], and every time, ID, key
@@ -53,8 +52,8 @@ pub mod invent;
 mod list_tests;
 #[cfg(test)]
 mod media_fixtures;
+#[cfg(test)]
 mod platform;
-pub mod playback;
 #[cfg(test)]
 mod proposal_tests;
 #[cfg(test)]
@@ -74,7 +73,6 @@ pub mod sync;
 mod sync_schema_tests;
 #[cfg(test)]
 mod testing;
-mod timekeeping;
 #[cfg(feature = "transcode")]
 pub(crate) use ritornel_transcode as transcode;
 
@@ -88,9 +86,9 @@ pub(crate) use ritornel_catalog::{
     artist_pictures, curation_store, list, lookup_store, resolver_task, scan_store, walk,
 };
 
-pub(crate) use ritornel_store::{
-    id, jobs, library_store, link_store, migrate, service_session, sqlite,
-};
+#[cfg(feature = "portable-sync")]
+pub(crate) use ritornel_store::jobs;
+pub(crate) use ritornel_store::{library_store, migrate, service_session, sqlite};
 
 /// The schema version of a freshly migrated `library.db`.
 pub const LIBRARY_SCHEMA_VERSION: i64 = ritornel_store::LIBRARY_SCHEMA_VERSION;
@@ -143,5 +141,4 @@ pub use store_bridge::{LibraryStore, ServerStore};
 
 /// The version of the play rule in force, which a dry run's report records.
 pub const PLAY_RULE_VERSION: i64 = ritornel_domain::history::PlayRule::CURRENT.version;
-pub use timekeeping::{SystemTimekeeper, Timekeeper, clock_boot};
 pub use walk::{FolderId, folder_id, is_hidden_name};

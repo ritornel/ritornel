@@ -10,6 +10,7 @@ members = [
     "crates/ritornel-history",
     "crates/ritornel-transcode",
     "crates/ritornel-engine",
+    "crates/ritornel-playback",
     "crates/ritornel-playback-alloc-test",
     "crates/ritornel-client",
     "crates/ritornel-source",
@@ -56,6 +57,7 @@ ritornel-catalog = { path = "crates/ritornel-catalog" }
 ritornel-history = { path = "crates/ritornel-history" }
 ritornel-transcode = { path = "crates/ritornel-transcode" }
 ritornel-engine = { path = "crates/ritornel-engine" }
+ritornel-playback = { path = "crates/ritornel-playback" }
 ritornel-client = { path = "crates/ritornel-client" }
 ritornel-source = { path = "crates/ritornel-source" }
 ritornel-device = { path = "crates/ritornel-device" }

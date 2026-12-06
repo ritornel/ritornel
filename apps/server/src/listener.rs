@@ -74,7 +74,7 @@ use ritornel_contract::{
     CONTRACT_VERSION, ContractRange, Id, ImageId, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission,
     SourceItemId, TrackId, hex,
 };
-use ritornel_engine::playback::FileFacts;
+use ritornel_playback::FileFacts;
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};

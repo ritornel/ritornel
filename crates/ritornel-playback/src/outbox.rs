@@ -10,12 +10,13 @@
 //! so a crash between the two sends it again, and the hub, keyed on the
 //! listen's ID, writes nothing the second time.
 
-use crate::playback::listen::Ranges;
-use crate::playback::store::Staged;
-use crate::{Clock, Error, LibraryStore, ServerStore};
-use ritornel_history::{Ingested, LISTEN_RECORD_VERSION, ListenRecord};
-
-pub use ritornel_history::SendStamps;
+use crate::listen::Ranges;
+use crate::store::{
+    Staged, delivered, delivery_failed, delivery_quarantined, due_deliveries, forget_resume,
+    staged_listen, staged_record, staged_resumes,
+};
+use crate::{Clock, Error, ServerStore};
+use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
 
 /// The most deliveries one pass makes.
 const PER_PASS: u32 = 100;
@@ -97,89 +98,54 @@ pub(crate) fn record(
         context_kind: started.context_kind.as_str().to_owned(),
         context_ref: started.context_ref,
         shuffle: started.shuffle,
-        output_name: None,
-        platform: None,
+        output_name: started.output_name.clone(),
+        platform: started.platform,
     })
 }
 
 /// The record a staged listen is sent as, with what `server` keeps of it
 /// elsewhere.
 fn record_of(server: &ServerStore, staged: &Staged) -> Result<ListenRecord, Error> {
-    let actor = match staged.started.actor_session {
-        Some(row) => server.session_public_id(row)?,
-        None => None,
-    };
-    let pause = if staged
-        .ended
-        .as_ref()
-        .is_some_and(|end| end.end_reason == ritornel_domain::history::EndReason::Shutdown)
-    {
-        server.handoff_pause(staged.started.listen_id)?
-    } else {
-        None
-    };
-    record(staged, actor, pause)
+    server.read(|db| staged_record(db, staged))
 }
 
-/// Forgets each listen a resume would continue that `library` already holds
-/// as another record, and returns those. A `server.db` put back from a
-/// backup can have a listen open that ended and was delivered before
-/// `library.db` was copied: closed as a crash, it is another record of that
-/// listen, and what is played next is a play of its own rather than more of
-/// the one that ended.
+/// Forgets each listen a resume would continue for which `holds_another`
+/// reports the library already holds another record, and returns those. A
+/// `server.db` put back from a backup can have a listen open that ended and
+/// was delivered before `library.db` was copied: closed as a crash, it is
+/// another record of that listen, and what is played next is a play of its
+/// own rather than more of the one that ended.
 ///
 /// For a server's start, once crashed listens are closed and before any
 /// player is restored. A listen delivered is no longer staged, so it is
 /// asked before any is delivered.
 pub fn forget_superseded_resumes(
     server: &ServerStore,
-    library: &LibraryStore,
+    holds_another: &dyn Fn(&ListenRecord) -> Result<bool, Error>,
 ) -> Result<Vec<crate::Id>, Error> {
     let mut forgotten = Vec::new();
-    for staged in server.staged_resumes()? {
-        if library
-            .history()
-            .holds_another_record(&record_of(server, &staged)?)?
-        {
-            server.forget_resume(staged.started.listen_id)?;
+    for staged in staged_resumes(server)? {
+        if holds_another(&record_of(server, &staged)?)? {
+            forget_resume(server, staged.started.listen_id)?;
             forgotten.push(staged.started.listen_id);
         }
     }
     Ok(forgotten)
 }
 
-/// Delivers the listens whose turn has come to the library, and removes
-/// each from `server.db` once the library has it. `stamps` stamps each send
-/// afresh. A delivery that fails is tried again later, waiting twice as
-/// long each time up to five minutes.
-///
-/// `after_ingest` is for the crash test alone: it runs between the
-/// library's commit and the removal here, where a crash leaves a listen the
-/// hub has and this server still holds. An error from it stops the pass
-/// there.
-pub fn deliver_listens(
-    server: &ServerStore,
-    library: &LibraryStore,
-    clock: &dyn Clock,
-    stamps: &dyn Fn() -> SendStamps,
-    after_ingest: &dyn Fn() -> Result<(), Error>,
-) -> Result<Delivered, Error> {
-    deliver_listens_to(
-        server,
-        &Destination {
-            library: library.library_id(),
-            ingest: &|record, stamps| library.history().ingest_listen(record, stamps, None),
-        },
-        clock,
-        stamps,
-        after_ingest,
-        MAX_BACKOFF_MS,
-        &|| false,
-    )
+/// What a listen's destination answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    /// The destination recorded the listen.
+    Stored,
+    /// The destination already had this exact listen.
+    Duplicate,
+    /// The destination already had a different record under the same ID.
+    Conflict,
 }
 
 /// What takes a listen in: the library's ingest, here or at the hub.
-pub type Ingest<'a> = &'a dyn Fn(&ListenRecord, SendStamps) -> Result<Ingested, Error>;
+pub type Ingest<'a> = &'a dyn Fn(&ListenRecord) -> Result<DeliveryOutcome, Error>;
 
 /// Where listens are delivered.
 pub struct Destination<'a> {
@@ -197,25 +163,26 @@ impl std::fmt::Debug for Destination<'_> {
     }
 }
 
-/// Delivers listens as [`deliver_listens`] does, to wherever `to` takes
-/// them, waiting at most `max_backoff_ms` before a failed one is
-/// tried again.
+/// Delivers the listens whose turn has come to wherever `to` takes them,
+/// removing each from `server.db` once accepted. A delivery that fails is
+/// tried again later, waiting twice as long each time up to `max_backoff_ms`.
 ///
-/// `stop` is asked before each listen is sent, and after one fails. Once
-/// it says to stop, the pass ends there: the listens it has not sent, and
-/// one whose sending the stop cut short, are left as they were, staged and
-/// due, for the next run, and no next pass is asked for in this one.
+/// `after_ingest` is for crash testing: it runs between the destination's
+/// commit and removal here. `stop` is asked before each listen is sent, and
+/// after one fails. Once it says to stop, the pass ends there: the listens
+/// it has not sent, and one whose sending the stop cut short, are left as
+/// they were, staged and due, for the next run, and no next pass is asked
+/// for in this one.
 pub fn deliver_listens_to(
     server: &ServerStore,
     to: &Destination<'_>,
     clock: &dyn Clock,
-    stamps: &dyn Fn() -> SendStamps,
     after_ingest: &dyn Fn() -> Result<(), Error>,
     max_backoff_ms: i64,
     stop: &dyn Fn() -> bool,
 ) -> Result<Delivered, Error> {
     let now = clock.now_ms();
-    let (due, mut next_due_ms) = server.due_deliveries(to.library, now, PER_PASS)?;
+    let (due, mut next_due_ms) = due_deliveries(server, to.library, now, PER_PASS)?;
     // A full pass may have left more that are due already: the next pass
     // is due at once.
     if due.len() >= PER_PASS as usize {
@@ -229,14 +196,12 @@ pub fn deliver_listens_to(
         }
         let Some(listen_id) = delivery.listen_id else {
             let reason = Error::Corrupt("corrupt listen_uuid in observation_outbox").to_string();
-            server.delivery_quarantined(delivery.row, reason.clone())?;
+            delivery_quarantined(server, delivery.row, reason.clone())?;
             done.quarantined.push((None, reason));
             continue;
         };
-        let sent = match server.staged_listen(listen_id) {
-            Ok(Some(staged)) => {
-                record_of(server, &staged).and_then(|record| (to.ingest)(&record, stamps()))
-            }
+        let sent = match staged_listen(server, listen_id) {
+            Ok(Some(staged)) => record_of(server, &staged).and_then(|record| (to.ingest)(&record)),
             Ok(None) => Err(Error::Corrupt(
                 "an outbox row for a listen that is not staged",
             )),
@@ -244,10 +209,10 @@ pub fn deliver_listens_to(
             Err(error) => return Err(error),
         };
         match sent {
-            Ok(ingested) => {
+            Ok(outcome) => {
                 after_ingest()?;
-                server.delivered(listen_id)?;
-                if ingested == Ingested::Duplicate {
+                delivered(server, listen_id)?;
+                if outcome == DeliveryOutcome::Duplicate {
                     done.duplicates += 1;
                 }
                 done.delivered.push(listen_id);
@@ -260,20 +225,22 @@ pub fn deliver_listens_to(
             }
             Err(error) if is_permanent(&error) => {
                 let reason = error.to_string();
-                server.delivery_quarantined(delivery.row, reason.clone())?;
+                delivery_quarantined(server, delivery.row, reason.clone())?;
                 done.quarantined.push((Some(listen_id), reason));
             }
             Err(error) => {
                 let wait = (1000_i64 << delivery.attempts.clamp(0, 20)).min(max_backoff_ms);
                 let at = now.saturating_add(wait);
-                server.delivery_failed(delivery.row, error.to_string(), at)?;
+                delivery_failed(server, delivery.row, error.to_string(), at)?;
                 next_due_ms = Some(next_due_ms.map_or(at, |next| next.min(at)));
                 done.failed.push((listen_id, error.to_string()));
             }
         }
     }
-    done.next_due_ms = next_due_ms;
-    Ok(done)
+    Ok(Delivered {
+        next_due_ms,
+        ..done
+    })
 }
 
 #[cfg(test)]
@@ -282,6 +249,7 @@ mod tests {
 
     use super::*;
     use crate::Id;
+    use crate::store::outbox_depths;
     use crate::testing::{CountingEntropy, FixedClock};
 
     #[test]
@@ -339,17 +307,12 @@ mod tests {
             &server,
             &Destination {
                 library: library_id,
-                ingest: &|record, _| {
+                ingest: &|record| {
                     assert_eq!(record.listen_id, good_id);
-                    Ok(Ingested::Stored(1))
+                    Ok(DeliveryOutcome::Stored)
                 },
             },
             &*clock,
-            &|| SendStamps {
-                sent_at_ms: T0,
-                sent_mono_ms: 0,
-                sent_boot: Id::from_bytes([0; 16]),
-            },
             &|| Ok(()),
             MAX_BACKOFF_MS,
             &|| false,
@@ -361,7 +324,7 @@ mod tests {
         assert_eq!(delivered.quarantined[0].0, Some(bad_id));
         assert!(delivered.failed.is_empty());
 
-        let depths = server.outbox_depths(T0).unwrap();
+        let depths = outbox_depths(&server, T0).unwrap();
         assert_eq!(depths.pending, 0);
         assert_eq!(depths.quarantined, 1);
     }
@@ -420,17 +383,12 @@ mod tests {
             &server,
             &Destination {
                 library: library_id,
-                ingest: &|record, _| {
+                ingest: &|record| {
                     assert_eq!(record.listen_id, good_id);
-                    Ok(Ingested::Stored(1))
+                    Ok(DeliveryOutcome::Stored)
                 },
             },
             &*clock,
-            &|| SendStamps {
-                sent_at_ms: T0,
-                sent_mono_ms: 0,
-                sent_boot: Id::from_bytes([0; 16]),
-            },
             &|| Ok(()),
             MAX_BACKOFF_MS,
             &|| false,
@@ -442,7 +400,7 @@ mod tests {
         assert_eq!(delivered.quarantined[0].0, None);
         assert!(delivered.failed.is_empty());
 
-        let depths = server.outbox_depths(T0).unwrap();
+        let depths = outbox_depths(&server, T0).unwrap();
         assert_eq!(depths.pending, 0);
         assert_eq!(depths.quarantined, 1);
     }

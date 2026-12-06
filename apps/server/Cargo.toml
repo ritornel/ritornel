@@ -13,7 +13,7 @@ default = ["audio-output", "lastfm", "media-session", "mtp", "musicbrainz", "por
 # files to build. The
 # headless hub is built without it, links no audio library, and has no
 # player unless `--output null` asks for one. See docs/internals/platforms.md.
-audio-output = ["ritornel-engine/audio-output"]
+audio-output = ["ritornel-playback/audio-output"]
 # Local audio encoding, derivative cache, and transfer packaging.
 # Omitted on iOS and minimal builds.
 transcode = ["dep:ritornel-transcode", "ritornel-engine/transcode"]
@@ -55,6 +55,7 @@ ritornel-build.workspace = true
 ritornel-client.workspace = true
 ritornel-contract.workspace = true
 ritornel-engine = { workspace = true, default-features = false }
+ritornel-playback = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }
 ritornel-source.workspace = true
@@ -157,7 +158,7 @@ ritornel-lastfm = { workspace = true, features = ["fake"] }
 # The fake MusicBrainz the lookup tests run against.
 ritornel-musicbrainz = { workspace = true, features = ["fake"] }
 # Deterministic stepped null audio output for playback tests.
-ritornel-engine = { workspace = true, default-features = false, features = ["test-support"] }
+ritornel-playback = { workspace = true, default-features = false, features = ["test-support"] }
 # The contract tests talk to a server through the client, as every program
 # does.
 ritornel-client.workspace = true

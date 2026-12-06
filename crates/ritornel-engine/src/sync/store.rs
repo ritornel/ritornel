@@ -31,12 +31,12 @@ use super::recover::{
 use super::subset::{Rule, Unit, claim};
 use crate::library_store::Write;
 use crate::list::{ListError, row_tracks};
-use crate::playback::FileFacts;
 use crate::transcode::{
     AudioAsset, Codec, GainTags, Mp3, Profile, ProjectionKey, RitornelId, Sent, SourceChoice,
     SourceCopy, Tags, Target, choose_source, out_of_band_projection_key, projection_key,
 };
 use crate::{Error, Id, LibraryStore, ServerStore, WriteRequest};
+use ritornel_playback::FileFacts;
 
 /// What a write of a sync's records is called. It changes nothing the library
 /// shows.

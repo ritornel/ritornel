@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dev-dependencies]
-ritornel-engine = { workspace = true, features = ["test-support"] }
+ritornel-playback = { workspace = true, default-features = false, features = ["test-support"] }
 
 # Mirrors [workspace.lints] except `unsafe_code = "deny"` so the integration
 # test binary can install a `#[global_allocator]` counting allocator while

@@ -15,14 +15,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ritornel_contract::{ActiveOutputRuntime, AudioRuntime, OutputProblem, RuntimeCounter};
-use ritornel_engine::playback::{
-    AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches,
-    LocalAudioBackend, Output, OutputOpener, PendingAudioGlitches, Player, PlayerSetup,
-    VolumeCurve, deliver_listens, forget_superseded_resumes,
-};
 use ritornel_engine::{
-    Clock, Entropy, Error as EngineError, Id, LibraryStore, SendStamps, ServerStore,
-    SystemTimekeeper, Timekeeper, clock_boot,
+    Clock, Entropy, Error as EngineError, Id, Ingested, LibraryStore, SendStamps, ServerStore,
+};
+use ritornel_playback::{
+    AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches, Delivered,
+    DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output, OutputOpener,
+    PendingAudioGlitches, Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve,
+    clock_boot, close_crashed_listens, deliver_listens_to, forget_superseded_resumes,
 };
 use tracing::{debug, error, info, warn};
 
@@ -152,14 +152,9 @@ fn push_window(window: &mut VecDeque<(i64, u64)>, now_ms: i64, delta: u64) {
         return;
     }
     prune_window(window, now_ms);
+    let full = window.len() >= MAX_WINDOW_BUCKETS;
     if let Some((last_ts, last_count)) = window.back_mut()
-        && *last_ts == now_ms
-    {
-        *last_count = last_count.saturating_add(delta);
-        return;
-    }
-    if window.len() >= MAX_WINDOW_BUCKETS
-        && let Some((last_ts, last_count)) = window.back_mut()
+        && (*last_ts == now_ms || full)
     {
         *last_ts = now_ms;
         *last_count = last_count.saturating_add(delta);
@@ -264,9 +259,7 @@ pub(crate) fn restore(
     telemetry: Arc<AudioTelemetry>,
 ) -> Result<Option<Player>, crate::Error> {
     // Every player's, before any is restored.
-    let crashed = server
-        .close_crashed_listens()
-        .map_err(crate::Error::Store)?;
+    let crashed = close_crashed_listens(server).map_err(crate::Error::Store)?;
     if !crashed.is_empty() {
         info!(
             crashed = crashed.len(),
@@ -274,7 +267,10 @@ pub(crate) fn restore(
         );
     }
     if let Some(library) = library {
-        let forgotten = forget_superseded_resumes(server, library).map_err(crate::Error::Store)?;
+        let history = library.history();
+        let forgotten =
+            forget_superseded_resumes(server, &|record| history.holds_another_record(record))
+                .map_err(crate::Error::Store)?;
         if !forgotten.is_empty() {
             warn!(
                 listens = forgotten.len(),
@@ -309,6 +305,7 @@ pub(crate) fn restore(
         server_id,
         player_id: server_id,
         device: None,
+        platform: Some(ritornel_playback::current_platform()),
         run: run_id,
         clock: Arc::clone(clock),
         timekeeper: Arc::new(SystemTimekeeper),
@@ -322,7 +319,7 @@ pub(crate) fn restore(
         setup,
         Box::new(renderer),
         server,
-        library.map(|library| library as &dyn ritornel_engine::playback::Catalog),
+        library.map(|library| library.store() as &dyn ritornel_playback::Catalog),
     )
     .map_err(crate::Error::Store)?;
     let state = player.state();
@@ -396,7 +393,7 @@ pub(crate) fn deliver_startup_outbox(
 ) {
     let stamps = || stamps(clock, run_id);
     loop {
-        match deliver_listens(server, library, clock, &stamps, &|| Ok(())) {
+        match deliver_to_library(server, library, clock, &stamps, &|| Ok(())) {
             Ok(done) => {
                 if !done.delivered.is_empty() {
                     info!(
@@ -534,6 +531,26 @@ fn stamps(clock: &dyn Clock, run_id: Id) -> SendStamps {
     }
 }
 
+fn deliver_to_library(
+    server: &ServerStore,
+    library: &LibraryStore,
+    clock: &dyn Clock,
+    stamps: &dyn Fn() -> SendStamps,
+    after_ingest: &dyn Fn() -> Result<(), EngineError>,
+) -> Result<Delivered, EngineError> {
+    let history = library.history();
+    let dest = Destination {
+        library: library.library_id(),
+        ingest: &|record| match history.ingest_listen(record, stamps(), None)? {
+            Ingested::Stored(_) => Ok(DeliveryOutcome::Stored),
+            Ingested::Duplicate => Ok(DeliveryOutcome::Duplicate),
+            Ingested::Conflict => Ok(DeliveryOutcome::Conflict),
+        },
+    };
+    let cancel = || false;
+    deliver_listens_to(server, &dest, clock, after_ingest, MAX_BACKOFF_MS, &cancel)
+}
+
 /// Delivers the listens whose turn has come: into the library, on a hub,
 /// or to the hub, on a satellite. `None` on a server with neither.
 fn deliver_now(
@@ -541,10 +558,10 @@ fn deliver_now(
     clock: &dyn Clock,
     run_id: Id,
     after_ingest: &dyn Fn() -> Result<(), EngineError>,
-) -> Option<Result<ritornel_engine::playback::Delivered, EngineError>> {
+) -> Option<Result<Delivered, EngineError>> {
     let stamps = || stamps(clock, run_id);
     core.with_library(|server, library| {
-        deliver_listens(server, library, clock, &stamps, after_ingest)
+        deliver_to_library(server, library, clock, &stamps, after_ingest)
     })
     .or_else(|| core.deliver_to_hub(clock, &stamps, after_ingest))
 }
@@ -627,6 +644,7 @@ mod tests {
     use std::sync::Arc;
 
     use ritornel_engine::{Id, LibraryStore, OsEntropy, ServerStore, WriteRequest};
+    use ritornel_playback::{close_crashed_listens, undelivered_listens};
 
     use super::deliver_startup_outbox;
     use crate::testing::{Scratch, SetClock};
@@ -834,12 +852,12 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(server.close_crashed_listens().unwrap(), [listen_id]);
-        assert_eq!(server.undelivered_listens().unwrap(), 1);
+        assert_eq!(close_crashed_listens(&server).unwrap(), [listen_id]);
+        assert_eq!(undelivered_listens(&server).unwrap(), 1);
 
         deliver_startup_outbox(&server, &library, &*clock, Id::from_bytes([0x99; 16]));
 
-        assert_eq!(server.undelivered_listens().unwrap(), 0);
+        assert_eq!(undelivered_listens(&server).unwrap(), 0);
         let recent = library.history().recent_plays(listener, 10, None).unwrap();
         assert_eq!(recent.len(), 1);
     }
@@ -847,7 +865,7 @@ mod tests {
     #[test]
     fn audio_telemetry_accumulates_merges_pending_and_clears_windowed_problems() {
         use super::{AudioTelemetry, GLITCH_WINDOW_MS};
-        use ritornel_engine::playback::{AudioDiagnostic, CallbackGlitches, PendingAudioGlitches};
+        use ritornel_playback::{AudioDiagnostic, CallbackGlitches, PendingAudioGlitches};
 
         let telemetry = AudioTelemetry::default();
         assert_eq!(telemetry.coarse_problem(1_000), None);
@@ -1005,7 +1023,7 @@ mod tests {
     #[test]
     fn audio_telemetry_saturates_and_ignores_zero_deltas() {
         use super::AudioTelemetry;
-        use ritornel_engine::playback::{AudioDiagnostic, CallbackGlitches, PendingAudioGlitches};
+        use ritornel_playback::{AudioDiagnostic, CallbackGlitches, PendingAudioGlitches};
 
         let telemetry = AudioTelemetry::default();
         telemetry.record(

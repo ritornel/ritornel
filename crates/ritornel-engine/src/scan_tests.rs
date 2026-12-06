@@ -2821,7 +2821,73 @@ fn an_asset_taken_for_lossless_under_an_earlier_rule_is_ranked_by_its_codec() {
         "UPDATE audio_asset SET codec = 'pcm_mulaw', lossless = 1",
     );
     assert!(matches!(choose(&rig), MasterChoice::Blocked(_)));
-    let ranked = rig.library.ranked_copies(appearance, id(0x11)).unwrap();
+    let ranked = ritornel_playback::ranked_copies(&rig.library, appearance, id(0x11)).unwrap();
     assert!(ranked.iter().all(|(candidate, _)| !candidate.lossless));
     assert_eq!(ranked.len(), 1);
+}
+
+#[cfg(feature = "transcode")]
+#[test]
+fn standalone_pcm_matches_the_player_with_each_dsp_stage() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    use crate::transcode::{Dsp, Pcm};
+    use ritornel_audio::FileFacts;
+    use ritornel_playback::{Event, LocalAudioBackend, Renderer, ReplayGain, TrackMeta};
+
+    let path = fixtures().join("rg.flac");
+    let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+    let meta = TrackMeta {
+        title: None,
+        artist: None,
+        album: None,
+        duration_ms: None,
+        art_id: None,
+        mime: None,
+        size_bytes: facts.size_bytes,
+        sample_rate_hz: None,
+        bit_depth: None,
+        channels: None,
+    };
+    for gain in [ReplayGain::Off, ReplayGain::Track, ReplayGain::Album] {
+        for rate in [16_000, 12_000] {
+            let (mut backend, driver) = LocalAudioBackend::stepped(rate, 1);
+            backend.set_replay_gain(gain);
+            backend.load(&path, facts, &meta, 0, 1).unwrap();
+            backend.play();
+            let mut played = Vec::new();
+            let mut block = [0.0_f32; 256];
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let n = driver.render_into(&mut block);
+                played.extend_from_slice(&block[..n]);
+                if backend
+                    .drain()
+                    .iter()
+                    .any(|e| matches!(e, Event::Ended { span: 1, .. }))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "stepped output never drained");
+                if n == 0 {
+                    // sleep: wait briefly for the decoder thread to refill the stepped ring.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let mut samples = Vec::new();
+            let dsp = Dsp {
+                replay_gain: gain,
+                max_rate_hz: Some(rate),
+                max_bits: None,
+            };
+            let pcm = Pcm::open(&path, None).unwrap();
+            pcm.stream(dsp, &AtomicBool::new(false), &mut |chunk| {
+                samples.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(samples, played);
+        }
+    }
 }

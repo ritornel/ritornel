@@ -11,7 +11,11 @@ use ritornel_domain::history::PlayRule;
 use ritornel_history::hold_sending;
 use rusqlite::types::ValueRef;
 
-use crate::playback::tests::{ALBUM, catalog};
+use ritornel_playback::test_helpers::{ALBUM, Track};
+
+fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (Vec<Id>, Vec<i64>) {
+    ritornel_playback::test_helpers::try_catalog(library, server, tracks).unwrap()
+}
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{
     DeviceLogIngested, DeviceLogInventory, DeviceLogRead, Error, Id, LibraryStore, Observations,

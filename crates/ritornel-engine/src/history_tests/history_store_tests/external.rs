@@ -12,8 +12,8 @@ fn on_device(at: &Library, key: u8, track: usize, start: i64, ms_played: i64) ->
     ListenRecord {
         player: Some(KITCHEN),
         copy_kind: "stream_master".to_owned(),
-        device_kind: Some(HardwareKind::Speaker),
-        via: Some(PlayedVia::Upnp),
+        device_kind: Some(HardwareKind::Speaker.into()),
+        via: Some(PlayedVia::Upnp.into()),
         ..at.listen(key, track, start, ms_played)
     }
 }
@@ -442,8 +442,8 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         appearance: Id::from_bytes([0x71; 16]),
         asset: Id::from_bytes([0x81; 16]),
         copy_kind: "stream_master".to_owned(),
-        device_kind: Some(HardwareKind::Speaker),
-        via: Some(PlayedVia::Upnp),
+        device_kind: Some(HardwareKind::Speaker.into()),
+        via: Some(PlayedVia::Upnp.into()),
         source_item: Id::from_bytes([0x91; 16]),
         source_revision: 1,
         started_at_ms: 1_794_776_715_000,

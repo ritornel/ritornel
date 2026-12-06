@@ -6,7 +6,7 @@ use super::{
     upnp::{self, Upnp},
 };
 use ritornel_contract::{OutputMode, OutputProblemReason};
-use ritornel_engine::playback::{
+use ritornel_playback::{
     End, Event, FileFacts, Format, OpenCancel, OpenGate, Played, Progress, RenderError, Renderer,
     TrackMeta, VolumeAsked,
 };

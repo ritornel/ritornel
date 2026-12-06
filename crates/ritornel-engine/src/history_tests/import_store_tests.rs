@@ -10,7 +10,11 @@ use ritornel_history::test_helpers::{
 };
 use ritornel_source::{Batch, Identifiers, ImportRecord, Love, Span, TrackText};
 
-use crate::playback::tests::{ALBUM, catalog};
+use ritornel_playback::test_helpers::{ALBUM, Track};
+
+fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (Vec<Id>, Vec<i64>) {
+    ritornel_playback::test_helpers::try_catalog(library, server, tracks).unwrap()
+}
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{
     Error, Id, LibraryStore, LoveRow, Observations, ServerStore, WriteRequest, ZonePeriodRow,

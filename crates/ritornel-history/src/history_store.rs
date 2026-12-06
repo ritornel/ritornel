@@ -27,7 +27,10 @@ use sha2::{Digest, Sha256};
 use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_domain::scrobble::same_track;
-use ritornel_store::history_record::{CorrectionRecord, RECORD_VERSION, ScrobbleRecord};
+use ritornel_store::history_record::{
+    CAPTURE_RECORD_VERSION, CaptureHardwareKind, CapturePlayedVia, CorrectionRecord,
+    RECORD_VERSION, ScrobbleRecord,
+};
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
 pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
 use ritornel_store::{HistoryInputs, HistorySnapshotToken};
@@ -1924,9 +1927,26 @@ fn server_row(connection: &Connection, server: Id) -> Result<Option<i64>, Error>
 /// written as `payload`: the same listen sent again, though its fields be
 /// written in another order, as a library imported from an older one holds
 /// them.
-fn same_listen(stored: &str, payload: &str, record: &ListenRecord) -> bool {
+fn same_listen(ver: i64, stored: &str, payload: &str, record: &ListenRecord) -> bool {
+    use CaptureHardwareKind::{Headphones, Other as HwOther};
+    use CapturePlayedVia::{Bluetooth, Carplay, Local, Other as ViaOther, Usb};
     stored == payload
-        || serde_json::from_str::<ListenRecord>(stored).is_ok_and(|stored| stored == *record)
+        || serde_json::from_str::<ListenRecord>(stored).is_ok_and(|mut s| {
+            if ver < CAPTURE_RECORD_VERSION {
+                if s.device_kind == Some(HwOther) && record.device_kind == Some(Headphones) {
+                    s.device_kind = record.device_kind;
+                }
+                if s.via == Some(ViaOther)
+                    && matches!(record.via, Some(Local | Usb | Bluetooth | Carplay))
+                {
+                    s.via = record.via;
+                }
+                if s.output_name.is_none() && s.platform.is_none() {
+                    (s.output_name, s.platform) = (record.output_name.clone(), record.platform);
+                }
+            }
+            s == *record
+        })
 }
 
 /// Stores one listen, in the transaction of `write`, and derives its play.
@@ -1963,16 +1983,16 @@ fn ingest(
             ));
         }
     };
-    let existing: Option<(i64, String)> = connection
+    let existing: Option<(i64, i64, String)> = connection
         .query_row(
-            "SELECT id, record FROM history_observation WHERE endpoint_id = ?1
+            "SELECT id, record_version, record FROM history_observation WHERE endpoint_id = ?1
               AND external_key = ?2",
             (endpoint, record.listen_id.as_bytes()),
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((first, stored)) = existing {
-        if same_listen(&stored, payload, record) {
+    if let Some((first, stored_version, stored)) = existing {
+        if same_listen(stored_version, &stored, payload, record) {
             return Ok(Ingested::Duplicate);
         }
         connection.execute(
@@ -2080,7 +2100,7 @@ fn ingest(
             local.map(|local| local.hour),
             record.started_at_ms,
             record.continues.as_ref().map(Id::as_bytes),
-            RECORD_VERSION,
+            CAPTURE_RECORD_VERSION,
             payload,
             write.rev(),
         ],
@@ -2332,17 +2352,17 @@ impl crate::History<'_> {
         }
     }
 
-    /// The payload this library holds of the listen `record` is of.
-    fn stored_payload(&self, record: &ListenRecord) -> Result<Option<String>, Error> {
+    /// The record version and payload this library holds of the listen `record` is of.
+    fn stored_payload(&self, record: &ListenRecord) -> Result<Option<(i64, String)>, Error> {
         let (player, key) = (record.played_by(), record.listen_id);
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT o.record FROM history_observation o
+                    "SELECT o.record_version, o.record FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      WHERE e.kind = 'player' AND e.player_uuid = ?1 AND o.external_key = ?2",
                     (player.as_bytes(), key.as_bytes()),
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?)
         })
@@ -2354,7 +2374,7 @@ impl crate::History<'_> {
         let payload = serde_json::to_string(record)?;
         Ok(self
             .stored_payload(record)?
-            .is_some_and(|stored| !same_listen(&stored, &payload, record)))
+            .is_some_and(|(ver, stored)| !same_listen(ver, &stored, &payload, record)))
     }
 
     fn ingest_listen_with(
@@ -2379,7 +2399,7 @@ impl crate::History<'_> {
         if read_first
             && self
                 .stored_payload(record)?
-                .is_some_and(|stored| same_listen(&stored, &payload, record))
+                .is_some_and(|(ver, stored)| same_listen(ver, &stored, &payload, record))
         {
             return Ok(Ingested::Duplicate);
         }

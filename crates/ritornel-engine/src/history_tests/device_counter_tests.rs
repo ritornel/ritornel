@@ -99,8 +99,12 @@ fn rig() -> Rig {
     )
     .unwrap();
 
-    let (_appearances, items) =
-        crate::playback::tests::catalog(&library, server.server_id, &crate::playback::tests::ALBUM);
+    let (_appearances, items) = ritornel_playback::test_helpers::try_catalog(
+        &library,
+        server.server_id,
+        &ritornel_playback::test_helpers::ALBUM,
+    )
+    .unwrap();
     let item = items[0];
     let second_item = items[1];
     let info = |item_id: i64| {
@@ -696,8 +700,8 @@ fn counter_deltas_idle_narrowing_partial_reads_and_unmanaged_filtering() {
         .device_plays(at.target, None, 0, 10)
         .unwrap();
     assert_eq!(total, 3);
-    let title1 = crate::playback::tests::ALBUM[0].title;
-    let title2 = crate::playback::tests::ALBUM[1].title;
+    let title1 = ritornel_playback::test_helpers::ALBUM[0].title;
+    let title2 = ritornel_playback::test_helpers::ALBUM[1].title;
     let key1_plays: Vec<_> = plays
         .iter()
         .filter(|p| p.title.as_deref() == Some(title1))
@@ -939,7 +943,7 @@ fn retag_and_replace_behave_consistently_when_read_plays_starts_off() {
         .history()
         .device_plays(at.target, None, 0, 10)
         .unwrap();
-    let title1 = crate::playback::tests::ALBUM[0].title;
+    let title1 = ritornel_playback::test_helpers::ALBUM[0].title;
     let key1_plays: Vec<_> = plays
         .iter()
         .filter(|p| p.title.as_deref() == Some(title1))

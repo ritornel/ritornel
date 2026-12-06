@@ -2861,9 +2861,10 @@ async fn next_second() {
 
 /// What a player's clock writes for now: its wall clock as if it were UTC.
 fn wall_now() -> i64 {
-    use ritornel_engine::{Clock, Timekeeper};
+    use ritornel_engine::Clock;
+    use ritornel_playback::{SystemTimekeeper, Timekeeper};
     let now = SystemClock.now_ms();
-    let zone = ritornel_engine::SystemTimekeeper.zone();
+    let zone = SystemTimekeeper.zone();
     let local = zone
         .as_deref()
         .and_then(|zone| ritornel_engine::local_time(now, zone));

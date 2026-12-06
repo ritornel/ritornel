@@ -8,7 +8,7 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use ritornel_contract::Id;
-use ritornel_engine::playback::TrackMeta;
+use ritornel_playback::TrackMeta;
 use roxmltree::{Document, Node};
 use sha1::{Digest, Sha1};
 use url::Url;

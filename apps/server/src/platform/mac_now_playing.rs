@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use objc2_core_foundation::CFRunLoop;
-use ritornel_engine::playback::{PlayerState, Status};
+use ritornel_playback::{PlayerState, Status};
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
 };

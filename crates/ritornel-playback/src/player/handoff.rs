@@ -2,16 +2,19 @@
 
 use super::*;
 use crate::Fingerprint;
-use crate::playback::KeptMovement;
-use crate::playback::queue::{GAP, QueueWrite};
+use crate::KeptMovement;
+use crate::move_store::{forget_take, taken, taken_at};
+use crate::queue::{GAP, QueueWrite};
+use crate::store::record_command;
 use ritornel_contract::{
     ContextKind as Kind, HandoffEntry, HandoffResult, HandoffSnapshot, LinkHandoffParams,
     PlayContext, PlaybackMoveParams, Repeat as WireRepeat,
 };
+use ritornel_store::step_command;
 
 fn step(movement: PlaybackMoveParams, n: i64, name: &str) -> Result<Command, Error> {
     Ok(Command {
-        id: crate::step_command(movement.command_id.into(), n),
+        id: step_command(movement.command_id.into(), n),
         fingerprint: Fingerprint::of(name, &serde_json::to_vec(&KeptMovement::from(movement))?),
     })
 }
@@ -42,7 +45,7 @@ impl Player {
             LinkHandoffParams::Take { movement } => {
                 let command = step(movement, 1, "link.handoff.take")?;
                 if server.stored_result(command)?.is_some() {
-                    match server.taken(self.setup.player_id, command)? {
+                    match taken(server, self.setup.player_id, command)? {
                         Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot) => {
                             HandoffResult::Taken { snapshot }
                         }
@@ -76,7 +79,8 @@ impl Player {
                         self.load(movement, command, snapshot, server, events)?;
                         HandoffResult::Loaded
                     } else {
-                        server.record_command(
+                        record_command(
+                            server,
                             self.setup.player_id,
                             probe,
                             "link.handoff.probe",
@@ -99,7 +103,7 @@ impl Player {
                     // Once more, so that the take is judged on the last the
                     // output said before its track is let go.
                     self.sync(server, events);
-                    let held = (server.taken_at(self.setup.player_id, take.id)?)
+                    let held = (taken_at(server, self.setup.player_id, take.id)?)
                         .is_some_and(|(entry, revision)| self.still_at(entry, revision));
                     if held {
                         self.recorder.handoff_end = self.taken_at.take();
@@ -110,7 +114,7 @@ impl Player {
                         self.receipt(server, request, Vec::new())?;
                     }
                 }
-                server.forget_take(self.setup.player_id, take)?;
+                forget_take(server, self.setup.player_id, take)?;
                 HandoffResult::Released
             }
         };
@@ -244,11 +248,13 @@ impl Player {
             .into_iter()
             .zip(1_i64..)
             .map(|(e, nth)| {
-                let row = first_row + nth - 1;
+                let row = first_row
+                    .checked_add(nth - 1)
+                    .ok_or(Error::Invalid("queue entry row IDs exhausted"))?;
                 if e.entry_id == s.entry_id {
                     current = Some(row);
                 }
-                Entry {
+                Ok(Entry {
                     row,
                     entry_id: e.entry_id.into(),
                     appearance: e.track_id.into(),
@@ -265,9 +271,9 @@ impl Player {
                     },
                     added_by: None,
                     failed_reason: None,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         self.leave(server, EndReason::Replaced, events);
         let change = Change {
             command: None,

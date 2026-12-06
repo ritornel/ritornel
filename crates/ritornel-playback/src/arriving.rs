@@ -14,12 +14,12 @@ use std::fs::File;
 use std::io::{Error, ErrorKind};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::playback::renderer::FileFacts;
+use crate::renderer::FileFacts;
 
 /// What is fetched at a place nothing before has come to, as a decoder's
 /// search for a position reads: one request of this many bytes.
@@ -127,8 +127,10 @@ impl Arriving {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> std::io::Result<MutexGuard<'_, State>> {
+        self.state
+            .lock()
+            .map_err(|_| Error::other("arriving state poisoned"))
     }
 
     /// Its length in bytes.
@@ -138,37 +140,43 @@ impl Arriving {
 
     /// Whether nothing of it has come.
     pub fn is_empty(&self) -> bool {
-        self.lock().here.is_empty()
+        self.lock().is_ok_and(|state| state.here.is_empty())
+    }
+
+    fn update(&self, f: impl FnOnce(&mut State)) {
+        if let Ok(mut state) = self.lock() {
+            f(&mut state);
+        }
     }
 
     /// `range` has been written to the file.
     pub fn arrived(&self, range: Range<u64>) {
-        let mut state = self.lock();
-        state.add(range.start..range.end.min(self.len));
-        state.cut_off = None;
-        drop(state);
+        self.update(|s| {
+            s.add(range.start..range.end.min(self.len));
+            s.cut_off = None;
+        });
         self.came.notify_all();
     }
 
     /// No more is coming for now, for this reason. What waits goes on waiting.
     pub fn cut_off(&self, why: String) {
-        self.lock().cut_off = Some(why);
+        self.update(|s| s.cut_off = Some(why));
         self.came.notify_all();
     }
 
     /// More is coming again.
     pub fn resumed(&self) {
-        self.lock().cut_off = None;
+        self.update(|s| s.cut_off = None);
     }
 
     /// All of it has come, and the file is as `facts` says from now on.
     pub fn finished(&self, facts: FileFacts) {
-        self.lock().whole = Some(facts);
+        self.update(|s| s.whole = Some(facts));
     }
 
     /// The file's facts, once it is whole.
     pub fn facts(&self) -> Option<FileFacts> {
-        self.lock().whole
+        self.lock().ok().and_then(|state| state.whole)
     }
 
     /// The file, which is read where it is and not where its path leads.
@@ -176,12 +184,14 @@ impl Arriving {
         &self.file
     }
 
-    /// The bytes to fetch next, or none once all have come: what a reader
-    /// waits for, then what follows what was read last, then what was passed
-    /// over. A reader that waits far from anything that has come is a search,
-    /// and gets one [`BLOCK`]; the end is fetched [`TAIL`] at a time.
-    pub fn next(&self) -> Option<Range<u64>> {
-        let state = self.lock();
+    /// The bytes to fetch next, or `Ok(None)` once all have come: what a
+    /// reader waits for, then what follows what was read last, then what was
+    /// passed over. A reader that waits far from anything that has come is a
+    /// search, and gets one [`BLOCK`]; the end is fetched [`TAIL`] at a time.
+    /// Returns an error if the internal mutex is poisoned so a failure never
+    /// masquerades as completion.
+    pub fn next(&self) -> std::io::Result<Option<Range<u64>>> {
+        let state = self.lock()?;
         let gap = |from: u64| {
             let start = state.missing_from(from);
             let end = state.here_after(start).unwrap_or(self.len);
@@ -192,21 +202,25 @@ impl Arriving {
             let follows =
                 wanted.start == 0 || state.missing_from(wanted.start - 1) > wanted.start - 1;
             if follows {
-                return Some(wanted);
+                return Ok(Some(wanted));
             }
             let tail = self.len.saturating_sub(self.tail);
             if wanted.start >= tail {
-                return gap(tail);
+                return Ok(gap(tail));
             }
-            return Some(wanted.start..wanted.end.min(wanted.start + self.block));
+            return Ok(Some(
+                wanted.start..wanted.end.min(wanted.start + self.block),
+            ));
         }
-        gap(state.read_to).or_else(|| gap(0))
+        Ok(gap(state.read_to).or_else(|| gap(0)))
     }
 
     /// Whether a fetch that has reached `at` on its way to `end` is to be left
     /// for what a reader waits for elsewhere.
     pub fn is_wanted_elsewhere(&self, at: u64, end: u64) -> bool {
-        let state = self.lock();
+        let Ok(state) = self.lock() else {
+            return false;
+        };
         state.waiting.values().any(|wanted| {
             let missing = state.missing_from(*wanted);
             missing < self.len && !(at..end.min(at.saturating_add(NEAR))).contains(&missing)
@@ -225,7 +239,7 @@ impl Arriving {
         at: u64,
         wait: &Wait,
     ) -> std::io::Result<usize> {
-        let mut state = self.lock();
+        let mut state = self.lock()?;
         let mut reader = None;
         // What has come, which is not taken up until enough has, once a
         // decoder has run out.
@@ -244,7 +258,7 @@ impl Arriving {
             let cut_off = state.cut_off.clone();
             drop(state);
             let gives_up = wait.gives_up(cut_off.as_deref());
-            state = self.lock();
+            state = self.lock()?;
             if let Some(end) = here(&state) {
                 break end;
             }
@@ -269,7 +283,7 @@ impl Arriving {
             (state, _) = self
                 .came
                 .wait_timeout(state, LOOK)
-                .unwrap_or_else(PoisonError::into_inner);
+                .map_err(|_| Error::other("arriving state poisoned"))?;
         };
         if let Some(reader) = reader {
             state.waiting.remove(&reader);
@@ -324,15 +338,14 @@ impl Starving {
     }
 
     fn set_cut_off(&self, why: Option<&str>) {
-        *self.cut_off.lock().unwrap_or_else(PoisonError::into_inner) = why.map(str::to_owned);
+        if let Ok(mut cut_off) = self.cut_off.lock() {
+            *cut_off = why.map(str::to_owned);
+        }
     }
 
     /// Why no more is coming, while it waits and none is.
     pub(crate) fn cut_off(&self) -> Option<String> {
-        self.cut_off
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.cut_off.lock().ok().and_then(|cut_off| cut_off.clone())
     }
 }
 
@@ -428,7 +441,7 @@ impl Arriving {
     /// Whether any was left to bring.
     pub(crate) fn bring(&self, whole: &[u8], piece: usize) -> bool {
         use std::io::{Seek, SeekFrom, Write};
-        let Some(range) = self.next() else {
+        let Some(range) = self.next().ok().flatten() else {
             return false;
         };
         let start = usize::try_from(range.start).unwrap();
@@ -442,16 +455,17 @@ impl Arriving {
 
     /// How much of it has come.
     pub(crate) fn come(&self) -> u64 {
-        self.lock()
-            .here
-            .iter()
-            .map(|(start, end)| end - start)
-            .sum()
+        let Ok(state) = self.state.lock() else {
+            return 0;
+        };
+        state.here.iter().map(|(start, end)| end - start).sum()
     }
 
     /// Whether a waiting reader still lacks `bytes` contiguous bytes at its offset.
     pub(crate) fn waits_for_bytes(&self, bytes: u64) -> bool {
-        let state = self.lock();
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
         state.waiting.values().any(|at| {
             let wanted = at.saturating_add(bytes).min(self.len);
             state.missing_from(*at) < wanted
@@ -464,17 +478,17 @@ mod tests {
     use super::*;
     use crate::testing::StopOnDrop;
 
-    fn arriving(len: u64) -> (Arriving, crate::testing::Scratch) {
-        let scratch = crate::testing::Scratch::new();
+    fn arriving(len: u64) -> (Arriving, tempfile::TempDir) {
+        let scratch = crate::testing::scratch();
         let made = Arriving::made(&scratch.path().join("master.part"), len, 1, BLOCK);
         (Arriving { tail: TAIL, ..made }, scratch)
     }
 
     /// As a reader at `at` waits: what is fetched then.
     fn asked_at(arriving: &Arriving, at: u64) -> Option<Range<u64>> {
-        arriving.lock().waiting.insert(7, at);
-        let next = arriving.next();
-        arriving.lock().waiting.clear();
+        arriving.state.lock().unwrap().waiting.insert(7, at);
+        let next = arriving.next().unwrap();
+        arriving.state.lock().unwrap().waiting.clear();
         next
     }
 
@@ -498,7 +512,7 @@ mod tests {
         let len = 4 << 20;
         let (arriving, _scratch) = arriving(len);
         // Nothing read yet, all of it in order.
-        assert_eq!(arriving.next(), Some(0..len));
+        assert_eq!(arriving.next().unwrap(), Some(0..len));
         // The end at once, and the start up to it.
         assert_eq!(asked_at(&arriving, len - 128), Some(len - TAIL..len));
         arriving.arrived(len - TAIL..len);
@@ -514,18 +528,18 @@ mod tests {
             Some(far + BLOCK..len - TAIL)
         );
         // One that waits for what is nearly here goes on.
-        arriving.lock().waiting.insert(7, 1000);
+        arriving.state.lock().unwrap().waiting.insert(7, 1000);
         assert!(!arriving.is_wanted_elsewhere(900, len));
         assert!(arriving.is_wanted_elsewhere(2000, len));
         assert!(arriving.is_wanted_elsewhere(0, 1000));
-        arriving.lock().waiting.clear();
+        arriving.state.lock().unwrap().waiting.clear();
         // With none waiting, what follows what was read last, then the rest.
-        arriving.lock().read_to = far + 10;
-        assert_eq!(arriving.next(), Some(far + BLOCK..len - TAIL));
+        arriving.state.lock().unwrap().read_to = far + 10;
+        assert_eq!(arriving.next().unwrap(), Some(far + BLOCK..len - TAIL));
         arriving.arrived(far + BLOCK..len);
-        assert_eq!(arriving.next(), Some(1000..far));
+        assert_eq!(arriving.next().unwrap(), Some(1000..far));
         arriving.arrived(1000..far);
-        assert_eq!(arriving.next(), None);
+        assert_eq!(arriving.next().unwrap(), None);
     }
 
     #[test]
@@ -549,7 +563,7 @@ mod tests {
             wanted.gave_up(),
             Some(&GaveUp::CutOff("the hub has gone".to_owned()))
         );
-        assert_eq!(arriving.lock().waiting.len(), 0);
+        assert_eq!(arriving.state.lock().unwrap().waiting.len(), 0);
 
         // A decode thread waits though nothing is coming, and says so.
         let (starving, stop) = (Arc::new(Starving::default()), Arc::default());
@@ -622,5 +636,15 @@ mod tests {
             arriving.arrived(90..100);
             assert_eq!(read.join().unwrap().unwrap(), 10);
         });
+    }
+
+    #[test]
+    fn next_returns_error_when_mutex_is_poisoned() {
+        let (arriving, _scratch) = arriving(100);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = arriving.state.lock().unwrap();
+            panic!("poison arriving mutex");
+        }));
+        assert!(arriving.next().is_err());
     }
 }

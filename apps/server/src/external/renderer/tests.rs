@@ -1299,7 +1299,7 @@ async fn a_device_with_no_mute_to_report_says_its_volume() {
 #[tokio::test]
 async fn verify_respects_open_cancel() {
     let mut r = Rig::new(false).await;
-    let cancel = Arc::new(ritornel_engine::playback::OpenCancel::default());
+    let cancel = Arc::new(ritornel_playback::OpenCancel::default());
     r.output.set_open_cancel(Arc::clone(&cancel));
     let _guard = cancel.begin_cancel();
     let err = r
@@ -1312,12 +1312,12 @@ async fn verify_respects_open_cancel() {
 #[tokio::test]
 async fn verify_in_flight_waits_for_slot_and_honors_cancel() {
     let mut r = Rig::new(false).await;
-    let cancel = Arc::new(ritornel_engine::playback::OpenCancel::default());
+    let cancel = Arc::new(ritornel_playback::OpenCancel::default());
     r.output.set_open_cancel(Arc::clone(&cancel));
     // Simulate a wedged prior verification holding the single in-flight slot.
-    let holder_cancel = Arc::new(ritornel_engine::playback::OpenCancel::default());
+    let holder_cancel = Arc::new(ritornel_playback::OpenCancel::default());
     let holder_scope = holder_cancel.enter().unwrap();
-    let _held = ritornel_engine::playback::OpenGate::acquire(
+    let _held = ritornel_playback::OpenGate::acquire(
         &r.output.verify_gate,
         &holder_cancel,
         &holder_scope,

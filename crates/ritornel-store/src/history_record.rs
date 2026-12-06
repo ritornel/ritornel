@@ -10,8 +10,121 @@ use ritornel_contract::{HardwareKind, Id, Platform, PlayedVia};
 
 use crate::{Error, cold};
 
-/// The `record_version` of every record this program writes.
+macro_rules! capture_words {
+    ($(#[$meta:meta])* $name:ident => $wire:ty {
+        $($(#[$variant_meta:meta])* $variant:ident => $word:literal,)*
+        @extra
+        $($(#[$extra_meta:meta])* $extra:ident => $extra_word:literal,)*
+    }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant,)*
+            $($(#[$extra_meta])* $extra,)*
+        }
+
+        impl $name {
+            /// Every schema-valid word, in order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)* $(Self::$extra,)*];
+
+            /// The word, as stored in `observation_outbox` and emitted on the internal JSON record.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $word,)*
+                    $(Self::$extra => $extra_word,)*
+                }
+            }
+
+            /// Strictly parses a stored word, returning `None` if unrecognized.
+            #[must_use]
+            pub fn parse(word: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|known| known.as_str() == word)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                String::deserialize(deserializer)
+                    .map(|word| Self::parse(&word).unwrap_or(Self::Other))
+            }
+        }
+
+        impl From<$wire> for $name {
+            fn from(value: $wire) -> Self {
+                match value {
+                    $(<$wire>::$variant => Self::$variant,)*
+                }
+            }
+        }
+    };
+}
+
+capture_words! {
+    /// Hardware kind recorded on a staged listen and its durable history observation.
+    CaptureHardwareKind => HardwareKind {
+        /// A computer.
+        Computer => "computer",
+        /// A phone.
+        Phone => "phone",
+        /// A tablet.
+        Tablet => "tablet",
+        /// A watch.
+        Watch => "watch",
+        /// A speaker, a smart display or an AV receiver.
+        Speaker => "speaker",
+        /// A television.
+        Tv => "tv",
+        /// A car.
+        Car => "car",
+        /// A games console.
+        Console => "console",
+        /// Speakers played together as one.
+        Group => "group",
+        /// Another kind.
+        Other => "other",
+        @extra
+        /// Headphones or earphones.
+        Headphones => "headphones",
+    }
+}
+
+capture_words! {
+    /// Play route recorded on a staged listen and its durable history observation.
+    CapturePlayedVia => PlayedVia {
+        /// An app of its own.
+        App => "app",
+        /// A web player.
+        Web => "web",
+        /// Google Cast.
+        Cast => "cast",
+        /// A Spotify Connect receiver.
+        Connect => "connect",
+        /// AirPlay.
+        Airplay => "airplay",
+        /// UPnP AV.
+        Upnp => "upnp",
+        /// Another way.
+        Other => "other",
+        @extra
+        /// Local system audio output.
+        Local => "local",
+        /// USB audio output.
+        Usb => "usb",
+        /// Bluetooth audio output.
+        Bluetooth => "bluetooth",
+        /// Apple CarPlay.
+        Carplay => "carplay",
+    }
+}
+
+/// The `record_version` of non-listen observation records and migrated history rows.
 pub const RECORD_VERSION: i64 = 1;
+
+/// The `record_version` of live `'listen'` observations written with capture-only
+/// `deviceKind` and `via` distinctions.
+pub const CAPTURE_RECORD_VERSION: i64 = 2;
 
 /// What a correction's record says: why an exclusion was made, if it says.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -51,7 +164,7 @@ pub struct ScrobbleRecord {
 pub const LISTEN_RECORD_VERSION: u32 = 1;
 
 /// One finished listen, as the playing server sends it to the hub: every
-/// field `listen_staging` holds, with public IDs. It is stored verbatim as
+/// field `observation_outbox` holds, with public IDs. It is stored verbatim as
 /// the observation's payload. See "Recording a listen" in
 /// docs/internals/playback.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,10 +194,10 @@ pub struct ListenRecord {
     pub copy_kind: String,
     /// The hardware the sound came out of, where the player says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_kind: Option<HardwareKind>,
+    pub device_kind: Option<CaptureHardwareKind>,
     /// How that hardware played it, where the player says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<PlayedVia>,
+    pub via: Option<CapturePlayedVia>,
     /// The source item of the master behind the copy.
     pub source_item: Id,
     /// Which of its revisions was heard.
@@ -255,5 +368,13 @@ mod tests {
         let packed = zstd::bulk::compress(&huge, 3).unwrap();
         assert!(unpack_raw(&packed).is_err());
         assert!(unpack_raw(&[]).is_err());
+    }
+
+    #[test]
+    fn capture_words_deserialize_unknown_to_other() {
+        let hw: CaptureHardwareKind = serde_json::from_str(r#""vinyl_deck""#).unwrap();
+        let via: CapturePlayedVia = serde_json::from_str(r#""carrier_pigeon""#).unwrap();
+        assert_eq!(hw, CaptureHardwareKind::Other);
+        assert_eq!(via, CapturePlayedVia::Other);
     }
 }

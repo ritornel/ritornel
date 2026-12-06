@@ -5,15 +5,16 @@
 //! the ffmpeg that `mise.toml` pins (`fixtures/audio/generate.sh`), so no
 //! test needs ffmpeg.
 
-use crate::playback::Catalog;
+use crate::Catalog;
+use crate::store::staged_listen;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::decode::{self, OutputSpec, Source};
 use super::{AudioRenderer, Output};
-use crate::playback::arriving::Arriving;
-use crate::playback::renderer::{
+use crate::arriving::Arriving;
+use crate::renderer::{
     End, Event, FileFacts, Progress, RenderError, Renderer, ReplayGain, TrackMeta,
 };
 use crate::testing::StopOnDrop;
@@ -203,7 +204,7 @@ fn facts(path: &Path) -> FileFacts {
     let metadata = std::fs::metadata(path).unwrap();
     FileFacts {
         size_bytes: metadata.len(),
-        mtime_ms: crate::walk::mtime_ms(&metadata),
+        mtime_ms: FileFacts::of(&metadata).mtime_ms,
     }
 }
 
@@ -221,6 +222,7 @@ fn until(renderer: &mut AudioRenderer, said: &mut Vec<Event>, done: impl Fn(&[Ev
             Instant::now() < deadline,
             "the output did not get there: {said:?}"
         );
+        #[expect(clippy::disallowed_methods, reason = "test pacing")]
         // sleep: between looks; the deadline bounds them.
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -245,10 +247,11 @@ fn until_handoff(renderer: &AudioRenderer, what: &str, done: impl Fn(&super::Slo
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let decoding = renderer.decoding.as_ref().expect("a track is loaded");
-        if done(&decoding.decoder.handoff.lock()) {
+        if done(&decoding.decoder.handoff.0.lock().unwrap()) {
             return;
         }
         assert!(Instant::now() < deadline, "the decoder never {what}");
+        #[expect(clippy::disallowed_methods, reason = "test pacing")]
         // sleep: between looks; the deadline bounds them.
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -272,6 +275,7 @@ fn heard(renderer: &AudioRenderer) -> u64 {
             return progress.played.count();
         }
         assert!(Instant::now() < deadline, "nothing was heard");
+        #[expect(clippy::disallowed_methods, reason = "test pacing")]
         // sleep: between looks; the deadline bounds them.
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -347,7 +351,7 @@ fn a_seek_ends_the_span_with_its_count_and_the_next_plays_the_rest() {
         renderer.progress(),
         Progress {
             span: 3,
-            played: crate::playback::Played::frames(0, renderer.rate()),
+            played: crate::Played::frames(0, renderer.rate()),
             waiting: false,
             starved: false,
             lost: None
@@ -374,7 +378,7 @@ fn a_seek_to_the_end_of_a_track_or_past_it_reads_nothing_and_ends_it_as_its_audi
     }
     // Cut short, the file says it is longer than it is: a seek past the
     // cut is not to the end it says, and fails as any unreadable file does.
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let cut = scratch.path().join("cut.flac");
     let whole = std::fs::read(fixture("a.flac")).unwrap();
     std::fs::write(&cut, &whole[..whole.len() - 800]).unwrap();
@@ -393,7 +397,7 @@ fn a_seek_to_the_end_of_a_track_or_past_it_reads_nothing_and_ends_it_as_its_audi
 
 #[test]
 fn a_seek_that_cannot_open_the_file_leaves_the_span_in_hand_playing_and_counted() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let path = scratch.path().join("a.mp3");
     std::fs::copy(fixture("a.mp3"), &path).unwrap();
     let mut renderer = AudioRenderer::open(Output::Null { speed: 5 }).unwrap();
@@ -420,7 +424,7 @@ fn a_seek_that_cannot_open_the_file_leaves_the_span_in_hand_playing_and_counted(
 
 #[test]
 fn a_file_is_played_only_while_it_is_the_one_the_library_read_and_a_seek_reads_that_file() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let path = scratch.path().join("01.mp3");
     std::fs::copy(fixture("a.mp3"), &path).unwrap();
     let scanned = facts(&path);
@@ -540,31 +544,6 @@ fn with_gain_and_resampling_left_out_the_output_is_handed_the_decoded_samples_un
     assert_eq!(samples, s16("a.flac.s16le"));
 }
 
-#[cfg(feature = "transcode")]
-#[test]
-fn standalone_pcm_matches_the_player_with_each_dsp_stage() {
-    use crate::transcode::{Dsp, Pcm};
-    for gain in [ReplayGain::Off, ReplayGain::Track, ReplayGain::Album] {
-        for rate in [16_000, 12_000] {
-            let spec = OutputSpec { rate, channels: 1 };
-            let (played, _) = played(spec, gain, &["rg.flac"]);
-            let mut samples = Vec::new();
-            let dsp = Dsp {
-                replay_gain: gain,
-                max_rate_hz: Some(rate),
-                max_bits: None,
-            };
-            let pcm = Pcm::open(&fixture("rg.flac"), None).unwrap();
-            pcm.stream(dsp, &AtomicBool::new(false), &mut |block| {
-                samples.extend_from_slice(block);
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(samples, played);
-        }
-    }
-}
-
 #[test]
 fn a_gapless_pair_of_flacs_joins_to_the_frame_into_the_whole_tone() {
     let (samples, counts) = played(AS_IS, ReplayGain::Off, &["g1.flac", "g2.flac"]);
@@ -641,7 +620,7 @@ fn an_opus_seek_plays_the_audible_suffix() {
 fn seeking_into_the_final_page_of_a_longer_opus_file_keeps_both_stereo_channels_in_time() {
     // libopus lowdelay encode: 32 s of silence, then 1.437 s of 440 Hz
     // on the left and 660 Hz on the right. The final page has padding.
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/playback/audio/seek.opus");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/audio/seek.opus");
     let source = Source::open(&path, 0).unwrap();
     assert_eq!(source.info.duration_ms, Some(33_437));
     assert_eq!(source.spec(), (48_000, 2));
@@ -724,7 +703,7 @@ fn a_gapless_pair_resampled_goes_through_one_resampler_and_stays_as_loud_across_
 fn a_joined_track_that_cannot_be_read_lets_the_one_before_end_whole_and_then_fails() {
     // Resampled, the join's marker lies past what the shared resampler has
     // handed on: the track before must still be heard to it.
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let broken = scratch.path().join("unreadable-g2.flac");
     std::fs::copy(fixture("g2.flac"), &broken).unwrap();
     let (mut renderer, tap) = AudioRenderer::tapped(STEREO_48K, 50).unwrap();
@@ -820,7 +799,7 @@ fn wav(path: &Path, rate: u32, format: u16, data: impl Iterator<Item = u8>) {
 
 #[test]
 fn a_track_shorter_than_the_rings_low_water_still_joins_when_the_next_is_queued_before_play() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let short = scratch.path().join("short.wav");
     short_wav(&short, 1280);
     let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 50).unwrap();
@@ -875,7 +854,7 @@ fn every_format_the_player_reads_plays_through_the_pipeline_to_its_length() {
 
 #[test]
 fn a_file_that_says_it_is_at_a_rate_no_audio_is_recorded_at_is_refused() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let silence = |frames: usize| std::iter::repeat_n(0_u8, frames * 2);
     // Each would take the resampler an age, or more memory than there is.
     for rate in [1, 7, 900, 1_000_000, 100_000_007] {
@@ -897,7 +876,7 @@ fn a_file_that_says_it_is_at_a_rate_no_audio_is_recorded_at_is_refused() {
 
 #[test]
 fn a_sample_that_is_not_a_number_is_silence_and_one_far_past_full_scale_cannot_stop_the_track() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let path = scratch.path().join("float.wav");
     let mut samples: Vec<f32> = (0..8000)
         .map(|at| (at as f32 * 0.17).sin() * 0.25)
@@ -978,7 +957,7 @@ fn with_ape_tag(name: &str, to: &Path, items: &[(&str, &str)]) {
 
 #[test]
 fn replay_gain_in_an_ape_tag_after_the_audio_is_applied_and_the_tag_is_not_played() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let untouched = peak(&s16("a.flac.s16le"));
     for name in ["a.mp3", "a.flac"] {
         let path = scratch.path().join(name);
@@ -1006,7 +985,7 @@ fn replay_gain_in_an_ape_tag_after_the_audio_is_applied_and_the_tag_is_not_playe
 
 #[test]
 fn a_gain_tagged_before_the_audio_is_the_one_applied_whatever_a_tag_after_it_says() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     for name in ["rg.flac", "rg.mp3"] {
         let path = scratch.path().join(name);
         with_ape_tag(name, &path, &[("REPLAYGAIN_TRACK_GAIN", "-30 dB")]);
@@ -1281,7 +1260,7 @@ fn a_seek_plays_the_track_it_names_even_once_the_output_has_run_on_into_the_next
 
 #[test]
 fn a_ten_ms_track_resampled_takes_a_next_track_before_it_plays() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let short = scratch.path().join("short.wav");
     short_wav(&short, 160);
     let (mut renderer, _) = AudioRenderer::tapped(STEREO_48K, 1).unwrap();
@@ -1305,7 +1284,7 @@ fn a_ten_ms_track_resampled_takes_a_next_track_before_it_plays() {
 
 #[test]
 fn a_decoder_waiting_for_a_next_track_lets_go_at_once_when_asked() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let short = scratch.path().join("short.wav");
     short_wav(&short, 1280);
     let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 1).unwrap();
@@ -1342,7 +1321,7 @@ fn a_decoder_waiting_for_a_next_track_lets_go_at_once_when_asked() {
 
 #[test]
 fn a_short_last_track_paused_then_played_ends_with_nothing_after_it() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let short = scratch.path().join("short.wav");
     short_wav(&short, 1280);
     let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 1).unwrap();
@@ -1362,7 +1341,7 @@ fn a_short_last_track_paused_then_played_ends_with_nothing_after_it() {
 
 #[test]
 fn two_ten_ms_tracks_resampled_join_and_end_whole() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let (a, b) = (scratch.path().join("a.wav"), scratch.path().join("b.wav"));
     short_wav(&a, 160);
     short_wav(&b, 160);
@@ -1383,7 +1362,7 @@ fn two_ten_ms_tracks_resampled_join_and_end_whole() {
 
 #[test]
 fn half_a_second_then_ten_ms_resampled_reach_the_join_and_both_end_whole() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let b = scratch.path().join("b.wav");
     short_wav(&b, 160);
     let (mut renderer, _) = AudioRenderer::tapped(STEREO_48K, 1).unwrap();
@@ -1412,7 +1391,7 @@ fn half_a_second_then_ten_ms_resampled_reach_the_join_and_both_end_whole() {
 #[test]
 fn a_next_offered_once_the_decoder_has_read_past_a_short_joined_track_is_refused_and_it_ends_whole()
 {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let b = scratch.path().join("b.wav");
     short_wav(&b, 160);
     let (mut renderer, tap) = AudioRenderer::tapped(AS_IS, 1).unwrap();
@@ -1453,7 +1432,7 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
     use crate::testing::Draws;
     // From one frame to 600 ms, at 16 kHz.
     let lengths = [1_u32, 16, 160, 800, 1600, 4000, 9600];
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let paths: Vec<PathBuf> = lengths
         .iter()
         .map(|frames| {
@@ -1585,6 +1564,7 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
                     since.elapsed() < Duration::from_secs(10),
                     "seed {seed}: span {current} of {queue:?}, left alone, has no end: {said:?}"
                 );
+                #[expect(clippy::disallowed_methods, reason = "test pacing")]
                 // sleep: between looks; the liveness bound above ends them.
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
@@ -1620,9 +1600,12 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
                         queued = None;
                     }
                 }
-                // sleep: a moment drawn from the seed, so that what the
-                // test does lands at varied points of what plays.
-                _ => std::thread::sleep(Duration::from_millis(draws.below(5))),
+                _ => {
+                    #[expect(clippy::disallowed_methods, reason = "test pacing")]
+                    // sleep: a moment drawn from the seed, so that what the
+                    // test does lands at varied points of what plays.
+                    std::thread::sleep(Duration::from_millis(draws.below(5)));
+                }
             }
         }
         // Every span ended once.
@@ -1643,19 +1626,19 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
 /// The player over a renderer, with an album of tone WAVs of a few seconds
 /// in a library that has read them as they are.
 struct Pipeline {
-    _scratch: crate::testing::Scratch,
+    _scratch: tempfile::TempDir,
     root: PathBuf,
-    album: Vec<crate::playback::tests::Track>,
+    album: Vec<crate::tests::Track>,
     server: crate::ServerStore,
     library: crate::LibraryStore,
-    player: crate::playback::Player,
+    player: crate::Player,
     appearances: Vec<crate::Id>,
     commands: u8,
 }
 
 impl Pipeline {
     fn new(lengths_ms: &[i64], renderer: Box<dyn Renderer>) -> Self {
-        Self::closing_after(lengths_ms, renderer, crate::playback::CLOSE_OUTPUT_AFTER_MS)
+        Self::closing_after(lengths_ms, renderer, crate::CLOSE_OUTPUT_AFTER_MS)
     }
 
     /// As [`new`](Self::new), with the player closing the output once it
@@ -1667,11 +1650,10 @@ impl Pipeline {
     ) -> Self {
         use std::sync::Arc;
 
-        use crate::playback::player::{Player, PlayerSetup};
-        use crate::playback::tests::{Track, catalog};
-        use crate::{
-            LibraryStore, OsEntropy, ServerStore, SystemClock, SystemTimekeeper, WriteRequest,
-        };
+        use crate::SystemTimekeeper;
+        use crate::player::{Player, PlayerSetup};
+        use crate::tests::{Track, catalog};
+        use ritornel_store::{LibraryStore, OsEntropy, ServerStore, SystemClock, WriteRequest};
         const FILES: [&str; 3] = ["Album/01.wav", "Album/02.wav", "Album/03.wav"];
         let album: Vec<Track> = lengths_ms
             .iter()
@@ -1682,7 +1664,7 @@ impl Pipeline {
                 file,
             })
             .collect();
-        let scratch = crate::testing::Scratch::new();
+        let scratch = crate::testing::scratch();
         let root = scratch.path().join("music");
         std::fs::create_dir_all(root.join("Album")).unwrap();
         for track in &album {
@@ -1733,11 +1715,12 @@ impl Pipeline {
             server_id: identity.server_id,
             player_id: identity.server_id,
             device: None,
+            platform: Some(crate::current_platform()),
             run: identity.server_id,
             clock,
             timekeeper: Arc::new(SystemTimekeeper),
             entropy,
-            checkpoint_every_ms: crate::playback::CHECKPOINT_EVERY_MS,
+            checkpoint_every_ms: crate::CHECKPOINT_EVERY_MS,
             close_output_after_ms,
             fail_at_position_ms: None,
             fail_saves_after_ms: None,
@@ -1755,12 +1738,12 @@ impl Pipeline {
         }
     }
 
-    fn request(&mut self, method: &'static str) -> crate::playback::Request {
+    fn request(&mut self, method: &'static str) -> crate::Request {
         self.commands += 1;
-        crate::playback::Request {
-            command: crate::Command {
+        crate::Request {
+            command: ritornel_store::Command {
                 id: crate::Id::from_bytes([self.commands; 16]),
-                fingerprint: crate::Fingerprint::of(method, &[self.commands]),
+                fingerprint: ritornel_store::Fingerprint::of(method, &[self.commands]),
             },
             method,
             answer: Box::new(|_| String::new()),
@@ -1769,10 +1752,10 @@ impl Pipeline {
 
     fn play(&mut self) {
         let request = self.request("playback.play");
-        let what = crate::playback::PlayTracks {
+        let what = crate::PlayTracks {
             tracks: self.appearances.clone(),
             start: Some(0),
-            context: (crate::playback::ContextKind::Album, None),
+            context: (crate::ContextKind::Album, None),
             actor: None,
             shuffle: None,
             known: false,
@@ -1784,15 +1767,16 @@ impl Pipeline {
     }
 
     /// Ticks every few milliseconds until `done` says so.
-    fn until(&mut self, done: impl Fn(&crate::playback::PlayerState) -> bool) {
+    fn until(&mut self, done: impl Fn(&crate::PlayerState) -> bool) {
         self.ticking(5, done);
     }
 
     /// Ticks every `ms` until `done` says so.
-    fn ticking(&mut self, ms: u64, done: impl Fn(&crate::playback::PlayerState) -> bool) {
+    fn ticking(&mut self, ms: u64, done: impl Fn(&crate::PlayerState) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !done(&self.player.state()) {
             assert!(Instant::now() < deadline, "{:?}", self.player.state());
+            #[expect(clippy::disallowed_methods, reason = "test pacing")]
             // sleep: the tick's own pace; the deadline bounds the ticks.
             std::thread::sleep(Duration::from_millis(ms));
             self.player.tick(&self.server, Some(&self.library)).unwrap();
@@ -1800,7 +1784,7 @@ impl Pipeline {
     }
 
     /// Every listen staged, oldest first.
-    fn staged(&self) -> Vec<crate::playback::store::Staged> {
+    fn staged(&self) -> Vec<crate::store::Staged> {
         let ids = self
             .server
             .read(|connection| {
@@ -1813,7 +1797,7 @@ impl Pipeline {
         ids.into_iter()
             .map(|id| {
                 let id = crate::Id::from_bytes(id);
-                self.server.staged_listen(id).unwrap().unwrap()
+                staged_listen(&self.server, id).unwrap().unwrap()
             })
             .collect()
     }
@@ -1822,7 +1806,7 @@ impl Pipeline {
 #[test]
 fn an_album_played_through_the_real_pipeline_is_its_samples_and_each_listen_begins_as_the_last_ended()
  {
-    use crate::playback::Status;
+    use crate::Status;
     // Three tracks of a few seconds, played in real time, so that each is
     // joined in time, as in use.
     let (renderer, tap) = AudioRenderer::tapped(AS_IS, 1).unwrap();
@@ -1870,7 +1854,7 @@ fn an_album_played_through_the_real_pipeline_is_its_samples_and_each_listen_begi
 
 #[test]
 fn a_song_taken_out_of_up_next_in_the_last_half_second_is_never_heard_through_the_real_pipeline() {
-    use crate::playback::{Order, Status};
+    use crate::{Order, Status};
     // At real time, ticking as the server does. The output holds 300 ms
     // before the first ends, so that however slowly the machine runs, the
     // second is taken out there; and only once the ring is full, so its
@@ -1926,7 +1910,7 @@ fn an_output_that_goes_away_mid_track_saves_where_it_was_heard_and_play_goes_on_
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    use crate::playback::Status;
+    use crate::Status;
     // The output the player opens on demand, already open, so that the
     // test can take its device away. It is held half a second in, so that
     // the device goes there however long the test takes to take it.
@@ -1948,9 +1932,7 @@ fn an_output_that_goes_away_mid_track_saves_where_it_was_heard_and_play_goes_on_
     // where the track was heard to.
     device.lost.store(true, Ordering::SeqCst);
     rig.until(|state| state.status == Status::Paused);
-    let saved = rig
-        .server
-        .playback_session(rig.player.player_id())
+    let saved = crate::store::playback_session(&rig.server, rig.player.player_id())
         .unwrap()
         .position_ms;
     let [lost] = rig.staged().try_into().unwrap();
@@ -1998,8 +1980,8 @@ fn on_demand_held(
 
 /// Now, as the pipeline's listens are stamped: Unix milliseconds.
 fn wall_ms() -> i64 {
-    use crate::Clock;
-    crate::SystemClock.now_ms()
+    use ritornel_store::{Clock, SystemClock};
+    SystemClock.now_ms()
 }
 
 /// Now, on the clock the pipeline's listens are also stamped on.
@@ -2010,7 +1992,7 @@ fn mono_ms() -> i64 {
 
 #[test]
 fn an_output_that_stops_taking_sound_while_playing_is_lost_where_it_stopped_and_stays_silent() {
-    use crate::playback::Status;
+    use crate::Status;
     // At real time, the output stops asking for frames 800 ms in, with no
     // error, as a stream does behind a sound server whose device went
     // away. A stall takes three seconds, so that a busy machine's pause
@@ -2042,8 +2024,7 @@ fn an_output_that_stops_taking_sound_while_playing_is_lost_where_it_stopped_and_
         (heard, heard)
     );
     assert_eq!(
-        rig.server
-            .playback_session(rig.player.player_id())
+        crate::store::playback_session(&rig.server, rig.player.player_id())
             .unwrap()
             .position_ms,
         heard
@@ -2088,6 +2069,7 @@ fn an_output_that_stops_taking_sound_while_playing_is_lost_where_it_stopped_and_
     // The device takes frames again: nothing more is heard, because the
     // output was let go.
     hold.let_go();
+    #[expect(clippy::disallowed_methods, reason = "test pacing")]
     // sleep: time for a frame to be taken, were the output still there. A
     // slow machine can only make this pass when it should not.
     std::thread::sleep(Duration::from_millis(200));
@@ -2118,7 +2100,7 @@ fn an_output_that_asks_for_nothing_while_paused_is_closed_and_the_first_resume_p
  {
     use std::sync::Arc;
 
-    use crate::playback::Status;
+    use crate::Status;
     // Held, the output asks for nothing more, with no error, as an ALSA
     // stream does once PipeWire restarts under it.
     let stall_after = Duration::from_secs(3);
@@ -2153,7 +2135,7 @@ fn an_output_that_asks_for_nothing_while_paused_is_closed_and_the_first_resume_p
 fn an_output_closed_while_paused_is_let_go_and_play_carries_the_listen_on_through_a_new_one() {
     use std::sync::Arc;
 
-    use crate::playback::Status;
+    use crate::Status;
     // An output at 16 kHz mono, held half a second in; the one opened
     // again is the null output's own, at 48 kHz stereo, so the listen is
     // counted across two rates.
@@ -2204,6 +2186,7 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "{what} never happened");
+        #[expect(clippy::disallowed_methods, reason = "test pacing")]
         // sleep: between looks; the deadline bounds them.
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -2266,7 +2249,7 @@ fn a_stale_output_with_nothing_loaded_is_let_go_and_a_load_opens_a_fresh_one() {
 fn an_output_that_stops_asking_just_before_a_resume_is_opened_afresh_and_plays_on() {
     use std::sync::Arc;
 
-    use crate::playback::Status;
+    use crate::Status;
     // It stops half a second in; the pause and the resume come before or
     // after it is stale while paused, and either way the first resume
     // plays to the end, through a fresh output.
@@ -2314,6 +2297,7 @@ fn a_next_the_output_has_run_into_cannot_be_let_go_before_the_player_has_heard_o
     let deadline = Instant::now() + Duration::from_secs(60);
     while renderer.progress().span != 2 {
         assert!(Instant::now() < deadline);
+        #[expect(clippy::disallowed_methods, reason = "test pacing")]
         // sleep: between looks; the deadline bounds them.
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -2325,7 +2309,7 @@ fn a_next_the_output_has_run_into_cannot_be_let_go_before_the_player_has_heard_o
 
 #[test]
 fn a_file_none_of_whose_packets_decodes_is_unreadable_and_not_a_track_that_ended() {
-    let scratch = crate::testing::Scratch::new();
+    let scratch = crate::testing::scratch();
     let mut bytes = std::fs::read(fixture("a.m4a")).unwrap();
     // Every byte of the audio itself is garbage; the container is whole.
     let mdat = bytes.windows(4).position(|w| w == b"mdat").unwrap();
@@ -2349,7 +2333,7 @@ fn a_file_none_of_whose_packets_decodes_is_unreadable_and_not_a_track_that_ended
 struct Coming {
     arriving: std::sync::Arc<Arriving>,
     path: PathBuf,
-    _scratch: crate::testing::Scratch,
+    _scratch: tempfile::TempDir,
 }
 
 impl Coming {
@@ -2390,7 +2374,7 @@ impl Coming {
     }
 
     fn holding(name: &str, whole: Vec<u8>, lead: u64) -> (Self, Vec<u8>) {
-        let scratch = crate::testing::Scratch::new();
+        let scratch = crate::testing::scratch();
         let part = scratch.path().join("master.part");
         let arriving = Arriving::made(&part, whole.len() as u64, lead, 512);
         let coming = Self {
@@ -2528,6 +2512,7 @@ fn a_track_that_outruns_its_arrival_waits_and_loses_nothing() {
     let mut said = Vec::new();
     let starved = |renderer: &AudioRenderer| renderer.progress().starved;
     let look = || {
+        #[expect(clippy::disallowed_methods, reason = "test pacing")]
         // sleep: between looks; the deadline bounds them.
         std::thread::sleep(Duration::from_millis(1));
     };
@@ -2590,6 +2575,7 @@ fn a_track_let_go_of_as_it_waits_is_let_go_of_at_once() {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !renderer.progress().starved {
         assert!(Instant::now() < deadline, "the output never ran dry");
+        #[expect(clippy::disallowed_methods, reason = "test pacing")]
         // sleep: between looks; the deadline bounds them.
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -2641,20 +2627,20 @@ fn stepped_null_output_handles_paused_control_commands_without_advancing_frames(
     assert_eq!(backend.progress().span, 1);
     assert_eq!(
         backend.progress().played,
-        crate::playback::Played::Frames {
+        crate::Played::Frames {
             count: 0,
             rate_hz: 16_000,
         }
     );
 
     // Control commands while paused complete immediately without stepping audio.
-    backend.set_output_volume(0.4, false, crate::playback::VolumeAsked::BOTH);
+    backend.set_output_volume(0.4, false, crate::VolumeAsked::BOTH);
     backend.pause();
     backend.seek(1, 100, 2).unwrap();
     assert_eq!(backend.progress().span, 2);
     assert_eq!(
         backend.progress().played,
-        crate::playback::Played::Frames {
+        crate::Played::Frames {
             count: 0,
             rate_hz: 16_000,
         }

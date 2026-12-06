@@ -6,23 +6,31 @@
 
 mod external;
 
-use crate::playback::Catalog;
 use std::sync::Arc;
 
-use ritornel_domain::history::ContextKind;
+use ritornel_domain::history::{ContextKind, EndReason};
+use ritornel_history::{History, PlayRow};
+use ritornel_store::{Command, Fingerprint, Id, LibraryStore, ServerIdentity, WriteRequest};
 use rusqlite::OptionalExtension;
 
+use super::Catalog;
 use super::player::{Direction, PlayTracks, Player, PlayerSetup, Request, Status};
 use super::renderer::fake::Fake;
-use super::store::Staged;
-use super::{
-    Destination, SendStamps, deliver_listens, deliver_listens_to, forget_superseded_resumes,
+use super::store::{
+    Staged, close_crashed_listens, due_deliveries, outbox_listens, playback_session, queue,
+    staged_listen, undelivered_listens,
 };
+use super::{
+    CapturePlayedVia, Clock, DeliveryOutcome, Destination, ServerStore, deliver_listens_to,
+    forget_superseded_resumes,
+};
+pub(crate) use crate::test_helpers::{ALBUM, Track};
+
+pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (Vec<Id>, Vec<i64>) {
+    crate::test_helpers::try_catalog(library, server, tracks).unwrap()
+}
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::timekeeping::fixed::FixedTimekeeper;
-use crate::{
-    Clock, Command, Fingerprint, Id, LibraryStore, ServerIdentity, ServerStore, WriteRequest,
-};
 
 /// 2026-11-15 21:00:00 UTC: 16:00 in New York.
 const T0: i64 = 1_794_776_400_000;
@@ -35,168 +43,11 @@ fn id(byte: u8) -> Id {
     Id::from_bytes([byte; 16])
 }
 
-/// A track of the invented album: its title, its length and its file.
-pub(crate) struct Track {
-    pub(crate) title: &'static str,
-    pub(crate) length_ms: i64,
-    pub(crate) file: &'static str,
-}
-
-pub(crate) const ALBUM: [Track; 4] = [
-    Track {
-        title: "Paper Kites",
-        length_ms: 240_000,
-        file: "Moss Arcade/Tin Weather/01.flac",
-    },
-    Track {
-        title: "Lanternfish",
-        length_ms: 300_000,
-        file: "Moss Arcade/Tin Weather/02.flac",
-    },
-    Track {
-        title: "Interlude",
-        length_ms: 25_000,
-        file: "Moss Arcade/Tin Weather/03.flac",
-    },
-    Track {
-        title: "Salt Road",
-        length_ms: 200_000,
-        file: "Moss Arcade/Tin Weather/04.mp3",
-    },
-];
-
-/// Writes an album straight into the library: a root on `server`, a folder
-/// source, one recording, appearance, file, revision, asset and binding a
-/// track. Returns the appearances and the source items.
-pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (Vec<Id>, Vec<i64>) {
-    let files: Vec<(String, String, i64)> = tracks
-        .iter()
-        .map(|track| {
-            (
-                track.title.to_owned(),
-                track.file.to_owned(),
-                track.length_ms,
-            )
-        })
-        .collect();
-    let request = WriteRequest {
-        method: "test.catalog",
-        command: None,
-        client: None,
-    };
-    let written = library
-        .write(request, move |write| {
-            let (connection, rev) = (write.connection(), write.rev());
-            let new = || write.new_id().map(|id| id.as_bytes().to_vec());
-            connection.execute(
-                "INSERT INTO source (role, public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_id = ?2),
-                         'music', 'master', 0, ?3)",
-                (new()?, server.as_bytes(), rev),
-            )?;
-            connection.execute(
-                "INSERT INTO source (role, public_id, kind, name, root_id, created_at_ms, rev)
-                 VALUES ('items', ?1, 'folder', 'music', 1, 0, ?2)",
-                (new()?, rev),
-            )?;
-            let source = connection.last_insert_rowid();
-            connection.execute(
-                "INSERT INTO artist_credit (display_text, rev) VALUES ('Moss Arcade', ?1)",
-                [rev],
-            )?;
-            let credit = connection.last_insert_rowid();
-            let group_pid = new()?;
-            connection.execute(
-                "INSERT INTO entity (kind, public_uuid, rev) VALUES ('release_group', ?1, ?2)",
-                (&group_pid, rev),
-            )?;
-            let group = connection.last_insert_rowid();
-            connection.execute(
-                "INSERT INTO release_group (id, public_id, rev) VALUES (?1, ?2, ?3)",
-                (group, &group_pid, rev),
-            )?;
-            let release_pid = new()?;
-            connection.execute(
-                "INSERT INTO entity (kind, public_uuid, rev) VALUES ('release', ?1, ?2)",
-                (&release_pid, rev),
-            )?;
-            let release = connection.last_insert_rowid();
-            connection.execute(
-                "INSERT INTO release (id, public_id, release_group_id, display_title, rev)
-                 VALUES (?1, ?2, ?3, 'Tin Weather', ?4)",
-                (release, &release_pid, group, rev),
-            )?;
-            let mut made = Vec::new();
-            for (number, (title, file, length)) in files.iter().enumerate() {
-                let number = i64::try_from(number).unwrap() + 1;
-                let recording_pid = new()?;
-                connection.execute(
-                    "INSERT INTO entity (kind, public_uuid, rev) VALUES ('recording', ?1, ?2)",
-                    (&recording_pid, rev),
-                )?;
-                let recording = connection.last_insert_rowid();
-                connection.execute(
-                    "INSERT INTO recording
-                       (id, public_id, display_title, display_artist_credit_id, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    (recording, &recording_pid, title, credit, rev),
-                )?;
-                let appearance_pid = new()?;
-                connection.execute(
-                    "INSERT INTO entity (kind, public_uuid, rev) VALUES ('track', ?1, ?2)",
-                    (&appearance_pid, rev),
-                )?;
-                let appearance = connection.last_insert_rowid();
-                connection.execute(
-                    "INSERT INTO track
-                       (id, public_id, recording_id, release_id, display_title,
-                        display_artist_credit_id, display_disc_number, display_track_number,
-                        display_duration_ms, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9)",
-                    (appearance, &appearance_pid, recording, release, title, credit, number, length, rev),
-                )?;
-                connection.execute(
-                    "INSERT INTO audio_asset
-                       (public_id, hash_scheme, audio_hash, codec, sample_rate_hz, channel_layout,
-                        bit_depth, lossless, duration_ms, rev)
-                     VALUES (?1, 1, ?2, 'flac', 44100, 'stereo', 16, 1, ?3, ?4)",
-                    (new()?, new()?, length, rev),
-                )?;
-                let asset = connection.last_insert_rowid();
-                connection.execute(
-                    "INSERT INTO source_item
-                       (public_id, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
-                        first_seen_at_ms, rev)
-                     VALUES (?1, ?2, 'file', ?3, 1000, 0, 0, ?4)",
-                    (new()?, source, file, rev),
-                )?;
-                let item = connection.last_insert_rowid();
-                connection.execute(
-                    "INSERT INTO source_item_revision
-                       (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
-                        observed_at_ms, rev)
-                     VALUES (?1, 1, ?2, zstd_compress('{}'), ?3, 0, ?4)",
-                    (item, new()?, asset, rev),
-                )?;
-                let revision = connection.last_insert_rowid();
-                connection.execute(
-                    "UPDATE source_item SET current_revision_id = ?2, current_recording_id = ?3 WHERE id = ?1",
-                    (item, revision, recording),
-                )?;
-                connection.execute(
-                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-                     VALUES (?1, ?2, ?3, 'new', ?4)",
-                    (item, recording, appearance, rev),
-                )?;
-                made.push((Id::from_bytes(<[u8; 16]>::try_from(appearance_pid).unwrap()), item));
-            }
-            Ok(serde_json::to_string(&made.iter().map(|(a, i)| (a.to_string(), *i)).collect::<Vec<_>>())?)
-        })
+fn copy_database(from: &std::path::Path, to: &std::path::Path) {
+    let source = rusqlite::Connection::open(from).unwrap();
+    source
+        .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
         .unwrap();
-    let made: Vec<(String, i64)> = serde_json::from_str(&written.result_json).unwrap();
-    made.into_iter()
-        .map(|(appearance, item)| (appearance.parse::<Id>().unwrap(), item))
-        .unzip()
 }
 
 /// The library as a satellite's player reads it: each appearance in `away`
@@ -308,6 +159,7 @@ fn setup(
         server_id: identity.server_id,
         player_id: identity.server_id,
         device: None,
+        platform: Some(crate::current_platform()),
         run,
         clock: clock.clone(),
         timekeeper: keeper.clone(),
@@ -329,9 +181,10 @@ impl Rig {
         Self::with_server(|clock, entropy| ServerStore::open(path, clock, entropy))
     }
 
-    fn with_server(
-        open: impl FnOnce(Arc<FixedClock>, Arc<CountingEntropy>) -> Result<ServerStore, crate::Error>,
-    ) -> Self {
+    fn with_server<F>(open: F) -> Self
+    where
+        F: FnOnce(Arc<FixedClock>, Arc<CountingEntropy>) -> Result<ServerStore, crate::Error>,
+    {
         let clock = Arc::new(FixedClock::at(T0));
         let hub_clock = Arc::new(FixedClock::at(T0));
         let keeper = Arc::new(FixedTimekeeper::new(1_000_000, Some("America/New_York")));
@@ -533,8 +386,7 @@ impl Rig {
             .unwrap();
         ids.into_iter()
             .map(|listen| {
-                self.server
-                    .staged_listen(Id::from_bytes(listen))
+                staged_listen(&self.server, Id::from_bytes(listen))
                     .unwrap()
                     .unwrap()
             })
@@ -542,8 +394,7 @@ impl Rig {
     }
 
     fn session_position(&self) -> i64 {
-        self.server
-            .playback_session(self.identity.server_id)
+        playback_session(&self.server, self.identity.server_id)
             .unwrap()
             .position_ms
     }
@@ -555,8 +406,8 @@ impl Rig {
             .entries
     }
 
-    fn stamps(&self) -> SendStamps {
-        SendStamps {
+    fn stamps(&self) -> ritornel_history::SendStamps {
+        ritornel_history::SendStamps {
             sent_at_ms: self.clock.now_ms(),
             sent_mono_ms: crate::timekeeping::Timekeeper::mono_ms(&*self.keeper),
             sent_boot: crate::timekeeping::clock_boot(&*self.keeper, self.run),
@@ -566,7 +417,7 @@ impl Rig {
     /// Delivers every staged listen that has ended to the library.
     fn deliver(&self) -> super::Delivered {
         let stamps = self.stamps();
-        deliver_listens(
+        deliver_to_history(
             &self.server,
             &self.library,
             &*self.clock,
@@ -576,13 +427,10 @@ impl Rig {
         .unwrap()
     }
 
-    fn plays(&self) -> Vec<crate::PlayRow> {
-        let listener = self.library.history().default_listener().unwrap().unwrap();
-        let mut plays = self
-            .library
-            .history()
-            .recent_plays(listener, 100, None)
-            .unwrap();
+    fn plays(&self) -> Vec<PlayRow> {
+        let history = History::new(&self.library);
+        let listener = history.default_listener().unwrap().unwrap();
+        let mut plays = history.recent_plays(listener, 100, None).unwrap();
         plays.reverse();
         plays
     }
@@ -592,7 +440,8 @@ impl Rig {
     /// writer's own connection.
     fn break_writes(&self, when: &str) {
         let sql = format!(
-            "CREATE TEMP TRIGGER injected {when} BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            "CREATE TEMP TRIGGER injected {when} \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
         );
         self.server
             .transact(move |transaction, _, _| Ok(transaction.execute_batch(&sql)?))
@@ -674,7 +523,7 @@ fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_cou
     assert_eq!(plays[0].album.as_deref(), Some("Tin Weather"));
     // Delivered, the rows in server.db are gone.
     assert!(rig.staged().iter().all(|staged| staged.ended.is_none()));
-    assert_eq!(rig.server.undelivered_listens().unwrap(), 0);
+    assert_eq!(undelivered_listens(&rig.server).unwrap(), 0);
 }
 
 #[test]
@@ -829,11 +678,44 @@ impl Rig {
     /// hub restored from a backup does. Returns the resumes forgotten.
     fn restore(&mut self, copy: &std::path::Path, run: u8) -> Vec<Id> {
         self.server = ServerStore::open(copy, self.clock.clone(), self.entropy.clone()).unwrap();
-        self.server.close_crashed_listens().unwrap();
-        let forgotten = forget_superseded_resumes(&self.server, &self.library).unwrap();
+        close_crashed_listens(&self.server).unwrap();
+        let forgotten = forget_resumes_in(&self.server, &self.library).unwrap();
         self.restart(run);
         forgotten
     }
+}
+
+fn deliver_to_history(
+    server: &ServerStore,
+    library: &LibraryStore,
+    clock: &dyn Clock,
+    stamps: &dyn Fn() -> ritornel_history::SendStamps,
+    before_forget: &dyn Fn() -> Result<(), crate::Error>,
+) -> Result<super::Delivered, crate::Error> {
+    let history = History::new(library);
+    deliver_listens_to(
+        server,
+        &Destination {
+            library: library.library_id(),
+            ingest: &|record| match history.ingest_listen(record, stamps(), None)? {
+                ritornel_history::Ingested::Stored(_) => Ok(DeliveryOutcome::Stored),
+                ritornel_history::Ingested::Duplicate => Ok(DeliveryOutcome::Duplicate),
+                ritornel_history::Ingested::Conflict => Ok(DeliveryOutcome::Conflict),
+            },
+        },
+        clock,
+        before_forget,
+        super::MAX_BACKOFF_MS,
+        &|| false,
+    )
+}
+
+fn forget_resumes_in(
+    server: &ServerStore,
+    library: &LibraryStore,
+) -> Result<Vec<Id>, crate::Error> {
+    let history = History::new(library);
+    forget_superseded_resumes(server, &|record| history.holds_another_record(record))
 }
 
 #[test]
@@ -851,7 +733,7 @@ fn a_listen_finished_between_the_snapshots_of_a_backup_takes_no_play_after_a_res
     let mut rig = Rig::on_disk(&path);
     rig.play(0);
     rig.pass(10_000);
-    crate::backup::copy_database(&path, &copy).unwrap();
+    copy_database(&path, &copy);
     let finished = rig.staged()[0].started.listen_id;
     rig.pass(230_000);
     assert_eq!(rig.deliver().delivered, [finished]);
@@ -899,7 +781,7 @@ fn a_listen_the_library_has_not_got_is_continued_after_a_restore() {
     let mut rig = Rig::on_disk(&path);
     rig.play(0);
     rig.pass(10_000);
-    crate::backup::copy_database(&path, &copy).unwrap();
+    copy_database(&path, &copy);
     let open = rig.staged()[0].started.listen_id;
     assert!(rig.restore(&copy, 0xb1).is_empty());
     rig.resume();
@@ -918,13 +800,13 @@ fn a_crash_delivered_and_not_yet_removed_is_continued_at_the_next_start() {
     let open = rig.staged()[0].started.listen_id;
     rig.restart(0xb1);
     let stamps = rig.stamps();
-    let cut_off = deliver_listens(&rig.server, &rig.library, &*rig.clock, &|| stamps, &|| {
+    let cut_off = deliver_to_history(&rig.server, &rig.library, &*rig.clock, &|| stamps, &|| {
         Err(crate::Error::Invalid("injected"))
     });
     assert!(cut_off.is_err());
     assert_eq!(rig.plays().len(), 1);
     assert!(
-        forget_superseded_resumes(&rig.server, &rig.library)
+        forget_resumes_in(&rig.server, &rig.library)
             .unwrap()
             .is_empty()
     );
@@ -948,8 +830,7 @@ fn a_place_saved_after_the_last_checkpoint_resumes_from_the_checkpoint() {
         .set_volume(request, Some(0.5), None, &rig.server)
         .unwrap();
     assert_eq!(
-        rig.server
-            .playback_session(rig.identity.server_id)
+        playback_session(&rig.server, rig.identity.server_id)
             .unwrap()
             .position_ms,
         159_000
@@ -999,7 +880,7 @@ fn a_listen_not_saved_as_the_player_left_its_library_goes_to_no_other() {
     let (theirs, other) = (id(0x71), id(0x72));
     let due = |rig: &Rig, library| {
         let now = rig.clock.now_ms();
-        let (due, next) = rig.server.due_deliveries(library, now, 100).unwrap();
+        let (due, next) = due_deliveries(&rig.server, library, now, 100).unwrap();
         (due.len(), next)
     };
     for saved_once in [false, true] {
@@ -1211,13 +1092,12 @@ fn a_listen_delivered_twice_is_written_once() {
     // The hub takes it, and the server dies before it removes its rows.
     let staged = rig.staged()[0].clone();
     let stamps = rig.stamps();
-    let cut = deliver_listens(&rig.server, &rig.library, &*rig.clock, &|| stamps, &|| {
+    let cut = deliver_to_history(&rig.server, &rig.library, &*rig.clock, &|| stamps, &|| {
         Err(crate::Error::FailPoint)
     });
     assert!(matches!(cut, Err(crate::Error::FailPoint)), "{cut:?}");
     assert!(
-        rig.server
-            .staged_listen(staged.started.listen_id)
+        staged_listen(&rig.server, staged.started.listen_id)
             .unwrap()
             .is_some()
     );
@@ -1258,9 +1138,13 @@ fn a_pass_told_to_stop_leaves_the_listens_it_has_not_sent_staged_and_due() {
     // The server stops after the first is sent.
     let sent = std::cell::Cell::new(0);
     let stamps = rig.stamps();
-    let ingest = |record: &_, stamps| {
+    let ingest = |record: &_| {
         sent.set(sent.get() + 1);
-        rig.library.history().ingest_listen(record, stamps, None)
+        match History::new(&rig.library).ingest_listen(record, stamps, None)? {
+            ritornel_history::Ingested::Stored(_) => Ok(DeliveryOutcome::Stored),
+            ritornel_history::Ingested::Duplicate => Ok(DeliveryOutcome::Duplicate),
+            ritornel_history::Ingested::Conflict => Ok(DeliveryOutcome::Conflict),
+        }
     };
     let pass = |stop: &dyn Fn() -> bool| {
         deliver_listens_to(
@@ -1270,7 +1154,6 @@ fn a_pass_told_to_stop_leaves_the_listens_it_has_not_sent_staged_and_due() {
                 ingest: &ingest,
             },
             &*rig.clock,
-            &|| stamps,
             &|| Ok(()),
             super::MAX_BACKOFF_MS,
             stop,
@@ -1281,10 +1164,13 @@ fn a_pass_told_to_stop_leaves_the_listens_it_has_not_sent_staged_and_due() {
     assert_eq!((first.delivered.len(), first.failed.len()), (1, 0));
     assert_eq!(first.next_due_ms, None);
     // The two left are as they were: not tried, so not put off.
-    let (due, _) = rig
-        .server
-        .due_deliveries(rig.library.library_id(), rig.clock.now_ms(), 100)
-        .unwrap();
+    let (due, _) = due_deliveries(
+        &rig.server,
+        rig.library.library_id(),
+        rig.clock.now_ms(),
+        100,
+    )
+    .unwrap();
     assert_eq!(due.len(), 2);
     assert!(due.iter().all(|delivery| delivery.attempts == 0));
     assert_eq!(rig.staged().len(), 2);
@@ -1310,8 +1196,8 @@ fn a_send_the_stop_cuts_short_is_left_as_it_was_and_taken_once_by_the_next_run()
     let stamps = rig.stamps();
     let stopping = std::cell::Cell::new(false);
     // The hub takes it, and the stop cuts the wait for its answer short.
-    let cut = |record: &_, stamps| {
-        rig.library.history().ingest_listen(record, stamps, None)?;
+    let cut = |record: &_| {
+        History::new(&rig.library).ingest_listen(record, stamps, None)?;
         stopping.set(true);
         Err(crate::Error::Playback("the server is stopping".to_owned()))
     };
@@ -1322,17 +1208,19 @@ fn a_send_the_stop_cuts_short_is_left_as_it_was_and_taken_once_by_the_next_run()
             ingest: &cut,
         },
         &*rig.clock,
-        &|| stamps,
         &|| Ok(()),
         super::MAX_BACKOFF_MS,
         &|| stopping.get(),
     )
     .unwrap();
     assert_eq!(pass, super::Delivered::default());
-    let (due, _) = rig
-        .server
-        .due_deliveries(rig.library.library_id(), rig.clock.now_ms(), 100)
-        .unwrap();
+    let (due, _) = due_deliveries(
+        &rig.server,
+        rig.library.library_id(),
+        rig.clock.now_ms(),
+        100,
+    )
+    .unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].attempts, 0);
     assert!(
@@ -1425,7 +1313,7 @@ fn replacing_the_queue_ends_the_open_listen_as_replaced() {
 /// track, between checkpoints, with the player's wall clock an hour fast,
 /// and starts the next run 30 seconds later. Returns the crashed listen's
 /// play once the next run has delivered it.
-fn crash_and_deliver(rig: &mut Rig, before_restart: impl FnOnce(&Rig)) -> crate::PlayRow {
+fn crash_and_deliver(rig: &mut Rig, before_restart: impl FnOnce(&Rig)) -> PlayRow {
     rig.clock.set(T0 + 3_600_000);
     rig.play(1);
     rig.pass(159_000);
@@ -1492,7 +1380,7 @@ fn a_file_replaced_since_the_scan_is_not_played_and_its_entry_says_why() {
     let first = format!("{ROOT}/{}", ALBUM[0].file);
     rig.fake.replace(
         &first,
-        crate::playback::renderer::FileFacts {
+        crate::renderer::FileFacts {
             size_bytes: 1234,
             mtime_ms: 99,
         },
@@ -1558,7 +1446,7 @@ fn a_close_that_cannot_be_saved_is_kept_whole_and_the_next_save_closes_it_as_it_
             20_000
         )
     );
-    assert_eq!(rig.server.undelivered_listens().unwrap(), 1);
+    assert_eq!(undelivered_listens(&rig.server).unwrap(), 1);
 
     // Another track, a shutdown and a restart: the resume continues that
     // track's listen, and nothing was left open to close as a crash.
@@ -1568,8 +1456,7 @@ fn a_close_that_cannot_be_saved_is_kept_whole_and_the_next_save_closes_it_as_it_
     let second = rig.staged()[1].started.listen_id;
     assert!(rig.restart(0xb1).is_empty());
     assert_eq!(
-        rig.server
-            .playback_session(rig.identity.server_id)
+        playback_session(&rig.server, rig.identity.server_id)
             .unwrap()
             .resume_listen,
         Some(second)
@@ -1685,14 +1572,14 @@ fn whether_the_heard_ranges_are_approximate_is_a_fact_kept_through_staging_and_d
             position_ms: listen.position_ms(super::Played::frames(0, rate)),
             ended: Some(ended),
         };
-        rig.server
-            .save_listens(
-                rig.identity.server_id,
-                vec![saved],
-                (None, 0, None),
-                2_000_000,
-            )
-            .unwrap();
+        super::store::save_listens(
+            &rig.server,
+            rig.identity.server_id,
+            vec![saved],
+            (None, 0, None),
+            2_000_000,
+        )
+        .unwrap();
         assert_eq!(rig.deliver().delivered.len(), 1);
         let (flag, count): (bool, i64) = rig
             .library
@@ -2093,7 +1980,7 @@ fn a_pause_at_the_very_end_of_a_track_starts_the_next_listen_when_it_is_heard() 
     assert_eq!(rig.player.state().position_ms, 1_000);
 }
 
-// ---------------------------------------------------------------- the output closed while nothing plays
+// -------------------------------------------------------------- output closed while nothing plays
 
 impl Rig {
     /// Pauses at `at_ms` into the first track, and waits until the output
@@ -2416,7 +2303,7 @@ fn a_shutdown_with_the_output_closed_ends_the_listen_where_it_was_moved_to() {
         ),
         ("shutdown", 100_000, 60_000, 1)
     );
-    let session = rig.server.playback_session(rig.identity.server_id).unwrap();
+    let session = playback_session(&rig.server, rig.identity.server_id).unwrap();
     assert_eq!(
         (session.position_ms, session.resume_listen),
         (100_000, Some(listen.started.listen_id))
@@ -2852,14 +2739,15 @@ fn a_stale_queue_edit_is_refused_with_a_conflict_and_changes_nothing() {
     assert_eq!(rig.queue(), queue);
     assert_eq!(rig.player.state().queue_revision, now);
     assert_eq!(
-        rig.server
-            .playback_session(rig.identity.server_id)
+        playback_session(&rig.server, rig.identity.server_id)
             .unwrap()
             .queue_revision,
         now
     );
     assert_eq!(
-        rig.server.queue(rig.identity.server_id).unwrap().len(),
+        super::store::queue(&rig.server, rig.identity.server_id)
+            .unwrap()
+            .len(),
         queue.len()
     );
     // An edit on the revision there is goes through.
@@ -2897,8 +2785,8 @@ fn taking_out_the_playing_entry_ends_its_listen_as_removed_and_plays_the_next() 
         "removed"
     );
     // The place saved is the new entry's.
-    let session = rig.server.playback_session(rig.identity.server_id).unwrap();
-    let rows = rig.server.queue(rig.identity.server_id).unwrap();
+    let session = playback_session(&rig.server, rig.identity.server_id).unwrap();
+    let rows = queue(&rig.server, rig.identity.server_id).unwrap();
     assert_eq!(
         session.current,
         rows.iter()
@@ -2963,7 +2851,7 @@ fn clearing_the_queue_stops_the_player_and_adding_to_none_waits_on_the_first() {
     let state = rig.player.state();
     assert_eq!((state.status, state.queue_length), (Status::Stopped, 0));
     assert!(state.current.is_none());
-    assert_eq!(rig.server.queue(rig.identity.server_id).unwrap().len(), 0);
+    assert_eq!(queue(&rig.server, rig.identity.server_id).unwrap().len(), 0);
     rig.add(2, super::Place::Next, None).unwrap();
     let state = rig.player.state();
     assert_eq!(state.status, Status::Stopped);
@@ -3133,8 +3021,8 @@ fn adding_to_an_empty_queue_selects_the_first_entry_in_the_same_write_as_its_rec
         .add(request(), None, what, &rig.server, Some(&rig.library))
         .unwrap();
     assert_eq!(rig.appearance(), rig.tracks[2]);
-    let session = rig.server.playback_session(rig.identity.server_id).unwrap();
-    let rows = rig.server.queue(rig.identity.server_id).unwrap();
+    let session = playback_session(&rig.server, rig.identity.server_id).unwrap();
+    let rows = queue(&rig.server, rig.identity.server_id).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(session.current, Some(rows[0].row));
 }
@@ -3268,7 +3156,7 @@ fn a_repeat_already_joined_keeps_its_reason_when_repeat_is_turned_off_before_the
     assert_eq!(rig.player.state().current.unwrap().index, 0);
 }
 
-// ---------------------------------------------------------------- schedules held to the fake's own timeline
+// --------------------------------------------------------------- schedules held to fake timeline
 
 /// One step of a schedule.
 #[derive(Debug, Clone, Copy)]
@@ -3890,7 +3778,7 @@ fn an_output_that_stops_answering_after_running_on_into_the_next_song_waits_in_t
         })
         .unwrap();
     assert_eq!(lost.started.appearance, rig.tracks[1]);
-    let session = rig.server.playback_session(rig.identity.server_id).unwrap();
+    let session = playback_session(&rig.server, rig.identity.server_id).unwrap();
     assert_eq!(
         (session.resume_listen, session.position_ms),
         (Some(lost.started.listen_id), 100)
@@ -3949,7 +3837,7 @@ impl Rig {
         fetch: super::Fetch,
         arrived: u64,
     ) -> std::sync::Weak<super::arriving::Arriving> {
-        let scratch = crate::testing::Scratch::new();
+        let scratch = crate::testing::scratch();
         let part = scratch.path().join("master.part");
         let arriving = super::arriving::Arriving::made(&part, 1_000, 1, 512);
         let arriving = Arc::new(arriving);
@@ -4609,7 +4497,10 @@ fn a_gapless_join_during_take_reports_the_next_track_and_leaves_it_playing() {
     );
     assert_ne!(rig.entry(), movement.entry_id.into());
     assert_eq!(rig.player.status(), Status::Playing);
-    assert!(events.iter().any(|e| matches!(e, super::PlayerEvent::Began { appearance, .. } if *appearance == rig.tracks[3])));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        super::PlayerEvent::Began { appearance, .. } if *appearance == rig.tracks[3]
+    )));
     rig.pass(1000);
     let open = rig.player.open_listen().unwrap();
     assert_eq!(
@@ -4684,7 +4575,10 @@ fn a_shutdown_before_release_delivers_both_the_pause_and_the_actual_close() {
         })
         .unwrap();
     assert_eq!((pause, ended), (mono, mono + 90_000));
-    assert_eq!(rig.server.handoff_pause(listen).unwrap(), None);
+    assert_eq!(
+        crate::move_store::handoff_pause(&rig.server, listen).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -4723,7 +4617,7 @@ fn a_stale_failed_reason_is_cleared_once_the_entry_plays() {
     assert_eq!(rig.player.status(), Status::Playing);
     assert_eq!(rig.queue()[0].2, None);
     // Persisted in server.db as well.
-    let stored = rig.server.queue(rig.identity.server_id).unwrap();
+    let stored = queue(&rig.server, rig.identity.server_id).unwrap();
     assert_eq!(stored[0].failed_reason, None);
 }
 
@@ -4867,10 +4761,9 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
         &rig.server,
         &Destination {
             library: rig.library.library_id(),
-            ingest: &|_, _| Err(Error::RejectedListen("unknown appearance".to_owned())),
+            ingest: &|_| Err(Error::RejectedListen("unknown appearance".to_owned())),
         },
         &*rig.clock,
-        &|| rig.stamps(),
         &|| Ok(()),
         super::MAX_BACKOFF_MS,
         &|| false,
@@ -4887,13 +4780,12 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
         &rig.server,
         &Destination {
             library: rig.library.library_id(),
-            ingest: &|_, _| {
+            ingest: &|_| {
                 called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(crate::Ingested::Stored(1))
+                Ok(DeliveryOutcome::Stored)
             },
         },
         &*rig.clock,
-        &|| rig.stamps(),
         &|| Ok(()),
         super::MAX_BACKOFF_MS,
         &|| false,
@@ -4902,7 +4794,7 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
     assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(second.delivered.is_empty());
     assert_eq!(second.next_due_ms, None);
-    let listed = rig.server.outbox_listens(true).unwrap();
+    let listed = outbox_listens(&rig.server, true).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].listen_id, Some(listen_id));
     assert_eq!(listed[0].status, super::OutboxStatus::Quarantined);
@@ -4966,6 +4858,7 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
         server_id: id(1),
         player_id: id(1),
         device: None,
+        platform: None,
         run: id(2),
         clock: Arc::clone(&rig.clock) as Arc<dyn Clock>,
         timekeeper: Arc::clone(&rig.keeper) as Arc<dyn crate::Timekeeper>,
@@ -5661,28 +5554,153 @@ fn open_scope_wait_until_checks_cancel_before_polling() {
     let scope = cancel.enter().unwrap();
     let _guard = cancel.begin_cancel();
     let mut polled = false;
-    let out = scope.wait_until(std::time::Duration::from_secs(1), || {
+    let out = scope.wait_until_checked(std::time::Duration::from_secs(1), || {
         polled = true;
         Some(1_u8)
     });
-    assert_eq!(out, None);
+    assert_eq!(out, Ok(None));
     assert!(!polled);
 }
 
 #[test]
-fn open_cancel_lock_unless_opening_recovers_poisoned_mutex() {
+fn open_cancel_lock_unless_opening_rejects_poisoned_mutexes() {
     let cancel = super::OpenCancel::default();
     let mutex = std::sync::Arc::new(std::sync::Mutex::new(7_u8));
-    let poisoned = std::sync::Arc::clone(&mutex);
-    let _ = std::thread::spawn(move || {
-        let _guard = poisoned.lock().unwrap();
-        panic!("poison mutex");
-    })
-    .join();
-    let guard = cancel
-        .lock_unless_opening(&mutex)
-        .expect("poisoned unlocked mutex must be recovered without blocking");
-    assert_eq!(*guard, 7);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = mutex.lock().unwrap();
+        panic!("poison player mutex");
+    }));
+    assert_eq!(
+        cancel.lock_unless_opening(&mutex).unwrap_err(),
+        super::OpenPoisoned
+    );
+    assert!(mutex.is_poisoned());
+
+    // Also fail closed when the coordination mutex itself is poisoned, even
+    // while `mutex` is healthy and unlocked on the fast path.
+    let healthy_mutex = std::sync::Mutex::new(9_u8);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cancel.with_state_for_test(|| panic!("poison coordination mutex"));
+    }));
+    assert_eq!(
+        cancel.lock_unless_opening(&healthy_mutex).unwrap_err(),
+        super::OpenPoisoned
+    );
+
+    // Also fail closed if an open scope is active while `mutex` is poisoned.
+    let active_cancel = super::OpenCancel::default();
+    let _scope = active_cancel.enter().unwrap();
+    assert_eq!(
+        active_cancel.lock_unless_opening(&mutex).unwrap_err(),
+        super::OpenPoisoned
+    );
+}
+
+#[test]
+fn open_scope_treats_poisoned_coordination_mutex_as_fault_not_cancelled() {
+    let cancel = std::sync::Arc::new(super::OpenCancel::default());
+    let gate = std::sync::Arc::new(super::OpenGate::default());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cancel.with_state_for_test(|| panic!("poison coordination mutex"));
+    }));
+    let err = cancel.enter().unwrap_err();
+    assert_ne!(err, super::RenderError::cancelled());
+
+    // Even a held scope sees poison as unreachable fault rather than cancelled.
+    let scope_cancel = std::sync::Arc::new(super::OpenCancel::default());
+    let scope = scope_cancel.enter().unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scope_cancel.with_state_for_test(|| panic!("poison coordination mutex"));
+    }));
+    assert!(!scope.is_cancelled());
+    let (_tx, rx) = std::sync::mpsc::sync_channel::<Result<(), super::RenderError>>(1);
+    let err = scope
+        .recv_until(
+            &rx,
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+            "stopped",
+            "timeout",
+        )
+        .unwrap_err();
+    assert_ne!(err, super::RenderError::cancelled());
+    let gate_err = super::OpenGate::acquire(
+        &gate,
+        &scope_cancel,
+        &scope,
+        std::time::Instant::now() + std::time::Duration::from_millis(50),
+        "busy",
+    )
+    .unwrap_err();
+    assert_ne!(gate_err, super::RenderError::cancelled());
+}
+
+#[test]
+fn open_gate_timeout_cancel_never_deadlocks_with_drop() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let gate = Arc::new(super::OpenGate::default());
+    for round in 0..200_u32 {
+        let holder_cancel = Arc::new(super::OpenCancel::default());
+        let holder_scope = holder_cancel.enter().unwrap();
+        let held = super::OpenGate::acquire(
+            &gate,
+            &holder_cancel,
+            &holder_scope,
+            Instant::now() + Duration::from_secs(1),
+            "busy",
+        )
+        .unwrap();
+
+        let cancel_waiter = Arc::new(super::OpenCancel::default());
+        std::thread::scope(|threads| {
+            let timeout = if round % 3 == 1 {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_secs(60)
+            };
+            let registered_rx = gate.arm_waiter_signal();
+            let (gate_ref, cancel_ref) = (&gate, &cancel_waiter);
+            let waiter = threads.spawn(move || {
+                let scope = cancel_ref.enter()?;
+                super::OpenGate::acquire(
+                    gate_ref,
+                    cancel_ref,
+                    &scope,
+                    Instant::now() + timeout,
+                    "busy",
+                )
+            });
+            match round % 3 {
+                0 => {
+                    registered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+                    let _guard = cancel_waiter.begin_cancel();
+                    drop(held);
+                    assert_eq!(
+                        waiter.join().unwrap().unwrap_err(),
+                        super::RenderError::cancelled()
+                    );
+                }
+                1 => {
+                    assert_eq!(
+                        waiter.join().unwrap().unwrap_err(),
+                        super::RenderError::output(
+                            ritornel_contract::OutputProblemReason::Unreachable,
+                            None,
+                            "busy",
+                        )
+                    );
+                    assert!(registered_rx.try_recv().is_ok());
+                    drop(held);
+                }
+                _ => {
+                    registered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+                    drop(held);
+                    waiter.join().unwrap().unwrap();
+                }
+            }
+        });
+    }
 }
 
 #[test]
@@ -5791,4 +5809,191 @@ fn cancelled_auto_advance_load_preserves_auto_advance_start_reason_on_resume() {
         staged.last().unwrap().started.start_reason,
         StartReason::AutoAdvance
     );
+}
+
+#[test]
+fn local_capture_carries_output_context_to_history() {
+    let mut rig = Rig::new();
+    rig.fake.gapless();
+    rig.play(0);
+    // Track 0 (240s) finishes and gaplessly queues track 1 (`queue_next`).
+    rig.pass(245_000);
+    // Idle close + resume opens a fresh output (`reopen`) continuing track 1's listen.
+    rig.pause();
+    rig.wait(super::CLOSE_OUTPUT_AFTER_MS);
+    assert_eq!(rig.fake.closes(), 1);
+    rig.resume();
+    rig.pass(60_000);
+    rig.stop();
+    assert_eq!(rig.fake.loads().len(), 2);
+
+    // Pause before any frame is heard, idle-close, switch output name, then reopen
+    // via `resume()`: `reopen` opens its own fresh listen carrying the new output name.
+    let request = rig.request("playback.play");
+    let what = PlayTracks {
+        tracks: rig.tracks.clone(),
+        start: Some(0),
+        context: (ContextKind::Album, Some(id(0xa1))),
+        actor: rig.server.local_session().unwrap(),
+        shuffle: None,
+        known: false,
+    };
+    let catalog = Away::new(&rig.library, &rig.away);
+    rig.player
+        .play(request, what, &rig.server, Some(&catalog))
+        .unwrap();
+    rig.pause();
+    rig.wait(super::CLOSE_OUTPUT_AFTER_MS);
+    assert_eq!(rig.fake.closes(), 2);
+    rig.fake.set_name("USB DAC");
+    rig.resume();
+    rig.pass(60_000);
+    rig.stop();
+
+    let expected_names = ["fake", "fake", "USB DAC"];
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 3);
+    assert_eq!(staged[1].started.continues, None);
+    for (listen, expected_name) in staged.iter().zip(expected_names) {
+        assert_eq!(listen.started.device_kind, None);
+        assert_eq!(listen.started.via, None);
+        assert_eq!(listen.started.platform, Some(crate::current_platform()));
+        assert_eq!(listen.started.output_name.as_deref(), Some(expected_name));
+    }
+
+    // Outbox listing preserves all four fields in every reconstructed ListenRecord.
+    let listed = outbox_listens(&rig.server, false).unwrap();
+    assert_eq!(listed.len(), 3);
+    for (item, expected_name) in listed.iter().zip(expected_names) {
+        let record = item.record.as_ref().unwrap();
+        assert_eq!(record.device_kind, None);
+        assert_eq!(record.via, None);
+        assert_eq!(record.platform, Some(crate::current_platform()));
+        assert_eq!(record.output_name.as_deref(), Some(expected_name));
+    }
+
+    // Delivery into history retains them verbatim in history_observation.record.
+    let ids: Vec<Id> = staged.iter().map(|s| s.started.listen_id).collect();
+    assert_eq!(rig.deliver().delivered, ids);
+    for (listen_id, expected_name) in ids.iter().zip(expected_names) {
+        let saved: ritornel_history::ListenRecord = rig
+            .library
+            .read(|db| {
+                let json: String = db.query_row(
+                    "SELECT record FROM history_observation WHERE external_key = ?1",
+                    [listen_id.as_bytes()],
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::from_str(&json)?)
+            })
+            .unwrap();
+        assert_eq!(saved.device_kind, None);
+        assert_eq!(saved.via, None);
+        assert_eq!(saved.platform, Some(crate::current_platform()));
+        assert_eq!(saved.output_name.as_deref(), Some(expected_name));
+    }
+}
+
+#[test]
+fn all_capture_routes_reach_history_observations() {
+    use super::CaptureHardwareKind;
+
+    let routes = [
+        (CapturePlayedVia::Bluetooth, "bluetooth"),
+        (CapturePlayedVia::Local, "local"),
+        (CapturePlayedVia::Usb, "usb"),
+        (CapturePlayedVia::Carplay, "carplay"),
+    ];
+    for (via, via_word) in routes {
+        let mut rig = Rig::new();
+        let fake = Fake::default();
+        fake.clocked(rig.keeper.clone());
+        for track in &ALBUM {
+            fake.track(
+                format!("{ROOT}/{}", track.file),
+                u64::try_from(track.length_ms).unwrap(),
+            );
+        }
+        fake.set_name("Studio Phones");
+        let setup = PlayerSetup {
+            device: Some((CaptureHardwareKind::Headphones, via)),
+            ..setup(
+                &rig.identity,
+                rig.run,
+                &rig.clock,
+                &rig.keeper,
+                &rig.entropy,
+            )
+        };
+        let (mut player, _) =
+            Player::restore(setup, fake.renderer(), &rig.server, Some(&rig.library)).unwrap();
+        let request = rig.request("playback.play");
+        let what = PlayTracks {
+            tracks: rig.tracks.clone(),
+            start: Some(0),
+            context: (ContextKind::Album, Some(id(0xa1))),
+            actor: rig.server.local_session().unwrap(),
+            shuffle: None,
+            known: false,
+        };
+        player
+            .play(request, what, &rig.server, Some(&rig.library))
+            .unwrap();
+        fake.advance(60_000);
+        rig.clock.set(rig.clock.now_ms() + 60_000);
+        rig.keeper.advance(60_000);
+        player.tick(&rig.server, Some(&rig.library)).unwrap();
+        let stop_req = rig.request("playback.stop");
+        player.stop(stop_req, &rig.server).unwrap();
+
+        let [staged] = rig.staged().try_into().unwrap();
+        let listen_id = staged.started.listen_id;
+        assert_eq!(rig.deliver().delivered, [listen_id]);
+
+        let raw: serde_json::Value = rig
+            .library
+            .read(|db| {
+                let json: String = db.query_row(
+                    "SELECT record FROM history_observation WHERE external_key = ?1",
+                    [listen_id.as_bytes()],
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::from_str(&json)?)
+            })
+            .unwrap();
+        assert_eq!(raw["deviceKind"], "headphones");
+        assert_eq!(raw["via"], via_word);
+        assert_eq!(raw["outputName"], "Studio Phones");
+    }
+}
+
+#[test]
+fn close_crashed_keeps_cleared_listener_null() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(60_000);
+    let open = rig.player.open_listen().unwrap();
+
+    crate::store::clear_listener(&rig.server, rig.identity.server_id).unwrap();
+    let closed = crate::store::close_crashed_listens(&rig.server).unwrap();
+    assert_eq!(closed, [open]);
+
+    let staged = rig.staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        staged[0].ended.as_ref().unwrap().end_reason,
+        EndReason::Crash
+    );
+    let row: (Option<Vec<u8>>, i64, Option<Vec<u8>>) = rig
+        .server
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT listener_uuid, position_ms, resume_listen_uuid
+                 FROM playback_session WHERE player_uuid = ?1",
+                [rig.identity.server_id.as_bytes()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(row, (None, 0, None));
 }

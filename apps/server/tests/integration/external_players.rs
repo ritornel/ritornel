@@ -20,8 +20,8 @@ use ritornel_client::contract::{
     QueueWindowParams, RatingSetParams, Row, ScanStartParams, SourcesAddParams, Topic, Window,
 };
 use ritornel_client::{Client, Credential};
-use ritornel_engine::playback::{AudioRenderer, OutputOpener, RenderError};
 use ritornel_engine::{OsEntropy, SystemClock};
+use ritornel_playback::{AudioRenderer, OutputOpener, RenderError};
 use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -292,6 +292,8 @@ struct Listen1 {
     copy_kind: String,
     device_kind: Option<String>,
     via: Option<String>,
+    output_name: Option<String>,
+    platform: Option<String>,
     start_reason: String,
     end_reason: String,
     continues: Option<Vec<u8>>,
@@ -329,6 +331,8 @@ async fn listens(data_dir: &Path, count: usize) -> Vec<Listen1> {
                     copy_kind: text("copyKind").unwrap(),
                     device_kind: text("deviceKind"),
                     via: text("via"),
+                    output_name: text("outputName"),
+                    platform: text("platform"),
                     start_reason: text("startReason").unwrap(),
                     end_reason: text("endReason").unwrap(),
                     continues: row.get(4)?,
@@ -353,6 +357,8 @@ impl Listen1 {
         assert_eq!(self.copy_kind, "stream_master");
         assert_eq!(self.device_kind.as_deref(), Some("speaker"));
         assert_eq!(self.via.as_deref(), Some("upnp"));
+        assert_eq!(self.output_name.as_deref(), Some(NAME));
+        assert_eq!(self.platform, None);
     }
 }
 
@@ -615,7 +621,10 @@ async fn a_move_to_the_speaker_and_back_carries_the_queue_and_one_chain_of_liste
         .await;
         let first = hub.listens(1).await.remove(0);
         assert_eq!(first.player, own.as_bytes());
-        assert_eq!((&*first.copy_kind, first.via.as_deref()), ("master", None));
+        assert_eq!((&*first.copy_kind, first.via.as_deref()), ("master", None),);
+        assert!(first.device_kind.is_none());
+        assert!(first.platform.is_some());
+        assert!(first.output_name.is_some());
 
         hub.call("playback.move", moves(PLAYER, own)).await;
         let back = hub.heard(own).await;
@@ -953,7 +962,7 @@ async fn stalled_local_audio_open_does_not_block_independent_external_player() {
     let entered_op = Arc::clone(&entered);
     let opener = OutputOpener::new(move |_, _, cancel| {
         entered_op.notify_waiters();
-        if cancel.wait_timeout(Duration::from_secs(30)) {
+        if cancel.wait_timeout(Duration::from_secs(30)).unwrap() {
             return Err(RenderError::cancelled());
         }
         Err(RenderError::output(

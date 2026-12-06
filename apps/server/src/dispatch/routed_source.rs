@@ -8,7 +8,8 @@ use ritornel_contract::methods::{Method, PlaybackPlay, QueueEdit};
 use ritornel_contract::{
     ErrorCode, Frame, Id, PlaySource, QueueEditParams, Request, RequestId, RpcError,
 };
-use ritornel_engine::{Fingerprint, playback::Catalog};
+use ritornel_engine::Fingerprint;
+use ritornel_playback::Catalog;
 use serde_json::{Value, json};
 
 use super::playback::{MAX_VIEW_FROM_HUB, refused};

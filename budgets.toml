@@ -133,6 +133,10 @@ shipped = false
 baseline_loc = 207
 shipped = true
 
+[crates."crates/ritornel-playback"]
+baseline_loc = 0
+shipped = true
+
 [crates."crates/ritornel-playback-alloc-test"]
 baseline_loc = 0
 shipped = false

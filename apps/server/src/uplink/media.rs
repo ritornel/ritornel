@@ -81,6 +81,11 @@ impl Pool {
             idle.connections.push(lent.connection);
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn emptied_for_test(&self) -> u64 {
+        self.lock().emptied
+    }
 }
 
 /// Part of a master, its bytes still to be read, and the connection it comes

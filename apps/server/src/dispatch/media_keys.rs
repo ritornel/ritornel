@@ -13,7 +13,7 @@ use ritornel_contract::{
     Id, PlaybackCommandParams, PlaybackGetParams, PlaybackSeekParams, PlaybackSetParams,
     PlaybackSkipParams, PlaybackStatus, RpcError, SkipDirection,
 };
-use ritornel_engine::playback::TrackDisplay;
+use ritornel_playback::{TrackDisplay, track_art};
 use tracing::warn;
 
 use super::{Core, lock};
@@ -42,8 +42,8 @@ impl Core {
         }
     }
 
-    /// Shows the player's state, if the server has a media session.
-    pub(super) fn show_in_media_session(&self, state: &ritornel_engine::playback::PlayerState) {
+    /// Shows or clears the local player's state, if the server has a media session.
+    pub(super) fn show_in_media_session(&self, state: Option<&ritornel_playback::PlayerState>) {
         if let Some(session) = self.media_session() {
             session.show(state);
         }
@@ -140,7 +140,7 @@ impl Core {
     /// those its hub has sent.
     pub(crate) fn now_playing_cover(&self, track: &TrackDisplay) -> Option<PathBuf> {
         let made = self.with_library(|server, library| {
-            let art = library.track_art(track.appearance).ok()??;
+            let art = track_art(library, track.appearance).ok()??;
             let path = self.covers.path(art, COVER_SIZE);
             if !path.exists() {
                 self.covers

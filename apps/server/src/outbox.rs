@@ -10,7 +10,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use ritornel_engine::Id;
-use ritornel_engine::playback::{OutboxListen, OutboxSelection};
+use ritornel_playback::{
+    OutboxListen, OutboxSelection, discard_outbox_listens, outbox_listens, retry_outbox_listens,
+};
 use serde::Serialize;
 
 use crate::data_dir::open_existing;
@@ -169,7 +171,7 @@ pub(crate) fn run(
     match &args.command {
         OutboxCommand::List(list) => {
             let (_held, store) = open_existing(list.data_dir.as_deref(), env)?;
-            let items = store.outbox_listens(list.quarantined)?;
+            let items = outbox_listens(&store, list.quarantined)?;
             if list.json {
                 let rows: Vec<_> = items.iter().map(listed_row).collect();
                 let encoded = serde_json::to_string_pretty(&rows)
@@ -203,7 +205,7 @@ pub(crate) fn run(
         }
         OutboxCommand::Export(export) => {
             let (_held, store) = open_existing(export.data_dir.as_deref(), env)?;
-            let items = store.outbox_listens(export.quarantined)?;
+            let items = outbox_listens(&store, export.quarantined)?;
             let mut skipped = 0usize;
             for item in &items {
                 let (listen_id, record) = match (item.listen_id, item.record.as_ref()) {
@@ -251,13 +253,13 @@ pub(crate) fn run(
         OutboxCommand::Discard(discard) => {
             let selection = selection_of(discard)?;
             let (_held, store) = open_existing(discard.data_dir.as_deref(), env)?;
-            let ids = store.discard_outbox_listens(selection)?;
+            let ids = discard_outbox_listens(&store, selection)?;
             write_mutation("discard", ids, discard.json, out)
         }
         OutboxCommand::Retry(retry) => {
             let selection = selection_of(retry)?;
             let (_held, store) = open_existing(retry.data_dir.as_deref(), env)?;
-            let ids = store.retry_outbox_listens(selection)?;
+            let ids = retry_outbox_listens(&store, selection)?;
             write_mutation("retry", ids, retry.json, out)
         }
     }
@@ -297,8 +299,8 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use ritornel_engine::playback::{Destination, OutboxStatus, deliver_listens_to};
-    use ritornel_engine::{Clock, Error as EngineError, Id, OsEntropy, SendStamps, ServerStore};
+    use ritornel_engine::{Error as EngineError, Id, OsEntropy, ServerStore};
+    use ritornel_playback::{Destination, OutboxStatus, deliver_listens_to, outbox_listens};
 
     use crate::cli::run;
     use crate::testing::{Scratch, SetClock, env};
@@ -371,16 +373,11 @@ mod tests {
         stage_closed(&db_path, rejected_id, t0);
 
         clock.set(t0 + 200_000);
-        let stamps = || SendStamps {
-            sent_at_ms: clock.now_ms(),
-            sent_mono_ms: 1_000,
-            sent_boot: Id::from_bytes([6; 16]),
-        };
         let done = deliver_listens_to(
             &store,
             &Destination {
                 library: Id::from_bytes([0x77; 16]),
-                ingest: &|record, _| {
+                ingest: &|record| {
                     if record.listen_id == rejected_id {
                         Err(EngineError::RejectedListen(
                             "unknown listener on restored hub".to_owned(),
@@ -391,7 +388,6 @@ mod tests {
                 },
             },
             &*clock,
-            &stamps,
             &|| Ok(()),
             300_000,
             &|| false,
@@ -447,7 +443,7 @@ mod tests {
         assert_eq!(retried["affected"], 1);
         assert_eq!(retried["listenIds"][0], rejected_id.to_string());
         let store = ServerStore::open(&db_path, clock.clone(), Arc::new(OsEntropy)).unwrap();
-        let after_retry = store.outbox_listens(false).unwrap();
+        let after_retry = outbox_listens(&store, false).unwrap();
         assert_eq!(after_retry[1].status, OutboxStatus::Pending);
         drop(store);
 
@@ -626,7 +622,7 @@ mod tests {
                 'master', zeroblob(16), 1, ?2, 0, zeroblob(16), 'user_pick', 0, 1000,
                 'manual', 0, ?2, 0, 0, 'finished', ?2, ?3, ?2
              )",
-            rusqlite::params![&[0x11_u8; 15][..], t0, ritornel_engine::playback::QUARANTINED_AT_MS],
+            rusqlite::params![&[0x11_u8; 15][..], t0, ritornel_playback::QUARANTINED_AT_MS],
         )
         .unwrap();
         drop(conn);
