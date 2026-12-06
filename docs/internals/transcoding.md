@@ -1,6 +1,6 @@
 # Transcoding
 
-The hub produces audio derivatives for linked clients, and tagged copies for the devices the library is synced to. `ritornel-transcode` owns the encoders, tagging and disk cache, the engine supplies copy selection via `LibraryStore::transcode_master`, and the server queues jobs and serves completed encodes. The [playback guide](playback.md#audio-pipeline) describes the shared PCM decoder, and the [server guide](server.md#transcode-cache) covers worker scheduling, pin lifetimes and crash recovery.
+The hub produces audio derivatives for linked clients, and tagged copies for the devices the library is synced to. `ritornel-transcode` owns the encoders, tagging and disk cache, the engine supplies copy selection via `ritornel_engine::transcode_master`, and the server queues jobs and serves completed encodes. The [playback guide](playback.md#audio-pipeline) describes the shared PCM decoder, and the [server guide](server.md#transcode-cache) covers worker scheduling, pin lifetimes and crash recovery.
 
 ## Profiles and capabilities
 

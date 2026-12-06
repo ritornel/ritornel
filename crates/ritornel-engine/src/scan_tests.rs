@@ -2814,9 +2814,7 @@ fn an_asset_taken_for_lossless_under_an_earlier_rule_is_ranked_by_its_codec() {
             target: Target::Mp3 { mode: Mp3::V2 },
             dsp: Dsp::default(),
         };
-        rig.library
-            .transcode_master(appearance, id(0x11), &roots, mp3, |_| true)
-            .unwrap()
+        crate::transcode_master(&rig.library, appearance, id(0x11), &roots, mp3, |_| true).unwrap()
     };
     assert!(matches!(choose(&rig), MasterChoice::Encode(_)));
     crate::invent::testing::tamper(
