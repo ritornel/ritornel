@@ -88,6 +88,8 @@ pub enum Error {
     /// A secret file is not a regular file, is accessible to other users, or
     /// failed to commit after replacing the file on disk.
     Credential(String),
+    /// Restoring a backup failed.
+    Restore(String),
 }
 
 impl Error {
@@ -162,6 +164,7 @@ impl fmt::Display for Error {
             Self::Service(why) => write!(f, "the background service: {why}"),
             Self::Outbox(why) => write!(f, "outbox: {why}"),
             Self::Credential(why) => f.write_str(why),
+            Self::Restore(why) => write!(f, "restore: {why}"),
         }
     }
 }

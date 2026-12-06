@@ -248,6 +248,23 @@ pub(crate) fn server_binary() -> PathBuf {
     binary
 }
 
+pub(crate) fn restore_backup(backup_dir: &Path, data_dir: &Path) {
+    let out = Command::new(server_binary())
+        .arg("restore")
+        .arg(backup_dir)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .env_remove("RITORNEL_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ritornel-server restore failed: {}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A `ritornel-server serve` command on `data_dir` and a system-picked port,
 /// clearing ambient settings and credentials (`RITORNEL_DATA_DIR`,
 /// `RITORNEL_LISTEN`, `RITORNEL_LOG_LEVEL`, `RITORNEL_BACKUP_DIR`,

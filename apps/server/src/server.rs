@@ -359,6 +359,7 @@ impl Server {
             })
         };
         let stores = Stores::new(store, library);
+        let lastfm = crate::lastfm::Lastfm::new(run.lastfm, dir.root());
         let core = Core::new(
             stores,
             &identity,
@@ -371,7 +372,7 @@ impl Server {
                 private_port: listen.is_private().then_some(endpoint.port()),
                 audio_telemetry,
                 audio_pace: run.audio_pace,
-                lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
+                lastfm: Some(lastfm),
                 catalogue: crate::dispatch::catalogue(run.musicbrainz_url.as_deref()),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),

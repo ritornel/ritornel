@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::support::{Scratch, Server, json, ok, ritornelctl, until, write_wav};
+use super::support::{Scratch, Server, json, ok, restore_backup, ritornelctl, until, write_wav};
 
 fn scratch() -> Scratch {
     Scratch::new("ritornelctl-backup-")
@@ -137,13 +137,9 @@ fn a_backup_taken_while_the_server_plays_is_restored_elsewhere_with_its_history_
     // The backup is not beside the data.
     assert!(!data_dir.join("backups").exists());
 
-    // Another machine: an empty data directory with the backup's two
-    // databases put in it.
+    // Another machine: an empty data directory restored from the backup.
     let restored = scratch.0.join("restored");
-    std::fs::create_dir_all(&restored).unwrap();
-    for name in ["server.db", "library.db"] {
-        std::fs::copy(backup.join(name), restored.join(name)).unwrap();
-    }
+    restore_backup(&backup, &restored);
     let server = start(&restored, &[]);
     let status = json(&restored, &["status"]);
     assert_eq!(manifest["serverId"], bare(&status["serverId"]));

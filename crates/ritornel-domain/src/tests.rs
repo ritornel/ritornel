@@ -4687,3 +4687,163 @@ fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
     );
     world.assert_settled();
 }
+
+#[test]
+fn pick_dormant_revision_prefers_pre_emptied_then_origin_over_current() {
+    use crate::catalog::pick_dormant_revision;
+
+    let revs = [12, 8, 4];
+    assert_eq!(
+        pick_dormant_revision(&revs, Some(5), Some(10), true, Some(0)),
+        Some(1)
+    );
+    assert_eq!(
+        pick_dormant_revision(&revs, Some(5), Some(10), false, Some(0)),
+        Some(2)
+    );
+    assert_eq!(
+        pick_dormant_revision(&[4], Some(5), Some(10), false, Some(0)),
+        Some(0)
+    );
+    assert_eq!(
+        pick_dormant_revision(&revs, None, Some(5), false, Some(0)),
+        Some(0)
+    );
+    assert_eq!(
+        pick_dormant_revision(&[], None, None, false, Some(0)),
+        Some(0)
+    );
+}
+
+#[test]
+fn resolve_dormant_fails_closed_on_conflicting_pinned_recordings() {
+    use crate::catalog::{DormantEvidence, resolve_dormant};
+    use crate::key::TrackKey;
+
+    let mut world = World::default();
+    let a = world.add(file("a/01.flac", 1).song("Track A", "Artist A", 180));
+    let b = world.add(file("b/01.flac", 2).song("Track B", "Artist B", 190));
+    let res = world.settle();
+    let conflict = DormantEvidence {
+        tracks: vec![(
+            TrackKey::from_raw(50),
+            vec![world.recording(a), world.recording(b)],
+            None,
+        )],
+        ..DormantEvidence::default()
+    };
+    assert!(resolve_dormant(&world.library, &res, &conflict).is_err());
+}
+
+#[test]
+fn resolve_dormant_uses_release_group_mbid_to_disambiguate() {
+    use crate::catalog::{DormantEvidence, DormantItemEvidence, resolve_dormant};
+    use crate::key::{ReleaseGroupKey, ReleaseKey};
+
+    let mut world = World::default();
+    world.add(
+        file("a/01.flac", 1)
+            .song("Track A", "Same Artist", 180)
+            .with(|f| {
+                f.album = Some("Same Title".to_owned());
+                f.release_mbid = Some("rel-mbid-1".to_owned());
+                f.release_group_mbid = Some("rg-mbid-1".to_owned());
+            }),
+    );
+    world.add(
+        file("b/01.flac", 2)
+            .song("Track B", "Same Artist", 190)
+            .with(|f| {
+                f.album = Some("Same Title".to_owned());
+                f.release_mbid = Some("rel-mbid-2".to_owned());
+                f.release_group_mbid = Some("rg-mbid-2".to_owned());
+            }),
+    );
+    let res = world.settle();
+    assert_eq!(res.groups.len(), 2);
+    let rg1 = match res.groups.first().expect("group 0").r {
+        Ref::Row(g) => g,
+        Ref::New(_) => ReleaseGroupKey::from_raw(101),
+    };
+
+    let mut live_with_rows = res.clone();
+    for (idx, grp) in live_with_rows.groups.iter_mut().enumerate() {
+        grp.r = Ref::Row(if idx == 0 {
+            rg1
+        } else {
+            ReleaseGroupKey::from_raw(101 + idx as i64)
+        });
+    }
+    for (idx, rel) in live_with_rows.releases.iter_mut().enumerate() {
+        rel.r = Ref::Row(ReleaseKey::from_raw(201 + idx as i64));
+    }
+    let rel_mbid_facts = file("dormant/01.flac", 3)
+        .song("Dormant Song", "Same Artist", 185)
+        .with(|f| {
+            f.album = Some("Same Title".to_owned());
+            f.release_group_mbid = Some("rg-mbid-1".to_owned());
+        })
+        .facts;
+    let mbid_ev = DormantEvidence {
+        releases: vec![(
+            ReleaseKey::from_raw(300),
+            Some(DormantItemEvidence {
+                source_item: SourceItemKey::from_raw(999),
+                audio: None,
+                facts: rel_mbid_facts,
+                cover: None,
+                first_seen_at_ms: 100,
+                paired_recording: None,
+                paired_release: None,
+                paired_group: None,
+                emptied_rev: None,
+            }),
+        )],
+        ..DormantEvidence::default()
+    };
+    let out = resolve_dormant(&world.library, &live_with_rows, &mbid_ev).unwrap();
+    assert_eq!(out.releases[0].group, rg1);
+}
+
+#[test]
+fn resolve_dormant_infers_disc_from_album_title() {
+    use crate::catalog::{DormantEvidence, DormantItemEvidence, resolve_dormant};
+    use crate::key::{RecordingKey, ReleaseGroupKey, ReleaseKey, TrackKey};
+
+    let mut world = World::default();
+    let d1 = world.add(
+        file("a/01.flac", 1)
+            .song("Disc One", "Ninefold", 180)
+            .with(|f| f.album = Some("Long Field (Disc 1)".to_owned())),
+    );
+    let res = world.settle();
+    let mut live_with_rows = res.clone();
+    live_with_rows.groups[0].r = Ref::Row(ReleaseGroupKey::from_raw(10));
+    live_with_rows.releases[0].r = Ref::Row(ReleaseKey::from_raw(20));
+
+    let dormant_facts = file("a/02.flac", 2)
+        .song("Disc Two", "Ninefold", 190)
+        .with(|f| f.album = Some("Long Field (Disc 2)".to_owned()))
+        .facts;
+    let rec2 = RecordingKey::from_raw(30);
+    let ev = DormantEvidence {
+        tracks: vec![(
+            TrackKey::from_raw(40),
+            vec![rec2],
+            Some(DormantItemEvidence {
+                source_item: SourceItemKey::from_raw(99),
+                audio: None,
+                facts: dormant_facts,
+                cover: None,
+                first_seen_at_ms: 100,
+                paired_recording: Some(world.recording(d1)),
+                paired_release: None,
+                paired_group: None,
+                emptied_rev: None,
+            }),
+        )],
+        ..DormantEvidence::default()
+    };
+    let out = resolve_dormant(&world.library, &live_with_rows, &ev).unwrap();
+    assert_eq!(out.tracks[0].disc, Some(2));
+}

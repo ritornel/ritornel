@@ -36,6 +36,8 @@ pub struct TableManifest {
     pub name: &'static str,
     /// Inspection layer reported by `ops.db`.
     pub layer: TableLayer,
+    /// Whether this table's rows are included in durable-only backups.
+    pub backup: bool,
     /// Columns holding keys, token hashes, or service secrets (always blocked on ops).
     pub secret_columns: &'static [&'static str],
     /// Non-secret columns exposed by `ops.db` and `ops.table`.
@@ -74,6 +76,8 @@ pub struct LibraryTableManifest {
     pub role: LibraryTableRole,
     /// Inspection layer reported by `ops.db` / `ops.table`.
     pub layer: TableLayer,
+    /// Whether this table's rows are included in durable-only backups.
+    pub backup: bool,
 }
 
 include!(concat!(env!("OUT_DIR"), "/tables_manifest.rs"));

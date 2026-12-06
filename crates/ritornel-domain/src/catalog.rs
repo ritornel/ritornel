@@ -26,8 +26,8 @@ pub const CATALOG_VERSION: i64 = 6;
 
 use crate::extract::{Facts, parse_date};
 use crate::key::{
-    ArtistIdKey, CreditKey, DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey,
-    ReleaseKey, SourceItemKey, TrackKey,
+    ArtistIdKey, AudioAssetKey, CreditKey, DecisionKey, EntityKey, ImageKey, Key, KeyTag,
+    RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, TrackKey,
 };
 use crate::library::{
     AppearanceOut, ArtistKeyKind, ArtistOut, CreditOut, GroupOut, Item, ItemOut, Kind, Library,
@@ -82,6 +82,52 @@ fn pick<T: Clone + Eq + Hash>(values: impl IntoIterator<Item = T>) -> Option<T> 
 enum ArtistKey {
     Mbid(String),
     Name(String),
+}
+
+fn title_of(facts: &Facts) -> Option<String> {
+    facts.title.clone().or_else(|| facts.title_inferred.clone())
+}
+
+fn dormant_track_credit_spec(facts: &Facts) -> Option<CreditSpec> {
+    credit(
+        &facts.artist,
+        &facts.artists,
+        &facts.artist_mbids,
+        facts.artist_sort.as_ref(),
+    )
+}
+
+fn dormant_release_credit_spec(facts: &Facts) -> Option<CreditSpec> {
+    facts.album.as_ref()?;
+    let aa_mbids = if facts.album_artist_mbids.is_empty() && facts.album_artist == facts.artist {
+        &facts.artist_mbids
+    } else {
+        &facts.album_artist_mbids
+    };
+    credit(
+        &facts.album_artist,
+        &[],
+        aa_mbids,
+        facts.album_artist_sort.as_ref(),
+    )
+    .or_else(|| {
+        if names_no_artist(facts) {
+            credit(&[UNKNOWN.to_owned()], &[], &[], None)
+        } else if !facts.artist.is_empty() && facts.artists.is_empty() {
+            credit(
+                &facts.artist,
+                &[],
+                &facts.artist_mbids,
+                facts.artist_sort.as_ref(),
+            )
+        } else {
+            let name = facts
+                .artist_text()
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| VARIOUS.to_owned());
+            credit(&[name], &[], &[], None)
+        }
+    })
 }
 
 /// A credit as the tags give it, before its artists are rows.
@@ -229,19 +275,19 @@ impl<T: KeyTag> MemoryIndex<Key<T>> {
         &self,
         item: SourceItemKey,
         owners: &HashSet<Key<T>>,
-        allow: impl Fn(Key<T>) -> bool,
+        resolve: impl Fn(Key<T>) -> Option<Key<T>>,
     ) -> Option<Key<T>> {
         let mut candidates: BTreeMap<Key<T>, (bool, i64, bool)> = BTreeMap::new();
         for &(row, rev) in self.emptied_by_item.get(&item).into_iter().flatten() {
-            if allow(row) {
-                let entry = candidates.entry(row).or_insert((true, rev, false));
+            if let Some(target) = resolve(row) {
+                let entry = candidates.entry(target).or_insert((true, rev, false));
                 entry.0 = true;
                 entry.1 = entry.1.max(rev);
             }
         }
         for &row in self.origin_by_item.get(&item).into_iter().flatten() {
-            if allow(row) {
-                candidates.entry(row).or_insert((false, 0, true)).2 = true;
+            if let Some(target) = resolve(row) {
+                candidates.entry(target).or_insert((false, 0, true)).2 = true;
             }
         }
         candidates
@@ -894,7 +940,15 @@ fn dated(value: Option<String>) -> (Option<String>, Option<i64>) {
 /// to preserve identity across changes. Run on a library it has just
 /// resolved, it reports no change: that is what `re-resolve --dry-run`
 /// checks.
+/// Resolves bound items, artists, credits, recordings, release groups,
+/// releases, appearances, and successors from durable state.
 pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
+    resolve_with_mode(library, policy, false)
+}
+
+/// Like [`resolve`], with `rebuild_derived = true` when reconstructing empty
+/// derived catalog tables from durable evidence only.
+pub fn resolve_with_mode(library: &Library, policy: &Policy, rebuild_derived: bool) -> Resolution {
     let implied = crate::discs::apply(library, policy);
     let library = implied.as_ref().unwrap_or(library);
     let folded = fold(library, policy);
@@ -1031,10 +1085,32 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         })
         .collect();
 
+    let mut owner_groups = owner_entities(&library.edits, Kind::ReleaseGroup, &HashMap::new());
+    owner_groups.extend(
+        library
+            .groups
+            .iter()
+            .filter(|(_, g)| g.presentation.is_some() || g.preferred_release.is_some())
+            .map(|(row, _)| *row),
+    );
+    let mut owner_releases = owner_entities(&library.edits, Kind::Release, &library.release_merges);
+    owner_releases.extend(
+        library
+            .releases
+            .iter()
+            .filter(|(_, ex)| ex.chosen_group.is_some() || owner_groups.contains(&ex.group))
+            .map(|(&rel_row, _)| release_canon(rel_row)),
+    );
+    let release_memory: MemoryIndex<ReleaseKey> = MemoryIndex::new(library, Kind::Release);
+
     let release_of = |item: &Item| -> Option<ReleaseKey> {
         let appearance = item.current.and_then(|current| current.appearance)?;
-        let release = library.appearances.get(&appearance)?.1?;
-        Some(release_canon(release))
+        if let Some((_, release)) = library.appearances.get(&appearance) {
+            return (*release).map(release_canon);
+        }
+        rebuild_derived.then(|| {
+            release_memory.best_remembered(item.id, &owner_releases, |row| Some(release_canon(row)))
+        })?
     };
 
     // Standing owner release merges keep merged formations together.
@@ -1080,26 +1156,8 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         forming = joined.into_values().collect();
     }
 
-    let mut owner_groups = owner_entities(&library.edits, Kind::ReleaseGroup, &HashMap::new());
-    owner_groups.extend(
-        library
-            .groups
-            .iter()
-            .filter(|(_, g)| g.presentation.is_some() || g.preferred_release.is_some())
-            .map(|(row, _)| *row),
-    );
-    let mut owner_releases = owner_entities(&library.edits, Kind::Release, &library.release_merges);
-    owner_releases.extend(
-        library
-            .releases
-            .iter()
-            .filter(|(_, ex)| ex.chosen_group.is_some() || owner_groups.contains(&ex.group))
-            .map(|(&rel_row, _)| release_canon(rel_row)),
-    );
-
     let live_releases_before: HashSet<ReleaseKey> =
         before_release_members.keys().copied().collect();
-    let release_memory: MemoryIndex<ReleaseKey> = MemoryIndex::new(library, Kind::Release);
 
     // Automatic release formation never silently collapses two distinct
     // releases that BOTH carry owner input. Releases a standing answer put
@@ -1307,14 +1365,19 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 .release
                 .and_then(|at| forming.get(at))
                 .map(|release| release.r);
-            let fits = |row: &TrackKey| {
-                library
-                    .appearances
-                    .get(row)
-                    .is_some_and(|(recording, release)| {
-                        let release = release.map(release_canon).map(Ref::Row);
-                        Ref::Row(*recording) == active.assign && release == wanted_release
-                    })
+            let fits = |row: &TrackKey| match library.appearances.get(row) {
+                Some((recording, release)) => {
+                    let release = release.map(release_canon).map(Ref::Row);
+                    Ref::Row(*recording) == active.assign && release == wanted_release
+                }
+                // Durable-only rebuild: placement holds the settled track appearance.
+                None => {
+                    rebuild_derived
+                        && active.item.current.is_some_and(|c| {
+                            c.appearance == Some(*row)
+                                && Ref::Row(rec_canon(c.recording)) == active.assign
+                        })
+                }
             };
             let held = if active.pinned {
                 active.item.current.and_then(|current| current.appearance)
@@ -1326,7 +1389,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                     .filter(&fits)
                     .or_else(|| {
                         track_memory.best_remembered(active.item.id, &owner_tracks, |row| {
-                            track_canon(row) == row && fits(&row)
+                            (track_canon(row) == row && fits(&row)).then_some(row)
                         })
                     })
             };
@@ -1428,39 +1491,12 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         }
     }
-    let mut mbid_owner: HashMap<&str, ArtistIdKey> = HashMap::new();
-    let mut name_owner_current: HashMap<&str, ArtistIdKey> = HashMap::new();
-    let mut old_name_owners: BTreeMap<i64, HashMap<&str, VecDeque<ArtistIdKey>>> = BTreeMap::new();
-    for entry in &library.artist_keys {
-        match entry.kind {
-            ArtistKeyKind::Mbid => {
-                mbid_owner
-                    .entry(entry.value.as_str())
-                    .or_insert(entry.artist);
-            }
-            ArtistKeyKind::Name => {
-                let stale_version = entry
-                    .normalizer_version
-                    .filter(|&version| version != NORMALIZER_VERSION)
-                    .or(library.artist_keys_by);
-                match stale_version {
-                    Some(version) => {
-                        old_name_owners
-                            .entry(version)
-                            .or_default()
-                            .entry(entry.value.as_str())
-                            .or_default()
-                            .push_back(entry.artist);
-                    }
-                    None => {
-                        name_owner_current
-                            .entry(entry.value.as_str())
-                            .or_insert(entry.artist);
-                    }
-                }
-            }
-        }
-    }
+    let ArtistKeyMaps {
+        mbid_owner,
+        name_owner_current,
+        mut old_name_owners,
+        ..
+    } = index_artist_keys(library);
 
     let mut protected_owners: HashMap<&ArtistKey, ArtistIdKey> = HashMap::new();
     for (key, entry) in &seen {
@@ -1753,7 +1789,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         at
     };
 
-    let title_of = |facts: &Facts| facts.title.clone().or_else(|| facts.title_inferred.clone());
     let from_tags = |members: &[&Active<'_>]| -> Vec<String> {
         let tagged: Vec<String> = members
             .iter()
@@ -2395,4 +2430,800 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         appearances,
         successors,
     }
+}
+
+struct ArtistKeyMaps<'a> {
+    mbid_owner: HashMap<&'a str, ArtistIdKey>,
+    name_owner_current: HashMap<&'a str, ArtistIdKey>,
+    old_name_owners: BTreeMap<i64, HashMap<&'a str, VecDeque<ArtistIdKey>>>,
+    artist_name_keys: HashMap<ArtistIdKey, Vec<&'a str>>,
+}
+
+fn index_artist_keys(library: &Library) -> ArtistKeyMaps<'_> {
+    let mut maps = ArtistKeyMaps {
+        mbid_owner: HashMap::new(),
+        name_owner_current: HashMap::new(),
+        old_name_owners: BTreeMap::new(),
+        artist_name_keys: HashMap::new(),
+    };
+    for entry in &library.artist_keys {
+        match entry.kind {
+            ArtistKeyKind::Mbid => {
+                maps.mbid_owner
+                    .entry(entry.value.as_str())
+                    .or_insert(entry.artist);
+            }
+            ArtistKeyKind::Name => {
+                maps.artist_name_keys
+                    .entry(entry.artist)
+                    .or_default()
+                    .push(entry.value.as_str());
+                let stale = entry
+                    .normalizer_version
+                    .filter(|&version| version != NORMALIZER_VERSION)
+                    .or(library.artist_keys_by);
+                match stale {
+                    Some(version) => maps
+                        .old_name_owners
+                        .entry(version)
+                        .or_default()
+                        .entry(entry.value.as_str())
+                        .or_default()
+                        .push_back(entry.artist),
+                    None => {
+                        maps.name_owner_current
+                            .entry(entry.value.as_str())
+                            .or_insert(entry.artist);
+                    }
+                }
+            }
+        }
+    }
+    maps
+}
+
+fn unique_copy<T: Copy>(set: &HashSet<T>) -> Option<T> {
+    (set.len() == 1)
+        .then(|| set.iter().next().copied())
+        .flatten()
+}
+
+/// Picks the winning slice index in `revision_revs` (`rev` per candidate revision)
+/// for a dormant entity snapshot, preferring the latest revision before `emptied_rev`
+/// so intervening tag corrections survive, then falling back to `origin_rev` and
+/// `current_idx`.
+pub fn pick_dormant_revision(
+    revision_revs: &[i64],
+    origin_rev: Option<i64>,
+    emptied_rev: Option<i64>,
+    retired: bool,
+    current_idx: Option<usize>,
+) -> Option<usize> {
+    let mut order: Vec<usize> = (0..revision_revs.len()).collect();
+    order.sort_by_key(|&i| {
+        std::cmp::Reverse((
+            revision_revs.get(i).copied().unwrap_or(0),
+            std::cmp::Reverse(i),
+        ))
+    });
+    if let Some(erev) = emptied_rev {
+        let mut prior = order
+            .iter()
+            .copied()
+            .filter(|&i| revision_revs.get(i).is_some_and(|&r| r < erev));
+        if let Some(idx) = prior.nth(usize::from(!retired)) {
+            return Some(idx);
+        }
+    }
+    if let Some(orev) = origin_rev
+        && let Some(idx) = order
+            .into_iter()
+            .find(|&i| revision_revs.get(i).is_some_and(|&r| r <= orev))
+    {
+        return Some(idx);
+    }
+    current_idx
+}
+
+/// Durable item snapshot associated with a dormant catalog entity.
+#[derive(Debug, Clone)]
+pub struct DormantItemEvidence {
+    pub source_item: SourceItemKey,
+    pub audio: Option<AudioAssetKey>,
+    pub facts: Facts,
+    pub cover: Option<ImageKey>,
+    pub first_seen_at_ms: i64,
+    pub paired_recording: Option<RecordingKey>,
+    pub paired_release: Option<ReleaseKey>,
+    pub paired_group: Option<ReleaseGroupKey>,
+    pub emptied_rev: Option<i64>,
+}
+
+/// Unprojected dormant/merged entities loaded from durable store state.
+#[derive(Debug, Clone, Default)]
+pub struct DormantEvidence {
+    pub live_artists: Vec<ArtistIdKey>,
+    pub live_credits: Vec<CreditKey>,
+    pub artists: Vec<ArtistIdKey>,
+    pub recordings: Vec<(RecordingKey, Option<DormantItemEvidence>)>,
+    pub releases: Vec<(ReleaseKey, Option<DormantItemEvidence>)>,
+    pub release_groups: Vec<ReleaseGroupKey>,
+    pub tracks: Vec<(TrackKey, Vec<RecordingKey>, Option<DormantItemEvidence>)>,
+    pub recording_merges: HashMap<RecordingKey, (RecordingKey, i64)>,
+}
+
+/// A newly synthesized `artist_credit` row for dormant catalog entities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DormantCreditOut {
+    pub text: String,
+    pub names: Vec<(ArtistIdKey, String, String)>,
+}
+
+/// Display fields for a dormant or merged `artist` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DormantArtistUpdate {
+    pub id: ArtistIdKey,
+    pub name: String,
+    pub sort_name: String,
+    pub match_name: String,
+}
+
+/// Display fields for a dormant or merged `recording` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DormantRecordingUpdate {
+    pub id: RecordingKey,
+    pub title: Option<String>,
+    pub credit: Option<Ref<CreditKey>>,
+}
+
+/// Reconstructed dormant or merged `release` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DormantReleaseOut {
+    pub id: ReleaseKey,
+    pub group: ReleaseGroupKey,
+    pub title: Option<String>,
+    pub credit: Option<Ref<CreditKey>>,
+    pub date: Option<String>,
+    pub year: Option<i64>,
+    pub image: Option<ImageKey>,
+}
+
+/// Display fields for a dormant `release_group` row that holds a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DormantGroupUpdate {
+    pub id: ReleaseGroupKey,
+    pub primary_type: Option<String>,
+    pub secondary_types: Vec<String>,
+    pub first_date: Option<String>,
+    pub first_year: Option<i64>,
+    pub display_release: ReleaseKey,
+    pub presentation: Option<String>,
+}
+
+/// Reconstructed dormant `track` row preserving original `recording_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DormantTrackOut {
+    pub id: TrackKey,
+    pub recording: RecordingKey,
+    pub release: Option<ReleaseKey>,
+    pub title: Option<String>,
+    pub credit: Option<Ref<CreditKey>>,
+    pub disc: Option<i64>,
+    pub track: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub added_at_ms: Option<i64>,
+}
+
+/// Domain resolution of dormant/retired/merged catalog rows during offline restore.
+#[derive(Debug, Clone, Default)]
+pub struct DormantResolution {
+    pub new_credits: Vec<DormantCreditOut>,
+    pub artists: Vec<DormantArtistUpdate>,
+    pub recordings: Vec<DormantRecordingUpdate>,
+    pub releases: Vec<DormantReleaseOut>,
+    pub groups: Vec<DormantGroupUpdate>,
+    pub tracks: Vec<DormantTrackOut>,
+}
+
+/// Resolves dormant/retired/merged entities from durable library evidence and the
+/// live `Resolution`, failing closed when a required parent or pinned recording
+/// cannot be proved consistently.
+pub fn resolve_dormant(
+    library: &Library,
+    live: &Resolution,
+    evidence: &DormantEvidence,
+) -> Result<DormantResolution, &'static str> {
+    if evidence.artists.is_empty()
+        && evidence.recordings.is_empty()
+        && evidence.releases.is_empty()
+        && evidence.release_groups.is_empty()
+        && evidence.tracks.is_empty()
+    {
+        return Ok(DormantResolution::default());
+    }
+
+    let artist_canon = |row: ArtistIdKey| follow_merge(&library.artist_merges, row);
+    let release_canon = |row: ReleaseKey| follow_merge(&library.release_merges, row);
+    let artist_edits = resolve_edits(Kind::Artist, &library.edits, &HashMap::new());
+    let rec_edits = resolve_edits(Kind::Recording, &library.edits, &HashMap::new());
+    let group_edits = resolve_edits(Kind::ReleaseGroup, &library.edits, &HashMap::new());
+    let rel_edits = resolve_edits(Kind::Release, &library.edits, &HashMap::new());
+    let track_edits = resolve_edits(Kind::TrackAppearance, &library.edits, &HashMap::new());
+
+    let keys = index_artist_keys(library);
+    let mut mbid_by_norm_name: HashMap<&str, Vec<ArtistIdKey>> = HashMap::new();
+    for artist in &live.artists {
+        if let Ref::Row(aid) = artist.r
+            && artist.mbid.is_some()
+        {
+            mbid_by_norm_name
+                .entry(artist.match_name.as_str())
+                .or_default()
+                .push(aid);
+        }
+    }
+    let mut origin_artists_by_item: HashMap<SourceItemKey, Vec<ArtistIdKey>> = HashMap::new();
+    for ((k, ent), items) in &library.origin_memory {
+        if *k == Kind::Artist {
+            let aid = ArtistIdKey::from_raw(ent.raw());
+            for &it in items {
+                origin_artists_by_item.entry(it).or_default().push(aid);
+            }
+        }
+    }
+
+    let resolve_artist =
+        |key: &ArtistKey, raw_name: &str, origin_item: Option<SourceItemKey>| match key {
+            ArtistKey::Mbid(mbid) => keys.mbid_owner.get(mbid.as_str()).copied(),
+            ArtistKey::Name(norm) => {
+                if let Some(it) = origin_item
+                    && let Some(origin_aids) = origin_artists_by_item.get(&it)
+                    && let Some(found) = origin_aids.iter().copied().find(|aid| {
+                        keys.artist_name_keys
+                            .get(aid)
+                            .is_some_and(|vals| vals.iter().any(|&v| v == norm))
+                    })
+                {
+                    return Some(found);
+                }
+                if let Some(&aid) = keys.name_owner_current.get(norm.as_str()) {
+                    return Some(aid);
+                }
+                for (&ver, map) in &keys.old_name_owners {
+                    if let Some(old) = normalize_by(ver, raw_name)
+                        && let Some(&aid) = map.get(old.as_str()).and_then(VecDeque::front)
+                    {
+                        return Some(aid);
+                    }
+                }
+                mbid_by_norm_name
+                    .get(norm.as_str())
+                    .filter(|mids| mids.len() == 1)
+                    .and_then(|mids| mids.first().copied())
+            }
+        };
+
+    let mut out = DormantResolution::default();
+    let dormant_artist_set: HashSet<ArtistIdKey> = evidence.artists.iter().copied().collect();
+    let mut resolved_artists: HashMap<ArtistIdKey, DormantArtistUpdate> = HashMap::new();
+    let mut touch_artist = |aid: ArtistIdKey, raw_name: &str, sort: Option<&String>| {
+        if dormant_artist_set.contains(&aid) && !resolved_artists.contains_key(&aid) {
+            let name = artist_edits
+                .get(&(Ref::Row(aid), "name"))
+                .cloned()
+                .unwrap_or_else(|| raw_name.to_owned());
+            let sort_name = sort.cloned().unwrap_or_else(|| name.clone());
+            let match_name = normalize(&name);
+            resolved_artists.insert(
+                aid,
+                DormantArtistUpdate {
+                    id: aid,
+                    name,
+                    sort_name,
+                    match_name,
+                },
+            );
+        }
+    };
+
+    type CreditRowKey = (String, Vec<(ArtistIdKey, String, String)>);
+    let mut existing_credits: HashMap<CreditRowKey, CreditKey> = HashMap::new();
+    for credit in library.credits.iter().rev() {
+        existing_credits.insert((credit.text.clone(), credit.names.clone()), credit.id);
+    }
+    let live_artist_id = |idx: usize| -> Option<ArtistIdKey> {
+        evidence
+            .live_artists
+            .get(idx)
+            .copied()
+            .or_else(|| live.artists.get(idx)?.r.row())
+    };
+    for (idx, credit) in live.credits.iter().enumerate() {
+        let Some(cid) = evidence
+            .live_credits
+            .get(idx)
+            .copied()
+            .or_else(|| credit.r.row())
+        else {
+            continue;
+        };
+        let names: Option<Vec<_>> = credit
+            .names
+            .iter()
+            .map(|(aidx, shown, join)| Some((live_artist_id(*aidx)?, shown.clone(), join.clone())))
+            .collect();
+        if let Some(names) = names {
+            existing_credits.insert((credit.text.clone(), names), cid);
+        }
+    }
+    let mut new_credit_index: HashMap<CreditRowKey, usize> = HashMap::new();
+    let mut ensure_credit =
+        |spec: &CreditSpec, origin_item: Option<SourceItemKey>| -> Option<Ref<CreditKey>> {
+            let mut names = Vec::with_capacity(spec.names.len());
+            for (key, raw_name, join) in &spec.names {
+                let aid = resolve_artist(key, raw_name, origin_item)?;
+                let sort = (spec.names.len() == 1)
+                    .then_some(spec.sort.as_ref())
+                    .flatten();
+                touch_artist(aid, raw_name, sort);
+                let shown = artist_edits
+                    .get(&(Ref::Row(aid), "name"))
+                    .cloned()
+                    .unwrap_or_else(|| raw_name.clone());
+                names.push((aid, shown, join.clone()));
+            }
+            let text = if names.len() == 1 {
+                names.first().map_or_else(String::new, |p| p.1.clone())
+            } else {
+                spec.text.clone()
+            };
+            let key = (text, names);
+            if let Some(&cid) = existing_credits.get(&key) {
+                return Some(Ref::Row(cid));
+            }
+            if let Some(&idx) = new_credit_index.get(&key) {
+                return Some(Ref::New(idx));
+            }
+            let idx = out.new_credits.len();
+            out.new_credits.push(DormantCreditOut {
+                text: key.0.clone(),
+                names: key.1.clone(),
+            });
+            new_credit_index.insert(key, idx);
+            Some(Ref::New(idx))
+        };
+
+    // Index canonical artist IDs for release-key / group-key matching.
+    let canonical_artists_of = |spec: Option<&CreditSpec>, item: Option<SourceItemKey>| {
+        spec.into_iter()
+            .flat_map(|s| s.names.iter())
+            .map(|(key, raw_name, _)| resolve_artist(key, raw_name, item).map(artist_canon))
+            .collect::<Option<Vec<_>>>()
+    };
+    let live_credit_artists = |credit_idx: Option<usize>| -> Vec<ArtistIdKey> {
+        let Some(c) = credit_idx.and_then(|i| live.credits.get(i)) else {
+            return Vec::new();
+        };
+        c.names
+            .iter()
+            .filter_map(|(aidx, _, _)| live_artist_id(*aidx).map(artist_canon))
+            .collect()
+    };
+
+    type TitleArtistKey = (String, Vec<ArtistIdKey>);
+    type ReleaseSlot = (ReleaseKey, Option<String>);
+    let mut group_by_key: HashMap<TitleArtistKey, HashSet<ReleaseGroupKey>> = HashMap::new();
+    let mut group_by_mbid: HashMap<&str, HashSet<ReleaseGroupKey>> = HashMap::new();
+    let mut releases_by_key: HashMap<TitleArtistKey, Vec<ReleaseSlot>> = HashMap::new();
+    let mut live_group_of_release: HashMap<ReleaseKey, ReleaseGroupKey> = HashMap::new();
+    for rel in &live.releases {
+        let Ref::Row(rel_id) = rel.r else { continue };
+        let Some(rg_id) = live.groups.get(rel.group).and_then(|g| g.r.row()) else {
+            continue;
+        };
+        live_group_of_release.insert(rel_id, rg_id);
+        let artists = live_credit_artists(rel.credit);
+        if let Some(title) = rel.title.as_deref() {
+            let key = (normalize(title), artists);
+            group_by_key.entry(key.clone()).or_default().insert(rg_id);
+            releases_by_key
+                .entry(key)
+                .or_default()
+                .push((rel_id, rel.date.clone()));
+        }
+    }
+    let mut release_folders: HashMap<ReleaseKey, HashSet<&str>> = HashMap::new();
+    let mut release_by_mbid: HashMap<&str, HashSet<ReleaseKey>> = HashMap::new();
+    let mut rec_by_audio: HashMap<AudioAssetKey, HashSet<RecordingKey>> = HashMap::new();
+    let mut rec_by_mbid: HashMap<&str, HashSet<RecordingKey>> = HashMap::new();
+    let live_items_by_id: HashMap<SourceItemKey, &Item> =
+        library.items.iter().map(|it| (it.id, it)).collect();
+    let contradicted_albums = crate::discs::contradicted_albums(library);
+    let effective_facts = |ev: Option<&DormantItemEvidence>| -> Option<Facts> {
+        let mut f = ev?.facts.clone();
+        if crate::resolve::Policy::current().disc_from_album_title {
+            let held = ev.and_then(|e| live_items_by_id.get(&e.source_item));
+            let keep_title = held.is_some_and(|i| i.held.contains(&"album"));
+            let keep_disc = held.is_some_and(|i| i.held.contains(&"disc_number"));
+            crate::discs::apply_album_disc_title(
+                &mut f,
+                &contradicted_albums,
+                keep_title,
+                keep_disc,
+            );
+        }
+        Some(f)
+    };
+    let app_by_row: HashMap<TrackKey, usize> = live
+        .appearances
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.r.row().map(|r| (r, i)))
+        .collect();
+    for item_out in &live.items {
+        let Some(raw_item) = live_items_by_id.get(&item_out.item) else {
+            continue;
+        };
+        if let Some(rec_id) = match item_out.recording {
+            Some(Ref::Row(r)) => Some(r),
+            Some(Ref::New(idx)) => live.recordings.get(idx).and_then(|r| r.r.row()),
+            None => None,
+        } {
+            if let Some(audio) = raw_item.audio {
+                rec_by_audio.entry(audio).or_default().insert(rec_id);
+            }
+            if let Some(mbid) = raw_item.facts.recording_mbid.as_deref() {
+                rec_by_mbid.entry(mbid).or_default().insert(rec_id);
+            }
+        }
+        let Some(app_idx) = item_out.appearance.and_then(|r| match r {
+            Ref::Row(k) => app_by_row.get(&k).copied(),
+            Ref::New(i) => Some(i),
+        }) else {
+            continue;
+        };
+        let Some(rel_idx) = live.appearances.get(app_idx).and_then(|a| a.release) else {
+            continue;
+        };
+        let Some(rel) = live.releases.get(rel_idx) else {
+            continue;
+        };
+        let Some(rg_id) = live.groups.get(rel.group).and_then(|g| g.r.row()) else {
+            continue;
+        };
+        if let Some(mbid) = raw_item.facts.release_group_mbid.as_deref() {
+            group_by_mbid.entry(mbid).or_default().insert(rg_id);
+        }
+        if let Ref::Row(rel_id) = rel.r {
+            release_folders
+                .entry(rel_id)
+                .or_default()
+                .insert(raw_item.folder.as_str());
+            if let Some(mbid) = raw_item.facts.release_mbid.as_deref() {
+                release_by_mbid.entry(mbid).or_default().insert(rel_id);
+            }
+        }
+        if let Some(raw_album) = raw_item.facts.album.as_deref() {
+            let artists = live_credit_artists(rel.credit);
+            group_by_key
+                .entry((normalize(raw_album), artists))
+                .or_default()
+                .insert(rg_id);
+        }
+    }
+
+    // 1. Dormant recordings (with untagged filename-inferred title support).
+    let mut rec_by_key: HashMap<TitleArtistKey, Vec<RecordingKey>> = HashMap::new();
+    for rec in &live.recordings {
+        if let (Ref::Row(rid), Some(title)) = (rec.r, rec.title.as_deref()) {
+            rec_by_key
+                .entry((normalize(title), live_credit_artists(rec.credit)))
+                .or_default()
+                .push(rid);
+        }
+    }
+    for (rec_id, item) in &evidence.recordings {
+        let facts = item.as_ref().map(|i| &i.facts);
+        let origin_item = item.as_ref().map(|i| i.source_item);
+        let title = rec_edits
+            .get(&(Ref::Row(*rec_id), "title"))
+            .cloned()
+            .or_else(|| facts.and_then(title_of));
+        let spec = facts.and_then(dormant_track_credit_spec);
+        let credit = spec.as_ref().and_then(|s| ensure_credit(s, origin_item));
+        if let (Some(t), Some(artists)) = (
+            title.as_deref(),
+            canonical_artists_of(spec.as_ref(), origin_item),
+        ) {
+            rec_by_key
+                .entry((normalize(t), artists))
+                .or_default()
+                .push(*rec_id);
+        }
+        out.recordings.push(DormantRecordingUpdate {
+            id: *rec_id,
+            title,
+            credit,
+        });
+    }
+
+    // 2. Dormant releases (two-pass so release_merges targets resolve even if both are dormant).
+    let mut dormant_group_of_release: HashMap<ReleaseKey, ReleaseGroupKey> = HashMap::new();
+    let mut pending_releases: Vec<&(ReleaseKey, Option<DormantItemEvidence>)> =
+        evidence.releases.iter().collect();
+    let dormant_release_facts: HashMap<ReleaseKey, Facts> = evidence
+        .releases
+        .iter()
+        .filter_map(|(rel_id, item)| effective_facts(item.as_ref()).map(|f| (*rel_id, f)))
+        .collect();
+    for pass in 0..2 {
+        let mut unresolved = Vec::new();
+        for slot in pending_releases {
+            let &(rel_id, ref item) = slot;
+            let facts = dormant_release_facts.get(&rel_id);
+            let origin_item = item.as_ref().map(|i| i.source_item);
+            let spec = facts.and_then(dormant_release_credit_spec);
+            let key_opt = facts
+                .and_then(|f| f.album.as_deref())
+                .zip(canonical_artists_of(spec.as_ref(), origin_item))
+                .map(|(album, artists)| (normalize(album), artists));
+            let group_id = library
+                .releases
+                .get(&rel_id)
+                .and_then(|r| r.chosen_group)
+                .or_else(|| item.as_ref().and_then(|i| i.paired_group))
+                .or_else(|| {
+                    facts
+                        .and_then(|f| f.release_group_mbid.as_deref())
+                        .and_then(|mbid| group_by_mbid.get(mbid))
+                        .and_then(unique_copy)
+                })
+                .or_else(|| {
+                    key_opt
+                        .as_ref()
+                        .and_then(|k| group_by_key.get(k))
+                        .and_then(unique_copy)
+                })
+                .or_else(|| {
+                    let canon = release_canon(rel_id);
+                    (canon != rel_id)
+                        .then(|| {
+                            live_group_of_release
+                                .get(&canon)
+                                .or_else(|| dormant_group_of_release.get(&canon))
+                                .copied()
+                        })
+                        .flatten()
+                });
+            let Some(rg_id) = group_id else {
+                if pass == 0 {
+                    unresolved.push(slot);
+                    continue;
+                }
+                return Err("dormant release has no provable release_group");
+            };
+            dormant_group_of_release.insert(rel_id, rg_id);
+            if let Some(mbid) = facts.and_then(|f| f.release_group_mbid.as_deref()) {
+                group_by_mbid.entry(mbid).or_default().insert(rg_id);
+            }
+            let edit = |field: &str| rel_edits.get(&(Ref::Row(rel_id), field)).cloned();
+            let title = edit("album").or_else(|| facts.and_then(|f| f.album.clone()));
+            let (date, year) = dated(edit("date").or_else(|| {
+                facts
+                    .and_then(|f| f.date.as_deref())
+                    .and_then(parse_date)
+                    .map(|(d, _)| d)
+            }));
+            let credit = spec.as_ref().and_then(|s| ensure_credit(s, origin_item));
+            if let Some(key) = key_opt {
+                group_by_key.entry(key).or_default().insert(rg_id);
+            }
+            if let (Some(t), Some(artists)) = (
+                title.as_deref(),
+                canonical_artists_of(spec.as_ref(), origin_item),
+            ) {
+                let rkey = (normalize(t), artists);
+                group_by_key.entry(rkey.clone()).or_default().insert(rg_id);
+                releases_by_key
+                    .entry(rkey)
+                    .or_default()
+                    .push((rel_id, date.clone()));
+            }
+            out.releases.push(DormantReleaseOut {
+                id: rel_id,
+                group: rg_id,
+                title,
+                credit,
+                date,
+                year,
+                image: item.as_ref().and_then(|i| i.cover),
+            });
+        }
+        pending_releases = unresolved;
+        if pending_releases.is_empty() {
+            break;
+        }
+    }
+
+    // 3. Dormant release groups that actually contain at least one dormant release.
+    let mut releases_of_group: HashMap<ReleaseGroupKey, Vec<&DormantReleaseOut>> = HashMap::new();
+    for rel in &out.releases {
+        releases_of_group.entry(rel.group).or_default().push(rel);
+    }
+    for &rg_id in &evidence.release_groups {
+        let Some(group_rels) = releases_of_group.get(&rg_id) else {
+            continue;
+        };
+        let preferred = library.groups.get(&rg_id).and_then(|g| g.preferred_release);
+        let display_rel = preferred
+            .and_then(|p| group_rels.iter().copied().find(|r| r.id == p))
+            .or_else(|| group_rels.iter().copied().min_by_key(|r| r.id));
+        let Some(display_rel) = display_rel else {
+            continue;
+        };
+        let facts = dormant_release_facts.get(&display_rel.id);
+        let edit = |field: &str| group_edits.get(&(Ref::Row(rg_id), field)).cloned();
+        let primary_type =
+            edit("primary_type").or_else(|| facts.and_then(|f| f.primary_type.clone()));
+        let secondary_types = facts.map(|f| f.secondary_types.clone()).unwrap_or_default();
+        let earliest = group_rels.iter().filter_map(|r| r.date.clone()).min();
+        let (first_date, first_year) = dated(
+            edit("original_date")
+                .or_else(|| {
+                    facts
+                        .and_then(|f| f.original_date.as_deref())
+                        .and_then(parse_date)
+                        .map(|(d, _)| d)
+                })
+                .or(earliest),
+        );
+        let presentation = library
+            .groups
+            .get(&rg_id)
+            .and_then(|g| g.presentation.clone());
+        out.groups.push(DormantGroupUpdate {
+            id: rg_id,
+            primary_type,
+            secondary_types,
+            first_date,
+            first_year,
+            display_release: display_rel.id,
+            presentation,
+        });
+    }
+
+    // 4. Dormant tracks (pinned FK pairs first, then origin/emptied/fact evidence).
+    for (tid, pinned_recs, item) in &evidence.tracks {
+        let mut distinct_pinned = Vec::new();
+        for &rec in pinned_recs {
+            if !distinct_pinned.contains(&rec) {
+                distinct_pinned.push(rec);
+            }
+        }
+        if distinct_pinned.len() > 1 {
+            return Err("dormant track has conflicting pinned recordings");
+        }
+        let pinned_rec = distinct_pinned.first().copied();
+        let eff_facts = effective_facts(item.as_ref());
+        let facts = eff_facts.as_ref();
+        let origin_item = item.as_ref().map(|i| i.source_item);
+        let track_spec = facts.and_then(dormant_track_credit_spec);
+        let title = track_edits
+            .get(&(Ref::Row(*tid), "title"))
+            .cloned()
+            .or_else(|| facts.and_then(title_of));
+        let raw_recording = pinned_rec
+            .or_else(|| item.as_ref().and_then(|i| i.paired_recording))
+            .or_else(|| {
+                rec_by_audio
+                    .get(&item.as_ref()?.audio?)
+                    .and_then(unique_copy)
+            })
+            .or_else(|| {
+                rec_by_mbid
+                    .get(facts?.recording_mbid.as_deref()?)
+                    .and_then(unique_copy)
+            })
+            .or_else(|| {
+                let artists = canonical_artists_of(track_spec.as_ref(), origin_item)?;
+                let matches = rec_by_key.get(&(normalize(title.as_deref()?), artists))?;
+                (matches.len() == 1)
+                    .then(|| matches.first().copied())
+                    .flatten()
+            })
+            .ok_or("dormant track has no provable recording")?;
+        let mut recording = raw_recording;
+        if pinned_rec.is_none()
+            && let Some(erev) = item.as_ref().and_then(|i| i.emptied_rev)
+        {
+            let mut hops = 0usize;
+            while let Some(&(next, mrev)) = evidence.recording_merges.get(&recording)
+                && mrev <= erev
+                && next != recording
+                && hops <= evidence.recording_merges.len()
+            {
+                recording = next;
+                hops += 1;
+            }
+        }
+
+        let rel_spec = facts.and_then(dormant_release_credit_spec);
+        let release = item
+            .as_ref()
+            .and_then(|i| i.paired_release)
+            .or_else(|| {
+                release_by_mbid
+                    .get(facts?.release_mbid.as_deref()?)
+                    .and_then(unique_copy)
+            })
+            .or_else(|| {
+                let album = facts.and_then(|f| f.album.as_deref())?;
+                let artists = canonical_artists_of(rel_spec.as_ref(), origin_item)?;
+                let candidates = releases_by_key.get(&(normalize(album), artists))?;
+                if candidates.len() == 1 {
+                    return candidates.first().map(|(r, _)| *r);
+                }
+                if let Some(folder) = origin_item
+                    .and_then(|it| live_items_by_id.get(&it))
+                    .map(|i| i.folder.as_str())
+                {
+                    let folder_hits: Vec<ReleaseKey> = candidates
+                        .iter()
+                        .filter(|(r, _)| {
+                            release_folders.get(r).is_some_and(|fs| fs.contains(folder))
+                        })
+                        .map(|(r, _)| *r)
+                        .collect();
+                    if folder_hits.len() == 1 {
+                        return folder_hits.first().copied();
+                    }
+                }
+                let want_date = facts
+                    .and_then(|f| f.date.as_deref())
+                    .and_then(parse_date)
+                    .map(|(d, _)| d);
+                let dated_hits: Vec<ReleaseKey> = candidates
+                    .iter()
+                    .filter(|(_, d)| *d == want_date)
+                    .map(|(r, _)| *r)
+                    .collect();
+                (dated_hits.len() == 1)
+                    .then(|| dated_hits.first().copied())
+                    .flatten()
+            });
+
+        let credit = track_spec
+            .as_ref()
+            .and_then(|s| ensure_credit(s, origin_item));
+        out.tracks.push(DormantTrackOut {
+            id: *tid,
+            recording,
+            release,
+            title,
+            credit,
+            disc: facts.and_then(|f| f.disc),
+            track: facts.and_then(|f| f.track),
+            duration_ms: facts.and_then(|f| f.duration_ms),
+            added_at_ms: item.as_ref().map(|i| i.first_seen_at_ms),
+        });
+    }
+
+    // 5. Remaining dormant artists (explicit edits only; never synthesize from normalized keys).
+    for &aid in &evidence.artists {
+        if let Some(upd) = resolved_artists.remove(&aid) {
+            out.artists.push(upd);
+            continue;
+        }
+        if let Some(name) = artist_edits.get(&(Ref::Row(aid), "name")).cloned() {
+            let match_name = normalize(&name);
+            out.artists.push(DormantArtistUpdate {
+                id: aid,
+                sort_name: name.clone(),
+                name,
+                match_name,
+            });
+        }
+    }
+
+    Ok(out)
 }

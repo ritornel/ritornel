@@ -175,6 +175,31 @@ fn insert_decision_with_id<T: Serialize>(
     Ok((connection.last_insert_rowid(), id))
 }
 
+/// Active recording-merge targets keyed by source recording with the exact
+/// `curation_decision.rev` at which each merge was decided.
+pub(crate) fn recording_merge_revs(
+    conn: &ritornel_store::CatalogProjection<'_>,
+) -> Result<HashMap<RecordingKey, (RecordingKey, i64)>, Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT d.record, d.rev FROM curation_decision d
+         WHERE d.kind = 'entity_merge'
+           AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
+         ORDER BY d.id ASC",
+    )?;
+    let mut out = HashMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (record, rev) = row?;
+        let rec: EntityMergeRecord = serde_json::from_str(&record)?;
+        if Kind::parse_entity_kind(&rec.entity_kind) == Some(Kind::Recording) {
+            out.insert(
+                RecordingKey::from_raw(rec.from_entity_id),
+                (RecordingKey::from_raw(rec.to_entity_id), rev),
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// Applies pre-fetched active `(id, kind, record)` rows from `curation_decision`
 /// onto `library`, skipping any IDs in `undone`.
 pub(crate) fn apply_active_decision_rows(
@@ -182,6 +207,7 @@ pub(crate) fn apply_active_decision_rows(
     decisions: Vec<(i64, String, String)>,
     undone: &HashSet<i64>,
     base_facts: Option<&mut HashMap<SourceItemKey, ritornel_domain::Facts>>,
+    rebuild_derived: bool,
 ) -> Result<(), Error> {
     let mut confirm_values: Vec<(i64, StoredValue)> = Vec::new();
     let mut raw_joins: Vec<StoredJoin> = Vec::new();
@@ -279,28 +305,38 @@ pub(crate) fn apply_active_decision_rows(
                 let rec: GroupChoiceRecord = serde_json::from_str(&record)?;
                 match kind.as_str() {
                     "release_group_choice" => {
-                        if let Some(rel_id) = rec.release_id
-                            && let Some(rel) =
-                                library.releases.get_mut(&ReleaseKey::from_raw(rel_id))
-                        {
-                            rel.chosen_group =
-                                Some(ReleaseGroupKey::from_raw(rec.release_group_id));
+                        if let Some(rel_id) = rec.release_id {
+                            let rk = ReleaseKey::from_raw(rel_id);
+                            let group = ReleaseGroupKey::from_raw(rec.release_group_id);
+                            if rebuild_derived {
+                                library
+                                    .releases
+                                    .entry(rk)
+                                    .and_modify(|rel| rel.chosen_group = Some(group))
+                                    .or_insert(ritornel_domain::library::ExistingRelease {
+                                        chosen_group: Some(group),
+                                        group,
+                                    });
+                            } else if let Some(rel) = library.releases.get_mut(&rk) {
+                                rel.chosen_group = Some(group);
+                            }
                         }
                     }
                     "group_presentation" => {
-                        if let Some(group) = library
-                            .groups
-                            .get_mut(&ReleaseGroupKey::from_raw(rec.release_group_id))
-                        {
+                        let gk = ReleaseGroupKey::from_raw(rec.release_group_id);
+                        if rebuild_derived {
+                            library.groups.entry(gk).or_default().presentation = rec.presentation;
+                        } else if let Some(group) = library.groups.get_mut(&gk) {
                             group.presentation = rec.presentation;
                         }
                     }
                     _ => {
-                        if let Some(group) = library
-                            .groups
-                            .get_mut(&ReleaseGroupKey::from_raw(rec.release_group_id))
-                        {
-                            group.preferred_release = rec.release_id.map(ReleaseKey::from_raw);
+                        let gk = ReleaseGroupKey::from_raw(rec.release_group_id);
+                        let pref = rec.release_id.map(ReleaseKey::from_raw);
+                        if rebuild_derived {
+                            library.groups.entry(gk).or_default().preferred_release = pref;
+                        } else if let Some(group) = library.groups.get_mut(&gk) {
+                            group.preferred_release = pref;
                         }
                     }
                 }
@@ -2206,16 +2242,5 @@ impl Catalog {
 }
 
 #[cfg(test)]
-mod tests {
-    use ritornel_contract::{DecisionId, Id, ProposalId};
-
-    #[test]
-    fn kept_ids_are_bare_and_read_as_their_kind() {
-        let id = Id::from_bytes([0x5a; 16]);
-        let proposal: Option<ProposalId> = super::kept_id(&id.to_string());
-        assert_eq!(proposal, Some(ProposalId::from(id)));
-        let typed = DecisionId::from(id).to_string();
-        let read: Option<DecisionId> = super::kept_id(&typed);
-        assert_eq!(read, None);
-    }
-}
+#[path = "curation_store_tests.rs"]
+mod tests;

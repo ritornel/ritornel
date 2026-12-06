@@ -19,7 +19,8 @@ use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm, FakeScrobble, SESSI
 use serde_json::Value;
 
 use super::support::{
-    ABORTED, Scratch, Server, WAIT, json, logs, null_output_command, ok, ritornelctl, until_every,
+    ABORTED, Scratch, Server, WAIT, json, logs, null_output_command, ok, restore_backup,
+    ritornelctl, until_every,
 };
 
 /// How long a track of the invented album is.
@@ -663,12 +664,8 @@ fn a_copied_or_restored_data_directory_scrobbles_nothing_until_scrobbling_is_tur
 
     // Put back from the backup, even where it was taken, it scrobbles
     // nothing until it is turned on again.
-    for name in ["server.db", "library.db"] {
-        for sidecar in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(data_dir.join(format!("{name}{sidecar}")));
-        }
-        std::fs::copy(backup.join(name), data_dir.join(name)).unwrap();
-    }
+    std::fs::remove_dir_all(&data_dir).unwrap();
+    restore_backup(&backup, &data_dir);
     let server = start(&data_dir, &fake, &[]);
     assert_eq!(since(&data_dir), Value::Null);
     assert!(logs(&data_dir).contains("put back from a backup"));

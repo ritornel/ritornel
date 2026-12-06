@@ -11,7 +11,9 @@ use ritornel_domain::Policy;
 use super::evidence::{EvidenceCache, build_evidence_cache, evidence_key};
 use super::plan::Plan;
 use super::resident::ResidentCatalog;
-use super::{CATALOG_PROJECT_METHOD, ProjectionWait, Resolved, unsigned, versions, watermarks};
+use super::{
+    CATALOG_PROJECT_METHOD, ExplicitMode, ProjectionWait, Resolved, unsigned, versions, watermarks,
+};
 use crate::{Error, WriteRequest, Written};
 
 /// Default timeout interactive writers wait for `ResolverTask` to project.
@@ -37,11 +39,6 @@ fn revs_catalog_consistent(store: &ritornel_store::LibraryStore, rev_a: i64, rev
     rev_a == rev_b
         || (rev_a > rev_b && store.write_revs_since(rev_b) == (false, false, false))
         || (rev_b > rev_a && store.write_revs_since(rev_a) == (false, false, false))
-}
-
-pub(super) enum ExplicitMode {
-    Resolve,
-    RebuildDisplay,
 }
 
 struct ExplicitJob {
@@ -431,7 +428,7 @@ fn sync_resident<'a>(
 struct CycleJob {
     request: WriteRequest,
     cancel: Option<crate::JobCancel>,
-    wipe_display: bool,
+    mode: ExplicitMode,
     explicit: bool,
 }
 
@@ -505,7 +502,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                 CycleJob {
                     request: job.request,
                     cancel: job.cancel,
-                    wipe_display: matches!(job.mode, ExplicitMode::RebuildDisplay),
+                    mode: job.mode,
                     explicit: true,
                 },
             ),
@@ -518,7 +515,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                         client: None,
                     },
                     cancel: None,
-                    wipe_display: false,
+                    mode: ExplicitMode::Resolve,
                     explicit: false,
                 },
             ),
@@ -626,7 +623,13 @@ fn run_projection_cycle(
             .items
             .iter()
             .any(|it| !it.retired && it.audio.is_some() && it.current.is_none());
-        if !job.wipe_display
+        let rebuild_derived = job.mode == ExplicitMode::RebuildDerived;
+        if rebuild_derived && db_proj_rev < target_cat_rev {
+            return Err(Error::Corrupt(
+                "backup library has unsettled catalog revisions",
+            ));
+        }
+        if job.mode == ExplicitMode::Resolve
             && !behind
             && !versions_stale
             && !has_unbound
@@ -636,16 +639,41 @@ fn run_projection_cycle(
             return Ok(None);
         }
 
-        let resolution = ritornel_domain::resolve(&state.library, policy);
+        if rebuild_derived {
+            if !state.shown.artists.is_empty()
+                || !state.shown.recordings.is_empty()
+                || !state.shown.releases.is_empty()
+            {
+                return Err(Error::Invalid(
+                    "rebuild_derived is restore-only and requires empty derived catalog tables",
+                ));
+            }
+            let mut facts = std::mem::take(&mut state.pending_facts);
+            shared
+                .store
+                .read_snapshot(|conn| super::resident::load_all_missing_facts(conn, &mut facts))?;
+            state.pending_facts = facts;
+            state.reset_and_apply_curation(true)?;
+        }
+        let resolution =
+            ritornel_domain::catalog::resolve_with_mode(&state.library, policy, rebuild_derived);
         let plan = Plan::build(
             resolution,
             &state.library,
             &state.shown,
             policy.version,
             state.pending_facts.clone(),
-            job.wipe_display,
+            job.mode,
         );
-        if plan.is_empty() && !behind && !job.wipe_display {
+        if rebuild_derived
+            && (!plan.new_entities().is_empty()
+                || plan.resolution().items.iter().any(|i| i.changed))
+        {
+            return Err(Error::Corrupt(
+                "restored catalog reconstruction diverged from durable entities",
+            ));
+        }
+        if plan.is_empty() && !behind && job.mode == ExplicitMode::Resolve {
             return Ok(None);
         }
         let new_entities = plan.new_entities();

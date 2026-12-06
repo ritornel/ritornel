@@ -1266,12 +1266,13 @@ impl<'a> Fold<'a> {
                                 item.id,
                                 &self.owner_recordings,
                                 |row| {
-                                    self.canonical(row) == row
+                                    (self.canonical(row) == row
                                         && !self.live_recordings.contains(&row)
                                         && !self.by_row.contains_key(&row)
                                         && !self.kept.contains(&row)
                                         && !self.founded.contains(&row)
-                                        && !excluded(self, row)
+                                        && !excluded(self, row))
+                                    .then_some(row)
                                 },
                             )?;
                             self.founded.insert(remembered).then_some(remembered)
