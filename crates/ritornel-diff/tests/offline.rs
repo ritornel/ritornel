@@ -1163,11 +1163,11 @@ fn prunes_orphan_artists_credits_in_parity_across_versions() {
             &format!(
                 "INSERT INTO entity VALUES
                    ({e_bare}, 'artist', X'aa000000000040008000000000000101', 2);
-                 INSERT INTO artist (id, public_id, display_name, rev) VALUES
+                 INSERT INTO artist (id, public_uuid, display_name, rev) VALUES
                    ({e_bare}, X'aa000000000040008000000000000101', 'Silent Drift', 2);
                  INSERT INTO entity VALUES
                    ({e_cred}, 'artist', X'aa000000000040008000000000000102', 2);
-                 INSERT INTO artist (id, public_id, display_name, rev) VALUES
+                 INSERT INTO artist (id, public_uuid, display_name, rev) VALUES
                    ({e_cred}, X'aa000000000040008000000000000102', 'Paper Anchor', 2);
                  INSERT INTO artist_credit VALUES (102, 'Paper Anchor', 2);
                  INSERT INTO artist_credit_name

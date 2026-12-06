@@ -1807,6 +1807,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     ("Sun", "Morning", "A Day"),
                     ("Sun Two", "Morning 2", "A Day 2"),
                     ("Book", "Chapter", "A Story"),
+                    ("Glacier", "Snow", "An Ice Age"),
                     ("Vex", "Static", "!!! Hello"),
                 ]) {
                     let (aid, apid) = alloc("artist")?;
@@ -2008,6 +2009,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         "aday",
         "aday 2",
         "astory",
+        "a nice",
         "zqx",
     ] {
         let mut hub = library.store.search(query_text, 10).unwrap();
@@ -2085,6 +2087,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     has_song("aday", "A Day");
     has_song("aday 2", "A Day 2");
     has_song("astory", "A Story");
+    has_song("a nice", "An Ice Age");
     has_song("another", "Another Way");
     let mut query_only = rusqlite::Connection::open(&replica_path).unwrap();
     query_only.execute_batch("PRAGMA query_only = ON;").unwrap();
@@ -2102,6 +2105,52 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         .filter_map(|a| a.name.as_deref())
         .collect();
     assert_eq!(pine_names, ["Pine", "Pinegrove", "The Pines"]);
+}
+
+#[test]
+fn hub_and_catalog_replica_answer_rated_at_least_identically() {
+    let library = played_and_rated();
+    let replica_path = library.scratch.path().join("rated-parity-catalog.db");
+    library.store.export_catalog_replica(&replica_path).unwrap();
+    let replica = rusqlite::Connection::open_with_flags(
+        &replica_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let rated_query = narrowed(Predicate::RatedAtLeast { rating: 70 });
+
+    let hub_songs = open(&library, ListKind::Songs, &rated_query);
+    let rep_songs: Vec<i64> =
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Songs, &rated_query, None, 0)
+            .unwrap()
+            .into_iter()
+            .map(|tracks| tracks[0].0)
+            .collect();
+    assert!(!hub_songs.ids.is_empty());
+    assert_eq!(hub_songs.ids, rep_songs);
+
+    let hub_albums = open(&library, ListKind::Albums, &rated_query);
+    let rep_albums =
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Albums, &rated_query, None, 0)
+            .unwrap();
+    let rep_album_ids: Vec<i64> = rep_albums
+        .iter()
+        .map(|tracks| {
+            let rel_id = tracks
+                .first()
+                .and_then(|(_, rel)| *rel)
+                .expect("album tile missing release_id");
+            replica
+                .query_row(
+                    "SELECT tile_key FROM release WHERE id = ?1",
+                    [rel_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        })
+        .collect();
+    assert!(!hub_albums.ids.is_empty());
+    assert_eq!(hub_albums.ids, rep_album_ids);
 }
 
 #[test]
@@ -2694,173 +2743,111 @@ fn removing_last_guest_track_drops_release_from_unfiltered_discography() {
     assert_eq!(shelf_left, 0);
 }
 
-#[test]
-fn incremental_track_rename_updates_only_affected_list_columns() {
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+#[derive(Clone, Copy)]
+struct SeedTrackSpec<'a> {
+    artist: &'a str,
+    album_artist: &'a str,
+    album: &'a str,
+    title: &'a str,
+    date: &'a str,
+    orig_date: &'a str,
+    mb_rel: &'a str,
+    rg_mb: Option<&'a str>,
+    seed: u8,
+    ts: i64,
+}
 
-    let library = library(30);
-    // Warm up resolver state cleanly so the next resolve is purely incremental.
-    library
-        .store
-        .resolve(WriteRequest {
-            method: "test.warmupResolve",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-
-    let (album_count, track_count, track_id, track_pid): (i64, i64, i64, crate::Id) = library
-        .store
-        .read(|conn| {
-            let albums: i64 =
-                conn.query_row("SELECT count(*) FROM release WHERE listed = 1", [], |r| {
-                    r.get(0)
-                })?;
-            let tracks: i64 = conn.query_row(
-                "SELECT count(*) FROM track WHERE filed_title IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )?;
-            let (tid, pid_bytes): (i64, Vec<u8>) = conn.query_row(
-                "SELECT id, public_uuid FROM track
-                 WHERE release_id IS NOT NULL AND filed_title IS NOT NULL
-                 ORDER BY id LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let bytes: [u8; 16] = pid_bytes.try_into().unwrap();
-            Ok((albums, tracks, tid, crate::Id::from_bytes(bytes)))
-        })
-        .unwrap();
-    assert!(
-        album_count >= 20,
-        "expected >= 20 albums, got {album_count}"
-    );
-    assert!(
-        track_count >= 20,
-        "expected >= 20 tracks, got {track_count}"
-    );
-
-    let upd_track = Arc::new(AtomicUsize::new(0));
-    let upd_release = Arc::new(AtomicUsize::new(0));
-    let upd_artist = Arc::new(AtomicUsize::new(0));
-    let (ut, ur, ua) = (
-        Arc::clone(&upd_track),
-        Arc::clone(&upd_release),
-        Arc::clone(&upd_artist),
-    );
-    library
-        .store
-        .run_on_writer_for_test(move |conn| {
-            conn.trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(move |ev: TraceEvent<'_>| {
-                    if let TraceEvent::Stmt(_, sql) = ev {
-                        let sql = sql.trim_start();
-                        if sql.starts_with("UPDATE track") {
-                            ut.fetch_add(1, Ordering::Relaxed);
-                        } else if sql.starts_with("UPDATE release ")
-                            || sql.starts_with("UPDATE release\n")
-                        {
-                            ur.fetch_add(1, Ordering::Relaxed);
-                        } else if sql.starts_with("UPDATE artist ")
-                            || sql.starts_with("UPDATE artist\n")
-                        {
-                            ua.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    library
-        .store
-        .set_metadata_edit(
-            WriteRequest {
-                method: "curation.editMetadata",
-                command: None,
-                client: None,
-            },
-            ritornel_domain::library::Kind::TrackAppearance,
-            track_pid,
-            "title",
-            "Incremental Renamed Song",
-        )
-        .unwrap();
-
-    library
-        .store
-        .run_on_writer_for_test(|conn| {
-            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
-            Ok(())
-        })
-        .unwrap();
-
-    let tr = upd_track.load(Ordering::Relaxed);
-    let rl = upd_release.load(Ordering::Relaxed);
-    let ar = upd_artist.load(Ordering::Relaxed);
-    assert!(
-        tr <= 3 && rl <= 3 && ar <= 1,
-        "incremental rename over-updated list columns: track={tr}, release={rl}, artist={ar}"
-    );
-    let filed_title: String = library
-        .store
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT filed_title FROM track WHERE id = ?1",
-                [track_id],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(filed_title, "incremental renamed song");
-
-    // Seed deterministic multi-release group + clean second album for the same artist,
-    // plus verify multi-release artist.listed and collapsed group shown_id/added_at_ms consistency.
+fn build_seed_payload(
+    path: String,
+    spec: SeedTrackSpec<'_>,
+    audio_hash: [u8; 32],
+) -> ritornel_domain::payload::Payload {
     use ritornel_domain::payload::{Audio, PAYLOAD_VERSION, Payload, Tag};
 
-    let multi_rg = "33333333-3333-4333-8333-333333333301";
-    let multi_specs = [
-        (
-            "Multi Group",
-            "First Ed Track",
-            "1990",
-            "1990",
-            "44444444-4444-4444-8444-444444444401",
-            Some(multi_rg),
-            10_i64,
-            1000_i64,
-        ),
-        (
-            "Multi Group",
-            "Second Ed Track",
-            "1995",
-            "1990",
-            "44444444-4444-4444-8444-444444444402",
-            Some(multi_rg),
-            11,
-            2000,
-        ),
-        (
-            "Clean Second Album",
-            "Clean Track",
-            "2001",
-            "2001",
-            "44444444-4444-4444-8444-444444444403",
-            None,
-            12,
-            3000,
-        ),
+    let tag = |k: &str, v: &str| Tag {
+        key: k.to_owned(),
+        block: Some("vorbis".to_owned()),
+        sub: None,
+        values: vec![v.to_owned()],
+        binary_len: None,
+    };
+    let mut tags = vec![
+        tag("TITLE", spec.title),
+        tag("ARTIST", spec.artist),
+        tag("ALBUMARTIST", spec.album_artist),
+        tag("ALBUM", spec.album),
+        tag("DATE", spec.date),
+        tag("ORIGINALDATE", spec.orig_date),
+        tag("TRACKNUMBER", "1"),
+        tag("MUSICBRAINZ_ALBUMID", spec.mb_rel),
     ];
+    if let Some(rg) = spec.rg_mb {
+        tags.push(tag("MUSICBRAINZ_RELEASEGROUPID", rg));
+    }
+    Payload {
+        v: PAYLOAD_VERSION,
+        path,
+        size: 1024,
+        mtime_ms: spec.ts,
+        container: Some("flac".to_owned()),
+        audio: Some(Audio {
+            hash_scheme: 1,
+            hash: blake3::Hash::from_bytes(audio_hash).to_hex().to_string(),
+            codec: "flac".to_owned(),
+            sample_rate: Some(44100),
+            channels: Some(2),
+            bits: Some(16),
+            duration_ms: 180_000,
+            packets: 1,
+            payload_bytes: 1024,
+            flac_md5: None,
+            opus_output_gain_q8: None,
+        }),
+        tags,
+        pictures: Vec::new(),
+        folder_images: Vec::new(),
+        error: None,
+    }
+}
+
+fn seed_track_items(
+    library: &Library,
+    method: &'static str,
+    base_id: i64,
+    specs: &[SeedTrackSpec<'_>],
+) {
+    struct OwnedSeedTrack {
+        artist: String,
+        album_artist: String,
+        album: String,
+        title: String,
+        date: String,
+        orig_date: String,
+        mb_rel: String,
+        rg_mb: Option<String>,
+        seed: u8,
+        ts: i64,
+    }
+    let owned: Vec<OwnedSeedTrack> = specs
+        .iter()
+        .map(|s| OwnedSeedTrack {
+            artist: s.artist.to_owned(),
+            album_artist: s.album_artist.to_owned(),
+            album: s.album.to_owned(),
+            title: s.title.to_owned(),
+            date: s.date.to_owned(),
+            orig_date: s.orig_date.to_owned(),
+            mb_rel: s.mb_rel.to_owned(),
+            rg_mb: s.rg_mb.map(str::to_owned),
+            seed: s.seed,
+            ts: s.ts,
+        })
+        .collect();
     library
         .store
         .write(
             WriteRequest {
-                method: "test.seedMultiReleaseArtist",
+                method,
                 command: None,
                 client: None,
             },
@@ -2872,12 +2859,12 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                     [],
                     |r| r.get(0),
                 )?;
-                let mut next = 970_000_i64;
-                for (album, title, date, orig_date, mb_rel, rg_mb, seed, ts) in multi_specs {
+                let mut next = base_id;
+                for item in &owned {
                     next += 1;
                     let asset_id = next;
-                    let asset_pid = crate::Id::new_v7(1010, [seed as u8; 10]);
-                    let audio_hash = [seed as u8; 32];
+                    let asset_pid = crate::Id::new_v7(1010, [item.seed; 10]);
+                    let audio_hash = [item.seed; 32];
                     conn.execute(
                         "INSERT INTO audio_asset
                            (id, public_uuid, hash_scheme, audio_hash, codec, sample_rate_hz,
@@ -2887,59 +2874,31 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                     )?;
                     next += 1;
                     let si_id = next;
-                    let si_pid = crate::Id::new_v7(1011, [seed as u8; 10]);
-                    let path = format!("Multi Release Artist/{album}/{seed:02} {title}.flac");
+                    let si_pid = crate::Id::new_v7(1011, [item.seed; 10]);
+                    let path = format!(
+                        "{}/{}/{:02} {}.flac",
+                        item.artist, item.album, item.seed, item.title
+                    );
                     conn.execute(
                         "INSERT INTO source_item
                            (id, public_uuid, source_instance_id, item_kind, provider_key,
                             size_bytes, mtime_ms, first_seen_at_ms, rev)
                          VALUES (?1, ?2, ?3, 'file', ?4, 1024, ?5, ?5, ?6)",
-                        (si_id, si_pid.as_bytes(), src_instance, &path, ts, rev),
+                        (si_id, si_pid.as_bytes(), src_instance, &path, item.ts, rev),
                     )?;
-                    let tag = |k: &str, v: &str| Tag {
-                        key: k.to_owned(),
-                        block: Some("vorbis".to_owned()),
-                        sub: None,
-                        values: vec![v.to_owned()],
-                        binary_len: None,
+                    let spec = SeedTrackSpec {
+                        artist: &item.artist,
+                        album_artist: &item.album_artist,
+                        album: &item.album,
+                        title: &item.title,
+                        date: &item.date,
+                        orig_date: &item.orig_date,
+                        mb_rel: &item.mb_rel,
+                        rg_mb: item.rg_mb.as_deref(),
+                        seed: item.seed,
+                        ts: item.ts,
                     };
-                    let mut tags = vec![
-                        tag("TITLE", title),
-                        tag("ARTIST", "Multi Release Artist"),
-                        tag("ALBUMARTIST", "Multi Release Artist"),
-                        tag("ALBUM", album),
-                        tag("DATE", date),
-                        tag("ORIGINALDATE", orig_date),
-                        tag("TRACKNUMBER", "1"),
-                        tag("MUSICBRAINZ_ALBUMID", mb_rel),
-                    ];
-                    if let Some(rg) = rg_mb {
-                        tags.push(tag("MUSICBRAINZ_RELEASEGROUPID", rg));
-                    }
-                    let payload = Payload {
-                        v: PAYLOAD_VERSION,
-                        path,
-                        size: 1024,
-                        mtime_ms: ts,
-                        container: Some("flac".to_owned()),
-                        audio: Some(Audio {
-                            hash_scheme: 1,
-                            hash: blake3::Hash::from_bytes(audio_hash).to_hex().to_string(),
-                            codec: "flac".to_owned(),
-                            sample_rate: Some(44100),
-                            channels: Some(2),
-                            bits: Some(16),
-                            duration_ms: 180_000,
-                            packets: 1,
-                            payload_bytes: 1024,
-                            flac_md5: None,
-                            opus_output_gain_q8: None,
-                        }),
-                        tags,
-                        pictures: Vec::new(),
-                        folder_images: Vec::new(),
-                        error: None,
-                    };
+                    let payload = build_seed_payload(path, spec, audio_hash);
                     let payload_json = serde_json::to_string(&payload).unwrap();
                     let payload_hash = *blake3::hash(payload_json.as_bytes()).as_bytes();
                     next += 1;
@@ -2955,7 +2914,7 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                             payload_hash.as_slice(),
                             &payload_json,
                             asset_id,
-                            ts,
+                            item.ts,
                             rev,
                         ),
                     )?;
@@ -2985,15 +2944,224 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
             },
         )
         .unwrap();
+}
+
+#[derive(Default)]
+struct WriteCounts {
+    track: usize,
+    release: usize,
+    artist: usize,
+    shelf: usize,
+}
+
+fn trace_write_counts(library: &Library, f: impl FnOnce()) -> WriteCounts {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let track = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicUsize::new(0));
+    let artist = Arc::new(AtomicUsize::new(0));
+    let shelf = Arc::new(AtomicUsize::new(0));
+    let (ut, ur, ua, us) = (
+        Arc::clone(&track),
+        Arc::clone(&release),
+        Arc::clone(&artist),
+        Arc::clone(&shelf),
+    );
+    library
+        .store
+        .run_on_writer_for_test(move |conn| {
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |ev: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = ev {
+                        let sql = sql.trim_start();
+                        if sql.starts_with("UPDATE track") {
+                            ut.fetch_add(1, Ordering::Relaxed);
+                        } else if sql.starts_with("UPDATE release ")
+                            || sql.starts_with("UPDATE release\n")
+                        {
+                            ur.fetch_add(1, Ordering::Relaxed);
+                        } else if sql.starts_with("UPDATE artist ")
+                            || sql.starts_with("UPDATE artist\n")
+                        {
+                            ua.fetch_add(1, Ordering::Relaxed);
+                        } else if sql.contains("artist_tile_shelf") && !sql.starts_with("SELECT ") {
+                            us.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f();
+    library
+        .store
+        .run_on_writer_for_test(|conn| {
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
+            Ok(())
+        })
+        .unwrap();
+    WriteCounts {
+        track: track.load(Ordering::Relaxed),
+        release: release.load(Ordering::Relaxed),
+        artist: artist.load(Ordering::Relaxed),
+        shelf: shelf.load(Ordering::Relaxed),
+    }
+}
+
+#[test]
+fn incremental_track_rename_updates_only_affected_list_columns() {
+    let library = library(30);
+    // Seed a 4-edition collapsed group plus a separate clean album for the same artist.
+    let four_rg = "33333333-3333-4333-8333-333333333301";
+    seed_track_items(
+        &library,
+        "test.seedFourEditionGroup",
+        970_000,
+        &[
+            SeedTrackSpec {
+                artist: "Multi Release Artist",
+                album_artist: "Multi Release Artist",
+                album: "Multi Group",
+                title: "First Ed Track",
+                date: "1990",
+                orig_date: "1990",
+                mb_rel: "44444444-4444-4444-8444-444444444401",
+                rg_mb: Some(four_rg),
+                seed: 10,
+                ts: 1000,
+            },
+            SeedTrackSpec {
+                artist: "Multi Release Artist",
+                album_artist: "Multi Release Artist",
+                album: "Multi Group",
+                title: "Second Ed Track",
+                date: "1995",
+                orig_date: "1990",
+                mb_rel: "44444444-4444-4444-8444-444444444402",
+                rg_mb: Some(four_rg),
+                seed: 11,
+                ts: 2000,
+            },
+            SeedTrackSpec {
+                artist: "Multi Release Artist",
+                album_artist: "Multi Release Artist",
+                album: "Multi Group",
+                title: "Third Ed Track",
+                date: "2000",
+                orig_date: "1990",
+                mb_rel: "44444444-4444-4444-8444-444444444403",
+                rg_mb: Some(four_rg),
+                seed: 12,
+                ts: 3000,
+            },
+            SeedTrackSpec {
+                artist: "Multi Release Artist",
+                album_artist: "Multi Release Artist",
+                album: "Multi Group",
+                title: "Fourth Ed Track",
+                date: "2005",
+                orig_date: "1990",
+                mb_rel: "44444444-4444-4444-8444-444444444404",
+                rg_mb: Some(four_rg),
+                seed: 13,
+                ts: 4000,
+            },
+            SeedTrackSpec {
+                artist: "Multi Release Artist",
+                album_artist: "Multi Release Artist",
+                album: "Clean Second Album",
+                title: "Clean Track",
+                date: "2001",
+                orig_date: "2001",
+                mb_rel: "44444444-4444-4444-8444-444444444405",
+                rg_mb: None,
+                seed: 14,
+                ts: 5000,
+            },
+        ],
+    );
     library
         .store
         .resolve(WriteRequest {
-            method: "test.resolveMultiReleaseArtist",
+            method: "test.warmupResolve",
             command: None,
             client: None,
         })
         .unwrap();
 
+    let (album_count, track_count, track_id, track_pid): (i64, i64, i64, crate::Id) = library
+        .store
+        .read(|conn| {
+            let albums: i64 =
+                conn.query_row("SELECT count(*) FROM release WHERE listed = 1", [], |r| {
+                    r.get(0)
+                })?;
+            let tracks: i64 = conn.query_row(
+                "SELECT count(*) FROM track WHERE filed_title IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            let (tid, pid_bytes): (i64, Vec<u8>) = conn.query_row(
+                "SELECT id, public_uuid FROM track WHERE display_title = 'First Ed Track'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let bytes: [u8; 16] = pid_bytes.try_into().unwrap();
+            Ok((albums, tracks, tid, crate::Id::from_bytes(bytes)))
+        })
+        .unwrap();
+    assert!(
+        album_count >= 20,
+        "expected >= 20 albums, got {album_count}"
+    );
+    assert!(
+        track_count >= 20,
+        "expected >= 20 tracks, got {track_count}"
+    );
+
+    let counts = trace_write_counts(&library, || {
+        library
+            .store
+            .set_metadata_edit(
+                WriteRequest {
+                    method: "curation.editMetadata",
+                    command: None,
+                    client: None,
+                },
+                ritornel_domain::library::Kind::TrackAppearance,
+                track_pid,
+                "title",
+                "Incremental Renamed Song",
+            )
+            .unwrap();
+    });
+    assert!(
+        counts.track <= 3 && counts.release == 0 && counts.artist == 0 && counts.shelf == 0,
+        "4-edition rename over-updated: track={}, release={}, artist={}, shelf={}",
+        counts.track,
+        counts.release,
+        counts.artist,
+        counts.shelf
+    );
+    let (filed_title, album_title, album_year): (String, Option<String>, Option<i64>) = library
+        .store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT filed_title, album_title, album_year FROM track WHERE id = ?1",
+                [track_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(filed_title, "incremental renamed song");
+    assert_eq!(album_title.as_deref(), Some("multi group"));
+    assert_eq!(album_year, Some(1990));
+
+    // Verify multi-release artist.listed & collapsed group shown_id/added_at_ms consistency.
     let (group_id, shown_rel, other_rel, artist_id, other_album_rel): (i64, i64, i64, i64, i64) =
         library
             .store
@@ -3011,7 +3179,8 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                 )?;
                 let or: i64 = conn.query_row(
                     "SELECT id FROM release
-                     WHERE release_group_id = ?1 AND id <> ?2",
+                     WHERE release_group_id = ?1 AND id <> ?2
+                     ORDER BY display_year, id LIMIT 1",
                     (gid, sr),
                     |r| r.get(0),
                 )?;
@@ -3024,8 +3193,6 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
             })
             .unwrap();
 
-    // Retire shown_rel's source items; other_rel must become shown with its own added_at_ms,
-    // and artist_id must remain listed = 1 via untouched releases.
     library
         .store
         .write(
@@ -3145,169 +3312,255 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
     assert_eq!(final_artist_listed, 0);
 }
 
-#[test]
-fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
-    use ritornel_domain::payload::{Audio, PAYLOAD_VERSION, Payload, Tag};
+const GUEST_BASE_SPEC: SeedTrackSpec<'static> = SeedTrackSpec {
+    artist: "Returning Guest",
+    album_artist: "Headliner Act",
+    album: "Headliner LP",
+    title: "Feature Song",
+    date: "2005",
+    orig_date: "2005",
+    mb_rel: "55555555-5555-4555-8555-555555555501",
+    rg_mb: None,
+    seed: 21,
+    ts: 1000,
+};
 
-    let library = library(1);
-    let mb_rg = "11111111-1111-4111-8111-111111111111";
-    let specs = [
-        (
-            "Expanded Year Album",
-            "Alpha 1990",
-            "1990",
-            "1990",
-            "22222222-2222-4222-8222-222222222201",
-            Some(mb_rg),
-            1,
-        ),
-        (
-            "Expanded Year Album",
-            "Reissue 2020",
-            "2020",
-            "1990",
-            "22222222-2222-4222-8222-222222222202",
-            Some(mb_rg),
-            2,
-        ),
-        (
-            "Middle Era Album",
-            "Middle 2000",
-            "2000",
-            "2000",
-            "22222222-2222-4222-8222-222222222203",
-            None,
-            3,
-        ),
-    ];
+fn seed_guest_track(library: &Library) -> (i64, crate::Id, i64, i64, String) {
+    seed_track_items(
+        library,
+        "test.seedReturningGuest",
+        960_000,
+        &[GUEST_BASE_SPEC],
+    );
+    library
+        .store
+        .resolve(WriteRequest {
+            method: "test.resolveInitialGuest",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+    library
+        .store
+        .read(|conn| {
+            let gid: i64 = conn.query_row(
+                "SELECT id FROM artist WHERE display_name = 'Returning Guest'",
+                [],
+                |r| r.get(0),
+            )?;
+            let (pid_bytes, sid, aid, path): (Vec<u8>, i64, i64, String) = conn.query_row(
+                "SELECT t.public_uuid, si.id, sr.audio_asset_id, si.provider_key
+                 FROM track t
+                 JOIN placement pl ON pl.track_id = t.id
+                 JOIN source_item si ON si.id = pl.source_item_id
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                 WHERE t.display_title = 'Feature Song'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            let bytes: [u8; 16] = pid_bytes.try_into().unwrap();
+            Ok((gid, crate::Id::from_bytes(bytes), sid, aid, path))
+        })
+        .unwrap()
+}
+
+fn retag_guest_track(
+    library: &Library,
+    si_id: i64,
+    asset_id: i64,
+    path: &str,
+    rev_no: i64,
+    artist: &'static str,
+) {
+    let path_owned = path.to_owned();
+    let spec = SeedTrackSpec {
+        artist,
+        ts: 1000 + rev_no,
+        ..GUEST_BASE_SPEC
+    };
     library
         .store
         .write(
             WriteRequest {
-                method: "test.seedExpandedSongsSort",
+                method: "test.retagGuestTrack",
                 command: None,
                 client: None,
             },
             move |write| {
                 let conn = write.connection();
                 let rev = write.rev();
-                let src_instance: i64 = conn.query_row(
-                    "SELECT min(id) FROM source WHERE kind <> 'cache'",
-                    [],
-                    |r| r.get(0),
+                let payload = build_seed_payload(path_owned, spec, [21; 32]);
+                let json = serde_json::to_string(&payload).unwrap();
+                let hash = *blake3::hash(json.as_bytes()).as_bytes();
+                let rev_id = 965_000 + rev_no;
+                conn.execute(
+                    "INSERT INTO source_item_revision
+                       (id, source_item_id, revision_no, payload_hash, payload_zstd,
+                        audio_asset_id, observed_at_ms, rev, container)
+                     VALUES (?1, ?2, ?3, ?4, zstd_compress(?5), ?6, 2000, ?7, 'flac')",
+                    (rev_id, si_id, rev_no, hash.as_slice(), &json, asset_id, rev),
                 )?;
-                let mut next = 980_000_i64;
-                for (album, title, date, orig_date, mb_rel, rg_mb, seed) in specs {
-                    next += 1;
-                    let asset_id = next;
-                    let asset_pid = crate::Id::new_v7(1000, [seed; 10]);
-                    let audio_hash = [seed; 32];
-                    conn.execute(
-                        "INSERT INTO audio_asset
-                           (id, public_uuid, hash_scheme, audio_hash, codec, sample_rate_hz,
-                            channel_layout, bit_depth, bitrate_kbps, lossless, duration_ms, rev)
-                         VALUES (?1, ?2, 1, ?3, 'flac', 44100, 'stereo', 16, 900, 1, 180000, ?4)",
-                        (asset_id, asset_pid.as_bytes(), audio_hash.as_slice(), rev),
-                    )?;
-                    next += 1;
-                    let si_id = next;
-                    let si_pid = crate::Id::new_v7(1001, [seed; 10]);
-                    let path = format!("Expanded Year Artist/{album}/{seed:02} {title}.flac");
-                    conn.execute(
-                        "INSERT INTO source_item
-                           (id, public_uuid, source_instance_id, item_kind, provider_key,
-                            size_bytes, mtime_ms, first_seen_at_ms, rev)
-                         VALUES (?1, ?2, ?3, 'file', ?4, 1024, 1000, 1000, ?5)",
-                        (si_id, si_pid.as_bytes(), src_instance, &path, rev),
-                    )?;
-                    let tag = |k: &str, v: &str| Tag {
-                        key: k.to_owned(),
-                        block: Some("vorbis".to_owned()),
-                        sub: None,
-                        values: vec![v.to_owned()],
-                        binary_len: None,
-                    };
-                    let mut tags = vec![
-                        tag("TITLE", title),
-                        tag("ARTIST", "Expanded Year Artist"),
-                        tag("ALBUMARTIST", "Expanded Year Artist"),
-                        tag("ALBUM", album),
-                        tag("DATE", date),
-                        tag("ORIGINALDATE", orig_date),
-                        tag("TRACKNUMBER", "1"),
-                        tag("MUSICBRAINZ_ALBUMID", mb_rel),
-                    ];
-                    if let Some(rg) = rg_mb {
-                        tags.push(tag("MUSICBRAINZ_RELEASEGROUPID", rg));
-                    }
-                    let payload = Payload {
-                        v: PAYLOAD_VERSION,
-                        path,
-                        size: 1024,
-                        mtime_ms: 1000,
-                        container: Some("flac".to_owned()),
-                        audio: Some(Audio {
-                            hash_scheme: 1,
-                            hash: blake3::Hash::from_bytes(audio_hash).to_hex().to_string(),
-                            codec: "flac".to_owned(),
-                            sample_rate: Some(44100),
-                            channels: Some(2),
-                            bits: Some(16),
-                            duration_ms: 180_000,
-                            packets: 1,
-                            payload_bytes: 1024,
-                            flac_md5: None,
-                            opus_output_gain_q8: None,
-                        }),
-                        tags,
-                        pictures: Vec::new(),
-                        folder_images: Vec::new(),
-                        error: None,
-                    };
-                    let payload_json = serde_json::to_string(&payload).unwrap();
-                    let payload_hash = *blake3::hash(payload_json.as_bytes()).as_bytes();
-                    next += 1;
-                    let rev_id = next;
-                    conn.execute(
-                        "INSERT INTO source_item_revision
-                           (id, source_item_id, revision_no, payload_hash, payload_zstd,
-                            audio_asset_id, observed_at_ms, rev, container)
-                         VALUES (?1, ?2, 1, ?3, zstd_compress(?4), ?5, 1000, ?6, 'flac')",
-                        (
-                            rev_id,
-                            si_id,
-                            payload_hash.as_slice(),
-                            &payload_json,
-                            asset_id,
-                            rev,
-                        ),
-                    )?;
-                    conn.execute(
-                        "UPDATE source_item SET current_revision_id = ?1 WHERE id = ?2",
-                        (rev_id, si_id),
-                    )?;
-                    let claims = ritornel_domain::extract(&payload);
-                    let facts = crate::resolver_task::facts_upsert(rev_id, &claims).unwrap();
-                    conn.execute(
-                        "INSERT INTO source_item_facts
-                           (revision_id, extractor_version, claims_json, has_mbid,
-                            has_original_date_year, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        (
-                            facts.revision_id,
-                            ritornel_domain::EXTRACTOR_VERSION,
-                            facts.claims_json,
-                            i64::from(facts.has_mbid),
-                            i64::from(facts.has_original_date_year),
-                            rev,
-                        ),
-                    )?;
-                }
+                conn.execute(
+                    "UPDATE source_item SET current_revision_id = ?1, rev = ?2 WHERE id = ?3",
+                    (rev_id, rev, si_id),
+                )?;
+                let claims = ritornel_domain::extract(&payload);
+                let facts = crate::resolver_task::facts_upsert(rev_id, &claims).unwrap();
+                conn.execute(
+                    "INSERT INTO source_item_facts
+                       (revision_id, extractor_version, claims_json, has_mbid,
+                        has_original_date_year, rev)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    (
+                        facts.revision_id,
+                        ritornel_domain::EXTRACTOR_VERSION,
+                        facts.claims_json,
+                        i64::from(facts.has_mbid),
+                        i64::from(facts.has_original_date_year),
+                        rev,
+                    ),
+                )?;
                 write.advance_catalog_revision();
                 Ok(String::new())
             },
         )
         .unwrap();
+    library
+        .store
+        .resolve(WriteRequest {
+            method: "test.resolveGuestChange",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn already_departed_artist_does_not_repeat_updates() {
+    let library = library(3);
+    let (guest_id, track_pid, si_id, asset_id, path) = seed_guest_track(&library);
+    retag_guest_track(&library, si_id, asset_id, &path, 2, "Headliner Act");
+    let cleared_filed: Option<String> = library
+        .store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT filed_name FROM artist WHERE id = ?1",
+                [guest_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(cleared_filed, None);
+
+    let counts = trace_write_counts(&library, || {
+        library
+            .store
+            .set_metadata_edit(
+                WriteRequest {
+                    method: "curation.editMetadata",
+                    command: None,
+                    client: None,
+                },
+                ritornel_domain::library::Kind::TrackAppearance,
+                track_pid,
+                "title",
+                "Feature Song (Edited)",
+            )
+            .unwrap();
+    });
+    assert_eq!(counts.artist, 0, "already-departed artist triggered UPDATE");
+    assert_eq!(counts.release, 0);
+    assert_eq!(counts.shelf, 0);
+    assert!(counts.track <= 3);
+}
+
+#[test]
+fn returning_guest_artist_restores_filed_name() {
+    let library = library(3);
+    let (guest_id, _track_pid, si_id, asset_id, path) = seed_guest_track(&library);
+    retag_guest_track(&library, si_id, asset_id, &path, 2, "Headliner Act");
+    retag_guest_track(&library, si_id, asset_id, &path, 3, "Returning Guest");
+
+    let after_restore: (i64, Option<String>) = library
+        .store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT listed, filed_name FROM artist WHERE id = ?1",
+                [guest_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(after_restore, (0, Some("returning guest".to_owned())));
+
+    library
+        .store
+        .rebuild_display(WriteRequest {
+            method: "test.rebuildDisplay",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+    let after_rebuild: (i64, Option<String>) = library
+        .store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT listed, filed_name FROM artist WHERE id = ?1",
+                [guest_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(after_restore, after_rebuild);
+}
+
+#[test]
+fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
+    let library = library(1);
+    let mb_rg = "11111111-1111-4111-8111-111111111111";
+    seed_track_items(
+        &library,
+        "test.seedExpandedSongsSort",
+        980_000,
+        &[
+            SeedTrackSpec {
+                artist: "Expanded Year Artist",
+                album_artist: "Expanded Year Artist",
+                album: "Expanded Year Album",
+                title: "Alpha 1990",
+                date: "1990",
+                orig_date: "1990",
+                mb_rel: "22222222-2222-4222-8222-222222222201",
+                rg_mb: Some(mb_rg),
+                seed: 1,
+                ts: 1000,
+            },
+            SeedTrackSpec {
+                artist: "Expanded Year Artist",
+                album_artist: "Expanded Year Artist",
+                album: "Expanded Year Album",
+                title: "Reissue 2020",
+                date: "2020",
+                orig_date: "1990",
+                mb_rel: "22222222-2222-4222-8222-222222222202",
+                rg_mb: Some(mb_rg),
+                seed: 2,
+                ts: 1000,
+            },
+            SeedTrackSpec {
+                artist: "Expanded Year Artist",
+                album_artist: "Expanded Year Artist",
+                album: "Middle Era Album",
+                title: "Middle 2000",
+                date: "2000",
+                orig_date: "2000",
+                mb_rel: "22222222-2222-4222-8222-222222222203",
+                rg_mb: None,
+                seed: 3,
+                ts: 1000,
+            },
+        ],
+    );
     library
         .store
         .resolve(WriteRequest {
@@ -3415,11 +3668,11 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
 
     assert_eq!(
         hub_all.ids, rep_all_ids,
-        "hub vs replica unfiltered order mismatch"
+        "hub vs replica unfiltered mismatch"
     );
     assert_eq!(
         hub_artist.ids, rep_artist_ids,
-        "hub vs replica artist-filtered order mismatch"
+        "hub vs replica artist mismatch"
     );
     let subset_from_unfiltered: Vec<i64> = hub_all
         .ids

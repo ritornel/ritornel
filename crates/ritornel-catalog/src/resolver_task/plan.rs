@@ -46,6 +46,7 @@ pub(crate) struct Plan {
     group_shows: Vec<bool>,
     releases: Vec<bool>,
     appearances: Vec<bool>,
+    app_tile_dirty: Vec<bool>,
     search: Vec<Option<(String, String, String)>>,
     unsearchable: Vec<TrackKey>,
     rekeyed: Vec<(ArtistIdKey, Option<String>)>,
@@ -58,6 +59,7 @@ pub(crate) struct Plan {
     emptied_entities: HashSet<(Kind, EntityKey)>,
     unrecorded_empties: EntityMembers,
     departed_artists: Vec<i64>,
+    returning_artists: Vec<i64>,
     recredited_artists: Vec<i64>,
     history: HistoryInputs,
     versions: bool,
@@ -227,7 +229,8 @@ impl Plan {
                 }
             })
             .collect();
-        let (mut appearances, mut search) = (Vec::new(), Vec::new());
+        let (mut appearances, mut app_tile_dirty, mut search) =
+            (Vec::new(), Vec::new(), Vec::new());
         let fold = crate::list::fold::fold;
         for o in &resolution.appearances {
             let held = o.r.row().and_then(|r| shown.appearances.get(&r));
@@ -249,6 +252,12 @@ impl Plan {
                         }
                         None => true,
                     },
+            );
+            app_tile_dirty.push(
+                wipe_display
+                    || held.is_none_or(|(_, c, _, _, _, add)| {
+                        !same_ref(credit(o.credit), *c) || *add != o.added_at_ms
+                    }),
             );
             let text = (
                 fold(o.title.as_deref().unwrap_or_default()),
@@ -416,12 +425,14 @@ impl Plan {
             .iter()
             .filter_map(|o| o.r.row())
             .collect();
-        let departed_artists = shown
-            .artists
-            .keys()
-            .filter(|k| !after_artists.contains(k))
-            .map(|k| k.raw())
-            .collect();
+        let raw_diff = |a: &HashSet<ArtistIdKey>, b: &HashSet<ArtistIdKey>| -> Vec<i64> {
+            a.iter()
+                .filter(|k| !b.contains(k))
+                .map(|k| k.raw())
+                .collect()
+        };
+        let departed_artists = raw_diff(&shown.live_artists, &after_artists);
+        let returning_artists = raw_diff(&after_artists, &shown.live_artists);
         let mut plan = Self {
             resolution,
             item_retired,
@@ -435,6 +446,7 @@ impl Plan {
             group_shows,
             releases,
             appearances,
+            app_tile_dirty,
             search,
             unsearchable,
             rekeyed,
@@ -447,6 +459,7 @@ impl Plan {
             emptied_entities,
             unrecorded_empties,
             departed_artists,
+            returning_artists,
             recredited_artists,
             history,
             versions: false,
@@ -1018,6 +1031,7 @@ impl Plan {
             .zip(&self.artists)
             .filter_map(|((_, &aid), &d)| d.then_some(aid))
             .chain(self.recredited_artists.iter().copied())
+            .chain(self.returning_artists.iter().copied())
             .collect();
         let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
         let mut dt = (HashSet::new(), HashSet::new());
@@ -1065,10 +1079,7 @@ impl Plan {
             let ak = (Kind::TrackAppearance, EntityKey::from_raw(app_id));
             let new_live = after_live.contains_key(&ak) && !self.before_live.contains_key(&ak);
             let rel_id = app.release.and_then(|ri| release_rows.get(ri).copied());
-            let rec_id = match app.recording {
-                Ref::Row(r) => Some(r.raw()),
-                Ref::New(ri) => recording_rows.get(ri).copied(),
-            };
+            let rec_id = recording(app.recording).ok();
             let old = app.r.row().and_then(|k| self.existing_appearances.get(&k));
             let moved = old.is_some_and(|&(o_rec, o_rel)| {
                 Some(o_rec.raw()) != rec_id || o_rel.map(ReleaseKey::raw) != rel_id
@@ -1080,7 +1091,9 @@ impl Plan {
                     .and_then(|ri| res.releases.get(ri))
                     .and_then(|r| group_rows.get(r.group).copied());
                 let tdirty = new_live || moved || app.r.row().is_none();
-                mark(&mut dt, rel_id, gid, tdirty);
+                if tdirty || flag(&self.app_tile_dirty, i) {
+                    mark(&mut dt, rel_id, gid, tdirty);
+                }
                 if let Some(&(_, Some(old_rel))) = old
                     && Some(old_rel.raw()) != rel_id
                 {

@@ -409,6 +409,11 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
                     .into_iter()
                     .filter_map(|p| first_word.strip_prefix(p)),
             )
+            .chain(
+                ["the", "an", "a"]
+                    .into_iter()
+                    .filter_map(|p| typed.squashed.strip_prefix(p)),
+            )
         {
             if let Some(ch) = rest.trim_start().chars().next()
                 && !leads.contains(&ch)
@@ -519,7 +524,7 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
     // their recording. A song on several records is listed once: on a
     // record rather than loose, and then the first that came into the
     // library.
-    let found: Vec<Found> = by_recording
+    let mut found: Vec<Found> = by_recording
         .values()
         .map(|k| Found {
             key: k.key,
@@ -529,7 +534,6 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
         })
         .collect();
     let pairs: Vec<(i64, i64)> = by_recording.iter().map(|(&r, k)| (k.key, r)).collect();
-    let mut found = found;
     add_plays(connection, &mut found, pairs)?;
     Ok(rank(found, limit))
 }

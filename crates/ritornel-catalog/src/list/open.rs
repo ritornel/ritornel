@@ -530,43 +530,37 @@ fn release(row: &rusqlite::Row<'_>) -> Result<Release, Error> {
 /// whole), and the releases of those credits by
 /// `release_display_artist_credit`.
 fn releases_by(connection: &Connection, artist: i64) -> Result<Vec<i64>, Error> {
-    let mut statement = connection.prepare(
-        "SELECT r.id FROM release r
-         WHERE r.tile_key IS NOT NULL
-           AND r.display_artist_credit_id IN (
-             SELECT acn.artist_credit_id
-             FROM artist_credit_name acn
-             LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
-             WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)",
-    )?;
-    let mut found = Vec::new();
-    let mut rows = statement.query([artist])?;
-    while let Some(row) = rows.next()? {
-        found.push(row.get(0)?);
-    }
-    Ok(found)
+    Ok(connection
+        .prepare(
+            "SELECT r.id FROM release r
+             WHERE r.tile_key IS NOT NULL
+               AND r.display_artist_credit_id IN (
+                 SELECT acn.artist_credit_id
+                 FROM artist_credit_name acn
+                 LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+                 WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)",
+        )?
+        .query_map([artist], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
 /// The live releases that have a song whose credit names the artist with
 /// this key. There is no index on a song's credit, so this reads every
 /// song: measured at 100,000 records in the report of the pages' work.
 fn releases_crediting(connection: &Connection, artist: i64) -> Result<HashSet<i64>, Error> {
-    let mut statement = connection.prepare(
-        "SELECT DISTINCT ta.release_id FROM track ta
-         WHERE ta.filed_title IS NOT NULL
-           AND ta.release_id IS NOT NULL
-           AND ta.display_artist_credit_id IN (
-             SELECT acn.artist_credit_id
-             FROM artist_credit_name acn
-             LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
-             WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)",
-    )?;
-    let mut found = HashSet::new();
-    let mut rows = statement.query([artist])?;
-    while let Some(row) = rows.next()? {
-        found.insert(row.get(0)?);
-    }
-    Ok(found)
+    Ok(connection
+        .prepare(
+            "SELECT DISTINCT ta.release_id FROM track ta
+             WHERE ta.filed_title IS NOT NULL
+               AND ta.release_id IS NOT NULL
+               AND ta.display_artist_credit_id IN (
+                 SELECT acn.artist_credit_id
+                 FROM artist_credit_name acn
+                 LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+                 WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)",
+        )?
+        .query_map([artist], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
 /// The shelf a record goes on in the discography of the artist a list is
@@ -1245,10 +1239,10 @@ fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Fil
             "SELECT r.id FROM release r WHERE r.tile_key = ?1 AND r.listed = 1"
         }
     };
-    let release: Option<Option<i64>> = connection
-        .query_row(sql, [key], |row| row.get(0))
-        .optional()?;
-    let release = match release {
+    let release = match connection
+        .query_row(sql, [key], |row| row.get::<_, Option<i64>>(0))
+        .optional()?
+    {
         Some(Some(key)) => key,
         Some(None) if resolved.kind == ListKind::Songs => return Ok(Filed::Loose),
         _ => return Ok(Filed::Gone),
