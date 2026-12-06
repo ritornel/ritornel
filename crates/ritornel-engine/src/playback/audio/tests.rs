@@ -7,7 +7,7 @@
 
 use crate::playback::Catalog;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::decode::{self, OutputSpec, Source};
@@ -16,6 +16,7 @@ use crate::playback::arriving::Arriving;
 use crate::playback::renderer::{
     End, Event, FileFacts, Progress, RenderError, Renderer, ReplayGain, TrackMeta,
 };
+use crate::testing::StopOnDrop;
 
 /// A track of which nothing is known: a renderer that decodes asks nothing.
 const NO_META: TrackMeta = TrackMeta {
@@ -2403,22 +2404,33 @@ impl Coming {
         super::ready(&self.path, &self.arriving, (start_ms, ahead_ms), || true)
     }
 
-    /// Brings what it takes to play it from its start, and no more.
-    fn bring_start(&self, whole: &[u8]) {
+    /// Feed only while the reader needs bytes. The last write finishes before this returns.
+    fn with_feeder<T>(
+        &self,
+        whole: &[u8],
+        piece: usize,
+        needed: u64,
+        read: impl FnOnce() -> T,
+    ) -> T {
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
+            let _stop = StopOnDrop(&stop);
             scope.spawn(|| {
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    if self.arriving.is_waited_for() {
-                        self.arriving.bring(whole, 400);
+                while !stop.load(Ordering::SeqCst) {
+                    if self.arriving.waits_for_bytes(needed) {
+                        self.arriving.bring(whole, piece);
                     }
                     std::thread::yield_now();
                 }
             });
-            let readied = self.ready(0, 20);
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(readied, super::Readied::Ready);
-        });
+            read()
+        })
+    }
+
+    /// Brings what it takes to play it from its start, and no more.
+    fn bring_start(&self, whole: &[u8]) {
+        let readied = self.with_feeder(whole, 400, 1, || self.ready(0, 20));
+        assert_eq!(readied, super::Readied::Ready);
         assert!(self.arriving.come() < whole.len() as u64);
     }
 
@@ -2453,33 +2465,15 @@ fn a_track_plays_as_it_arrives_to_the_sample_from_any_place_in_it() {
             for lead in [1, 4096] {
                 let whole = decoded(name, start_ms, AS_IS);
                 let (coming, bytes) = Coming::of(name, lead);
-                let stop = AtomicBool::new(false);
-                let samples = std::thread::scope(|scope| {
-                    // Only what is waited for is brought, so that each read
-                    // that can wait does.
-                    scope.spawn(|| {
-                        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            if coming.arriving.is_waited_for() {
-                                coming.arriving.bring(&bytes, 200);
-                            }
-                            std::thread::yield_now();
-                        }
-                    });
-                    let readied = coming.ready(start_ms, 20);
-                    let came = coming.arriving.come();
+                let readied = coming.with_feeder(&bytes, 200, 1, || coming.ready(start_ms, 20));
+                assert_eq!(readied, super::Readied::Ready, "{name} at {start_ms}");
+                let came = coming.arriving.come();
+                let samples = coming.with_feeder(&bytes, 200, lead, || {
                     let source = coming.source(start_ms).unwrap();
-                    // Opened with the player held, it waited for nothing.
+                    // Only a new wait during open could have brought more bytes.
                     assert_eq!(coming.arriving.come(), came, "{name} at {start_ms}");
                     source.wait.play(Default::default(), Default::default());
-                    let mut samples = Vec::new();
-                    decode::run(source, AS_IS, &AtomicBool::new(false), &mut |frames| {
-                        samples.extend_from_slice(frames);
-                        true
-                    })
-                    .unwrap();
-                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                    assert_eq!(readied, super::Readied::Ready, "{name} at {start_ms}");
-                    samples
+                    decoded_source(source, AS_IS)
                 });
                 assert!(samples == whole, "{name} at {start_ms}, a lead of {lead}");
             }
@@ -2601,7 +2595,7 @@ fn a_track_let_go_of_as_it_waits_is_let_go_of_at_once() {
     renderer.unload();
     let (_, end) = ended(&renderer.drain(), 1).unwrap();
     assert_eq!(end, End::Replaced);
-    assert!(!coming.arriving.is_waited_for());
+    assert!(!coming.arriving.waits_for_bytes(1));
 }
 
 #[test]
