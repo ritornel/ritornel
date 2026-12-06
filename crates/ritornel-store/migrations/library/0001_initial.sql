@@ -22,7 +22,7 @@ CREATE TABLE library_meta (
   hub_server_id     INTEGER REFERENCES server(id),   -- NULL means released: no server may write
   hub_epoch         INTEGER NOT NULL,                -- raised by every release and adopt
   rev               INTEGER NOT NULL,                -- the revision counter itself: this row changes in every write transaction
-  derived_schema_version INTEGER NOT NULL DEFAULT 1 CHECK (derived_schema_version > 0),
+  derived_schema_version INTEGER NOT NULL DEFAULT 0 CHECK (derived_schema_version >= 0),
   normalizer_version INTEGER NOT NULL DEFAULT 1 CHECK (normalizer_version > 0),
   created_at_ms     INTEGER NOT NULL,
   history_input_revision INTEGER NOT NULL DEFAULT 0,

@@ -1275,6 +1275,13 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
         )
         .unwrap();
         conn.execute(
+            "INSERT INTO artist_key
+               (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
+             VALUES ('name', 'legacy band', 10, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO assignment
                (id, source_item_id, recording_id, appearance_id, decision_id,
                 effective_from_ms, rev)
@@ -2146,4 +2153,269 @@ fn cold_restart_after_retirement_clears_departed_rows() {
         .unwrap();
     assert_eq!(counts, (0, 0, 0));
     reopened.close().unwrap();
+}
+
+#[test]
+fn migrated_v01_normalizer_3_library_catches_up_without_artist_key_conflict() {
+    let scratch = crate::testing::Scratch::new();
+    let v01 = scratch.path().join("v01-library.db");
+    {
+        let mut conn = rusqlite::Connection::open(&v01).unwrap();
+        crate::testing::library_at_schema_twelve(&mut conn);
+        crate::testing::in_place(&mut conn, 16);
+        // Set v0.1 identity.versions normalizer=3 and stamp artist 17 ('harbour lights +')
+        // with normalizer_version=3 in artist_key, matching a normalizer-3 v0.1 library.
+        conn.execute_batch(
+            "UPDATE library_setting
+             SET value_json = '{\"extractor\":1,\"resolver\":2,\"normalizer\":3}'
+             WHERE key = 'identity.versions';
+             UPDATE artist
+             SET display_name = 'Harbour Lights +',
+                 display_sort_name = 'Harbour Lights +',
+                 match_name = 'harbour lights +'
+             WHERE id = 17;
+             UPDATE artist_credit SET display_text = 'Harbour Lights +' WHERE id = 17;
+             UPDATE artist_credit_name SET credited_name = 'Harbour Lights +' WHERE artist_id = 17;
+             UPDATE artist_key
+             SET key_value = 'harbour lights +', normalizer_version = 3
+             WHERE artist_id = 17 AND key_kind = 'name';
+             UPDATE source_item_facts
+             SET claims_json = replace(claims_json, 'Glass Harbor', 'Harbour Lights +');",
+        )
+        .unwrap();
+    }
+    let db_path = crate::testing::import(&v01);
+
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
+    let entropy = std::sync::Arc::new(crate::OsEntropy);
+    let server_id = Id::from_bytes([0x01; 16]);
+    let store =
+        crate::LibraryStore::open(&db_path, server_id, clock.clone(), entropy.clone()).unwrap();
+    let before: (i64, i64, i64, i64, i64, i64) = store
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT derived_schema_version FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT normalizer_version FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row("SELECT coalesce(sum(plays), 0) FROM release", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row("SELECT count(*) FROM album_play_totals", [], |r| r.get(0))?,
+                c.query_row("SELECT count(*) FROM artist_tile_shelf", [], |r| r.get(0))?,
+                c.query_row("SELECT count(*) FROM listener_recording_state", [], |r| {
+                    r.get(0)
+                })?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(before, (0, ritornel_store::NORMALIZER_VERSION, 0, 0, 0, 0));
+
+    // Simulate server startup order: `history_rule()` runs rebuild_history before catalog catch-up.
+    store
+        .history()
+        .rebuild_history(req("history.rebuild"), false, |_| String::new())
+        .unwrap();
+    let caught = store.catch_up_catalog_unbounded().unwrap();
+    assert!(caught.projected);
+    let after: (i64, i64, i64, i64, i64, i64) = store
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT derived_schema_version FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT artist_id FROM artist_key
+                     WHERE key_kind = 'name' AND key_value = 'harbour lights +'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row("SELECT coalesce(sum(plays), 0) FROM release", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row("SELECT count(*) FROM album_play_totals", [], |r| r.get(0))?,
+                c.query_row("SELECT count(*) FROM artist_tile_shelf", [], |r| r.get(0))?,
+                c.query_row("SELECT count(*) FROM listener_recording_state", [], |r| {
+                    r.get(0)
+                })?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(after.0, ritornel_store::DERIVED_SCHEMA_VERSION);
+    assert_eq!(after.1, 17);
+    assert!(
+        after.2 > 0 && after.3 > 0 && after.4 > 0 && after.5 > 0,
+        "{after:?}"
+    );
+    store.close().unwrap();
+
+    // Even if library_meta.normalizer_version still lags at 1 while artist_key rows carry 3,
+    // startup catch-up must keep those keys current without hitting a UNIQUE constraint error.
+    let stale_meta = rusqlite::Connection::open(&db_path).unwrap();
+    stale_meta
+        .execute_batch(
+            "UPDATE library_meta SET normalizer_version = 1, projected_catalog_revision = 0;",
+        )
+        .unwrap();
+    drop(stale_meta);
+
+    let reopened = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
+    let caught2 = reopened.catch_up_catalog_unbounded().unwrap();
+    assert!(caught2.projected);
+    let final_ver: i64 = reopened
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT normalizer_version FROM library_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(final_ver, ritornel_store::NORMALIZER_VERSION);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn migrated_zero_file_rating_library_catches_up_from_derived_schema_zero() {
+    let scratch = crate::testing::Scratch::new();
+    let v01 = scratch.path().join("v01-zero-file.db");
+    let current_versions = format!(
+        "{{\"extractor\":{},\"resolver\":{},\"catalog\":{},\"normalizer\":{}}}",
+        ritornel_domain::EXTRACTOR_VERSION,
+        ritornel_domain::RESOLVER_VERSION,
+        ritornel_domain::CATALOG_VERSION,
+        ritornel_domain::NORMALIZER_VERSION,
+    );
+    {
+        let mut conn = rusqlite::Connection::open(&v01).unwrap();
+        crate::testing::in_place(&mut conn, 16);
+        conn.execute(
+            "INSERT INTO library_revision (rev, method, committed_at_ms)
+             VALUES (1, 'library.create', 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO server (id, public_id, name, created_at_ms, rev)
+             VALUES (1, ?1, 'hub', 1000, 1)",
+            [Id::from_bytes([0x01; 16]).as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO library_meta
+               (id, library_id, hub_server_id, hub_epoch, rev, created_at_ms,
+                catalog_revision, projected_catalog_revision)
+             VALUES (1, ?1, 1, 1, 1, 1000, 1, 1)",
+            [Id::from_bytes([0x02; 16]).as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO library_setting (key, value_json, rev)
+             VALUES ('identity.versions', ?1, 1)",
+            [&current_versions],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO listener (id, public_id, name, rev)
+             VALUES (1, ?1, 'Invented Listener', 1)",
+            [[0xa1u8; 16]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entity (id, kind, public_uuid, rev)
+             VALUES (9, 'recording', ?1, 1)",
+            [[0x41u8; 16]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recording (id, public_id, display_title, rev)
+             VALUES (9, ?1, 'Rated Only', 1)",
+            [[0x41u8; 16]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO listener_rating
+               (id, listener_id, recording_id, kind, value, cleared, actor_kind, rated_at_ms, rev)
+             VALUES (1, 1, 9, 'rating', 80, 0, 'person', 1000, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let db_path = crate::testing::import(&v01);
+    let v02_versions = format!(
+        "{{\"extractor\":{},\"resolver\":{},\"catalog\":{}}}",
+        ritornel_domain::EXTRACTOR_VERSION,
+        ritornel_domain::RESOLVER_VERSION,
+        ritornel_domain::CATALOG_VERSION,
+    );
+    {
+        let imported = rusqlite::Connection::open(&db_path).unwrap();
+        imported
+            .execute(
+                "UPDATE library_setting SET value_json = ?1 WHERE key = 'identity.versions'",
+                [&v02_versions],
+            )
+            .unwrap();
+    }
+
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
+    let entropy = std::sync::Arc::new(crate::OsEntropy);
+    let server_id = Id::from_bytes([0x01; 16]);
+    let store = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
+    let before: (i64, i64, i64, i64) = store
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT derived_schema_version FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT normalizer_version FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT catalog_revision - projected_catalog_revision
+                     FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row("SELECT count(*) FROM listener_recording_state", [], |r| {
+                    r.get(0)
+                })?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(before, (0, ritornel_store::NORMALIZER_VERSION, 0, 0));
+
+    let caught = store.catch_up_catalog_unbounded().unwrap();
+    assert!(caught.projected);
+    let after: (i64, Option<i64>) = store
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT derived_schema_version FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT rating FROM listener_recording_state
+                     WHERE listener_id = 1 AND recording_id = 9",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(after, (ritornel_store::DERIVED_SCHEMA_VERSION, Some(80)));
+    store.close().unwrap();
 }

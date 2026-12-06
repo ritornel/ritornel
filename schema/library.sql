@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  da16632cc88e08c8981359a8da1174c02c89453ead6c9078eef4241e4955d437
+--   0001_initial  46f7c386485a3f4b68e6f9f50d957df3ee85484b1867c1abd825c7c03ef89f45
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -27,7 +27,7 @@ CREATE TABLE library_meta (
   hub_server_id     INTEGER REFERENCES server(id),   -- NULL means released: no server may write
   hub_epoch         INTEGER NOT NULL,                -- raised by every release and adopt
   rev               INTEGER NOT NULL,                -- the revision counter itself: this row changes in every write transaction
-  derived_schema_version INTEGER NOT NULL DEFAULT 1 CHECK (derived_schema_version > 0),
+  derived_schema_version INTEGER NOT NULL DEFAULT 0 CHECK (derived_schema_version >= 0),
   normalizer_version INTEGER NOT NULL DEFAULT 1 CHECK (normalizer_version > 0),
   created_at_ms     INTEGER NOT NULL,
   history_input_revision INTEGER NOT NULL DEFAULT 0,

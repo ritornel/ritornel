@@ -1441,8 +1441,8 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             ArtistKeyKind::Name => {
                 let stale_version = entry
                     .normalizer_version
-                    .filter(|&version| version != NORMALIZER_VERSION)
-                    .or(library.artist_keys_by);
+                    .or(library.artist_keys_by)
+                    .filter(|&version| version != NORMALIZER_VERSION);
                 match stale_version {
                     Some(version) => {
                         old_name_owners

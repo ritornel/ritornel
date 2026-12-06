@@ -21,6 +21,9 @@ use serde_json::Value;
 use crate::coverage::Coverage;
 use crate::{Input, Layout, Report, Result, Tables};
 
+const MIGRATED_DERIVED_SCHEMA_VERSION: i64 = 0;
+const _: () = assert!(MIGRATED_DERIVED_SCHEMA_VERSION < ritornel_store::DERIVED_SCHEMA_VERSION);
+
 const RETIRED_SETTINGS: &[&str] = &[
     "identity.resolution_pending",
     "corrections.layout_version",
@@ -348,10 +351,13 @@ pub(super) fn projection(
             col
         };
         let expression = match (table, col) {
-            ("library_meta", "derived_schema_version" | "normalizer_version")
-                if version.is_some() =>
-            {
-                "1".into()
+            ("library_meta", "derived_schema_version") if version.is_some() => {
+                MIGRATED_DERIVED_SCHEMA_VERSION.to_string()
+            }
+            ("library_meta", "normalizer_version") if version.is_some() => {
+                "coalesce((SELECT normalizer_version(value_json)
+                 FROM library_setting WHERE key='identity.versions'),1)"
+                    .into()
             }
             ("artist", "listed") if version.is_some() => "0".into(),
             ("artist", "filed_name") if version.is_some() => "NULL".into(),
@@ -630,6 +636,17 @@ pub(super) fn compare(
         let value: Value = serde_json::from_str(&ctx.get::<String>(0)?)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
         Ok(value.get("across_albums").is_some_and(|v| !v.is_null()))
+    })?;
+    old.create_scalar_function("normalizer_version", 1, function_flags(), |ctx| {
+        let map: serde_json::Map<String, Value> = serde_json::from_str(&ctx.get::<String>(0)?)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        match map.get("normalizer") {
+            None | Some(Value::Null) => Ok(1),
+            Some(v) => v
+                .as_i64()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| rusqlite::Error::UserFunctionError("invalid normalizer".into())),
+        }
     })?;
     old.create_scalar_function("uuid_text", 1, function_flags(), |ctx| {
         Ok(ctx
