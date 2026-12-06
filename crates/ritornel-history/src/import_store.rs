@@ -847,24 +847,27 @@ pub(crate) fn ingest_imports(
             album_mbid: record.ids.album_mbid.clone(),
             track_mbid: record.ids.track_mbid.clone(),
         };
+        let obs_id = crate::history_store::obs_uuid(connection, rows.endpoint, &record.source_key)?;
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
-                   (endpoint_id, external_key, kind, source_item_id, listener_id,
+                   (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                     captured_at_ms, received_at_ms, zone_basis, played_at_ms,
-                    record_version, record, rev)
-                 VALUES (?1, ?2, 'scrobble_import', ?3, ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?9)",
+                    ingested_at_revision, record_version, record, rev)
+                 VALUES (?1, ?2, ?3, 'scrobble_import', ?4, ?5, ?6, ?6, 'none', ?7, ?8, ?9,
+                         ?10, ?8)",
             )?
             .execute(rusqlite::params![
+                obs_id,
                 rows.endpoint,
                 record.source_key,
                 item,
                 rows.listener,
                 write.now_ms(),
                 record.played_at_ms,
+                write.rev(),
                 RECORD_VERSION,
                 serde_json::to_string(&said)?,
-                write.rev(),
             ])?;
         let observation = connection.last_insert_rowid();
         connection
@@ -1321,20 +1324,28 @@ impl crate::History<'_> {
                         .execute((rows.listener, item, cleared, rows.endpoint, at, write.rev()))?;
                     Ok(())
                 };
+                let mut touched_items = Vec::with_capacity(new.len() + cleared.len());
                 for ((artist, title), at) in &new {
                     let (item, fresh) = subject(write, rows.instance, artist, None, title)?;
                     if fresh {
                         made.push((item, artist.clone(), None, title.clone()));
                     }
                     love(item, false, *at)?;
+                    touched_items.push(item);
                 }
-                for item in cleared {
-                    love(item, true, write.now_ms())?;
+                for item in &cleared {
+                    love(*item, true, write.now_ms())?;
+                    touched_items.push(*item);
                 }
                 if !made.is_empty() {
                     match_items(write, &catalog(connection)?, &made)?;
                 }
-                crate::totals::sync_all(connection, write.rev())?;
+                crate::totals::sync_for_source_items(
+                    connection,
+                    write.rev(),
+                    rows.listener,
+                    &touched_items,
+                )?;
                 Ok(serde_json::to_string(&(
                     stored.loved,
                     stored.new,

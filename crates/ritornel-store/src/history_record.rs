@@ -5,10 +5,26 @@
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use ritornel_contract::{HardwareKind, Id, Platform, PlayedVia};
 
 use crate::{Error, cold};
+
+/// Deterministic 16-byte `history_observation.public_uuid` derived from the
+/// observation's immutable `(endpoint_uuid, external_key)` identity.
+pub fn observation_uuid(endpoint_uuid: [u8; 16], external_key: &[u8]) -> [u8; 16] {
+    let mut hash = Sha256::new();
+    hash.update(b"ritornel:observation\0");
+    hash.update(endpoint_uuid);
+    hash.update(external_key);
+    let digest = hash.finalize();
+    let mut uuid = [0_u8; 16];
+    for (dst, src) in uuid.iter_mut().zip(digest.iter()) {
+        *dst = *src;
+    }
+    uuid
+}
 
 macro_rules! capture_words {
     ($(#[$meta:meta])* $name:ident => $wire:ty {

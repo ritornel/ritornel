@@ -258,7 +258,8 @@ fn legacy_column<'a>(table: &str, col: &'a str) -> &'a str {
         ("curation_decision" | "entity" | "source", "public_uuid") => "public_uuid",
         (
             "history_observation",
-            "external_key"
+            "public_uuid"
+            | "external_key"
             | "continues_external_key"
             | "device_object_id"
             | "captured_at_ms"
@@ -726,8 +727,10 @@ pub(super) fn compare(
             SELECT 1 FROM observation_device_log d
             JOIN history_observation o ON o.id=d.observation_id
             LEFT JOIN sync_object s ON s.id=d.sync_object_id
+            LEFT JOIN sync_target st ON st.id=s.target_id
             WHERE d.sync_object_id IS NOT NULL
-              AND (o.source_item_id IS NULL OR o.source_item_id IS NOT s.source_item_id))",
+              AND (o.source_item_id IS NULL OR o.source_item_id IS NOT s.source_item_id
+                   OR st.endpoint_id IS NOT o.endpoint_id))",
         ),
     ] {
         report.checks.insert(

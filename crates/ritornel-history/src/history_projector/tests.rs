@@ -284,7 +284,8 @@ fn batch_leaves_plays_stored_since_its_snapshot() {
     let written = History::new(&library)
         .write(request("test.batch"), move |write| {
             let changes = super::commit_batch(
-                write,
+                write.connection(),
+                write.rev(),
                 None,
                 None,
                 (&snapshot.stored, snapshot.last_observation),

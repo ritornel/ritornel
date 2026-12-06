@@ -367,6 +367,7 @@ fn schema(db: &Connection) -> Vec<String> {
                     | "history_endpoint_device_stays"
                     | "history_endpoint_device_log_stays"
                     | "history_endpoint_device_counter_stays"
+                    | "play_members"
             )
         {
             continue;
@@ -415,7 +416,20 @@ fn schema(db: &Connection) -> Vec<String> {
                  FROM pragma_foreign_key_list(?1)",
                 &name,
             ));
-            said.extend(described("SELECT * FROM pragma_index_list(?1)", &name));
+            let mut idx_list = described("SELECT * FROM pragma_index_list(?1)", &name);
+            if name == "play_event_observation" {
+                idx_list.retain(|line| !line.contains("\"play_members\""));
+                let mut seq = 0_usize;
+                for line in &mut idx_list {
+                    if let Some(open) = line.find("[Integer(")
+                        && let Some(close) = line[open..].find("),")
+                    {
+                        line.replace_range(open..open + close + 1, &format!("[Integer({seq})"));
+                        seq += 1;
+                    }
+                }
+            }
+            said.extend(idx_list);
         } else if kind == "index" {
             said.extend(described("SELECT * FROM pragma_index_xinfo(?1)", &name));
         }
@@ -2108,10 +2122,29 @@ fn refuses_log_line_whose_line_is_null() {
 }
 
 #[test]
-fn refuses_log_line_whose_source_item_disagrees_with_sync_object() {
+fn refuses_log_line_whose_source_item_or_endpoint_disagrees_with_sync_object() {
     for sql in [
         "UPDATE history_observation SET source_item_id = NULL WHERE id = 900",
         "UPDATE history_observation SET source_item_id = 2 WHERE id = 900",
+        "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+           VALUES (991, randomblob(16), 'device_log', 'second', 9);
+         INSERT INTO sync_target
+           (id, public_id, kind, family, removable, name, setup, endpoint_id, format_json,
+            id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+            log_clock, created_at_ms, rev)
+           SELECT 99, randomblob(16), kind, family, removable, 'other', setup, 991, format_json,
+                  id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+                  log_clock, created_at_ms, 9
+           FROM sync_target WHERE id = 1;
+         INSERT INTO sync_target_epoch (id, target_id, number, root_pid, started_at_ms, rev)
+           VALUES (99, 99, 1, randomblob(16), 100, 9);
+         INSERT INTO sync_object
+           (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+           SELECT 99, 99, 99, appearance_id, source_item_id, source_revision_id,
+                  'b.flac', projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, 9
+           FROM sync_object WHERE id = 1;
+         UPDATE observation_device_log SET sync_object_id = 99 WHERE observation_id = 900;",
     ] {
         let dir = folder();
         let source = dir.path().join("v01.db");

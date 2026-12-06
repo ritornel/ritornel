@@ -555,6 +555,8 @@ impl ToIngest {
         let not_after_ms = self.read_at_ms;
         for offset in 0..delta {
             let ordinal = prev_count.saturating_add(offset);
+            let ext_key = source_key(read_id, entry.object_key, ordinal);
+            let obs_id = crate::history_store::obs_uuid(connection, endpoint, &ext_key)?;
             let record = serde_json::json!({
                 "readId": read_id,
                 "snapshotId": snapshot_id,
@@ -569,24 +571,25 @@ impl ToIngest {
             connection
                 .prepare_cached(
                     "INSERT INTO history_observation
-                       (endpoint_id, external_key, kind, source_item_id, listener_id,
+                       (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                         captured_at_ms, received_at_ms, zone_basis, device_read_id,
-                        device_object_id, record_version, record, rev)
-                     VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?6, 'none', ?7, ?8,
-                             ?9, ?10, ?11)",
+                        device_object_id, ingested_at_revision, record_version, record, rev)
+                     VALUES (?1, ?2, ?3, 'device_counter', ?4, ?5, ?6, ?7, 'none', ?8, ?9,
+                             ?10, ?11, ?12, ?10)",
                 )?
                 .execute(params![
+                    obs_id,
                     endpoint,
-                    source_key(read_id, entry.object_key, ordinal),
+                    ext_key,
                     entry.live.source_item_id,
                     target.listener,
                     self.read_at_ms,
                     write.now_ms(),
                     read_id,
                     entry.live.id,
+                    write.rev(),
                     RECORD_VERSION,
                     record,
-                    write.rev(),
                 ])?;
             let observation_id = connection.last_insert_rowid();
             observations.insert(observation_id);
@@ -631,7 +634,12 @@ impl ToIngest {
                 heart_rating,
                 self.read_at_ms,
             )?;
-            crate::totals::sync_all(write.connection(), write.rev())?;
+            crate::totals::sync_for_source_items(
+                write.connection(),
+                write.rev(),
+                target.listener,
+                &[entry.live.source_item_id],
+            )?;
             return Ok(());
         }
         write
@@ -649,7 +657,12 @@ impl ToIngest {
                 self.read_at_ms,
                 write.rev(),
             ])?;
-        crate::totals::sync_all(write.connection(), write.rev())?;
+        crate::totals::sync_for_source_items(
+            write.connection(),
+            write.rev(),
+            target.listener,
+            &[entry.live.source_item_id],
+        )?;
         done.loves += 1;
         Ok(())
     }

@@ -471,11 +471,11 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
     let line = |observation: i64, kind: &str, endpoint: i64, read: &str| {
         format!(
             "INSERT INTO history_observation
-               (id, endpoint_id, external_key, kind, source_item_id, listener_id,
+               (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                 captured_at_ms, received_at_ms, zone_basis, device_read_id,
-                record_version, record, rev)
-             VALUES ({observation}, {endpoint}, X'01', '{kind}', 1, 1, 5, 5, 'none', {read}, 1,
-                     '{{}}', 8)"
+                record_version, record, ingested_at_revision, rev)
+             VALUES ({observation}, randomblob(16), {endpoint}, X'01', '{kind}', 1, 1, 5, 5,
+                     'none', {read}, 1, '{{}}', 8, 8)"
         )
     };
     // Only a line names a read, and every line does.
@@ -718,11 +718,11 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
     let play = |source_item: i64, device_object: &str, device_read: &str| {
         format!(
             "INSERT INTO history_observation
-               (id, endpoint_id, external_key, kind, source_item_id, listener_id,
+               (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                 captured_at_ms, received_at_ms, zone_basis, device_read_id,
-                device_object_id, record_version, record, rev)
-             VALUES (950, 90, X'd1d1', 'device_counter', {source_item}, 1, 100, 100, 'none',
-                     {device_read}, {device_object}, 1, '{{}}', 9)"
+                device_object_id, record_version, record, ingested_at_revision, rev)
+             VALUES (950, randomblob(16), 90, X'd1d1', 'device_counter', {source_item}, 1, 100,
+                     100, 'none', {device_read}, {device_object}, 1, '{{}}', 9, 9)"
         )
     };
     // Cross-kind rejections: counter snapshot or counter observation cannot point
@@ -779,11 +779,11 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
     refused(
         &db,
         "INSERT INTO history_observation
-           (id, endpoint_id, external_key, kind, source_item_id, listener_id,
+           (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
             captured_at_ms, received_at_ms, zone_basis, device_read_id,
-            device_object_id, record_version, record, rev)
-         VALUES (951, 90, X'd2d2', 'device_log', 1, 1, 100, 100, 'none',
-                 10, 2, 1, '{}', 9)",
+            device_object_id, record_version, record, ingested_at_revision, rev)
+         VALUES (951, randomblob(16), 90, X'd2d2', 'device_log', 1, 1, 100, 100, 'none',
+                 10, 2, 1, '{}', 9, 9)",
     );
     refused(&db, &play(2, "2", "10"));
     refused(&db, &play(1, "NULL", "10"));

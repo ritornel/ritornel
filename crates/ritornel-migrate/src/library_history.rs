@@ -164,6 +164,7 @@ struct Detail {
     continues: Option<Vec<u8>>,
     device_read: Option<i64>,
     sync_object: Option<i64>,
+    device_ended_at_ms: Option<i64>,
     host_zone: Option<String>,
     record: String,
     raw: Option<Vec<u8>>,
@@ -186,8 +187,10 @@ fn observations(transaction: &Transaction<'_>, counter_offset: i64) -> Result<()
                 c.read_id, c.snapshot_id, c.sync_object_id, c.object_key, c.play_ordinal,
                 c.not_before_ms, c.not_after_ms,
                 s.ended_at_utc_ms, s.ms_played, s.reason_start, s.reason_end, s.shuffle,
-                s.skipped, s.offline, s.offline_timestamp, s.incognito
+                s.skipped, s.offline, s.offline_timestamp, s.incognito,
+                e.public_id
          FROM v01.history_observation o
+         JOIN v01.history_endpoint e ON e.id = o.endpoint_id
          LEFT JOIN v01.observation_listen l ON l.observation_id = o.id
          LEFT JOIN v01.observation_import i ON i.observation_id = o.id
          LEFT JOIN v01.observation_import_stream s ON s.observation_id = o.id
@@ -201,10 +204,11 @@ fn observations(transaction: &Transaction<'_>, counter_offset: i64) -> Result<()
         .replace("local_date", "local_date_ymd");
     let mut write = transaction.prepare(&format!(
         "INSERT INTO main.history_observation
-           ({into}, kind, played_at_ms, continues_external_key, device_read_id, device_object_id,
-            host_zone, record_version, record)
+           ({into}, public_uuid, kind, played_at_ms, continues_external_key, device_read_id,
+            device_object_id, device_ended_at_ms, host_zone, ingested_at_revision,
+            record_version, record)
          VALUES ({})",
-        (1..=KEPT_COUNT + 8)
+        (1..=KEPT_COUNT + 11)
             .map(|at| format!("?{at}"))
             .collect::<Vec<_>>()
             .join(", ")
@@ -220,13 +224,19 @@ fn observations(transaction: &Transaction<'_>, counter_offset: i64) -> Result<()
             .collect::<Result<Vec<_>, _>>()?;
         let detail = detail(transaction, row, counter_offset)?;
         let (id, rev) = (row.get::<_, i64>(0)?, row.get::<_, i64>(KEPT_COUNT - 1)?);
+        let ep_uuid: [u8; 16] = row.get(KEPT_COUNT + 39)?;
+        let ext_key: Vec<u8> = row.get(2)?;
+        let obs_uuid = ritornel_store::observation_uuid(ep_uuid, &ext_key);
         values.extend([
+            Value::from(obs_uuid.to_vec()),
             Value::from(detail.kind.to_owned()),
             Value::from(detail.played_at_ms),
             Value::from(detail.continues),
             Value::from(detail.device_read),
             Value::from(detail.sync_object),
+            Value::from(detail.device_ended_at_ms),
             Value::from(detail.host_zone),
+            Value::from(rev),
             Value::from(RECORD_VERSION),
             Value::from(detail.record),
         ]);
@@ -254,6 +264,7 @@ fn detail(
         continues: None,
         device_read: None,
         sync_object: None,
+        device_ended_at_ms: None,
         host_zone: None,
         record: payload.clone(),
         raw: None,
@@ -355,15 +366,22 @@ fn detail(
             let ended_at: Option<i64> = row.get(at + 17)?;
             detail.kind = "device_log";
             detail.played_at_ms = ended_at.and_then(|wall_s| wall_s.checked_mul(1000));
+            detail.device_ended_at_ms = detail.played_at_ms;
             detail.device_read = row.get(at + 12)?;
             detail.sync_object = row.get(at + 21)?;
             if let Some(object_id) = detail.sync_object {
+                let endpoint_id: i64 = row.get(1)?;
                 let source_item_id: Option<i64> = row.get(3)?;
-                let object_item_id: Option<i64> = transaction
-                    .prepare_cached("SELECT source_item_id FROM v01.sync_object WHERE id = ?1")?
-                    .query_row([object_id], |r| r.get(0))
+                let object_row: Option<(Option<i64>, i64)> = transaction
+                    .prepare_cached(
+                        "SELECT so.source_item_id, st.endpoint_id
+                         FROM v01.sync_object so
+                         JOIN v01.sync_target st ON st.id = so.target_id
+                         WHERE so.id = ?1",
+                    )?
+                    .query_row([object_id], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()?;
-                if source_item_id.is_none() || source_item_id != object_item_id {
+                if source_item_id.is_none() || object_row != Some((source_item_id, endpoint_id)) {
                     return Err(damaged("device_log"));
                 }
             }

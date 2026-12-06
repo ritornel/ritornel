@@ -302,10 +302,10 @@ impl Restore {
                     VALUES(2,zeroblob(16),'service','Last.fm',7);
                     INSERT INTO source(id,public_uuid,role,kind,name,created_at_ms,rev)
                     VALUES(3,zeroblob(16),'items','lastfm','Account',10,7);
-                    INSERT INTO history_observation (id,endpoint_id,external_key,kind,listener_id,
-                        captured_at_ms,received_at_ms,zone_basis,played_at_ms,
-                        record_version,record,rev)
-                    VALUES(4,2,zeroblob(16),'scrobble_import',1,10,11,'none',10,1,
+                    INSERT INTO history_observation (id,public_uuid,endpoint_id,external_key,kind,
+                        listener_id,captured_at_ms,received_at_ms,zone_basis,played_at_ms,
+                        ingested_at_revision,record_version,record,rev)
+                    VALUES(4,zeroblob(16),2,zeroblob(16),'scrobble_import',1,10,11,'none',10,7,1,
                            '{"playedAtMs":10,"artist":"Artist","title":"Title"}',7);
                     INSERT INTO history_delivery (id,observation_id,endpoint_id,state,
                         sent_timestamp_s,artist,title,detail,next_attempt_at_ms,created_at_ms,

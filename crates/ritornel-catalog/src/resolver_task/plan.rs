@@ -164,12 +164,16 @@ impl Plan {
                 .flatten()
             {
                 Some((k, m, d, y, s, p)) => {
+                    let presentation_changed = *p != o.presentation;
+                    if presentation_changed && let Some(r) = o.r.row() {
+                        history.entities.push(r.raw());
+                    }
                     groups.push(
                         *k != o.primary_type
                             || *m != marks
                             || *d != o.first_date
                             || *y != o.first_year
-                            || *p != o.presentation,
+                            || presentation_changed,
                     );
                     group_shows.push(!same_ref(release(o.display_release), *s));
                 }
@@ -981,6 +985,60 @@ impl Plan {
             }
         }
 
+        let mut dirty_tiles = HashSet::new();
+        for (i, &gid) in group_rows.iter().enumerate() {
+            if self.groups.get(i).copied().unwrap_or(false)
+                || self.group_shows.get(i).copied().unwrap_or(false)
+            {
+                dirty_tiles.insert(gid);
+            }
+        }
+        for (i, (rel, &rid)) in res.releases.iter().zip(&release_rows).enumerate() {
+            let gid = group_rows.get(rel.group).copied();
+            if self.releases.get(i).copied().unwrap_or(false)
+                || gid.is_some_and(|g| dirty_tiles.contains(&g))
+            {
+                dirty_tiles.insert(-rid);
+                if let Some(g) = gid {
+                    dirty_tiles.insert(g);
+                }
+            }
+        }
+        for (i, app) in res.appearances.iter().enumerate() {
+            if self.appearances.get(i).copied().unwrap_or(false)
+                && let Some(r_idx) = app.release
+                && let Some(&rid) = release_rows.get(r_idx)
+            {
+                dirty_tiles.insert(-rid);
+                if let Some(rel) = res.releases.get(r_idx)
+                    && let Some(&gid) = group_rows.get(rel.group)
+                {
+                    dirty_tiles.insert(gid);
+                }
+            }
+        }
+        let mut departed_releases = Vec::new();
+        let mut departed_tracks = Vec::new();
+        for &(kind, entity) in self.before_live.keys() {
+            if !after_live.contains_key(&(kind, entity)) {
+                match kind {
+                    Kind::Release => {
+                        departed_releases.push(entity.raw());
+                        dirty_tiles.insert(-entity.raw());
+                        if let Some(gid) = self
+                            .existing_release_groups
+                            .get(&ReleaseKey::from_raw(entity.raw()))
+                        {
+                            dirty_tiles.insert(gid.raw());
+                        }
+                    }
+                    Kind::TrackAppearance => {
+                        departed_tracks.push(entity.raw());
+                    }
+                    _ => {}
+                }
+            }
+        }
         let projected_rows = super::list_columns::ProjectedRows {
             artists: &artist_rows,
             credits: &credit_rows,
@@ -988,6 +1046,10 @@ impl Plan {
             groups: &group_rows,
             releases: &release_rows,
             appearances: &appearance_rows,
+            full_sync: self.wipe_display,
+            departed_releases: &departed_releases,
+            departed_tracks: &departed_tracks,
+            dirty_tiles: &dirty_tiles,
         };
         super::list_columns::project(conn, rev, res, &projected_rows, &after_live)?;
 
@@ -1051,10 +1113,10 @@ impl Plan {
             .map(|(id, v)| (id.raw(), v.clone()))
             .collect();
         let versions_json = self.versions.then(|| versions(self.resolver));
-        // A release a file reaches now and did not, or the other way round.
+        // A release or track appearance a file reaches now and did not, or the other way round.
         let mut history = self.history;
         for key in self.before_live.keys().chain(after_live.keys()) {
-            if key.0 == Kind::Release
+            if matches!(key.0, Kind::Release | Kind::TrackAppearance)
                 && self.before_live.contains_key(key) != after_live.contains_key(key)
             {
                 history.entities.push(key.1.raw());

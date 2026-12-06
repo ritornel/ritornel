@@ -480,15 +480,18 @@ fn apply_in(
         // handed: the kept fields, and no other. What it was played on is
         // kept apart, where a later reader may say it again.
         let payload = serde_json::to_string(&kept(r))?;
+        let obs_id = crate::history_store::obs_uuid(connection, endpoint, &stream.key)?;
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
-                   (endpoint_id, external_key, kind, source_item_id, listener_id,
+                   (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                     captured_at_ms, received_at_ms, zone_basis, played_at_ms,
-                    record_version, record, rev)
-                 VALUES (?1, ?2, 'stream_import', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10)",
+                    ingested_at_revision, record_version, record, rev)
+                 VALUES (?1, ?2, ?3, 'stream_import', ?4, ?5, ?6, ?7, 'none', ?8, ?9, ?10,
+                         ?11, ?9)",
             )?
             .execute(rusqlite::params![
+                obs_id,
                 endpoint,
                 stream.key,
                 item,
@@ -496,9 +499,9 @@ fn apply_in(
                 r.ended_at,
                 write.now_ms(),
                 ritornel_domain::history::stream_start_ms(r),
+                write.rev(),
                 RECORD_VERSION,
                 payload,
-                write.rev(),
             ])?;
         let observation = connection.last_insert_rowid();
         observations.push(observation);

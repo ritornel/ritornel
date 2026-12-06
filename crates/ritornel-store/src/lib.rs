@@ -55,15 +55,16 @@ pub use clock::{Clock, SystemClock};
 pub use curation::{ExcludeRecord, active_curation_rows, active_exclusions};
 pub use entropy::{Entropy, OsEntropy};
 pub use error::Error;
-pub use history_record::HistorySnapshotToken;
+pub use history_record::{HistorySnapshotToken, observation_uuid};
 pub use id::{new_id, new_ids};
 pub use invalidation::InvalidationSet;
 pub use jobs::{Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command};
 pub use library_store::{
     AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection,
     CatalogProjectionCommit, Client, Command, CommitHook, Committed, DERIVED_SCHEMA_VERSION,
-    Fingerprint, HistoryInputHook, HistoryInputs, HistoryRebuildGuard, LibraryMeta, LibraryStore,
-    NORMALIZER_VERSION, OWN_PLAYER, SubjectKind, Write, WriteRequest, Written, add_player_endpoint,
+    Fingerprint, HistoryInputHook, HistoryInputs, HistoryProjection, HistoryRebuildGuard,
+    LibraryMeta, LibraryStore, NORMALIZER_VERSION, OWN_PLAYER, SubjectKind, Write, WriteRequest,
+    Written, add_player_endpoint,
 };
 pub use link_store::{HubLink, LinkSession};
 pub use ops::{

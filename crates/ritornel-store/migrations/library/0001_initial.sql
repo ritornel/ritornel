@@ -290,6 +290,7 @@ CREATE TABLE service_account (
 
 CREATE TABLE history_observation (
   id                    INTEGER PRIMARY KEY,
+  public_uuid           BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   endpoint_id           INTEGER NOT NULL REFERENCES history_endpoint(id),
   external_key            BLOB NOT NULL,                        -- made by the reporter and never from a clock of ours; a listen's is its 16-byte ID
   kind                  TEXT NOT NULL CHECK (kind IN ('capture', 'scrobble_import', 'stream_import', 'device_log', 'device_counter', 'correction')),
@@ -316,7 +317,9 @@ CREATE TABLE history_observation (
   continues_external_key  BLOB CHECK (length(continues_external_key) = 16),   -- a listen's: the earlier listen it resumes
   device_read_id        INTEGER REFERENCES device_read(id),   -- a device observation's: the read that brought it in
   device_object_id        INTEGER REFERENCES device_object(id),       -- a device play's: the lifetime that held its file; NULL: matched to none
+  device_ended_at_ms    INTEGER,                              -- a log line's: end timestamp by the device's wall clock, where given
   host_zone             TEXT CHECK (host_zone IS NULL OR length(host_zone) > 0),   -- a log line's: the host's IANA zone when it was read, where known
+  ingested_at_revision  INTEGER NOT NULL,
 
   record_version        INTEGER NOT NULL,
   record                TEXT NOT NULL CHECK (json_valid(record)),   -- what it says, in the shape its kind and record_version give: "Observation records" in history.md
@@ -326,7 +329,7 @@ CREATE TABLE history_observation (
   CHECK (kind <> 'correction' OR source_item_id IS NULL),
   CHECK (kind = 'capture' OR continues_external_key IS NULL),
   CHECK ((kind IN ('device_log', 'device_counter')) = (device_read_id IS NOT NULL)),
-  CHECK (kind = 'device_log' OR host_zone IS NULL),
+  CHECK (kind = 'device_log' OR (device_ended_at_ms IS NULL AND host_zone IS NULL)),
   CHECK (kind <> 'device_counter' OR device_object_id IS NOT NULL),
   CHECK (kind <> 'device_log' OR device_object_id IS NULL OR source_item_id IS NOT NULL),
   CHECK (kind IN ('device_log', 'device_counter') OR device_object_id IS NULL),
@@ -489,6 +492,7 @@ CREATE TABLE play_event_observation (
 ) STRICT;
 
 CREATE INDEX play_event_observation_observation ON play_event_observation (observation_id);
+CREATE INDEX play_members ON play_event_observation (play_event_id, role, observation_id);
 
 CREATE TABLE history_adjustment (
   observation_id      INTEGER PRIMARY KEY REFERENCES history_observation(id),   -- the correction's own observation

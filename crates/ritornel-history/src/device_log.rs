@@ -831,19 +831,22 @@ impl ToIngest {
             .ended_wall_s
             .and_then(|wall_s| wall_s.checked_mul(1000));
         let local = ended_ms.and_then(|ms| derive::local_time(ms, "Etc/UTC"));
+        let ext_key = source_key(stored.log, stored.generation, line.offset);
+        let obs_id = crate::history_store::obs_uuid(connection, stored.endpoint, &ext_key)?;
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
-                   (endpoint_id, external_key, kind, source_item_id, listener_id,
+                   (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                     captured_at_ms, received_at_ms, zone_basis, local_date_ymd, local_hour,
-                    played_at_ms, device_read_id, device_object_id, host_zone, record_version,
-                    record, rev)
-                 VALUES (?1, ?2, 'device_log', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10, ?11, ?12,
-                         ?13, ?14, ?15)",
+                    played_at_ms, device_read_id, device_object_id, device_ended_at_ms, host_zone,
+                    ingested_at_revision, record_version, record, rev)
+                 VALUES (?1, ?2, ?3, 'device_log', ?4, ?5, ?6, ?7, 'none', ?8, ?9, ?10, ?11, ?12,
+                         ?10, ?13, ?14, ?15, ?16, ?14)",
             )?
             .execute(rusqlite::params![
+                obs_id,
                 stored.endpoint,
-                source_key(stored.log, stored.generation, line.offset),
+                ext_key,
                 stored.lifetime.map(|one| one.item),
                 stored.listener,
                 self.read_at_ms,
@@ -854,9 +857,9 @@ impl ToIngest {
                 stored.read,
                 stored.lifetime.map(|one| one.object),
                 self.host_zone.as_deref().filter(|zone| !zone.is_empty()),
+                write.rev(),
                 RECORD_VERSION,
                 serde_json::to_string(&record)?,
-                write.rev(),
             ])?;
         let observation = connection.last_insert_rowid();
         Ok(observation)

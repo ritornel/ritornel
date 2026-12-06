@@ -182,13 +182,76 @@ fn sections<T>(items: &[T], label: impl Fn(&T) -> String) -> Vec<Section> {
 
 // ---------------------------------------------------------------- artists
 
-fn artists(connection: &Connection, plan: &Plan) -> Result<(Vec<i64>, Vec<Section>), Error> {
-    let mut statement = connection.prepare(
-        "SELECT a.id, a.display_name, a.display_sort_name, a.filed_name
+const SQL_ARTIST_NAME: &str = "SELECT a.id, a.display_name, a.display_sort_name, a.filed_name
          FROM artist a
          WHERE a.listed = 1
-         ORDER BY a.filed_name, a.id",
-    )?;
+         ORDER BY a.filed_name, a.id";
+
+const SQL_DISCOGRAPHY_APPEARS: &str = "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
+         WHERE s.artist_id = ?1
+         ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key";
+
+const SQL_DISCOGRAPHY_OWN: &str = "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
+         WHERE s.artist_id = ?1 AND s.shelf < 4
+         ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key";
+
+const SQL_ALBUM_TITLE: &str = "SELECT r.tile_key, r.filed_title FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY r.filed_title, r.filed_artist, r.tile_key";
+
+const SQL_ALBUM_YEAR: &str = "SELECT r.tile_key, r.sort_year FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY (r.sort_year IS NULL), r.sort_year DESC,
+                          r.filed_artist, r.plain_title, r.tile_key";
+
+const SQL_ALBUM_ADDED: &str = "SELECT r.tile_key, r.added_at_ms FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY (r.added_at_ms IS NULL), r.added_at_ms DESC, r.filed_artist,
+                          (r.sort_year IS NULL), r.sort_year, r.plain_title, r.tile_key";
+
+const SQL_ALBUM_PLAYS: &str = "SELECT r.tile_key FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY r.plays DESC, r.filed_artist, (r.sort_year IS NULL),
+                          r.sort_year, r.plain_title, r.tile_key";
+
+const SQL_ALBUM_ARTIST: &str = "SELECT r.tile_key, r.filed_artist FROM release r
+                 WHERE r.listed = 1
+                 ORDER BY r.filed_artist, (r.sort_year IS NULL), r.sort_year,
+                          r.plain_title, r.tile_key";
+
+const SQL_TRACK_PLAYS: &str = "SELECT t.id FROM track t
+                 WHERE t.listed = 1
+                 ORDER BY (t.plays IS NULL), t.plays DESC, t.filed_title, t.id";
+
+const SQL_TRACK_ALBUM: &str = "SELECT t.id, t.filed_album_artist FROM track t
+                 WHERE t.listed = 1
+                 ORDER BY (t.release_id IS NULL), t.filed_album_artist,
+                          (t.album_year IS NULL), t.album_year, t.album_title, t.release_id,
+                          (t.display_disc_number IS NULL), t.display_disc_number,
+                          (t.display_track_number IS NULL), t.display_track_number,
+                          (CASE WHEN t.release_id IS NULL THEN t.filed_title END), t.id";
+
+const SQL_TRACK_TITLE: &str = "SELECT t.id, t.filed_title FROM track t
+                 WHERE t.listed = 1
+                 ORDER BY t.filed_title, t.id";
+
+/// Production list queries paired with the minimal index each must use.
+#[cfg(feature = "test-helpers")]
+pub const HOT_LIST_QUERIES: [(&str, &str); 10] = [
+    ("artist_name", SQL_ARTIST_NAME),
+    ("album_artist", SQL_ALBUM_ARTIST),
+    ("album_title", SQL_ALBUM_TITLE),
+    ("album_year", SQL_ALBUM_YEAR),
+    ("album_added", SQL_ALBUM_ADDED),
+    ("album_plays", SQL_ALBUM_PLAYS),
+    ("discography", SQL_DISCOGRAPHY_APPEARS),
+    ("track_title", SQL_TRACK_TITLE),
+    ("track_album", SQL_TRACK_ALBUM),
+    ("track_plays", SQL_TRACK_PLAYS),
+];
+
+fn artists(connection: &Connection, plan: &Plan) -> Result<(Vec<i64>, Vec<Section>), Error> {
+    let mut statement = connection.prepare(SQL_ARTIST_NAME)?;
     let mut ids = Vec::new();
     let mut keys = Vec::new();
     let mut rows = statement.query([])?;
@@ -218,13 +281,9 @@ fn discography_indexed(
     appears: bool,
 ) -> Result<(Vec<i64>, Vec<Section>), Error> {
     let sql = if appears {
-        "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
-         WHERE s.artist_id = ?1
-         ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key"
+        SQL_DISCOGRAPHY_APPEARS
     } else {
-        "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
-         WHERE s.artist_id = ?1 AND s.shelf < 4
-         ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key"
+        SQL_DISCOGRAPHY_OWN
     };
     let mut stmt = connection.prepare(sql)?;
     let mut entries = Vec::new();
@@ -252,11 +311,7 @@ fn albums_indexed(
 ) -> Result<(Vec<i64>, Vec<Section>), Error> {
     match sort {
         SortKey::Title => {
-            let mut stmt = connection.prepare(
-                "SELECT r.tile_key, r.filed_title FROM release r
-                 WHERE r.listed = 1
-                 ORDER BY r.filed_title, r.filed_artist, r.tile_key",
-            )?;
+            let mut stmt = connection.prepare(SQL_ALBUM_TITLE)?;
             let mut entries = Vec::new();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -267,12 +322,7 @@ fn albums_indexed(
             Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
         }
         SortKey::Year => {
-            let mut stmt = connection.prepare(
-                "SELECT r.tile_key, r.sort_year FROM release r
-                 WHERE r.listed = 1
-                 ORDER BY (r.sort_year IS NULL), r.sort_year DESC,
-                          r.filed_artist, r.plain_title, r.tile_key",
-            )?;
+            let mut stmt = connection.prepare(SQL_ALBUM_YEAR)?;
             let mut entries = Vec::new();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -284,12 +334,7 @@ fn albums_indexed(
             Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
         }
         SortKey::Added => {
-            let mut stmt = connection.prepare(
-                "SELECT r.tile_key, r.added_at_ms FROM release r
-                 WHERE r.listed = 1
-                 ORDER BY (r.added_at_ms IS NULL), r.added_at_ms DESC, r.filed_artist,
-                          (r.sort_year IS NULL), r.sort_year, r.plain_title, r.tile_key",
-            )?;
+            let mut stmt = connection.prepare(SQL_ALBUM_ADDED)?;
             let mut entries = Vec::new();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -301,24 +346,14 @@ fn albums_indexed(
             Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
         }
         SortKey::Plays => {
-            let mut stmt = connection.prepare(
-                "SELECT r.tile_key FROM release r
-                 WHERE r.listed = 1
-                 ORDER BY r.plays DESC, r.filed_artist, (r.sort_year IS NULL),
-                          r.sort_year, r.plain_title, r.tile_key",
-            )?;
+            let mut stmt = connection.prepare(SQL_ALBUM_PLAYS)?;
             let ids = stmt
                 .query_map([], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
             Ok((ids, Vec::new()))
         }
         _ => {
-            let mut stmt = connection.prepare(
-                "SELECT r.tile_key, r.filed_artist FROM release r
-                 WHERE r.listed = 1
-                 ORDER BY r.filed_artist, (r.sort_year IS NULL), r.sort_year,
-                          r.plain_title, r.tile_key",
-            )?;
+            let mut stmt = connection.prepare(SQL_ALBUM_ARTIST)?;
             let mut entries = Vec::new();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -337,26 +372,14 @@ fn songs_indexed(
 ) -> Result<(Vec<i64>, Vec<Section>), Error> {
     match sort {
         SortKey::Plays => {
-            let mut stmt = connection.prepare(
-                "SELECT t.id FROM track t
-                 WHERE t.listed = 1
-                 ORDER BY (t.plays IS NULL), t.plays DESC, t.filed_title, t.id",
-            )?;
+            let mut stmt = connection.prepare(SQL_TRACK_PLAYS)?;
             let ids = stmt
                 .query_map([], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
             Ok((ids, Vec::new()))
         }
         SortKey::Album => {
-            let mut stmt = connection.prepare(
-                "SELECT t.id, t.filed_album_artist FROM track t
-                 WHERE t.listed = 1
-                 ORDER BY (t.release_id IS NULL), t.filed_album_artist,
-                          (t.album_year IS NULL), t.album_year, t.album_title, t.release_id,
-                          (t.display_disc_number IS NULL), t.display_disc_number,
-                          (t.display_track_number IS NULL), t.display_track_number,
-                          (CASE WHEN t.release_id IS NULL THEN t.filed_title END), t.id",
-            )?;
+            let mut stmt = connection.prepare(SQL_TRACK_ALBUM)?;
             let mut entries = Vec::new();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -367,11 +390,7 @@ fn songs_indexed(
             Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
         }
         _ => {
-            let mut stmt = connection.prepare(
-                "SELECT t.id, t.filed_title FROM track t
-                 WHERE t.listed = 1
-                 ORDER BY t.filed_title, t.id",
-            )?;
+            let mut stmt = connection.prepare(SQL_TRACK_TITLE)?;
             let mut entries = Vec::new();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -744,7 +763,12 @@ fn albums(
             let releases = releases_of_groups_by(connection, &keys, Some(artist))?;
             for release in &releases {
                 if crediting.contains(&release.id) {
-                    appears_in.insert(release.group);
+                    let tile_key = if release.expanded {
+                        -release.id
+                    } else {
+                        release.group
+                    };
+                    appears_in.insert(tile_key);
                 }
             }
             releases
@@ -798,7 +822,7 @@ fn albums(
             let Some(release) = releases.get(tile.shown) else {
                 return false;
             };
-            (release.by_artist || appears_in.contains(&release.group))
+            (release.by_artist || appears_in.contains(&tile.key))
                 && plan.text.as_ref().is_none_or(|needle| {
                     fold::matches(&release.title, needle) || fold::matches(&release.credit, needle)
                 })

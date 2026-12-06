@@ -1550,10 +1550,11 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
         let connection = write.connection();
         connection.execute(
             "INSERT INTO history_observation
-               (endpoint_id, external_key, kind, source_item_id, listener_id,
+               (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                 captured_at_ms, received_at_ms, zone_basis, device_read_id,
-                device_object_id, record_version, record, rev)
-             VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?5, 'none', ?6, ?7, 1, ?8, ?9)",
+                device_object_id, record_version, record, ingested_at_revision, rev)
+             VALUES (randomblob(16), ?1, ?2, 'device_counter', ?3, ?4, ?5, ?5, 'none', ?6, ?7,
+                     1, ?8, ?9, ?9)",
             params![
                 endpoint_id,
                 b"bad-source-key".as_slice(),

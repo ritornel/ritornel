@@ -252,6 +252,11 @@ fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<Strin
             "SELECT entity_id, successor_id FROM entity_successor ORDER BY entity_id",
         ),
         (
+            "artist_tile_shelf",
+            "SELECT artist_id, shelf, coalesce(year, -1), filed_title, tile_key
+             FROM artist_tile_shelf ORDER BY artist_id, tile_key",
+        ),
+        (
             "search_text",
             "SELECT rowid, coalesce(title,''), coalesce(artist,''), coalesce(album,'')
              FROM search_text ORDER BY rowid",

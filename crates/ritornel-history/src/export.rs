@@ -344,7 +344,12 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut written = 0;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let kind: String = row.get(3)?;
+        let raw_kind: String = row.get(3)?;
+        let kind = match raw_kind.as_str() {
+            "capture" => "listen",
+            "scrobble_import" => "import",
+            other => other,
+        };
         let mut value = json!({
             "endpoint": key(row.get(1)?),
             "sourceKey": hex(&row.get::<_, Vec<u8>>(2)?),
@@ -390,7 +395,7 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
             );
         }
         let text: String = row.get(15)?;
-        match kind.as_str() {
+        match raw_kind.as_str() {
             "capture" => put(&mut value, "listen", listen(connection, &text)?),
             "scrobble_import" => put(&mut value, "import", scrobble(&text)?),
             "stream_import" => put(&mut value, "import", stream(connection, id, &text)?),

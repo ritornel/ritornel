@@ -35,10 +35,10 @@ use rusqlite::{Connection, ToSql};
 
 use crate::history_heard::{Linker, mend};
 use crate::history_store::{
-    PLAY_COLUMNS, PlayRows, Rebuilt, around, derive_all, derive_every_play_by, derived,
-    derived_where, insert_play, link_play, play_rows_of, rederive_around,
+    PLAY_COLUMNS, PlayRows, Rebuilt, around, derive_all, derive_every_play_conn, derived,
+    derived_where, insert_play, link_play, play_rows_of, rederive_around_sync,
 };
-use crate::library_store::{Write, Written};
+use crate::library_store::{HistoryProjection, Written};
 use crate::{Error, InvalidationSet, WriteRequest};
 
 /// How many plays, derived or stored, one write of a rebuild compares at
@@ -209,13 +209,13 @@ const LIVE: &str = "WHERE pe.id IN (
 /// write, as is one holding an observation stored after `last`, the newest
 /// then, and a derived play any of whose observations such a play holds.
 fn commit_batch(
-    write: &Write<'_>,
+    connection: &Connection,
+    rev: i64,
     after: Option<&[u8]>,
     upto: Option<&[u8]>,
     (known, last): (&BTreeSet<Vec<u8>>, i64),
     derived: &BTreeMap<Vec<u8>, PlayRows>,
 ) -> Result<Vec<Change>, Error> {
-    let connection = write.connection();
     let (mut live, mut held) = (BTreeSet::new(), BTreeSet::new());
     for row in connection
         .prepare_cached(&format!(
@@ -259,7 +259,7 @@ fn commit_batch(
             }
         }
     }
-    let mut heard = Linker::new(connection, write.rev());
+    let mut heard = Linker::new(connection, rev);
     heard.unlink(&dropped.iter().chain(kept.values()).copied().collect())?;
     for play in &dropped {
         connection
@@ -272,7 +272,7 @@ fn commit_batch(
     for (id, rows) in derived.iter().filter(|(id, _)| !live.contains(*id)) {
         match kept.get(id) {
             Some(&event) => link_play(rows, event, &mut heard)?,
-            None => insert_play(write, rows, &mut heard)?,
+            None => insert_play(connection, rev, rows, &mut heard)?,
         }
     }
     heard.finish()?;
@@ -288,15 +288,14 @@ fn commit_batch(
 /// observations changed what plays derive from since, it derives every play
 /// here if this is the `last_attempt`, and refuses as stale if not.
 fn finish(
-    write: &Write<'_>,
+    projection: &HistoryProjection<'_>,
     (revision, last): (i64, i64),
     rule: PlayRule,
     mut changed: Changed,
     last_attempt: bool,
 ) -> Result<i64, Error> {
-    write.mark_non_catalog();
-    write.touch(InvalidationSet::STATS);
-    let connection = write.connection();
+    let connection = projection.connection();
+    let rev = projection.rev();
     let now: i64 = connection.query_row(
         "SELECT history_input_revision FROM library_meta WHERE id = 1",
         [],
@@ -318,31 +317,21 @@ fn finish(
             let around = around(connection, &since)?;
             let held = serde_json::to_string(&around)?;
             let was = derived_where(connection, HOLDING, &[&held])?;
-            rederive_around(write, &around, rule)?;
+            rederive_around_sync(connection, rev, &around, rule, false)?;
             let now = derived_where(connection, HOLDING, &[&held])?;
             note(&mut changed, changes_between(was, now));
         }
     } else if last_attempt {
         let was = derived(connection)?;
-        derive_every_play_by(write, rule)?;
+        derive_every_play_conn(connection, rev, rule, false)?;
         note(&mut changed, changes_between(was, derived(connection)?));
     } else {
         return Err(Error::PlanStale);
     }
     // A row the History lists that no play's link mends.
-    mend(connection, write.rev())?;
-    crate::totals::sync_all(connection, write.rev())?;
-    mark(write, false)?;
+    mend(connection, rev)?;
+    crate::totals::sync_all(connection, rev)?;
     Ok(count(&changed))
-}
-
-/// Marks or clears that a rebuild is under way.
-fn mark(write: &Write<'_>, pending: bool) -> Result<(), Error> {
-    write.connection().execute(
-        "UPDATE library_meta SET history_rebuild_pending = ?1 WHERE id = 1",
-        [pending],
-    )?;
-    Ok(())
 }
 
 /// Where in an attempt a rebuild runs a test's `between`.
@@ -373,19 +362,7 @@ impl crate::History<'_> {
             command: None,
             ..request
         };
-        let marked = self.write(quiet, move |write| {
-            write.mark_non_catalog();
-            write.changes_nothing_shown();
-            // Never marked for a command carried out before, nor for a key
-            // used before with other params, which this refuses.
-            if let Some(command) = &command
-                && write.stored_receipt(command)?.is_some()
-            {
-                return Err(Error::Unchanged);
-            }
-            mark(write, true)?;
-            Ok(String::new())
-        });
+        let marked = self.start_history_rebuild(quiet, command);
         if let (Err(Error::Unchanged), Some(command)) = (&marked, &command) {
             let written = self
                 .replay(command)?
@@ -433,21 +410,25 @@ impl crate::History<'_> {
                 let (from, to) = (after.clone(), upto.clone());
                 // A batch that changes nothing is rolled back, and takes no
                 // revision.
-                let written = self.write(quiet, move |write| {
-                    write.mark_non_catalog();
-                    write.changes_nothing_shown();
-                    let changes = commit_batch(
-                        write,
-                        from.as_deref(),
-                        to.as_deref(),
-                        (&known, last),
-                        &batch,
-                    )?;
-                    if changes.is_empty() {
-                        return Err(Error::Unchanged);
-                    }
-                    Ok(serde_json::to_string(&changes)?)
-                });
+                let written = self.commit_history_projection(
+                    quiet,
+                    false,
+                    InvalidationSet::NONE,
+                    move |projection| {
+                        let changes = commit_batch(
+                            projection.connection(),
+                            projection.rev(),
+                            from.as_deref(),
+                            to.as_deref(),
+                            (&known, last),
+                            &batch,
+                        )?;
+                        if changes.is_empty() {
+                            return Err(Error::Unchanged);
+                        }
+                        Ok(serde_json::to_string(&changes)?)
+                    },
+                );
                 match written {
                     Ok(written) => note(&mut changed, serde_json::from_str(&written.result_json)?),
                     Err(Error::Unchanged) => {}
@@ -458,29 +439,40 @@ impl crate::History<'_> {
             between(self, attempt, Phase::AfterBatches)?;
             let (so_far, last_attempt) = (changed.clone(), attempt == ATTEMPTS);
             let receipt = Arc::clone(&receipt);
-            let finished = self.write(request, move |write| {
-                let changed = finish(write, (revision, last), rule, so_far, last_attempt)?;
-                let after: i64 =
-                    write
-                        .connection()
-                        .query_row("SELECT count(*) FROM play_event", [], |row| row.get(0))?;
-                Ok(receipt(Rebuilt {
-                    before: before.unwrap_or_default(),
-                    after,
-                    changed,
-                    revision: Some(write.rev()),
-                }))
-            });
+            let finished = self.commit_history_projection(
+                request,
+                true,
+                InvalidationSet::STATS,
+                move |projection| {
+                    let changed = finish(projection, (revision, last), rule, so_far, last_attempt)?;
+                    let after: i64 = projection.connection().query_row(
+                        "SELECT count(*) FROM play_event",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    Ok(receipt(Rebuilt {
+                        before: before.unwrap_or_default(),
+                        after,
+                        changed,
+                        revision: Some(projection.rev()),
+                    }))
+                },
+            );
             match finished {
                 Err(Error::PlanStale) => continue,
                 // Another command took the key since the mark, so the last
                 // write never ran: finish in one of its own, and answer as
                 // the key does.
                 Err(Error::CommandMismatch { .. }) | Ok(Written { replayed: true, .. }) => {
-                    self.write(quiet, move |write| {
-                        finish(write, (revision, last), rule, Changed::new(), true)?;
-                        Ok(String::new())
-                    })?;
+                    self.commit_history_projection(
+                        quiet,
+                        true,
+                        InvalidationSet::STATS,
+                        move |projection| {
+                            finish(projection, (revision, last), rule, Changed::new(), true)?;
+                            Ok(String::new())
+                        },
+                    )?;
                     return Ok(finished?.result_json);
                 }
                 finished => return Ok(finished?.result_json),
