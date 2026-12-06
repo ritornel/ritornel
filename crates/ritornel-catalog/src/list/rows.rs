@@ -137,17 +137,11 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
            AND coalesce(sca.successor_id, acn.artist_id) IN ({})",
         &live,
         |row| {
-            let (artist, release, group, presentation, display, year, title, art) = (
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<[u8; 16]>>(7)?,
-            );
-            let tile = if presentation.as_deref() == Some("expanded") {
+            let (artist, release, group): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            let pres: Option<String> = row.get(3)?;
+            let display: Option<i64> = row.get(4)?;
+            let title: Option<String> = row.get(6)?;
+            let tile = if pres.as_deref() == Some("expanded") {
                 -release
             } else {
                 group
@@ -155,9 +149,9 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
             let entry = records.entry(artist).or_default();
             let candidate = ArtistTile {
                 release,
-                year,
+                year: row.get(5)?,
                 title_key: fold::sort_text(title.as_deref().unwrap_or_default(), None),
-                art,
+                art: row.get(7)?,
             };
             match entry.tiles.get_mut(&tile) {
                 // A collapsed group shows the release it is set to show, or
@@ -475,10 +469,9 @@ pub(super) fn qualities(
     Ok(formats
         .into_iter()
         .filter_map(|(release, formats)| {
-            let varies = formats.windows(2).any(|pair| match pair {
-                [a, b] => a != b,
-                _ => false,
-            });
+            let varies = formats
+                .first()
+                .is_some_and(|f| formats.iter().any(|x| x != f));
             let best = formats.into_iter().max_by_key(grade)?;
             Some((release, Quality { best, varies }))
         })

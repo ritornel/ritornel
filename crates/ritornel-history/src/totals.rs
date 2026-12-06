@@ -165,10 +165,8 @@ pub(crate) fn sync_for_catalog_change(
         for row in tile_stmt.query_map([&json], |r| {
             Ok((r.get::<_, Option<i64>>(0)?, r.get(1)?, r.get(2)?))
         })? {
-            let (tk, gid, neg_id) = row?;
-            tiles.extend(tk);
-            tiles.insert(gid);
-            tiles.insert(neg_id);
+            let (tk, gid, neg_id): (Option<i64>, i64, i64) = row?;
+            tiles.extend(tk.into_iter().chain([gid, neg_id]));
         }
     }
     let shared_vec: Vec<i64> = shared_recs.into_iter().collect();
@@ -271,12 +269,10 @@ fn sync_listener_with(
     }
 
     if scoped_recs.is_none() || !tiles.is_empty() {
-        let tile_json = if scoped_recs.is_some() {
-            let tile_list: Vec<i64> = tiles.iter().copied().collect();
-            Some(serde_json::to_string(&tile_list)?)
-        } else {
-            None
-        };
+        let tile_json = scoped_recs
+            .is_some()
+            .then(|| serde_json::to_string(&tiles.iter().copied().collect::<Vec<_>>()))
+            .transpose()?;
         let albums = read_album_plays(connection, listener, tile_json.as_deref())?;
         let existing: HashMap<i64, ExistingAlbum> = query_listener_map(
             connection,

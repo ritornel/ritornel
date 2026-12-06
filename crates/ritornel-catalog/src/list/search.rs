@@ -375,23 +375,22 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
         .collect();
     let mut out = Vec::new();
     if typed.spaced.chars().count() < 3 || fts_terms.is_empty() {
-        let mut prefixes = Vec::new();
+        let mut prefixes = vec![];
         if typed.spaced.chars().count() >= 3
             && let Some(&first) = words.first()
         {
             if first.chars().count() >= 2 {
                 prefixes.push(first.to_owned());
             } else {
-                prefixes.push(format!("{first} "));
-                prefixes.push(typed.squashed.clone());
+                prefixes.extend([format!("{first} "), typed.squashed.clone()]);
             }
         } else {
             prefixes.push(typed.squashed.clone());
         }
-        for p in prefixes {
+        out.extend(prefixes.into_iter().map(|p| {
             let (lo, hi) = prefix_range_for(&p);
-            out.push(SongCandidateQuery::Prefix(lo, hi));
-        }
+            SongCandidateQuery::Prefix(lo, hi)
+        }));
         // Multi-word all-short queries like "AC/DC" ("ac dc") and "An Ox"
         // cannot use trigram FTS, so include `ShortFts` alongside prefix
         // probes for word-tier and punctuation-split matches.
@@ -400,35 +399,27 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
         out.push(SongCandidateQuery::Fts(fts_terms.join(" OR ")));
         // Squashed titles like "A.B.C.", "Don't Stop", or "The Wall" (filed
         // under "wall") may miss word-0 FTS; probe `track_title` 1-char leads.
-        let mut leads = Vec::new();
-        if let Some(first) = typed.squashed.chars().next() {
-            leads.push(first);
-        }
-        for prefix in ["the ", "an ", "a "] {
-            if let Some(ch) = typed
-                .spaced
-                .strip_prefix(prefix)
-                .and_then(|s| s.trim_start().chars().next())
+        let mut leads: Vec<char> = typed.squashed.chars().next().into_iter().collect();
+        let first_word = words.first().copied().unwrap_or("");
+        for rest in ["the ", "an ", "a "]
+            .into_iter()
+            .filter_map(|p| typed.spaced.strip_prefix(p))
+            .chain(
+                ["the", "an", "a"]
+                    .into_iter()
+                    .filter_map(|p| first_word.strip_prefix(p)),
+            )
+        {
+            if let Some(ch) = rest.trim_start().chars().next()
                 && !leads.contains(&ch)
             {
                 leads.push(ch);
             }
         }
-        if let Some(&first_word) = words.first() {
-            for prefix in ["the", "an", "a"] {
-                if let Some(ch) = first_word
-                    .strip_prefix(prefix)
-                    .and_then(|s| s.chars().next())
-                    && !leads.contains(&ch)
-                {
-                    leads.push(ch);
-                }
-            }
-        }
-        for ch in leads {
+        out.extend(leads.into_iter().map(|ch| {
             let (lo, hi) = prefix_range_for(&ch.to_string());
-            out.push(SongCandidateQuery::Prefix(lo, hi));
-        }
+            SongCandidateQuery::Prefix(lo, hi)
+        }));
     }
     out
 }
@@ -528,19 +519,17 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
     // their recording. A song on several records is listed once: on a
     // record rather than loose, and then the first that came into the
     // library.
-    let mut found: Vec<Found> = by_recording
+    let found: Vec<Found> = by_recording
         .values()
-        .map(|kept| Found {
-            key: kept.key,
-            tier: kept.tier,
-            filed: fold::sort_text(&kept.title, None),
+        .map(|k| Found {
+            key: k.key,
+            tier: k.tier,
+            filed: fold::sort_text(&k.title, None),
             plays: 0,
         })
         .collect();
-    let pairs: Vec<(i64, i64)> = by_recording
-        .iter()
-        .map(|(recording, kept)| (kept.key, *recording))
-        .collect();
+    let pairs: Vec<(i64, i64)> = by_recording.iter().map(|(&r, k)| (k.key, r)).collect();
+    let mut found = found;
     add_plays(connection, &mut found, pairs)?;
     Ok(rank(found, limit))
 }

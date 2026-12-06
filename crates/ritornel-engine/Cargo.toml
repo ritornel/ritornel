@@ -51,6 +51,7 @@ portable-sync = ["dep:ritornel-device", "ritornel-history/portable-sync", "trans
 [dev-dependencies]
 lofty = "=0.25.5"
 tempfile = "3.27.0"
+rusqlite = { version = "=0.42.0", default-features = false, features = ["trace"] }
 ritornel-audio = { workspace = true, features = ["confinement", "test-helpers"] }
 ritornel-catalog = { workspace = true, features = ["test-helpers"] }
 ritornel-playback = { workspace = true, default-features = false, features = ["test-helpers", "test-support"] }

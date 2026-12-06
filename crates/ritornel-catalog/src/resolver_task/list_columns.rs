@@ -19,8 +19,12 @@ pub(super) struct ProjectedRows<'a> {
     pub(super) releases: &'a [i64],
     pub(super) appearances: &'a [i64],
     pub(super) full_sync: bool,
+    pub(super) departed_artists: &'a [i64],
     pub(super) departed_releases: &'a [i64],
     pub(super) departed_tracks: &'a [i64],
+    pub(super) dirty_artists: &'a HashSet<i64>,
+    pub(super) dirty_tracks: &'a HashSet<i64>,
+    pub(super) dirty_track_tiles: &'a HashSet<i64>,
     pub(super) dirty_tiles: &'a HashSet<i64>,
 }
 
@@ -185,8 +189,9 @@ pub(super) fn project(
             shown_by_group.insert(group_id, id);
         }
         let group_added = members.iter().filter_map(|m| m.added_at_ms).min();
+        let group_dirty = rows.full_sync || rows.dirty_tiles.contains(&group_id);
         let mut group_track_artists: HashSet<i64> = HashSet::new();
-        if !expanded {
+        if group_dirty && !expanded {
             for m in members {
                 group_track_artists.extend(rel_track_artists.get(&m.id).into_iter().flatten());
             }
@@ -195,6 +200,14 @@ pub(super) fn project(
 
         for member in members {
             live_rels.insert(member.id);
+            let rel_artists = member.credit_id.and_then(|cid| credit_artists.get(&cid));
+            if let Some(artists) = rel_artists {
+                listed_artists.extend(artists);
+            }
+            let rel_dirty = group_dirty || rows.dirty_tiles.contains(&-member.id);
+            if !rel_dirty {
+                continue;
+            }
             let tile_key = if expanded { -member.id } else { group_id };
             let listed = expanded || shown_id == Some(member.id);
             let sort_year = if expanded {
@@ -235,45 +248,44 @@ pub(super) fn project(
                 },
             );
 
-            let rel_artists = member.credit_id.and_then(|cid| credit_artists.get(&cid));
-            if let Some(artists) = rel_artists {
-                listed_artists.extend(artists);
-                if listed {
-                    let shelf = discography::shelf(primary, &grp.secondary_types, true) as i64;
-                    for &aid in artists {
-                        desired_shelves.insert(
-                            (aid, tile_key),
-                            DesiredShelf {
-                                shelf,
-                                sort_year,
-                                filed_title: filed_title.clone(),
-                            },
-                        );
-                    }
-                }
-            }
             if listed {
-                let appears = if expanded {
-                    rel_track_artists
-                        .get(&member.id)
-                        .unwrap_or(&group_track_artists)
-                } else {
-                    &group_track_artists
+                let shelf = discography::shelf(primary, &grp.secondary_types, true) as i64;
+                let mut put = |aid: i64, sh: i64| {
+                    desired_shelves
+                        .entry((aid, tile_key))
+                        .or_insert_with(|| DesiredShelf {
+                            shelf: sh,
+                            sort_year,
+                            filed_title: filed_title.clone(),
+                        });
                 };
+                for &aid in rel_artists.into_iter().flatten() {
+                    put(aid, shelf);
+                }
+                let appears = expanded
+                    .then(|| rel_track_artists.get(&member.id))
+                    .flatten()
+                    .unwrap_or(&group_track_artists);
                 for &aid in appears {
-                    if rel_artists.is_none_or(|a| !a.contains(&aid)) {
-                        desired_shelves
-                            .entry((aid, tile_key))
-                            .or_insert_with(|| DesiredShelf {
-                                shelf: 4,
-                                sort_year,
-                                filed_title: filed_title.clone(),
-                            });
-                    }
+                    put(aid, 4);
                 }
             }
         }
     }
+
+    let departed_rel_artists: HashSet<i64> =
+        if !rows.full_sync && !rows.departed_releases.is_empty() {
+            let json = serde_json::to_string(rows.departed_releases)?;
+            conn.prepare_cached(
+                "SELECT DISTINCT acn.artist_id FROM release r
+             JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
+             WHERE r.id IN (SELECT value FROM json_each(?1))",
+            )?
+            .query_map([json], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+        } else {
+            HashSet::new()
+        };
 
     clear_stale(
         conn,
@@ -293,6 +305,12 @@ pub(super) fn project(
     )?;
     for (o, &aid) in res.artists.iter().zip(rows.artists) {
         live_artist_ids.insert(aid);
+        if !rows.full_sync
+            && !rows.dirty_artists.contains(&aid)
+            && !departed_rel_artists.contains(&aid)
+        {
+            continue;
+        }
         let listed = i64::from(listed_artists.contains(&aid));
         let filed_name = fold::filed_text(&o.name, Some(&o.sort_name));
         update_artist.execute((aid, listed, &filed_name, rev))?;
@@ -300,11 +318,12 @@ pub(super) fn project(
     clear_stale(
         conn,
         rev,
-        true,
+        rows.full_sync,
         "SELECT id FROM artist WHERE listed <> 0 OR filed_name IS NOT NULL",
-        &[],
+        rows.departed_artists,
         &live_artist_ids,
-        "UPDATE artist SET listed = 0, filed_name = NULL, rev = ?2 WHERE id = ?1",
+        "UPDATE artist SET listed = 0, filed_name = NULL, rev = ?2
+         WHERE id = ?1 AND (listed <> 0 OR filed_name IS NOT NULL)",
     )?;
 
     let mut shown_recordings: HashSet<(i64, i64)> = HashSet::new();
@@ -329,6 +348,17 @@ pub(super) fn project(
     )?;
     for app in &live_apps {
         live_app_ids.insert(app.id);
+        let is_dirty = rows.full_sync
+            || rows.dirty_tracks.contains(&app.id)
+            || app.release_id.is_some_and(|rid| {
+                rel_tile_info.get(&rid).is_some_and(|i| {
+                    rows.dirty_track_tiles.contains(&i.group_id)
+                        || rows.dirty_track_tiles.contains(&-rid)
+                })
+            });
+        if !is_dirty {
+            continue;
+        }
         let filed_title = fold::filed_text(app.title, None);
         let (listed, filed_album_artist, album_year, album_title) = app
             .release_id
@@ -407,15 +437,6 @@ fn sync_shelves(
     if !rows.full_sync && rows.dirty_tiles.is_empty() {
         return Ok(());
     }
-    let filter = if rows.full_sync {
-        ""
-    } else {
-        "WHERE tile_key IN (SELECT value FROM json_each(?1))"
-    };
-    let sql = format!(
-        "SELECT artist_id, tile_key, shelf, year, filed_title FROM artist_tile_shelf {filter}"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
     let decode = |r: &rusqlite::Row<'_>| -> rusqlite::Result<((i64, i64), DesiredShelf)> {
         Ok((
             (r.get(0)?, r.get(1)?),
@@ -427,11 +448,19 @@ fn sync_shelves(
         ))
     };
     let existing: HashMap<(i64, i64), DesiredShelf> = if rows.full_sync {
-        stmt.query_map([], decode)?.collect::<Result<_, _>>()?
+        conn.prepare_cached(
+            "SELECT artist_id, tile_key, shelf, year, filed_title FROM artist_tile_shelf",
+        )?
+        .query_map([], decode)?
+        .collect::<Result<_, _>>()?
     } else {
         let tiles: Vec<i64> = rows.dirty_tiles.iter().copied().collect();
-        stmt.query_map([serde_json::to_string(&tiles)?], decode)?
-            .collect::<Result<_, _>>()?
+        conn.prepare_cached(
+            "SELECT artist_id, tile_key, shelf, year, filed_title FROM artist_tile_shelf
+             WHERE tile_key IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_map([serde_json::to_string(&tiles)?], decode)?
+        .collect::<Result<_, _>>()?
     };
     let mut del = conn
         .prepare_cached("DELETE FROM artist_tile_shelf WHERE artist_id = ?1 AND tile_key = ?2")?;

@@ -294,14 +294,48 @@ fn discography_indexed(
         let shelf = Shelf::ALL.get(shelf_idx).copied().unwrap_or(Shelf::Albums);
         entries.push((key, shelf));
     }
-    let mut sections = sections(&entries, |(_, shelf)| shelf.label().to_owned());
-    for section in &mut sections {
+    let sections = shelf_sections(&entries, |(_, shelf)| *shelf);
+    Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+}
+
+fn shelf_sections<T>(items: &[T], shelf: impl Fn(&T) -> Shelf) -> Vec<Section> {
+    let mut out = sections(items, |item| shelf(item).label().to_owned());
+    for section in &mut out {
         section.shelf = Shelf::ALL
             .iter()
             .copied()
-            .find(|shelf| shelf.label() == section.label);
+            .find(|s| s.label() == section.label);
     }
-    Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
+    out
+}
+
+fn indexed_sections(
+    connection: &Connection,
+    sql: &str,
+    mut label: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<String>,
+) -> Result<(Vec<i64>, Vec<Section>), Error> {
+    let (mut ids, mut labels) = (Vec::new(), Vec::new());
+    let mut stmt = connection.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        ids.push(row.get(0)?);
+        labels.push(label(row)?);
+    }
+    let sections = sections(&labels, String::clone);
+    Ok((ids, sections))
+}
+
+fn letter_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    let text = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+    Ok(fold::letter(&text).to_string())
+}
+
+fn indexed_ids(connection: &Connection, sql: &str) -> Result<(Vec<i64>, Vec<Section>), Error> {
+    let ids = connection
+        .prepare(sql)?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok((ids, Vec::new()))
 }
 
 fn albums_indexed(
@@ -310,59 +344,17 @@ fn albums_indexed(
     now_ms: i64,
 ) -> Result<(Vec<i64>, Vec<Section>), Error> {
     match sort {
-        SortKey::Title => {
-            let mut stmt = connection.prepare(SQL_ALBUM_TITLE)?;
-            let mut entries = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let title = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-                entries.push((row.get::<_, i64>(0)?, fold::letter(&title).to_string()));
-            }
-            let sections = sections(&entries, |(_, label)| label.clone());
-            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
-        }
-        SortKey::Year => {
-            let mut stmt = connection.prepare(SQL_ALBUM_YEAR)?;
-            let mut entries = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let year: Option<i64> = row.get(1)?;
-                let label = year.map_or_else(|| "No year".to_owned(), |y| y.to_string());
-                entries.push((row.get::<_, i64>(0)?, label));
-            }
-            let sections = sections(&entries, |(_, label)| label.clone());
-            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
-        }
-        SortKey::Added => {
-            let mut stmt = connection.prepare(SQL_ALBUM_ADDED)?;
-            let mut entries = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let added: Option<i64> = row.get(1)?;
-                let label = added.map_or_else(|| "Earlier".to_owned(), |at| period(at, now_ms));
-                entries.push((row.get::<_, i64>(0)?, label));
-            }
-            let sections = sections(&entries, |(_, label)| label.clone());
-            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
-        }
-        SortKey::Plays => {
-            let mut stmt = connection.prepare(SQL_ALBUM_PLAYS)?;
-            let ids = stmt
-                .query_map([], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
-            Ok((ids, Vec::new()))
-        }
-        _ => {
-            let mut stmt = connection.prepare(SQL_ALBUM_ARTIST)?;
-            let mut entries = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let artist = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-                entries.push((row.get::<_, i64>(0)?, fold::letter(&artist).to_string()));
-            }
-            let sections = sections(&entries, |(_, label)| label.clone());
-            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
-        }
+        SortKey::Title => indexed_sections(connection, SQL_ALBUM_TITLE, letter_of),
+        SortKey::Year => indexed_sections(connection, SQL_ALBUM_YEAR, |r| {
+            Ok(r.get::<_, Option<i64>>(1)?
+                .map_or_else(|| "No year".into(), |y| y.to_string()))
+        }),
+        SortKey::Added => indexed_sections(connection, SQL_ALBUM_ADDED, |r| {
+            Ok(r.get::<_, Option<i64>>(1)?
+                .map_or_else(|| "Earlier".into(), |v| period(v, now_ms)))
+        }),
+        SortKey::Plays => indexed_ids(connection, SQL_ALBUM_PLAYS),
+        _ => indexed_sections(connection, SQL_ALBUM_ARTIST, letter_of),
     }
 }
 
@@ -371,35 +363,9 @@ fn songs_indexed(
     sort: SortKey,
 ) -> Result<(Vec<i64>, Vec<Section>), Error> {
     match sort {
-        SortKey::Plays => {
-            let mut stmt = connection.prepare(SQL_TRACK_PLAYS)?;
-            let ids = stmt
-                .query_map([], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
-            Ok((ids, Vec::new()))
-        }
-        SortKey::Album => {
-            let mut stmt = connection.prepare(SQL_TRACK_ALBUM)?;
-            let mut entries = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let artist = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-                entries.push((row.get::<_, i64>(0)?, fold::letter(&artist).to_string()));
-            }
-            let sections = sections(&entries, |(_, label)| label.clone());
-            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
-        }
-        _ => {
-            let mut stmt = connection.prepare(SQL_TRACK_TITLE)?;
-            let mut entries = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let title = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-                entries.push((row.get::<_, i64>(0)?, fold::letter(&title).to_string()));
-            }
-            let sections = sections(&entries, |(_, label)| label.clone());
-            Ok((entries.into_iter().map(|(id, _)| id).collect(), sections))
-        }
+        SortKey::Plays => indexed_ids(connection, SQL_TRACK_PLAYS),
+        SortKey::Album => indexed_sections(connection, SQL_TRACK_ALBUM, letter_of),
+        _ => indexed_sections(connection, SQL_TRACK_TITLE, letter_of),
     }
 }
 
@@ -441,6 +407,12 @@ pub(super) struct Release {
     pub(super) primary: Option<String>,
     /// Its group's marks, as stored: a JSON array.
     pub(super) marks: Option<String>,
+}
+
+impl Release {
+    fn tile_key(&self) -> i64 {
+        if self.expanded { -self.id } else { self.group }
+    }
 }
 
 /// Live releases a file reaches, with their group and what each is filed
@@ -763,12 +735,7 @@ fn albums(
             let releases = releases_of_groups_by(connection, &keys, Some(artist))?;
             for release in &releases {
                 if crediting.contains(&release.id) {
-                    let tile_key = if release.expanded {
-                        -release.id
-                    } else {
-                        release.group
-                    };
-                    appears_in.insert(tile_key);
+                    appears_in.insert(release.tile_key());
                 }
             }
             releases
@@ -789,11 +756,7 @@ fn albums(
     let mut group_added: HashMap<i64, i64> = HashMap::new();
     for release in &releases {
         if let Some(at) = added.get(&release.id) {
-            let key = if release.expanded {
-                -release.id
-            } else {
-                release.group
-            };
+            let key = release.tile_key();
             let entry = group_added.entry(key).or_insert(*at);
             *entry = (*entry).min(*at);
         }
@@ -802,12 +765,10 @@ fn albums(
     let mut stands_for: HashMap<i64, Vec<i64>> = HashMap::new();
     if !plan.narrow.is_empty() || plan.sort == SortKey::Plays {
         for release in &releases {
-            let key = if release.expanded {
-                -release.id
-            } else {
-                release.group
-            };
-            stands_for.entry(key).or_default().push(release.id);
+            stands_for
+                .entry(release.tile_key())
+                .or_default()
+                .push(release.id);
         }
     }
     let released_as = |key: i64| stands_for.get(&key).map_or(&[][..], Vec::as_slice);
@@ -855,14 +816,14 @@ fn albums(
         }
     }
     // The shelf of each record, for a discography.
-    let shelves: HashMap<i64, Shelf> = if plan.sort == SortKey::Discography {
-        tiles
-            .iter()
-            .filter_map(|tile| Some((tile.key, shelf_of(shown(tile)?))))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let mut shelves: HashMap<i64, Shelf> = HashMap::new();
+    if plan.sort == SortKey::Discography {
+        shelves.extend(
+            tiles
+                .iter()
+                .filter_map(|t| Some((t.key, shelf_of(shown(t)?)))),
+        );
+    }
     let shelf = |tile: &Tile| shelves.get(&tile.key).copied().unwrap_or(Shelf::Albums);
     tiles.sort_by(|a, b| {
         let (Some(ra), Some(rb)) = (shown(a), shown(b)) else {
@@ -890,37 +851,20 @@ fn albums(
         };
         order.then(a.key.cmp(&b.key))
     });
+    let letter = |key: Option<&str>| key.map_or('#', fold::letter).to_string();
     let sections = match plan.sort {
         SortKey::Plays => Vec::new(),
-        SortKey::Discography => {
-            let mut sections = sections(&tiles, |tile| shelf(tile).label().to_owned());
-            for section in &mut sections {
-                section.shelf = Shelf::ALL
-                    .iter()
-                    .copied()
-                    .find(|shelf| shelf.label() == section.label);
-            }
-            sections
-        }
-        SortKey::Title => sections(&tiles, |tile| {
-            shown(tile)
-                .map_or('#', |release| fold::letter(&release.title_key))
-                .to_string()
+        SortKey::Discography => shelf_sections(&tiles, shelf),
+        SortKey::Title => sections(&tiles, |t| letter(shown(t).map(|r| r.title_key.as_str()))),
+        SortKey::Year => sections(&tiles, |t| {
+            t.year.map_or_else(|| "No year".into(), |y| y.to_string())
         }),
-        SortKey::Year => sections(&tiles, |tile| {
-            tile.year
-                .map_or_else(|| "No year".to_owned(), |year| year.to_string())
-        }),
-        SortKey::Added => sections(&tiles, |tile| {
+        SortKey::Added => sections(&tiles, |t| {
             group_added
-                .get(&tile.key)
-                .map_or_else(|| "Earlier".to_owned(), |at| period(*at, now_ms))
+                .get(&t.key)
+                .map_or_else(|| "Earlier".into(), |at| period(*at, now_ms))
         }),
-        _ => sections(&tiles, |tile| {
-            shown(tile)
-                .map_or('#', |release| fold::letter(&release.artist_key))
-                .to_string()
-        }),
+        _ => sections(&tiles, |t| letter(shown(t).map(|r| r.artist_key.as_str()))),
     };
     Ok((tiles.iter().map(|tile| tile.key).collect(), sections))
 }
@@ -1175,7 +1119,13 @@ fn songs(
             .and_then(|id| release_index.get(&id))
             .and_then(|index| releases.get(*index))
     };
-    let year_of = |release: &Release| release.first_year.or(release.year);
+    let year_of = |r: &Release| {
+        if r.expanded {
+            r.year
+        } else {
+            r.first_year.or(r.year)
+        }
+    };
     match plan.sort {
         SortKey::Plays => {
             let plays = narrow::plays(connection)?;
