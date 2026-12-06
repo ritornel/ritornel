@@ -328,10 +328,10 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
     let mut statement = connection.prepare(
         "SELECT coalesce(sta.successor_id, ta.id), si.id, aa.id, aa.lossless, aa.sample_rate_hz,
                 aa.bit_depth, aa.bitrate_kbps, si.missing_since_ms IS NOT NULL, aa.codec,
-                sr.container, s.public_id = ?1, lr.name,
+                sr.container, s.public_uuid = ?1, lr.name,
                 si.provider_key, aa.hash_scheme, aa.audio_hash, si.size_bytes, si.mtime_ms,
                 coalesce(rg.gain_read, 0), rg.track_gain_db, rg.track_peak, rg.album_gain_db,
-                rg.album_peak, si.public_id, sr.id, aa.duration_ms
+                rg.album_peak, si.public_uuid, sr.id, aa.duration_ms
          FROM placement a
          JOIN track ta ON ta.id = a.track_id
          LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
@@ -412,9 +412,10 @@ pub(super) struct Shown {
 
 pub(super) fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Error> {
     let mut statement = connection.prepare(
-        "SELECT ta.id, ta.public_id, rel.public_id, coalesce(ta.display_title, rec.display_title),
+        "SELECT ta.id, ta.public_uuid, rel.public_uuid,
+                coalesce(ta.display_title, rec.display_title),
                 ac.display_text, rel.display_title, rac.display_text, ta.display_disc_number,
-                ta.display_track_number, rel.display_year, pic.public_id, pic.content_hash,
+                ta.display_track_number, rel.display_year, pic.public_uuid, pic.content_hash,
                 (SELECT count(DISTINCT other.display_disc_number) FROM track other
                  WHERE other.release_id = ta.release_id
                    AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = other.id)) > 1
@@ -515,7 +516,7 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
 fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>, ListError> {
     type Stored = (Id, String, String, String, Option<i64>);
     let mut statement = connection.prepare(
-        "SELECT public_id, role, unit, query_json, row_limit FROM sync_rule
+        "SELECT public_uuid, role, unit, query_json, row_limit FROM sync_rule
          WHERE device_id = ?1 ORDER BY position",
     )?;
     let stored: Vec<Stored> = statement
@@ -565,7 +566,7 @@ fn baselines(
     key_kind: ObjectKeyKind,
 ) -> Result<Vec<Baseline>, Error> {
     let mut statement = connection.prepare(
-        "SELECT so.id, now.id, now.public_id, rel.public_id, so.object_key, so.projection_key,
+        "SELECT so.id, now.id, now.public_uuid, rel.public_uuid, so.object_key, so.projection_key,
                 so.size_bytes, so.sampled_hash
          FROM device_object so
          JOIN device_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
@@ -649,7 +650,7 @@ pub(super) fn epoch(
 pub(super) fn target_row(connection: &Connection, target: Id) -> Result<i64, Error> {
     connection
         .query_row(
-            "SELECT id FROM device WHERE public_id = ?1",
+            "SELECT id FROM device WHERE public_uuid = ?1",
             [target.as_bytes()],
             |row| row.get(0),
         )
@@ -1189,7 +1190,7 @@ impl LibraryStore {
     ) -> Result<Master, Error> {
         let places = self.read(move |connection| {
             let mut statement = connection.prepare_cached(
-                "SELECT s.public_id = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
+                "SELECT s.public_uuid = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
                  FROM track asked
                  LEFT JOIN entity_successor s_asked ON s_asked.entity_id = asked.id
                  JOIN placement a ON a.track_id IS NOT NULL
@@ -1199,7 +1200,7 @@ impl LibraryStore {
                  JOIN source src ON src.id = si.source_instance_id
                  JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
                  JOIN server s ON s.id = lr.server_id
-                 WHERE asked.public_id = ?1
+                 WHERE asked.public_uuid = ?1
                    AND coalesce(sa.successor_id, a.track_id)
                      = coalesce(s_asked.successor_id, asked.id)",
             )?;
@@ -1229,7 +1230,7 @@ impl LibraryStore {
                 let found = connection
                     .query_row(
                         "SELECT outcome, expected_marker FROM sync_run
-                             WHERE device_id = ?1 AND public_id = ?2",
+                             WHERE device_id = ?1 AND public_uuid = ?2",
                         (row, run.0),
                         |found| {
                             Ok(KnownRun {
@@ -1272,7 +1273,7 @@ impl LibraryStore {
                          error_code = NULL,
                          error_detail = NULL,
                          ended_at_ms = coalesce(ended_at_ms, ?2), rev = ?3
-                     WHERE public_id = ?1",
+                     WHERE public_uuid = ?1",
                     (run.0, write.now_ms(), write.rev()),
                 )?;
                 Ok(String::new())
@@ -1473,10 +1474,10 @@ impl LibraryStore {
                           AND se.device_id = st.id
                           AND se.ended_at_ms IS NULL
                          LEFT JOIN entity_successor s_sa ON s_sa.entity_id = sa.track_id
-                         JOIN track wanted ON wanted.public_id = ?2
+                         JOIN track wanted ON wanted.public_uuid = ?2
                          LEFT JOIN entity_successor s_w ON s_w.entity_id = wanted.id
                          LEFT JOIN device_object so ON so.id = sa.object_id
-                         WHERE st.public_id = ?1
+                         WHERE st.public_uuid = ?1
                            AND sa.track_id IS NOT NULL
                            AND coalesce(s_sa.successor_id, sa.track_id)
                              = coalesce(s_w.successor_id, wanted.id)

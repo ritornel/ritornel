@@ -319,13 +319,13 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
                  FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  JOIN server s ON s.id = e.server_id
-                 WHERE o.kind = 'listen'
+                 WHERE o.kind = 'capture'
                    AND json_extract(o.record, '$.playedOnServer') = (
-                       SELECT lower(substr(hex(s.public_id), 1, 8)
-                              || '-' || substr(hex(s.public_id), 9, 4)
-                              || '-' || substr(hex(s.public_id), 13, 4)
-                              || '-' || substr(hex(s.public_id), 17, 4)
-                              || '-' || substr(hex(s.public_id), 21))
+                       SELECT lower(substr(hex(s.public_uuid), 1, 8)
+                              || '-' || substr(hex(s.public_uuid), 9, 4)
+                              || '-' || substr(hex(s.public_uuid), 13, 4)
+                              || '-' || substr(hex(s.public_uuid), 17, 4)
+                              || '-' || substr(hex(s.public_uuid), 21))
                    )
                  ORDER BY 1",
             )?;
@@ -450,7 +450,8 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT count(DISTINCT endpoint_id) FROM history_observation WHERE kind = 'listen'",
+                "SELECT count(DISTINCT endpoint_id) FROM history_observation
+                 WHERE kind = 'capture'",
                 [],
                 |row| row.get(0),
             )?)

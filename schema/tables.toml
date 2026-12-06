@@ -302,6 +302,24 @@ layer = "decision"
 backup = false
 replica = true
 
+[library.artist_tile_shelf]
+role = "derived_catalog"
+layer = "rebuildable"
+backup = false
+replica = true
+
+[library.listener_recording_state]
+role = "derived_history"
+layer = "rebuildable"
+backup = false
+replica = true
+
+[library.album_play_totals]
+role = "derived_history"
+layer = "rebuildable"
+backup = false
+replica = true
+
 [library.entity_successor]
 role = "derived_catalog"
 layer = "rebuildable"
@@ -313,12 +331,6 @@ role = "durable_mutable"
 layer = "bookkeeping"
 backup = true
 replica = true
-
-[library.listener_zone_period]
-role = "durable_mutable"
-layer = "decision"
-backup = true
-replica = false
 
 [library.history_endpoint]
 role = "durable_mutable"
@@ -357,13 +369,7 @@ backup = true
 replica = false
 
 [library.import_run]
-role = "durable_immutable"
-layer = "evidence"
-backup = true
-replica = false
-
-[library.import_run_event]
-role = "durable_immutable"
+role = "durable_mutable"
 layer = "evidence"
 backup = true
 replica = false
@@ -377,12 +383,6 @@ replica = false
 [library.history_ingest_conflict]
 role = "durable_mutable"
 layer = "evidence"
-backup = true
-replica = false
-
-[library.history_cursor]
-role = "durable_mutable"
-layer = "bookkeeping"
 backup = true
 replica = false
 
@@ -411,12 +411,6 @@ backup = false
 replica = false
 
 [library.play_event_artist]
-role = "derived_history"
-layer = "rebuildable"
-backup = false
-replica = false
-
-[library.play_event_album]
 role = "derived_history"
 layer = "rebuildable"
 backup = false

@@ -18,13 +18,8 @@
 //! a leading article set aside, accents and case ignored, names that start
 //! with no letter after Z.
 
-pub(crate) use ritornel_store::{REACHED_RELEASE_R, reached, reached_release};
-
-mod discography;
-#[cfg(feature = "test-helpers")]
+pub mod discography;
 pub mod fold;
-#[cfg(not(feature = "test-helpers"))]
-pub(crate) mod fold;
 mod narrow;
 mod open;
 #[cfg(feature = "test-helpers")]
@@ -194,13 +189,8 @@ impl Catalog {
             // A long view is most of the table, which one scan reads faster
             // than a lookup a row.
             if keys.len() > 4 * CHUNK {
-                let mut statement = connection.prepare(concat!(
-                    "SELECT id, public_id FROM track
-                     WHERE NOT EXISTS (
-                       SELECT 1 FROM entity_successor WHERE entity_id = track.id
-                     ) AND ",
-                    reached!("track")
-                ))?;
+                let mut statement = connection
+                    .prepare("SELECT id, public_uuid FROM track WHERE filed_title IS NOT NULL")?;
                 let mut rows = statement.query([])?;
                 while let Some(row) = rows.next()? {
                     each(row)?;
@@ -208,14 +198,8 @@ impl Catalog {
             } else {
                 for_each_in(
                     connection,
-                    concat!(
-                        "SELECT id, public_id FROM track
-                         WHERE id IN ({})
-                           AND NOT EXISTS (
-                             SELECT 1 FROM entity_successor WHERE entity_id = track.id
-                           ) AND ",
-                        reached!("track")
-                    ),
+                    "SELECT id, public_uuid FROM track
+                     WHERE id IN ({}) AND filed_title IS NOT NULL",
                     keys,
                     each,
                 )?;
@@ -260,17 +244,16 @@ pub fn row_tracks(
     let plan = open::Plan::of(kind, query)?;
     let mut ids = open::resolve(connection, &plan, now_ms)?.ids;
     ids.truncate(limit.unwrap_or(usize::MAX));
-    let mut statement = connection.prepare(concat!(
+    let mut statement = connection.prepare(
         "SELECT ta.id,
                 CASE WHEN ta.release_id IS NOT NULL
                      THEN coalesce(srel.successor_id, ta.release_id) END
          FROM track ta
          LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-        reached!("ta"),
-        " ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
-                   ta.display_track_number IS NULL, ta.display_track_number, ta.id"
-    ))?;
+         WHERE ta.filed_title IS NOT NULL
+         ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
+                  ta.display_track_number IS NULL, ta.display_track_number, ta.id",
+    )?;
     let tracks: RowTracks = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
@@ -332,7 +315,7 @@ pub(super) fn canonical_id(
     let sql = format!(
         "SELECT coalesce(s.successor_id, t.id) FROM {table} t
          LEFT JOIN entity_successor s ON s.entity_id = t.id
-         WHERE t.public_id = ?1"
+         WHERE t.public_uuid = ?1"
     );
     Ok(connection
         .prepare_cached(&sql)?

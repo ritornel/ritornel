@@ -221,6 +221,22 @@ fn manifest(
         let rows = statement.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     };
+    let mut zone_periods = Vec::new();
+    let mut stmt =
+        connection.prepare("SELECT public_uuid, zone_periods_json FROM listener ORDER BY id")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let listener_key = key(row.get(0)?);
+        let json_text: String = row.get(1)?;
+        for p in crate::history_store::parse_zone_periods(&json_text)? {
+            zone_periods.push(json!({
+                "listener": listener_key,
+                "zone": p.zone,
+                "from": utc(p.from_ms),
+                "until": utc(p.to_ms),
+            }));
+        }
+    }
     Ok(json!({
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
@@ -239,11 +255,11 @@ fn manifest(
             },
         },
         "servers": list(
-            "SELECT public_id, name FROM server ORDER BY id",
+            "SELECT public_uuid, name FROM server ORDER BY id",
             |row| Ok(json!({ "id": key(row.get(0)?), "name": row.get::<_, String>(1)? })),
         )?,
         "endpoints": list(
-            "SELECT e.public_id, e.kind, e.name, e.player_uuid, s.public_id
+            "SELECT e.public_uuid, e.kind, e.name, e.player_uuid, s.public_uuid
              FROM history_endpoint e LEFT JOIN server s ON s.id = e.server_id ORDER BY e.id",
             |row| Ok(json!({
                 "id": key(row.get(0)?),
@@ -254,26 +270,22 @@ fn manifest(
             })),
         )?,
         "listeners": list(
-            "SELECT public_id, name FROM listener ORDER BY id",
+            "SELECT public_uuid, name FROM listener ORDER BY id",
             |row| Ok(json!({ "id": key(row.get(0)?), "name": row.get::<_, String>(1)? })),
         )?,
         "sources": list(
-            "SELECT public_id, kind, name FROM source WHERE role = 'items' ORDER BY id",
-            |row| Ok(json!({ "id": key(row.get(0)?), "kind": row.get::<_, String>(1)?, "name": row.get::<_, String>(2)? })),
+            "SELECT public_uuid, kind, name FROM source WHERE role = 'items' ORDER BY id",
+            |row| {
+                Ok(json!({
+                    "id": key(row.get(0)?),
+                    "kind": row.get::<_, String>(1)?,
+                    "name": row.get::<_, String>(2)?,
+                }))
+            },
         )?,
         // Where each listener was, as they said: what a play with no zone
         // of its own is dated in.
-        "zonePeriods": list(
-            "SELECT l.public_id, z.zone_name, z.valid_from_ms, z.valid_to_ms
-             FROM listener_zone_period z JOIN listener l ON l.id = z.listener_id
-             ORDER BY z.listener_id, z.valid_from_ms IS NOT NULL, z.valid_from_ms, z.id",
-            |row| Ok(json!({
-                "listener": key(row.get(0)?),
-                "zone": row.get::<_, String>(1)?,
-                "from": utc(row.get(2)?),
-                "until": utc(row.get(3)?),
-            })),
-        )?,
+        "zonePeriods": zone_periods,
     }))
 }
 
@@ -310,12 +322,12 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let periods = crate::history_store::zone_periods(connection)?;
     let mut statement = connection.prepare(
-        "SELECT o.id, e.public_id, o.external_key, o.kind, l.public_id,
-                o.captured_at_utc_ms, o.received_at_utc_ms, o.sent_at_utc_ms, o.clock_skew_ms,
-                o.zone_name, o.zone_basis, o.utc_offset_minutes, o.local_date, o.local_hour,
+        "SELECT o.id, e.public_uuid, o.external_key, o.kind, l.public_uuid,
+                o.captured_at_ms, o.received_at_ms, o.sent_at_ms, o.clock_skew_ms,
+                o.zone_name, o.zone_basis, o.utc_offset_minutes, o.local_date_ymd, o.local_hour,
                 raw.raw_zstd, o.record,
-                si.public_id, si.item_kind, si.provider_key, src.public_id,
-                rec.public_id, rec.display_title, credit.display_text,
+                si.public_uuid, si.item_kind, si.provider_key, src.public_uuid,
+                rec.public_uuid, rec.display_title, credit.display_text,
                 o.sent_mono_ms, o.sent_boot_id
          FROM history_observation o
          LEFT JOIN history_observation_raw raw ON raw.observation_id = o.id
@@ -379,8 +391,8 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
         }
         let text: String = row.get(15)?;
         match kind.as_str() {
-            "listen" => put(&mut value, "listen", listen(connection, &text)?),
-            "import" => put(&mut value, "import", scrobble(&text)?),
+            "capture" => put(&mut value, "listen", listen(connection, &text)?),
+            "scrobble_import" => put(&mut value, "import", scrobble(&text)?),
             "stream_import" => put(&mut value, "import", stream(connection, id, &text)?),
             "correction" => put(&mut value, "correction", correction(connection, id)?),
             "device_log" => {
@@ -405,9 +417,9 @@ fn listen(connection: &Connection, text: &str) -> Result<Value, Error> {
     let from = record.context_ref.as_ref().map(Id::as_bytes);
     let played_from: Option<String> = connection
         .prepare_cached(
-            "SELECT display_title FROM release WHERE ?1 = 'album' AND public_id = ?2
+            "SELECT display_title FROM release WHERE ?1 = 'album' AND public_uuid = ?2
              UNION ALL
-             SELECT display_name FROM artist WHERE ?1 = 'artist' AND public_id = ?2",
+             SELECT display_name FROM artist WHERE ?1 = 'artist' AND public_uuid = ?2",
         )?
         .query_row((&record.context_kind, from), |row| row.get(0))
         .optional()?;
@@ -415,7 +427,7 @@ fn listen(connection: &Connection, text: &str) -> Result<Value, Error> {
         .prepare_cached(
             "SELECT ta.display_title, rel.display_title FROM track ta
              LEFT JOIN release rel ON rel.id = ta.release_id
-             WHERE ta.public_id = ?1",
+             WHERE ta.public_uuid = ?1",
         )?
         .query_row([record.appearance.as_bytes()], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -523,10 +535,10 @@ fn device_log(
 ) -> Result<Value, Error> {
     let line: LineRecord = serde_json::from_str(text)?;
     let mut statement = connection.prepare_cached(concat!(
-        "SELECT r.read_at_ms, s.public_id, r.device_clock_ms, r.host_clock_ms,
+        "SELECT r.read_at_ms, s.public_uuid, r.device_clock_ms, r.host_clock_ms,
                 coalesce(r.host_zone, o.host_zone), o.listener_id, ",
         crate::history_store::endpoint_log_clock_sql!("o.endpoint_id"),
-        ", held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
+        ", held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_uuid
          FROM history_observation o
          JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'log'
          JOIN server s ON s.id = r.host_server_id
@@ -599,8 +611,8 @@ fn device_log(
 fn device_counter(connection: &Connection, observation: i64, text: &str) -> Result<Value, Error> {
     let counter: CounterRecord = serde_json::from_str(text)?;
     let mut statement = connection.prepare_cached(
-        "SELECT s.play_count, s.rating, r.read_at_ms, srv.public_id,
-                held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
+        "SELECT s.play_count, s.rating, r.read_at_ms, srv.public_uuid,
+                held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_uuid
          FROM history_observation o
          JOIN device_read r ON r.id = ?2 AND r.kind = 'counter'
          JOIN device_counter_snapshot s ON s.id = ?3
@@ -636,12 +648,12 @@ fn device_counter(connection: &Connection, observation: i64, text: &str) -> Resu
 
 fn correction(connection: &Connection, observation: i64) -> Result<Value, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT c.verb, l.public_id, e.public_id, c.target_from_utc_ms, c.target_to_utc_ms,
+        "SELECT c.verb, l.public_uuid, e.public_uuid, c.target_from_ms, c.target_to_ms,
                 c.clock_offset_ms, c.note, c.actor_session_uuid,
-                c.verb = 'set_recording', rec.public_id, now.public_id, ta.public_id,
-                si.public_id,
+                c.verb = 'set_recording', rec.public_uuid, now.public_uuid, ta.public_uuid,
+                si.public_uuid,
                 CASE WHEN coalesce(sr_ta.successor_id, ta_now.recording_id) = now.id
-                     THEN ta_now.public_id ELSE NULL END
+                     THEN ta_now.public_uuid ELSE NULL END
          FROM history_adjustment c
          LEFT JOIN listener l ON l.id = c.set_listener_id
          LEFT JOIN history_endpoint e ON e.id = c.target_endpoint_id
@@ -689,7 +701,7 @@ fn correction(connection: &Connection, observation: i64) -> Result<Value, Error>
         Ok(object)
     })?;
     let mut targets = connection.prepare_cached(
-        "SELECT e.public_id, o.external_key FROM history_adjustment_target t
+        "SELECT e.public_uuid, o.external_key FROM history_adjustment_target t
          JOIN history_observation o ON o.id = t.target_observation_id
          JOIN history_endpoint e ON e.id = o.endpoint_id
          WHERE t.adjustment_id = ?1 ORDER BY t.id",
@@ -711,11 +723,11 @@ fn correction(connection: &Connection, observation: i64) -> Result<Value, Error>
 fn ratings(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let mut statement = connection.prepare(
-        "SELECT l.public_id, r.kind, r.value, r.cleared, r.rated_at_ms,
-                rec.public_id, rec.display_title, credit.display_text,
-                si.public_id, si.item_kind, si.provider_key, src.public_id,
-                e.public_id, r.actor_kind, r.actor_session_uuid,
-                now.public_id, now.display_title, now_credit.display_text
+        "SELECT l.public_uuid, r.kind, r.value, r.cleared, r.rated_at_ms,
+                rec.public_uuid, rec.display_title, credit.display_text,
+                si.public_uuid, si.item_kind, si.provider_key, src.public_uuid,
+                e.public_uuid, r.actor_kind, r.actor_session_uuid,
+                now.public_uuid, now.display_title, now_credit.display_text
          FROM listener_rating r
          JOIN listener l ON l.id = r.listener_id
          LEFT JOIN recording rec ON rec.id = r.recording_id
@@ -772,7 +784,7 @@ fn ratings(connection: &Connection, path: &Path) -> Result<u64, Error> {
 fn deliveries(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let mut statement = connection.prepare(
-        "SELECT oe.public_id, o.external_key, de.public_id, d.state, d.sent_timestamp_s,
+        "SELECT oe.public_uuid, o.external_key, de.public_uuid, d.state, d.sent_timestamp_s,
                 d.artist, d.title, d.album, d.album_artist, d.track_number, d.duration_ms,
                 d.accepted_artist, d.accepted_title, d.ignored_code, d.detail,
                 d.attempts, d.created_at_ms, d.updated_at_ms
@@ -850,23 +862,24 @@ const PLAY_COLUMNS: [&str; 18] = [
 fn runs(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let mut statement = connection.prepare(
-        "SELECT r.id, r.public_id, e.public_id, s.public_id, r.session_uuid, r.reader,
-                r.records_hash, r.streams, r.new_streams, r.created_at_ms
+        "SELECT r.id, r.public_uuid, e.public_uuid, s.public_uuid, r.session_uuid, r.reader,
+                r.records_hash, r.streams, r.new_streams, r.created_at_ms,
+                r.state, r.applied_at_ms, r.undone_at_ms
          FROM import_run r
          JOIN history_endpoint e ON e.id = r.endpoint_id
          JOIN server s ON s.id = r.applied_by_server_id
          ORDER BY r.id",
     )?;
-    let mut ledger = connection
-        .prepare("SELECT state, at_ms FROM import_run_event WHERE run_id = ?1 ORDER BY id")?;
     let mut rows = statement.query([])?;
     let mut count = 0;
     while let Some(row) = rows.next()? {
-        let entries = ledger
-            .query_map([row.get::<_, i64>(0)?], |entry| {
-                Ok(json!({ "state": entry.get::<_, String>(0)?, "at": utc(entry.get(1)?) }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let state: String = row.get(10)?;
+        let applied_at: i64 = row.get(11)?;
+        let undone_at: Option<i64> = row.get(12)?;
+        let mut entries = vec![json!({ "state": "applied", "at": utc(Some(applied_at)) })];
+        if state == "undone" {
+            entries.push(json!({ "state": "undone", "at": utc(undone_at) }));
+        }
         line(
             &mut file,
             &json!({
@@ -893,7 +906,7 @@ fn runs(connection: &Connection, path: &Path) -> Result<u64, Error> {
 fn run_streams(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let mut statement = connection.prepare(
-        "SELECT r.public_id, e.public_id, o.external_key
+        "SELECT r.public_uuid, e.public_uuid, o.external_key
          FROM import_run_stream h
          JOIN import_run r ON r.id = h.run_id
          JOIN history_observation o ON o.id = h.observation_id
@@ -928,13 +941,13 @@ fn plays(
         PLAY_COLUMNS.iter().map(|column| (*column).to_owned()),
     )?;
     let mut statement = connection.prepare(
-        "SELECT p.public_id, l.public_id, p.event_at_utc_ms, p.local_date, p.zone_name,
+        "SELECT p.public_uuid, l.public_uuid, p.event_at_ms, p.local_date_ymd, p.zone_name,
                 credit.display_text,
                 coalesce(ta.display_title, queued.display_title, rec.display_title),
                 coalesce(rel.display_title, queued_release.display_title),
                 p.ms_played, p.track_duration_ms, p.outcome, p.counts, p.excluded,
-                p.context_kind, e.kind, e.public_id, o.external_key,
-                (SELECT group_concat(hex(ce.public_id) || ':' || hex(co.external_key), ' ')
+                p.context_kind, e.kind, e.public_uuid, o.external_key,
+                (SELECT group_concat(hex(ce.public_uuid) || ':' || hex(co.external_key), ' ')
                  FROM play_event_observation c
                  JOIN history_observation co ON co.id = c.observation_id
                  JOIN history_endpoint ce ON ce.id = co.endpoint_id
@@ -961,13 +974,13 @@ fn plays(
          LEFT JOIN artist_credit credit ON credit.id = coalesce(
            ta.display_artist_credit_id, queued.display_artist_credit_id,
            rec.display_artist_credit_id)
-         ORDER BY p.event_at_utc_ms IS NULL, p.event_at_utc_ms, p.id",
+         ORDER BY p.event_at_ms IS NULL, p.event_at_ms, p.id",
     )?;
     let mut queued = connection.prepare_cached(
         "SELECT ac.display_text, ta.display_title, rel.display_title FROM track ta
          LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
          LEFT JOIN release rel ON rel.id = ta.release_id
-         WHERE ta.public_id = ?1",
+         WHERE ta.public_uuid = ?1",
     )?;
     let mut rows = statement.query([])?;
     let mut written = 0;
@@ -977,7 +990,7 @@ fn plays(
         let mut names: [Option<String>; 3] = [row.get(5)?, row.get(6)?, row.get(7)?];
         let found: Option<[Option<String>; 3]> = match row.get::<_, Option<String>>(19)?.as_deref()
         {
-            Some("listen") if row.get(18)? => {
+            Some("capture") if row.get(18)? => {
                 let record: ListenRecord = crate::history_store::record_of(row, 20)?;
                 queued
                     .query_row([record.appearance.as_bytes()], |row| {
@@ -985,7 +998,7 @@ fn plays(
                     })
                     .optional()?
             }
-            Some("import") => {
+            Some("scrobble_import") => {
                 let record: ScrobbleRecord = crate::history_store::record_of(row, 20)?;
                 Some([Some(record.artist), Some(record.title), record.album])
             }

@@ -162,7 +162,7 @@ fn row(data_dir: &Path, table: &str) -> Id {
     Id::from_bytes(
         library(data_dir)
             .query_row(
-                &format!("SELECT public_id FROM {table} ORDER BY id LIMIT 1"),
+                &format!("SELECT public_uuid FROM {table} ORDER BY id LIMIT 1"),
                 [],
                 |row| row.get(0),
             )
@@ -174,7 +174,7 @@ fn row(data_dir: &Path, table: &str) -> Id {
 fn two_releases(data_dir: &Path) -> Vec<Id> {
     let releases: Vec<Id> = library(data_dir)
         .prepare(
-            "SELECT DISTINCT rel.public_id FROM placement a
+            "SELECT DISTINCT rel.public_uuid FROM placement a
              JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
              JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id

@@ -511,6 +511,24 @@ mod tests {
     }
 
     #[test]
+    fn frozen_normalizer_v3_golden_vectors() {
+        assert_eq!(NORMALIZER_VERSION, 3);
+        for (input, expected) in [
+            ("U2", "u2"),
+            ("IV", "iv"),
+            ("25", "25"),
+            ("AC/DC", "ac dc"),
+            ("!!!", "!!!"),
+            ("Night Drives +", "night drives +"),
+            ("Mira & Vale", "mira and vale"),
+            ("Éclair Brûlée", "éclair brûlée"),
+        ] {
+            assert_eq!(normalize(input), expected, "{input}");
+            assert_eq!(normalize_by(3, input).as_deref(), Some(expected), "{input}");
+        }
+    }
+
+    #[test]
     fn a_symbol_at_either_end_of_a_name_stays_in_its_key() {
         // "Night Drives +" is another record than "Night Drives", however
         // the symbol is spaced or bracketed.

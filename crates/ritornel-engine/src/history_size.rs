@@ -199,7 +199,7 @@ fn favourite(library: &LibraryStore) -> Id {
     library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT a.public_id FROM play_event pe
+                "SELECT a.public_uuid FROM play_event pe
                  JOIN recording r ON r.id = pe.recording_id
                  JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
                  JOIN artist a ON a.id = acn.artist_id
@@ -264,7 +264,7 @@ fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
                 "SELECT count(*) FROM play_event pe
                  JOIN recording r ON r.id = pe.recording_id
                  JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-                 WHERE acn.artist_id = (SELECT id FROM artist WHERE public_id = ?1)
+                 WHERE acn.artist_id = (SELECT id FROM artist WHERE public_uuid = ?1)
                    AND pe.counts = 1",
                 [artist.as_bytes()],
                 |row| row.get(0),

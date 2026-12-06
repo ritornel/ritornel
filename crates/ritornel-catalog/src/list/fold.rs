@@ -33,32 +33,30 @@ pub(crate) fn spaced(text: &str) -> String {
     spaced
 }
 
-test_helper! {
-    /// What a name or a title is filed under: its folded words, with a leading
-    /// "the", "a" or "an" set aside when it is a word of its own and more
-    /// follows. A sort name that is given is taken as it is written, since
-    /// whoever wrote it chose the order; one that only repeats the name says
-    /// nothing, and a scan writes the name there when the tags have no sort
-    /// name.
-    fn sort_text(display: &str, sort_name: Option<&str>) -> String {
-        if let Some(sort_name) =
-            sort_name.filter(|name| !name.trim().is_empty() && name.trim() != display.trim())
-        {
-            let words = words(sort_name);
-            if !words.is_empty() {
-                return words.join(" ");
-            }
+/// What a name or a title is filed under: its folded words, with a leading
+/// "the", "a" or "an" set aside when it is a word of its own and more
+/// follows. A sort name that is given is taken as it is written, since
+/// whoever wrote it chose the order; one that only repeats the name says
+/// nothing, and a scan writes the name there when the tags have no sort
+/// name.
+pub fn sort_text(display: &str, sort_name: Option<&str>) -> String {
+    if let Some(sort_name) =
+        sort_name.filter(|name| !name.trim().is_empty() && name.trim() != display.trim())
+    {
+        let words = words(sort_name);
+        if !words.is_empty() {
+            return words.join(" ");
         }
-        let mut words = words(display);
-        if words.len() > 1 && starts_with_article(display) {
-            words.remove(0);
-        }
-        if words.is_empty() {
-            // A name with no letter or digit in it is filed as it is written.
-            return fold(display);
-        }
-        words.join(" ")
     }
+    let mut words = words(display);
+    if words.len() > 1 && starts_with_article(display) {
+        words.remove(0);
+    }
+    if words.is_empty() {
+        // A name with no letter or digit in it is filed as it is written.
+        return fold(display);
+    }
+    words.join(" ")
 }
 
 /// Whether `text` begins with "the", "a" or "an" and a space: "A.C." and
@@ -88,6 +86,17 @@ test_helper! {
 /// The order filed names go in: by letter, `#` last, then by the text.
 pub(crate) fn rank(sort_text: &str) -> u8 {
     u8::from(letter(sort_text) == '#')
+}
+
+/// Text formatted for `BINARY` SQL index ordering: `'a'..='z'` as-is, and
+/// anything under `#` prefixed with `'~'` so it sorts after `'z'`.
+pub fn filed_text(text: &str, sort: Option<&str>) -> String {
+    let plain = sort_text(text, sort);
+    if letter(&plain) == '#' {
+        format!("~{plain}")
+    } else {
+        plain
+    }
 }
 
 test_helper! {

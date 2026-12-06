@@ -308,18 +308,9 @@ fn artists(connection: &Connection) -> Result<Vec<Artist>, Error> {
     // As the Artists list has them: by a record a file reaches.
     let found = rows(
         connection,
-        &format!(
-            "SELECT a.id, a.display_name FROM artist a
-             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
-               AND a.id IN (
-                 SELECT coalesce(sca.successor_id, acn.artist_id)
-                 FROM release r
-                 CROSS JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-                 LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
-                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND {})
-             ORDER BY a.id",
-            crate::list::REACHED_RELEASE_R
-        ),
+        "SELECT a.id, a.display_name FROM artist a
+         WHERE a.listed = 1
+         ORDER BY a.id",
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
     )?;
     Ok(found
@@ -365,7 +356,7 @@ impl Catalog {
         let hub = self.hub();
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT f.name, s.public_id,
+                "SELECT f.name, s.public_uuid,
                         (SELECT count(*) FROM artist_image p WHERE p.folder_id = f.id)
                  FROM source f JOIN server s ON s.id = f.server_id
                  WHERE f.role = 'pictures' ORDER BY f.id",
@@ -422,7 +413,7 @@ impl Catalog {
         self.read(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT f.name FROM source f JOIN server s ON s.id = f.server_id
-                 WHERE f.role = 'pictures' AND s.public_id = ?1 ORDER BY f.id",
+                 WHERE f.role = 'pictures' AND s.public_uuid = ?1 ORDER BY f.id",
             )?;
             let rows = statement.query_map([hub.as_bytes()], |row| row.get(0))?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -566,7 +557,7 @@ impl Catalog {
                 .query_row(
                     "SELECT f.id FROM source f
                      JOIN server s ON s.id = f.server_id
-                     WHERE f.role = 'pictures' AND s.public_id = ?1 AND f.name = ?2",
+                     WHERE f.role = 'pictures' AND s.public_uuid = ?1 AND f.name = ?2",
                     (hub.as_bytes(), &name),
                     |row| row.get(0),
                 )
@@ -577,8 +568,8 @@ impl Catalog {
                     changed = true;
                     connection.query_row(
                         "INSERT INTO source
-                           (role, public_id, server_id, name, kind, created_at_ms, rev)
-                         VALUES ('pictures', ?1, (SELECT id FROM server WHERE public_id = ?2),
+                           (role, public_uuid, server_id, name, kind, created_at_ms, rev)
+                         VALUES ('pictures', ?1, (SELECT id FROM server WHERE public_uuid = ?2),
                                  ?3, 'pictures', ?4, ?5) RETURNING id",
                         (
                             write.new_id()?.as_bytes(),
@@ -658,7 +649,7 @@ impl Catalog {
     pub fn artist_portraits_by_name(&self) -> Result<HashMap<String, Id>, Error> {
         self.read_snapshot(|connection| {
             let mut statement = connection.prepare_cached(
-                "SELECT a.display_name, p.public_id
+                "SELECT a.display_name, p.public_uuid
                  FROM artist a
                  LEFT JOIN artist_image ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
                  LEFT JOIN image p ON p.id = ap.image_id
@@ -696,7 +687,7 @@ fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Res
         return Ok(row);
     }
     connection.execute(
-        "INSERT INTO image (public_id, content_hash, mime_type, width, height, size_bytes, rev)
+        "INSERT INTO image (public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         (
             write.new_id()?.as_bytes(),

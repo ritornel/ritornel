@@ -634,7 +634,7 @@ impl ObservationWindowTime {
         play_bounds_ms: Option<(i64, i64)>,
     ) -> Option<Self> {
         Some(match kind {
-            "listen" | "import" | "stream_import" => Self::At(obs_played_at_ms),
+            "capture" | "scrobble_import" | "stream_import" => Self::At(obs_played_at_ms),
             "device_log" => Self::At(play_event_at_ms),
             "device_counter" => match play_bounds_ms {
                 Some((not_before_ms, not_after_ms)) => Self::Bounds(not_before_ms, not_after_ms),

@@ -171,7 +171,7 @@ impl Catalog {
         self.read(|connection| {
             let row: Option<i64> = connection
                 .query_row(
-                    "SELECT id FROM source_item WHERE public_id = ?1",
+                    "SELECT id FROM source_item WHERE public_uuid = ?1",
                     [item.as_bytes()],
                     |row| row.get(0),
                 )

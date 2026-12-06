@@ -202,6 +202,8 @@ test_helper! {
         pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
         pub(super) search: HashMap<TrackKey, (String, String, String)>,
         pub(super) versions: Text,
+        pub(super) derived_schema_version: i64,
+        pub(super) normalizer_version: i64,
         pub(super) revision: i64,
         pub(crate) catalog_revision: i64,
         pub(crate) projected_catalog_revision: i64,
@@ -589,15 +591,15 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         shown.groups.insert(id, disp);
     }
 
-    library.artist_keys_by = connection
-        .query_row(
-            "SELECT json_extract(value_json, '$.normalizer') FROM library_setting WHERE key = ?1",
-            [VERSIONS_SETTING],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .optional()?
-        .flatten()
-        .filter(|v| *v != NORMALIZER_VERSION);
+    let (derived_schema_version, normalizer_version): (i64, i64) = connection.query_row(
+        "SELECT derived_schema_version, normalizer_version FROM library_meta WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    library.artist_keys_by =
+        (normalizer_version != NORMALIZER_VERSION).then_some(normalizer_version);
+    shown.derived_schema_version = derived_schema_version;
+    shown.normalizer_version = normalizer_version;
     shown.artists = rows(
         connection,
         "SELECT id, display_name, display_sort_name, match_name FROM artist ORDER BY id",
@@ -911,6 +913,10 @@ impl ResidentCatalog {
     ) -> Result<(i64, i64, bool), Error> {
         let (since, expected_proj) = (self.hydrated_rev, self.projected_catalog_rev);
         let expected_versions = self.shown.versions.clone();
+        let expected_meta_vers = (
+            self.shown.derived_schema_version,
+            self.shown.normalizer_version,
+        );
         let store_for_snap = Arc::clone(store);
         let synced = store.read_snapshot(move |conn| {
             // Pin the SQLite WAL snapshot FIRST, then read `write_revs_since`
@@ -938,6 +944,15 @@ impl ResidentCatalog {
                     )
                     .optional()?;
                 if stored_versions != expected_versions {
+                    return Ok(SyncDelta::Rehydrate);
+                }
+                let meta_vers: (i64, i64) = conn.query_row(
+                    "SELECT derived_schema_version, normalizer_version
+                     FROM library_meta WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if meta_vers != expected_meta_vers {
                     return Ok(SyncDelta::Rehydrate);
                 }
                 let external_mutation: bool = conn.query_row(
@@ -1274,6 +1289,10 @@ impl ResidentCatalog {
         }
         if let Some(v) = delta.versions_json {
             self.shown.versions = Some(v);
+        }
+        if let Some(norm) = delta.normalizer_version {
+            self.shown.normalizer_version = norm;
+            self.shown.derived_schema_version = ritornel_store::DERIVED_SCHEMA_VERSION;
         }
         self.pending_facts.clear();
         // Only advance `hydrated_rev` past `synced_rev` when no durable item,

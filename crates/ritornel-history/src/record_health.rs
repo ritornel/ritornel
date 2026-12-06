@@ -271,7 +271,7 @@ impl crate::History<'_> {
                        JOIN play_event_observation theirs ON theirs.play_event_id = mine.play_event_id
                        JOIN history_observation echo ON echo.id = theirs.observation_id
                        WHERE mine.observation_id = d.observation_id
-                         AND echo.endpoint_id = d.endpoint_id AND echo.kind = 'import'))
+                         AND echo.endpoint_id = d.endpoint_id AND echo.kind = 'scrobble_import'))
                  SELECT count(*), min(updated_at_ms),
                         (SELECT detail FROM lost ORDER BY updated_at_ms DESC, id DESC LIMIT 1)
                  FROM lost",

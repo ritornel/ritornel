@@ -41,40 +41,11 @@ use crate::{Clock, Entropy, Error, Id, ServerIdentity, new_id};
 /// row. Nothing redirects an appearance or a release yet; merging them,
 /// which keeps each file's assignment where it was, must follow redirects
 /// here.
-#[macro_export]
-macro_rules! reached {
-    ($ta:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM placement asg
-               JOIN source_item si ON si.id = asg.source_item_id
-              WHERE asg.track_id = ",
-            $ta,
-            ".id AND si.item_kind = 'file'
-                AND si.retired_at_ms IS NULL)"
-        )
-    };
-}
+/// Current derived catalog/history schema version expected by this build.
+pub const DERIVED_SCHEMA_VERSION: i64 = 1;
 
-/// Whether a file reaches the release with this alias: one of its songs
-/// is [`reached!`], found by `track_release`.
-#[macro_export]
-macro_rules! reached_release {
-    ($r:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM track y WHERE y.release_id = ",
-            $r,
-            ".id AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = y.id) AND ",
-            $crate::reached!("y"),
-            ")"
-        )
-    };
-}
-
-/// [`reached!`] of the appearance `ta`, for reads across catalog and history.
-pub const REACHED_TA: &str = reached!("ta");
-
-/// [`reached_release!`] of the release `r`, for reads across catalog and history.
-pub const REACHED_RELEASE_R: &str = reached_release!("r");
+/// Current canonical normalizer version expected by this build.
+pub const NORMALIZER_VERSION: i64 = 3;
 
 /// What the endpoint of a server's own player is called.
 pub const OWN_PLAYER: &str = "player";
@@ -88,7 +59,7 @@ pub fn add_player_endpoint(
 ) -> Result<i64, Error> {
     let connection = write.connection();
     connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_uuid)
+        "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev, player_uuid)
          VALUES (?1, 'player', ?2, ?3, ?4, ?5)",
         (
             write.new_id()?.as_bytes(),
@@ -269,6 +240,10 @@ pub struct LibraryMeta {
     pub hub_epoch: i64,
     /// The library revision: the number of the last write.
     pub revision: i64,
+    /// Derived schema version recorded in `library_meta`.
+    pub derived_schema_version: i64,
+    /// Normalizer version recorded in `library_meta`.
+    pub normalizer_version: i64,
 }
 
 /// An entity row allocated in `entity` before a catalog projection runs.
@@ -324,6 +299,8 @@ pub struct CatalogDurableDelta {
     pub emptied_memory_inserts: Vec<(&'static str, i64, i64)>,
     /// Updated `identity.versions` setting JSON, if it changed.
     pub versions_json: Option<String>,
+    /// Updated `normalizer_version` in `library_meta`, if it changed.
+    pub normalizer_version: Option<i64>,
     /// Library invalidation domains touched by this projection.
     pub touched: InvalidationSet,
     /// What changed of the catalog that history derivation reads.
@@ -576,10 +553,13 @@ sql_row! {
 
 sql_row! {
     struct LibraryMetaRow {
-        library_id: [u8; 16],
+        library_uuid: [u8; 16],
         hub_epoch: i64,
         rev: i64,
-        hub_pid: Option<[u8; 16]> = "(SELECT public_id FROM server WHERE server.id = library_meta.hub_server_id)",
+        derived_schema_version: i64,
+        normalizer_version: i64,
+        hub_pid: Option<[u8; 16]> =
+            "(SELECT public_uuid FROM server WHERE server.id = library_meta.hub_server_id)",
     }
 }
 
@@ -724,26 +704,43 @@ impl LibraryStore {
                 // the write that every other row of revision 1 is part of.
                 // The pointer's counter starts at 0 and that write takes 1.
                 transaction.execute(
-                    "INSERT INTO server (public_id, name, created_at_ms, rev) VALUES (?1, ?2, ?3, 1)",
+                    "INSERT INTO server (public_uuid, name, created_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1)",
                     (hub.as_bytes(), &name, now_ms),
                 )?;
                 let hub_row = transaction.last_insert_rowid();
                 transaction.execute(
                     "INSERT INTO library_meta
-                       (id, library_id, hub_server_id, hub_epoch, rev, created_at_ms)
-                     VALUES (1, ?1, ?2, 1, 0, ?3)",
-                    (library_id.as_bytes(), hub_row, now_ms),
+                       (id, library_uuid, hub_server_id, hub_epoch, rev,
+                        derived_schema_version, normalizer_version, created_at_ms)
+                     VALUES (1, ?1, ?2, 1, 0, ?3, ?4, ?5)",
+                    (
+                        library_id.as_bytes(),
+                        hub_row,
+                        DERIVED_SCHEMA_VERSION,
+                        NORMALIZER_VERSION,
+                        now_ms,
+                    ),
                 )?;
-                let (written, _, _) =
-                    write_in(&transaction, hub, &request, now_ms, &*entropy, None, |write| {
+                let (written, _, _) = write_in(
+                    &transaction,
+                    hub,
+                    &request,
+                    now_ms,
+                    &*entropy,
+                    None,
+                    |write| {
                         first_rows(write, hub_row)?;
                         Ok(receipt(&LibraryMeta {
                             library_id,
                             hub: Some(hub),
                             hub_epoch: 1,
                             revision: write.rev(),
+                            derived_schema_version: DERIVED_SCHEMA_VERSION,
+                            normalizer_version: NORMALIZER_VERSION,
                         }))
-                    })?;
+                    },
+                )?;
                 transaction.commit()?;
                 Ok((migrated, library_id, written))
             })?
@@ -793,6 +790,7 @@ impl LibraryStore {
                 if meta.hub != Some(server_id) {
                     return Err(not_the_hub(&meta, server_id));
                 }
+                check_runtime_versions(&meta)?;
                 let migrated = migrate::run(connection, migrate::LIBRARY, &*clock)?;
                 Ok((migrated, meta.library_id))
             })?
@@ -831,6 +829,7 @@ impl LibraryStore {
         if meta.hub != Some(server_id) {
             return Err(not_the_hub(&meta, server_id));
         }
+        check_runtime_versions(&meta)?;
         Ok(meta)
     }
 
@@ -1177,7 +1176,7 @@ impl LibraryStore {
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT public_id FROM listener ORDER BY id LIMIT 1",
+                    "SELECT public_uuid FROM listener ORDER BY id LIMIT 1",
                     [],
                     sql_row::scalar::<[u8; 16]>,
                 )
@@ -1474,6 +1473,13 @@ fn apply_catalog_durable_delta(
             (versions_json, rev),
         )?;
     }
+    if let Some(normalizer_version) = delta.normalizer_version {
+        connection.execute(
+            "UPDATE library_meta SET normalizer_version = ?1, derived_schema_version = ?2
+             WHERE id = 1",
+            (normalizer_version, DERIVED_SCHEMA_VERSION),
+        )?;
+    }
     Ok(())
 }
 
@@ -1561,7 +1567,7 @@ fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64), Error> 
     let step: Option<RevisionStepRow> = connection
         .query_row(
             "UPDATE library_meta SET rev = rev + 1
-             WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_id = ?1)
+             WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_uuid = ?1)
              RETURNING rev, catalog_revision",
             [hub.as_bytes()],
             RevisionStepRow::decode,
@@ -1660,17 +1666,17 @@ fn write_in(
 fn first_rows(write: &Write<'_>, hub_row: i64) -> Result<(), Error> {
     let (connection, rev) = (write.connection(), write.rev());
     connection.execute(
-        "INSERT INTO listener (public_id, name, rev) VALUES (?1, ?2, ?3)",
+        "INSERT INTO listener (public_uuid, name, rev) VALUES (?1, ?2, ?3)",
         (write.new_id()?.as_bytes(), DEFAULT_LISTENER, rev),
     )?;
     let hub: [u8; 16] = connection.query_row(
-        "SELECT public_id FROM server WHERE id = ?1",
+        "SELECT public_uuid FROM server WHERE id = ?1",
         [hub_row],
         sql_row::scalar,
     )?;
     add_player_endpoint(write, hub_row, Id::from_bytes(hub), OWN_PLAYER)?;
     connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, name, rev)
+        "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
          VALUES (?1, 'manual', 'corrections', ?2)",
         (write.new_id()?.as_bytes(), rev),
     )?;
@@ -1693,13 +1699,31 @@ fn read_meta(connection: &Connection) -> Result<Option<LibraryMeta>, Error> {
     Ok(
         LibraryMetaRow::query_optional(connection, "FROM library_meta WHERE id = 1", [])?.map(
             |row| LibraryMeta {
-                library_id: Id::from_bytes(row.library_id),
+                library_id: Id::from_bytes(row.library_uuid),
                 hub_epoch: row.hub_epoch,
                 revision: row.rev,
                 hub: row.hub_pid.map(Id::from_bytes),
+                derived_schema_version: row.derived_schema_version,
+                normalizer_version: row.normalizer_version,
             },
         ),
     )
+}
+
+fn check_runtime_versions(meta: &LibraryMeta) -> Result<(), Error> {
+    if meta.derived_schema_version > DERIVED_SCHEMA_VERSION {
+        return Err(Error::NewerSchema {
+            found: meta.derived_schema_version,
+            known: DERIVED_SCHEMA_VERSION,
+        });
+    }
+    if meta.normalizer_version > NORMALIZER_VERSION {
+        return Err(Error::NewerSchema {
+            found: meta.normalizer_version,
+            known: NORMALIZER_VERSION,
+        });
+    }
+    Ok(())
 }
 
 fn not_the_hub(meta: &LibraryMeta, server_id: Id) -> Error {
@@ -1900,6 +1924,8 @@ mod tests {
                 hub: Some(id(0x11)),
                 hub_epoch: 1,
                 revision: 1,
+                derived_schema_version: DERIVED_SCHEMA_VERSION,
+                normalizer_version: NORMALIZER_VERSION,
             }
         );
         assert_eq!(
@@ -1916,7 +1942,7 @@ mod tests {
         assert_eq!(
             rows(
                 &store,
-                "SELECT hex(public_id), name, created_at_ms FROM server"
+                "SELECT hex(public_uuid), name, created_at_ms FROM server"
             ),
             [format!("{}|desk|{T0}", "11".repeat(16))]
         );
@@ -2248,7 +2274,7 @@ mod tests {
 
         tamper(
             &store,
-            "INSERT INTO server (public_id, name, created_at_ms, rev)
+            "INSERT INTO server (public_uuid, name, created_at_ms, rev)
              VALUES (x'22222222222222222222222222222222', 'attic', 0, 1);
              UPDATE library_meta SET hub_server_id = 2",
         );
@@ -2507,6 +2533,34 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         for extension in ["db-wal", "db-shm"] {
             assert!(!path.with_extension(extension).try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_library_with_newer_derived_or_normalizer_version_is_not_opened() {
+        for (column, current) in [
+            ("derived_schema_version", DERIVED_SCHEMA_VERSION),
+            ("normalizer_version", NORMALIZER_VERSION),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = library_db(&dir);
+            create_on_disk(&path).unwrap().0.close().unwrap();
+            let future = current + 1;
+            tamper_file(
+                &path,
+                &format!("UPDATE library_meta SET {column} = {future} WHERE id = 1"),
+            );
+            tamper_file(&path, "PRAGMA journal_mode = DELETE");
+            let before = std::fs::read(&path).unwrap();
+            let refused = open_on_disk(&path, id(0x11));
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::NewerSchema { found, known }) if (found, known) == (future, current)
+                ),
+                "{column}: {refused:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
 
@@ -2864,12 +2918,12 @@ mod tests {
                                 &format!("DELETE {name}"),
                             );
                         }
-                        assert!(
-                            durable_checked >= 46,
+                        assert_eq!(
+                            durable_checked, 43,
                             "checked {durable_checked} durable tables"
                         );
-                        assert!(
-                            history_checked >= 6,
+                        assert_eq!(
+                            history_checked, 7,
                             "checked {history_checked} history tables"
                         );
 
@@ -2903,7 +2957,8 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO artist
-                                   (id, public_id, display_name, display_sort_name, match_name, rev)
+                                   (id, public_uuid, display_name, display_sort_name,
+                                    match_name, rev)
                                  VALUES (?1, ?2, 'Band', 'Band', 'band', ?3)",
                                 (art.id, art.public_id.as_bytes(), rev),
                             )
@@ -2927,7 +2982,7 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO recording
-                                   (id, public_id, display_title, display_artist_credit_id, rev)
+                                   (id, public_uuid, display_title, display_artist_credit_id, rev)
                                  VALUES (?1, ?2, 'Song', ?3, ?4)",
                                 (rec.id, rec.public_id.as_bytes(), credit_id, rev),
                             )
@@ -2935,7 +2990,7 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO release_group
-                                   (id, public_id, display_primary_type, rev)
+                                   (id, public_uuid, display_primary_type, rev)
                                  VALUES (?1, ?2, 'album', ?3)",
                                 (rg.id, rg.public_id.as_bytes(), rev),
                             )
@@ -2943,7 +2998,7 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO release
-                                   (id, public_id, release_group_id, display_title,
+                                   (id, public_uuid, release_group_id, display_title,
                                     display_artist_credit_id, rev)
                                  VALUES (?1, ?2, ?3, 'Album', ?4, ?5)",
                                 (rel.id, rel.public_id.as_bytes(), rg.id, credit_id, rev),
@@ -2952,7 +3007,7 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO track
-                                   (id, public_id, recording_id, release_id, display_title,
+                                   (id, public_uuid, recording_id, release_id, display_title,
                                     display_artist_credit_id, rev)
                                  VALUES (?1, ?2, ?3, ?4, 'Song', ?5, ?6)",
                                 (

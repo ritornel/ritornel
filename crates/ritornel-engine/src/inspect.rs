@@ -205,7 +205,7 @@ impl LibraryStore {
                 let ingest_conflicts = {
                     let mut stmt = connection.prepare(
                         "SELECT c.id, e.name, e.kind, c.external_key, c.existing_observation_id,
-                                c.payload_json, c.received_at_utc_ms, c.rev
+                                c.payload_json, c.received_at_ms, c.rev
                          FROM history_ingest_conflict c
                          JOIN history_endpoint e ON e.id = c.endpoint_id
                          ORDER BY c.id DESC
@@ -273,158 +273,69 @@ impl LibraryStore {
     ) -> Result<Option<EntityProvenance>, Error> {
         self.read(move |connection| {
             crate::sqlite::snapshot(connection, |connection| {
-                let target = match kind {
-                    OpsEntityKind::Recording => {
-                        let Some((row_id, canonical_row_id, canonical_pid, title, artist)) =
-                            connection
-                                .query_row(
-                                    "SELECT r.id, c.id, c.public_id, c.display_title, ac.display_text
-                                     FROM recording r
-                                     LEFT JOIN entity_successor s ON s.entity_id = r.id
-                                     JOIN recording c ON c.id = coalesce(s.successor_id, r.id)
-                                     LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
-                                     WHERE r.public_id = ?1",
-                                    [id.as_bytes().as_slice()],
-                                    |row| {
-                                        Ok((
-                                            row.get::<_, i64>(0)?,
-                                            row.get::<_, i64>(1)?,
-                                            id_from_column(row, 2)?,
-                                            row.get::<_, Option<String>>(3)?,
-                                            row.get::<_, Option<String>>(4)?,
-                                        ))
-                                    },
-                                )
-                                .optional()?
-                        else {
-                            return Ok(None);
-                        };
-                        let mut stmt = connection.prepare(
-                            "SELECT a.source_item_id
-                             FROM placement a
-                             LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
-                             WHERE coalesce(s.successor_id, a.recording_id) = ?1
-                             ORDER BY a.source_item_id ASC
-                             LIMIT ?2",
-                        )?;
-                        let ids: Vec<i64> = stmt
-                            .query_map([canonical_row_id, MAX_ENTITY_SOURCE_ITEMS], |row| {
-                                row.get(0)
-                            })?
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let redirected = (row_id != canonical_row_id).then_some(canonical_pid);
-                        EntityTarget {
-                            canonical_id: redirected,
-                            title,
-                            artist,
-                            source_item_ids: ids,
-                        }
-                    }
-                    OpsEntityKind::Track => {
-                        let Some((row_id, canonical_row_id, canonical_pid, title, artist)) =
-                            connection
-                                .query_row(
-                                    "SELECT ta.id, c.id, c.public_id,
-                                            COALESCE(c.display_title, rec.display_title),
-                                            ac.display_text
-                                     FROM track ta
-                                     LEFT JOIN entity_successor s ON s.entity_id = ta.id
-                                     JOIN track c
-                                       ON c.id = coalesce(s.successor_id, ta.id)
-                                     LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
-                                     JOIN recording rec
-                                       ON rec.id = coalesce(sr.successor_id, c.recording_id)
-                                     LEFT JOIN artist_credit ac ON ac.id = COALESCE(c.display_artist_credit_id, rec.display_artist_credit_id)
-                                     WHERE ta.public_id = ?1",
-                                    [id.as_bytes().as_slice()],
-                                    |row| {
-                                        Ok((
-                                            row.get::<_, i64>(0)?,
-                                            row.get::<_, i64>(1)?,
-                                            id_from_column(row, 2)?,
-                                            row.get::<_, Option<String>>(3)?,
-                                            row.get::<_, Option<String>>(4)?,
-                                        ))
-                                    },
-                                )
-                                .optional()?
-                        else {
-                            return Ok(None);
-                        };
-                        let mut stmt = connection.prepare(
-                            "SELECT a.source_item_id
-                             FROM placement a
-                             LEFT JOIN entity_successor s ON s.entity_id = a.track_id
-                             WHERE a.track_id IS NOT NULL
-                               AND coalesce(s.successor_id, a.track_id) = ?1
-                             ORDER BY a.source_item_id ASC
-                             LIMIT ?2",
-                        )?;
-                        let ids: Vec<i64> = stmt
-                            .query_map([canonical_row_id, MAX_ENTITY_SOURCE_ITEMS], |row| {
-                                row.get(0)
-                            })?
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let redirected = (row_id != canonical_row_id).then_some(canonical_pid);
-                        EntityTarget {
-                            canonical_id: redirected,
-                            title,
-                            artist,
-                            source_item_ids: ids,
-                        }
-                    }
-                    OpsEntityKind::Release => {
-                        let Some((row_id, canonical_row_id, canonical_pid, title, artist)) =
-                            connection
-                                .query_row(
-                                    "SELECT rel.id, c.id, c.public_id, c.display_title, ac.display_text
-                                     FROM release rel
-                                     LEFT JOIN entity_successor s ON s.entity_id = rel.id
-                                     JOIN release c ON c.id = coalesce(s.successor_id, rel.id)
-                                     LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
-                                     WHERE rel.public_id = ?1",
-                                    [id.as_bytes().as_slice()],
-                                    |row| {
-                                        Ok((
-                                            row.get::<_, i64>(0)?,
-                                            row.get::<_, i64>(1)?,
-                                            id_from_column(row, 2)?,
-                                            row.get::<_, Option<String>>(3)?,
-                                            row.get::<_, Option<String>>(4)?,
-                                        ))
-                                    },
-                                )
-                                .optional()?
-                        else {
-                            return Ok(None);
-                        };
-                        let mut stmt = connection.prepare(
-                            "SELECT a.source_item_id
-                             FROM placement a
-                             JOIN track ta ON ta.id = a.track_id
-                             LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
-                             WHERE ta.release_id IS NOT NULL
-                               AND coalesce(s.successor_id, ta.release_id) = ?1
-                             ORDER BY a.source_item_id ASC
-                             LIMIT ?2",
-                        )?;
-                        let ids: Vec<i64> = stmt
-                            .query_map([canonical_row_id, MAX_ENTITY_SOURCE_ITEMS], |row| {
-                                row.get(0)
-                            })?
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let redirected = (row_id != canonical_row_id).then_some(canonical_pid);
-                        EntityTarget {
-                            canonical_id: redirected,
-                            title,
-                            artist,
-                            source_item_ids: ids,
-                        }
-                    }
+                let Some(target) = (match kind {
+                    OpsEntityKind::Recording => resolve_entity_target(
+                        connection,
+                        id,
+                        "SELECT r.id, c.id, c.public_uuid, c.display_title, ac.display_text
+                         FROM recording r
+                         LEFT JOIN entity_successor s ON s.entity_id = r.id
+                         JOIN recording c ON c.id = coalesce(s.successor_id, r.id)
+                         LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
+                         WHERE r.public_uuid = ?1",
+                        "SELECT a.source_item_id
+                         FROM placement a
+                         LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+                         WHERE coalesce(s.successor_id, a.recording_id) = ?1
+                         ORDER BY a.source_item_id ASC
+                         LIMIT ?2",
+                    )?,
+                    OpsEntityKind::Track => resolve_entity_target(
+                        connection,
+                        id,
+                        "SELECT ta.id, c.id, c.public_uuid,
+                                COALESCE(c.display_title, rec.display_title), ac.display_text
+                         FROM track ta
+                         LEFT JOIN entity_successor s ON s.entity_id = ta.id
+                         JOIN track c ON c.id = coalesce(s.successor_id, ta.id)
+                         LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
+                         JOIN recording rec ON rec.id = coalesce(sr.successor_id, c.recording_id)
+                         LEFT JOIN artist_credit ac
+                           ON ac.id = COALESCE(
+                               c.display_artist_credit_id,
+                               rec.display_artist_credit_id
+                           )
+                         WHERE ta.public_uuid = ?1",
+                        "SELECT a.source_item_id
+                         FROM placement a
+                         LEFT JOIN entity_successor s ON s.entity_id = a.track_id
+                         WHERE a.track_id IS NOT NULL
+                           AND coalesce(s.successor_id, a.track_id) = ?1
+                         ORDER BY a.source_item_id ASC
+                         LIMIT ?2",
+                    )?,
+                    OpsEntityKind::Release => resolve_entity_target(
+                        connection,
+                        id,
+                        "SELECT rel.id, c.id, c.public_uuid, c.display_title, ac.display_text
+                         FROM release rel
+                         LEFT JOIN entity_successor s ON s.entity_id = rel.id
+                         JOIN release c ON c.id = coalesce(s.successor_id, rel.id)
+                         LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
+                         WHERE rel.public_uuid = ?1",
+                        "SELECT a.source_item_id
+                         FROM placement a
+                         JOIN track ta ON ta.id = a.track_id
+                         LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
+                         WHERE ta.release_id IS NOT NULL
+                           AND coalesce(s.successor_id, ta.release_id) = ?1
+                         ORDER BY a.source_item_id ASC
+                         LIMIT ?2",
+                    )?,
                     OpsEntityKind::SourceItem => {
                         let Some(row_id) = connection
                             .query_row(
-                                "SELECT id FROM source_item WHERE public_id = ?1",
+                                "SELECT id FROM source_item WHERE public_uuid = ?1",
                                 [id.as_bytes().as_slice()],
                                 |row| row.get::<_, i64>(0),
                             )
@@ -432,17 +343,17 @@ impl LibraryStore {
                         else {
                             return Ok(None);
                         };
-                        EntityTarget {
+                        Some(EntityTarget {
                             canonical_id: None,
                             title: None,
                             artist: None,
                             source_item_ids: vec![row_id],
-                        }
+                        })
                     }
                     OpsEntityKind::AudioAsset => {
                         let Some(asset_id) = connection
                             .query_row(
-                                "SELECT id FROM audio_asset WHERE public_id = ?1",
+                                "SELECT id FROM audio_asset WHERE public_uuid = ?1",
                                 [id.as_bytes().as_slice()],
                                 |row| row.get::<_, i64>(0),
                             )
@@ -460,13 +371,15 @@ impl LibraryStore {
                         let ids: Vec<i64> = stmt
                             .query_map([asset_id, MAX_ENTITY_SOURCE_ITEMS], |row| row.get(0))?
                             .collect::<Result<Vec<_>, _>>()?;
-                        EntityTarget {
+                        Some(EntityTarget {
                             canonical_id: None,
                             title: None,
                             artist: None,
                             source_item_ids: ids,
-                        }
+                        })
                     }
+                }) else {
+                    return Ok(None);
                 };
                 let EntityTarget {
                     canonical_id,
@@ -503,12 +416,12 @@ impl LibraryStore {
     pub fn inspect_play(&self, play_id: Id) -> Result<Option<PlayProvenance>, Error> {
         self.read(move |connection| {
             crate::sqlite::snapshot(connection, |connection| {
-                let Some(play_row) = connection
+                let Some((play_row_id, mut play)) = connection
                     .query_row(
-                        "SELECT pe.id, l.public_id, l.name,
-                                rec.public_id, ta.public_id, si.public_id,
+                        "SELECT pe.id, l.public_uuid, l.name,
+                                rec.public_uuid, ta.public_uuid, si.public_uuid,
                                 rec.display_title, ac.display_text,
-                                pe.event_at_utc_ms, pe.time_anchor, pe.clock_basis,
+                                pe.event_at_ms, pe.time_anchor, pe.clock_basis,
                                 pe.zone_name, pe.zone_basis, pe.calendar_basis,
                                 pe.evidence_class, pe.ms_played, pe.track_duration_ms,
                                 pe.outcome, pe.counts, pe.count_basis,
@@ -519,7 +432,7 @@ impl LibraryStore {
                          LEFT JOIN artist_credit ac ON ac.id = rec.display_artist_credit_id
                          LEFT JOIN track ta ON ta.id = pe.track_id
                          LEFT JOIN source_item si ON si.id = pe.source_item_id
-                         WHERE pe.public_id = ?1",
+                         WHERE pe.public_uuid = ?1",
                         [play_id.as_bytes().as_slice()],
                         |row| {
                             let rec_pid: Option<Vec<u8>> = row.get(3)?;
@@ -527,28 +440,43 @@ impl LibraryStore {
                             let si_pid: Option<Vec<u8>> = row.get(5)?;
                             Ok((
                                 row.get::<_, i64>(0)?,
-                                id_from_column(row, 1)?,
-                                row.get::<_, String>(2)?,
-                                rec_pid.as_deref().and_then(id_from_blob),
-                                app_pid.as_deref().and_then(id_from_blob),
-                                si_pid.as_deref().and_then(id_from_blob),
-                                row.get::<_, Option<String>>(6)?,
-                                row.get::<_, Option<String>>(7)?,
-                                row.get::<_, Option<i64>>(8)?,
-                                row.get::<_, String>(9)?,
-                                row.get::<_, String>(10)?,
-                                row.get::<_, Option<String>>(11)?,
-                                row.get::<_, String>(12)?,
-                                row.get::<_, String>(13)?,
-                                row.get::<_, String>(14)?,
-                                row.get::<_, Option<i64>>(15)?.map(unsigned),
-                                row.get::<_, Option<i64>>(16)?.map(unsigned),
-                                row.get::<_, String>(17)?,
-                                row.get::<_, i64>(18)? != 0,
-                                row.get::<_, String>(19)?,
-                                unsigned_u32(row.get(20)?),
-                                unsigned_u32(row.get(21)?),
-                                row.get::<_, i64>(22)? != 0,
+                                PlayProvenance {
+                                    play_id: play_id.into(),
+                                    listener_id: id_from_column(row, 1)?.into(),
+                                    listener_name: row.get(2)?,
+                                    recording_id: rec_pid
+                                        .as_deref()
+                                        .and_then(id_from_blob)
+                                        .map(Into::into),
+                                    track_id: app_pid
+                                        .as_deref()
+                                        .and_then(id_from_blob)
+                                        .map(Into::into),
+                                    source_item_id: si_pid
+                                        .as_deref()
+                                        .and_then(id_from_blob)
+                                        .map(Into::into),
+                                    title: row.get(6)?,
+                                    artist: row.get(7)?,
+                                    event_at_utc_ms: row.get(8)?,
+                                    time_anchor: row.get(9)?,
+                                    clock_basis: row.get(10)?,
+                                    zone_name: row.get(11)?,
+                                    zone_basis: row.get(12)?,
+                                    calendar_basis: row.get(13)?,
+                                    evidence_class: row.get(14)?,
+                                    ms_played: row.get::<_, Option<i64>>(15)?.map(unsigned),
+                                    track_duration_ms: row.get::<_, Option<i64>>(16)?.map(unsigned),
+                                    outcome: row.get(17)?,
+                                    counts: row.get::<_, i64>(18)? != 0,
+                                    count_basis: row.get(19)?,
+                                    play_rule_version: unsigned_u32(row.get(20)?),
+                                    grouper_version: unsigned_u32(row.get(21)?),
+                                    excluded: row.get::<_, i64>(22)? != 0,
+                                    observations: Vec::new(),
+                                    deliveries: Vec::new(),
+                                    corrections: Vec::new(),
+                                },
                             ))
                         },
                     )
@@ -557,36 +485,10 @@ impl LibraryStore {
                     return Ok(None);
                 };
 
-                let (
-                    play_row_id,
-                    listener_id,
-                    listener_name,
-                    recording_id,
-                    appearance_id,
-                    source_item_id,
-                    title,
-                    artist,
-                    event_at_utc_ms,
-                    time_anchor,
-                    clock_basis,
-                    zone_name,
-                    zone_basis,
-                    calendar_basis,
-                    evidence_class,
-                    ms_played,
-                    track_duration_ms,
-                    outcome,
-                    counts,
-                    count_basis,
-                    play_rule_version,
-                    grouper_version,
-                    excluded,
-                ) = play_row;
-
                 let observations = {
                     let mut stmt = connection.prepare(
                         "SELECT ho.id, e.name, e.kind, ho.kind, peo.role, peo.joined_by,
-                                ho.external_key, ho.captured_at_utc_ms, ho.received_at_utc_ms,
+                                ho.external_key, ho.captured_at_ms, ho.received_at_ms,
                                 ho.clock_skew_ms, ho.record
                          FROM play_event_observation peo
                          JOIN history_observation ho ON ho.id = peo.observation_id
@@ -600,7 +502,7 @@ impl LibraryStore {
                         let kind: String = row.get(3)?;
                         let payload_json: String = row.get(10)?;
                         let said: Said = match kind.as_str() {
-                            "listen" | "import" | "stream_import" => {
+                            "capture" | "scrobble_import" | "stream_import" => {
                                 serde_json::from_str(&payload_json).unwrap_or_default()
                             }
                             _ => Said::default(),
@@ -648,7 +550,7 @@ impl LibraryStore {
                 let corrections = {
                     let mut stmt = connection.prepare(
                         "SELECT DISTINCT oc.observation_id, oc.verb, oc.note, ct.target_observation_id,
-                                rec.public_id, ho.received_at_utc_ms, oc.actor_session_uuid
+                                rec.public_uuid, ho.received_at_ms, oc.actor_session_uuid
                          FROM history_adjustment oc
                          JOIN history_observation ho ON ho.id = oc.observation_id
                          LEFT JOIN history_adjustment_target ct
@@ -668,21 +570,23 @@ impl LibraryStore {
                                       ON target_ho.id = peo.observation_id
                                     WHERE peo.play_event_id = ?1
                                       AND target_ho.endpoint_id = oc.target_endpoint_id
-                                      AND target_ho.kind
-                                          IN ('listen', 'import', 'stream_import', 'device_log')
+                                      AND target_ho.kind IN (
+                                          'capture', 'scrobble_import', 'stream_import',
+                                          'device_log'
+                                      )
                                       AND (oc.source_item_id IS NULL
                                            OR target_ho.source_item_id = oc.source_item_id)
                                       AND (
-                                          oc.target_from_utc_ms IS NULL
+                                          oc.target_from_ms IS NULL
                                           OR iif(target_ho.kind = 'device_log',
-                                                 target_pe.event_at_utc_ms,
-                                                 target_ho.played_at_ms) >= oc.target_from_utc_ms
+                                                 target_pe.event_at_ms,
+                                                 target_ho.played_at_ms) >= oc.target_from_ms
                                       )
                                       AND (
-                                          oc.target_to_utc_ms IS NULL
+                                          oc.target_to_ms IS NULL
                                           OR iif(target_ho.kind = 'device_log',
-                                                 target_pe.event_at_utc_ms,
-                                                 target_ho.played_at_ms) < oc.target_to_utc_ms
+                                                 target_pe.event_at_ms,
+                                                 target_ho.played_at_ms) < oc.target_to_ms
                                       )
                                 )
                             )
@@ -708,37 +612,48 @@ impl LibraryStore {
                     rows.collect::<Result<Vec<_>, _>>()?
                 };
 
-                Ok(Some(PlayProvenance {
-                    play_id: play_id.into(),
-                    listener_id: listener_id.into(),
-                    listener_name,
-                    recording_id: recording_id.map(Into::into),
-                    track_id: appearance_id.map(Into::into),
-                    source_item_id: source_item_id.map(Into::into),
-                    title,
-                    artist,
-                    event_at_utc_ms,
-                    time_anchor,
-                    clock_basis,
-                    zone_name,
-                    zone_basis,
-                    calendar_basis,
-                    evidence_class,
-                    ms_played,
-                    track_duration_ms,
-                    outcome,
-                    counts,
-                    count_basis,
-                    play_rule_version,
-                    grouper_version,
-                    excluded,
-                    observations,
-                    deliveries,
-                    corrections,
-                }))
+                play.observations = observations;
+                play.deliveries = deliveries;
+                play.corrections = corrections;
+                Ok(Some(play))
             })
         })
     }
+}
+
+fn resolve_entity_target(
+    connection: &Connection,
+    id: Id,
+    lookup_sql: &str,
+    items_sql: &str,
+) -> Result<Option<EntityTarget>, Error> {
+    let Some((row_id, canonical_row_id, canonical_pid, title, artist)) = connection
+        .query_row(lookup_sql, [id.as_bytes().as_slice()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                id_from_column(row, 2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut stmt = connection.prepare(items_sql)?;
+    let source_item_ids = stmt
+        .query_map([canonical_row_id, MAX_ENTITY_SOURCE_ITEMS], |row| {
+            row.get(0)
+        })?
+        .collect::<Result<Vec<i64>, _>>()?;
+    let canonical_id = (row_id != canonical_row_id).then_some(canonical_pid);
+    Ok(Some(EntityTarget {
+        canonical_id,
+        title,
+        artist,
+        source_item_ids,
+    }))
 }
 
 fn map_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InspectedDelivery> {
@@ -767,25 +682,10 @@ fn load_inspected_source_item(
     this_server_id: Id,
     local_roots: Option<&HashMap<String, String>>,
 ) -> Result<Option<InspectedSourceItem>, Error> {
-    let Some((
-        public_id,
-        source_name,
-        source_kind,
-        item_kind,
-        server_id,
-        server_name,
-        root_name,
-        rel_path,
-        current_revision_id,
-        size_bytes,
-        mtime_ms,
-        missing_since_ms,
-        retired_at_ms,
-        first_seen_at_ms,
-    )) = connection
+    let Some((current_revision_id, mut item)) = connection
         .query_row(
-            "SELECT si.public_id, src.name, src.kind, si.item_kind,
-                    srv.public_id, srv.name, lr.name, si.provider_key,
+            "SELECT si.public_uuid, src.name, src.kind, si.item_kind,
+                    srv.public_uuid, srv.name, lr.name, si.provider_key,
                     si.current_revision_id, si.size_bytes, si.mtime_ms,
                     si.missing_since_ms, si.retired_at_ms, si.first_seen_at_ms
              FROM source_item si
@@ -796,21 +696,45 @@ fn load_inspected_source_item(
             [si_id],
             |row| {
                 let srv_pid: Option<Vec<u8>> = row.get(4)?;
+                let server_id = srv_pid.as_deref().and_then(id_from_blob);
+                let root_name: Option<String> = row.get(6)?;
+                let rel_path: String = row.get(7)?;
+                let abs_path = match (local_roots, server_id, root_name.as_deref()) {
+                    (Some(roots), Some(srv), Some(root)) if srv == this_server_id => {
+                        roots.get(root).map(|base| {
+                            Path::new(base)
+                                .join(&rel_path)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                    }
+                    _ => None,
+                };
                 Ok((
-                    id_from_column(row, 0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    srv_pid.as_deref().and_then(id_from_blob),
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, String>(7)?,
                     row.get::<_, Option<i64>>(8)?,
-                    row.get::<_, Option<i64>>(9)?.map(unsigned),
-                    row.get::<_, Option<i64>>(10)?,
-                    row.get::<_, Option<i64>>(11)?,
-                    row.get::<_, Option<i64>>(12)?,
-                    row.get::<_, i64>(13)?,
+                    InspectedSourceItem {
+                        source_item_id: id_from_column(row, 0)?.into(),
+                        source_name: row.get(1)?,
+                        source_kind: row.get(2)?,
+                        item_kind: row.get(3)?,
+                        server_id: server_id.map(Into::into),
+                        server_name: row.get(5)?,
+                        root_name,
+                        rel_path,
+                        abs_path,
+                        size_bytes: row.get::<_, Option<i64>>(9)?.map(unsigned),
+                        mtime_ms: row.get(10)?,
+                        missing_since_ms: row.get(11)?,
+                        retired_at_ms: row.get(12)?,
+                        first_seen_at_ms: row.get(13)?,
+                        audio_asset: None,
+                        revisions: Vec::new(),
+                        identifier_claims: Vec::new(),
+                        metadata_claims: Vec::new(),
+                        assignments: Vec::new(),
+                        decisions: Vec::new(),
+                        exclusions: Vec::new(),
+                    },
                 ))
             },
         )
@@ -819,21 +743,9 @@ fn load_inspected_source_item(
         return Ok(None);
     };
 
-    let abs_path = match (local_roots, server_id, root_name.as_deref()) {
-        (Some(roots), Some(srv), Some(root)) if srv == this_server_id => {
-            roots.get(root).map(|base| {
-                Path::new(base)
-                    .join(&rel_path)
-                    .to_string_lossy()
-                    .into_owned()
-            })
-        }
-        _ => None,
-    };
-
     let revisions = {
         let mut stmt = connection.prepare(
-            "SELECT r.revision_no, r.observed_at_ms, r.payload_hash, aa.public_id
+            "SELECT r.revision_no, r.observed_at_ms, r.payload_hash, aa.public_uuid
              FROM source_item_revision r
              LEFT JOIN audio_asset aa ON aa.id = r.audio_asset_id
              WHERE r.source_item_id = ?1
@@ -856,7 +768,7 @@ fn load_inspected_source_item(
     let audio_asset = if let Some(rev_id) = current_revision_id {
         connection
             .query_row(
-                "SELECT aa.public_id, aa.hash_scheme, aa.audio_hash, aa.flac_md5,
+                "SELECT aa.public_uuid, aa.hash_scheme, aa.audio_hash, aa.flac_md5,
                         aa.codec, aa.sample_rate_hz, aa.channel_layout, aa.bit_depth,
                         aa.bitrate_kbps, aa.lossless, aa.duration_ms
                  FROM source_item_revision r
@@ -922,59 +834,66 @@ fn load_inspected_source_item(
         (Vec::new(), Vec::new())
     };
 
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExcludeDecision {
+        recording_id: i64,
+        source_item_id: i64,
+        reason: Option<String>,
+    }
     let exclusions = {
         let mut stmt = connection.prepare(
-            "SELECT d.id, rec.public_id, coalesce(d.actor_kind, d.decision_origin),
-                    json_extract(d.record, '$.reason'), d.decided_at_ms, d.actor_session_uuid
+            "SELECT d.id, coalesce(d.actor_kind, d.decision_origin), d.record,
+                    d.decided_at_ms, d.actor_session_uuid
              FROM curation_decision d
-             JOIN recording rec
-               ON rec.id = CAST(json_extract(d.record, '$.recordingId') AS INTEGER)
              WHERE d.kind = 'exclude'
                AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
-               AND CAST(json_extract(d.record, '$.sourceItemId') AS INTEGER) = ?1
-             ORDER BY d.id DESC
-             LIMIT ?2",
+             ORDER BY d.id DESC",
         )?;
-        let rows = stmt.query_map([si_id, MAX_PROVENANCE_CHILDREN], |row| {
-            let session_pid: Option<Vec<u8>> = row.get(5)?;
-            Ok(InspectedIdentityExclusion {
+        let mut out = Vec::new();
+        let mut rec_stmt =
+            connection.prepare_cached("SELECT public_uuid FROM recording WHERE id = ?1")?;
+        let mut rows = stmt.query([])?;
+        let limit = usize::try_from(MAX_PROVENANCE_CHILDREN).unwrap_or(usize::MAX);
+        while let Some(row) = rows.next()? {
+            let record_json: String = row.get(2)?;
+            let Ok(dec) = serde_json::from_str::<ExcludeDecision>(&record_json) else {
+                continue;
+            };
+            if dec.source_item_id != si_id {
+                continue;
+            }
+            let Some(rec_pid): Option<[u8; 16]> = rec_stmt
+                .query_row([dec.recording_id], |r| r.get(0))
+                .optional()?
+            else {
+                continue;
+            };
+            let session_pid: Option<Vec<u8>> = row.get(4)?;
+            out.push(InspectedIdentityExclusion {
                 id: row.get(0)?,
-                recording_id: (id_from_column(row, 1)?).into(),
-                actor_kind: row.get(2)?,
+                recording_id: Id::from_bytes(rec_pid).into(),
+                actor_kind: row.get(1)?,
                 actor_session_id: session_pid
                     .as_deref()
                     .and_then(id_from_blob)
                     .map(Into::into),
-                reason: row.get(3)?,
-                created_at_ms: row.get(4)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
+                reason: dec.reason,
+                created_at_ms: row.get(3)?,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
     };
 
-    Ok(Some(InspectedSourceItem {
-        source_item_id: public_id.into(),
-        source_name,
-        source_kind,
-        item_kind,
-        server_id: server_id.map(Into::into),
-        server_name,
-        root_name,
-        rel_path,
-        abs_path,
-        size_bytes,
-        mtime_ms,
-        missing_since_ms,
-        retired_at_ms,
-        first_seen_at_ms,
-        audio_asset,
-        revisions,
-        identifier_claims,
-        metadata_claims,
-        assignments: Vec::new(),
-        decisions: Vec::new(),
-        exclusions,
-    }))
+    item.audio_asset = audio_asset;
+    item.revisions = revisions;
+    item.identifier_claims = identifier_claims;
+    item.metadata_claims = metadata_claims;
+    item.exclusions = exclusions;
+    Ok(Some(item))
 }
 
 #[cfg(test)]

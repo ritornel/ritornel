@@ -296,15 +296,16 @@ impl Restore {
                     r#"INSERT INTO library_revision
                     (rev,method,committed_at_ms,command_uuid,request_fingerprint)
                     VALUES(7,'test',10,zeroblob(16),zeroblob(32));
-                    INSERT INTO listener VALUES(1,zeroblob(16),'Listener',7,0);
-                    INSERT INTO history_endpoint(id,public_id,kind,name,rev)
+                    INSERT INTO listener(id,public_uuid,name,rev,zones_rev)
+                    VALUES(1,zeroblob(16),'Listener',7,0);
+                    INSERT INTO history_endpoint(id,public_uuid,kind,name,rev)
                     VALUES(2,zeroblob(16),'service','Last.fm',7);
-                    INSERT INTO source(id,public_id,role,kind,name,created_at_ms,rev)
+                    INSERT INTO source(id,public_uuid,role,kind,name,created_at_ms,rev)
                     VALUES(3,zeroblob(16),'items','lastfm','Account',10,7);
                     INSERT INTO history_observation (id,endpoint_id,external_key,kind,listener_id,
-                        captured_at_utc_ms,received_at_utc_ms,zone_basis,played_at_ms,
+                        captured_at_ms,received_at_ms,zone_basis,played_at_ms,
                         record_version,record,rev)
-                    VALUES(4,2,zeroblob(16),'import',1,10,11,'none',10,1,
+                    VALUES(4,2,zeroblob(16),'scrobble_import',1,10,11,'none',10,1,
                            '{"playedAtMs":10,"artist":"Artist","title":"Title"}',7);
                     INSERT INTO history_delivery (id,observation_id,endpoint_id,state,
                         sent_timestamp_s,artist,title,detail,next_attempt_at_ms,created_at_ms,
@@ -628,7 +629,7 @@ fn backup_requires_only_durable_fk_parents() {
             db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE recording")
                 .unwrap();
         } else {
-            db.execute_batch("INSERT INTO recording(id,public_id,rev) VALUES(10,zeroblob(16),7)")
+            db.execute_batch("INSERT INTO recording(id,public_uuid,rev) VALUES(10,zeroblob(16),7)")
                 .unwrap();
         }
         db.execute_batch(
@@ -819,7 +820,7 @@ const MTP: &str = "UPDATE sync_target_identity SET transport='mtp',
 fn mtp_upload_clears_only_the_authenticated_key() {
     let hub = Hub::with_legacy(13, &format!("{MTP}{PENDING}"));
     output(hub.run(&[]), true);
-    change_evidence(&hub.new, PENDING);
+    change_evidence(&hub.new, &PENDING.replace("public_id", "public_uuid"));
     let out = output(hub.run(&[]), false);
     mismatches(&out, "library.sync_action");
     assert!(out.contains("v2 library MTP keys assigned or NULL: failed"));
@@ -964,6 +965,24 @@ fn device_log_rejects_null_line_on_both_sides() {
         );
     }
     assert!(output(hub.run(&[]), false).contains("unable to compare library.history_observation:"));
+}
+
+#[test]
+fn device_log_checks_object_source_item() {
+    let hub = Hub::new();
+    for sql in [
+        "UPDATE history_observation SET source_item_id=NULL WHERE id=900",
+        "UPDATE history_observation SET source_item_id=2 WHERE id=900",
+    ] {
+        let hub = Hub::new();
+        change_evidence(&hub.old, sql);
+        assert!(
+            output(hub.run(&[]), false)
+                .contains("device_log observations agree with their device object: failed"),
+            "{sql}"
+        );
+    }
+    drop(hub);
 }
 
 #[test]

@@ -496,7 +496,7 @@ impl LibraryStore {
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT name FROM server WHERE public_id = ?1",
+                    "SELECT name FROM server WHERE public_uuid = ?1",
                     [server.as_bytes()],
                     sql_row::scalar,
                 )
@@ -524,12 +524,14 @@ impl LibraryStore {
             move |write| {
                 let (connection, rev) = (write.connection(), write.rev());
                 connection.execute(
-                    "INSERT INTO server (public_id, name, created_at_ms, rev) VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (public_id) DO UPDATE SET name = excluded.name, rev = excluded.rev",
+                    "INSERT INTO server (public_uuid, name, created_at_ms, rev)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (public_uuid) DO UPDATE
+                       SET name = excluded.name, rev = excluded.rev",
                     (server.as_bytes(), &name, write.now_ms(), rev),
                 )?;
                 let row: i64 = connection.query_row(
-                    "SELECT id FROM server WHERE public_id = ?1",
+                    "SELECT id FROM server WHERE public_uuid = ?1",
                     [server.as_bytes()],
                     sql_row::scalar,
                 )?;

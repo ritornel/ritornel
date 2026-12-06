@@ -33,6 +33,7 @@ pub mod migrate;
 pub mod ops;
 mod platform;
 pub mod ratings;
+pub mod replica;
 mod secret;
 mod server_store;
 pub mod service_session;
@@ -60,15 +61,16 @@ pub use invalidation::InvalidationSet;
 pub use jobs::{Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command};
 pub use library_store::{
     AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection,
-    CatalogProjectionCommit, Client, Command, CommitHook, Committed, Fingerprint, HistoryInputHook,
-    HistoryInputs, HistoryRebuildGuard, LibraryMeta, LibraryStore, OWN_PLAYER, REACHED_RELEASE_R,
-    REACHED_TA, SubjectKind, Write, WriteRequest, Written, add_player_endpoint,
+    CatalogProjectionCommit, Client, Command, CommitHook, Committed, DERIVED_SCHEMA_VERSION,
+    Fingerprint, HistoryInputHook, HistoryInputs, HistoryRebuildGuard, LibraryMeta, LibraryStore,
+    NORMALIZER_VERSION, OWN_PLAYER, SubjectKind, Write, WriteRequest, Written, add_player_endpoint,
 };
 pub use link_store::{HubLink, LinkSession};
 pub use ops::{
     LIBRARY_TABLES, LibraryTableManifest, LibraryTableRole, OpsTableError, SERVER_TABLES,
     TableManifest, library_table, server_table,
 };
+pub use replica::{REPLICA_SCHEMA, ReplicaAlbumTotal, ReplicaRecordingState, sync_replica_totals};
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.
 pub use ritornel_contract::Id;

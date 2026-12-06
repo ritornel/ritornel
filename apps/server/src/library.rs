@@ -268,7 +268,7 @@ mod tests {
         let registry = || -> String {
             library_db()
                 .query_row(
-                    "SELECT name FROM server WHERE public_id = ?1",
+                    "SELECT name FROM server WHERE public_uuid = ?1",
                     [this.as_bytes()],
                     |row| row.get(0),
                 )
@@ -279,7 +279,7 @@ mod tests {
         // As a crash between the two files' commits would leave it.
         library_db()
             .execute(
-                "UPDATE server SET name = 'Old Name' WHERE public_id = ?1",
+                "UPDATE server SET name = 'Old Name' WHERE public_uuid = ?1",
                 [this.as_bytes()],
             )
             .unwrap();

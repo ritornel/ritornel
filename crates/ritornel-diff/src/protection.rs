@@ -82,7 +82,7 @@ impl Protection {
 
 fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
     let accounts = db
-        .prepare("SELECT public_id FROM service_account ORDER BY id")?
+        .prepare("SELECT public_uuid FROM service_account ORDER BY id")?
         .query_map([], |r| r.get::<_, [u8; 16]>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if accounts.is_empty() {

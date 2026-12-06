@@ -182,7 +182,7 @@ fn rendered(
     let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
     std::fs::write(root.join("Other").join(name), image).unwrap();
     rig.scan();
-    let rows = rig.rows("SELECT public_id, content_hash FROM image");
+    let rows = rig.rows("SELECT public_uuid, content_hash FROM image");
     let [row] = &rows[..] else {
         panic!("{name}: {rows:?}");
     };
@@ -339,7 +339,7 @@ fn a_scanned_picture_is_read_from_its_file_while_it_is_the_same_picture() {
     std::fs::write(root.join("Other/cover.jpg"), folder_image(40, 30)).unwrap();
     rig.scan();
     let pictures = rig.rows(
-        "SELECT p.public_id, rp.source_kind FROM image p
+        "SELECT p.public_uuid, rp.source_kind FROM image p
          JOIN revision_image rp ON rp.image_id = p.id ORDER BY rp.source_kind",
     );
     let [embedded, folder] = &pictures[..] else {
@@ -376,7 +376,7 @@ fn a_picture_whose_folder_became_a_link_out_of_its_root_is_not_read() {
     let arts: Vec<Id> = rig
         .library
         .read(|db| {
-            let mut statement = db.prepare("SELECT public_id FROM image ORDER BY id")?;
+            let mut statement = db.prepare("SELECT public_uuid FROM image ORDER BY id")?;
             let rows = statement.query_map([], |row| Ok(Id::from_bytes(row.get(0)?)))?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
@@ -420,7 +420,7 @@ fn repeated_folder_art_leaves_room_for_a_readable_copy() {
     let art = rig
         .library
         .read(|db| {
-            let id = db.query_row("SELECT public_id FROM image", [], |row| row.get(0))?;
+            let id = db.query_row("SELECT public_uuid FROM image", [], |row| row.get(0))?;
             Ok(Id::from_bytes(id))
         })
         .unwrap();

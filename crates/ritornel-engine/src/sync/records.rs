@@ -446,7 +446,8 @@ pub fn run_row_id(run: Id, action: Id) -> Id {
     Id::from_bytes(digest.as_bytes().first_chunk().copied().unwrap_or_default())
 }
 
-const TARGET: &str = "SELECT t.id, t.public_id, t.kind, t.family, t.removable, t.name, t.icon_key,
+const TARGET: &str =
+    "SELECT t.id, t.public_uuid, t.kind, t.family, t.removable, t.name, t.icon_key,
         t.setup, t.format_json, t.folder_purpose, t.cover_px, t.id3v1, t.reserve_bytes,
         t.limit_bytes, t.when_full, t.on_connect, t.on_library_change, t.read_plays,
         t.scrobble_plays, t.remind_after_days, t.layout, t.music_root, t.write_bps,
@@ -454,7 +455,7 @@ const TARGET: &str = "SELECT t.id, t.public_id, t.kind, t.family, t.removable, t
         t.rules_revision
      FROM device t WHERE t.setup <> 'forgotten'";
 
-const RUN: &str = "SELECT r.public_id, r.job_uuid, r.outcome, r.error_code, r.error_detail,
+const RUN: &str = "SELECT r.public_uuid, r.job_uuid, r.outcome, r.error_code, r.error_detail,
         r.begin_again, r.actions_total, r.actions_done, r.actions_failed, r.bytes_total,
         r.bytes_done, r.opened_at_ms, r.ended_at_ms, r.last_step
      FROM sync_run r";
@@ -654,7 +655,7 @@ impl Bare {
 
 fn identities(connection: &Connection, target: i64) -> Result<Vec<TargetIdentity>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT i.volume_serial, i.volume_bytes, i.partition_id, s.public_id, i.root_uuid,
+        "SELECT i.volume_serial, i.volume_bytes, i.partition_id, s.public_uuid, i.root_uuid,
                 i.relative_path, i.mtp_serial, i.usb_vendor_id, i.usb_product_id
          FROM device_identity i LEFT JOIN server s ON s.id = i.host_server_id
          WHERE i.device_id = ?1 ORDER BY i.last_seen_at_ms DESC, i.id DESC",
@@ -688,7 +689,7 @@ fn identities(connection: &Connection, target: i64) -> Result<Vec<TargetIdentity
 
 fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncRuleSpec>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT public_id, role, unit, query_json, row_limit FROM sync_rule
+        "SELECT public_uuid, role, unit, query_json, row_limit FROM sync_rule
          WHERE device_id = ?1 ORDER BY position",
     )?;
     let rows = statement.query_map([target], |row| {
@@ -721,7 +722,7 @@ fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncRuleSpec]) -> Result<(
     connection.execute("DELETE FROM sync_rule WHERE device_id = ?1", [target])?;
     for (position, rule) in rules.iter().enumerate() {
         let taken: bool = connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sync_rule WHERE public_id = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM sync_rule WHERE public_uuid = ?1)",
             [rule.sync_rule_id.as_bytes()],
             |row| row.get(0),
         )?;
@@ -730,7 +731,7 @@ fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncRuleSpec]) -> Result<(
         }
         connection.execute(
             "INSERT INTO sync_rule
-               (public_id, device_id, role, position, query_json, unit, row_limit, rev)
+               (public_uuid, device_id, role, position, query_json, unit, row_limit, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 rule.sync_rule_id.as_bytes(),
@@ -791,7 +792,7 @@ fn put_identity(write: &Write<'_>, target: i64, identity: &NewIdentity) -> Resul
 fn server_row(connection: &Connection, server: Id) -> Result<i64, Error> {
     connection
         .query_row(
-            "SELECT id FROM server WHERE public_id = ?1",
+            "SELECT id FROM server WHERE public_uuid = ?1",
             [server.as_bytes()],
             |row| row.get(0),
         )
@@ -802,7 +803,7 @@ fn server_row(connection: &Connection, server: Id) -> Result<i64, Error> {
 fn run_row(connection: &Connection, run: Id) -> Result<(i64, i64), Error> {
     connection
         .query_row(
-            "SELECT id, device_id FROM sync_run WHERE public_id = ?1",
+            "SELECT id, device_id FROM sync_run WHERE public_uuid = ?1",
             [run.as_bytes()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -813,7 +814,7 @@ fn run_row(connection: &Connection, run: Id) -> Result<(i64, i64), Error> {
 fn open_run_row(connection: &Connection, run: Id) -> Result<(i64, i64), Error> {
     connection
         .query_row(
-            "SELECT id, device_id FROM sync_run WHERE public_id = ?1 AND ended_at_ms IS NULL",
+            "SELECT id, device_id FROM sync_run WHERE public_uuid = ?1 AND ended_at_ms IS NULL",
             [run.as_bytes()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -825,7 +826,7 @@ fn open_run_row(connection: &Connection, run: Id) -> Result<(i64, i64), Error> {
 fn used_row(connection: &Connection, target: Id) -> Result<i64, Error> {
     connection
         .query_row(
-            "SELECT id FROM device WHERE public_id = ?1 AND setup <> 'forgotten'",
+            "SELECT id FROM device WHERE public_uuid = ?1 AND setup <> 'forgotten'",
             [target.as_bytes()],
             |row| row.get(0),
         )
@@ -906,7 +907,7 @@ impl LibraryStore {
     pub fn sync_target(&self, target: Id) -> Result<Option<SyncTarget>, Error> {
         self.read_snapshot(|connection| {
             connection
-                .prepare_cached(&format!("{TARGET} AND t.public_id = ?1"))?
+                .prepare_cached(&format!("{TARGET} AND t.public_uuid = ?1"))?
                 .query_row([target.as_bytes()], bare)
                 .optional()?
                 .map(|one| one.whole(connection))
@@ -925,7 +926,7 @@ impl LibraryStore {
             let layout = new.layout.trim();
             write.connection().execute(
                 "INSERT INTO device
-                   (public_id, kind, family, removable, name, setup, listener_id, format_json,
+                   (public_uuid, kind, family, removable, name, setup, listener_id, format_json,
                     folder_purpose, cover_px, id3v1, layout, music_root, when_full, on_connect,
                     on_library_change, read_plays, scrobble_plays, created_at_ms, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'new', (SELECT min(id) FROM listener), ?6, ?7, ?8, 0,
@@ -1109,7 +1110,7 @@ impl LibraryStore {
                 .connection()
                 .query_row(
                     "SELECT json_extract(probe_json, '$.logClock')
-                     FROM device WHERE public_id = ?1",
+                     FROM device WHERE public_uuid = ?1",
                     [target.as_bytes()],
                     |row| row.get::<_, Option<String>>(0),
                 )
@@ -1125,7 +1126,7 @@ impl LibraryStore {
                 "UPDATE device
                  SET capacity_bytes = ?2, free_bytes = ?3, probe_json = ?4,
                      last_read_at_ms = CASE WHEN ?5 THEN ?6 ELSE last_read_at_ms END, rev = ?7
-                 WHERE public_id = ?1",
+                 WHERE public_uuid = ?1",
                 params![
                     target.as_bytes(),
                     sql_bytes(read.capacity_bytes),
@@ -1140,7 +1141,7 @@ impl LibraryStore {
                 "UPDATE device_identity SET last_seen_at_ms = ?2, rev = ?3
                  WHERE id = (SELECT i.id FROM device_identity i
                              JOIN device t ON t.id = i.device_id
-                             WHERE t.public_id = ?1 ORDER BY i.last_seen_at_ms DESC, i.id DESC
+                             WHERE t.public_uuid = ?1 ORDER BY i.last_seen_at_ms DESC, i.id DESC
                              LIMIT 1)",
                 params![target.as_bytes(), write.now_ms(), write.rev()],
             )?;
@@ -1170,7 +1171,7 @@ impl LibraryStore {
             let listener: Option<i64> = connection
                 .prepare_cached(
                     "SELECT coalesce(listener_id, (SELECT min(id) FROM listener))
-                     FROM device WHERE public_id = ?1",
+                     FROM device WHERE public_uuid = ?1",
                 )?
                 .query_row([target.as_bytes()], |row| row.get(0))
                 .optional()?;
@@ -1376,7 +1377,7 @@ impl LibraryStore {
             }
             connection.execute(
                 "INSERT INTO sync_run
-                   (public_id, device_id, command_uuid, job_uuid, host_server_id, plan_revision,
+                   (public_uuid, device_id, command_uuid, job_uuid, host_server_id, plan_revision,
                     library_revision, begin_again, accept_cut, skip_retags, last_step,
                     opened_at_ms, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?12, ?7, ?8, ?9, 'read', ?10, ?11)",
@@ -1408,7 +1409,7 @@ impl LibraryStore {
                 "SELECT EXISTS (
                    SELECT 1 FROM sync_run r
                    JOIN device t ON t.id = r.device_id
-                   WHERE t.public_id = ?1 AND r.ended_at_ms IS NULL
+                   WHERE t.public_uuid = ?1 AND r.ended_at_ms IS NULL
                  )",
                 [target.as_bytes()],
                 |row| row.get(0),
@@ -1465,7 +1466,7 @@ impl LibraryStore {
             )?;
             let mut insert = connection.prepare_cached(
                 "INSERT INTO sync_action
-                   (public_id, run_id, device_id, ordinal, kind, reason, rule_uuid,
+                   (public_uuid, run_id, device_id, ordinal, kind, reason, rule_uuid,
                     track_id, source_item_id, source_revision_id, object_id, object_key,
                     projection_key, expect_old_bytes, expect_old_sampled, bytes, choice, state,
                     error_code, detail_json, rev)
@@ -1783,7 +1784,7 @@ impl LibraryStore {
     ) -> Result<Vec<(Id, Id)>, Error> {
         let open: Vec<(i64, Id, Id, Id)> = self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT r.id, r.job_uuid, t.public_id, r.public_id
+                "SELECT r.id, r.job_uuid, t.public_uuid, r.public_uuid
                  FROM sync_run r
                  JOIN device t ON t.id = r.device_id
                  WHERE r.ended_at_ms IS NULL",
@@ -1836,7 +1837,7 @@ impl LibraryStore {
                 .query_row(
                     &format!(
                         "{RUN} JOIN device t ON t.id = r.device_id
-                         WHERE t.public_id = ?1 AND r.public_id = ?2"
+                         WHERE t.public_uuid = ?1 AND r.public_uuid = ?2"
                     ),
                     (target.as_bytes(), run_id.as_bytes()),
                     run,
@@ -1855,7 +1856,7 @@ impl LibraryStore {
                 .query_row(
                     &format!(
                         "{RUN} JOIN device t ON t.id = r.device_id
-                         WHERE t.public_id = ?1 AND r.ended_at_ms IS NOT NULL
+                         WHERE t.public_uuid = ?1 AND r.ended_at_ms IS NOT NULL
                            AND r.outcome <> 'not_started'
                          ORDER BY r.ended_at_ms DESC, r.id DESC LIMIT 1"
                     ),
@@ -1918,12 +1919,12 @@ impl LibraryStore {
                 HashMap::new()
             };
             let mut stmt = connection.prepare_cached(
-                "SELECT now.id, now.public_id, rel.id, rel.public_id,
+                "SELECT now.id, now.public_uuid, rel.id, rel.public_uuid,
                         coalesce(now.display_title, rec.display_title),
                         ac.display_text,
                         rel.display_title,
                         rac.display_text,
-                        pic.public_id,
+                        pic.public_uuid,
                         now.display_disc_number,
                         now.display_track_number,
                         sum(so.size_bytes),
@@ -2021,7 +2022,7 @@ impl LibraryStore {
             let mut stmt = db.prepare_cached(
                 "SELECT c.action_uuid, c.device_object_id, c.signature
                  FROM device_skip_choice c JOIN device t ON t.id = c.device_id
-                 WHERE t.public_id = ?1 AND t.setup <> 'forgotten'
+                 WHERE t.public_uuid = ?1 AND t.setup <> 'forgotten'
                  ORDER BY c.updated_at_ms, c.action_uuid",
             )?;
             let mut found = Vec::new();
@@ -2062,7 +2063,7 @@ impl LibraryStore {
             && !self.read(|db| {
                 let mut check = db.prepare_cached(
                     "SELECT 1 FROM device_skip_choice c JOIN device t ON t.id = c.device_id
-                     WHERE t.public_id = ?1 AND t.setup <> 'forgotten' AND c.action_uuid = ?2",
+                     WHERE t.public_uuid = ?1 AND t.setup <> 'forgotten' AND c.action_uuid = ?2",
                 )?;
                 for action in cleared_actions {
                     if check.exists((target.as_bytes(), action.as_bytes()))? {
@@ -2113,7 +2114,7 @@ impl LibraryStore {
         self.read(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT ejected_at_ms FROM device WHERE public_id = ?1
+                    "SELECT ejected_at_ms FROM device WHERE public_uuid = ?1
                       AND setup <> 'forgotten'",
                     [target.as_bytes()],
                     |row| row.get::<_, Option<i64>>(0),
@@ -2132,7 +2133,7 @@ impl LibraryStore {
         self.internal_sync_write("devices.eject", move |write| {
             let mut update = write.connection().prepare_cached(
                 "UPDATE device SET ejected_at_ms = ?2, rev = ?3
-                 WHERE public_id = ?1 AND setup <> 'forgotten'",
+                 WHERE public_uuid = ?1 AND setup <> 'forgotten'",
             )?;
             for target in &targets {
                 update.execute(params![target.as_bytes(), ejected_at_ms, write.rev()])?;
@@ -2150,7 +2151,7 @@ impl LibraryStore {
         self.internal_sync_write("devices.attach", move |write| {
             write.connection().execute(
                 "UPDATE device SET ejected_at_ms = NULL, rev = ?2
-                 WHERE public_id = ?1 AND setup <> 'forgotten' AND ejected_at_ms IS NOT NULL",
+                 WHERE public_uuid = ?1 AND setup <> 'forgotten' AND ejected_at_ms IS NOT NULL",
                 params![target.as_bytes(), write.rev()],
             )?;
             Ok(())
@@ -2185,7 +2186,7 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
         Option<String>,
     );
     let mut statement = connection.prepare_cached(
-        "SELECT a.public_id, a.kind, a.reason, a.rule_uuid, ta.public_id, rel.public_id,
+        "SELECT a.public_uuid, a.kind, a.reason, a.rule_uuid, ta.public_uuid, rel.public_uuid,
                 a.object_key, a.bytes, a.state, a.error_code, a.error_detail, a.choice,
                 a.detail_json, r.ended_at_ms IS NOT NULL, a.ordinal
          FROM sync_action a

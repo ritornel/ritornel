@@ -306,7 +306,7 @@ fn take(
                 "INSERT INTO device_skip_choice
                    (device_id, action_uuid, device_object_id, signature, updated_at_ms, rev)
                  SELECT t.id, ?2, ?3, ?4, ?5, m.rev
-                 FROM device t, library_meta m WHERE t.public_id = ?1",
+                 FROM device t, library_meta m WHERE t.public_uuid = ?1",
                 (
                     skip.target_uuid,
                     skip.action_uuid,
@@ -329,7 +329,7 @@ fn take(
             .execute(
                 "UPDATE device SET ejected_at_ms = ?2,
                    rev = iif(ejected_at_ms IS NULL, (SELECT rev FROM library_meta), rev)
-                 WHERE public_id = ?1 AND coalesce(ejected_at_ms, ?2) = ?2",
+                 WHERE public_uuid = ?1 AND coalesce(ejected_at_ms, ?2) = ?2",
                 (ejection.target_uuid, ejection.ejected_at_ms),
             )
             .map_err(failed("sync_eject", "device"))?;
@@ -589,8 +589,55 @@ fn copy(
     for (table, kind, without_rowid) in tables {
         match table.as_str() {
             table if library_history::TABLES.contains(&table) => {}
+            "artist_tile_shelf" | "listener_recording_state" | "album_play_totals" => {}
             "placement" => copy_placements(transaction)?,
             "source" => {} // Already copied so artist pictures can find their folders.
+            "listener" => copy_listeners(transaction)?,
+            "history_endpoint" => copy_unchanged_with(
+                transaction,
+                "history_endpoint",
+                &kind,
+                without_rowid,
+                &[
+                    (
+                        "cursor_json",
+                        "(SELECT c.cursor_json FROM v01.history_cursor c
+                          WHERE c.endpoint_id = history_endpoint.id)",
+                    ),
+                    (
+                        "cursor_updated_at_ms",
+                        "(SELECT c.updated_at_ms FROM v01.history_cursor c
+                          WHERE c.endpoint_id = history_endpoint.id)",
+                    ),
+                ],
+            )?,
+            "import_run" => copy_unchanged_with(
+                transaction,
+                "import_run",
+                &kind,
+                without_rowid,
+                &[
+                    (
+                        "state",
+                        "coalesce((SELECT state FROM v01.import_run_event e
+                                   WHERE e.run_id = import_run.id ORDER BY e.id DESC LIMIT 1),
+                                  'applied')",
+                    ),
+                    (
+                        "applied_at_ms",
+                        "coalesce((SELECT at_ms FROM v01.import_run_event e
+                                   WHERE e.run_id = import_run.id AND e.state = 'applied'
+                                   ORDER BY e.id ASC LIMIT 1),
+                                  import_run.created_at_ms)",
+                    ),
+                    (
+                        "undone_at_ms",
+                        "(SELECT CASE WHEN state = 'undone' THEN at_ms END
+                          FROM v01.import_run_event e
+                          WHERE e.run_id = import_run.id ORDER BY e.id DESC LIMIT 1)",
+                    ),
+                ],
+            )?,
             "artist_image" => transaction.execute_batch(
                 "INSERT INTO main.artist_image
                    (id, artist_id, kind, image_id, folder_id, path, matched_by,
@@ -598,7 +645,7 @@ fn copy(
                  SELECT p.id, p.artist_id, p.kind, p.picture_id, f.id, p.path, p.matched_by,
                         p.source, p.chosen_by, p.rev
                  FROM v01.artist_picture p JOIN v01.picture_folder old ON old.id = p.folder_id
-                 JOIN main.source f ON f.role = 'pictures' AND f.public_id = old.public_id",
+                 JOIN main.source f ON f.role = 'pictures' AND f.public_uuid = old.public_id",
             )?,
             "library_revision" => transaction.execute_batch(
                 "INSERT INTO main.library_revision
@@ -689,14 +736,26 @@ fn copy(
             "play_event",
             &kind,
             without_rowid,
-            &[(
-                "is_ours",
-                "EXISTS (SELECT 1 FROM main.play_event_observation peo
-                         JOIN main.history_observation o ON o.id = peo.observation_id
-                         WHERE peo.play_event_id = play_event.id
-                           AND peo.role = 'primary'
-                           AND o.kind IN ('listen', 'device_log', 'device_counter'))",
-            )],
+            &[
+                (
+                    "is_ours",
+                    "EXISTS (SELECT 1 FROM main.play_event_observation peo
+                             JOIN main.history_observation o ON o.id = peo.observation_id
+                             WHERE peo.play_event_id = play_event.id
+                               AND peo.role = 'primary'
+                               AND o.kind IN ('capture', 'device_log', 'device_counter'))",
+                ),
+                (
+                    "heard_album_id",
+                    "(SELECT a.heard_album_id FROM v01.play_event_album a
+                      WHERE a.play_event_id = play_event.id)",
+                ),
+                (
+                    "album_spelling",
+                    "(SELECT a.spelling FROM v01.play_event_album a
+                      WHERE a.play_event_id = play_event.id)",
+                ),
+            ],
             "",
         )?;
     }
@@ -930,18 +989,31 @@ fn copy_unchanged_with(
             from.push((*expr).to_owned());
             continue;
         }
-        let source = match name.as_str() {
-            "device_id" => "target_id",
-            "device_object_id" => "sync_object_id",
-            "track_id" => "appearance_id",
-            "device_run_nonce" => "session_pid",
-            "command_uuid" if table == "sync_run" => "command_id",
-            "image_id" => "picture_id",
-            "display_image_id" => "display_picture_id",
-            "external_key" => "source_key",
-            "usb_vendor_id" => "usb_vid",
-            "usb_product_id" => "usb_pid",
-            same => same,
+        let source = if old.contains(&name) {
+            name.as_str()
+        } else {
+            match name.as_str() {
+                "public_uuid" => "public_id",
+                "library_uuid" => "library_id",
+                "captured_at_ms" => "captured_at_utc_ms",
+                "received_at_ms" => "received_at_utc_ms",
+                "sent_at_ms" => "sent_at_utc_ms",
+                "event_at_ms" => "event_at_utc_ms",
+                "local_date_ymd" => "local_date",
+                "target_from_ms" => "target_from_utc_ms",
+                "target_to_ms" => "target_to_utc_ms",
+                "device_id" => "target_id",
+                "device_object_id" => "sync_object_id",
+                "track_id" => "appearance_id",
+                "device_run_nonce" => "session_pid",
+                "command_uuid" if table == "sync_run" => "command_id",
+                "image_id" => "picture_id",
+                "display_image_id" => "display_picture_id",
+                "external_key" => "source_key",
+                "usb_vendor_id" => "usb_vid",
+                "usb_product_id" => "usb_pid",
+                same => same,
+            }
         };
         let pid = source
             .strip_suffix("_uuid")
@@ -970,21 +1042,59 @@ fn copy_unchanged_with(
     Ok(())
 }
 
+fn copy_listeners(tx: &Transaction<'_>) -> Result<(), Error> {
+    let mut read_listeners =
+        tx.prepare("SELECT id, public_id, name, zones_rev, rev FROM v01.listener ORDER BY id")?;
+    let mut read_periods = tx.prepare(
+        "SELECT zone_name, valid_from_ms, valid_to_ms
+         FROM v01.listener_zone_period
+         WHERE listener_id = ?1
+         ORDER BY valid_from_ms IS NOT NULL, valid_from_ms, zone_name, id",
+    )?;
+    let mut insert = tx.prepare(
+        "INSERT INTO main.listener (id, public_uuid, name, zone_periods_json, zones_rev, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut rows = read_listeners.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let periods = read_periods
+            .query_map([id], |p| {
+                Ok(serde_json::json!({
+                    "zone": p.get::<_, String>(0)?,
+                    "fromMs": p.get::<_, Option<i64>>(1)?,
+                    "toMs": p.get::<_, Option<i64>>(2)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let json = serde_json::to_string(&periods).map_err(std::io::Error::from)?;
+        insert.execute((
+            id,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, String>(2)?,
+            json,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))?;
+    }
+    Ok(())
+}
+
 fn copy_sources(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(
         "INSERT INTO main.source
-           (id, role, public_id, server_id, name, kind, manage_tags, manage_layout,
+           (id, role, public_uuid, server_id, name, kind, manage_tags, manage_layout,
             created_at_ms, rev)
          SELECT (SELECT coalesce(max(id), 0) FROM v01.source_instance)
                   + row_number() OVER (ORDER BY id),
                 'root', public_id, server_id, name, kind, manage_tags, manage_layout,
                 created_at_ms, rev
          FROM v01.library_root;
-         INSERT INTO main.source (id, role, public_id, kind, name, root_id, created_at_ms, rev)
+         INSERT INTO main.source (id, role, public_uuid, kind, name, root_id, created_at_ms, rev)
          SELECT i.id, 'items', i.public_id, i.kind, i.name, r.id, i.created_at_ms, i.rev
          FROM v01.source_instance i LEFT JOIN v01.library_root old ON old.id = i.root_id
-         LEFT JOIN main.source r ON r.role = 'root' AND r.public_id = old.public_id;
-         INSERT INTO main.source (role, public_id, server_id, name, kind, created_at_ms, rev)
+         LEFT JOIN main.source r ON r.role = 'root' AND r.public_uuid = old.public_id;
+         INSERT INTO main.source (role, public_uuid, server_id, name, kind, created_at_ms, rev)
          SELECT 'pictures', public_id, server_id, name, 'pictures', created_at_ms, rev
          FROM v01.picture_folder ORDER BY id;",
     )?;

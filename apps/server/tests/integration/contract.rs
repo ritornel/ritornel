@@ -2557,7 +2557,7 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
         let pid_idx = recs
             .columns
             .iter()
-            .position(|c| c.name == "public_id")
+            .position(|c| c.name == "public_uuid")
             .unwrap();
         let rec_pid = recs.rows[0][pid_idx].as_str().unwrap().to_owned();
 
@@ -2568,7 +2568,7 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
                 offset: 0,
                 limit: Some(10),
                 order: None,
-                column: Some("public_id".to_owned()),
+                column: Some("public_uuid".to_owned()),
                 equals: Some(rec_pid.clone()),
             })
             .await

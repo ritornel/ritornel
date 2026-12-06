@@ -101,7 +101,7 @@ impl Rig {
         let pid: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
         self.sql(format!(
             "INSERT INTO device
-               (id, public_id, kind, family, removable, name, setup, format_json, id3v1, layout,
+               (id, public_uuid, kind, family, removable, name, setup, format_json, id3v1, layout,
                 music_root, when_full, on_connect, read_plays, scrobble_plays, created_at_ms, rev)
              VALUES ({row}, X'{pid}', 'player', 'rockbox', 1, 'Invented player', 'ready', '{{}}', 0,
                      'artist_album', 'Music', 'ask', 'nothing', 1, 1, 1, 1);
@@ -198,9 +198,7 @@ impl Rig {
 
     /// Each play: when, whether it counts, its basis, and its recording.
     fn plays(&self) -> Vec<String> {
-        self.rows(
-            "SELECT event_at_utc_ms, counts, clock_basis, outcome FROM play_event ORDER BY id",
-        )
+        self.rows("SELECT event_at_ms, counts, clock_basis, outcome FROM play_event ORDER BY id")
     }
 
     fn plan(&self) -> usize {
@@ -354,7 +352,7 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
     // The observation keeps the line, and the local time the player showed.
     assert_eq!(
         at.rows(
-            "SELECT json_extract(record, '$.line'), local_date, local_hour
+            "SELECT json_extract(record, '$.line'), local_date_ymd, local_hour
              FROM history_observation WHERE kind = 'device_log' ORDER BY id LIMIT 1"
         ),
         [format!(
@@ -399,7 +397,7 @@ fn a_line_is_of_the_file_that_held_its_path_then_and_an_undated_one_of_the_only_
         ]
     );
     assert_eq!(
-        at.rows("SELECT not_before_ms, not_after_ms FROM play_event WHERE event_at_utc_ms IS NULL"),
+        at.rows("SELECT not_before_ms, not_after_ms FROM play_event WHERE event_at_ms IS NULL"),
         [format!("{} {T0}", T0 - DAY)]
     );
     let (_, plays) = at
@@ -1156,11 +1154,11 @@ fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_s
     at.read(&line(T0 - HOUR, 240_000, KITES));
     let art = Id::from_bytes([0xc0; 16]);
     at.sql(format!(
-        "INSERT INTO image (id, public_id, content_hash, mime_type, size_bytes, rev)
+        "INSERT INTO image (id, public_uuid, content_hash, mime_type, size_bytes, rev)
          VALUES (1, X'{}', randomblob(32), 'image/jpeg', 9, 1);
          INSERT INTO entity (id, kind, public_uuid, rev)
          VALUES (90, 'release', X'90909090909090909090909090909090', 1);
-         INSERT INTO release (id, public_id, release_group_id, display_image_id, rev)
+         INSERT INTO release (id, public_uuid, release_group_id, display_image_id, rev)
          SELECT 90, X'90909090909090909090909090909090', release_group_id, 1, 1
          FROM release LIMIT 1;
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
@@ -1270,7 +1268,7 @@ fn a_zone_set_later_dates_the_plays_again_and_a_correction_moves_one_by_its_inst
             .library
             .read(|connection| {
                 Ok(connection.query_row(
-                    "SELECT e.public_id, o.external_key FROM history_observation o
+                    "SELECT e.public_uuid, o.external_key FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      WHERE o.kind = 'device_log' ORDER BY o.id LIMIT 1",
                     [],
@@ -1376,7 +1374,7 @@ fn a_moved_files_corroborating_line_leaves_a_play_a_correction_holds() {
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT e.public_id, o.external_key, r.public_id, m.catalog_revision
+                "SELECT e.public_uuid, o.external_key, r.public_uuid, m.catalog_revision
                  FROM play_event_observation x
                  JOIN history_observation o ON o.id = x.observation_id
                  JOIN history_endpoint e ON e.id = o.endpoint_id
@@ -1847,7 +1845,7 @@ fn baseline_archives_raw_bytes_including_partial_line_even_with_read_plays_off()
     let done = at.read_by(at.target, &extended, None);
     assert_eq!((done.lines, done.matched), (1, 1));
     assert_eq!(
-        at.rows("SELECT source_item_id, event_at_utc_ms FROM play_event"),
+        at.rows("SELECT source_item_id, event_at_ms FROM play_event"),
         [format!("2 {}", T0 + 30 * MINUTE - 240_000)]
     );
     at.stands();
@@ -2168,7 +2166,7 @@ fn sql_vs_domain_scrobble_eligibility_parity() {
         .library
         .read(|db| {
             Ok(db.query_row(
-                "SELECT si.public_id, si.current_revision_id, t.display_duration_ms
+                "SELECT si.public_uuid, si.current_revision_id, t.display_duration_ms
                  FROM placement a
                  JOIN source_item si ON si.id = a.source_item_id
                  JOIN track t ON t.id = a.track_id
@@ -2182,7 +2180,7 @@ fn sql_vs_domain_scrobble_eligibility_parity() {
         .library
         .read(|db| {
             Ok(Id::from_bytes(db.query_row(
-                "SELECT public_id FROM listener ORDER BY id LIMIT 1",
+                "SELECT public_uuid FROM listener ORDER BY id LIMIT 1",
                 [],
                 |row| row.get(0),
             )?))
@@ -2275,7 +2273,7 @@ fn sql_vs_domain_scrobble_eligibility_parity() {
                         pe.recording_id IS NOT NULL,
                         coalesce(ta.display_title, r.display_title) IS NOT NULL
                           AND ac.display_text IS NOT NULL,
-                        pe.event_at_utc_ms, pe.clock_basis, pe.listener_id,
+                        pe.event_at_ms, pe.clock_basis, pe.listener_id,
                         coalesce(t.setup = 'ready' AND t.read_plays = 1
                                  AND t.scrobble_plays = 1, 0),
                         t.setup IS NOT NULL,
@@ -2388,8 +2386,8 @@ fn placement_split_regroups_when_corroborating_repeat_pinned_and_primary_moves()
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, r1.public_id,
-                        ta1.public_id
+                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, r1.public_uuid,
+                        ta1.public_uuid
                  FROM library_meta m, placement p2, placement p1
                  JOIN recording r1 ON r1.id = p1.recording_id
                  JOIN track ta1 ON ta1.id = p1.track_id
@@ -2423,7 +2421,7 @@ fn placement_split_regroups_when_corroborating_repeat_pinned_and_primary_moves()
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT e.public_id, o.external_key
+                "SELECT e.public_uuid, o.external_key
                  FROM play_event_observation peo
                  JOIN history_observation o ON o.id = peo.observation_id
                  JOIN history_endpoint e ON e.id = o.endpoint_id
@@ -2484,8 +2482,8 @@ fn placement_split_regroups_corroborating_device_line_with_active_override() {
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, r1.public_id,
-                        ta1.public_id
+                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, r1.public_uuid,
+                        ta1.public_uuid
                  FROM library_meta m, placement p2, placement p1
                  JOIN recording r1 ON r1.id = p1.recording_id
                  JOIN track ta1 ON ta1.id = p1.track_id
@@ -2518,7 +2516,7 @@ fn placement_split_regroups_corroborating_device_line_with_active_override() {
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT e.public_id, o.external_key FROM history_observation o
+                "SELECT e.public_uuid, o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  WHERE o.played_at_ms = ?1",
                 [(T0 - 2 * HOUR) / 1000 * 1000],
@@ -2620,13 +2618,13 @@ fn echo_pinned_primary_line_moving_onto_another_device_line_regroups() {
     at.sql(
         "INSERT INTO entity (id, kind, public_uuid, rev)
          VALUES (990, 'recording', X'09900990099009900990099009900990', 1);
-         INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
+         INSERT INTO recording (id, public_uuid, display_title, display_artist_credit_id, rev)
          SELECT 990, X'09900990099009900990099009900990', 'Echo Pin Target',
                 display_artist_credit_id, 1
          FROM recording LIMIT 1;
          INSERT INTO entity (id, kind, public_uuid, rev)
          VALUES (991, 'track', X'09910991099109910991099109910991', 1);
-         INSERT INTO track (id, public_id, recording_id, release_id, display_title,
+         INSERT INTO track (id, public_uuid, recording_id, release_id, display_title,
                             display_artist_credit_id, display_disc_number,
                             display_track_number, display_duration_ms, display_added_at_ms, rev)
          SELECT 991, X'09910991099109910991099109910991', 990, release_id, 'Echo Pin Target',
@@ -2639,8 +2637,8 @@ fn echo_pinned_primary_line_moving_onto_another_device_line_regroups() {
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, rc.public_id,
-                        tc.public_id
+                "SELECT m.catalog_revision, p2.recording_id, p2.track_id, rc.public_uuid,
+                        tc.public_uuid
                  FROM library_meta m, placement p2, recording rc, track tc
                  WHERE p2.source_item_id = 2 AND rc.id = 990 AND tc.id = 991",
                 [],
@@ -2679,7 +2677,7 @@ fn echo_pinned_primary_line_moving_onto_another_device_line_regroups() {
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT e.public_id, o.external_key
+                "SELECT e.public_uuid, o.external_key
                  FROM play_event_observation peo
                  JOIN history_observation o ON o.id = peo.observation_id
                  JOIN history_endpoint e ON e.id = o.endpoint_id
@@ -2780,17 +2778,17 @@ fn echo_pinned_primary_with_overridden_recording_merged_onto_another_line_regrou
         "INSERT INTO entity (id, kind, public_uuid, rev)
          VALUES (990, 'recording', X'09900990099009900990099009900990', 1),
                 (992, 'recording', X'09920992099209920992099209920992', 1);
-         INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
+         INSERT INTO recording (id, public_uuid, display_title, display_artist_credit_id, rev)
          SELECT 990, X'09900990099009900990099009900990', 'Echo Pin Target',
                 display_artist_credit_id, 1
          FROM recording LIMIT 1;
-         INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
+         INSERT INTO recording (id, public_uuid, display_title, display_artist_credit_id, rev)
          SELECT 992, X'09920992099209920992099209920992', 'Line 1 Override X',
                 display_artist_credit_id, 1
          FROM recording LIMIT 1;
          INSERT INTO entity (id, kind, public_uuid, rev)
          VALUES (991, 'track', X'09910991099109910991099109910991', 1);
-         INSERT INTO track (id, public_id, recording_id, release_id, display_title,
+         INSERT INTO track (id, public_uuid, recording_id, release_id, display_title,
                             display_artist_credit_id, display_disc_number,
                             display_track_number, display_duration_ms, display_added_at_ms, rev)
          SELECT 991, X'09910991099109910991099109910991', 990, release_id, 'Echo Pin Target',
@@ -2803,7 +2801,7 @@ fn echo_pinned_primary_with_overridden_recording_merged_onto_another_line_regrou
         .library
         .read(|c| {
             Ok(c.query_row(
-                "SELECT p2.recording_id, rc.public_id, tc.public_id, rx.public_id
+                "SELECT p2.recording_id, rc.public_uuid, tc.public_uuid, rx.public_uuid
                  FROM placement p2, recording rc, track tc, recording rx
                  WHERE p2.source_item_id = 2 AND rc.id = 990 AND tc.id = 991 AND rx.id = 992",
                 [],
@@ -2840,14 +2838,14 @@ fn echo_pinned_primary_with_overridden_recording_merged_onto_another_line_regrou
         .library
         .read(|c| {
             let line1 = c.query_row(
-                "SELECT e.public_id, o.external_key FROM history_observation o
+                "SELECT e.public_uuid, o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  WHERE o.source_item_id = 1 AND o.kind = 'device_log'",
                 [],
                 |r| Ok((Id::from_bytes(r.get(0)?), r.get(1)?)),
             )?;
             let echo = c.query_row(
-                "SELECT e.public_id, o.external_key
+                "SELECT e.public_uuid, o.external_key
                  FROM play_event_observation peo
                  JOIN history_observation o ON o.id = peo.observation_id
                  JOIN history_endpoint e ON e.id = o.endpoint_id

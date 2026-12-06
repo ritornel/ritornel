@@ -122,7 +122,7 @@ type Columns<'a> = (
 fn endpoint_of(connection: &Connection, account: Id) -> Result<(i64, i64), Error> {
     connection
         .query_row(
-            "SELECT endpoint_id, listener_id FROM service_account WHERE public_id = ?1",
+            "SELECT endpoint_id, listener_id FROM service_account WHERE public_uuid = ?1",
             [account.as_bytes()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -226,7 +226,8 @@ fn foreign_scrobbles(
 ) -> Result<Vec<i64>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT o.played_at_ms, o.record FROM history_observation o
-         WHERE o.kind = 'import' AND o.endpoint_id = ?1 AND o.played_at_ms BETWEEN ?2 AND ?3
+         WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
+           AND o.played_at_ms BETWEEN ?2 AND ?3
            AND NOT EXISTS (
              SELECT 1 FROM play_event_observation x
              JOIN play_event pe ON pe.id = x.play_event_id
@@ -348,7 +349,7 @@ enum PendingCheck {
     Refresh(Snapshot),
 }
 
-const ELIGIBLE_COLS: &str = "pe.is_ours, pe.counts, pe.excluded, pe.event_at_utc_ms,
+const ELIGIBLE_COLS: &str = "pe.is_ours, pe.counts, pe.excluded, pe.event_at_ms,
     pe.clock_basis, pe.evidence_class, pe.listener_id, pe.recording_id IS NOT NULL,
     coalesce(target.setup = 'ready' AND target.read_plays = 1 AND target.scrobble_plays = 1, 0),
     target.setup IS NOT NULL, dr.device_clock_ms, dr.host_clock_ms,
@@ -694,7 +695,7 @@ fn not_sent_again(
         .prepare_cached(
             "SELECT EXISTS (
                SELECT 1 FROM history_observation o
-               WHERE o.kind = 'import' AND o.endpoint_id = ?1
+               WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
                  AND o.played_at_ms BETWEEN ?2 AND ?3
                  AND NOT EXISTS (
                    SELECT 1 FROM play_event_observation x
@@ -843,7 +844,8 @@ fn echo_of(
              FROM history_delivery d
              JOIN play_event_observation mine ON mine.observation_id = d.observation_id
              JOIN play_event_observation theirs ON theirs.play_event_id = mine.play_event_id
-             JOIN history_observation o ON o.id = theirs.observation_id AND o.kind = 'import'
+             JOIN history_observation o
+               ON o.id = theirs.observation_id AND o.kind = 'scrobble_import'
              WHERE d.id = ?1 AND o.endpoint_id = ?2 AND o.played_at_ms = ?3
                AND NOT EXISTS (
                  SELECT 1 FROM history_delivery other
@@ -1007,7 +1009,7 @@ fn unplanned_listens(
          JOIN recording r ON r.id = pe.recording_id
          LEFT JOIN track ta ON ta.id = pe.track_id
          {NAME_JOINS}
-         WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms >= ?3 AND pe.is_ours = 1
+         WHERE pe.listener_id = ?1 AND pe.event_at_ms >= ?3 AND pe.is_ours = 1
            AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                            JOIN history_observation xo ON xo.id = x.observation_id
                            WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2)
@@ -1016,7 +1018,7 @@ fn unplanned_listens(
                            WHERE y.play_event_id = pe.id AND d.endpoint_id = ?2
                              AND (d.observation_id = peo.observation_id
                                   OR d.state NOT IN ('pending', 'withdrawn')))
-         ORDER BY pe.event_at_utc_ms, peo.observation_id"
+         ORDER BY pe.event_at_ms, peo.observation_id"
     ))?;
     let rows = statement.query_map((listener, endpoint, from_ms), UnplannedRow::read)?;
     let mut found = Vec::new();
@@ -1061,14 +1063,14 @@ impl crate::History<'_> {
             let found = connection
                 .query_row(
                     &format!(
-                        "SELECT {NAMES}, ta.public_id FROM track ta
+                        "SELECT {NAMES}, ta.public_uuid FROM track ta
                          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                          JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
                          {NAME_JOINS}
                          WHERE ta.id =
                            (SELECT coalesce(s.successor_id, x.id) FROM track x
                             LEFT JOIN entity_successor s ON s.entity_id = x.id
-                            WHERE x.public_id = ?1)"
+                            WHERE x.public_uuid = ?1)"
                     ),
                     [appearance.as_bytes()],
                     |row| {
@@ -1257,46 +1259,44 @@ impl crate::History<'_> {
                     let (timestamp_s, refresh) = match check_pending(
                         connection, &whole, delivery, endpoint, from_ms, now,
                     )? {
-                            PendingCheck::Withdraw(why) => {
-                                connection
-                                    .prepare_cached(
-                                        "UPDATE history_delivery
+                        PendingCheck::Withdraw(why) => {
+                            connection
+                                .prepare_cached(
+                                    "UPDATE history_delivery
                                          SET state = 'withdrawn', detail = ?2, updated_at_ms = ?3,
                                              rev = ?4
                                          WHERE id = ?1",
-                                    )?
-                                    .execute((delivery, why, write.now_ms(), write.rev()))?;
-                                continue;
-                            }
-                            PendingCheck::Scrobbled {
-                                timestamp_s,
-                                artist,
-                                title,
-                            } => {
-                                connection
-                                    .prepare_cached(
-                                        "UPDATE history_delivery
+                                )?
+                                .execute((delivery, why, write.now_ms(), write.rev()))?;
+                            continue;
+                        }
+                        PendingCheck::Scrobbled {
+                            timestamp_s,
+                            artist,
+                            title,
+                        } => {
+                            connection
+                                .prepare_cached(
+                                    "UPDATE history_delivery
                                          SET state = 'withdrawn', detail = ?2, updated_at_ms = ?3,
                                              rev = ?4, sent_timestamp_s = ?5, artist = ?6,
                                              title = ?7
                                          WHERE id = ?1",
-                                    )?
-                                    .execute(rusqlite::params![
-                                        delivery,
-                                        ALREADY_SCROBBLED,
-                                        write.now_ms(),
-                                        write.rev(),
-                                        timestamp_s,
-                                        artist,
-                                        title,
-                                    ])?;
-                                continue;
-                            }
-                            PendingCheck::Send { timestamp_s } => (timestamp_s, None),
-                            PendingCheck::Refresh(snapshot) => {
-                                (snapshot.timestamp_s, Some(snapshot))
-                            }
-                        };
+                                )?
+                                .execute(rusqlite::params![
+                                    delivery,
+                                    ALREADY_SCROBBLED,
+                                    write.now_ms(),
+                                    write.rev(),
+                                    timestamp_s,
+                                    artist,
+                                    title,
+                                ])?;
+                            continue;
+                        }
+                        PendingCheck::Send { timestamp_s } => (timestamp_s, None),
+                        PendingCheck::Refresh(snapshot) => (snapshot.timestamp_s, Some(snapshot)),
+                    };
                     // The service ties an answer to a play by its time alone.
                     if !seconds.insert(timestamp_s) {
                         continue;
@@ -1311,7 +1311,8 @@ impl crate::History<'_> {
                                      sent_timestamp_s = ?2, artist = ?3, title = ?4,
                                      album = ?5, album_artist = ?6, track_number = ?7,
                                      duration_ms = ?8, updated_at_ms = ?9, rev = ?10,
-                                     sent_by_server_id = (SELECT id FROM server WHERE public_id = ?11)
+                                     sent_by_server_id = (SELECT id FROM server
+                                                          WHERE public_uuid = ?11)
                                  WHERE id = ?1",
                             )?
                             .execute(rusqlite::params![
@@ -1333,7 +1334,8 @@ impl crate::History<'_> {
                                 "UPDATE history_delivery
                                  SET state = 'sending', attempts = attempts + 1, updated_at_ms = ?2,
                                      rev = ?3,
-                                     sent_by_server_id = (SELECT id FROM server WHERE public_id = ?4)
+                                     sent_by_server_id = (SELECT id FROM server
+                                                          WHERE public_uuid = ?4)
                                  WHERE id = ?1",
                             )?
                             .execute((delivery, write.now_ms(), write.rev(), hub.as_bytes()))?;
@@ -1585,7 +1587,7 @@ fn restored_key(account: Id) -> String {
 
 fn service_accounts(connection: &Connection) -> Result<Vec<Id>, Error> {
     let mut statement =
-        connection.prepare_cached("SELECT public_id FROM service_account ORDER BY id")?;
+        connection.prepare_cached("SELECT public_uuid FROM service_account ORDER BY id")?;
     let rows = statement.query_map([], |row| Ok(Id::from_bytes(row.get(0)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -1830,7 +1832,7 @@ fn unmatched_imports_in(
     let mut statement = connection.prepare_cached(
         "SELECT o.id, o.played_at_ms, o.record
          FROM history_observation o
-         WHERE o.kind = 'import' AND o.endpoint_id = ?1
+         WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
            AND o.played_at_ms BETWEEN ?2 AND ?3
            AND o.played_at_ms % 1000 = 0
            AND NOT EXISTS (
@@ -1863,7 +1865,7 @@ fn current_play_snapshot(
 ) -> Result<Option<Snapshot>, Error> {
     let found = connection
         .prepare_cached(&format!(
-            "SELECT pe.event_at_utc_ms, {NAMES}, pe.track_duration_ms
+            "SELECT pe.event_at_ms, {NAMES}, pe.track_duration_ms
              FROM history_delivery d
              JOIN play_event_observation peo
                ON peo.observation_id = d.observation_id AND peo.role = 'primary'
@@ -1872,7 +1874,7 @@ fn current_play_snapshot(
              LEFT JOIN track ta ON ta.id = pe.track_id
              {NAME_JOINS}
              WHERE d.id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-               AND pe.event_at_utc_ms IS NOT NULL"
+               AND pe.event_at_ms IS NOT NULL"
         ))?
         .query_row([delivery], |row| {
             Ok((
@@ -2331,7 +2333,7 @@ pub(crate) fn reconcile_late_listens(
                      LEFT JOIN track ta ON ta.id = pe.track_id
                      {NAME_JOINS}
                      WHERE mine.observation_id = ?1 AND pe.listener_id = ?2 AND pe.is_ours = 1
-                       AND pe.event_at_utc_ms BETWEEN ?4 AND ?5
+                       AND pe.event_at_ms BETWEEN ?4 AND ?5
                        AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                                        JOIN history_observation xo ON xo.id = x.observation_id
                                        WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?3)
@@ -2420,7 +2422,7 @@ pub(crate) fn reconcile_late_listens(
                 .prepare_cached(
                     "SELECT count(*) FROM play_event pe
                      WHERE pe.listener_id = ?1 AND pe.is_ours = 1
-                       AND pe.event_at_utc_ms BETWEEN ?2 AND ?3
+                       AND pe.event_at_ms BETWEEN ?2 AND ?3
                        AND pe.counts = 1 AND pe.excluded = 0",
                 )?
                 .query_row((listener, play_s * 1000, play_s * 1000 + 999), |row| {

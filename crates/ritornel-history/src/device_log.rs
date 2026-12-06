@@ -131,7 +131,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     setup = 'ready' AND read_plays = 1,
                     setup = 'forgotten',
                     log_clock, probe_json, music_root
-             FROM device WHERE public_id = ?1",
+             FROM device WHERE public_uuid = ?1",
             [target.as_bytes()],
             |row| {
                 let log_clock: Option<String> = row.get(6)?;
@@ -177,7 +177,7 @@ fn ensure_endpoint(write: &Write<'_>, target: &mut Target) -> Result<i64, Error>
         .or(target.probe_log_clock)
         .unwrap_or(derive::LogClock::Local);
     connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, name, rev)
+        "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
          VALUES (?1, 'device_log', ?2, ?3)",
         (write.new_id()?.as_bytes(), &target.name, write.rev()),
     )?;
@@ -626,7 +626,7 @@ impl ToIngest {
             {
                 let updated = connection.execute(
                     "UPDATE sync_run SET plays_read = plays_read + ?3, rev = ?4
-                     WHERE public_id = ?1 AND device_id = ?2 AND ended_at_ms IS NULL",
+                     WHERE public_uuid = ?1 AND device_id = ?2 AND ended_at_ms IS NULL",
                     (run.as_bytes(), target.row, sql_int(done.lines), write.rev()),
                 )?;
                 if updated != 1 {
@@ -653,7 +653,7 @@ impl ToIngest {
         let connection = write.connection();
         let host: i64 = connection
             .query_row(
-                "SELECT id FROM server WHERE public_id = ?1",
+                "SELECT id FROM server WHERE public_uuid = ?1",
                 [self.host.as_bytes()],
                 |row| row.get(0),
             )
@@ -835,7 +835,7 @@ impl ToIngest {
             .prepare_cached(
                 "INSERT INTO history_observation
                    (endpoint_id, external_key, kind, source_item_id, listener_id,
-                    captured_at_utc_ms, received_at_utc_ms, zone_basis, local_date, local_hour,
+                    captured_at_ms, received_at_ms, zone_basis, local_date_ymd, local_hour,
                     played_at_ms, device_read_id, device_object_id, host_zone, record_version,
                     record, rev)
                  VALUES (?1, ?2, 'device_log', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10, ?11, ?12,
@@ -942,7 +942,7 @@ const PLAYS: &str = "FROM device t
           ))
         )
       ORDER BY sent.state = 'withdrawn', sent.id LIMIT 1)
-    WHERE t.public_id = ?1";
+    WHERE t.public_uuid = ?1";
 
 /// What is asked of one row of [`PLAYS`] to say what became of it.
 struct Sent {
@@ -960,7 +960,7 @@ struct Sent {
 
 const SENT: &str = concat!(
     "o.device_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
-    CASE WHEN pe.clock_basis = 'device_wall' THEN pe.event_at_utc_ms END,
+    CASE WHEN pe.clock_basis = 'device_wall' THEN pe.event_at_ms END,
     CASE WHEN pe.id IS NOT NULL THEN pr.device_clock_ms ELSE r.device_clock_ms END,
     CASE WHEN pe.id IS NOT NULL THEN pr.host_clock_ms ELSE r.host_clock_ms END,
     CASE WHEN pe.id IS NOT NULL
@@ -1161,7 +1161,7 @@ impl crate::History<'_> {
             let read: Option<Option<i64>> = connection
                 .query_row(
                     "SELECT last_read_at_ms FROM device
-                     WHERE public_id = ?1 AND setup = 'ready' AND read_plays = 1
+                     WHERE public_uuid = ?1 AND setup = 'ready' AND read_plays = 1
                        AND scrobble_plays = 1 AND endpoint_id IS NOT NULL",
                     [target.as_bytes()],
                     |row| row.get(0),
@@ -1190,10 +1190,10 @@ impl crate::History<'_> {
             let endpoint = account_endpoint(connection, sending)?;
             let periods = crate::history_store::zone_periods(connection)?;
             let mut statement = connection.prepare(&format!(
-                "SELECT {SENT}, ta.public_id, coalesce(ta.display_title, rec.display_title),
-                        ac.display_text, pic.public_id, pe.not_before_ms, pe.not_after_ms
+                "SELECT {SENT}, ta.public_uuid, coalesce(ta.display_title, rec.display_title),
+                        ac.display_text, pic.public_uuid, pe.not_before_ms, pe.not_after_ms
                  {PLAYS}
-                 ORDER BY coalesce(pe.event_at_utc_ms, o.captured_at_utc_ms) DESC, o.id DESC"
+                 ORDER BY coalesce(pe.event_at_ms, o.captured_at_ms) DESC, o.id DESC"
             ))?;
             let id = |row: &rusqlite::Row<'_>, at| -> rusqlite::Result<Option<Id>> {
                 Ok(row.get::<_, Option<[u8; 16]>>(at)?.map(Id::from_bytes))
@@ -1244,7 +1244,7 @@ impl crate::History<'_> {
             let periods = crate::history_store::zone_periods(connection)?;
             let last_read_ms: Option<i64> = connection
                 .query_row(
-                    "SELECT last_read_at_ms FROM device WHERE public_id = ?1",
+                    "SELECT last_read_at_ms FROM device WHERE public_uuid = ?1",
                     [target.as_bytes()],
                     |row| row.get(0),
                 )
@@ -1291,7 +1291,7 @@ fn account_endpoint(connection: &Connection, sending: Option<SendingTo>) -> Resu
     };
     connection
         .query_row(
-            "SELECT endpoint_id FROM service_account WHERE public_id = ?1",
+            "SELECT endpoint_id FROM service_account WHERE public_uuid = ?1",
             [sending.account.as_bytes()],
             |row| row.get(0),
         )

@@ -97,8 +97,8 @@ pub enum RecordOp {
     Displace(i64),
 }
 
-const SOURCE_COLUMNS: &str = "src.id, src.public_id, src.name, src.kind,
-    (SELECT s.public_id FROM source r JOIN server s ON s.id = r.server_id
+const SOURCE_COLUMNS: &str = "src.id, src.public_uuid, src.name, src.kind,
+    (SELECT s.public_uuid FROM source r JOIN server s ON s.id = r.server_id
      WHERE r.id = src.root_id)";
 
 fn source(row: &rusqlite::Row<'_>, hub: Id) -> rusqlite::Result<Source> {
@@ -176,8 +176,8 @@ impl<'a> Recorder<'a> {
         connection
             .prepare_cached(
                 "INSERT INTO audio_asset
-                   (public_id, hash_scheme, audio_hash, flac_md5, codec, sample_rate_hz, channel_layout,
-                    bit_depth, bitrate_kbps, lossless, duration_ms, rev)
+                   (public_uuid, hash_scheme, audio_hash, flac_md5, codec, sample_rate_hz,
+                    channel_layout, bit_depth, bitrate_kbps, lossless, duration_ms, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?
             .execute((
@@ -213,7 +213,7 @@ impl<'a> Recorder<'a> {
         connection
             .prepare_cached(
                 "INSERT INTO image
-                  (public_id, content_hash, mime_type, width, height, size_bytes, rev)
+                  (public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
             .execute((
@@ -332,7 +332,7 @@ impl<'a> Recorder<'a> {
         connection
             .prepare_cached(
                 "INSERT INTO source_item
-                   (public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+                   (public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
                  VALUES (?1, ?2, 'file', ?3, ?4, ?5)",
             )?
             .execute((
@@ -374,10 +374,10 @@ impl Catalog {
             let (connection, rev, now_ms) = (write.connection(), write.rev(), write.now_ms());
             let existing: Option<[u8; 16]> = connection
                 .query_row(
-                    "SELECT src.public_id FROM source r
+                    "SELECT src.public_uuid FROM source r
                      JOIN server s ON s.id = r.server_id
                      JOIN source src ON src.root_id = r.id
-                     WHERE s.public_id = ?1 AND r.name = ?2",
+                     WHERE s.public_uuid = ?1 AND r.name = ?2",
                     (hub.as_bytes(), &name),
                     |row| row.get(0),
                 )
@@ -388,8 +388,8 @@ impl Catalog {
                 });
             }
             let root: i64 = connection.query_row(
-                "INSERT INTO source (role, public_id, server_id, name, kind, created_at_ms, rev)
-                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_id = ?2),
+                "INSERT INTO source (role, public_uuid, server_id, name, kind, created_at_ms, rev)
+                 VALUES ('root', ?1, (SELECT id FROM server WHERE public_uuid = ?2),
                          ?3, 'master', ?4, ?5) RETURNING id",
                 (
                     write.new_id()?.as_bytes(),
@@ -402,7 +402,7 @@ impl Catalog {
             )?;
             let public_id = write.new_id()?;
             connection.execute(
-                "INSERT INTO source (role, public_id, kind, name, root_id, created_at_ms, rev)
+                "INSERT INTO source (role, public_uuid, kind, name, root_id, created_at_ms, rev)
                  VALUES ('items', ?1, 'folder', ?2, ?3, ?4, ?5)",
                 (public_id.as_bytes(), &name, root, now_ms, rev),
             )?;
@@ -437,7 +437,7 @@ impl Catalog {
                 .query_row(
                     &format!(
                         "SELECT {SOURCE_COLUMNS} FROM source src
-                         WHERE src.role = 'items' AND src.public_id = ?1"
+                         WHERE src.role = 'items' AND src.public_uuid = ?1"
                     ),
                     [id.as_bytes()],
                     |row| source(row, hub),

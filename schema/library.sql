@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  3d148cf6ba1e5cad39f2752c4c93d3cb63c15094c060ad4ea2e09a636c1d2ed5
+--   0001_initial  0f7a7a10ea6263dfa4027f32ccf87de83ee77ae34bd2a7c2c7fc83a2db4612eb
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -15,7 +15,7 @@ CREATE TABLE schema_migration (
 
 CREATE TABLE server (
   id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- the server's own ID from its server.db
+  public_uuid       BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- the server's own ID from its server.db
   name              TEXT NOT NULL,                                         -- untrusted display text
   created_at_ms     INTEGER NOT NULL,
   rev               INTEGER NOT NULL
@@ -23,7 +23,7 @@ CREATE TABLE server (
 
 CREATE TABLE library_meta (
   id                INTEGER PRIMARY KEY CHECK (id = 1),
-  library_id        BLOB NOT NULL CHECK (length(library_id) = 16),
+  library_uuid      BLOB NOT NULL CHECK (length(library_uuid) = 16),
   hub_server_id     INTEGER REFERENCES server(id),   -- NULL means released: no server may write
   hub_epoch         INTEGER NOT NULL,                -- raised by every release and adopt
   rev               INTEGER NOT NULL,                -- the revision counter itself: this row changes in every write transaction
@@ -100,7 +100,7 @@ CREATE TABLE artist_credit_name (
 
 CREATE TABLE source (
   id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL CHECK (length(public_id) = 16),
+  public_uuid       BLOB NOT NULL CHECK (length(public_uuid) = 16),
   kind              TEXT NOT NULL,
   name              TEXT NOT NULL,
   server_id         INTEGER REFERENCES server(id),
@@ -110,7 +110,7 @@ CREATE TABLE source (
   created_at_ms     INTEGER NOT NULL,
   rev               INTEGER NOT NULL,
   role              TEXT NOT NULL,
-  UNIQUE (role, public_id),
+  UNIQUE (role, public_uuid),
   UNIQUE (role, server_id, name),
   CHECK (role = CASE WHEN kind IN ('master', 'cache') THEN 'root'
                      WHEN kind = 'pictures' THEN 'pictures' ELSE 'items' END),
@@ -137,7 +137,7 @@ CREATE INDEX artist_image_image ON artist_image (image_id);
 
 CREATE TABLE source_item (
   id                    INTEGER PRIMARY KEY,
-  public_id             BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  public_uuid           BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   source_instance_id    INTEGER NOT NULL REFERENCES source(id),   -- for a file, the folder, which names the root
   item_kind             TEXT NOT NULL,                              -- 'file' and 'scrobble_subject' in M1; later 'device_object'
   provider_key          TEXT NOT NULL,                              -- for a file, the path relative to the root; re-keyed when the file moves
@@ -206,7 +206,7 @@ CREATE INDEX placement_track ON placement (track_id) WHERE track_id IS NOT NULL;
 
 CREATE TABLE audio_asset (
   id                 INTEGER PRIMARY KEY,
-  public_id          BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- a listen records which asset played
+  public_uuid        BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- a listen records which asset played
   hash_scheme        INTEGER NOT NULL,                                      -- versions the hash so it can be replaced; scheme 1 is the audio-hash spike's
   audio_hash         BLOB NOT NULL,                                         -- BLAKE3 over the scheme, codec, codec parameters and every audio packet's payload
   flac_md5           BLOB,                                                  -- STREAMINFO MD5 of the decoded audio when not zero; evidence only, never a key
@@ -223,7 +223,7 @@ CREATE TABLE audio_asset (
 
 CREATE TABLE image (
   id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- the contract's artId; a changed image is a new row
+  public_uuid       BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- the contract's artId; a changed image is a new row
   content_hash      BLOB NOT NULL UNIQUE,
   dominant_color    INTEGER CHECK (dominant_color BETWEEN 0 AND 92004
                          AND (dominant_color & 255) <= 100),   -- hue in degrees, saturation in the low byte
@@ -268,18 +268,23 @@ CREATE TABLE 'search_text_config'(k PRIMARY KEY, v) WITHOUT ROWID;
 
 CREATE TABLE listener (
   id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  public_uuid       BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   name              TEXT NOT NULL,
+  zone_periods_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(zone_periods_json)),
+  zones_rev         INTEGER NOT NULL DEFAULT 0,
   rev               INTEGER NOT NULL
-, zones_rev INTEGER NOT NULL DEFAULT 0) STRICT;
+) STRICT;
 
 CREATE TABLE history_endpoint (
-  id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  kind              TEXT NOT NULL CHECK (kind IN ('player', 'device_log', 'service', 'import', 'manual')),   -- 'player', 'manual' and 'service' in M1
-  server_id         INTEGER REFERENCES server(id),   -- a player's server
-  name              TEXT NOT NULL,
-  rev               INTEGER NOT NULL, player_uuid BLOB CHECK (player_uuid IS NULL OR length(player_uuid) = 16),
+  id                   INTEGER PRIMARY KEY,
+  public_uuid          BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
+  kind                 TEXT NOT NULL CHECK (kind IN ('player', 'device_log', 'device_counter', 'service', 'import', 'manual')),   -- 'player', 'manual' and 'service' in M1
+  server_id            INTEGER REFERENCES server(id),   -- a player's server
+  name                 TEXT NOT NULL,
+  player_uuid          BLOB CHECK (player_uuid IS NULL OR length(player_uuid) = 16),
+  cursor_json          TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
+  cursor_updated_at_ms INTEGER,
+  rev                  INTEGER NOT NULL,
   CHECK (kind <> 'player' OR server_id IS NOT NULL)
 ) STRICT;
 
@@ -287,7 +292,7 @@ CREATE UNIQUE INDEX history_endpoint_manual ON history_endpoint (kind) WHERE kin
 
 CREATE TABLE service_account (
   id                  INTEGER PRIMARY KEY,
-  public_id           BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  public_uuid         BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   service             TEXT NOT NULL CHECK (service IN ('lastfm')),
   account_name        TEXT NOT NULL,                                          -- as the service spells it; untrusted display text
   listener_id         INTEGER NOT NULL REFERENCES listener(id),               -- whose plays and loves these are
@@ -302,14 +307,14 @@ CREATE TABLE history_observation (
   id                    INTEGER PRIMARY KEY,
   endpoint_id           INTEGER NOT NULL REFERENCES history_endpoint(id),
   external_key            BLOB NOT NULL,                        -- made by the reporter and never from a clock of ours; a listen's is its 16-byte ID
-  kind                  TEXT NOT NULL CHECK (kind IN ('listen', 'import', 'stream_import', 'device_log', 'device_counter', 'correction')),
+  kind                  TEXT NOT NULL CHECK (kind IN ('capture', 'scrobble_import', 'stream_import', 'device_log', 'device_counter', 'correction')),
   source_item_id        INTEGER REFERENCES source_item(id),   -- the master behind the copy played, or the device file; NULL on a correction
   listener_id           INTEGER NOT NULL REFERENCES listener(id),   -- as claimed at ingest; on a correction, who made it
 
   -- Clocks. history.md decision 20.
-  captured_at_utc_ms    INTEGER NOT NULL,                     -- the reporter's wall clock when it made or read the record
-  received_at_utc_ms    INTEGER NOT NULL,                     -- the hub's clock at ingest
-  sent_at_utc_ms        INTEGER,                              -- the sender's wall clock at this send; every send, retries included, is stamped afresh
+  captured_at_ms        INTEGER NOT NULL,                     -- the reporter's wall clock when it made or read the record
+  received_at_ms        INTEGER NOT NULL,                     -- the hub's clock at ingest
+  sent_at_ms            INTEGER,                              -- the sender's wall clock at this send; every send, retries included, is stamped afresh
   sent_mono_ms          INTEGER,                              -- the sender's monotonic clock at this send: one that keeps counting while the machine sleeps
   sent_boot_id          BLOB CHECK (length(sent_boot_id) = 16),   -- the sender's boot at this send; equal to a listen's own boot ID means its age is exact
   clock_skew_ms         INTEGER,                              -- sender minus hub, measured by the hub at the send
@@ -318,7 +323,7 @@ CREATE TABLE history_observation (
   zone_name             TEXT,                                 -- IANA name
   zone_basis            TEXT NOT NULL CHECK (zone_basis IN ('captured', 'offset_only', 'none')),
   utc_offset_minutes    INTEGER,
-  local_date            INTEGER,                              -- YYYYMMDD
+  local_date_ymd        INTEGER,                              -- YYYYMMDD
   local_hour            INTEGER,
 
   -- What observations are looked up by. Everything else is in the record.
@@ -332,14 +337,15 @@ CREATE TABLE history_observation (
   record                TEXT NOT NULL CHECK (json_valid(record)),   -- what it says, in the shape its kind and record_version give: "Observation records" in history.md
   rev                   INTEGER NOT NULL,
   UNIQUE (endpoint_id, external_key),
-  CHECK (kind <> 'listen' OR source_item_id IS NOT NULL),
+  CHECK (kind <> 'capture' OR source_item_id IS NOT NULL),
   CHECK (kind <> 'correction' OR source_item_id IS NULL),
-  CHECK (kind = 'listen' OR continues_external_key IS NULL),
+  CHECK (kind = 'capture' OR continues_external_key IS NULL),
   CHECK ((kind IN ('device_log', 'device_counter')) = (device_read_id IS NOT NULL)),
   CHECK (kind = 'device_log' OR host_zone IS NULL),
   CHECK (kind <> 'device_counter' OR device_object_id IS NOT NULL),
+  CHECK (kind <> 'device_log' OR device_object_id IS NULL OR source_item_id IS NOT NULL),
   CHECK (kind IN ('device_log', 'device_counter') OR device_object_id IS NULL),
-  CHECK (kind NOT IN ('listen', 'import', 'stream_import') OR played_at_ms IS NOT NULL),
+  CHECK (kind NOT IN ('capture', 'scrobble_import', 'stream_import') OR played_at_ms IS NOT NULL),
   CHECK (kind NOT IN ('device_counter', 'correction') OR played_at_ms IS NULL),
   CHECK ((zone_basis = 'captured') = (zone_name IS NOT NULL)),
   CHECK (zone_basis <> 'offset_only' OR utc_offset_minutes IS NOT NULL)
@@ -385,31 +391,14 @@ BEGIN
   SELECT RAISE(ABORT, 'history_observation is immutable: nothing is deleted');
 END;
 
-CREATE TABLE listener_zone_period (
-  id                INTEGER PRIMARY KEY,
-  listener_id       INTEGER NOT NULL REFERENCES listener(id),
-  zone_name         TEXT NOT NULL,   -- IANA name
-  valid_from_ms     INTEGER,         -- NULL is open
-  valid_to_ms       INTEGER,
-  rev               INTEGER NOT NULL
-) STRICT;
-
 CREATE TABLE history_ingest_conflict (
   id                       INTEGER PRIMARY KEY,
   endpoint_id              INTEGER NOT NULL REFERENCES history_endpoint(id),
-  external_key               BLOB NOT NULL,
+  external_key             BLOB NOT NULL,
   existing_observation_id  INTEGER NOT NULL REFERENCES history_observation(id),
   payload_json             TEXT NOT NULL,
-  received_at_utc_ms       INTEGER NOT NULL,
+  received_at_ms           INTEGER NOT NULL,
   rev                      INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE history_cursor (
-  id             INTEGER PRIMARY KEY,
-  endpoint_id    INTEGER NOT NULL UNIQUE REFERENCES history_endpoint(id),
-  cursor_json    TEXT NOT NULL CHECK (json_valid(cursor_json)),
-  updated_at_ms  INTEGER NOT NULL,
-  rev            INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE history_delivery (
@@ -445,21 +434,23 @@ CREATE INDEX history_delivery_due ON history_delivery (endpoint_id, next_attempt
 
 CREATE TABLE play_event (
   id                  INTEGER PRIMARY KEY,
-  public_id           BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- 16 bytes computed from the earliest observation's endpoint and source key; not a UUIDv7. A rebuild returns the same ID, and the ID changes if that observation changes
+  public_uuid         BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- 16 bytes computed from the earliest observation's endpoint and source key; not a UUIDv7. A rebuild returns the same ID, and the ID changes if that observation changes
   listener_id         INTEGER NOT NULL REFERENCES listener(id),
   recording_id        INTEGER REFERENCES recording(id),          -- canonical; NULL while the source item is unbound
-  track_id       INTEGER REFERENCES track(id),   -- from the assignment, when it names one
+  track_id            INTEGER REFERENCES track(id),   -- from the assignment, when it names one
   source_item_id      INTEGER REFERENCES source_item(id),        -- so an unbound play can still be shown
+  heard_album_id      INTEGER REFERENCES heard_album(id),
+  album_spelling      TEXT,
 
   -- Time: nullable, with separate axes.
-  event_at_utc_ms     INTEGER,                                   -- the start when it can be computed; NULL for an undated play
+  event_at_ms         INTEGER,                                   -- the start when it can be computed; NULL for an undated play
   time_anchor         TEXT NOT NULL CHECK (time_anchor IN ('start', 'end', 'none')),   -- what the source reported
   clock_basis         TEXT NOT NULL CHECK (clock_basis IN ('hub_age', 'server_wall', 'device_wall', 'device_offset', 'source_utc', 'none')),   -- which clock the instant rests on
   time_precision_ms   INTEGER,
   zone_name           TEXT,
   zone_basis          TEXT NOT NULL CHECK (zone_basis IN ('captured', 'assumed', 'offset_only', 'none')),
   utc_offset_minutes  INTEGER,
-  local_date          INTEGER,                                   -- YYYYMMDD
+  local_date_ymd      INTEGER,                                   -- YYYYMMDD
   month_day           INTEGER,                                   -- MMDD, for "on this day"
   local_hour          INTEGER,
   local_dow           INTEGER,                                   -- 0 is Sunday
@@ -483,12 +474,24 @@ CREATE TABLE play_event (
   rev                 INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX play_event_recent ON play_event (listener_id, event_at_utc_ms DESC, public_id DESC);
+CREATE INDEX play_event_recent ON play_event (listener_id, event_at_ms DESC, public_uuid DESC);
 
-CREATE INDEX play_event_counted ON play_event (listener_id, recording_id, event_at_utc_ms DESC)
+CREATE INDEX play_event_counted ON play_event (listener_id, recording_id, event_at_ms DESC)
   WHERE counts = 1 AND excluded = 0;
 
-CREATE INDEX play_event_on_this_day ON play_event (listener_id, month_day, local_date);
+CREATE INDEX play_event_on_this_day ON play_event (listener_id, month_day, local_date_ymd);
+
+CREATE INDEX counted_date ON play_event (listener_id, local_date_ymd)
+  WHERE counts = 1 AND excluded = 0 AND local_date_ymd IS NOT NULL;
+
+CREATE INDEX play_event_at ON play_event (event_at_ms)
+  WHERE event_at_ms IS NOT NULL;
+
+CREATE INDEX play_event_heard_album ON play_event (heard_album_id, counts, excluded)
+  WHERE heard_album_id IS NOT NULL;
+
+CREATE INDEX play_event_album_listed ON play_event (listener_id, counts, excluded, heard_album_id, local_date_ymd, event_at_ms)
+  WHERE heard_album_id IS NOT NULL;
 
 CREATE TABLE play_event_observation (
   id              INTEGER PRIMARY KEY,
@@ -507,8 +510,8 @@ CREATE TABLE history_adjustment (
   verb                TEXT NOT NULL CHECK (verb IN ('exclude', 'set_listener', 'split', 'join', 'set_clock_offset', 'set_recording', 'revoke')),
   set_listener_id     INTEGER REFERENCES listener(id),           -- set_listener: who the plays move to
   target_endpoint_id  INTEGER REFERENCES history_endpoint(id),   -- a target by window: this endpoint's observations in the range. NULL when the targets are listed
-  target_from_utc_ms  INTEGER,                                   -- NULL is open
-  target_to_utc_ms    INTEGER,
+  target_from_ms      INTEGER,                                   -- NULL is open
+  target_to_ms        INTEGER,
   clock_offset_ms     INTEGER,                                   -- set_clock_offset: added to times dated by that endpoint's wall clock
   recording_id        INTEGER REFERENCES recording(id),          -- set_recording: stored as named; read through entity_successor. NULL means unbound
   track_id       INTEGER,                                   -- set_recording: an optional track on recording_id
@@ -521,8 +524,8 @@ CREATE TABLE history_adjustment (
   CHECK ((verb = 'set_clock_offset') = (clock_offset_ms IS NOT NULL)),
   CHECK (verb <> 'set_clock_offset' OR target_endpoint_id IS NOT NULL),
   CHECK (verb NOT IN ('split', 'join', 'revoke') OR target_endpoint_id IS NULL),
-  CHECK (target_endpoint_id IS NOT NULL OR (target_from_utc_ms IS NULL AND target_to_utc_ms IS NULL)),
-  CHECK (verb <> 'set_recording' OR target_from_utc_ms IS NULL OR target_to_utc_ms IS NULL OR target_from_utc_ms < target_to_utc_ms),
+  CHECK (target_endpoint_id IS NOT NULL OR (target_from_ms IS NULL AND target_to_ms IS NULL)),
+  CHECK (verb <> 'set_recording' OR target_from_ms IS NULL OR target_to_ms IS NULL OR target_from_ms < target_to_ms),
   CHECK (verb = 'set_recording' OR (recording_id IS NULL AND track_id IS NULL AND source_item_id IS NULL)),
   CHECK (track_id IS NULL OR recording_id IS NOT NULL),
   CHECK (source_item_id IS NULL OR target_endpoint_id IS NOT NULL)
@@ -585,50 +588,46 @@ CREATE INDEX artist_key_artist ON artist_key (artist_id);
 
 CREATE TABLE import_run (
   id                    INTEGER PRIMARY KEY,
-  public_id             BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- the run as the client staged it
+  public_uuid           BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- the run as the client staged it
   endpoint_id           INTEGER NOT NULL REFERENCES history_endpoint(id),
   applied_by_server_id  INTEGER NOT NULL REFERENCES server(id),
-  session_uuid           BLOB CHECK (length(session_uuid) = 16),                -- the session that asked, when one did
+  session_uuid          BLOB CHECK (length(session_uuid) = 16),                -- the session that asked, when one did
   reader                TEXT NOT NULL,                                       -- the reader's name and version, such as 'ritornelctl 0.1.0'
   records_hash          BLOB NOT NULL CHECK (length(records_hash) = 32),     -- SHA-256 of the kept records in their own order: the same archive has the same hash, whatever is stored
   streams               INTEGER NOT NULL CHECK (streams >= 0),               -- the streams the archive held
   new_streams           INTEGER NOT NULL CHECK (new_streams BETWEEN 0 AND streams),   -- of those, the ones it stored
+  state                 TEXT NOT NULL DEFAULT 'applied' CHECK (state IN ('applied', 'undone')),
+  applied_at_ms         INTEGER NOT NULL,
+  undone_at_ms          INTEGER,
   created_at_ms         INTEGER NOT NULL,
-  rev                   INTEGER NOT NULL
+  rev                   INTEGER NOT NULL,
+  CHECK ((state = 'undone') = (undone_at_ms IS NOT NULL))
 ) STRICT;
 
-CREATE TRIGGER import_run_no_update
+CREATE TRIGGER import_run_identity
 BEFORE UPDATE ON import_run
+WHEN OLD.state <> 'applied'
+  OR NEW.state <> 'undone'
+  OR NEW.undone_at_ms IS NULL
+  OR NEW.id IS NOT OLD.id
+  OR NEW.public_uuid IS NOT OLD.public_uuid
+  OR NEW.endpoint_id IS NOT OLD.endpoint_id
+  OR NEW.applied_by_server_id IS NOT OLD.applied_by_server_id
+  OR NEW.session_uuid IS NOT OLD.session_uuid
+  OR NEW.reader IS NOT OLD.reader
+  OR NEW.records_hash IS NOT OLD.records_hash
+  OR NEW.streams IS NOT OLD.streams
+  OR NEW.new_streams IS NOT OLD.new_streams
+  OR NEW.applied_at_ms IS NOT OLD.applied_at_ms
+  OR NEW.created_at_ms IS NOT OLD.created_at_ms
 BEGIN
-  SELECT RAISE(ABORT, 'import_run is immutable: its ledger says whether it is in force');
+  SELECT RAISE(ABORT, 'import_run only transitions once from applied to undone');
 END;
 
 CREATE TRIGGER import_run_no_delete
 BEFORE DELETE ON import_run
 BEGIN
   SELECT RAISE(ABORT, 'import_run is immutable: nothing is deleted');
-END;
-
-CREATE TABLE import_run_event (
-  id       INTEGER PRIMARY KEY,
-  run_id   INTEGER NOT NULL REFERENCES import_run(id),
-  state    TEXT NOT NULL CHECK (state IN ('applied', 'undone')),   -- the newest row of a run says whether it is in force
-  at_ms    INTEGER NOT NULL,
-  rev      INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX import_run_event_run ON import_run_event (run_id, id);
-
-CREATE TRIGGER import_run_event_no_update
-BEFORE UPDATE ON import_run_event
-BEGIN
-  SELECT RAISE(ABORT, 'import_run_event is append-only');
-END;
-
-CREATE TRIGGER import_run_event_no_delete
-BEFORE DELETE ON import_run_event
-BEGIN
-  SELECT RAISE(ABORT, 'import_run_event is append-only: nothing is deleted');
 END;
 
 CREATE TABLE import_run_stream (
@@ -699,8 +698,8 @@ CREATE TABLE play_event_artist (
   play_event_id    INTEGER NOT NULL REFERENCES play_event(id),
   listener_id      INTEGER NOT NULL REFERENCES listener(id),     -- the play's
   counted          INTEGER NOT NULL CHECK (counted IN (0, 1)),   -- counts and not excluded
-  local_date       INTEGER,                                      -- YYYYMMDD
-  event_at_utc_ms  INTEGER,                                      -- the play's, so that one stamped after now is never a list's first or last
+  local_date_ymd   INTEGER,                                      -- YYYYMMDD
+  event_at_ms      INTEGER,                                      -- the play's, so that one stamped after now is never a list's first or last
   spelling         TEXT,                                         -- the name as the play gave it, for a name
   rev              INTEGER NOT NULL,
   UNIQUE (play_event_id, heard_artist_id)
@@ -708,23 +707,7 @@ CREATE TABLE play_event_artist (
 
 CREATE INDEX play_event_artist_heard ON play_event_artist (heard_artist_id, counted);
 
-CREATE INDEX play_event_artist_listed ON play_event_artist (listener_id, counted, heard_artist_id, local_date, event_at_utc_ms);
-
-CREATE TABLE play_event_album (
-  id              INTEGER PRIMARY KEY,
-  heard_album_id  INTEGER NOT NULL REFERENCES heard_album(id),
-  play_event_id   INTEGER NOT NULL UNIQUE REFERENCES play_event(id),
-  listener_id     INTEGER NOT NULL REFERENCES listener(id),
-  counted         INTEGER NOT NULL CHECK (counted IN (0, 1)),
-  local_date      INTEGER,
-  event_at_utc_ms INTEGER,
-  spelling        TEXT,
-  rev             INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX play_event_album_heard ON play_event_album (heard_album_id, counted);
-
-CREATE INDEX play_event_album_listed ON play_event_album (listener_id, counted, heard_album_id, local_date, event_at_utc_ms);
+CREATE INDEX play_event_artist_listed ON play_event_artist (listener_id, counted, heard_artist_id, local_date_ymd, event_at_ms);
 
 CREATE TABLE sidecar (
   id                 INTEGER PRIMARY KEY, -- the evidence revision ID
@@ -850,7 +833,7 @@ END;
 
 CREATE TABLE device (
   id                 INTEGER PRIMARY KEY,
-  public_id          BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- the contract's deviceId
+  public_uuid        BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- the contract's deviceId
   kind               TEXT NOT NULL CHECK (length(kind) > 0),
   family             TEXT NOT NULL CHECK (length(family) > 0),              -- 'folder', 'rockbox'
   removable          INTEGER NOT NULL CHECK (removable IN (0, 1)),          -- a player or a folder on a removable volume, not an always-present folder
@@ -949,7 +932,7 @@ CREATE UNIQUE INDEX device_epoch_open ON device_epoch (device_id) WHERE ended_at
 
 CREATE TABLE sync_rule (
   id          INTEGER PRIMARY KEY,
-  public_id   BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),     -- the contract's ruleId
+  public_uuid BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),     -- the contract's ruleId
   device_id   INTEGER NOT NULL REFERENCES device(id),
   role        TEXT NOT NULL CHECK (role IN ('in_order', 'always', 'exclude')),
   position    INTEGER NOT NULL CHECK (position >= 0),
@@ -1001,7 +984,7 @@ END;
 
 CREATE TABLE sync_run (
   id                INTEGER PRIMARY KEY,
-  public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),    -- the contract's runId
+  public_uuid       BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),    -- the contract's runId
   device_id         INTEGER NOT NULL REFERENCES device(id),
   command_uuid        BLOB NOT NULL UNIQUE CHECK (length(command_uuid) = 16),   -- made from the job's, so that a retry of either finds the other
   job_uuid           BLOB NOT NULL CHECK (length(job_uuid) = 16),
@@ -1043,7 +1026,7 @@ CREATE INDEX sync_run_device ON sync_run (device_id, opened_at_ms);
 
 CREATE TABLE sync_action (
   id                    INTEGER PRIMARY KEY,
-  public_id             BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- the contract's actionId
+  public_uuid           BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- the contract's actionId
   run_id                INTEGER NOT NULL,
   device_id             INTEGER NOT NULL,
   ordinal               INTEGER NOT NULL CHECK (ordinal >= 0),
@@ -1306,6 +1289,20 @@ BEGIN
   SELECT RAISE(ABORT, 'a counter play is of its device_object''s file, at its target''s endpoint');
 END;
 
+CREATE TRIGGER history_observation_device_log_of_its_object
+BEFORE INSERT ON history_observation
+WHEN NEW.kind = 'device_log' AND NEW.device_object_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM device_object so
+  JOIN device st ON st.id = so.device_id
+  WHERE so.id = NEW.device_object_id
+    AND NEW.source_item_id IS NOT NULL
+    AND so.source_item_id = NEW.source_item_id
+    AND st.endpoint_id = NEW.endpoint_id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'a device_log play with a device_object must match its source_item and target endpoint');
+END;
+
 CREATE TRIGGER device_counter_snapshot_no_update
 BEFORE UPDATE ON device_counter_snapshot
 BEGIN
@@ -1459,16 +1456,22 @@ END;
 
 CREATE TABLE "artist" (
   id                 INTEGER PRIMARY KEY REFERENCES entity(id),
-  public_id          BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  public_uuid        BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   display_name       TEXT,
   display_sort_name  TEXT,
   match_name         TEXT,
+  filed_name         TEXT,
+  listed             INTEGER NOT NULL DEFAULT 0 CHECK (listed IN (0, 1)),
   rev                INTEGER NOT NULL
 ) STRICT;
 
+CREATE INDEX artist_name ON artist (listed, filed_name, id);
+
+CREATE INDEX artist_credit_name_artist ON artist_credit_name (artist_id);
+
 CREATE TABLE "recording" (
   id                        INTEGER PRIMARY KEY REFERENCES entity(id),
-  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  public_uuid               BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   display_title             TEXT,
   display_artist_credit_id  INTEGER REFERENCES artist_credit(id),
   rev                       INTEGER NOT NULL
@@ -1476,7 +1479,7 @@ CREATE TABLE "recording" (
 
 CREATE TABLE "release_group" (
   id                            INTEGER PRIMARY KEY REFERENCES entity(id),
-  public_id                     BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  public_uuid                   BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   presentation                  TEXT CHECK (presentation IN ('collapsed', 'expanded')),
   display_release_id            INTEGER REFERENCES release(id),
   display_primary_type          TEXT CHECK (display_primary_type IN ('album', 'single', 'ep', 'broadcast', 'other')),
@@ -1488,13 +1491,21 @@ CREATE TABLE "release_group" (
 
 CREATE TABLE "release" (
   id                        INTEGER PRIMARY KEY REFERENCES entity(id),
-  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  public_uuid               BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   release_group_id          INTEGER NOT NULL REFERENCES release_group(id),
   display_title             TEXT,
   display_artist_credit_id  INTEGER REFERENCES artist_credit(id),
   display_date              TEXT,
   display_year              INTEGER,
-  display_image_id        INTEGER REFERENCES image(id),
+  display_image_id          INTEGER REFERENCES image(id),
+  tile_key                  INTEGER,
+  listed                    INTEGER NOT NULL DEFAULT 0 CHECK (listed IN (0, 1)),
+  filed_artist              TEXT,
+  filed_title               TEXT,
+  plain_title               TEXT,
+  sort_year                 INTEGER,
+  added_at_ms               INTEGER,
+  plays                     INTEGER NOT NULL DEFAULT 0,
   rev                       INTEGER NOT NULL
 ) STRICT;
 
@@ -1502,9 +1513,33 @@ CREATE INDEX release_release_group ON release (release_group_id);
 
 CREATE INDEX release_display_artist_credit ON release (display_artist_credit_id);
 
+CREATE INDEX release_tile ON release (tile_key) WHERE tile_key IS NOT NULL;
+
+CREATE INDEX album_artist ON release (listed, filed_artist, (sort_year IS NULL), sort_year, plain_title, tile_key);
+
+CREATE INDEX album_title ON release (listed, filed_title, filed_artist, tile_key);
+
+CREATE INDEX album_year ON release (listed, (sort_year IS NULL), sort_year DESC, filed_artist, plain_title, tile_key);
+
+CREATE INDEX album_added ON release (listed, (added_at_ms IS NULL), added_at_ms DESC, filed_artist, (sort_year IS NULL), sort_year, plain_title, tile_key);
+
+CREATE INDEX album_plays ON release (listed, plays DESC, filed_artist, (sort_year IS NULL), sort_year, plain_title, tile_key);
+
+CREATE TABLE artist_tile_shelf (
+  artist_id    INTEGER NOT NULL REFERENCES artist(id),
+  shelf        INTEGER NOT NULL CHECK (shelf BETWEEN 0 AND 4),
+  year         INTEGER,
+  filed_title  TEXT NOT NULL,
+  tile_key     INTEGER NOT NULL,
+  rev          INTEGER NOT NULL,
+  PRIMARY KEY (artist_id, tile_key)
+) STRICT;
+
+CREATE INDEX discography ON artist_tile_shelf (artist_id, shelf, (year IS NULL), year DESC, filed_title, tile_key);
+
 CREATE TABLE "track" (
   id                        INTEGER PRIMARY KEY REFERENCES entity(id),
-  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  public_uuid               BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   recording_id              INTEGER NOT NULL REFERENCES recording(id),
   release_id                INTEGER REFERENCES release(id),
   display_title             TEXT,
@@ -1513,13 +1548,56 @@ CREATE TABLE "track" (
   display_track_number      INTEGER,
   display_duration_ms       INTEGER,
   display_added_at_ms       INTEGER,
+  listed                    INTEGER NOT NULL DEFAULT 0 CHECK (listed IN (0, 1)),
+  filed_title               TEXT,
+  filed_album_artist        TEXT,
+  album_year                INTEGER,
+  album_title               TEXT,
+  plays                     INTEGER,
   rev                       INTEGER NOT NULL,
   UNIQUE (id, recording_id)
 ) STRICT;
 
 CREATE INDEX track_release ON track (release_id);
 
+CREATE INDEX track_recording ON track (recording_id);
+
 CREATE INDEX track_display_artist_credit ON track (display_artist_credit_id);
+
+CREATE INDEX track_title ON track (listed, filed_title, id);
+
+CREATE INDEX track_album ON track (listed, (release_id IS NULL), filed_album_artist, (album_year IS NULL), album_year, album_title, release_id, (display_disc_number IS NULL), display_disc_number, (display_track_number IS NULL), display_track_number, (CASE WHEN release_id IS NULL THEN filed_title END), id);
+
+CREATE INDEX track_plays ON track (listed, (plays IS NULL), plays DESC, filed_title, id);
+
+CREATE TABLE listener_recording_state (
+  listener_id          INTEGER NOT NULL REFERENCES listener(id),
+  recording_id         INTEGER NOT NULL REFERENCES recording(id),
+  plays                INTEGER NOT NULL DEFAULT 0 CHECK (plays >= 0),
+  last_played_at_ms    INTEGER,
+  last_played_date_ymd INTEGER,
+  rating               INTEGER CHECK (rating IS NULL OR (rating BETWEEN 0 AND 100)),
+  loved_sources        INTEGER NOT NULL DEFAULT 0 CHECK (loved_sources >= 0),
+  loved                INTEGER GENERATED ALWAYS AS (loved_sources > 0) STORED,
+  updated_at_revision  INTEGER NOT NULL,
+  rev                  INTEGER NOT NULL,
+  PRIMARY KEY (listener_id, recording_id)
+) STRICT;
+
+CREATE INDEX listener_recording_state_rev ON listener_recording_state (updated_at_revision, listener_id, recording_id);
+
+CREATE TABLE album_play_totals (
+  listener_id          INTEGER NOT NULL REFERENCES listener(id),
+  tile_key             INTEGER NOT NULL,
+  plays                INTEGER NOT NULL DEFAULT 0 CHECK (plays >= 0),
+  last_played_at_ms    INTEGER,
+  last_played_date_ymd INTEGER,
+  updated_at_revision  INTEGER NOT NULL,
+  rev                  INTEGER NOT NULL,
+  PRIMARY KEY (listener_id, tile_key)
+) STRICT;
+
+CREATE INDEX album_play_totals_rev ON album_play_totals (updated_at_revision, listener_id, tile_key);
 
 CREATE TRIGGER listener_rating_no_update
 BEFORE UPDATE ON listener_rating
