@@ -544,10 +544,16 @@ impl Catalog {
             if changed == 0 {
                 return Err(Error::Unchanged);
             }
-            write.touch(ritornel_store::InvalidationSet::METADATA);
+            write.mark_non_catalog();
+            write.changes_nothing_shown();
             Ok(String::new())
         }) {
-            Ok(_) | Err(Error::Unchanged) => Ok(()),
+            Ok(_) | Err(Error::Unchanged | Error::NotTheHub { .. }) => Ok(()),
+            Err(Error::Sqlite(e))
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) =>
+            {
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }

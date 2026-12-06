@@ -145,14 +145,6 @@ fn combine(a: ScanSummary, b: ScanSummary, op: fn(u64, u64) -> u64) -> ScanSumma
     }
 }
 
-/// Receipt format used by scans imported from earlier releases.
-#[derive(Debug, Deserialize)]
-struct StepResult {
-    checkpoint: Checkpoint,
-    #[serde(default)]
-    last: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Walk,
@@ -492,15 +484,13 @@ impl ScanRun {
             .unwrap_or_default();
         // A step that committed and whose checkpoint was never saved is
         // found by its command ID, and is not done again. What it counted
-        // is in what it stored. A step an older build wrote stored only how
-        // many rows it wrote, and its counts are not known.
+        // is in what it stored.
         let (mut step, mut summary, mut dirty, mut matching) = (
             job.step,
             checkpoint.summary,
             checkpoint.dirty,
             checkpoint.matching,
         );
-        let mut verdicts = checkpoint.verdicts;
         while let Some(result) = library.command_result(step_command(job.public_id, step + 1))? {
             step += 1;
             dirty = true;
@@ -508,10 +498,6 @@ impl ScanRun {
             if let Ok(delta) = serde_json::from_str::<StepDelta>(&result) {
                 summary = combine(summary, delta.counts, u64::saturating_add);
                 dirty = delta.dirty;
-            } else if let Ok(stored) = serde_json::from_str::<StepResult>(&result) {
-                summary = stored.checkpoint.summary;
-                dirty = stored.checkpoint.dirty;
-                verdicts = stored.checkpoint.verdicts;
             } else if let Ok(resolved) = serde_json::from_str::<Resolved>(&result) {
                 summary.assignments += resolved.assignments;
                 summary.recordings += resolved.recordings;
@@ -520,8 +506,7 @@ impl ScanRun {
         }
         // Everything that needs the root is done before the resolver's step.
         // Once the resolver's step has committed, nothing is walked again: a
-        // root that is offline now does not fail a scan that was done. A
-        // legacy pre-v0.2 final step receipt (`last = true`) is already done.
+        // root that is offline now does not fail a scan that was done.
         let last = match step {
             0 => None,
             _ => library.command_result(step_command(job.public_id, step))?,
@@ -529,11 +514,7 @@ impl ScanRun {
         let resolved = last
             .as_deref()
             .is_some_and(|result| serde_json::from_str::<Resolved>(result).is_ok());
-        let finished = last
-            .as_deref()
-            .and_then(|result| serde_json::from_str::<StepResult>(result).ok())
-            .is_some_and(|stored| stored.last);
-        if resolved || finished {
+        if resolved {
             dirty = false;
         }
         Ok(Self {
@@ -544,11 +525,8 @@ impl ScanRun {
             // A scan whose resolve committed (or whose changes were already
             // projected before `Phase::Resolve`) may have stopped before it
             // judged the tracks; resume directly in `Phase::Match` without
-            // walking the root again. A legacy pre-v0.2 final step receipt is
-            // already done.
-            phase: if finished {
-                Phase::Done
-            } else if resolved || matching {
+            // walking the root again.
+            phase: if resolved || matching {
                 Phase::Match
             } else {
                 Phase::Walk
@@ -571,7 +549,7 @@ impl ScanRun {
             moves: VecDeque::new(),
             judged: VecDeque::new(),
             recording: 0,
-            verdicts,
+            verdicts: checkpoint.verdicts,
             known_sidecars: HashMap::new(),
             sidecar_queue: Vec::new(),
             sidecar_ops: Vec::new(),

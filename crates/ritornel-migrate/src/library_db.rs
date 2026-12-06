@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use ritornel_contract::Id;
 use ritornel_store::SystemClock;
 use ritornel_store::migrate::{self, Migrated, Migration};
 use rusqlite::backup::NO_PROGRESS;
@@ -115,9 +116,7 @@ pub fn import(source: &Path, destination: &Path) -> Result<Copied, Error> {
     // Removed only after the database it is attached to is closed.
     let scratch = scratch(folder(destination))?;
     write_new(destination, |connection| {
-        fill(&v01, &scratch, connection, |tx| {
-            copy_colors(tx, folder(source))
-        })
+        fill(&v01, &scratch, connection, |_| Ok(()))
     })
 }
 
@@ -161,7 +160,6 @@ pub fn import_hub(source: &Path, destination: &Path) -> Result<(Copied, Ledger),
     let scratch = scratch(into)?;
     let (library_file, copied) = staged(into, |connection| {
         fill(&library, &scratch, connection, |transaction| {
-            copy_colors(transaction, source)?;
             take(transaction, &server.skip_choices()?, &server.ejections()?)
         })
     })?;
@@ -329,31 +327,6 @@ fn take(
                 "a device ejection in server.db is for a device the library does not have, or \
                  differs from the one the library holds",
             ));
-        }
-    }
-    Ok(())
-}
-
-/// v0.1 kept measured hue and saturation beside its rendered covers. A
-/// database-only import has no cache and leaves these optional colors unknown.
-fn copy_colors(tx: &Transaction<'_>, source: &Path) -> Result<(), Error> {
-    let covers = source.join("cache/covers");
-    if !covers.is_dir() {
-        return Ok(());
-    }
-    let mut images = tx.prepare("SELECT public_id FROM main.image")?;
-    let mut update =
-        tx.prepare("UPDATE main.image SET dominant_color = (?2 << 8) | ?3 WHERE public_id = ?1")?;
-    for id in images.query_map([], |row| row.get::<_, [u8; 16]>(0))? {
-        let id = ritornel_contract::Id::from_bytes(id?);
-        let Ok(text) = std::fs::read_to_string(covers.join(format!("{id}.color"))) else {
-            continue;
-        };
-        let mut parts = text.split_whitespace();
-        if let (Some(h), Some(s), None) = (parts.next(), parts.next(), parts.next())
-            && let (Ok(h @ 0..=359), Ok(s @ 0..=100)) = (h.parse::<u16>(), s.parse::<u8>())
-        {
-            update.execute((id.as_bytes(), h, s))?;
         }
     }
     Ok(())
@@ -578,7 +551,11 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
     let inconsistent: bool = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM v01.library_command c JOIN v01.library_revision r
            ON r.rev = c.rev WHERE (r.command_id IS NOT NULL AND c.command_id <> r.command_id)
-             OR c.method <> r.method OR c.created_at_ms <> r.committed_at_ms)",
+             OR c.method <> r.method OR c.created_at_ms <> r.committed_at_ms)
+         OR EXISTS (SELECT 1 FROM v01.library_command GROUP BY rev HAVING count(*) > 1)
+         OR EXISTS (SELECT 1 FROM v01.library_revision r LEFT JOIN v01.library_command c USING (rev)
+            WHERE coalesce(r.command_id, c.command_id) IS NOT NULL
+            GROUP BY coalesce(r.command_id, c.command_id) HAVING count(*) > 1)",
         [],
         |row| row.get(0),
     )?;
@@ -633,7 +610,7 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
                     count(*) OVER (PARTITION BY a.id) AS action_matches
              FROM main.sync_action a JOIN main.sync_run r ON r.id = a.run_id
              JOIN main.device_object old ON old.id = a.object_id
-             JOIN main.device_object o ON o.epoch_id = r.epoch_id AND o.id <> old.id
+             JOIN main.device_object o ON o.epoch_id = r.epoch_id
                AND o.device_id = a.device_id AND o.object_key = a.object_key
                AND o.track_id = a.track_id AND o.source_revision_id = a.source_revision_id
                AND o.written_at_ms = max(a.issued_at_ms, old.written_at_ms)
@@ -643,19 +620,46 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
          FROM candidates c WHERE device_object.id = c.id
            AND c.new_matches = 1 AND c.action_matches = 1",
     )?;
-    // Only the key minted for this exact action can denote an unassigned upload.
-    transaction.execute_batch(
-        "UPDATE main.sync_action SET object_key = NULL
-         WHERE kind IN ('add', 'replace') AND state <> 'done'
-           AND object_key = 'pending:' || lower(substr(hex(public_id), 1, 8) || '-' ||
-               substr(hex(public_id), 9, 4) || '-' || substr(hex(public_id), 13, 4) || '-' ||
-               substr(hex(public_id), 17, 4) || '-' || substr(hex(public_id), 21))",
-    )?;
+    clear_pending_keys(transaction)?;
     library_history::take(transaction)?;
     for (_, sql) in &triggers {
         transaction.execute_batch(sql)?;
     }
     Ok(copied)
+}
+
+/// Only MTP uploads awaiting a device-assigned key used a placeholder.
+/// Its suffix is the plan action ID. The journal ID also includes the run.
+fn clear_pending_keys(tx: &Transaction<'_>) -> Result<(), Error> {
+    let mut pending = tx.prepare(
+        "SELECT a.id, a.public_id, r.public_id, a.object_key,
+                a.kind IN ('add', 'replace') AND a.state <> 'done'
+         FROM v01.sync_action a JOIN v01.sync_run r ON r.id = a.run_id
+         WHERE a.object_key LIKE 'pending:%' AND EXISTS (
+           SELECT 1 FROM v01.sync_target_identity i
+           WHERE i.target_id = a.target_id AND i.transport = 'mtp')",
+    )?;
+    let mut clear = tx.prepare("UPDATE main.sync_action SET object_key = NULL WHERE id = ?1")?;
+    let mut rows = pending.query([])?;
+    while let Some(row) = rows.next()? {
+        let invalid = || refused("unrecognized pending object key on an MTP device");
+        let key: String = row.get(3)?;
+        let action: Id = key
+            .strip_prefix("pending:")
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"ritornel-sync-run-action");
+        hash.update(&row.get::<_, [u8; 16]>(2)?);
+        hash.update(action.as_bytes());
+        let journal: [u8; 16] = row.get(1)?;
+        if !row.get::<_, bool>(4)? || hash.finalize().as_bytes().first_chunk() != Some(&journal) {
+            return Err(invalid());
+        }
+        clear.execute([row.get::<_, i64>(0)?])?;
+    }
+    Ok(())
 }
 
 fn copy_unchanged(

@@ -287,7 +287,7 @@ mod enabled {
             if session.sign_in_again {
                 return Err("Last.fm refused the session: sign in again".to_owned());
             }
-            match Self::library(stores, zones_set) {
+            match Self::library(stores, |library| zones_set(library)) {
                 Ok(true) => Ok(session),
                 Ok(false) => {
                     Err("no zones: add one with `ritornelctl history zone add`".to_owned())
@@ -579,7 +579,7 @@ mod enabled {
             // An imported play is dated in the zone the listener was in
             // that day, so the zones come first ("Last.fm" in
             // docs/internals/history.md).
-            if !Self::library(stores, zones_set)? {
+            if !Self::library(stores, |library| zones_set(library))? {
                 return Err(RpcError::new(
                     ErrorCode::Invalid,
                     "say where you were first, so that each imported play falls on the right \

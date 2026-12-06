@@ -2580,6 +2580,7 @@ dependencies = [
 name = "ritornel-migrate"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ritornel-contract",
  "ritornel-domain",
  "ritornel-store",

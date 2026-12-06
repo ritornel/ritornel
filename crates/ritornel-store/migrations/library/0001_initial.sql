@@ -56,7 +56,8 @@ BEFORE UPDATE ON library_revision
 WHEN NEW.rev IS NOT OLD.rev OR NEW.command_uuid IS NOT OLD.command_uuid
   OR NEW.request_fingerprint IS NOT OLD.request_fingerprint OR NEW.method IS NOT OLD.method
   OR NEW.actor_session_uuid IS NOT OLD.actor_session_uuid OR NEW.actor_kind IS NOT OLD.actor_kind
-  OR NEW.committed_at_ms IS NOT OLD.committed_at_ms
+  OR NEW.committed_at_ms IS NOT OLD.committed_at_ms OR NEW.catalog_revision IS NOT OLD.catalog_revision
+  OR (NEW.result_json IS NOT OLD.result_json AND NEW.result_json IS NOT NULL)
 BEGIN
   SELECT RAISE(ABORT, 'library revision identity is permanent');
 END;
@@ -494,7 +495,7 @@ CREATE TABLE history_adjustment (
   target_to_utc_ms    INTEGER,
   clock_offset_ms     INTEGER,                                   -- set_clock_offset: added to times dated by that endpoint's wall clock
   recording_id        INTEGER REFERENCES recording(id),          -- set_recording: stored as named; read through entity_successor. NULL means unbound
-  track_id       INTEGER,                                   -- set_recording: an optional appearance on recording_id
+  track_id       INTEGER,                                   -- set_recording: an optional track on recording_id
   source_item_id      INTEGER REFERENCES source_item(id),        -- set_recording by window: only observations of this source item
   note                TEXT,
   actor_session_uuid   BLOB CHECK (length(actor_session_uuid) = 16),   -- the client session that made the correction
@@ -910,7 +911,7 @@ CREATE TABLE device_identity (
   CHECK (transport <> 'folder' OR volume_serial IS NOT NULL OR host_server_id IS NOT NULL)
 ) STRICT;
 
-CREATE INDEX device_identity_target ON device_identity (device_id);
+CREATE INDEX device_identity_device ON device_identity (device_id);
 
 CREATE INDEX device_identity_volume ON device_identity (volume_serial) WHERE volume_serial IS NOT NULL;
 
@@ -1022,7 +1023,7 @@ CREATE TABLE sync_run (
 
 CREATE UNIQUE INDEX sync_run_open ON sync_run (device_id) WHERE ended_at_ms IS NULL;
 
-CREATE INDEX sync_run_target ON sync_run (device_id, opened_at_ms);
+CREATE INDEX sync_run_device ON sync_run (device_id, opened_at_ms);
 
 CREATE TABLE sync_action (
   id                    INTEGER PRIMARY KEY,
@@ -1037,7 +1038,7 @@ CREATE TABLE sync_action (
   source_item_id        INTEGER,                                               -- the master its file is made from, and the revision of it
   source_revision_id    INTEGER,
   object_id             INTEGER,                                               -- the lifetime it ends
-  object_key            TEXT,
+  object_key            TEXT CHECK (object_key IS NULL OR length(object_key) > 0),
   projection_key        BLOB CHECK (length(projection_key) = 32),
   expect_old_bytes      INTEGER CHECK (expect_old_bytes >= 0),                 -- what it may destroy
   expect_old_sampled    BLOB CHECK (length(expect_old_sampled) = 32),
@@ -1114,7 +1115,7 @@ BEFORE INSERT ON device
 WHEN NEW.endpoint_id IS NOT NULL
   AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
 BEGIN
-  SELECT RAISE(ABORT, 'a sync target has the endpoint of a device log');
+  SELECT RAISE(ABORT, 'a device has the endpoint of a device log');
 END;
 
 CREATE TRIGGER device_endpoint_stays_its_kind
@@ -1122,7 +1123,7 @@ BEFORE UPDATE OF endpoint_id ON device
 WHEN NEW.endpoint_id IS NOT NULL
   AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
 BEGIN
-  SELECT RAISE(ABORT, 'a sync target has the endpoint of a device log');
+  SELECT RAISE(ABORT, 'a device has the endpoint of a device log');
 END;
 
 CREATE TRIGGER history_endpoint_device_log_stays
@@ -1340,7 +1341,7 @@ CREATE TABLE device_skip_choice (
   UNIQUE (device_id, action_uuid)
 ) STRICT;
 
-CREATE INDEX device_skip_choice_target ON device_skip_choice (device_id, updated_at_ms, action_uuid);
+CREATE INDEX device_skip_choice_device ON device_skip_choice (device_id, updated_at_ms, action_uuid);
 
 CREATE TABLE entity (
   id           INTEGER PRIMARY KEY,

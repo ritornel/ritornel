@@ -1726,6 +1726,8 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
     let non_cat_written = rig
         .library
         .write(non_cat_req, |w| {
+            // Migration 0016 stamped even a non-catalog command with its own revision.
+            w.advance_catalog_revision();
             w.mark_non_catalog();
             w.changes_nothing_shown();
             Ok("{\"ok\":true}".to_owned())
@@ -1754,8 +1756,6 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
     let before_history = history_rev();
     rig.library
         .write(req("test.sim0016"), |w| {
-            w.connection()
-                .execute("UPDATE library_revision SET catalog_revision = rev", [])?;
             w.connection().execute(
                 "UPDATE library_meta SET catalog_revision = rev, projected_catalog_revision = 0
                  WHERE id = 1",

@@ -435,7 +435,7 @@ impl Core {
             if super::lock(&core.sessions).closed {
                 return Err(stopping());
             }
-            core.with_stores(|stores| Self::library(stores, work))
+            core.with_stores(|stores| Self::library(stores, |library| work(library)))
                 .ok_or_else(stopping)?
         })
         .await

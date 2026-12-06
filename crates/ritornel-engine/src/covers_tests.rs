@@ -468,6 +468,17 @@ fn a_colour_is_kept_with_the_covers_whether_a_cover_was_made_first_or_not() {
 }
 
 #[test]
+fn released_library_still_serves_cover_colour() {
+    let library = library(5);
+    let covers = covers(&library);
+    let art = arts(&library)[0];
+    write(&library, "UPDATE library_meta SET hub_server_id = NULL");
+    let color = covers.color(&library.store, &library.servers, art).unwrap();
+    assert!(color.is_some());
+    assert_eq!(library.store.image_color(art).unwrap(), None);
+}
+
+#[test]
 fn a_quick_colour_comes_from_the_cache_or_a_cover_made_and_never_from_the_source() {
     let library = library(10);
     let covers = covers(&library);

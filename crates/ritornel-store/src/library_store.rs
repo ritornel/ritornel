@@ -2132,6 +2132,14 @@ mod tests {
         store
             .write(request("test.write", Some(first)), set("first"))
             .unwrap();
+        store
+            .writer
+            .call(|db| {
+                let sql = "UPDATE library_revision SET result_json = 'other' WHERE rev = 2";
+                assert!(db.execute(sql, []).is_err(), "{sql}");
+                Ok(())
+            })
+            .unwrap();
         store.prune_command_result(first.id).unwrap();
         assert_eq!(store.command_result(first.id).unwrap(), None);
         let before = bookkeeping(&store);
@@ -2151,6 +2159,8 @@ mod tests {
                 for sql in [
                     "UPDATE library_revision SET rowid = 99 WHERE rev = 2",
                     "UPDATE library_revision SET request_fingerprint = NULL WHERE rev = 2",
+                    "UPDATE library_revision SET catalog_revision = 99 WHERE rev = 2",
+                    "UPDATE library_revision SET result_json = 'restored' WHERE rev = 2",
                     "DELETE FROM library_revision WHERE rev = 2",
                     "INSERT OR REPLACE INTO library_revision (rev, method, committed_at_ms)
                  VALUES (2, 'other', 1)",

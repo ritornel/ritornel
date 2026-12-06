@@ -2,7 +2,7 @@
 //! "Commands, playback, and jobs" in docs/internals/contract.md.
 
 use std::path::Path;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{
     ArtistsImportPictures, JobsCancel, Method, ScanStart, SourcesAdd,
@@ -148,7 +148,7 @@ fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
     }
 }
 
-pub(super) fn no_library() -> RpcError {
+fn no_library() -> RpcError {
     RpcError::new(
         ErrorCode::Unavailable,
         "this server holds no library: create one with library.create",
@@ -292,7 +292,7 @@ impl Core {
     /// Runs `work` on the library, or says this server holds none.
     pub(super) fn library<T>(
         stores: &Stores,
-        work: impl FnOnce(&LibraryStore) -> Result<T, RpcError>,
+        work: impl FnOnce(&Arc<LibraryStore>) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         let library = stores
             .library

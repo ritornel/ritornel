@@ -85,7 +85,7 @@ SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers enforce append-only history 
 
 Every SQLite connection enables `PRAGMA recursive_triggers = ON`, so `INSERT OR REPLACE` and `UPDATE OR REPLACE` fire `BEFORE DELETE` triggers on any row replaced in place at runtime. As a second line of defense, `sidecar`, `lookup_response`, and `curation_decision` also carry a `_no_replace` trigger, and the test `no_statement_replaces_a_row_of_a_table_that_keeps_its_rows` (`history_store/tests.rs`) fails on any `REPLACE INTO` or `UPDATE OR REPLACE` targeting a table with a `_no_delete` trigger and no `_no_replace` trigger.
 
-The optional `image.dominant_color` packs hue in degrees above the low byte and saturation (0–100) in that byte. A database-only import leaves unmeasured colors NULL. An import with a cover cache backfills its measured colors.
+The optional `image.dominant_color` packs hue in degrees above the low byte and saturation (0–100) in that byte. An import leaves this column NULL. On the first read the hub stores the color from its cover cache or measures it from the image.
 
 ## Attribution
 

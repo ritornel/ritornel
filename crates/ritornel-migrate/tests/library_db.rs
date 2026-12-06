@@ -86,6 +86,11 @@ fn v01_library(path: &Path, schema: usize) {
 fn canonical(text: &str) -> String {
     let mut text = text.to_owned();
     for (old, new) in [
+        (
+            "a sync target has the endpoint",
+            "a device has the endpoint",
+        ),
+        ("device_skip_choice_target", "device_skip_choice_device"),
         ("sync_target_identity", "device_identity"),
         ("sync_target_epoch", "device_epoch"),
         ("sync_target", "device"),
@@ -648,10 +653,6 @@ fn matches_in_place(schema: usize) {
                    \"error\":{\"kind\":\"io\", \"message\":\"read error\"}}', 5, 2);",
     )
     .unwrap();
-    let covers = dir.path().join("cache/covers");
-    std::fs::create_dir_all(&covers).unwrap();
-    let art = Id::from_bytes([0; 16]);
-    std::fs::write(covers.join(format!("{art}.color")), "240 75").unwrap();
     drop(db);
     std::fs::copy(&source, &answer).unwrap();
     let mut answer = Connection::open(&answer).unwrap();
@@ -702,8 +703,8 @@ fn matches_in_place(schema: usize) {
         "SELECT derived_schema_version = 1 AND normalizer_version = 1 FROM library_meta"
     ));
     assert_eq!(
-        one::<i64>(&imported, "SELECT dominant_color FROM image WHERE id = 19"),
-        (240 << 8) | 75
+        one::<Option<i64>>(&imported, "SELECT dominant_color FROM image WHERE id = 19"),
+        None
     );
     history_is_lossless(&answer, &imported);
     assert_eq!(one::<String>(&imported,
@@ -754,7 +755,7 @@ fn matches_in_place(schema: usize) {
 }
 
 #[test]
-fn device_import_preserves_lineage_and_unassigned_keys() {
+fn device_import_reconstructs_replacement_lineage() {
     let dir = folder();
     let source = dir.path().join("v01.db");
     v01_library(&source, 16);
@@ -769,15 +770,7 @@ fn device_import_preserves_lineage_and_unassigned_keys() {
          FROM sync_object WHERE id = 1;
          UPDATE sync_action SET kind = 'replace', object_id = 1, object_key = 'assigned',
                 issued_at_ms = 1794780010000, expect_old_bytes = 1000,
-                expect_old_sampled = zeroblob(32) WHERE id = 1;
-         INSERT INTO sync_action
-           (public_id, run_id, target_id, ordinal, kind, reason, appearance_id, source_item_id,
-            source_revision_id, object_key, projection_key, bytes, expect_new_bytes,
-            expect_new_sampled, expect_new_hash, state, detail_json, issued_at_ms, rev)
-         SELECT zeroblob(16), run_id, target_id, 1, 'add', reason, appearance_id, source_item_id,
-                source_revision_id, 'pending:00000000-0000-0000-0000-000000000000', projection_key,
-                bytes, expect_new_bytes, expect_new_sampled, expect_new_hash, 'issued',
-                detail_json, issued_at_ms + 1, rev FROM sync_action WHERE id = 1;",
+                expect_old_sampled = zeroblob(32) WHERE id = 1;",
     )
     .unwrap();
     drop(old);
@@ -791,10 +784,82 @@ fn device_import_preserves_lineage_and_unassigned_keys() {
         ),
         1
     );
+}
+
+// run_row_id(run [a4; 16], plan action [bc; 16]) from the v0.1 writer.
+const ISSUED_UPLOAD: &str = "UPDATE sync_action SET state = 'issued', ended_at_ms = NULL,
+    public_id = x'd229d33f0a7bc6a74d7c9c87524e4274',
+    object_key = 'pending:bcbcbcbc-bcbc-bcbc-bcbc-bcbcbcbcbcbc' WHERE id = 1";
+const MTP: &str = "UPDATE sync_target_identity SET transport = 'mtp', volume_serial = NULL,
+    volume_bytes = NULL, mtp_serial = 'test-player', usb_vid = 1, usb_pid = 2 WHERE target_id = 1";
+
+#[test]
+fn unassigned_mtp_upload_imports_without_a_key() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 16);
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(MTP).unwrap();
+    db.execute_batch(ISSUED_UPLOAD).unwrap();
+    let into = dir.path().join("v02.db");
+    import(&source, &into).unwrap();
     assert!(one::<bool>(
-        &db,
-        "SELECT state = 'issued' AND object_key IS NULL FROM sync_action WHERE ordinal = 1"
+        &Connection::open(into).unwrap(),
+        "SELECT state = 'issued' AND object_key IS NULL FROM sync_action WHERE id = 1"
     ));
+}
+
+#[test]
+fn pending_path_imports_verbatim() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 16);
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(ISSUED_UPLOAD).unwrap();
+    db.execute_batch("UPDATE sync_action SET public_id = randomblob(16) WHERE id = 1")
+        .unwrap();
+    let into = dir.path().join("v02.db");
+    import(&source, &into).unwrap();
+    assert_eq!(
+        one::<String>(
+            &Connection::open(into).unwrap(),
+            "SELECT object_key FROM sync_action WHERE id = 1"
+        ),
+        "pending:bcbcbcbc-bcbc-bcbc-bcbc-bcbcbcbcbcbc"
+    );
+}
+
+#[test]
+fn unrecognized_mtp_placeholder_refuses_import() {
+    let dir = folder();
+    let source = dir.path().join("v01.db");
+    v01_library(&source, 16);
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(MTP).unwrap();
+    db.execute_batch(ISSUED_UPLOAD).unwrap();
+    db.execute_batch("UPDATE sync_action SET public_id = randomblob(16) WHERE id = 1")
+        .unwrap();
+    assert!(refusal(dir.path(), &source).contains("pending object key"));
+}
+
+#[test]
+fn ambiguous_command_identity_refuses_import() {
+    for sql in [
+        "UPDATE library_revision SET command_id = zeroblob(16) WHERE rev IN (1, 2)",
+        "INSERT INTO library_command
+           (command_id, request_fingerprint, method, result_json, rev, created_at_ms)
+         SELECT randomblob(16), zeroblob(32), method, '{}', rev, committed_at_ms
+         FROM library_revision CROSS JOIN (SELECT 1 UNION ALL SELECT 2) WHERE rev = 1",
+    ] {
+        let dir = folder();
+        let source = dir.path().join("v01.db");
+        v01_library(&source, 16);
+        Connection::open(&source)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        assert!(refusal(dir.path(), &source).contains("command receipt"));
+    }
 }
 
 #[test]

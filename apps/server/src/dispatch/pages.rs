@@ -63,19 +63,17 @@ impl Core {
         stores: &Stores,
         params: &ArtistGetParams,
     ) -> Result<ArtistPage, RpcError> {
-        let library = stores
-            .handles()
-            .library
-            .ok_or_else(super::calls::no_library)?;
-        let (artist, revision) = library
-            .artist_row(params.artist_id)
-            .map_err(failed)?
-            .ok_or_else(|| not_found("artist"))?;
-        let art_color = self.art_color(stores, &library, artist.art_id);
-        Ok(ArtistPage {
-            artist,
-            art_color,
-            library_revision: revision,
+        Self::library(stores, |library| {
+            let (artist, revision) = library
+                .artist_row(params.artist_id)
+                .map_err(failed)?
+                .ok_or_else(|| not_found("artist"))?;
+            let art_color = self.art_color(stores, library, artist.art_id);
+            Ok(ArtistPage {
+                artist,
+                art_color,
+                library_revision: revision,
+            })
         })
     }
 
@@ -108,15 +106,13 @@ impl Core {
         stores: &Stores,
         params: &AlbumGetParams,
     ) -> Result<AlbumPage, RpcError> {
-        let library = stores
-            .handles()
-            .library
-            .ok_or_else(super::calls::no_library)?;
-        let mut page = library
-            .album_page(params.album)
-            .map_err(failed)?
-            .ok_or_else(|| not_found("album"))?;
-        page.art_color = self.art_color(stores, &library, page.tile.art_id);
-        Ok(page)
+        Self::library(stores, |library| {
+            let mut page = library
+                .album_page(params.album)
+                .map_err(failed)?
+                .ok_or_else(|| not_found("album"))?;
+            page.art_color = self.art_color(stores, library, page.tile.art_id);
+            Ok(page)
+        })
     }
 }
