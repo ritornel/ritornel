@@ -415,15 +415,12 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     let mut current: HashMap<SourceItemKey, Current> = HashMap::new();
     let mut placement_groups: HashMap<ReleaseKey, ReleaseGroupKey> = HashMap::new();
     let mut disagreed_releases: HashSet<ReleaseKey> = HashSet::new();
-    let mut placement_apps: Vec<(TrackKey, RecordingKey, Option<ReleaseKey>)> = Vec::new();
-    let mut live_members: EntityMembers = HashMap::new();
-    let mut retired_slots = Vec::new();
+    let mut retired_at_by_item: HashMap<SourceItemKey, i64> = HashMap::new();
     let mut placement_stmt = connection.prepare(
         "SELECT a.source_item_id, a.recording_id, a.track_id, a.release_id, a.release_group_id,
                 a.method, a.by_user, a.needs_review, a.across_albums,
                 si.item_kind, si.retired_at_ms
-         FROM placement a
-         JOIN source_item si ON si.id = a.source_item_id
+         FROM placement a JOIN source_item si ON si.id = a.source_item_id
          ORDER BY (si.item_kind = 'file' AND si.retired_at_ms IS NULL) DESC,
                   a.rev DESC, a.source_item_id ASC",
     )?;
@@ -442,28 +439,8 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         if r.get::<_, String>(9)? != "file" {
             continue;
         }
-        if let Some(app) = appearance {
-            placement_apps.push((app, recording, release));
-        }
-        let succ = |id: i64| {
-            shown
-                .successors
-                .get(&EntityKey::from_raw(id))
-                .copied()
-                .map_or(id, EntityKey::raw)
-        };
-        let slots = [
-            Some((Kind::Recording, EntityKey::from_raw(recording.raw()))),
-            appearance.map(|id| (Kind::TrackAppearance, EntityKey::from_raw(id.raw()))),
-            release.map(|id| (Kind::Release, EntityKey::from_raw(succ(id.raw())))),
-            release_group.map(|id| (Kind::ReleaseGroup, EntityKey::from_raw(succ(id.raw())))),
-        ];
         if let Some(at) = r.get::<_, Option<i64>>(10)? {
-            retired_slots.push((item, at, slots));
-        } else {
-            for key in slots.into_iter().flatten() {
-                live_members.entry(key).or_default().insert(item);
-            }
+            retired_at_by_item.insert(item, at);
         }
         let method = r.get::<_, String>(5)?;
         current.insert(
@@ -591,23 +568,23 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         library.groups.insert(id, ExistingGroup::default());
         shown.groups.insert(id, disp);
     }
-    for (app, rec, rel) in placement_apps {
-        library.appearances.entry(app).or_insert((rec, rel));
+    for cur in current.values() {
+        if let Some(app) = cur.appearance {
+            library
+                .appearances
+                .entry(app)
+                .or_insert((cur.recording, cur.release));
+        }
     }
-    for (rel, grp) in placement_groups {
-        library
-            .releases
-            .entry(rel)
-            .and_modify(|e| {
-                if e.group != grp {
-                    disagreed_releases.insert(rel);
-                    e.group = grp;
-                }
-            })
-            .or_insert(ExistingRelease {
-                chosen_group: None,
-                group: grp,
-            });
+    for (&rel, &grp) in &placement_groups {
+        let ex = library.releases.entry(rel).or_insert(ExistingRelease {
+            chosen_group: None,
+            group: grp,
+        });
+        if ex.group != grp {
+            disagreed_releases.insert(rel);
+            ex.group = grp;
+        }
         library.groups.entry(grp).or_default();
     }
     shown.disagreed_releases = disagreed_releases;
@@ -742,22 +719,92 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
             entry.1.push(item);
         }
     }
+    let ek = EntityKey::from_raw;
+    let mut pre_wipe: HashMap<EntityKey, EntityKey> = HashMap::new();
+    let eff_map = if shown.successors.is_empty() && !library.emptied_memory.is_empty() {
+        let merges: Vec<(String, i64, Option<i64>)> = rows(
+            connection,
+            "SELECT m.record, m.rev, w.rev FROM curation_decision m
+             LEFT JOIN curation_decision w ON w.withdraws_id = m.id
+             WHERE m.kind = 'entity_merge' ORDER BY m.id ASC",
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        for (json, mr, wr) in merges {
+            if let Ok(m) = serde_json::from_str::<crate::curation_store::EntityMergeRecord>(&json)
+                && m.entity_kind == "release"
+                && let Some(&(er, _)) = library
+                    .emptied_memory
+                    .get(&(Kind::Release, ek(m.from_entity_id)))
+                && er >= mr
+                && wr.is_none_or(|w| w > er)
+            {
+                pre_wipe.insert(ek(m.from_entity_id), ek(m.to_entity_id));
+            }
+        }
+        &pre_wipe
+    } else {
+        &shown.successors
+    };
+    let follow = |id: i64| -> i64 {
+        let mut cur = ek(id);
+        for _ in 0..eff_map.len() {
+            match eff_map.get(&cur) {
+                Some(&next) => cur = next,
+                None => break,
+            }
+        }
+        cur.raw()
+    };
+    let mut live_members: EntityMembers = HashMap::new();
+    let mut retired_slots = Vec::new();
+    for (&item, cur) in &current {
+        let r_eff = cur.release.map(|r| ReleaseKey::from_raw(follow(r.raw())));
+        let g_eff = r_eff
+            .and_then(|r| {
+                placement_groups
+                    .get(&r)
+                    .copied()
+                    .or_else(|| shown.releases.get(&r).map(|x| x.0))
+            })
+            .or_else(|| {
+                (r_eff == cur.release)
+                    .then(|| {
+                        cur.release_group
+                            .map(|g| ReleaseGroupKey::from_raw(follow(g.raw())))
+                    })
+                    .flatten()
+            });
+        let slots = [
+            Some((Kind::Recording, ek(cur.recording.raw()))),
+            cur.appearance
+                .map(|id| (Kind::TrackAppearance, ek(id.raw()))),
+            r_eff.map(|id| (Kind::Release, ek(id.raw()))),
+            g_eff.map(|id| (Kind::ReleaseGroup, ek(id.raw()))),
+        ];
+        if let Some(&at) = retired_at_by_item.get(&item) {
+            retired_slots.push((item, at, slots));
+        } else {
+            for key in slots.into_iter().flatten() {
+                live_members.entry(key).or_default().insert(item);
+            }
+        }
+    }
+    // Entities already emptied before wipe stay out of before_live.
     live_members.retain(|key, _| !library.emptied_memory.contains_key(key));
     let mut unrecorded: HashMap<(Kind, EntityKey), (i64, BTreeSet<SourceItemKey>)> = HashMap::new();
     for (item, retired_at, slots) in retired_slots {
         for key in slots.into_iter().flatten() {
-            if live_members.contains_key(&key) || library.emptied_memory.contains_key(&key) {
-                continue;
-            }
-            let entry = unrecorded
-                .entry(key)
-                .or_insert_with(|| (retired_at, BTreeSet::new()));
-            if retired_at > entry.0 {
-                entry.0 = retired_at;
-                entry.1.clear();
-            }
-            if retired_at == entry.0 {
-                entry.1.insert(item);
+            if !live_members.contains_key(&key) && !library.emptied_memory.contains_key(&key) {
+                let e = unrecorded
+                    .entry(key)
+                    .or_insert_with(|| (retired_at, BTreeSet::new()));
+                if retired_at > e.0 {
+                    e.0 = retired_at;
+                    e.1.clear();
+                }
+                if retired_at == e.0 {
+                    e.1.insert(item);
+                }
             }
         }
     }
@@ -1295,21 +1342,26 @@ impl ResidentCatalog {
             }
         }
         for &(rel_raw, grp_raw) in &delta.release_group_updates {
-            let rel = ReleaseKey::from_raw(rel_raw);
-            let grp = ReleaseGroupKey::from_raw(grp_raw);
+            let (rel, grp) = (
+                ReleaseKey::from_raw(rel_raw),
+                ReleaseGroupKey::from_raw(grp_raw),
+            );
             self.shown.disagreed_releases.remove(&rel);
-            for item in &mut self.library.items {
-                if let Some(current) = &mut item.current
-                    && current.release == Some(rel)
-                {
-                    current.release_group = Some(grp);
+            for cur in self
+                .library
+                .items
+                .iter_mut()
+                .filter_map(|i| i.current.as_mut())
+            {
+                if cur.release == Some(rel) {
+                    cur.release_group = Some(grp);
                 }
             }
             if let Some(ex) = self.library.releases.get_mut(&rel) {
                 ex.group = grp;
             }
-            if let Some(shown_rel) = self.shown.releases.get_mut(&rel) {
-                shown_rel.0 = grp;
+            if let Some(sr) = self.shown.releases.get_mut(&rel) {
+                sr.0 = grp;
             }
         }
 

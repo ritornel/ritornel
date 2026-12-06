@@ -1067,14 +1067,10 @@ impl Rows {
             i64::from(facts.has_original_date_year),
             rev,
         ))?;
-        statements.placement.execute((
-            item,
-            track.recording,
-            appearance,
-            track.release,
-            track.group,
-            rev,
-        ))?;
+        let (rec, rel, grp) = (track.recording, track.release, track.group);
+        statements
+            .placement
+            .execute((item, rec, appearance, rel, grp, rev))?;
         for entity in [
             Some(track.recording),
             Some(appearance),

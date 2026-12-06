@@ -4559,3 +4559,443 @@ fn merged_recording_reopen_leaves_target_emptied_memory_untouched() {
     assert_eq!(emptied_after_withdraw, emptied_before);
     reopened.close().unwrap();
 }
+
+#[test]
+fn merged_recording_reopen_before_retire_leaves_target_emptied_memory_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let server_id = Id::from_bytes([0x5e; 16]);
+    let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let root_dir = dir.path().join("music");
+    std::fs::create_dir_all(root_dir.join("X")).unwrap();
+    std::fs::create_dir_all(root_dir.join("Y")).unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("a.flac"),
+        root_dir.join("X/01.flac"),
+    )
+    .unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("b.no-artist.flac"),
+        root_dir.join("Y/01.flac"),
+    )
+    .unwrap();
+    server.add_root("main", root_dir.to_str().unwrap()).unwrap();
+
+    let db_path = dir.path().join("library.db");
+    let hub = crate::ServerIdentity {
+        server_id,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
+    };
+    let (store, _) = crate::LibraryStore::create(
+        &db_path,
+        &hub,
+        req("library.create"),
+        |_| String::new(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
+    store
+        .add_source(req("sources.add"), "main", |s, _| s.public_id.to_string())
+        .unwrap();
+    let source = store
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "main")
+        .unwrap();
+    scan_on_disk(&server, &store, &source, 0xd4, 0xd5);
+
+    let (rec_a, item_b, rec_b): (i64, i64, i64) = store
+        .read(|c| {
+            let ra: i64 = c.query_row(
+                "SELECT p.recording_id FROM placement p
+                 JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'X/01.flac'",
+                [],
+                |r| r.get(0),
+            )?;
+            let (ib, rb): (i64, i64) = c.query_row(
+                "SELECT p.source_item_id, p.recording_id FROM placement p
+                 JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'Y/01.flac'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((ra, ib, rb))
+        })
+        .unwrap();
+
+    store
+        .write(req("curation.mergeRec"), move |write| {
+            write.connection().execute(
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                 VALUES (randomblob(16), 'entity_merge', 'actor', 'person',
+                         json_object('entityKind', 'recording',
+                                     'fromEntityId', ?1, 'toEntityId', ?2),
+                         ?3, ?4)",
+                (rec_a, rec_b, write.now_ms(), write.rev()),
+            )?;
+            write.advance_catalog_revision();
+            Ok(String::new())
+        })
+        .unwrap();
+    assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+    store.close().unwrap();
+
+    // Reopen BEFORE retiring item_b so rec_b is NOT in entity_emptied_memory yet.
+    let reopened =
+        crate::LibraryStore::open(&db_path, server_id, clock.clone(), entropy.clone()).unwrap();
+    std::fs::remove_file(root_dir.join("Y/01.flac")).unwrap();
+    reopened
+        .record(
+            req("scan.retireB"),
+            source.row,
+            vec![crate::scan_store::RecordOp::Displace(item_b)],
+            String::new(),
+        )
+        .unwrap();
+    assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
+
+    let emptied: Vec<i64> = reopened
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT source_item_id FROM entity_emptied_memory
+                 WHERE entity_id = ?1 ORDER BY source_item_id",
+            )?;
+            Ok(stmt
+                .query_map([rec_b], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(emptied, vec![item_b]);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn merged_release_move_sibling_in_shared_group_keeps_emptied_memory_clean() {
+    for full_wipe in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_000));
+        let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+        let server_id = Id::from_bytes([0x5f; 16]);
+        let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+        let root_dir = dir.path().join("music");
+        for sub in ["X", "Y", "Z"] {
+            std::fs::create_dir_all(root_dir.join(sub)).unwrap();
+        }
+        std::fs::copy(
+            crate::media_fixtures::fixtures().join("a.flac"),
+            root_dir.join("X/01.flac"),
+        )
+        .unwrap();
+        std::fs::copy(
+            crate::media_fixtures::fixtures().join("b.compilation.flac"),
+            root_dir.join("Y/01.flac"),
+        )
+        .unwrap();
+        std::fs::copy(
+            crate::media_fixtures::fixtures().join("b.no-artist.flac"),
+            root_dir.join("Z/01.flac"),
+        )
+        .unwrap();
+        server.add_root("main", root_dir.to_str().unwrap()).unwrap();
+
+        let db_path = dir.path().join("library.db");
+        let hub = crate::ServerIdentity {
+            server_id,
+            public_key: [0; 32],
+            name: "hub".to_owned(),
+            role: crate::Role::Unassigned,
+            library_id: None,
+            created_at_ms: 1_000,
+        };
+        let (store, _) = crate::LibraryStore::create(
+            &db_path,
+            &hub,
+            req("library.create"),
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        store
+            .add_source(req("sources.add"), "main", |s, _| s.public_id.to_string())
+            .unwrap();
+        let source = store
+            .sources()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "main")
+            .unwrap();
+        scan_on_disk(&server, &store, &source, 0xe0, 0xe1);
+
+        let (rel_a, grp_g, rel_b, item_c, rel_c, grp_c): (i64, i64, i64, i64, i64, i64) = store
+            .read(|c| {
+                let (ra, gg): (i64, i64) = c.query_row(
+                    "SELECT p.release_id, p.release_group_id FROM placement p
+                     JOIN source_item si ON si.id = p.source_item_id
+                     WHERE si.provider_key = 'X/01.flac'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let rb: i64 = c.query_row(
+                    "SELECT p.release_id FROM placement p
+                     JOIN source_item si ON si.id = p.source_item_id
+                     WHERE si.provider_key = 'Y/01.flac'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let (ic, rc, gc): (i64, i64, i64) = c.query_row(
+                    "SELECT p.source_item_id, p.release_id, p.release_group_id
+                     FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                     WHERE si.provider_key = 'Z/01.flac'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                Ok((ra, gg, rb, ic, rc, gc))
+            })
+            .unwrap();
+
+        // Put C into G alongside A, then merge A -> B (B lives in grp_b, G stays live via C).
+        store
+            .write(req("curation.joinG"), move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (randomblob(16), 'release_group_choice', 'actor', 'person',
+                             json_object('releaseId', ?1, 'releaseGroupId', ?2), ?3, ?4)",
+                    (rel_c, grp_g, write.now_ms(), write.rev()),
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            })
+            .unwrap();
+        assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+        store
+            .write(req("curation.mergeRel"), move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (randomblob(16), 'entity_merge', 'actor', 'person',
+                             json_object('entityKind', 'release',
+                                         'fromEntityId', ?1, 'toEntityId', ?2),
+                             ?3, ?4)",
+                    (rel_a, rel_b, write.now_ms(), write.rev()),
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            })
+            .unwrap();
+        assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+        store.close().unwrap();
+
+        if full_wipe {
+            wipe_all_derived_tables(&db_path);
+        }
+        let reopened =
+            crate::LibraryStore::open(&db_path, server_id, clock.clone(), entropy.clone()).unwrap();
+        reopened
+            .write(req("curation.moveCOut"), move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (randomblob(16), 'release_group_choice', 'actor', 'person',
+                             json_object('releaseId', ?1, 'releaseGroupId', ?2), ?3, ?4)",
+                    (rel_c, grp_c, write.now_ms(), write.rev()),
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            })
+            .unwrap();
+        assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
+
+        let emptied: Vec<i64> = reopened
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT source_item_id FROM entity_emptied_memory
+                     WHERE entity_id = ?1 ORDER BY source_item_id",
+                )?;
+                Ok(stmt
+                    .query_map([grp_g], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(emptied, vec![item_c]);
+        reopened.close().unwrap();
+    }
+}
+
+#[test]
+fn pending_release_merge_withdraw_across_full_wipe_preserves_target_emptied_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let server_id = Id::from_bytes([0x60; 16]);
+    let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let root_dir = dir.path().join("music");
+    std::fs::create_dir_all(root_dir.join("X")).unwrap();
+    std::fs::create_dir_all(root_dir.join("Y")).unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("a.flac"),
+        root_dir.join("X/01.flac"),
+    )
+    .unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("b.compilation.flac"),
+        root_dir.join("Y/01.flac"),
+    )
+    .unwrap();
+    server.add_root("main", root_dir.to_str().unwrap()).unwrap();
+
+    let db_path = dir.path().join("library.db");
+    let hub = crate::ServerIdentity {
+        server_id,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
+    };
+    let (store, _) = crate::LibraryStore::create(
+        &db_path,
+        &hub,
+        req("library.create"),
+        |_| String::new(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
+    store
+        .add_source(req("sources.add"), "main", |s, _| s.public_id.to_string())
+        .unwrap();
+    let source = store
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "main")
+        .unwrap();
+    scan_on_disk(&server, &store, &source, 0xf0, 0xf1);
+
+    let (item_a1, rel_a, grp_a, item_b, rel_b, grp_b): (i64, i64, i64, i64, i64, i64) = store
+        .read(|c| {
+            let (ia, ra, ga): (i64, i64, i64) = c.query_row(
+                "SELECT p.source_item_id, p.release_id, p.release_group_id
+                 FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'X/01.flac'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let (ib, rb, gb): (i64, i64, i64) = c.query_row(
+                "SELECT p.source_item_id, p.release_id, p.release_group_id
+                 FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'Y/01.flac'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            Ok((ia, ra, ga, ib, rb, gb))
+        })
+        .unwrap();
+
+    let merge_id: i64 = store
+        .write(req("curation.mergeRel"), move |write| {
+            write.connection().execute(
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                 VALUES (randomblob(16), 'entity_merge', 'actor', 'person',
+                         json_object('entityKind', 'release',
+                                     'fromEntityId', ?1, 'toEntityId', ?2),
+                         ?3, ?4)",
+                (rel_a, rel_b, write.now_ms(), write.rev()),
+            )?;
+            let id = write.connection().last_insert_rowid();
+            write.advance_catalog_revision();
+            Ok(id.to_string())
+        })
+        .unwrap()
+        .result_json
+        .parse()
+        .unwrap();
+    assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("a.flac"),
+        root_dir.join("X/01-copy.flac"),
+    )
+    .unwrap();
+    scan_on_disk(&server, &store, &source, 0xf2, 0xf3);
+    let item_a2: i64 = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM source_item WHERE provider_key = 'X/01-copy.flac'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+
+    std::fs::remove_file(root_dir.join("Y/01.flac")).unwrap();
+    store
+        .record(
+            req("scan.retireB"),
+            source.row,
+            vec![crate::scan_store::RecordOp::Displace(item_b)],
+            String::new(),
+        )
+        .unwrap();
+    assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+
+    // Commit withdraw without projecting, wipe derived tables, then catch up on reopen.
+    store
+        .write(req("curation.withdrawMergeRel"), move |write| {
+            write.connection().execute(
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record,
+                    withdraws_id, decided_at_ms, rev)
+                 VALUES (randomblob(16), 'withdraw', 'actor', 'person', '{}', ?1, ?2, ?3)",
+                (merge_id, write.now_ms(), write.rev()),
+            )?;
+            write.advance_catalog_revision();
+            Ok(String::new())
+        })
+        .unwrap();
+    store.close().unwrap();
+
+    wipe_all_derived_tables(&db_path);
+    let reopened =
+        crate::LibraryStore::open(&db_path, server_id, clock.clone(), entropy.clone()).unwrap();
+    assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
+
+    let (cleared_a, emptied_b, emptied_gb): (i64, Vec<i64>, Vec<i64>) = reopened
+        .read(|c| {
+            let ca: i64 = c.query_row(
+                "SELECT count(*) FROM entity_emptied_memory WHERE entity_id IN (?1, ?2)",
+                (rel_a, grp_a),
+                |r| r.get(0),
+            )?;
+            let mut sb = c.prepare(
+                "SELECT source_item_id FROM entity_emptied_memory
+                 WHERE entity_id = ?1 ORDER BY source_item_id",
+            )?;
+            let eb = sb
+                .query_map([rel_b], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let egb = sb
+                .query_map([grp_b], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok((ca, eb, egb))
+        })
+        .unwrap();
+    let mut want = vec![item_a1, item_a2];
+    want.sort_unstable();
+    assert_eq!(cleared_a, 0);
+    assert_eq!(emptied_b, want);
+    assert_eq!(emptied_gb, want);
+    reopened.close().unwrap();
+}

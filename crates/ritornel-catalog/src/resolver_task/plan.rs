@@ -992,14 +992,8 @@ impl Plan {
             if !release_group_updates.iter().any(|&(r, _)| r == rel.raw())
                 && let Some(&gid) = self.existing_release_groups.get(&rel)
             {
-                let stale: bool = conn
-                    .prepare_cached(
-                        "SELECT EXISTS (
-                             SELECT 1 FROM release WHERE id = ?1 AND release_group_id IS NOT ?2
-                         )",
-                    )?
-                    .query_row((rel.raw(), gid.raw()), |r| r.get(0))?;
-                if stale {
+                let sql = "SELECT 1 FROM release WHERE id=?1 AND release_group_id IS NOT ?2";
+                if conn.prepare_cached(sql)?.exists((rel.raw(), gid.raw()))? {
                     ensure_group(gid.raw())?;
                     conn.prepare_cached(
                         "UPDATE release SET release_group_id = ?2, rev = ?3 WHERE id = ?1",
