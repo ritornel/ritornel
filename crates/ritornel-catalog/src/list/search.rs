@@ -337,7 +337,7 @@ const SQL_SONG_FTS_MATCH: &str = "SELECT t.id, t.display_title
      WHERE st.title MATCH ?1 AND t.filed_title IS NOT NULL";
 
 enum SongCandidateQuery {
-    ShortFts { fallback: bool },
+    ShortFts,
     Prefix(String, String),
     Fts(String),
 }
@@ -365,7 +365,7 @@ fn prefix_range_for(word: &str) -> (String, String) {
 
 fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
     if typed.spaced.is_empty() {
-        return vec![SongCandidateQuery::ShortFts { fallback: false }];
+        return vec![SongCandidateQuery::ShortFts];
     }
     let words: Vec<&str> = typed.spaced.split(' ').filter(|w| !w.is_empty()).collect();
     let fts_terms: Vec<String> = words
@@ -374,10 +374,27 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
         .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
         .collect();
     let mut out = Vec::new();
-    if typed.spaced.chars().count() < 3 || fts_terms.is_empty() {
+    if typed.spaced.chars().count() < 3 {
         let (lo, hi) = prefix_range_for(&typed.squashed);
         out.push(SongCandidateQuery::Prefix(lo, hi));
-        out.push(SongCandidateQuery::ShortFts { fallback: true });
+        out.push(SongCandidateQuery::ShortFts);
+    } else if fts_terms.is_empty() {
+        // Multi-word queries whose words are all < 3 chars (e.g. "AC/DC" ->
+        // "ac dc", "A/B" -> "a b") cannot use trigram FTS, so probe the
+        // `track_title` prefix index instead of scanning `search_text`.
+        let mut prefixes = Vec::new();
+        if let Some(&first) = words.first() {
+            if first.chars().count() >= 2 {
+                prefixes.push(first.to_owned());
+            } else {
+                prefixes.push(format!("{first} "));
+                prefixes.push(typed.squashed.clone());
+            }
+        }
+        for p in prefixes {
+            let (lo, hi) = prefix_range_for(&p);
+            out.push(SongCandidateQuery::Prefix(lo, hi));
+        }
     } else {
         out.push(SongCandidateQuery::Fts(fts_terms.join(" OR ")));
         // Squashed titles like "A.B.C.", "Don't Stop", or "The Wall" (filed
@@ -396,6 +413,15 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
                 leads.push(ch);
             }
         }
+        if words.len() == 1
+            && let Some(ch) = typed
+                .spaced
+                .strip_prefix("the")
+                .and_then(|s| s.chars().next())
+            && !leads.contains(&ch)
+        {
+            leads.push(ch);
+        }
         for ch in leads {
             let (lo, hi) = prefix_range_for(&ch.to_string());
             out.push(SongCandidateQuery::Prefix(lo, hi));
@@ -410,7 +436,7 @@ pub fn song_search_sql_for(text: &str) -> Vec<&'static str> {
     song_candidate_queries(&Typed::of(text))
         .into_iter()
         .map(|q| match q {
-            SongCandidateQuery::ShortFts { .. } => SQL_SONG_SHORT_FTS_SCAN,
+            SongCandidateQuery::ShortFts => SQL_SONG_SHORT_FTS_SCAN,
             SongCandidateQuery::Prefix(..) => SQL_SONG_PREFIX_RANGE,
             SongCandidateQuery::Fts(..) => SQL_SONG_FTS_MATCH,
         })
@@ -463,14 +489,12 @@ fn collect_song_candidates(
     titled: &mut Vec<(i64, Tier, String)>,
 ) -> Result<(), Error> {
     let mut stmt = match query {
-        SongCandidateQuery::ShortFts { .. } => {
-            connection.prepare_cached(SQL_SONG_SHORT_FTS_SCAN)?
-        }
+        SongCandidateQuery::ShortFts => connection.prepare_cached(SQL_SONG_SHORT_FTS_SCAN)?,
         SongCandidateQuery::Prefix(..) => connection.prepare_cached(SQL_SONG_PREFIX_RANGE)?,
         SongCandidateQuery::Fts(..) => connection.prepare_cached(SQL_SONG_FTS_MATCH)?,
     };
     let mut rows = match query {
-        SongCandidateQuery::ShortFts { .. } => stmt.query([])?,
+        SongCandidateQuery::ShortFts => stmt.query([])?,
         SongCandidateQuery::Prefix(lo, hi) => stmt.query((lo, hi))?,
         SongCandidateQuery::Fts(expr) => stmt.query([expr])?,
     };
@@ -492,21 +516,10 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
     let mut seen: HashSet<i64> = HashSet::new();
     let mut titled = Vec::new();
     let mut by_recording: HashMap<i64, Kept> = HashMap::new();
-    let mut has_fallback = false;
     for query in &song_candidate_queries(typed) {
-        if matches!(query, SongCandidateQuery::ShortFts { fallback: true }) {
-            has_fallback = true;
-        } else {
-            collect_song_candidates(connection, query, typed, &mut seen, &mut titled)?;
-        }
+        collect_song_candidates(connection, query, typed, &mut seen, &mut titled)?;
     }
     resolve_song_tiers(connection, &mut titled, &mut by_recording, limit)?;
-    if has_fallback && by_recording.values().filter(|k| k.tier == IS).count() < limit {
-        let fallback = SongCandidateQuery::ShortFts { fallback: true };
-        collect_song_candidates(connection, &fallback, typed, &mut seen, &mut titled)?;
-        by_recording.clear();
-        resolve_song_tiers(connection, &mut titled, &mut by_recording, limit)?;
-    }
 
     // A tier at a time, until there are enough: the live appearances, by
     // their recording. A song on several records is listed once: on a
@@ -565,7 +578,12 @@ impl Catalog {
         text: &str,
         limit: usize,
     ) -> Result<SearchResults, Error> {
-        search(connection, &Typed::of(text), limit)
+        let typed = Typed::of(text);
+        if connection.is_autocommit() {
+            let tx = connection.unchecked_transaction()?;
+            return search(&tx, &typed, limit);
+        }
+        search(connection, &typed, limit)
     }
 }
 

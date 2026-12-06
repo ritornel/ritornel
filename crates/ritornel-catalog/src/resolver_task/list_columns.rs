@@ -416,31 +416,22 @@ fn sync_shelves(
         "SELECT artist_id, tile_key, shelf, year, filed_title FROM artist_tile_shelf {filter}"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
+    let decode = |r: &rusqlite::Row<'_>| -> rusqlite::Result<((i64, i64), DesiredShelf)> {
+        Ok((
+            (r.get(0)?, r.get(1)?),
+            DesiredShelf {
+                shelf: r.get(2)?,
+                sort_year: r.get(3)?,
+                filed_title: r.get(4)?,
+            },
+        ))
+    };
     let existing: HashMap<(i64, i64), DesiredShelf> = if rows.full_sync {
-        stmt.query_map([], |r| {
-            Ok((
-                (r.get(0)?, r.get(1)?),
-                DesiredShelf {
-                    shelf: r.get(2)?,
-                    sort_year: r.get(3)?,
-                    filed_title: r.get(4)?,
-                },
-            ))
-        })?
-        .collect::<Result<_, _>>()?
+        stmt.query_map([], decode)?.collect::<Result<_, _>>()?
     } else {
         let tiles: Vec<i64> = rows.dirty_tiles.iter().copied().collect();
-        stmt.query_map([serde_json::to_string(&tiles)?], |r| {
-            Ok((
-                (r.get(0)?, r.get(1)?),
-                DesiredShelf {
-                    shelf: r.get(2)?,
-                    sort_year: r.get(3)?,
-                    filed_title: r.get(4)?,
-                },
-            ))
-        })?
-        .collect::<Result<_, _>>()?
+        stmt.query_map([serde_json::to_string(&tiles)?], decode)?
+            .collect::<Result<_, _>>()?
     };
     let mut del = conn
         .prepare_cached("DELETE FROM artist_tile_shelf WHERE artist_id = ?1 AND tile_key = ?2")?;

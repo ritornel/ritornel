@@ -23,7 +23,7 @@ use ritornel_domain::{ObservationKey, RecordingKey, TrackKey};
 use ritornel_source::{Batch, Love, LovesStored, Stored};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::history_store::{INGEST_METHOD, SHIFTED_READ, rebind, record_of, rederive_new};
+use crate::history_store::{INGEST_METHOD, SHIFTED_READ, record_of, rederive_new};
 use crate::history_streams::IN_FORCE;
 use crate::library_store::Write;
 use crate::{Client, Error, Id, WriteRequest};
@@ -299,8 +299,24 @@ fn holds(
     })
 }
 
+struct BoundShift {
+    old_recording: Option<i64>,
+    new_recording: Option<i64>,
+}
+
+struct BoundChanges<T> {
+    summary: T,
+    items: Vec<i64>,
+    recs: Vec<i64>,
+}
+
 /// Apply the matcher’s verdict unless the owner has pinned this subject.
-fn settle(write: &Write<'_>, item: i64, wanted: Option<Bound>) -> Result<bool, Error> {
+/// Returns the old and new canonical recording IDs when the binding changed.
+fn settle(
+    write: &Write<'_>,
+    item: i64,
+    wanted: Option<Bound>,
+) -> Result<Option<BoundShift>, Error> {
     let connection = write.connection();
     let current = connection
         .prepare_cached(
@@ -313,9 +329,10 @@ fn settle(write: &Write<'_>, item: i64, wanted: Option<Bound>) -> Result<bool, E
             Ok(((row.get(0)?, row.get(1)?), row.get::<_, bool>(2)?))
         })
         .optional()?;
+    let old_rec = current.map(|((rec, _), _)| rec);
     if current.is_some_and(|(_, pinned)| pinned) || holds(connection, current.map(|c| c.0), wanted)?
     {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some((recording, track)) = wanted {
         connection
@@ -332,15 +349,18 @@ fn settle(write: &Write<'_>, item: i64, wanted: Option<Bound>) -> Result<bool, E
             .prepare_cached("DELETE FROM placement WHERE source_item_id = ?1")?
             .execute([item])?;
     }
-    connection
+    let new_rec: Option<i64> = connection
         .prepare_cached(
             "UPDATE source_item SET current_recording_id =
            coalesce((SELECT successor_id FROM entity_successor WHERE entity_id = ?2), ?2),
-           rev = ?3 WHERE id = ?1",
+           rev = ?3 WHERE id = ?1 RETURNING current_recording_id",
         )?
-        .execute((item, wanted.map(|w| w.0), write.rev()))?;
-    write.advance_history_input_revision();
-    Ok(true)
+        .query_row((item, wanted.map(|w| w.0), write.rev()), |row| row.get(0))?;
+    crate::history_store::inputs_changed(write)?;
+    Ok(Some(BoundShift {
+        old_recording: old_rec,
+        new_recording: new_rec,
+    }))
 }
 
 /// Which tracks [`changes`] judges.
@@ -418,39 +438,82 @@ fn changes(connection: &Connection, scope: Scope) -> Result<Vec<Change>, Error> 
 /// the plays of those that moved again. Returns how many bindings changed,
 /// by source instance.
 pub(crate) fn match_in(write: &Write<'_>, scope: Scope) -> Result<BTreeMap<i64, usize>, Error> {
-    let changed = bind_in(write, scope)?;
-    if !changed.is_empty() {
-        rebind(write)?;
+    let bound = bind_scope(write, scope)?;
+    if !bound.items.is_empty() {
+        sync_bound(write, bound.items, bound.recs)?;
     }
-    Ok(changed)
+    Ok(bound.summary)
+}
+
+fn sync_bound(write: &Write<'_>, items: Vec<i64>, recs: Vec<i64>) -> Result<(), Error> {
+    crate::history_store::rebind_items(write, Some(&items))?;
+    let inputs = ritornel_store::HistoryInputs {
+        source_items: items,
+        entities: recs,
+        ..Default::default()
+    };
+    crate::totals::sync_for_catalog_change(write.connection(), write.rev(), Some(&inputs))
+}
+
+fn bind_scope(
+    write: &Write<'_>,
+    scope: Scope,
+) -> Result<BoundChanges<BTreeMap<i64, usize>>, Error> {
+    let mut changed: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut items = Vec::new();
+    let mut recs = BTreeSet::new();
+    for (instance, item, outcome) in changes(write.connection(), scope)? {
+        if let Some(shift) = settle(write, item, outcome)? {
+            *changed.entry(instance).or_default() += 1;
+            items.push(item);
+            recs.extend(shift.old_recording);
+            recs.extend(shift.new_recording);
+        }
+    }
+    Ok(BoundChanges {
+        summary: changed,
+        items,
+        recs: recs.into_iter().collect(),
+    })
 }
 
 /// Binds the tracks in scope as the matcher says, in the write, and leaves
 /// their plays as they are: for a write that derives every play next.
 pub(crate) fn bind_in(write: &Write<'_>, scope: Scope) -> Result<BTreeMap<i64, usize>, Error> {
-    let mut changed: BTreeMap<i64, usize> = BTreeMap::new();
-    for (instance, item, outcome) in changes(write.connection(), scope)? {
-        if settle(write, item, outcome)? {
-            *changed.entry(instance).or_default() += 1;
-        }
-    }
-    Ok(changed)
+    Ok(bind_scope(write, scope)?.summary)
 }
 
 /// Judges these subject items and binds them as the matcher says. Returns
 /// how many bindings changed.
 fn match_items(write: &Write<'_>, catalog: &Catalog, items: &[Subject]) -> Result<usize, Error> {
+    Ok(match_items_scoped(write, catalog, items)?.summary)
+}
+
+fn match_items_scoped(
+    write: &Write<'_>,
+    catalog: &Catalog,
+    items: &[Subject],
+) -> Result<BoundChanges<usize>, Error> {
     let except = exclusions(write.connection())?;
     let none = HashSet::new();
     let mut changed = 0;
+    let mut changed_items = Vec::new();
+    let mut recs = BTreeSet::new();
     for (item, artist, album, title) in items {
         let except = except.get(item).unwrap_or(&none);
         let wanted = wanted(catalog, except, artist, album.as_deref(), title);
-        if settle(write, *item, wanted)? {
+        if let Some(shift) = settle(write, *item, wanted)? {
             changed += 1;
+            changed_items.push(*item);
+            recs.extend(shift.old_recording);
+            recs.extend(shift.new_recording);
         }
     }
-    Ok(changed)
+    Ok(BoundChanges {
+        summary: changed,
+        items: changed_items,
+        recs: recs.into_iter().collect(),
+    })
 }
 
 /// The keys among `keys` that the endpoint has stored.
@@ -1878,7 +1941,11 @@ pub fn match_account_in_write(write: &Write<'_>, account: Id) -> Result<usize, E
         .map(|(subject, _)| subject)
         .collect();
     let catalog = catalog(connection)?;
-    match_items(write, &catalog, &subjects)
+    let bound = match_items_scoped(write, &catalog, &subjects)?;
+    if !bound.items.is_empty() {
+        sync_bound(write, bound.items, bound.recs)?;
+    }
+    Ok(bound.summary)
 }
 
 #[cfg(feature = "test-helpers")]
@@ -1887,5 +1954,200 @@ pub fn match_subjects_in_write(
     items: &[(i64, String, Option<String>, String)],
 ) -> Result<usize, Error> {
     let catalog = catalog(write.connection())?;
-    match_items(write, &catalog, items)
+    let bound = match_items_scoped(write, &catalog, items)?;
+    if !bound.items.is_empty() {
+        sync_bound(write, bound.items, bound.recs)?;
+    }
+    Ok(bound.summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ritornel_contract::{Platform, PlayedVia, SpotifyStream};
+    use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
+    use ritornel_store::{LibraryStore, ServerStore, WriteRequest};
+
+    use crate::History;
+    use crate::history_store::Observations;
+    use crate::testing::{CountingEntropy, FixedClock};
+
+    fn req(method: &'static str) -> WriteRequest {
+        WriteRequest {
+            method,
+            command: None,
+            client: None,
+        }
+    }
+
+    #[test]
+    fn lastfm_bind_and_spotify_apply_undo_skip_full_commit_hook_sync_all() {
+        let clock = Arc::new(FixedClock::at(1_794_776_400_000));
+        let entropy = Arc::new(CountingEntropy::default());
+        let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+        let (server, _) = servers.ensure_identity("desk").unwrap();
+        let (store, _) = LibraryStore::create_in_memory(
+            &server,
+            req("library.create"),
+            |_| String::new(),
+            clock,
+            entropy,
+        )
+        .unwrap();
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_counter = Arc::clone(&hook_calls);
+        store.on_history_input_change(Arc::new(move |_, _| {
+            hook_counter.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+
+        store
+            .write(req("test.seedCatalog"), |write| {
+                let conn = write.connection();
+                let rev = write.rev();
+                conn.execute_batch(
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (100, 'artist', randomblob(16), 2),
+                            (102, 'release_group', randomblob(16), 2),
+                            (103, 'release', randomblob(16), 2),
+                            (104, 'recording', randomblob(16), 2),
+                            (105, 'track', randomblob(16), 2),
+                            (106, 'recording', randomblob(16), 2);
+                     INSERT INTO artist (id, public_uuid, display_name, match_name, listed, rev)
+                     VALUES (100, randomblob(16), 'Moss Arcade', 'moss arcade', 1, 2);
+                     INSERT INTO artist_credit (id, display_text, rev)
+                     VALUES (101, 'Moss Arcade', 2);
+                     INSERT INTO artist_credit_name
+                       (artist_credit_id, position, artist_id, credited_name, rev)
+                     VALUES (101, 0, 100, 'Moss Arcade', 2);
+                     INSERT INTO release_group (id, public_uuid, rev)
+                     VALUES (102, randomblob(16), 2);
+                     INSERT INTO release
+                       (id, public_uuid, release_group_id, display_title,
+                        display_artist_credit_id, tile_key, listed, plays, rev)
+                     VALUES (103, randomblob(16), 102, 'Tin Weather', 101, 102, 1, 0, 2);
+                     INSERT INTO recording
+                       (id, public_uuid, display_title, display_artist_credit_id, rev)
+                     VALUES (104, randomblob(16), 'Paper Kites', 101, 2),
+                            (106, randomblob(16), 'Unrelated Song', 101, 2);
+                     INSERT INTO track
+                       (id, public_uuid, recording_id, release_id, display_title,
+                        display_artist_credit_id, listed, filed_title, plays, rev)
+                     VALUES (105, randomblob(16), 104, 103, 'Paper Kites', 101, 1,
+                             'paper kites', 0, 2);
+                     INSERT INTO source
+                       (id, role, public_uuid, server_id, name, kind, created_at_ms, rev)
+                     VALUES (1, 'root', randomblob(16), 1, 'lib', 'master', 1, 2);
+                     INSERT INTO source_item
+                       (id, public_uuid, source_instance_id, item_kind, provider_key,
+                        first_seen_at_ms, current_recording_id, rev)
+                     VALUES (10, randomblob(16), 1, 'file', 'a.flac', 1, 104, 2);
+                     INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     VALUES (10, 104, 105, 'new', 2);
+                     INSERT INTO listener_recording_state
+                       (listener_id, recording_id, plays, loved_sources, updated_at_revision, rev)
+                     VALUES (1, 106, 5, 0, 2, 2);",
+                )?;
+                let _ = rev;
+                Ok(String::new())
+            })
+            .unwrap();
+
+        let history = History::new(&store);
+        let account = history
+            .ensure_service_account("lastfm", "tester", None)
+            .unwrap();
+        let batch = Batch {
+            records: vec![ImportRecord {
+                source_key: b"k-1".to_vec(),
+                played_at_ms: 1_794_770_000_000,
+                track: TrackText {
+                    artist: "Moss Arcade".to_owned(),
+                    album: Some("Tin Weather".to_owned()),
+                    title: "Paper Kites".to_owned(),
+                },
+                ids: Identifiers::default(),
+                payload_json: "{}".to_owned(),
+            }],
+            span: Span {
+                from_ms: 1_794_760_000_000,
+                to_ms: 1_794_780_000_000,
+            },
+            cursor: "{}".to_owned(),
+        };
+        history
+            .ingest(Observations::Imports {
+                account,
+                batch: &batch,
+                full: false,
+            })
+            .unwrap();
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
+
+        // Force an unbind then re-bind via `match_library_for` and verify scoped sync.
+        store
+            .write(req("test.unbind"), |write| {
+                write.connection().execute(
+                    "DELETE FROM placement WHERE source_item_id IN (
+                       SELECT id FROM source_item WHERE item_kind = 'scrobble_subject'
+                     )",
+                    [],
+                )?;
+                write.connection().execute(
+                    "UPDATE source_item SET current_recording_id = NULL
+                     WHERE item_kind = 'scrobble_subject'",
+                    [],
+                )?;
+                Ok(String::new())
+            })
+            .unwrap();
+        assert_eq!(history.match_library_for(account).unwrap(), 1);
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
+        let (matched_plays, unrelated_rev): (i64, i64) = store
+            .read(|conn| {
+                let p: i64 = conn.query_row(
+                    "SELECT plays FROM listener_recording_state WHERE recording_id = 104",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let u: i64 = conn.query_row(
+                    "SELECT updated_at_revision FROM listener_recording_state
+                     WHERE recording_id = 106",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((p, u))
+            })
+            .unwrap();
+        assert_eq!(matched_plays, 1);
+        assert_eq!(unrelated_rev, 2);
+
+        // Spotify apply + undo should run `derive_every_play` without invoking commit hook.
+        let run = crate::Id::from_bytes([7_u8; 16]);
+        let streams = vec![SpotifyStream {
+            ended_at: 1_794_771_180_000,
+            ms_played: 180_000,
+            track_uri: "spotify:track:123".to_owned(),
+            title: "Paper Kites".to_owned(),
+            artist: "Moss Arcade".to_owned(),
+            album: Some("Tin Weather".to_owned()),
+            reason_start: None,
+            reason_end: None,
+            shuffle: Some(false),
+            skipped: Some(false),
+            offline: Some(false),
+            offline_timestamp: None,
+            incognito: Some(false),
+            platform: Some(Platform::Mac),
+            hardware_kind: None,
+            via: Some(PlayedVia::App),
+        }];
+        history
+            .apply_streams(req("test.apply"), run, streams, "test".to_owned())
+            .unwrap();
+        history.undo_streams(req("test.undo"), run).unwrap();
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
+    }
 }

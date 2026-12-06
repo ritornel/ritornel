@@ -211,4 +211,48 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
     )
     expect(False, "replica=true table missing replica_columns in tables.toml")
 
+    # Arbitrary search_text_* ordinary tables must still be classified (only FTS5 shadows are exempt).
+    write(root / "schema/tables.toml", rep_manifest)
+    write(
+        root / "schema/replica.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL) STRICT;\n"
+        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'trigram remove_diacritics 1');\n",
+    )
+    write(
+        root / "schema/library.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL, "
+        "path TEXT NOT NULL) STRICT;\n"
+        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'trigram remove_diacritics 1');\n",
+    )
+    expect(True, "matching search_text FTS5 trigram tokenizer and columns across library and replica")
+
+    write(
+        root / "schema/library.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL, "
+        "path TEXT NOT NULL) STRICT;\n"
+        "CREATE TABLE search_text_archive (id INTEGER PRIMARY KEY) STRICT;\n"
+        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'trigram remove_diacritics 1');\n",
+    )
+    expect(False, "unclassified non-shadow search_text_archive table in library.sql")
+
+    write(
+        root / "schema/library.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL, "
+        "path TEXT NOT NULL) STRICT;\n"
+        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'trigram remove_diacritics 1');\n",
+    )
+    write(
+        root / "schema/replica.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL) STRICT;\n"
+        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'unicode61');\n",
+    )
+    expect(False, "replica.sql search_text tokenizer mismatch")
+
+    write(
+        root / "schema/replica.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL) STRICT;\n"
+        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, tokenize = 'trigram remove_diacritics 1');\n",
+    )
+    expect(False, "replica.sql search_text missing album column")
+
 sys.exit(1 if failed else 0)
