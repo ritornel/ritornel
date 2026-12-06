@@ -223,6 +223,114 @@ pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     ritornel_windows::file::rename_through(from, to)
 }
 
+/// Returns whether an opened `file` and link-resolved `other` share the same volume and file ID.
+pub(crate) fn same_opened_file(file: &File, other: &Path) -> std::io::Result<bool> {
+    let ida = ritornel_windows::file::id_of(file)?;
+    let idb = match ritornel_windows::file::id(other) {
+        Ok(id) => id,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(ida == idb)
+}
+
+pub(crate) use ritornel_windows::folder::copy_dacl_if_present as copy_dir_security;
+
+/// Replaces `to` (missing or an empty directory) with `from`, preserving any existing `to` DACL.
+pub(crate) fn replace_empty_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    ritornel_windows::folder::replace_empty_dir(from, to)
+}
+
+pub(crate) fn open_lock_file_no_follow(path: &Path) -> std::io::Result<File> {
+    ritornel_windows::folder::open_lock_file(path)
+}
+
+/// An opened subdirectory held by handle with non-zero list access and no delete sharing.
+pub(crate) struct OpenedSubdir {
+    handle: File,
+    id: (u64, u64),
+}
+
+impl OpenedSubdir {
+    pub(crate) fn open_regular(&self, name: &str) -> std::io::Result<File> {
+        ritornel_windows::folder::open_pinned_file_in(&self.handle, name.as_ref())
+    }
+
+    pub(crate) fn list_regular_files(&self) -> std::io::Result<Vec<String>> {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        let mut names = Vec::new();
+        for entry in ritornel_windows::folder::list(&self.handle)? {
+            if entry.is_link() || (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "directory contains non-regular entry",
+                ));
+            }
+            let file_name = entry.name;
+            let s = file_name.to_str().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 entry name")
+            })?;
+            names.push(s.to_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub(crate) fn remove_verified(
+        self,
+        parent: &Path,
+        name: &str,
+        expected_files: &[String],
+        delete_last: Option<&str>,
+    ) -> std::io::Result<()> {
+        use std::ffi::OsStr;
+        let mut files = self.list_regular_files()?;
+        let mut want = expected_files.to_vec();
+        want.sort();
+        if files != want {
+            return Err(std::io::Error::other(
+                "directory contents changed before removal",
+            ));
+        }
+        if let Some(last) = delete_last
+            && let Some(pos) = files.iter().position(|f| f == last)
+        {
+            let tail = files.remove(pos);
+            files.push(tail);
+        }
+        for file in &files {
+            ritornel_windows::folder::delete_verified_in(
+                &self.handle,
+                OsStr::new(file),
+                None,
+                false,
+            )?;
+        }
+        let expected_id = self.id;
+        drop(self);
+        let parent_dir = ritornel_windows::folder::open_root(parent)?;
+        ritornel_windows::folder::delete_verified_in(
+            &parent_dir,
+            OsStr::new(name),
+            Some(expected_id),
+            true,
+        )
+    }
+}
+
+pub(crate) fn open_root_subdir(path: &Path) -> std::io::Result<OpenedSubdir> {
+    let handle = ritornel_windows::folder::open_root(path)?;
+    let id = ritornel_windows::file::id_of(&handle)?;
+    Ok(OpenedSubdir { handle, id })
+}
+
+pub(crate) fn open_subdir_no_follow(parent: &Path, name: &str) -> std::io::Result<OpenedSubdir> {
+    let parent_dir = ritornel_windows::folder::open_root(parent)?;
+    let handle = ritornel_windows::folder::open_pinned_in(&parent_dir, std::ffi::OsStr::new(name))?;
+    let id = ritornel_windows::file::id_of(&handle)?;
+    Ok(OpenedSubdir { handle, id })
+}
+
 /// Files inherit access from their directory, including the default under
 /// the user's LocalAppData. A custom directory keeps the access its owner chose.
 pub(crate) fn close_to_others(_path: &Path) -> std::io::Result<()> {

@@ -172,6 +172,40 @@ pub(crate) fn apply(library: &Library, policy: &Policy) -> Option<Library> {
     apply_with_probes(library, policy, &mut [], &[])
 }
 
+pub(crate) fn contradicted_albums(library: &Library) -> BTreeSet<&str> {
+    let conflicts = |claim: Option<i64>, disc| claim.is_some_and(|n| n != 1 && n != disc);
+    library
+        .items
+        .iter()
+        .filter(|item| !item.retired)
+        .filter_map(|item| {
+            let album = item.facts.album.as_deref()?;
+            let (_, disc) = disc_in_title(album)?;
+            conflicts(item.facts.disc, disc).then_some(album)
+        })
+        .collect()
+}
+
+pub(crate) fn apply_album_disc_title(
+    facts: &mut Facts,
+    contradicted: &BTreeSet<&str>,
+    keep_title: bool,
+    keep_disc: bool,
+) {
+    if let Some(album) = facts.album.as_deref()
+        && !contradicted.contains(album)
+        && let Some((title, disc)) = disc_in_title(album)
+        && !facts.disc.is_some_and(|n| n != 1 && n != disc)
+    {
+        if !keep_title {
+            facts.album = Some(title);
+        }
+        if !keep_disc {
+            facts.disc = Some(disc);
+        }
+    }
+}
+
 /// Return a library with implied discs, or `None` when both disc rules are off.
 /// Apply the title rule to each replacement in place. Replacements have no
 /// release assignment or folder position of their own.
@@ -186,38 +220,14 @@ pub(crate) fn apply_with_probes(
     }
     let mut implied = library.clone();
     if policy.disc_from_album_title {
-        let conflicts = |claim: Option<i64>, disc| claim.is_some_and(|n| n != 1 && n != disc);
         // A conflicting disc tag anywhere in the library keeps the album
         // title intact for every file that shares it.
-        let contradicted: BTreeSet<&str> = library
-            .items
-            .iter()
-            .filter(|item| !item.retired)
-            .filter_map(|item| {
-                let album = item.facts.album.as_deref()?;
-                let (_, disc) = disc_in_title(album)?;
-                conflicts(item.facts.disc, disc).then_some(album)
-            })
-            .collect();
-        let apply_title = |facts: &mut Facts, keep_title: bool, keep_disc: bool| {
-            if let Some(album) = facts.album.as_deref()
-                && !contradicted.contains(album)
-                && let Some((title, disc)) = disc_in_title(album)
-                && !conflicts(facts.disc, disc)
-            {
-                if !keep_title {
-                    facts.album = Some(title);
-                }
-                if !keep_disc {
-                    facts.disc = Some(disc);
-                }
-            }
-        };
+        let contradicted = contradicted_albums(library);
         // A held title or disc number is left as it is.
         for item in implied.items.iter_mut().filter(|item| !item.retired) {
             let (title, disc) = (holds(item, "album"), holds(item, "disc_number"));
             if !(title && disc) {
-                apply_title(&mut item.facts, title, disc);
+                apply_album_disc_title(&mut item.facts, &contradicted, title, disc);
             }
         }
         // A replacement's disc tag affects only its own title. It cannot
@@ -225,7 +235,7 @@ pub(crate) fn apply_with_probes(
         // item's held title or disc number is left as it is, as above.
         for (at, facts) in probes.iter_mut().enumerate() {
             let (title, disc) = keeps.get(at).copied().unwrap_or_default();
-            apply_title(facts, title, disc);
+            apply_album_disc_title(facts, &contradicted, title, disc);
         }
     }
     if policy.discs_from_folders {

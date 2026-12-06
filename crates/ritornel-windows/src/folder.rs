@@ -7,7 +7,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::Path;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -18,11 +20,18 @@ use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
     UNICODE_STRING,
 };
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, GetSecurityDescriptorControl,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    SetKernelObjectSecurity, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
-    GetFileInformationByHandleEx, SYNCHRONIZE,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+    FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo, FileFullDirectoryInfo,
+    FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, READ_CONTROL, SYNCHRONIZE,
+    SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -44,6 +53,307 @@ pub enum Open {
 /// still be read, written, renamed and deleted by others. A name that is
 /// empty, `.` or `..`, or holds a separator, a colon or a NUL, is refused.
 pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result<File> {
+    let (access, mut options) = match open {
+        Open::Folder => (
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE,
+        ),
+        Open::Read => (FILE_GENERIC_READ, 0),
+        Open::Attributes => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0),
+    };
+    if !follow {
+        options |= FILE_OPEN_REPARSE_POINT;
+    }
+    open_in_raw(
+        dir,
+        name,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        options | FILE_SYNCHRONOUS_IO_NONALERT,
+    )
+}
+
+/// Opens a configured root directory at `path` (following symlinks on the root itself),
+/// pinning a handle so every child operation inside stays link-safe.
+pub fn open_root(path: &Path) -> io::Result<File> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "target is not a directory",
+        ));
+    }
+    Ok(file)
+}
+
+/// Opens a regular non-link file `name` inside `dir` for reading without following reparse points.
+pub fn open_pinned_file_in(dir: &File, name: &OsStr) -> io::Result<File> {
+    let file = open_in_raw(
+        dir,
+        name,
+        FILE_GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )?;
+    if crate::file::is_link(&file)? || !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Opens or creates a regular non-link lock file without truncating or following reparse points.
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "lock target is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if crate::file::is_link(&file)? || !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "lock target is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_dacl(handle: &File) -> io::Result<(Vec<u8>, u32)> {
+    let mut needed = 0u32;
+    // SAFETY: queries required buffer length for the handle's DACL.
+    unsafe {
+        GetKernelObjectSecurity(
+            handle.as_raw_handle() as HANDLE,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` is at least `needed` bytes and writable for `GetKernelObjectSecurity`.
+    let ok = unsafe {
+        GetKernelObjectSecurity(
+            handle.as_raw_handle() as HANDLE,
+            DACL_SECURITY_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut control = 0u16;
+    let mut rev = 0u32;
+    // SAFETY: `buf` holds a valid security descriptor returned by `GetKernelObjectSecurity`.
+    let got_ctrl = unsafe {
+        GetSecurityDescriptorControl(buf.as_ptr() as PSECURITY_DESCRIPTOR, &mut control, &mut rev)
+    };
+    if got_ctrl == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let flags = DACL_SECURITY_INFORMATION
+        | if (control & SE_DACL_PROTECTED) != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+    Ok((buf, flags))
+}
+
+fn write_dacl(handle: &File, sd: &[u8], flags: u32) -> io::Result<()> {
+    // SAFETY: `handle` is open with `WRITE_DAC` and `sd` is a valid security descriptor.
+    let ok = unsafe {
+        SetKernelObjectSecurity(
+            handle.as_raw_handle() as HANDLE,
+            flags,
+            sd.as_ptr() as PSECURITY_DESCRIPTOR,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Copies any existing non-link empty target directory's full DACL onto `to`
+/// before sensitive files are staged into `to`.
+pub fn copy_dacl_if_present(from_target: &Path, to_dir: &Path) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(from_target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(m) => m,
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    let from_handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(from_target)?;
+    if crate::file::is_link(&from_handle)? || !list(&from_handle)?.is_empty() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    let (sd, dacl_flags) = read_dacl(&from_handle)?;
+    let to_handle = std::fs::OpenOptions::new()
+        .access_mode(WRITE_DAC | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(to_dir)?;
+    write_dacl(&to_handle, &sd, dacl_flags)
+}
+
+/// Replaces missing or empty `to` with `from`, preserving any existing `to` DACL.
+pub fn replace_empty_dir(from: &Path, to: &Path) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(to) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return crate::file::rename_through(from, to);
+        }
+        Err(e) => return Err(e),
+        Ok(m) => m,
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    let to_handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL | DELETE | SYNCHRONIZE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(to)?;
+    if crate::file::is_link(&to_handle)? || !list(&to_handle)?.is_empty() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    let (sd, dacl_flags) = read_dacl(&to_handle)?;
+
+    let from_dir = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | WRITE_DAC | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(from)?;
+    for entry in list(&from_dir)? {
+        let child = open_in_raw(
+            &from_dir,
+            &entry.name,
+            WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        write_dacl(&child, &sd, dacl_flags)?;
+    }
+    write_dacl(&from_dir, &sd, dacl_flags)?;
+    drop(from_dir);
+    drop(to_handle);
+
+    std::fs::remove_dir(to)?;
+    if let Err(err) = crate::file::rename_through(from, to) {
+        if std::fs::create_dir(to).is_ok()
+            && let Ok(recreated) = std::fs::OpenOptions::new()
+                .access_mode(WRITE_DAC)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(to)
+        {
+            let _ = write_dacl(&recreated, &sd, dacl_flags);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Opens a single non-link subdirectory `name` inside `dir` with non-zero list
+/// access and no delete/rename sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE`).
+pub fn open_pinned_in(dir: &File, name: &OsStr) -> io::Result<File> {
+    let file = open_in_raw(
+        dir,
+        name,
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )?;
+    if crate::file::is_link(&file)? || !file.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "target is not a regular directory",
+        ));
+    }
+    Ok(file)
+}
+
+/// Opens `name` inside `dir` without following reparse points, checks its type
+/// and optional volume+file ID on the open handle, and marks it for deletion.
+pub fn delete_verified_in(
+    dir: &File,
+    name: &OsStr,
+    expected_id: Option<(u64, u64)>,
+    is_dir: bool,
+) -> io::Result<()> {
+    let dir_flag = if is_dir { FILE_DIRECTORY_FILE } else { 0 };
+    let file = open_in_raw(
+        dir,
+        name,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        0,
+        dir_flag | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )?;
+    if crate::file::is_link(&file)? || file.metadata()?.is_dir() != is_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "entry type mismatch before delete",
+        ));
+    }
+    if let Some(expected) = expected_id
+        && crate::file::id_of(&file)? != expected
+    {
+        return Err(io::Error::other(
+            "directory identity changed before removal",
+        ));
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(u32::MAX);
+    // SAFETY: `file` is open with `DELETE`, `info` is valid for `size` bytes.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_in_raw(
+    dir: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    options: u32,
+) -> io::Result<File> {
     let wide: Vec<u16> = name.encode_wide().collect();
     let plain = !wide.is_empty()
         && name != "."
@@ -72,19 +382,6 @@ pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result
         SecurityDescriptor: std::ptr::null(),
         SecurityQualityOfService: std::ptr::null(),
     };
-    let (access, mut options) = match open {
-        Open::Folder => (
-            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_DIRECTORY_FILE,
-        ),
-        Open::Read => (FILE_GENERIC_READ, 0),
-        Open::Attributes => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0),
-    };
-    // Synchronous, as the standard library's own handles are.
-    options |= FILE_SYNCHRONOUS_IO_NONALERT;
-    if !follow {
-        options |= FILE_OPEN_REPARSE_POINT;
-    }
     let mut handle: HANDLE = std::ptr::null_mut();
     // SAFETY: plain data, for which all zeroes is valid.
     let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
@@ -98,7 +395,7 @@ pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result
             &mut status,
             std::ptr::null(),
             0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            share,
             FILE_OPEN,
             options,
             std::ptr::null(),

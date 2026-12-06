@@ -97,7 +97,7 @@ struct LegacyInventedPayload {
     tags: BTreeMap<String, String>,
 }
 
-fn extract_from_payload(
+pub(super) fn extract_from_payload(
     payload_json: &str,
     duration_ms: Option<i64>,
 ) -> Result<(Vec<Claim>, GainTags), Error> {
@@ -285,6 +285,15 @@ fn load_entity_members(
     ))
 }
 
+/// Cover priority ranking: front embedded cover > external sidecar > other embedded.
+pub(super) fn cover_rank(embedded: bool, picture_type: Option<i64>) -> u8 {
+    match (embedded, picture_type) {
+        (true, Some(3)) => 0,
+        (false, _) => 1,
+        (true, _) => 2,
+    }
+}
+
 /// Shared item + cover + facts loader for both full hydration (`since = None`)
 /// and incremental durable sync (`since = Some(rev)`).
 fn load_items(
@@ -341,11 +350,7 @@ fn load_items(
         ))
     })? {
         let (item, picture, embedded, kind) = row?;
-        let rank = match (embedded, kind) {
-            (true, Some(3)) => 0,
-            (false, _) => 1,
-            (true, _) => 2,
-        };
+        let rank = cover_rank(embedded, kind);
         let slot = covers.entry(item).or_insert((rank, picture));
         if rank < slot.0 {
             *slot = (rank, picture);
@@ -381,19 +386,9 @@ fn load_items(
                     Facts::from_claims(&claims)
                 } else {
                     let json: String = payload_stmt.query_row([rev_id], |r| r.get(0))?;
-                    let (claims, gain) = if json.trim() == "{}" {
-                        let claims = match &cached {
-                            Some((_, saved)) => serde_json::from_str(saved)?,
-                            None => Vec::new(),
-                        };
-                        (claims, None)
-                    } else {
-                        let (claims, gain) = extract_from_payload(&json, duration_ms)?;
-                        (claims, Some(gain))
-                    };
-                    let mut upsert = facts_upsert(rev_id, &claims)?;
-                    upsert.gain = gain;
-                    pending_facts.push(upsert);
+                    let fallback = cached.as_ref().map(|(_, s)| s.as_str());
+                    let claims =
+                        push_extracted_fact(rev_id, &json, duration_ms, fallback, pending_facts)?;
                     Facts::from_claims(&claims)
                 }
             }
@@ -413,6 +408,55 @@ fn load_items(
         });
     }
     Ok(items)
+}
+
+fn push_extracted_fact(
+    rev_id: i64,
+    json: &str,
+    duration_ms: Option<i64>,
+    fallback_json: Option<&str>,
+    pending_facts: &mut Vec<FactsUpsert>,
+) -> Result<Vec<Claim>, Error> {
+    let (claims, gain) = if json.trim() == "{}" {
+        let claims = match fallback_json {
+            Some(saved) => serde_json::from_str(saved)?,
+            None => Vec::new(),
+        };
+        (claims, None)
+    } else {
+        let (claims, gain) = extract_from_payload(json, duration_ms)?;
+        (claims, Some(gain))
+    };
+    let mut upsert = facts_upsert(rev_id, &claims)?;
+    upsert.gain = gain;
+    pending_facts.push(upsert);
+    Ok(claims)
+}
+
+pub(super) fn load_all_missing_facts(
+    connection: &Connection,
+    pending_facts: &mut Vec<FactsUpsert>,
+) -> Result<(), Error> {
+    let seen: HashSet<i64> = pending_facts.iter().map(|f| f.revision_id).collect();
+    let mut stmt = connection.prepare(
+        "SELECT sr.id, CAST(zstd_decompress(sr.payload_zstd) AS TEXT), aa.duration_ms
+         FROM source_item_revision sr
+         JOIN source_item si ON si.id = sr.source_item_id
+         LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+         LEFT JOIN source_item_facts f ON f.revision_id = sr.id
+         WHERE si.item_kind = 'file' AND f.revision_id IS NULL
+         ORDER BY sr.id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let rev_id: i64 = row.get(0)?;
+        if !seen.contains(&rev_id) {
+            let json: String = row.get(1)?;
+            let duration_ms: Option<i64> = row.get(2)?;
+            push_extracted_fact(rev_id, &json, duration_ms, None, pending_facts)?;
+        }
+    }
+    Ok(())
 }
 
 fn load_raw_curation(connection: &Connection) -> Result<Vec<(i64, String, String)>, Error> {
@@ -736,6 +780,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         raw_curation.clone(),
         &HashSet::new(),
         Some(&mut base_facts),
+        false,
     )?;
 
     shown.search = rows(
@@ -833,7 +878,7 @@ pub(crate) fn reset_answers_for_undo(
         })
         .cloned()
         .collect();
-    crate::curation_store::apply_active_decision_rows(library, answer_rows, undone, None)
+    crate::curation_store::apply_active_decision_rows(library, answer_rows, undone, None, false)
 }
 
 impl ResidentCatalog {
@@ -877,7 +922,7 @@ impl ResidentCatalog {
         )
     }
 
-    fn reset_and_apply_curation(&mut self) -> Result<(), Error> {
+    pub(super) fn reset_and_apply_curation(&mut self, rebuild_derived: bool) -> Result<(), Error> {
         clear_answer_ledger(&mut self.library, &self.base_facts);
         self.base_facts.clear();
         self.library.edits.clear();
@@ -899,6 +944,7 @@ impl ResidentCatalog {
             self.raw_curation.clone(),
             &HashSet::new(),
             Some(&mut self.base_facts),
+            rebuild_derived,
         )
     }
 
@@ -1045,7 +1091,7 @@ impl ResidentCatalog {
                     self.raw_curation = decisions;
                 }
                 if curation_changed || (items_changed && !self.raw_curation.is_empty()) {
-                    self.reset_and_apply_curation()?;
+                    self.reset_and_apply_curation(false)?;
                 }
 
                 self.hydrated_rev = rev;
@@ -1157,6 +1203,9 @@ impl ResidentCatalog {
                 ),
             );
             self.library.groups.entry(gid).or_default();
+        }
+        for gid in patch.unshown_groups {
+            self.shown.groups.remove(&gid);
         }
         for (o, &id) in res.releases.iter().zip(&patch.release_rows) {
             let rid = ReleaseKey::from_raw(id);

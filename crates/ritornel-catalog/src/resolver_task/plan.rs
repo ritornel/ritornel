@@ -3,20 +3,24 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use ritornel_domain::catalog::{
+    DormantEvidence, DormantItemEvidence, pick_dormant_revision, resolve_dormant,
+};
 use ritornel_domain::key::{
-    ArtistIdKey, EntityKey, ImageKey, RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey,
-    TrackKey,
+    ArtistIdKey, AudioAssetKey, CreditKey, EntityKey, ImageKey, RecordingKey, ReleaseGroupKey,
+    ReleaseKey, SourceItemKey, TrackKey,
 };
 use ritornel_domain::library::{ArtistKeyKind, Kind, Library, Ref, Resolution, Successor};
 use ritornel_domain::normalize::normalize;
-use ritornel_domain::{EXTRACTOR_VERSION, NORMALIZER_VERSION};
+use ritornel_domain::{EXTRACTOR_VERSION, Facts, NORMALIZER_VERSION};
 use ritornel_store::{
     AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection, HistoryInputs,
     InvalidationSet,
 };
+use rusqlite::OptionalExtension;
 
 use super::resident::{EntityMembers, FactsUpsert, Shown};
-use super::{Resolved, versions};
+use super::{ExplicitMode, Resolved, versions};
 use crate::Error;
 
 pub(super) fn year(date: Option<&str>) -> Option<u32> {
@@ -48,6 +52,7 @@ pub(crate) struct Plan {
     appearances: Vec<bool>,
     search: Vec<Option<(String, String, String)>>,
     unsearchable: Vec<TrackKey>,
+    unshown_groups: Vec<ReleaseGroupKey>,
     rekeyed: Vec<(ArtistIdKey, Option<String>)>,
     artist_key_writes: Vec<(usize, ArtistKeyKind, String)>,
     stale_artist_key_deletes: Vec<(ArtistIdKey, String)>,
@@ -58,6 +63,7 @@ pub(crate) struct Plan {
     unrecorded_empties: EntityMembers,
     history: HistoryInputs,
     versions: bool,
+    rebuild_library: Option<Box<Library>>,
     resolver: i64,
 }
 
@@ -80,6 +86,7 @@ pub(super) struct CommittedPatch {
     pub(super) appearance_rows: Vec<i64>,
     pub(super) search_updates: Vec<(TrackKey, (String, String, String))>,
     pub(super) unsearchable: Vec<TrackKey>,
+    pub(super) unshown_groups: Vec<ReleaseGroupKey>,
     pub(super) resolved_successors: BTreeMap<i64, (&'static str, i64)>,
     pub(super) after_live: EntityMembers,
     pub(super) rekeyed: Vec<(ArtistIdKey, Option<String>)>,
@@ -94,7 +101,14 @@ impl Plan {
         shown: &Shown,
         resolver: i64,
     ) -> Self {
-        Self::build(resolution, library, shown, resolver, Vec::new(), false)
+        Self::build(
+            resolution,
+            library,
+            shown,
+            resolver,
+            Vec::new(),
+            ExplicitMode::Resolve,
+        )
     }
 
     pub(crate) fn resolution(&self) -> &Resolution {
@@ -107,8 +121,12 @@ impl Plan {
         shown: &Shown,
         resolver: i64,
         facts_upserts: Vec<FactsUpsert>,
-        wipe_display: bool,
+        mode: ExplicitMode,
     ) -> Self {
+        let reproject_all = mode != ExplicitMode::Resolve;
+        let wipe_display = mode == ExplicitMode::RebuildDisplay;
+        let rebuild_library =
+            (mode == ExplicitMode::RebuildDerived).then(|| Box::new(library.clone()));
         let credit = |at: Option<usize>| at.and_then(|i| resolution.credits.get(i)).map(|c| c.r);
         let release = |at: Option<usize>| at.and_then(|i| resolution.releases.get(i)).map(|r| r.r);
 
@@ -126,7 +144,7 @@ impl Plan {
                     let names = old.into_iter().chain([o.name.as_str()]);
                     history.names.extend(names.map(str::to_owned));
                 }
-                wipe_display
+                reproject_all
                     || held
                         != Some(&(
                             Some(o.name.clone()),
@@ -148,7 +166,7 @@ impl Plan {
                 match held {
                     Some((t, c)) => {
                         o.projected
-                            && (wipe_display || *t != o.title || !same_ref(credit(o.credit), *c))
+                            && (reproject_all || *t != o.title || !same_ref(credit(o.credit), *c))
                     }
                     None => true,
                 }
@@ -158,7 +176,7 @@ impl Plan {
         for o in &resolution.groups {
             let marks =
                 serde_json::to_string(&o.secondary_types).unwrap_or_else(|_| "[]".to_owned());
-            match (!wipe_display)
+            match (!reproject_all)
                 .then(|| o.r.row().and_then(|r| shown.groups.get(&r)))
                 .flatten()
             {
@@ -196,7 +214,7 @@ impl Plan {
                         history.entities.push(r.raw());
                     }
                 }
-                if wipe_display {
+                if reproject_all {
                     return true;
                 }
                 match held {
@@ -216,13 +234,19 @@ impl Plan {
         let fold = crate::list::fold::fold;
         for o in &resolution.appearances {
             let held = o.r.row().and_then(|r| shown.appearances.get(&r));
+            let link_changed = o.r.row().is_some_and(|r| {
+                library.appearances.get(&r).is_none_or(|(er, erel)| {
+                    !same_ref(Some(o.recording), Some(*er)) || !same_ref(release(o.release), *erel)
+                })
+            });
             if let Some(r) = o.r.row()
                 && held.is_none_or(|(_, c, ..)| !same_ref(credit(o.credit), *c))
             {
                 history.entities.push(r.raw());
             }
             appearances.push(
-                wipe_display
+                reproject_all
+                    || link_changed
                     || match held {
                         Some((t, c, d, tr, dur, add)) => {
                             *t != o.title
@@ -247,7 +271,7 @@ impl Plan {
                     .map(fold)
                     .unwrap_or_default(),
             );
-            let indexed = (!wipe_display)
+            let indexed = (!reproject_all)
                 .then(|| o.r.row().and_then(|r| shown.search.get(&r)))
                 .flatten();
             search.push((indexed != Some(&text)).then_some(text));
@@ -256,9 +280,11 @@ impl Plan {
         let bound: HashSet<TrackKey> = resolution
             .items
             .iter()
-            .filter_map(|i| i.appearance.and_then(Ref::row))
+            .zip(&library.items)
+            .filter(|(_, src)| !src.retired)
+            .filter_map(|(i, _)| i.appearance.and_then(Ref::row))
             .collect();
-        let mut unsearchable: Vec<TrackKey> = if wipe_display {
+        let mut unsearchable: Vec<TrackKey> = if reproject_all {
             Vec::new()
         } else {
             shown
@@ -270,6 +296,26 @@ impl Plan {
         };
         unsearchable.sort_unstable();
 
+        let live_groups: HashSet<ReleaseGroupKey> =
+            resolution.groups.iter().filter_map(|g| g.r.row()).collect();
+        let mut unshown_groups: Vec<ReleaseGroupKey> = if reproject_all {
+            Vec::new()
+        } else {
+            let grouped_releases: HashSet<ReleaseGroupKey> =
+                library.releases.values().map(|ex| ex.group).collect();
+            shown
+                .groups
+                .iter()
+                .filter(|(r, (p, s, d, y, rel, _))| {
+                    !live_groups.contains(r)
+                        && !grouped_releases.contains(r)
+                        && (p.is_some() || s != "[]" || d.is_some() || y.is_some() || rel.is_some())
+                })
+                .map(|(r, _)| *r)
+                .collect()
+        };
+        unshown_groups.sort_unstable();
+
         let old_successors = shown.successors.clone();
         let successors_changed = resolution.successors.len() != old_successors.len()
             || resolution.successors.iter().any(|s| match s.successor {
@@ -277,7 +323,7 @@ impl Plan {
                 Ref::New(_) => true,
             });
 
-        history.everything = wipe_display || successors_changed;
+        history.everything = reproject_all || successors_changed;
 
         let mut artist_key_writes = Vec::new();
         let mut stale_artist_key_deletes = Vec::new();
@@ -410,6 +456,7 @@ impl Plan {
             appearances,
             search,
             unsearchable,
+            unshown_groups,
             rekeyed,
             artist_key_writes,
             stale_artist_key_deletes,
@@ -420,6 +467,7 @@ impl Plan {
             unrecorded_empties,
             history,
             versions: false,
+            rebuild_library,
             resolver,
         };
         let stale = shown
@@ -454,6 +502,7 @@ impl Plan {
             || any(&self.appearances)
             || self.search.iter().any(Option::is_some)
             || !self.unsearchable.is_empty()
+            || !self.unshown_groups.is_empty()
     }
 
     pub(super) fn new_entities(&self) -> Vec<&'static str> {
@@ -523,6 +572,19 @@ impl Plan {
 
         if self.wipe_display {
             wipe_live_display(conn, rev)?;
+        }
+        if self.rebuild_library.is_some() {
+            for sql in [
+                "INSERT OR IGNORE INTO artist (id, public_id, rev)
+                 SELECT id, public_uuid, ?1 FROM entity WHERE kind = 'artist'",
+                "INSERT OR IGNORE INTO recording (id, public_id, rev)
+                 SELECT id, public_uuid, ?1 FROM entity WHERE kind = 'recording'",
+                "INSERT OR IGNORE INTO release_group (id, public_id,
+                        display_secondary_types_json, rev)
+                 SELECT id, public_uuid, '[]', ?1 FROM entity WHERE kind = 'release_group'",
+            ] {
+                conn.execute(sql, [rev])?;
+            }
         }
 
         let res = &self.resolution;
@@ -703,6 +765,14 @@ impl Plan {
             let group = group_rows.get(o.group).copied().ok_or_else(missing)?;
             let row = match o.r {
                 Ref::Row(r) => {
+                    if self.rebuild_library.is_some() {
+                        conn.prepare_cached(
+                            "INSERT OR IGNORE INTO release
+                               (id, public_id, release_group_id, rev)
+                             SELECT id, public_uuid, ?2, ?3 FROM entity WHERE id = ?1",
+                        )?
+                        .execute((r.raw(), group, rev))?;
+                    }
                     if dirty {
                         conn.prepare_cached(
                             "UPDATE release SET release_group_id = ?2, display_title = ?3,
@@ -777,15 +847,29 @@ impl Plan {
             let rel_id = release(o.release)?;
             let row = match o.r {
                 Ref::Row(r) => {
-                    if dirty {
+                    if self.rebuild_library.is_some() {
                         conn.prepare_cached(
-                            "UPDATE track SET display_title = ?2,
-                                    display_artist_credit_id = ?3, display_disc_number = ?4,
-                                    display_track_number = ?5, display_duration_ms = ?6,
-                                    display_added_at_ms = ?7, rev = ?8 WHERE id = ?1",
+                            "INSERT OR IGNORE INTO track (id, public_id, recording_id, rev)
+                             SELECT id, public_uuid, ?2, ?3 FROM entity WHERE id = ?1",
                         )?
                         .execute((
                             r.raw(),
+                            recording(o.recording)?,
+                            rev,
+                        ))?;
+                    }
+                    if self.rebuild_library.is_some() || dirty {
+                        conn.prepare_cached(
+                            "UPDATE track SET recording_id = ?2, release_id = ?3,
+                                    display_title = ?4, display_artist_credit_id = ?5,
+                                    display_disc_number = ?6, display_track_number = ?7,
+                                    display_duration_ms = ?8, display_added_at_ms = ?9, rev = ?10
+                             WHERE id = ?1",
+                        )?
+                        .execute((
+                            r.raw(),
+                            recording(o.recording)?,
+                            rel_id,
                             &o.title,
                             credit(o.credit)?,
                             o.disc,
@@ -794,7 +878,9 @@ impl Plan {
                             o.added_at_ms,
                             rev,
                         ))?;
-                        done.displayed += 1;
+                        if dirty {
+                            done.displayed += 1;
+                        }
                     }
                     r.raw()
                 }
@@ -839,6 +925,19 @@ impl Plan {
         for row in &self.unsearchable {
             conn.prepare_cached("DELETE FROM search_text WHERE rowid = ?1")?
                 .execute([row.raw()])?;
+        }
+        for rg in &self.unshown_groups {
+            conn.prepare_cached(
+                "UPDATE release_group SET
+                    display_primary_type = NULL,
+                    display_secondary_types_json = '[]',
+                    display_first_date = NULL,
+                    display_first_year = NULL,
+                    display_release_id = NULL,
+                    rev = ?2
+                 WHERE id = ?1",
+            )?
+            .execute((rg.raw(), rev))?;
         }
 
         let mut resolved_successors: BTreeMap<i64, (&'static str, i64)> = BTreeMap::new();
@@ -891,6 +990,10 @@ impl Plan {
                     ins.execute((entity, kind, target, rev))?;
                 }
             }
+        }
+
+        if let Some(library) = self.rebuild_library.as_deref() {
+            insert_dormant_entities(conn, rev, library, res, &artist_rows, &credit_rows)?;
         }
 
         let mut artist_key_inserts = Vec::new();
@@ -1044,18 +1147,25 @@ impl Plan {
                 history.entities.push(key.1.raw());
             }
         }
-        let delta = CatalogDurableDelta {
-            stale_artist_key_deletes,
-            artist_key_inserts,
-            bindings,
-            align_source_items: self.successors_changed,
-            origin_memory_inserts,
-            emptied_memory_deletes,
-            emptied_memory_inserts,
-            versions_json,
-            touched,
-            history,
-            result_json: serde_json::to_string(&done)?,
+        let delta = if self.rebuild_library.is_some() {
+            CatalogDurableDelta {
+                result_json: serde_json::to_string(&done)?,
+                ..CatalogDurableDelta::default()
+            }
+        } else {
+            CatalogDurableDelta {
+                stale_artist_key_deletes,
+                artist_key_inserts,
+                bindings,
+                align_source_items: self.successors_changed,
+                origin_memory_inserts,
+                emptied_memory_deletes,
+                emptied_memory_inserts,
+                versions_json,
+                touched,
+                history,
+                result_json: serde_json::to_string(&done)?,
+            }
         };
         let patch = CommittedPatch {
             resolved: done,
@@ -1068,6 +1178,7 @@ impl Plan {
             appearance_rows,
             search_updates,
             unsearchable: self.unsearchable,
+            unshown_groups: self.unshown_groups,
             resolved_successors,
             after_live,
             rekeyed: self.rekeyed,
@@ -1148,5 +1259,477 @@ fn wipe_live_display(conn: &CatalogProjection<'_>, rev: i64) -> Result<(), Error
         conn.execute(&sql, [rev])?;
     }
     conn.execute("DELETE FROM search_text", [])?;
+    Ok(())
+}
+
+fn memory_item_rev(
+    conn: &CatalogProjection<'_>,
+    table: &str,
+    entity_id: i64,
+) -> Result<Option<(i64, i64)>, Error> {
+    let sql = format!(
+        "SELECT source_item_id, rev FROM {table}
+         WHERE entity_id = ?1 ORDER BY rev DESC, source_item_id LIMIT 1"
+    );
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row([entity_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
+fn paired_entity(
+    conn: &CatalogProjection<'_>,
+    table: &str,
+    item_id: i64,
+    mem_rev: i64,
+    kind: &str,
+) -> Result<Option<i64>, Error> {
+    let sql = format!(
+        "SELECT m.entity_id FROM {table} m
+         JOIN entity e ON e.id = m.entity_id AND e.kind = ?3
+         WHERE m.source_item_id = ?1 AND m.rev = ?2
+         ORDER BY m.entity_id LIMIT 1"
+    );
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row((item_id, mem_rev, kind), |r| r.get(0))
+        .optional()?)
+}
+
+struct ItemFactsSnapshot {
+    audio: Option<AudioAssetKey>,
+    facts: Facts,
+    first_seen_at_ms: i64,
+    image_id: Option<ImageKey>,
+}
+
+fn load_item_facts(
+    conn: &CatalogProjection<'_>,
+    item_id: i64,
+    origin_rev: Option<i64>,
+    emptied_rev: Option<i64>,
+) -> Result<Option<ItemFactsSnapshot>, Error> {
+    let Some((current_rev_id, retired, seen)) = conn
+        .prepare_cached(
+            "SELECT current_revision_id, retired_at_ms IS NOT NULL, first_seen_at_ms
+             FROM source_item WHERE id = ?1",
+        )?
+        .query_row([item_id], |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut rev_stmt = conn.prepare_cached(
+        "SELECT id, rev FROM source_item_revision
+         WHERE source_item_id = ?1 ORDER BY rev DESC, id DESC",
+    )?;
+    let revisions: Vec<(i64, i64)> = rev_stmt
+        .query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let rev_stamps: Vec<i64> = revisions.iter().map(|&(_, r)| r).collect();
+    let current_idx =
+        current_rev_id.and_then(|cid| revisions.iter().position(|&(id, _)| id == cid));
+    let Some(rev_id) =
+        pick_dormant_revision(&rev_stamps, origin_rev, emptied_rev, retired, current_idx)
+            .and_then(|idx| revisions.get(idx).map(|&(id, _)| id))
+    else {
+        return Ok(None);
+    };
+    let Some((audio_id, json, dur, payload_json)) = conn
+        .prepare_cached(
+            "SELECT sr.audio_asset_id, f.claims_json, aa.duration_ms,
+                    CASE WHEN f.claims_json IS NULL
+                         THEN CAST(zstd_decompress(sr.payload_zstd) AS TEXT) END
+             FROM source_item_revision sr
+             LEFT JOIN source_item_facts f ON f.revision_id = sr.id
+             LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+             WHERE sr.id = ?1",
+        )?
+        .query_row([rev_id], |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut facts = if let Some(json) = json {
+        let claims: Vec<ritornel_domain::Claim> = serde_json::from_str(&json)?;
+        Facts::from_claims(&claims)
+    } else if let Some(text) = payload_json {
+        let (claims, _) = super::resident::extract_from_payload(&text, dur)?;
+        Facts::from_claims(&claims)
+    } else {
+        Facts::default()
+    };
+    if facts.duration_ms.is_none() {
+        facts.duration_ms = dur;
+    }
+    let mut img_stmt = conn.prepare_cached(
+        "SELECT ri.image_id, ri.source_kind = 'embedded', ri.picture_type
+         FROM revision_image ri
+         WHERE ri.revision_id = ?1
+         ORDER BY ri.position",
+    )?;
+    let mut best: Option<(u8, ImageKey)> = None;
+    for r in img_stmt.query_map([rev_id], |row| {
+        Ok((
+            ImageKey::from_raw(row.get(0)?),
+            row.get::<_, bool>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+        ))
+    })? {
+        let (pic, embedded, ptype) = r?;
+        let rank = super::resident::cover_rank(embedded, ptype);
+        if best.is_none_or(|(b, _)| rank < b) {
+            best = Some((rank, pic));
+        }
+    }
+    Ok(Some(ItemFactsSnapshot {
+        audio: audio_id.map(AudioAssetKey::from_raw),
+        facts,
+        first_seen_at_ms: seen,
+        image_id: best.map(|(_, pic)| pic),
+    }))
+}
+
+fn query_ids(conn: &CatalogProjection<'_>, sql: &str) -> Result<Vec<i64>, Error> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn entity_ids(conn: &CatalogProjection<'_>, sql: &str) -> Result<Vec<(i64, Vec<u8>)>, Error> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn load_item_evidence(
+    conn: &CatalogProjection<'_>,
+    item_id: i64,
+    origin: Option<(i64, i64)>,
+    emptied: Option<(i64, i64)>,
+) -> Result<Option<DormantItemEvidence>, Error> {
+    let origin_for_item = origin.filter(|o| o.0 == item_id);
+    let emptied_for_item = emptied.filter(|e| e.0 == item_id);
+    let origin_rev = origin_for_item.map(|o| o.1);
+    let emptied_rev = emptied_for_item.map(|e| e.1);
+    let Some(snap) = load_item_facts(conn, item_id, origin_rev, emptied_rev)? else {
+        return Ok(None);
+    };
+    let pair = |kind: &str| -> Result<Option<i64>, Error> {
+        if let Some((eid, erev)) = emptied_for_item
+            && let Some(hit) = paired_entity(conn, "entity_emptied_memory", eid, erev, kind)?
+        {
+            return Ok(Some(hit));
+        }
+        if let Some((oid, orev)) = origin_for_item {
+            return paired_entity(conn, "entity_origin_memory", oid, orev, kind);
+        }
+        Ok(None)
+    };
+    Ok(Some(DormantItemEvidence {
+        source_item: SourceItemKey::from_raw(item_id),
+        audio: snap.audio,
+        facts: snap.facts,
+        cover: snap.image_id,
+        first_seen_at_ms: snap.first_seen_at_ms,
+        paired_recording: pair("recording")?.map(RecordingKey::from_raw),
+        paired_release: pair("release")?.map(ReleaseKey::from_raw),
+        paired_group: pair("release_group")?.map(ReleaseGroupKey::from_raw),
+        emptied_rev,
+    }))
+}
+
+/// Reconstructs derived catalog rows for dormant/retired/merged entities by
+/// delegating all domain decisions to `ritornel_domain::catalog::resolve_dormant`.
+fn insert_dormant_entities(
+    conn: &CatalogProjection<'_>,
+    rev: i64,
+    library: &Library,
+    live: &Resolution,
+    live_artists: &[i64],
+    live_credits: &[i64],
+) -> Result<(), Error> {
+    let dormant_artists = query_ids(
+        conn,
+        "SELECT id FROM artist WHERE display_name IS NULL ORDER BY id",
+    )?;
+    let dormant_recs = query_ids(
+        conn,
+        "SELECT id FROM recording WHERE display_title IS NULL ORDER BY id",
+    )?;
+    let dormant_rels = entity_ids(
+        conn,
+        "SELECT e.id, e.public_uuid FROM entity e
+         LEFT JOIN release r ON r.id = e.id
+         WHERE e.kind = 'release' AND r.id IS NULL
+           AND (EXISTS (SELECT 1 FROM entity_origin_memory m WHERE m.entity_id = e.id)
+             OR EXISTS (SELECT 1 FROM entity_emptied_memory m WHERE m.entity_id = e.id)
+             OR EXISTS (SELECT 1 FROM entity_successor s
+                        WHERE s.entity_id = e.id OR s.successor_id = e.id))
+         ORDER BY e.id",
+    )?;
+    let dormant_rgs = query_ids(
+        conn,
+        "SELECT id FROM release_group WHERE display_release_id IS NULL ORDER BY id",
+    )?;
+    let dormant_tracks = entity_ids(
+        conn,
+        "SELECT e.id, e.public_uuid FROM entity e
+         LEFT JOIN track t ON t.id = e.id
+         WHERE e.kind = 'track' AND t.id IS NULL
+           AND (EXISTS (SELECT 1 FROM placement p WHERE p.track_id = e.id)
+             OR EXISTS (SELECT 1 FROM history_adjustment h WHERE h.track_id = e.id)
+             OR EXISTS (SELECT 1 FROM device_object d WHERE d.track_id = e.id)
+             OR EXISTS (SELECT 1 FROM sync_action s WHERE s.track_id = e.id)
+             OR EXISTS (SELECT 1 FROM entity_origin_memory m WHERE m.entity_id = e.id)
+             OR EXISTS (SELECT 1 FROM entity_emptied_memory m WHERE m.entity_id = e.id)
+             OR EXISTS (SELECT 1 FROM entity_successor s
+                        WHERE s.entity_id = e.id OR s.successor_id = e.id))
+         ORDER BY e.id",
+    )?;
+
+    let mut evidence = DormantEvidence {
+        live_artists: live_artists
+            .iter()
+            .copied()
+            .map(ArtistIdKey::from_raw)
+            .collect(),
+        live_credits: live_credits
+            .iter()
+            .copied()
+            .map(CreditKey::from_raw)
+            .collect(),
+        artists: dormant_artists
+            .into_iter()
+            .map(ArtistIdKey::from_raw)
+            .collect(),
+        release_groups: dormant_rgs
+            .into_iter()
+            .map(ReleaseGroupKey::from_raw)
+            .collect(),
+        recording_merges: crate::curation_store::recording_merge_revs(conn)?,
+        ..DormantEvidence::default()
+    };
+
+    for rec_id in dormant_recs {
+        let emptied = memory_item_rev(conn, "entity_emptied_memory", rec_id)?;
+        let origin = memory_item_rev(conn, "entity_origin_memory", rec_id)?;
+        let placement_item: Option<i64> = if origin.is_none() && emptied.is_none() {
+            conn.prepare_cached(
+                "SELECT p.source_item_id FROM placement p
+                 JOIN source_item si ON si.id = p.source_item_id
+                 WHERE p.recording_id = ?1
+                 ORDER BY si.retired_at_ms IS NOT NULL, si.first_seen_at_ms, p.source_item_id
+                 LIMIT 1",
+            )?
+            .query_row([rec_id], |r| r.get(0))
+            .optional()?
+        } else {
+            None
+        };
+        let item = if let Some((it, _)) = origin.or(emptied) {
+            load_item_evidence(conn, it, origin, emptied)?
+        } else if let Some(it) = placement_item {
+            load_item_evidence(conn, it, None, None)?
+        } else {
+            None
+        };
+        evidence
+            .recordings
+            .push((RecordingKey::from_raw(rec_id), item));
+    }
+
+    let mut rel_uuids: HashMap<i64, Vec<u8>> = HashMap::new();
+    for (rel_id, public_uuid) in dormant_rels {
+        rel_uuids.insert(rel_id, public_uuid);
+        let emptied = memory_item_rev(conn, "entity_emptied_memory", rel_id)?;
+        let origin = memory_item_rev(conn, "entity_origin_memory", rel_id)?;
+        let item = if let Some((it, _)) = origin.or(emptied) {
+            load_item_evidence(conn, it, origin, emptied)?
+        } else {
+            None
+        };
+        evidence.releases.push((ReleaseKey::from_raw(rel_id), item));
+    }
+
+    let mut track_uuids: HashMap<i64, Vec<u8>> = HashMap::new();
+    for (tid, public_uuid) in dormant_tracks {
+        track_uuids.insert(tid, public_uuid);
+        let emptied = memory_item_rev(conn, "entity_emptied_memory", tid)?;
+        let origin = memory_item_rev(conn, "entity_origin_memory", tid)?;
+        let fallback_item: Option<i64> = if emptied.is_none() && origin.is_none() {
+            conn.prepare_cached(
+                "SELECT source_item_id FROM (
+                    SELECT 0 AS prio, source_item_id, source_item_id AS tie
+                    FROM placement WHERE track_id = ?1
+                    UNION ALL
+                    SELECT 1 AS prio, source_item_id, id AS tie
+                    FROM device_object WHERE track_id = ?1
+                    UNION ALL
+                    SELECT 2 AS prio, source_item_id, id AS tie
+                    FROM sync_action WHERE track_id = ?1
+                 ) ORDER BY prio, tie LIMIT 1",
+            )?
+            .query_row([tid], |r| r.get(0))
+            .optional()?
+        } else {
+            None
+        };
+        let item_id = emptied.or(origin).map(|x| x.0).or(fallback_item);
+        let item = if let Some(it) = item_id {
+            load_item_evidence(conn, it, origin, emptied)?
+        } else {
+            None
+        };
+        let mut pin_stmt = conn.prepare_cached(
+            "SELECT DISTINCT recording_id FROM (
+                SELECT recording_id FROM placement WHERE track_id = ?1
+                UNION ALL
+                SELECT recording_id FROM history_adjustment
+                WHERE track_id = ?1 AND recording_id IS NOT NULL
+             )",
+        )?;
+        let pinned_recs: Vec<RecordingKey> = pin_stmt
+            .query_map([tid], |r| r.get::<_, i64>(0))?
+            .map(|r| r.map(RecordingKey::from_raw))
+            .collect::<Result<_, _>>()?;
+        evidence
+            .tracks
+            .push((TrackKey::from_raw(tid), pinned_recs, item));
+    }
+
+    let dormant = resolve_dormant(library, live, &evidence).map_err(Error::Corrupt)?;
+
+    for a in &dormant.artists {
+        conn.prepare_cached(
+            "UPDATE artist SET display_name = ?2, display_sort_name = ?3,
+                    match_name = ?4, rev = ?5
+             WHERE id = ?1 AND display_name IS NULL",
+        )?
+        .execute((a.id.raw(), &a.name, &a.sort_name, &a.match_name, rev))?;
+    }
+
+    let mut new_credit_ids = Vec::with_capacity(dormant.new_credits.len());
+    for c in &dormant.new_credits {
+        conn.prepare_cached("INSERT INTO artist_credit (display_text, rev) VALUES (?1, ?2)")?
+            .execute((c.text.as_str(), rev))?;
+        let id = conn.last_insert_rowid();
+        let mut ins = conn.prepare_cached(
+            "INSERT INTO artist_credit_name
+               (artist_credit_id, position, artist_id, credited_name, join_phrase, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for (pos, (aid, name, join)) in c.names.iter().enumerate() {
+            ins.execute((id, pos as i64, aid.raw(), name, join, rev))?;
+        }
+        new_credit_ids.push(id);
+    }
+    let credit_id = |c: Option<Ref<CreditKey>>| -> Result<Option<i64>, Error> {
+        match c {
+            None => Ok(None),
+            Some(Ref::Row(k)) => Ok(Some(k.raw())),
+            Some(Ref::New(idx)) => new_credit_ids
+                .get(idx)
+                .copied()
+                .ok_or(Error::Corrupt("missing dormant artist credit"))
+                .map(Some),
+        }
+    };
+
+    for rec in &dormant.recordings {
+        conn.prepare_cached(
+            "UPDATE recording SET display_title = ?2, display_artist_credit_id = ?3, rev = ?4
+             WHERE id = ?1 AND display_title IS NULL",
+        )?
+        .execute((rec.id.raw(), &rec.title, credit_id(rec.credit)?, rev))?;
+    }
+
+    for rel in &dormant.releases {
+        let uuid = rel_uuids
+            .get(&rel.id.raw())
+            .ok_or(Error::Corrupt("missing dormant release public_id"))?;
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO release
+               (id, public_id, release_group_id, display_title, display_artist_credit_id,
+                display_date, display_year, display_image_id, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?
+        .execute((
+            rel.id.raw(),
+            uuid.as_slice(),
+            rel.group.raw(),
+            &rel.title,
+            credit_id(rel.credit)?,
+            &rel.date,
+            rel.year,
+            rel.image.map(ImageKey::raw),
+            rev,
+        ))?;
+    }
+
+    for rg in &dormant.groups {
+        let sec_json = serde_json::to_string(&rg.secondary_types)?;
+        conn.prepare_cached(
+            "UPDATE release_group SET
+                display_primary_type = ?2,
+                display_secondary_types_json = ?3,
+                display_first_date = ?4,
+                display_first_year = ?5,
+                display_release_id = ?6,
+                presentation = ?7,
+                rev = ?8
+             WHERE id = ?1 AND display_release_id IS NULL",
+        )?
+        .execute((
+            rg.id.raw(),
+            &rg.primary_type,
+            &sec_json,
+            &rg.first_date,
+            rg.first_year,
+            rg.display_release.raw(),
+            &rg.presentation,
+            rev,
+        ))?;
+    }
+
+    for trk in &dormant.tracks {
+        let uuid = track_uuids
+            .get(&trk.id.raw())
+            .ok_or(Error::Corrupt("missing dormant track public_id"))?;
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO track
+               (id, public_id, recording_id, release_id, display_title,
+                display_artist_credit_id, display_disc_number, display_track_number,
+                display_duration_ms, display_added_at_ms, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?
+        .execute((
+            trk.id.raw(),
+            uuid.as_slice(),
+            trk.recording.raw(),
+            trk.release.map(ReleaseKey::raw),
+            &trk.title,
+            credit_id(trk.credit)?,
+            trk.disc,
+            trk.track,
+            trk.duration_ms,
+            trk.added_at_ms,
+            rev,
+        ))?;
+    }
+
     Ok(())
 }

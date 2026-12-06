@@ -8,13 +8,16 @@
 //! either, and it is one file with no write-ahead log beside it, so it can
 //! be carried anywhere and opened as it is.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
-use rusqlite::{OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use sha2::{Digest, Sha256};
 
 use crate::migrate::{self, Migration};
 use crate::sqlite::Location;
-use crate::{Error, Id};
+use crate::{Error, Id, OsEntropy, SystemClock, WriteRequest};
 
 /// One of the two databases a data directory can hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,32 @@ fn has_table(db: &rusqlite::Connection, name: &str) -> Result<bool, Error> {
     Ok(db.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         [name],
+        |row| row.get(0),
+    )?)
+}
+
+/// Reads the highest recorded migration version in the database at `path`, if any.
+pub fn recorded_schema(path: &Path) -> Result<Option<i64>, Error> {
+    let Some(conn) = open_existing(path)? else {
+        return Ok(None);
+    };
+    Ok(migrate::recorded(&conn)
+        .ok()
+        .and_then(|rows| rows.last().map(|m| m.version)))
+}
+
+/// Returns whether `server.db` at `path` contains a `service_session` row for
+/// `service` (which remains present, unbound, across durable-only backups).
+pub fn has_service_session(path: &Path, service: &str) -> Result<bool, Error> {
+    let Some(conn) = open_existing(path)? else {
+        return Ok(false);
+    };
+    if !has_table(&conn, "service_session")? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM service_session WHERE service = ?1)",
+        [service],
         |row| row.get(0),
     )?)
 }
@@ -323,14 +352,28 @@ fn pending_in(
     Ok((from > 0 && from < known).then_some(Pending { from, to: known }))
 }
 
-/// Copies the database at `from` to a new file at `to`, which must not
-/// exist, and checks the copy. The source may be in use: the copy is of
-/// the last commit before it began.
-///
-/// The copy is synced to its disk before this returns, and a copy that
-/// fails SQLite's quick check is an error, so what is returned is a
-/// database that opens.
-pub fn copy_database(from: &Path, to: &Path) -> Result<(), Error> {
+/// Computes the lowercase SHA-256 hex digest of the file at `path`.
+pub fn sha256_file(path: &Path) -> Result<String, Error> {
+    let mut file = std::fs::File::open(path).map_err(Error::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buf).map_err(Error::Io)?;
+        if read == 0 {
+            break;
+        }
+        if let Some(chunk) = buf.get(..read) {
+            hasher.update(chunk);
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    Ok(hex)
+}
+
+fn vacuum_into(from: &Path, to: &Path) -> Result<(), Error> {
     let target = to.to_str().ok_or(Error::Invalid(
         "a backup's path must be text that SQLite can be given",
     ))?;
@@ -339,21 +382,341 @@ pub fn copy_database(from: &Path, to: &Path) -> Result<(), Error> {
     }
     let source = Location::File(from.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     source.execute("VACUUM INTO ?1", [target])?;
-    drop(source);
+    Ok(())
+}
+
+fn sync_file(path: &Path) -> Result<(), Error> {
     // Opened to write, as Windows asks of a file it is to flush.
     std::fs::OpenOptions::new()
         .write(true)
-        .open(to)
+        .open(path)
         .and_then(|file| file.sync_all())
-        .map_err(Error::Io)?;
+        .map_err(Error::Io)
+}
 
-    let copy = Location::File(to.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+fn sync_and_quick_check(path: &Path) -> Result<(), Error> {
+    sync_file(path)?;
+
+    let copy = Location::File(path.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let verdict: String = copy.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
     if verdict == "ok" {
         Ok(())
     } else {
         Err(Error::Corrupt("the copy failed SQLite's quick check"))
     }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Copies the database at `from` to a new file at `to`, which must not
+/// exist, and checks the copy. The source may be in use: the copy is of
+/// the last commit before it began.
+///
+/// The copy is synced to its disk before this returns, and a copy that
+/// fails SQLite's quick check is an error, so what is returned is a
+/// database that opens.
+pub fn copy_database(from: &Path, to: &Path) -> Result<(), Error> {
+    vacuum_into(from, to)?;
+    sync_and_quick_check(to)
+}
+
+fn vacuum_mutate<T>(
+    from: &Path,
+    to: &Path,
+    foreign_keys: bool,
+    f: impl FnOnce(&Connection) -> Result<T, Error>,
+) -> Result<T, Error> {
+    vacuum_into(from, to)?;
+    let conn = Location::File(to.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    if !foreign_keys {
+        conn.pragma_update(None, "foreign_keys", false)?;
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match f(&conn) {
+        Ok(value) => {
+            conn.execute_batch("COMMIT; VACUUM;")?;
+            drop(conn);
+            sync_and_quick_check(to)?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            drop(conn);
+            let _ = std::fs::remove_file(to);
+            Err(err)
+        }
+    }
+}
+
+/// Creates a durable-only online backup of `server.db` at `to`, clearing
+/// non-backup cache tables and unbinding scrobbling atomically in one
+/// transaction before compacting, syncing, and running `PRAGMA quick_check`.
+pub fn copy_durable_server(from: &Path, to: &Path) -> Result<bool, Error> {
+    vacuum_mutate(from, to, true, |conn| {
+        for t in ritornel_store::SERVER_TABLES.iter().filter(|t| !t.backup) {
+            if has_table(conn, t.name)? {
+                conn.execute(&format!("DELETE FROM {}", quote_ident(t.name)), [])?;
+            }
+        }
+        crate::service_session::unbind_copy(conn)
+    })
+}
+
+fn ensure_library_settled(conn: &Connection) -> Result<(), Error> {
+    if has_table(conn, "library_meta")?
+        && conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM library_meta
+                 WHERE id = 1
+                   AND (projected_catalog_revision != catalog_revision
+                        OR history_rebuild_pending != 0)
+             )",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(Error::Invalid(
+            "library has unsettled catalog or history rebuild revisions; retry once settled",
+        ));
+    }
+    Ok(())
+}
+
+/// Creates a durable-only online backup of `library.db` at `to`, applying the
+/// restore scrobble hold and dropping all derived catalog/history tables plus
+/// `search_text` atomically in one transaction before compacting, syncing, and
+/// running `PRAGMA quick_check`.
+pub fn copy_durable_library(from: &Path, to: &Path, taken_at_ms: i64) -> Result<bool, Error> {
+    let source = Location::File(from.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    ensure_library_settled(&source)?;
+    drop(source);
+    vacuum_mutate(from, to, false, |conn| {
+        ensure_library_settled(conn)?;
+        let held = ritornel_history::hold_sending(conn, taken_at_ms)?;
+        for name in ritornel_store::LIBRARY_TABLES
+            .iter()
+            .filter(|t| !t.backup)
+            .map(|t| t.name)
+            .chain(std::iter::once("search_text"))
+        {
+            conn.execute(&format!("DROP TABLE IF EXISTS {}", quote_ident(name)), [])?;
+        }
+        Ok(held)
+    })
+}
+
+fn prepare_derived_library_schema(conn: &Connection) -> Result<(), Error> {
+    let mut reference = Location::memory()
+        .open(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
+    migrate::run(&mut reference, Database::Library.migrations(), &SystemClock)?;
+    let expected: Vec<(String, String, String, String)> = reference
+        .prepare(
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema
+             WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'
+             ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, rowid",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    let existing: BTreeSet<(String, String)> = conn
+        .prepare("SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (kind, name, tbl, sql) in expected {
+        if existing.contains(&(kind, name)) {
+            continue;
+        }
+        let derived = tbl == "search_text"
+            || tbl.starts_with("search_text_")
+            || ritornel_store::library_table(&tbl).is_some_and(|t| !t.backup);
+        if !derived {
+            return Err(Error::Corrupt(
+                "backup library.db is missing a durable schema object",
+            ));
+        }
+        if !tbl.starts_with("search_text_") {
+            conn.execute_batch(&sql)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_foreign_keys(conn: &Connection) -> Result<(), Error> {
+    if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(Error::Corrupt(
+            "the restored database failed SQLite's foreign-key check",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies a restored `server.db` in place (migration ledger, all server
+/// tables, foreign keys, durability sync, and `PRAGMA quick_check`).
+pub fn verify_server_database(restored_db: &Path) -> Result<(), Error> {
+    let conn = Location::File(restored_db.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    migrate::verify(&conn, Database::Server.migrations())?;
+    for t in ritornel_store::SERVER_TABLES {
+        if !has_table(&conn, t.name)? {
+            return Err(Error::Corrupt(
+                "backup server.db is missing an expected table",
+            ));
+        }
+    }
+    check_foreign_keys(&conn)?;
+    drop(conn);
+    sync_and_quick_check(restored_db)
+}
+
+fn copy_derived_tables(restored: &Connection, built: &Path, backup_rev: i64) -> Result<(), Error> {
+    let built_str = built
+        .to_str()
+        .ok_or(Error::Invalid("scratch database path must be valid UTF-8"))?;
+    restored.pragma_update(None, "foreign_keys", false)?;
+    restored.execute("ATTACH ?1 AS built", [built_str])?;
+    let work = (|| -> Result<(), Error> {
+        restored.execute_batch("BEGIN IMMEDIATE")?;
+        for t in ritornel_store::LIBRARY_TABLES.iter().filter(|t| !t.backup) {
+            let q = quote_ident(t.name);
+            let cols: Vec<String> = restored
+                .prepare(&format!(
+                    "SELECT name FROM pragma_table_info({q}) ORDER BY cid"
+                ))?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let into = cols
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let from = cols
+                .iter()
+                .map(|c| {
+                    if c == "rev" {
+                        "?1".into()
+                    } else {
+                        quote_ident(c)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("INSERT INTO main.{q} ({into}) SELECT {from} FROM built.{q}");
+            if cols.iter().any(|c| c == "rev") {
+                restored.execute(&sql, [backup_rev])?;
+            } else {
+                restored.execute(&sql, [])?;
+            }
+        }
+        restored.execute(
+            "INSERT INTO main.search_text (rowid, title, artist, album)
+             SELECT rowid, title, artist, album FROM built.search_text",
+            [],
+        )?;
+        restored.execute_batch("COMMIT")?;
+        Ok(())
+    })();
+    if work.is_err() {
+        let _ = restored.execute_batch("ROLLBACK");
+    }
+    let _ = restored.execute_batch("DETACH built");
+    restored.pragma_update(None, "foreign_keys", true)?;
+    work
+}
+
+fn bind_scratch_hub(scratch: &Connection, backup_rev: i64) -> Result<Id, Error> {
+    scratch.execute(
+        "INSERT INTO server (public_id, name, created_at_ms, rev)
+         SELECT ?1, 'restore', 0, ?2 WHERE NOT EXISTS (SELECT 1 FROM server)",
+        (Id::from_bytes([1u8; 16]).as_bytes().as_slice(), backup_rev),
+    )?;
+    let (row_id, bytes): (i64, Vec<u8>) = scratch.query_row(
+        "SELECT id, public_id FROM server ORDER BY id LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    scratch.execute(
+        "UPDATE library_meta SET hub_server_id = ?1 WHERE id = 1",
+        [row_id],
+    )?;
+    <[u8; 16]>::try_from(bytes)
+        .map(Id::from_bytes)
+        .map_err(|_| Error::Corrupt("invalid server.public_id in backup library.db"))
+}
+
+/// Rebuilds `restored_db` in place from its staged durable snapshot, recreating
+/// all derived catalog and history tables plus `search_text` via catalog and
+/// history domain rebuilds in `scratch_dir` without mutating durable tables.
+pub fn restore_library_database(restored_db: &Path, scratch_dir: &Path) -> Result<(), Error> {
+    let restored =
+        Location::File(restored_db.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    migrate::verify(&restored, Database::Library.migrations())?;
+    prepare_derived_library_schema(&restored)?;
+    let meta: Option<(i64, i64, i64, Option<Vec<u8>>)> = restored
+        .query_row(
+            "SELECT m.rev, m.catalog_revision, m.projected_catalog_revision, s.public_id
+             FROM library_meta m LEFT JOIN server s ON s.id = m.hub_server_id WHERE m.id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    if let Some((backup_rev, cat_rev, proj_rev, server_bytes)) = meta {
+        if proj_rev != cat_rev {
+            return Err(Error::Corrupt(
+                "backup library has unsettled catalog revisions",
+            ));
+        }
+        let scratch = scratch_dir.join("rebuild.db");
+        let build = (|| -> Result<(), Error> {
+            std::fs::copy(restored_db, &scratch).map_err(Error::Io)?;
+            let server_id = match server_bytes {
+                Some(bytes) => <[u8; 16]>::try_from(bytes)
+                    .map(Id::from_bytes)
+                    .map_err(|_| Error::Corrupt("invalid server_id in library_meta"))?,
+                None => {
+                    let conn =
+                        Location::File(scratch.clone()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                    bind_scratch_hub(&conn, backup_rev)?
+                }
+            };
+            let store = crate::LibraryStore::open(
+                &scratch,
+                server_id,
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+            )?;
+            let req = WriteRequest {
+                method: "backup.restore",
+                command: None,
+                client: None,
+            };
+            store.rebuild_derived(req)?;
+            store
+                .history()
+                .rebuild_history(req, false, |_| String::new())?;
+            store.close()?;
+            copy_derived_tables(&restored, &scratch, backup_rev)
+        })();
+        let mut cleanup_err = None;
+        for ext in ["", "-wal", "-shm", "-journal"] {
+            let mut p = scratch.as_os_str().to_os_string();
+            p.push(ext);
+            if let Err(e) = std::fs::remove_file(p)
+                && e.kind() != std::io::ErrorKind::NotFound
+                && cleanup_err.is_none()
+            {
+                cleanup_err = Some(Error::Io(e));
+            }
+        }
+        build?;
+        if let Some(err) = cleanup_err {
+            return Err(err);
+        }
+    }
+    check_foreign_keys(&restored)?;
+    restored.execute_batch("VACUUM")?;
+    drop(restored);
+    sync_and_quick_check(restored_db)
 }
 
 /// Holds back scrobbling per account in `copy`, a backup's copy of a library
@@ -367,11 +730,7 @@ pub fn hold_sending(copy: &Path, taken_at_ms: i64) -> Result<bool, Error> {
     let connection = Location::File(copy.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let held = ritornel_history::hold_sending(&connection, taken_at_ms)?;
     drop(connection);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(copy)
-        .and_then(|file| file.sync_all())
-        .map_err(Error::Io)?;
+    sync_file(copy)?;
     Ok(held)
 }
 
@@ -386,584 +745,10 @@ pub fn unbind_scrobbling(copy: &Path) -> Result<bool, Error> {
     let connection = Location::File(copy.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let unbound = crate::service_session::unbind_copy(&connection)?;
     drop(connection);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(copy)
-        .and_then(|file| file.sync_all())
-        .map_err(Error::Io)?;
+    sync_file(copy)?;
     Ok(unbound)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::testing::FixedClock;
-    use crate::{OsEntropy, ServerStore};
-
-    struct Scratch(std::path::PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let path = tempfile::Builder::new()
-                .prefix(&format!("ritornel-engine-backup-{name}-"))
-                .tempdir()
-                .unwrap()
-                .keep();
-            Self(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    const NOW_MS: i64 = 1_763_000_000_000;
-
-    fn open(path: &Path) -> ServerStore {
-        ServerStore::open(path, Arc::new(FixedClock::at(NOW_MS)), Arc::new(OsEntropy)).unwrap()
-    }
-
-    #[test]
-    fn migration_state_tracks_commits_in_the_wal_and_ignores_rolled_back_updates() {
-        let scratch = Scratch::new("migration-state");
-        let path = scratch.0.join("server.db");
-        drop(open(&path));
-        let writer = rusqlite::Connection::open(&path).unwrap();
-        writer
-            .execute_batch(
-                "PRAGMA journal_mode=DELETE;
-                 INSERT INTO observation_outbox (
-                   listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                   source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
-                   start_reason, start_position_ms, track_duration_ms, context_kind,
-                   shuffle, checkpoint_position_ms, checkpoint_at_ms,
-                   end_position_ms, end_reason, ended_at_ms,
-                   next_attempt_at_ms, queued_at_ms)
-                 VALUES
-                   (x'01010101010101010101010101010101', zeroblob(16), zeroblob(16), zeroblob(16),
-                    zeroblob(16), zeroblob(16), 'master', zeroblob(16), 1, 0, 0, zeroblob(16),
-                    'user_pick', 0, 1, 'manual', 0, 0, 0, 0, 'finished', 0, 0, 0),
-                   (x'02020202020202020202020202020202', zeroblob(16), zeroblob(16), zeroblob(16),
-                    zeroblob(16), zeroblob(16), 'master', zeroblob(16), 1, 0, 0, zeroblob(16),
-                    'user_pick', 0, 1, 'manual', 0, 0, 0, 0, 'finished', 0, 0, 0)",
-            )
-            .unwrap();
-        let state = || MigrationState::read(&path, &scratch.0.join("library.db")).unwrap();
-        let before = state();
-        writer.execute_batch("PRAGMA journal_mode=WAL").unwrap();
-        assert_eq!(state(), before);
-        writer
-            .execute_batch(
-                "BEGIN; UPDATE observation_outbox SET attempts = attempts + 1 WHERE id = 1",
-            )
-            .unwrap();
-        assert_eq!(state(), before);
-        writer.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(state(), before);
-        writer
-            .execute(
-                "UPDATE observation_outbox SET attempts = attempts + 1 WHERE id = 1",
-                [],
-            )
-            .unwrap();
-        assert_ne!(state(), before);
-        writer
-            .execute_batch(
-                r#"INSERT INTO command_receipt
-            (command_uuid, request_fingerprint, method, result_json, created_at_ms)
-            VALUES (zeroblob(16), zeroblob(32), 'playback.move', '{"status":"accepted"}', 0)"#,
-            )
-            .unwrap();
-        let accepted = state();
-        writer
-            .execute(
-                r#"UPDATE command_receipt SET result_json = '{"status":"done"}'"#,
-                [],
-            )
-            .unwrap();
-        assert!(
-            !accepted
-                .unchanged(&path, &scratch.0.join("library.db"))
-                .unwrap()
-        );
-    }
-
-    /// A queue's entries are not hashed one by one: the revision of the
-    /// player's session stands for them, whichever player's they are.
-    #[test]
-    fn migration_state_tracks_every_players_queue_and_open_listen() {
-        let scratch = Scratch::new("migration-state-players");
-        let server = scratch.0.join("server.db");
-        let library = scratch.0.join("library.db");
-        drop(open(&server));
-        let db = rusqlite::Connection::open(&server).unwrap();
-        for player in [1_u8, 2] {
-            db.execute(
-                "INSERT INTO playback_session (player_uuid, updated_at_ms) VALUES (?1, 0)",
-                [[player; 16]],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO queue_entry
-                   (player_uuid, public_uuid, appearance_uuid, position, context_kind, added_at_ms)
-                 VALUES (?1, zeroblob(16), zeroblob(16), 1, 'manual', 0)",
-                [[player; 16]],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO observation_outbox
-                   (listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid,
-                    asset_uuid, copy_kind, source_item_uuid, source_revision_no, started_at_ms,
-                    started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
-                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms)
-                 VALUES (?1, zeroblob(16), zeroblob(16), ?1, zeroblob(16), zeroblob(16), 'master',
-                         zeroblob(16), 1, 0, 0, zeroblob(16), 'user_pick', 0, 1, 'manual', 0, 0, 0)",
-                [[player; 16]],
-            )
-            .unwrap();
-        }
-        for player in [1_u8, 2] {
-            for (table, change) in [
-                ("playback_session", "queue_revision = queue_revision + 1"),
-                ("queue_entry", "failed_reason = 'missing'"),
-                ("observation_outbox", "ms_played = ms_played + 5000"),
-                (
-                    "observation_outbox",
-                    "end_position_ms = 0, end_reason = 'crash', ended_at_ms = 0, next_attempt_at_ms = 0, queued_at_ms = 0",
-                ),
-            ] {
-                let before = MigrationState::read(&server, &library).unwrap();
-                db.execute(
-                    &format!("UPDATE {table} SET {change} WHERE player_uuid = ?1"),
-                    [[player; 16]],
-                )
-                .unwrap();
-                assert!(
-                    !before.unchanged(&server, &library).unwrap(),
-                    "{table} of player {player}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_receipt_fingerprint_tracks_new_commands_as_older_receipts_expire() {
-        let scratch = Scratch::new("receipt-state");
-        let server = scratch.0.join("server.db");
-        let library = scratch.0.join("library.db");
-        let store = open(&server);
-        let db = rusqlite::Connection::open(&server).unwrap();
-        let record = |key: u8, at_ms: i64| {
-            db.execute(
-                "INSERT INTO command_receipt
-                 (command_uuid, request_fingerprint, method, result_json, created_at_ms)
-                 VALUES (?1, zeroblob(32), 'queue.clear', 'null', ?2)",
-                ([key; 16], at_ms),
-            )
-            .unwrap();
-        };
-        record(1, 0);
-        record(2, NOW_MS);
-        let snapshot = MigrationState::read(&server, &library).unwrap();
-        store.prune_receipts().unwrap();
-        let remaining: i64 = db
-            .query_row("SELECT count(*) FROM command_receipt", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(remaining, 1);
-        assert!(snapshot.unchanged(&server, &library).unwrap());
-        record(3, NOW_MS);
-        assert!(!snapshot.unchanged(&server, &library).unwrap());
-    }
-
-    #[test]
-    fn a_live_database_is_copied_whole_while_it_is_written() {
-        let scratch = Scratch::new("live");
-        let path = scratch.0.join("server.db");
-        let store = open(&path);
-        store.ensure_identity("desk").unwrap();
-        store.set_watching(false).unwrap();
-
-        // The store is open, its writer holds the file and its log, and
-        // what was committed is in the log rather than the file.
-        let copy = scratch.0.join("copy.db");
-        copy_database(&path, &copy).unwrap();
-        // One file, with nothing of a log beside it.
-        assert!(!scratch.0.join("copy.db-wal").exists());
-        let reopened = open(&copy);
-        assert!(!reopened.watching().unwrap());
-        assert_eq!(
-            reopened.ensure_identity("other").unwrap().0,
-            store.ensure_identity("desk").unwrap().0
-        );
-
-        // A copy is never written over anything.
-        assert!(matches!(
-            copy_database(&path, &copy),
-            Err(Error::Invalid(_))
-        ));
-    }
-
-    // A link to itself is a file whose details cannot be read, as one on a
-    // failing disk or in a folder closed to the server is; the link is
-    // made differently on each system, and on Windows only with a
-    // privilege a test does not have.
-    #[cfg(unix)]
-    #[test]
-    fn a_database_whose_details_cannot_be_read_is_an_error_and_not_nothing_to_migrate() {
-        let scratch = Scratch::new("unreadable");
-        let path = scratch.0.join("library.db");
-        std::os::unix::fs::symlink(&path, &path).unwrap();
-        assert!(pending_migrations(&path, Database::Library).is_err());
-    }
-
-    #[test]
-    fn a_server_put_back_from_a_backup_scrobbles_nothing_until_it_is_turned_on_again() {
-        use crate::{PlaceCheck, ScrobblingPlace, ServiceKey};
-        let scratch = Scratch::new("unbound");
-        let place = ScrobblingPlace::new("this machine", "/invented/data".to_owned());
-        let path = scratch.0.join("server.db");
-        let server = open(&path);
-        let account = Id::from_bytes([7; 16]);
-        // With no session that scrobbles, a copy is not changed.
-        let idle = scratch.0.join("idle.db");
-        copy_database(&path, &idle).unwrap();
-        assert!(!unbind_scrobbling(&idle).unwrap());
-
-        server
-            .save_service_session("lastfm", account, "someone", &ServiceKey::new("KEY"), false)
-            .unwrap();
-        server.set_scrobbling("lastfm", Some(&place)).unwrap();
-        let copy = scratch.0.join("copy.db");
-        copy_database(&path, &copy).unwrap();
-        assert!(unbind_scrobbling(&copy).unwrap());
-        // The server copied still scrobbles where it was turned on.
-        let check = |store: &ServerStore| {
-            store
-                .check_scrobbling_place("lastfm", Some(&place))
-                .unwrap()
-        };
-        assert_eq!(check(&server), PlaceCheck::Same);
-        drop(server);
-
-        // Put back, even where it was taken, it scrobbles nothing, as an
-        // older build that knows no place finds it too; this one says so
-        // once. Turned on again, it scrobbles there.
-        let restored = open(&copy);
-        let session = restored.service_session("lastfm").unwrap().unwrap();
-        assert_eq!(session.scrobble_from_ms, None);
-        assert_eq!(session.key.expose(), "KEY", "the session itself is kept");
-        assert_eq!(check(&restored), PlaceCheck::Restored);
-        assert_eq!(check(&restored), PlaceCheck::Same);
-        restored.set_scrobbling("lastfm", Some(&place)).unwrap();
-        assert_eq!(check(&restored), PlaceCheck::Same);
-    }
-
-    #[test]
-    fn a_library_put_back_from_a_backup_scrobbles_nothing_until_an_import_has_run() {
-        use crate::{Held, LibraryStore, WriteRequest};
-        let scratch = Scratch::new("held");
-        let clock = Arc::new(FixedClock::at(1_763_000_000_000));
-        let server = open(&scratch.0.join("server.db"));
-        let (identity, _) = server.ensure_identity("desk").unwrap();
-        let path = scratch.0.join("library.db");
-        let (library, _) = LibraryStore::create(
-            &path,
-            &identity,
-            WriteRequest {
-                method: "library.create",
-                command: None,
-                client: None,
-            },
-            |_| String::new(),
-            clock.clone(),
-            Arc::new(OsEntropy),
-        )
-        .unwrap();
-        // With no service accounts, a copy is not held.
-        let idle = scratch.0.join("idle.db");
-        copy_database(&path, &idle).unwrap();
-        assert!(!hold_sending(&idle, 1_762_000_000_000).unwrap());
-
-        // With two service accounts and zero pending deliveries (e.g. only
-        // unplanned, staged, or satellite outbox plays may exist), the copy
-        // holds each account independently.
-        let first = library
-            .history()
-            .ensure_service_account("lastfm", "someone", None)
-            .unwrap();
-        let second = library
-            .history()
-            .ensure_service_account("lastfm", "another", None)
-            .unwrap();
-        let copy = scratch.0.join("copy.db");
-        copy_database(&path, &copy).unwrap();
-        assert!(hold_sending(&copy, 1_762_000_000_000).unwrap());
-        // The library copied is not held.
-        assert_eq!(library.history().held_for_import(first).unwrap(), None);
-        assert_eq!(library.history().held_for_import(second).unwrap(), None);
-        assert_eq!(library.history().any_held_for_import().unwrap(), None);
-        drop(library);
-
-        // Put back and opened, each account is held from then on, and opened
-        // again it keeps that time.
-        let restored = LibraryStore::open(
-            &copy,
-            identity.server_id,
-            clock.clone(),
-            Arc::new(OsEntropy),
-        )
-        .unwrap();
-        // The backup copy also keeps the legacy global key for downgrade/revert
-        // safety; opening on this binary expands and removes the global key.
-        let has_legacy = || {
-            restored
-                .read(|connection| {
-                    Ok(connection.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM library_setting WHERE key = ?1)",
-                        [ritornel_history::test_helpers::HELD_SETTING],
-                        |row| row.get::<_, bool>(0),
-                    )?)
-                })
-                .unwrap()
-        };
-        assert!(has_legacy());
-        let held = Some(Held {
-            taken_at_ms: 1_762_000_000_000,
-            since_ms: Some(1_763_000_000_000),
-        });
-        assert_eq!(
-            restored.history().opened_restored(Some(first)).unwrap(),
-            held
-        );
-        assert!(!has_legacy());
-        clock.set(1_763_000_500_000);
-        assert_eq!(
-            restored.history().opened_restored(Some(first)).unwrap(),
-            held
-        );
-        assert_eq!(restored.history().held_for_import(first).unwrap(), held);
-        assert_eq!(restored.history().held_for_import(second).unwrap(), held);
-        // An import for the first account lifts only its hold, leaving the
-        // second account held until it syncs too. Once the active account is
-        // released (or when signed out after first open), a dormant orphan
-        // hold stays persisted without re-reporting a restore on later starts.
-        assert!(restored.history().release_hold(first).unwrap());
-        assert!(!restored.history().release_hold(first).unwrap());
-        assert_eq!(restored.history().held_for_import(first).unwrap(), None);
-        assert_eq!(restored.history().held_for_import(second).unwrap(), held);
-        assert_eq!(
-            restored.history().opened_restored(Some(first)).unwrap(),
-            None
-        );
-        assert_eq!(restored.history().opened_restored(None).unwrap(), None);
-        assert_eq!(
-            restored.history().opened_restored(Some(second)).unwrap(),
-            held
-        );
-        assert!(restored.history().release_hold(second).unwrap());
-        assert!(!restored.history().release_hold(second).unwrap());
-        assert_eq!(restored.history().held_for_import(second).unwrap(), None);
-        assert_eq!(
-            restored.history().opened_restored(Some(second)).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn the_ids_a_database_records_are_read_without_changing_it() {
-        let scratch = Scratch::new("recorded");
-        let server = scratch.0.join("server.db");
-        let library = scratch.0.join("library.db");
-        // Missing, then empty: none.
-        assert_eq!(recorded_id(&server, Database::Server).unwrap(), None);
-        std::fs::write(&server, b"").unwrap();
-        assert_eq!(recorded_id(&server, Database::Server).unwrap(), None);
-        std::fs::remove_file(&server).unwrap();
-
-        // A database with none of the table: none.
-        rusqlite::Connection::open(&library)
-            .unwrap()
-            .execute_batch("CREATE TABLE other (id INTEGER)")
-            .unwrap();
-        assert_eq!(recorded_id(&library, Database::Library).unwrap(), None);
-        std::fs::remove_file(&library).unwrap();
-
-        // The table, but no row yet: none.
-        let mut db = rusqlite::Connection::open(&server).unwrap();
-        migrate::run(
-            &mut db,
-            &migrate::SERVER[..1],
-            &FixedClock::at(1_763_000_000_000),
-        )
-        .unwrap();
-        drop(db);
-        assert_eq!(recorded_id(&server, Database::Server).unwrap(), None);
-        std::fs::remove_file(&server).unwrap();
-
-        // A server that knows itself.
-        let store = open(&server);
-        let (identity, _) = store.ensure_identity("desk").unwrap();
-        drop(store);
-        assert_eq!(
-            recorded_id(&server, Database::Server).unwrap(),
-            Some(identity.server_id)
-        );
-
-        // A v0.1 library, which this program imports rather than migrates,
-        // and which reading leaves as it was.
-        let mut db = rusqlite::Connection::open(&library).unwrap();
-        crate::testing::in_place(&mut db, 2);
-        db.execute_batch(include_str!(
-            "../../ritornel-migrate/tests/fixtures/library/0002.sql"
-        ))
-        .unwrap();
-        drop(db);
-        let before = std::fs::read(&library).unwrap();
-        assert_eq!(
-            recorded_id(&library, Database::Library).unwrap(),
-            Some(Id::from_bytes([0x02; 16]))
-        );
-        assert!(
-            pending_migrations(&library, Database::Library)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(std::fs::read(&library).unwrap(), before);
-    }
-
-    #[test]
-    fn the_id_of_a_database_in_use_is_its_last_commit_and_reading_it_changes_nothing() {
-        let scratch = Scratch::new("recorded-wal");
-        let path = scratch.0.join("server.db");
-        let mut writer = rusqlite::Connection::open(&path).unwrap();
-        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-        // What is committed stays in the log, not the file.
-        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        migrate::run(
-            &mut writer,
-            &migrate::SERVER[..1],
-            &FixedClock::at(1_763_000_000_000),
-        )
-        .unwrap();
-        writer
-            .execute(
-                "INSERT INTO server_identity
-                   (id, server_uuid, secret_signing_key, public_key, name, created_at_ms)
-                 VALUES (1, ?1, zeroblob(32), zeroblob(32), 'desk', 0)",
-                [vec![0x0a_u8; 16]],
-            )
-            .unwrap();
-        let log = scratch.0.join("server.db-wal");
-        assert!(std::fs::metadata(&log).unwrap().len() > 0);
-        // And a change not yet committed.
-        writer
-            .execute_batch(
-                "BEGIN; UPDATE server_identity SET server_uuid = zeroblob(16) WHERE id = 1",
-            )
-            .unwrap();
-        let before = (std::fs::read(&path).unwrap(), std::fs::read(&log).unwrap());
-
-        assert_eq!(
-            recorded_id(&path, Database::Server).unwrap(),
-            Some(Id::from_bytes([0x0a; 16]))
-        );
-        assert_eq!(
-            (std::fs::read(&path).unwrap(), std::fs::read(&log).unwrap()),
-            before
-        );
-        writer.execute_batch("ROLLBACK").unwrap();
-    }
-
-    #[test]
-    fn a_file_that_is_not_a_database_has_no_id_to_read() {
-        let scratch = Scratch::new("recorded-corrupt");
-        let path = scratch.0.join("library.db");
-        std::fs::write(&path, b"not a database at all ".repeat(200)).unwrap();
-        assert!(recorded_id(&path, Database::Library).is_err());
-    }
-
-    #[test]
-    fn only_a_database_with_data_and_an_older_schema_is_pending() {
-        let scratch = Scratch::new("pending");
-        let path = scratch.0.join("server.db");
-        // Missing, then empty: nothing to lose.
-        assert_eq!(pending_migrations(&path, Database::Server).unwrap(), None);
-        std::fs::write(&path, b"").unwrap();
-        assert_eq!(pending_migrations(&path, Database::Server).unwrap(), None);
-
-        // Up to date.
-        drop(open(&path));
-        assert_eq!(pending_migrations(&path, Database::Server).unwrap(), None);
-
-        // A program that knows one migration more would take it forward.
-        let connection = Location::File(path.clone())
-            .open(OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-        let mut newer = migrate::SERVER.to_vec();
-        let current = crate::SERVER_SCHEMA_VERSION;
-        newer.push(Migration {
-            version: current + 1,
-            name: "next",
-            sql: "",
-        });
-        assert_eq!(
-            pending_in(&connection, &newer).unwrap(),
-            Some(Pending {
-                from: current,
-                to: current + 1
-            })
-        );
-        // And one that knows fewer would refuse to open it, so there is
-        // nothing to copy for.
-        assert_eq!(pending_in(&connection, &[]).unwrap(), None);
-    }
-
-    #[cfg(feature = "portable-sync")]
-    mod migration_state {
-        use super::*;
-
-        #[test]
-        fn eject_receipt_transition_invalidates_fingerprint() {
-            let dir = tempfile::tempdir().unwrap();
-            let server_path = dir.path().join("server.db");
-            let library_path = dir.path().join("library.db");
-            let server = open(&server_path);
-            let (identity, _) = server.ensure_identity("desk").unwrap();
-            let (library, _) = crate::LibraryStore::create_in_memory(
-                &identity,
-                crate::WriteRequest {
-                    method: "test.init",
-                    command: None,
-                    client: None,
-                },
-                |_| String::new(),
-                Arc::new(FixedClock::at(1_760_000_000_000)),
-                Arc::new(crate::testing::CountingEntropy::default()),
-            )
-            .unwrap();
-            let command = crate::Command {
-                id: Id::from_bytes([0x55; 16]),
-                fingerprint: crate::Fingerprint::of("devices.eject", b"target"),
-            };
-            let boot = Id::from_bytes([0x66; 16]);
-            let target = Id::from_bytes([0x77; 16]);
-            server
-                .begin_eject(command, "devices.eject", boot, 1, vec![target])
-                .unwrap();
-            let before = MigrationState::read(&server_path, &library_path).unwrap();
-            assert!(before.unchanged(&server_path, &library_path).unwrap());
-
-            // Only the in-place `Begun -> Refused` UPDATE runs after `before`
-            // is captured, proving the fingerprint covers eject receipt state.
-            server
-                .end_eject(&library, command, Some(crate::sync::Eject::Refused), None)
-                .unwrap();
-            assert!(!before.unchanged(&server_path, &library_path).unwrap());
-        }
-    }
-}
+#[path = "backup_tests.rs"]
+mod tests;

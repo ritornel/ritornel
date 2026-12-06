@@ -80,13 +80,46 @@ use other_unix as system;
 #[cfg(feature = "media-session")]
 pub(crate) use system::{HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER};
 pub(crate) use system::{
-    check_secret, check_secret_files, close_to_others, create_new_private_dir, create_owner_only,
-    create_private_dir, create_private_file, disk_space, install_service, lock_shareable,
-    no_hard_links, plain_path, rename_dir, rename_new_file, run_service, service_status,
-    stay_awake, sync_dir, take_lock, uninstall_service, wait, watch_signals,
+    OpenedSubdir, check_secret, check_secret_files, close_to_others, copy_dir_security,
+    create_new_private_dir, create_owner_only, create_private_dir, create_private_file, disk_space,
+    install_service, lock_shareable, no_hard_links, open_lock_file_no_follow, open_root_subdir,
+    open_subdir_no_follow, plain_path, rename_dir, rename_new_file, replace_empty_dir, run_service,
+    same_opened_file, service_status, stay_awake, sync_dir, take_lock, uninstall_service, wait,
+    watch_signals,
 };
 #[cfg(feature = "portable-sync")]
 pub(crate) use system::{disk_of, eject_volume, is_hidden_removable, volumes, watch_volumes};
+
+impl OpenedSubdir {
+    pub(crate) fn copy_verified_file(
+        &self,
+        name: &str,
+        dest: &std::path::Path,
+    ) -> std::io::Result<()> {
+        let mut reader = self.open_regular(name)?;
+        let mut writer = create_private_file(dest)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()
+    }
+
+    pub(crate) fn read_regular_file(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut file = self.open_regular(name)?;
+        let limit = (max_bytes as u64).saturating_add(1);
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, limit), &mut out)?;
+        if out.len() > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file exceeds maximum size",
+            ));
+        }
+        Ok(out)
+    }
+}
 
 /// The computer's name, as the person who set it up named it: what a server
 /// is called by default. `None` when it cannot be read.

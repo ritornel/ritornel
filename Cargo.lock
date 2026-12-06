@@ -2627,6 +2627,7 @@ dependencies = [
  "ritornel-build",
  "ritornel-client",
  "ritornel-contract",
+ "ritornel-diff",
  "ritornel-engine",
  "ritornel-lastfm",
  "ritornel-migrate",

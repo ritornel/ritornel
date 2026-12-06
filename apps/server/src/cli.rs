@@ -11,6 +11,7 @@
 //! ritornel-server outbox list | export [--quarantined] [--data-dir <dir>] [--json]
 //! ritornel-server outbox discard | retry (<listen-id>... | --quarantined | --all)
 //!                        [--data-dir <dir>] [--json]
+//! ritornel-server restore <backup-dir> [--data-dir <dir>]
 //! ```
 //!
 //! clap parses it. The help is [`USAGE`] and the messages are the fixed
@@ -41,6 +42,7 @@ Usage:
   ritornel-server outbox export [--quarantined] [--data-dir <dir>]
   ritornel-server outbox discard (<listen-id>... | --quarantined | --all) [--data-dir <dir>] [--json]
   ritornel-server outbox retry (<listen-id>... | --quarantined | --all) [--data-dir <dir>] [--json]
+  ritornel-server restore <backup-dir> [--data-dir <dir>]
 
 Commands:
   serve              Run until asked to stop: by SIGINT or SIGTERM, or
@@ -59,6 +61,7 @@ Commands:
   outbox export      Write undelivered listens as JSON Lines to stdout
   outbox discard     Remove selected listens from the local outbox
   outbox retry       Clear quarantine/backoff on selected listens for retry
+  restore            Restore a durable backup into an empty or new data directory
 
 Options:
   --data-dir <dir>      Where the server keeps everything it owns, created
@@ -151,6 +154,7 @@ enum Command {
     Credential(CredentialCommand),
     Service(crate::service::ServiceArgs),
     Outbox(crate::outbox::OutboxArgs),
+    Restore(RestoreArgs),
     /// Developer-only, and not in the help: fills a library with an
     /// invented one. See `crate::invent`.
     #[command(hide = true)]
@@ -163,6 +167,13 @@ enum CredentialCommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+struct RestoreArgs {
+    backup_dir: PathBuf,
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 }
 
 /// The arguments of `ritornel-server serve`.
@@ -218,7 +229,11 @@ fn usage(error: &clap::Error) -> Error {
             "unknown argument; try `ritornel-server --help`"
         }
         ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-            "expected `ritornel-server serve`, `credential`, `service`, or `outbox`; try `ritornel-server --help`"
+            "expected `ritornel-server serve`, `credential`, `service`, `outbox`, or `restore`; \
+             try `ritornel-server --help`"
+        }
+        ErrorKind::MissingRequiredArgument => {
+            "missing required argument; try `ritornel-server --help`"
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation
             if option.starts_with("--data-dir") =>
@@ -303,6 +318,9 @@ fn try_run(
         Ok(Cli {
             command: Command::Outbox(args),
         }) => crate::outbox::run(&args, env, out, err),
+        Ok(Cli {
+            command: Command::Restore(args),
+        }) => crate::backup::restore(&args.backup_dir, args.data_dir.as_deref(), env, out, err),
         Ok(Cli {
             command: Command::Invent(args),
         }) => crate::invent::run(&args, env, out),
@@ -475,7 +493,8 @@ mod tests {
             ),
             (
                 &[],
-                "expected `ritornel-server serve`, `credential`, `service`, or `outbox`; try `ritornel-server --help`",
+                "expected `ritornel-server serve`, `credential`, `service`, `outbox`, \
+                 or `restore`; try `ritornel-server --help`",
             ),
             (&["serve", "--data-dir"], "--data-dir needs a directory"),
             (&["serve", "--data-dir", ""], "--data-dir needs a directory"),
@@ -527,6 +546,7 @@ mod tests {
         let (code, out, err) = program(&["--help"], &[]);
         assert_eq!((code, err.as_str()), (0, ""));
         assert!(out.contains("ritornel-server serve"), "{out}");
+        assert!(out.contains("ritornel-server restore"), "{out}");
         assert!(out.contains("3    The data directory is in use"), "{out}");
         // Help wins wherever it is.
         assert_eq!(program(&["serve", "--owned", "-h"], &[]).1, out);

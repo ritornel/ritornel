@@ -37,8 +37,15 @@ pub(crate) use plan::Plan;
 pub use plan::StagedPlan;
 pub(crate) use resident::{Shown, load_in, reset_answers_for_undo};
 pub use resident::{claims_for_revision, facts_upsert};
+use worker::INTERACTIVE_WAIT_TIMEOUT;
 pub(crate) use worker::ResolverHandle;
-use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExplicitMode {
+    Resolve,
+    RebuildDisplay,
+    RebuildDerived,
+}
 
 /// Method name recorded in `library_revision` for background catalog projection commits.
 pub const CATALOG_PROJECT_METHOD: &str = "catalog.project";
@@ -215,6 +222,14 @@ impl Catalog {
     pub fn rebuild_display(&self, request: WriteRequest) -> Result<(Written, Resolved), Error> {
         self.resolver
             .run_explicit(request, None, ExplicitMode::RebuildDisplay)?
+            .ok_or(Error::Unchanged)
+    }
+
+    /// Rebuilds derived catalog tables from durable evidence only (for offline
+    /// backup restore recovery); requires empty derived catalog tables.
+    pub fn rebuild_derived(&self, request: WriteRequest) -> Result<(Written, Resolved), Error> {
+        self.resolver
+            .run_explicit(request, None, ExplicitMode::RebuildDerived)?
             .ok_or(Error::Unchanged)
     }
 
