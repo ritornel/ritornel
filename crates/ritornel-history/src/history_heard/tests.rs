@@ -1412,6 +1412,8 @@ mod scoped {
                 "SELECT max(ta.id) FROM track ta JOIN release r ON r.id = ta.release_id
                  WHERE ta.display_title = '{recording}' AND r.display_title = '{appearance}'"
             ))),
+            release_id: None,
+            release_group_id: None,
             method: "new",
             needs_review: false,
             across_albums: false,
@@ -1462,6 +1464,8 @@ mod scoped {
                     recording_id: recording,
                     effective_recording_id: recording,
                     appearance_id: None,
+                    release_id: None,
+                    release_group_id: None,
                     method: "new",
                     needs_review: false,
                     across_albums: false,
@@ -1655,6 +1659,8 @@ mod scoped {
                     recording_id: kites,
                     effective_recording_id: kites,
                     appearance_id: None,
+                    release_id: None,
+                    release_group_id: None,
                     method: "new",
                     needs_review: false,
                     across_albums: false,

@@ -99,6 +99,10 @@ pub struct Current {
     pub recording: RecordingKey,
     /// The appearance it names.
     pub appearance: Option<TrackKey>,
+    /// The release it names, if any.
+    pub release: Option<ReleaseKey>,
+    /// The release group it names, if any.
+    pub release_group: Option<ReleaseGroupKey>,
     /// How its decision was made.
     pub method: Method,
     /// Whether the owner made it. Only the owner supersedes such a one.

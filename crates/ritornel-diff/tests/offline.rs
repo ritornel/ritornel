@@ -1473,3 +1473,36 @@ fn preserves_normalizer_version_from_v01_setting() {
     );
     output(no_setting.run(&[]), true);
 }
+
+#[test]
+fn flags_inconsistent_placement_release_links() {
+    let hub = Hub::new();
+    hub.change(
+        "library.db",
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (990, 'release_group', randomblob(16), 9),
+                  (991, 'release', randomblob(16), 9);
+         UPDATE placement SET release_id = 991, release_group_id = 990
+           WHERE source_item_id = 3;",
+    );
+    let out = output(hub.run(&["--format", "json"]), false);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        report["checks"]["v2 library placements sharing track_id agree on release_id"],
+        false
+    );
+
+    let hub2 = Hub::new();
+    hub2.change(
+        "library.db",
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (990, 'release_group', randomblob(16), 9);
+         UPDATE placement SET release_group_id = 990 WHERE source_item_id = 3;",
+    );
+    let out2 = output(hub2.run(&["--format", "json"]), false);
+    let report2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(
+        report2["checks"]["v2 library placements sharing release_id agree on release_group_id"],
+        false
+    );
+}

@@ -202,6 +202,7 @@ test_helper! {
         pub(super) live_members: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
         pub(super) stale_projected: Vec<(Kind, EntityKey)>,
         pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
+        pub(super) disagreed_releases: HashSet<ReleaseKey>,
         pub(super) search: HashMap<TrackKey, (String, String, String)>,
         pub(super) versions: Text,
         pub(super) derived_schema_version: i64,
@@ -224,70 +225,6 @@ impl Shown {
 }
 
 pub(super) type EntityMembers = HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>;
-
-/// Loads live and unrecorded-empty entity membership keyed by `(Kind, EntityKey)`.
-fn load_entity_members(
-    connection: &Connection,
-    emptied: &HashMap<(Kind, EntityKey), (i64, Vec<SourceItemKey>)>,
-) -> Result<(EntityMembers, EntityMembers), Error> {
-    let mut live: EntityMembers = HashMap::new();
-    let mut unrecorded: HashMap<(Kind, EntityKey), (i64, BTreeSet<SourceItemKey>)> = HashMap::new();
-    let mut retired = Vec::new();
-    for (item, retired_at, slots) in rows(
-        connection,
-        "SELECT a.source_item_id, si.retired_at_ms, a.recording_id, a.track_id,
-                ta.release_id, rel.release_group_id
-         FROM placement a
-         JOIN source_item si ON si.id = a.source_item_id
-         LEFT JOIN track ta ON ta.id = a.track_id
-         LEFT JOIN release rel ON rel.id = ta.release_id
-         WHERE si.item_kind = 'file'",
-        |row| {
-            Ok((
-                SourceItemKey::from_raw(row.get(0)?),
-                row.get::<_, Option<i64>>(1)?,
-                [
-                    Some((Kind::Recording, EntityKey::from_raw(row.get(2)?))),
-                    row.get::<_, Option<i64>>(3)?
-                        .map(|id| (Kind::TrackAppearance, EntityKey::from_raw(id))),
-                    row.get::<_, Option<i64>>(4)?
-                        .map(|id| (Kind::Release, EntityKey::from_raw(id))),
-                    row.get::<_, Option<i64>>(5)?
-                        .map(|id| (Kind::ReleaseGroup, EntityKey::from_raw(id))),
-                ],
-            ))
-        },
-    )? {
-        if let Some(at) = retired_at {
-            retired.push((item, at, slots));
-        } else {
-            for key in slots.into_iter().flatten() {
-                live.entry(key).or_default().insert(item);
-            }
-        }
-    }
-    for (item, retired_at, slots) in retired {
-        for key in slots.into_iter().flatten() {
-            if live.contains_key(&key) || emptied.contains_key(&key) {
-                continue;
-            }
-            let entry = unrecorded
-                .entry(key)
-                .or_insert_with(|| (retired_at, BTreeSet::new()));
-            if retired_at > entry.0 {
-                entry.0 = retired_at;
-                entry.1.clear();
-            }
-            if retired_at == entry.0 {
-                entry.1.insert(item);
-            }
-        }
-    }
-    Ok((
-        live,
-        unrecorded.into_iter().map(|(k, (_, s))| (k, s)).collect(),
-    ))
-}
 
 /// Shared item + cover + facts loader for both full hydration (`since = None`)
 /// and incremental durable sync (`since = Some(rev)`).
@@ -463,37 +400,70 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     .collect();
 
     let mut current: HashMap<SourceItemKey, Current> = HashMap::new();
-    for (item, recording, appearance, method, by_user, needs_review, across_albums) in rows(
-        connection,
-        "SELECT a.source_item_id, a.recording_id, a.track_id, a.method, a.by_user,
-                a.needs_review, a.across_albums
+    let mut placement_groups: HashMap<ReleaseKey, ReleaseGroupKey> = HashMap::new();
+    let mut disagreed_releases: HashSet<ReleaseKey> = HashSet::new();
+    let mut placement_apps: Vec<(TrackKey, RecordingKey, Option<ReleaseKey>)> = Vec::new();
+    let mut live_members: EntityMembers = HashMap::new();
+    let mut retired_slots = Vec::new();
+    let mut placement_stmt = connection.prepare(
+        "SELECT a.source_item_id, a.recording_id, a.track_id, a.release_id, a.release_group_id,
+                a.method, a.by_user, a.needs_review, a.across_albums,
+                si.item_kind, si.retired_at_ms
          FROM placement a
          JOIN source_item si ON si.id = a.source_item_id
-         WHERE si.item_kind = 'file'",
-        |r| {
-            Ok((
-                SourceItemKey::from_raw(r.get(0)?),
-                RecordingKey::from_raw(r.get(1)?),
-                r.get::<_, Option<i64>>(2)?.map(TrackKey::from_raw),
-                r.get::<_, String>(3)?,
-                r.get::<_, bool>(4)?,
-                r.get::<_, bool>(5)?,
-                r.get::<_, bool>(6)?,
-            ))
-        },
-    )? {
+         ORDER BY (si.item_kind = 'file' AND si.retired_at_ms IS NULL) DESC,
+                  a.rev DESC, a.source_item_id ASC",
+    )?;
+    let mut placement_rows = placement_stmt.query([])?;
+    while let Some(r) = placement_rows.next()? {
+        let item = SourceItemKey::from_raw(r.get(0)?);
+        let recording = RecordingKey::from_raw(r.get(1)?);
+        let appearance = r.get::<_, Option<i64>>(2)?.map(TrackKey::from_raw);
+        let release = r.get::<_, Option<i64>>(3)?.map(ReleaseKey::from_raw);
+        let release_group = r.get::<_, Option<i64>>(4)?.map(ReleaseGroupKey::from_raw);
+        if let (Some(rel), Some(grp)) = (release, release_group)
+            && let Some(prev) = placement_groups.insert(rel, grp)
+            && prev != grp
+        {
+            placement_groups.insert(rel, prev);
+            disagreed_releases.insert(rel);
+        }
+        if r.get::<_, String>(9)? != "file" {
+            continue;
+        }
+        if let Some(app) = appearance {
+            placement_apps.push((app, recording, release));
+        }
+        let slots = [
+            Some((Kind::Recording, EntityKey::from_raw(recording.raw()))),
+            appearance.map(|id| (Kind::TrackAppearance, EntityKey::from_raw(id.raw()))),
+            release.map(|id| (Kind::Release, EntityKey::from_raw(id.raw()))),
+            release_group.map(|id| (Kind::ReleaseGroup, EntityKey::from_raw(id.raw()))),
+        ];
+        if let Some(at) = r.get::<_, Option<i64>>(10)? {
+            retired_slots.push((item, at, slots));
+        } else {
+            for key in slots.into_iter().flatten() {
+                live_members.entry(key).or_default().insert(item);
+            }
+        }
+        let method = r.get::<_, String>(5)?;
         current.insert(
             item,
             Current {
                 recording,
                 appearance,
+                release,
+                release_group,
                 method: Method::parse(&method).ok_or(Error::Corrupt("a decision's method"))?,
-                by_user,
-                needs_review,
-                across_albums,
+                by_user: r.get(6)?,
+                needs_review: r.get(7)?,
+                across_albums: r.get(8)?,
             },
         );
     }
+    drop(placement_rows);
+    drop(placement_stmt);
 
     library.items = load_items(connection, None, Some(&cached_facts), &mut pending_facts)?;
     for item in &mut library.items {
@@ -603,6 +573,22 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         library.groups.insert(id, ExistingGroup::default());
         shown.groups.insert(id, disp);
     }
+    for (app, rec, rel) in placement_apps {
+        library.appearances.entry(app).or_insert((rec, rel));
+    }
+    for (rel, grp) in placement_groups {
+        if let Some(existing) = library.releases.get(&rel)
+            && existing.group != grp
+        {
+            disagreed_releases.insert(rel);
+        }
+        library.releases.entry(rel).or_insert(ExistingRelease {
+            chosen_group: None,
+            group: grp,
+        });
+        library.groups.entry(grp).or_default();
+    }
+    shown.disagreed_releases = disagreed_releases;
 
     let (derived_schema_version, normalizer_version): (i64, i64) = connection.query_row(
         "SELECT derived_schema_version, normalizer_version FROM library_meta WHERE id = 1",
@@ -734,10 +720,26 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
             entry.1.push(item);
         }
     }
-    let (live_members, unrecorded_empties) =
-        load_entity_members(connection, &library.emptied_memory)?;
+    let mut unrecorded: HashMap<(Kind, EntityKey), (i64, BTreeSet<SourceItemKey>)> = HashMap::new();
+    for (item, retired_at, slots) in retired_slots {
+        for key in slots.into_iter().flatten() {
+            if live_members.contains_key(&key) || library.emptied_memory.contains_key(&key) {
+                continue;
+            }
+            let entry = unrecorded
+                .entry(key)
+                .or_insert_with(|| (retired_at, BTreeSet::new()));
+            if retired_at > entry.0 {
+                entry.0 = retired_at;
+                entry.1.clear();
+            }
+            if retired_at == entry.0 {
+                entry.1.insert(item);
+            }
+        }
+    }
     shown.live_members = live_members;
-    shown.unrecorded_empties = unrecorded_empties;
+    shown.unrecorded_empties = unrecorded.into_iter().map(|(k, (_, s))| (k, s)).collect();
     projected_live.retain(|key| !shown.live_members.contains_key(key));
     shown.stale_projected = projected_live;
 
@@ -1272,11 +1274,25 @@ impl ResidentCatalog {
                 item.current = Some(Current {
                     recording: RecordingKey::from_raw(b.recording_id),
                     appearance: b.appearance_id.map(TrackKey::from_raw),
+                    release: b.release_id.map(ReleaseKey::from_raw),
+                    release_group: b.release_group_id.map(ReleaseGroupKey::from_raw),
                     method,
                     by_user: false,
                     needs_review: b.needs_review,
                     across_albums: b.across_albums,
                 });
+            }
+        }
+        for &(rel_raw, grp_raw) in &delta.release_group_updates {
+            let rel = ReleaseKey::from_raw(rel_raw);
+            let grp = ReleaseGroupKey::from_raw(grp_raw);
+            self.shown.disagreed_releases.remove(&rel);
+            for item in &mut self.library.items {
+                if let Some(current) = &mut item.current
+                    && current.release == Some(rel)
+                {
+                    current.release_group = Some(grp);
+                }
             }
         }
 

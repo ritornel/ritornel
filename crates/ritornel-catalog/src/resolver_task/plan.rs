@@ -38,6 +38,7 @@ pub(crate) struct Plan {
     item_retired: Vec<bool>,
     existing_appearances: HashMap<TrackKey, (RecordingKey, Option<ReleaseKey>)>,
     existing_release_groups: HashMap<ReleaseKey, ReleaseGroupKey>,
+    disagreed_releases: HashSet<ReleaseKey>,
     facts_upserts: Vec<FactsUpsert>,
     wipe_display: bool,
     artists: Vec<bool>,
@@ -438,6 +439,7 @@ impl Plan {
             item_retired,
             existing_appearances,
             existing_release_groups,
+            disagreed_releases: shown.disagreed_releases.clone(),
             facts_upserts,
             wipe_display,
             artists,
@@ -488,6 +490,7 @@ impl Plan {
             && self.rekeyed.is_empty()
             && self.artist_key_writes.is_empty()
             && self.stale_artist_key_deletes.is_empty()
+            && self.disagreed_releases.is_empty()
     }
 
     pub(crate) fn changes_shown(&self) -> bool {
@@ -575,17 +578,23 @@ impl Plan {
         }
 
         let res = &self.resolution;
+        let mut artist_stmt = conn.prepare_cached(
+            "INSERT INTO artist (id, public_uuid, display_name, display_sort_name, match_name, rev)
+             VALUES (?1, coalesce(?2, (SELECT public_uuid FROM entity WHERE id = ?1)),
+                     ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               display_name = excluded.display_name,
+               display_sort_name = excluded.display_sort_name,
+               match_name = excluded.match_name, rev = excluded.rev",
+        )?;
         let mut artist_rows = Vec::with_capacity(res.artists.len());
         for (o, &dirty) in res.artists.iter().zip(&self.artists) {
             let row = match o.r {
                 Ref::Row(r) => {
                     if dirty {
-                        conn.prepare_cached(
-                            "UPDATE artist SET display_name = ?2, display_sort_name = ?3,
-                                    match_name = ?4, rev = ?5 WHERE id = ?1",
-                        )?
-                        .execute((
+                        artist_stmt.execute((
                             r.raw(),
+                            None::<&[u8]>,
                             &o.name,
                             &o.sort_name,
                             &o.match_name,
@@ -597,13 +606,9 @@ impl Plan {
                 }
                 Ref::New(_) => {
                     let e = next_alloc()?;
-                    conn.prepare_cached(
-                        "INSERT INTO artist (id, public_uuid, display_name, display_sort_name,
-                                match_name, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    )?
-                    .execute((
+                    artist_stmt.execute((
                         e.id,
-                        e.public_id.as_bytes(),
+                        Some(e.public_id.as_bytes().as_slice()),
                         &o.name,
                         &o.sort_name,
                         &o.match_name,
@@ -655,29 +660,34 @@ impl Plan {
                 .transpose()
         };
 
+        let mut rec_stmt = conn.prepare_cached(
+            "INSERT INTO recording (id, public_uuid, display_title, display_artist_credit_id, rev)
+             VALUES (?1, coalesce(?2, (SELECT public_uuid FROM entity WHERE id = ?1)), ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               display_title = excluded.display_title,
+               display_artist_credit_id = excluded.display_artist_credit_id, rev = excluded.rev",
+        )?;
         let mut recording_rows = Vec::with_capacity(res.recordings.len());
         for (o, &dirty) in res.recordings.iter().zip(&self.recordings) {
             let row = match o.r {
                 Ref::Row(r) => {
                     if dirty {
-                        conn.prepare_cached(
-                            "UPDATE recording SET display_title = ?2, display_artist_credit_id = ?3,
-                                    rev = ?4 WHERE id = ?1",
-                        )?
-                        .execute((r.raw(), &o.title, credit(o.credit)?, rev))?;
+                        rec_stmt.execute((
+                            r.raw(),
+                            None::<&[u8]>,
+                            &o.title,
+                            credit(o.credit)?,
+                            rev,
+                        ))?;
                         done.displayed += 1;
                     }
                     r.raw()
                 }
                 Ref::New(_) => {
                     let e = next_alloc()?;
-                    conn.prepare_cached(
-                        "INSERT INTO recording (id, public_uuid, display_title,
-                                display_artist_credit_id, rev) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )?
-                    .execute((
+                    rec_stmt.execute((
                         e.id,
-                        e.public_id.as_bytes(),
+                        Some(e.public_id.as_bytes().as_slice()),
                         &o.title,
                         credit(o.credit)?,
                         rev,
@@ -695,20 +705,28 @@ impl Plan {
             Ref::New(at) => recording_rows.get(at).copied().ok_or_else(missing),
         };
 
+        let mut grp_stmt = conn.prepare_cached(
+            "INSERT INTO release_group (id, public_uuid, display_primary_type,
+                    display_secondary_types_json, display_first_date,
+                    display_first_year, presentation, rev)
+             VALUES (?1, coalesce(?2, (SELECT public_uuid FROM entity WHERE id = ?1)),
+                     ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               display_primary_type = excluded.display_primary_type,
+               display_secondary_types_json = excluded.display_secondary_types_json,
+               display_first_date = excluded.display_first_date,
+               display_first_year = excluded.display_first_year,
+               presentation = excluded.presentation, rev = excluded.rev",
+        )?;
         let mut group_rows = Vec::with_capacity(res.groups.len());
         for (o, &dirty) in res.groups.iter().zip(&self.groups) {
             let marks = serde_json::to_string(&o.secondary_types)?;
             let row = match o.r {
                 Ref::Row(r) => {
                     if dirty {
-                        conn.prepare_cached(
-                            "UPDATE release_group SET display_primary_type = ?2,
-                                    display_secondary_types_json = ?3, display_first_date = ?4,
-                                    display_first_year = ?5, presentation = ?6, rev = ?7
-                             WHERE id = ?1",
-                        )?
-                        .execute((
+                        grp_stmt.execute((
                             r.raw(),
+                            None::<&[u8]>,
                             &o.primary_type,
                             &marks,
                             &o.first_date,
@@ -722,15 +740,9 @@ impl Plan {
                 }
                 Ref::New(_) => {
                     let e = next_alloc()?;
-                    conn.prepare_cached(
-                        "INSERT INTO release_group (id, public_uuid, display_primary_type,
-                                display_secondary_types_json, display_first_date,
-                                display_first_year, presentation, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    )?
-                    .execute((
+                    grp_stmt.execute((
                         e.id,
-                        e.public_id.as_bytes(),
+                        Some(e.public_id.as_bytes().as_slice()),
                         &o.primary_type,
                         &marks,
                         &o.first_date,
@@ -746,6 +758,19 @@ impl Plan {
             group_rows.push(row);
         }
 
+        let mut rel_stmt = conn.prepare_cached(
+            "INSERT INTO release (id, public_uuid, release_group_id, display_title,
+                    display_artist_credit_id, display_date, display_year, display_image_id, rev)
+             VALUES (?1, coalesce(?2, (SELECT public_uuid FROM entity WHERE id = ?1)),
+                     ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               release_group_id = excluded.release_group_id,
+               display_title = excluded.display_title,
+               display_artist_credit_id = excluded.display_artist_credit_id,
+               display_date = excluded.display_date,
+               display_year = excluded.display_year,
+               display_image_id = excluded.display_image_id, rev = excluded.rev",
+        )?;
         let mut release_rows = Vec::with_capacity(res.releases.len());
         let mut release_group_of_rel = HashMap::new();
         for (o, &dirty) in res.releases.iter().zip(&self.releases) {
@@ -753,14 +778,9 @@ impl Plan {
             let row = match o.r {
                 Ref::Row(r) => {
                     if dirty {
-                        conn.prepare_cached(
-                            "UPDATE release SET release_group_id = ?2, display_title = ?3,
-                                    display_artist_credit_id = ?4, display_date = ?5,
-                                    display_year = ?6, display_image_id = ?7, rev = ?8
-                             WHERE id = ?1",
-                        )?
-                        .execute((
+                        rel_stmt.execute((
                             r.raw(),
+                            None::<&[u8]>,
                             group,
                             &o.title,
                             credit(o.credit)?,
@@ -775,15 +795,9 @@ impl Plan {
                 }
                 Ref::New(_) => {
                     let e = next_alloc()?;
-                    conn.prepare_cached(
-                        "INSERT INTO release (id, public_uuid, release_group_id, display_title,
-                                display_artist_credit_id, display_date, display_year,
-                                display_image_id, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    )?
-                    .execute((
+                    rel_stmt.execute((
                         e.id,
-                        e.public_id.as_bytes(),
+                        Some(e.public_id.as_bytes().as_slice()),
                         group,
                         &o.title,
                         credit(o.credit)?,
@@ -814,6 +828,20 @@ impl Plan {
             }
         }
 
+        let mut track_stmt = conn.prepare_cached(
+            "INSERT INTO track (id, public_uuid, recording_id, release_id, display_title,
+                    display_artist_credit_id, display_disc_number, display_track_number,
+                    display_duration_ms, display_added_at_ms, rev)
+             VALUES (?1, coalesce(?2, (SELECT public_uuid FROM entity WHERE id = ?1)),
+                     ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+               display_title = excluded.display_title,
+               display_artist_credit_id = excluded.display_artist_credit_id,
+               display_disc_number = excluded.display_disc_number,
+               display_track_number = excluded.display_track_number,
+               display_duration_ms = excluded.display_duration_ms,
+               display_added_at_ms = excluded.display_added_at_ms, rev = excluded.rev",
+        )?;
         let mut appearance_rows = Vec::with_capacity(res.appearances.len());
         let mut release_of_app = HashMap::new();
         let mut search_updates = Vec::new();
@@ -827,14 +855,11 @@ impl Plan {
             let row = match o.r {
                 Ref::Row(r) => {
                     if dirty {
-                        conn.prepare_cached(
-                            "UPDATE track SET display_title = ?2,
-                                    display_artist_credit_id = ?3, display_disc_number = ?4,
-                                    display_track_number = ?5, display_duration_ms = ?6,
-                                    display_added_at_ms = ?7, rev = ?8 WHERE id = ?1",
-                        )?
-                        .execute((
+                        track_stmt.execute((
                             r.raw(),
+                            None::<&[u8]>,
+                            recording(o.recording)?,
+                            rel_id,
                             &o.title,
                             credit(o.credit)?,
                             o.disc,
@@ -849,15 +874,9 @@ impl Plan {
                 }
                 Ref::New(_) => {
                     let e = next_alloc()?;
-                    conn.prepare_cached(
-                        "INSERT INTO track (id, public_uuid, recording_id, release_id,
-                                display_title, display_artist_credit_id, display_disc_number,
-                                display_track_number, display_duration_ms, display_added_at_ms, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    )?
-                    .execute((
+                    track_stmt.execute((
                         e.id,
-                        e.public_id.as_bytes(),
+                        Some(e.public_id.as_bytes().as_slice()),
                         recording(o.recording)?,
                         rel_id,
                         &o.title,
@@ -954,6 +973,22 @@ impl Plan {
             }
         }
 
+        let rel_and_group = |app_id: i64| -> (Option<i64>, Option<i64>) {
+            let rel_id = release_of_app.get(&app_id).copied().unwrap_or_else(|| {
+                self.existing_appearances
+                    .get(&TrackKey::from_raw(app_id))
+                    .and_then(|(_, r)| r.map(ReleaseKey::raw))
+            });
+            let grp_id = rel_id.and_then(|rid| {
+                release_group_of_rel.get(&rid).copied().or_else(|| {
+                    self.existing_release_groups
+                        .get(&ReleaseKey::from_raw(rid))
+                        .copied()
+                        .map(ReleaseGroupKey::raw)
+                })
+            });
+            (rel_id, grp_id)
+        };
         let mut bindings = Vec::new();
         for out in res.items.iter().filter(|o| o.changed) {
             let (Some(bound), Some(decision)) = (out.recording, &out.decision) else {
@@ -965,18 +1000,38 @@ impl Plan {
                 Some(Ref::New(at)) => Some(appearance_rows.get(at).copied().ok_or_else(missing)?),
                 None => None,
             };
+            let (release_id, release_group_id) = appearance_id.map_or((None, None), rel_and_group);
+            if release_id.is_some() && release_group_id.is_none() {
+                return Err(missing());
+            }
             let effective_recording_id = resolved_successors.get(&bound).map_or(bound, |(_, t)| *t);
             bindings.push(BindingRecord {
                 source_item_id: out.item.raw(),
                 recording_id: bound,
                 effective_recording_id,
                 appearance_id,
+                release_id,
+                release_group_id,
                 method: decision.method.as_str(),
                 needs_review: decision.needs_review,
                 across_albums: decision.evidence.across_albums.is_some(),
             });
             done.assignments += 1;
         }
+        let release_group_updates = res
+            .releases
+            .iter()
+            .zip(&release_rows)
+            .filter_map(|(rel, &rid)| {
+                let Ref::Row(rel_key) = rel.r else {
+                    return None;
+                };
+                let &gid = release_group_of_rel.get(&rid)?;
+                (self.existing_release_groups.get(&rel_key).map(|g| g.raw()) != Some(gid)
+                    || self.disagreed_releases.contains(&rel_key))
+                .then_some((rid, gid))
+            })
+            .collect();
 
         let mut after_live: EntityMembers = HashMap::new();
         for (out, &retired) in res.items.iter().zip(&self.item_retired) {
@@ -998,28 +1053,18 @@ impl Plan {
                     .entry((Kind::TrackAppearance, EntityKey::from_raw(app_id)))
                     .or_default()
                     .insert(out.item);
-                let rel_id = release_of_app.get(&app_id).copied().unwrap_or_else(|| {
-                    self.existing_appearances
-                        .get(&TrackKey::from_raw(app_id))
-                        .and_then(|(_, r)| r.map(ReleaseKey::raw))
-                });
+                let (rel_id, grp_id) = rel_and_group(app_id);
                 if let Some(rel_id) = rel_id {
                     after_live
                         .entry((Kind::Release, EntityKey::from_raw(rel_id)))
                         .or_default()
                         .insert(out.item);
-                    let grp_id = release_group_of_rel.get(&rel_id).copied().or_else(|| {
-                        self.existing_release_groups
-                            .get(&ReleaseKey::from_raw(rel_id))
-                            .copied()
-                            .map(ReleaseGroupKey::raw)
-                    });
-                    if let Some(grp_id) = grp_id {
-                        after_live
-                            .entry((Kind::ReleaseGroup, EntityKey::from_raw(grp_id)))
-                            .or_default()
-                            .insert(out.item);
-                    }
+                }
+                if let Some(grp_id) = grp_id {
+                    after_live
+                        .entry((Kind::ReleaseGroup, EntityKey::from_raw(grp_id)))
+                        .or_default()
+                        .insert(out.item);
                 }
             }
         }
@@ -1232,6 +1277,7 @@ impl Plan {
             stale_artist_key_deletes,
             artist_key_inserts,
             bindings,
+            release_group_updates,
             align_source_items: self.successors_changed,
             origin_memory_inserts,
             emptied_memory_deletes,

@@ -255,6 +255,10 @@ pub struct BindingRecord {
     pub effective_recording_id: i64,
     /// Bound `track.id`, if any.
     pub appearance_id: Option<i64>,
+    /// Bound `release.id`, if any.
+    pub release_id: Option<i64>,
+    /// Bound `release_group.id`, if any.
+    pub release_group_id: Option<i64>,
     /// `placement.method`.
     pub method: &'static str,
     /// Whether the placement needs owner review.
@@ -277,6 +281,8 @@ pub struct CatalogDurableDelta {
     pub artist_key_inserts: Vec<(&'static str, String, i64, Option<i64>)>,
     /// Changed item bindings (`placement`, `source_item`).
     pub bindings: Vec<BindingRecord>,
+    /// `(release_id, release_group_id)` bulk updates for `placement` when a release moves groups.
+    pub release_group_updates: Vec<(i64, i64)>,
     /// Realign all `source_item.current_recording_id` rows when successors changed.
     pub align_source_items: bool,
     /// `(entity_kind, entity_id, source_item_id)` rows to insert into `entity_origin_memory`.
@@ -1569,11 +1575,13 @@ fn apply_catalog_durable_delta(
         connection
             .prepare_cached(
                 "INSERT INTO placement
-                   (source_item_id, recording_id, track_id, method, needs_review,
-                    across_albums, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                   (source_item_id, recording_id, track_id, release_id, release_group_id,
+                    method, needs_review, across_albums, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(source_item_id) DO UPDATE SET
                    recording_id = excluded.recording_id, track_id = excluded.track_id,
+                   release_id = excluded.release_id,
+                   release_group_id = excluded.release_group_id,
                    method = excluded.method, by_user = 0, needs_review = excluded.needs_review,
                    across_albums = excluded.across_albums, rev = excluded.rev",
             )?
@@ -1581,6 +1589,8 @@ fn apply_catalog_durable_delta(
                 binding.source_item_id,
                 binding.recording_id,
                 binding.appearance_id,
+                binding.release_id,
+                binding.release_group_id,
                 binding.method,
                 binding.needs_review,
                 binding.across_albums,
@@ -1591,6 +1601,15 @@ fn apply_catalog_durable_delta(
                 "UPDATE source_item SET current_recording_id = ?2, rev = ?3 WHERE id = ?1",
             )?
             .execute((binding.source_item_id, binding.effective_recording_id, rev))?;
+    }
+    if !delta.release_group_updates.is_empty() {
+        let mut stmt = connection.prepare_cached(
+            "UPDATE placement SET release_group_id = ?2, rev = ?3
+             WHERE release_id = ?1 AND release_group_id IS NOT ?2",
+        )?;
+        for &(release_id, release_group_id) in &delta.release_group_updates {
+            stmt.execute((release_id, release_group_id, rev))?;
+        }
     }
     if delta.align_source_items {
         connection.execute(

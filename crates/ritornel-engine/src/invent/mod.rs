@@ -1067,9 +1067,14 @@ impl Rows {
             i64::from(facts.has_original_date_year),
             rev,
         ))?;
-        statements
-            .placement
-            .execute((item, track.recording, appearance, rev))?;
+        statements.placement.execute((
+            item,
+            track.recording,
+            appearance,
+            track.release,
+            track.group,
+            rev,
+        ))?;
         for entity in [
             Some(track.recording),
             Some(appearance),
@@ -1199,8 +1204,10 @@ impl<'a> Statements<'a> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?,
             placement: connection.prepare(
-                "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-                 VALUES (?1, ?2, ?3, 'new', ?4)",
+                "INSERT INTO placement
+                   (source_item_id, recording_id, track_id, release_id, release_group_id,
+                    method, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'new', ?6)",
             )?,
             origin_memory: connection.prepare(
                 "INSERT OR IGNORE INTO entity_origin_memory (entity_id, source_item_id, rev)
