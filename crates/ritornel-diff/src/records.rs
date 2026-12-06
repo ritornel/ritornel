@@ -58,19 +58,24 @@ pub(super) fn register_legacy(db: &Connection, flags: FunctionFlags) -> rusqlite
             }
             "device_log" => {
                 let mut payload: Object = json(ctx, 1)?;
-                fields.insert(
-                    "line".into(),
-                    payload
-                        .remove("line")
-                        .unwrap_or_else(|| Value::String(String::new())),
-                );
+                let line = match payload.remove("line") {
+                    None => Value::String(String::new()),
+                    Some(line @ Value::String(_)) => line,
+                    Some(_) => return Err(Error::UserFunctionError("log line is not text".into())),
+                };
+                fields.insert("line".into(), line);
             }
             "device_counter" => {
                 let mut payload: Object = json(ctx, 1)?;
                 payload.extend(fields);
                 fields = payload;
             }
-            _ => {}
+            "import" => {}
+            other => {
+                return Err(Error::UserFunctionError(
+                    format!("unknown observation kind: {other}").into(),
+                ));
+            }
         }
         Ok(canonical(Value::Object(fields)))
     })?;

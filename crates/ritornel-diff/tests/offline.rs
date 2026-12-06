@@ -731,6 +731,21 @@ fn listen_payload_must_agree_with_typed_detail() {
 }
 
 #[test]
+fn device_log_rejects_null_line_on_both_sides() {
+    let hub = Hub::new();
+    for (dir, column) in [(&hub.old, "payload_json"), (&hub.new, "record")] {
+        change_evidence(
+            dir,
+            &format!(
+                "UPDATE history_observation SET {column}=json_set({column},'$.line',NULL)
+                 WHERE id=900"
+            ),
+        );
+    }
+    assert!(output(hub.run(&[]), false).contains("unable to compare library.history_observation:"));
+}
+
+#[test]
 fn stream_payload_must_agree_with_typed_fields() {
     let hub = Hub::new();
     for change in [
