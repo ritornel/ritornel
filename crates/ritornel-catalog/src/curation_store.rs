@@ -185,7 +185,6 @@ pub(crate) fn apply_active_decision_rows(
 ) -> Result<(), Error> {
     let mut confirm_values: Vec<(i64, StoredValue)> = Vec::new();
     let mut raw_joins: Vec<StoredJoin> = Vec::new();
-    let mut group_choices: Vec<(bool, GroupChoiceRecord)> = Vec::new();
     let item_keys = |ids: Vec<i64>| ids.into_iter().map(SourceItemKey::from_raw).collect();
     for (id, kind, record) in decisions {
         if undone.contains(&id) {
@@ -293,25 +292,21 @@ pub(crate) fn apply_active_decision_rows(
                             library.groups.entry(grp).or_default();
                         }
                     }
-                    _ => group_choices.push((kind == "group_presentation", rec)),
+                    _ => {
+                        let grp = ReleaseGroupKey::from_raw(rec.release_group_id);
+                        let group = library.groups.entry(grp).or_default();
+                        if kind == "group_presentation" {
+                            group.presentation = rec.presentation;
+                        } else {
+                            group.preferred_release = rec.release_id.map(ReleaseKey::from_raw);
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    for (is_pres, rec) in group_choices {
-        if let Some(group) = library
-            .groups
-            .get_mut(&ReleaseGroupKey::from_raw(rec.release_group_id))
-        {
-            if is_pres {
-                group.presentation = rec.presentation;
-            } else {
-                group.preferred_release = rec.release_id.map(ReleaseKey::from_raw);
-            }
-        }
-    }
     for join in raw_joins {
         library.answer_joins.push(Join {
             album: join.album,

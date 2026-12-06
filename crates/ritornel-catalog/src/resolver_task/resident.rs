@@ -399,6 +399,19 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     .into_iter()
     .collect();
 
+    shown.successors = rows(
+        connection,
+        "SELECT entity_id, successor_id FROM entity_successor",
+        |r| {
+            Ok((
+                EntityKey::from_raw(r.get(0)?),
+                EntityKey::from_raw(r.get(1)?),
+            ))
+        },
+    )?
+    .into_iter()
+    .collect();
+
     let mut current: HashMap<SourceItemKey, Current> = HashMap::new();
     let mut placement_groups: HashMap<ReleaseKey, ReleaseGroupKey> = HashMap::new();
     let mut disagreed_releases: HashSet<ReleaseKey> = HashSet::new();
@@ -432,11 +445,18 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         if let Some(app) = appearance {
             placement_apps.push((app, recording, release));
         }
+        let succ = |id: i64| {
+            shown
+                .successors
+                .get(&EntityKey::from_raw(id))
+                .copied()
+                .map_or(id, EntityKey::raw)
+        };
         let slots = [
-            Some((Kind::Recording, EntityKey::from_raw(recording.raw()))),
+            Some((Kind::Recording, EntityKey::from_raw(succ(recording.raw())))),
             appearance.map(|id| (Kind::TrackAppearance, EntityKey::from_raw(id.raw()))),
-            release.map(|id| (Kind::Release, EntityKey::from_raw(id.raw()))),
-            release_group.map(|id| (Kind::ReleaseGroup, EntityKey::from_raw(id.raw()))),
+            release.map(|id| (Kind::Release, EntityKey::from_raw(succ(id.raw())))),
+            release_group.map(|id| (Kind::ReleaseGroup, EntityKey::from_raw(succ(id.raw())))),
         ];
         if let Some(at) = r.get::<_, Option<i64>>(10)? {
             retired_slots.push((item, at, slots));
@@ -744,19 +764,6 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     shown.unrecorded_empties = unrecorded.into_iter().map(|(k, (_, s))| (k, s)).collect();
     projected_live.retain(|key| !shown.live_members.contains_key(key));
     shown.stale_projected = projected_live;
-
-    shown.successors = rows(
-        connection,
-        "SELECT entity_id, successor_id FROM entity_successor",
-        |r| {
-            Ok((
-                EntityKey::from_raw(r.get(0)?),
-                EntityKey::from_raw(r.get(1)?),
-            ))
-        },
-    )?
-    .into_iter()
-    .collect();
 
     let raw_curation = load_raw_curation(connection)?;
     crate::curation_store::apply_active_decision_rows(
@@ -1299,6 +1306,9 @@ impl ResidentCatalog {
             }
             if let Some(ex) = self.library.releases.get_mut(&rel) {
                 ex.group = grp;
+            }
+            if let Some(shown_rel) = self.shown.releases.get_mut(&rel) {
+                shown_rel.0 = grp;
             }
         }
 

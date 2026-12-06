@@ -791,6 +791,12 @@ impl Plan {
                display_duration_ms = excluded.display_duration_ms,
                display_added_at_ms = excluded.display_added_at_ms, rev = excluded.rev",
         )?;
+        let app_rel = |app_id: i64, fallback: Option<i64>| {
+            self.existing_appearances
+                .get(&TrackKey::from_raw(app_id))
+                .and_then(|&(_, r)| r.map(ReleaseKey::raw))
+                .or(fallback)
+        };
         let mut appearance_rows = Vec::with_capacity(res.appearances.len());
         let mut release_of_app = HashMap::new();
         let mut search_updates = Vec::new();
@@ -815,14 +821,7 @@ impl Plan {
             let (row, write, uuid) =
                 slot(Kind::TrackAppearance, o.r.row().map(TrackKey::raw), dirty)?;
             if write {
-                let track_rel =
-                    o.r.row()
-                        .and_then(|r| {
-                            self.existing_appearances
-                                .get(&r)
-                                .and_then(|&(_, rel)| rel.map(ReleaseKey::raw))
-                        })
-                        .or(rel_id);
+                let track_rel = o.r.row().map_or(rel_id, |r| app_rel(r.raw(), rel_id));
                 if let Some(rid) = track_rel
                     && emitted_releases.insert(rid)
                     && let Some(gid) = self
@@ -942,13 +941,8 @@ impl Plan {
             })
         };
         let binding_rel_and_group = |app_id: i64| -> (Option<i64>, Option<i64>) {
-            let rel_id = self
-                .existing_appearances
-                .get(&TrackKey::from_raw(app_id))
-                .and_then(|&(_, r)| r.map(ReleaseKey::raw))
-                .or_else(|| release_of_app.get(&app_id).copied().flatten());
-            let grp_id = rel_id.and_then(group_of_rel);
-            (rel_id, grp_id)
+            let rel_id = app_rel(app_id, release_of_app.get(&app_id).copied().flatten());
+            (rel_id, rel_id.and_then(group_of_rel))
         };
         let mut bindings = Vec::new();
         for out in res.items.iter().filter(|o| o.changed) {
@@ -998,12 +992,20 @@ impl Plan {
             if !release_group_updates.iter().any(|&(r, _)| r == rel.raw())
                 && let Some(&gid) = self.existing_release_groups.get(&rel)
             {
-                ensure_group(gid.raw())?;
-                conn.prepare_cached(
-                    "UPDATE release SET release_group_id = ?2, rev = ?3
-                     WHERE id = ?1 AND release_group_id IS NOT ?2",
-                )?
-                .execute((rel.raw(), gid.raw(), rev))?;
+                let stale: bool = conn
+                    .prepare_cached(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM release WHERE id = ?1 AND release_group_id IS NOT ?2
+                         )",
+                    )?
+                    .query_row((rel.raw(), gid.raw()), |r| r.get(0))?;
+                if stale {
+                    ensure_group(gid.raw())?;
+                    conn.prepare_cached(
+                        "UPDATE release SET release_group_id = ?2, rev = ?3 WHERE id = ?1",
+                    )?
+                    .execute((rel.raw(), gid.raw(), rev))?;
+                }
                 release_group_updates.push((rel.raw(), gid.raw()));
             }
         }
