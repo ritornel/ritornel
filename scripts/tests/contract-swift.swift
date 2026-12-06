@@ -71,13 +71,15 @@ struct ContractChecks {
                                          capabilities: ["lastfm"], permissions: Set(PERMISSIONS))
         var older = peer
         older.version -= 1
+        var belowFloor = peer
+        belowFloor.version = MIN_CONTRACT_VERSION - 1
         var inverted = peer
         inverted.minVersion = CONTRACT_VERSION + 1
         var overflow = peer
         overflow.version = Int(UInt32.max) + 1
         precondition(NONCE_PARAM == "nonce")
         precondition(can(method: .sourcesList, on: .satellite(peer, hub: peer)))
-        precondition(!can(method: .sourcesList, on: .satellite(peer, hub: older)))
+        precondition(!can(method: .sourcesList, on: .satellite(peer, hub: belowFloor)))
         precondition(!can(method: .sourcesList, on: .satellite(peer, hub: inverted)))
         precondition(!can(method: .sourcesList, on: .satellite(peer, hub: overflow)))
         precondition(!can(method: .sourcesList, on: .satellite(peer, hub: nil)))

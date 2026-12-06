@@ -225,6 +225,26 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
                         errors.append(
                             f"schema/replica.sql: {name} has unknown columns {sorted(extra_cols)}"
                         )
+                    entry = lib_declared.get(name)
+                    if isinstance(entry, dict) and entry.get("replica") is True:
+                        allowed = entry.get("replica_columns")
+                        if not isinstance(allowed, list) or not allowed or not all(isinstance(c, str) for c in allowed):
+                            errors.append(
+                                f"schema/tables.toml: [library.{name}] replica_columns must be a non-empty string list"
+                            )
+                            continue
+                        allowed_set = set(allowed)
+                        rep_set = set(rep_tables[name])
+                        if not allowed_set <= set(lib_tables[name]):
+                            errors.append(
+                                f"schema/tables.toml: [library.{name}] replica_columns has unknown columns "
+                                f"{sorted(allowed_set - set(lib_tables[name]))}"
+                            )
+                        if rep_set != allowed_set:
+                            errors.append(
+                                f"schema/replica.sql: {name} columns mismatch replica_columns "
+                                f"(extra={sorted(rep_set - allowed_set)}, missing={sorted(allowed_set - rep_set)})"
+                            )
                 rep_has_fts = (
                     re.search(
                         r"\bCREATE\s+VIRTUAL\s+TABLE\s+search_text\s+USING\s+fts5\b",

@@ -54,6 +54,7 @@ pub(crate) struct Plan {
     successors_changed: bool,
     old_successors: HashMap<EntityKey, EntityKey>,
     before_live: EntityMembers,
+    stale_projected: Vec<(Kind, EntityKey)>,
     emptied_entities: HashSet<(Kind, EntityKey)>,
     unrecorded_empties: EntityMembers,
     history: HistoryInputs,
@@ -391,6 +392,7 @@ impl Plan {
             .map(|o| retired_by_id.get(&o.item).copied().unwrap_or(false))
             .collect();
         let before_live = shown.live_members.clone();
+        let stale_projected = shown.stale_projected.clone();
         let emptied_entities = library.emptied_memory.keys().copied().collect();
         let unrecorded_empties = shown.unrecorded_empties.clone();
         let existing_appearances = library.appearances.clone();
@@ -421,6 +423,7 @@ impl Plan {
             successors_changed,
             old_successors,
             before_live,
+            stale_projected,
             emptied_entities,
             unrecorded_empties,
             history,
@@ -445,6 +448,7 @@ impl Plan {
             && self.facts_upserts.is_empty()
             && !self.versions
             && !self.meta_stale
+            && self.stale_projected.is_empty()
             && self.unrecorded_empties.is_empty()
             && self.rekeyed.is_empty()
             && self.artist_key_writes.is_empty()
@@ -1030,7 +1034,7 @@ impl Plan {
         }
         let mut departed_releases = Vec::new();
         let mut departed_tracks = Vec::new();
-        for &(kind, entity) in self.before_live.keys() {
+        for &(kind, entity) in self.before_live.keys().chain(&self.stale_projected) {
             if !after_live.contains_key(&(kind, entity)) {
                 match kind {
                     Kind::Release => {
@@ -1067,7 +1071,7 @@ impl Plan {
             groups: &group_rows,
             releases: &release_rows,
             appearances: &appearance_rows,
-            full_sync: self.wipe_display,
+            full_sync: self.wipe_display || self.meta_stale,
             departed_releases: &departed_releases,
             departed_tracks: &departed_tracks,
             dirty_tiles: &dirty_tiles,
@@ -1136,10 +1140,17 @@ impl Plan {
         let versions_json = self.versions.then(|| versions(self.resolver));
         // A release or track appearance a file reaches now and did not, or the other way round.
         let mut history = self.history;
+        history.everything |= self.meta_stale;
         history.entities.extend(extra_history_entities);
-        for key in self.before_live.keys().chain(after_live.keys()) {
+        for key in self
+            .before_live
+            .keys()
+            .chain(&self.stale_projected)
+            .chain(after_live.keys())
+        {
             if matches!(key.0, Kind::Release | Kind::TrackAppearance)
-                && self.before_live.contains_key(key) != after_live.contains_key(key)
+                && (self.before_live.contains_key(key) || self.stale_projected.contains(key))
+                    != after_live.contains_key(key)
             {
                 history.entities.push(key.1.raw());
             }

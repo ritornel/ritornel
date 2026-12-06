@@ -169,4 +169,39 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
     )
     expect(False, "secret_* column in library.sql")
 
+    # replica.sql column subset enforcement against tables.toml replica_columns.
+    write(
+        root / "schema/library.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL, "
+        "path TEXT NOT NULL) STRICT;\n",
+    )
+    rep_manifest = good_manifest.replace(
+        '[library.obs]\nrole = "durable_mutable"\nlayer = "evidence"\nbackup = true\nreplica = false',
+        '[library.artist_image]\nrole = "durable_mutable"\nlayer = "rebuildable"\n'
+        'backup = true\nreplica = true\nreplica_columns = ["id", "artist_id"]',
+    )
+    write(root / "schema/tables.toml", rep_manifest)
+    write(
+        root / "schema/replica.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL) STRICT;\n",
+    )
+    expect(True, "valid schema/replica.sql subset matching replica_columns")
+
+    write(
+        root / "schema/replica.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL, "
+        "path TEXT NOT NULL) STRICT;\n",
+    )
+    expect(False, "non-replica hub column leaked into schema/replica.sql")
+
+    write(
+        root / "schema/replica.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL) STRICT;\n",
+    )
+    write(
+        root / "schema/tables.toml",
+        rep_manifest.replace('replica_columns = ["id", "artist_id"]\n', ""),
+    )
+    expect(False, "replica=true table missing replica_columns in tables.toml")
+
 sys.exit(1 if failed else 0)

@@ -1285,6 +1285,24 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
             )
             .unwrap();
         }
+        conn.execute(
+            "INSERT INTO listener (id, public_id, name, rev)
+             VALUES (1, ?1, 'Listener', 1)",
+            [[0x81; 16]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO play_event
+               (id, public_id, listener_id, recording_id, appearance_id, source_item_id,
+                event_at_utc_ms, time_anchor, clock_basis, zone_basis, calendar_basis,
+                evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, rev)
+             VALUES
+               (1, ?1, 1, 40, 50, 100, 1794776400000, 'start', 'source_utc',
+                'none', 'none', 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 1)",
+            [[0x82; 16]],
+        )
+        .unwrap();
     }
 
     // The import brings it through 16; startup unbounded catch-up must
@@ -1300,12 +1318,19 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
     let wait = store.catch_up_catalog_unbounded().unwrap();
     assert!(wait.projected, "legacy invent DB must catch up cleanly");
 
-    let (title, album, artist, duration_ms, facts_count): (
-        String,
-        String,
-        String,
-        Option<i64>,
-        i64,
+    let (
+        title,
+        album,
+        artist,
+        duration_ms,
+        facts_count,
+        tile_key,
+        shelf_count,
+        norm_ver,
+        rec_plays,
+        alb_plays,
+        trk_plays,
+        rel_plays,
     ) = store
         .read(|c| {
             let title: String = c.query_row(
@@ -1328,7 +1353,49 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
             )?;
             let facts: i64 =
                 c.query_row("SELECT count(*) FROM source_item_facts", [], |r| r.get(0))?;
-            Ok((title, album, artist, duration_ms, facts))
+            let tile_key: Option<i64> =
+                c.query_row("SELECT tile_key FROM release WHERE id = 30", [], |r| {
+                    r.get(0)
+                })?;
+            let shelf: i64 = c.query_row(
+                "SELECT count(*) FROM artist_tile_shelf WHERE tile_key = 20",
+                [],
+                |r| r.get(0),
+            )?;
+            let norm_ver: i64 = c.query_row(
+                "SELECT normalizer_version FROM library_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let rec_plays: i64 = c.query_row(
+                "SELECT plays FROM listener_recording_state
+                 WHERE listener_id = 1 AND recording_id = 40",
+                [],
+                |r| r.get(0),
+            )?;
+            let alb_plays: i64 = c.query_row(
+                "SELECT plays FROM album_play_totals WHERE listener_id = 1 AND tile_key = 20",
+                [],
+                |r| r.get(0),
+            )?;
+            let trk_plays: Option<i64> =
+                c.query_row("SELECT plays FROM track WHERE id = 50", [], |r| r.get(0))?;
+            let rel_plays: i64 =
+                c.query_row("SELECT plays FROM release WHERE id = 30", [], |r| r.get(0))?;
+            Ok((
+                title,
+                album,
+                artist,
+                duration_ms,
+                facts,
+                tile_key,
+                shelf,
+                norm_ver,
+                rec_plays,
+                alb_plays,
+                trk_plays,
+                rel_plays,
+            ))
         })
         .unwrap();
     assert_eq!(title, "Legacy Song");
@@ -1336,6 +1403,13 @@ fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
     assert_eq!(artist, "Legacy Band");
     assert_eq!(duration_ms, Some(180_000));
     assert_eq!(facts_count, 2);
+    assert_eq!(tile_key, Some(20));
+    assert_eq!(shelf_count, 1);
+    assert_eq!(norm_ver, ritornel_store::NORMALIZER_VERSION);
+    assert_eq!(
+        (rec_plays, alb_plays, trk_plays, rel_plays),
+        (1, 1, Some(1), 1)
+    );
     store.close().unwrap();
 }
 
@@ -1958,4 +2032,113 @@ fn retire_updating_heard_names_emits_stats_invalidation() {
             .any(|(m, t)| m == "scan.step" && t.contains(crate::InvalidationSet::STATS)),
         "expected retiring a file that updates heard names to emit STATS, saw: {log:?}"
     );
+}
+
+#[test]
+fn cold_restart_after_retirement_clears_departed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let server_id = Id::from_bytes([0x41; 16]);
+    let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let root_dir = dir.path().join("music");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    server.add_root("main", root_dir.to_str().unwrap()).unwrap();
+    let src = crate::media_fixtures::fixtures().join("a.flac");
+    std::fs::copy(src, root_dir.join("a.flac")).unwrap();
+
+    let db_path = dir.path().join("library.db");
+    let hub = crate::ServerIdentity {
+        server_id,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
+    };
+    let (store, _) = crate::LibraryStore::create(
+        &db_path,
+        &hub,
+        req("library.create"),
+        |_| String::new(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
+    store
+        .add_source(req("sources.add"), "main", |s, _| s.public_id.to_string())
+        .unwrap();
+    let source = store
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "main")
+        .unwrap();
+    let source_row = source.row;
+    server
+        .start_job(
+            crate::Command {
+                id: Id::from_bytes([0x42; 16]),
+                fingerprint: crate::Fingerprint::of("test", &[1]),
+            },
+            "library.scan",
+            crate::NewJob {
+                kind: "scan",
+                dedupe_key: "main".to_owned(),
+                target_kind: "source",
+                target: source.public_id,
+                params_json: "{}".to_owned(),
+                session: None,
+            },
+        )
+        .unwrap();
+    let job = server
+        .claim_job(Id::from_bytes([0x43; 16]))
+        .unwrap()
+        .unwrap();
+    crate::run_scan(job, &server, &store, ScanSettings::default()).unwrap();
+
+    let item_id: i64 = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM source_item WHERE item_kind = 'file' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    store.fail_next_catalog_projections(1);
+    store
+        .record(
+            req("scan.step"),
+            source_row,
+            vec![crate::scan_store::RecordOp::Displace(item_id)],
+            String::new(),
+        )
+        .unwrap();
+    store.close().unwrap();
+
+    let reopened = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
+    let caught = reopened.catch_up_catalog().unwrap();
+    assert!(caught.projected);
+
+    let counts: (i64, i64, i64) = reopened
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT count(*) FROM track WHERE filed_title IS NOT NULL OR listed <> 0",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT count(*) FROM release WHERE tile_key IS NOT NULL OR listed <> 0",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row("SELECT count(*) FROM artist_tile_shelf", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(counts, (0, 0, 0));
+    reopened.close().unwrap();
 }

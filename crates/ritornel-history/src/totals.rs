@@ -6,21 +6,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_domain::history::Play;
 use ritornel_store::HistoryInputs;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use crate::Error;
 
 type PlayAgg = (i64, Option<i64>, Option<i64>);
 type ExistingRec = (i64, Option<i64>, Option<i64>, Option<i64>, i64);
 type ExistingAlbum = (i64, Option<i64>, Option<i64>);
-
-struct RecSync<'a> {
-    listener: i64,
-    is_active: bool,
-    plays: &'a HashMap<i64, PlayAgg>,
-    ratings: &'a HashMap<i64, (Option<i64>, i64)>,
-    existing: &'a HashMap<i64, ExistingRec>,
-}
 
 /// Recomputes and diffs `listener_recording_state`, `album_play_totals`,
 /// `track.plays`, and `release.plays` from scratch for full rebuilds.
@@ -180,17 +172,30 @@ fn sync_listener_scope(
         return Ok(());
     }
     let rec_list: Vec<i64> = rec_set.into_iter().collect();
-    let is_active = active_listener(connection)? == Some(listener);
+    let active: Option<i64> = connection
+        .prepare_cached("SELECT min(id) FROM listener")?
+        .query_row([], |r| r.get(0))?;
     let extra: BTreeSet<i64> = extra_tiles.iter().copied().collect();
     sync_listener_with(
         connection,
         rev,
         listener,
-        is_active,
+        active == Some(listener),
         Some(&rec_list),
         &extra,
     )
 }
+
+pub(crate) const AFFECTED_TILES_SQL: &str = "SELECT DISTINCT rel.tile_key
+ FROM (
+   SELECT value AS rec_id FROM json_each(?1)
+   UNION
+   SELECT entity_id FROM entity_successor
+   WHERE kind = 'recording' AND successor_id IN (SELECT value FROM json_each(?1))
+ ) r
+ CROSS JOIN track ta ON ta.recording_id = r.rec_id
+ CROSS JOIN release rel ON rel.id = ta.release_id
+ WHERE ta.filed_title IS NOT NULL AND rel.tile_key IS NOT NULL";
 
 fn sync_listener_with(
     connection: &Connection,
@@ -205,30 +210,41 @@ fn sync_listener_with(
         let rec_json = scoped_recs.map(serde_json::to_string).transpose()?;
         let ratings = ritornel_store::ratings::said_totals(connection, listener, scoped_recs)?;
         let plays = read_recording_plays(connection, listener, rec_json.as_deref())?;
-        let existing = read_existing_recording_state(connection, listener, rec_json.as_deref())?;
+        let rec_filter = rec_json.as_deref().map_or(
+            "",
+            |_| "AND recording_id IN (SELECT value FROM json_each(?2))",
+        );
+        let existing: HashMap<i64, ExistingRec> = query_listener_map(
+            connection,
+            &format!(
+                "SELECT recording_id, plays, last_played_at_ms, last_played_date_ymd,
+                        rating, loved_sources
+                 FROM listener_recording_state WHERE listener_id = ?1 {rec_filter}"
+            ),
+            listener,
+            rec_json.as_deref(),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+                ))
+            },
+        )?;
         let mut rec_set: BTreeSet<i64> = scoped_recs
             .map(|r| r.iter().copied().collect())
             .unwrap_or_else(|| plays.keys().chain(ratings.keys()).copied().collect());
         rec_set.extend(existing.keys().copied());
-        let state = RecSync {
-            listener,
-            is_active,
-            plays: &plays,
-            ratings: &ratings,
-            existing: &existing,
-        };
-        apply_recording_rows(connection, rev, &rec_set, &state)?;
+        apply_recording_rows(
+            connection,
+            rev,
+            (listener, is_active),
+            &rec_set,
+            &plays,
+            &ratings,
+            &existing,
+        )?;
         if let Some(json) = rec_json.as_deref() {
-            let mut stmt = connection.prepare_cached(
-                "SELECT DISTINCT rel.tile_key
-                 FROM track ta
-                 JOIN release rel ON rel.id = ta.release_id
-                 LEFT JOIN entity_successor s
-                   ON s.entity_id = ta.recording_id AND s.kind = 'recording'
-                 WHERE ta.filed_title IS NOT NULL AND rel.tile_key IS NOT NULL
-                   AND coalesce(s.successor_id, ta.recording_id)
-                       IN (SELECT value FROM json_each(?1))",
-            )?;
+            let mut stmt = connection.prepare_cached(AFFECTED_TILES_SQL)?;
             for row in stmt.query_map([json], |r| r.get::<_, i64>(0))? {
                 tiles.insert(row?);
             }
@@ -243,7 +259,19 @@ fn sync_listener_with(
             None
         };
         let albums = read_album_plays(connection, listener, tile_json.as_deref())?;
-        let existing = read_existing_album_totals(connection, listener, tile_json.as_deref())?;
+        let existing: HashMap<i64, ExistingAlbum> = query_listener_map(
+            connection,
+            &format!(
+                "SELECT tile_key, plays, last_played_at_ms, last_played_date_ymd
+                 FROM album_play_totals WHERE listener_id = ?1 {}",
+                tile_json
+                    .as_deref()
+                    .map_or("", |_| "AND tile_key IN (SELECT value FROM json_each(?2))")
+            ),
+            listener,
+            tile_json.as_deref(),
+            |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))),
+        )?;
         if scoped_recs.is_none() {
             tiles.extend(albums.keys().chain(existing.keys()).copied());
         }
@@ -256,23 +284,13 @@ fn sync_listener_with(
 
 fn all_listeners(connection: &Connection) -> Result<Vec<i64>, Error> {
     let mut stmt = connection.prepare_cached(
-        "SELECT id FROM listener
-         UNION SELECT DISTINCT listener_id FROM play_event
+        "SELECT id FROM listener UNION SELECT DISTINCT listener_id FROM play_event
          UNION SELECT DISTINCT listener_id FROM listener_recording_state
-         UNION SELECT DISTINCT listener_id FROM album_play_totals
-         ORDER BY 1",
+         UNION SELECT DISTINCT listener_id FROM album_play_totals ORDER BY 1",
     )?;
     Ok(stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
-}
-
-fn active_listener(connection: &Connection) -> Result<Option<i64>, Error> {
-    Ok(connection
-        .prepare_cached("SELECT min(id) FROM listener")?
-        .query_row([], |r| r.get(0))
-        .optional()?
-        .flatten())
 }
 
 fn query_listener_map<V>(
@@ -318,32 +336,14 @@ fn read_recording_plays(
     })
 }
 
-fn read_existing_recording_state(
-    connection: &Connection,
-    listener: i64,
-    rec_json: Option<&str>,
-) -> Result<HashMap<i64, ExistingRec>, Error> {
-    let filter = rec_json
-        .map(|_| "AND recording_id IN (SELECT value FROM json_each(?2))")
-        .unwrap_or("");
-    let sql = format!(
-        "SELECT recording_id, plays, last_played_at_ms, last_played_date_ymd,
-                rating, loved_sources
-         FROM listener_recording_state WHERE listener_id = ?1 {filter}"
-    );
-    query_listener_map(connection, &sql, listener, rec_json, |r| {
-        Ok((
-            r.get(0)?,
-            (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
-        ))
-    })
-}
-
 fn apply_recording_rows(
     connection: &Connection,
     rev: i64,
+    (listener, is_active): (i64, bool),
     keys: &BTreeSet<i64>,
-    state: &RecSync<'_>,
+    plays: &HashMap<i64, PlayAgg>,
+    ratings: &HashMap<i64, (Option<i64>, i64)>,
+    existing: &HashMap<i64, ExistingRec>,
 ) -> Result<(), Error> {
     let mut upsert = connection.prepare_cached(
         "INSERT INTO listener_recording_state
@@ -362,6 +362,10 @@ fn apply_recording_rows(
     let mut upd_track = connection.prepare_cached(
         "UPDATE track SET plays = ?2
          WHERE plays IS NOT ?2
+           AND NOT EXISTS (
+             SELECT 1 FROM entity_successor
+             WHERE kind = 'recording' AND entity_id = ?1
+           )
            AND (recording_id = ?1
              OR recording_id IN (
                SELECT entity_id FROM entity_successor
@@ -369,16 +373,16 @@ fn apply_recording_rows(
              ))",
     )?;
     for &rec in keys {
-        let (count, last_at, last_date) = state.plays.get(&rec).copied().unwrap_or((0, None, None));
-        let (rating, loved_sources) = state.ratings.get(&rec).copied().unwrap_or((None, 0));
+        let (count, last_at, last_date) = plays.get(&rec).copied().unwrap_or((0, None, None));
+        let (rating, loved_sources) = ratings.get(&rec).copied().unwrap_or((None, 0));
         let desired = (count, last_at, last_date, rating, loved_sources);
-        let prev = state.existing.get(&rec).copied();
+        let prev = existing.get(&rec).copied();
         if prev.is_none() && desired == (0, None, None, None, 0) {
             continue;
         }
         if prev != Some(desired) {
             upsert.execute((
-                state.listener,
+                listener,
                 rec,
                 count,
                 last_at,
@@ -388,7 +392,7 @@ fn apply_recording_rows(
                 rev,
             ))?;
         }
-        if state.is_active {
+        if is_active {
             upd_track.execute((rec, count))?;
         }
     }
@@ -448,23 +452,6 @@ fn read_album_plays(
     })
 }
 
-fn read_existing_album_totals(
-    connection: &Connection,
-    listener: i64,
-    tile_json: Option<&str>,
-) -> Result<HashMap<i64, ExistingAlbum>, Error> {
-    let filter = tile_json
-        .map(|_| "AND tile_key IN (SELECT value FROM json_each(?2))")
-        .unwrap_or("");
-    let sql = format!(
-        "SELECT tile_key, plays, last_played_at_ms, last_played_date_ymd
-         FROM album_play_totals WHERE listener_id = ?1 {filter}"
-    );
-    query_listener_map(connection, &sql, listener, tile_json, |r| {
-        Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
-    })
-}
-
 fn apply_album_rows(
     connection: &Connection,
     rev: i64,
@@ -502,4 +489,62 @@ fn apply_album_rows(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::FixedClock;
+
+    #[test]
+    fn sync_all_ignores_higher_id_merged_recording_tombstone() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        ritornel_store::migrate::run(
+            &mut conn,
+            ritornel_store::migrate::LIBRARY,
+            &FixedClock::at(0),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (1, 100, 'test');
+             INSERT INTO listener (id, public_uuid, name, zone_periods_json, rev)
+               VALUES (1, randomblob(16), 'me', '[]', 1);
+             INSERT INTO entity (id, kind, public_uuid, rev)
+               VALUES (10, 'recording', randomblob(16), 1),
+                      (11, 'recording', randomblob(16), 1),
+                      (20, 'release_group', randomblob(16), 1),
+                      (21, 'release', randomblob(16), 1),
+                      (31, 'track', randomblob(16), 1);
+             INSERT INTO recording (id, public_uuid, rev)
+               VALUES (10, randomblob(16), 1), (11, randomblob(16), 1);
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+               VALUES (11, 'recording', 10, 1);
+             INSERT INTO release_group (id, public_uuid, rev) VALUES (20, randomblob(16), 1);
+             INSERT INTO release
+               (id, public_uuid, release_group_id, tile_key, listed, plays, rev)
+               VALUES (21, randomblob(16), 20, 20, 1, 0, 1);
+             INSERT INTO track
+               (id, public_uuid, recording_id, release_id, listed, plays, filed_title, rev)
+               VALUES (31, randomblob(16), 11, 21, 1, 0, 'song', 1);
+             INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+               VALUES (1, randomblob(16), 'import', 'lastfm', 1);
+             INSERT INTO play_event
+               (id, public_uuid, listener_id, recording_id, event_at_ms, time_anchor, clock_basis,
+                zone_basis, calendar_basis, evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, is_ours, rev)
+               VALUES (1, randomblob(16), 1, 10, 1000, 'start', 'source_utc', 'none', 'none',
+                       'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 0, 1),
+                      (2, randomblob(16), 1, 10, 2000, 'start', 'source_utc', 'none', 'none',
+                       'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 0, 1);
+             INSERT INTO listener_recording_state
+               (listener_id, recording_id, plays, loved_sources, updated_at_revision, rev)
+               VALUES (1, 11, 0, 0, 1, 1);",
+        )
+        .unwrap();
+        sync_all(&conn, 2).unwrap();
+        let plays: i64 = conn
+            .query_row("SELECT plays FROM track WHERE id = 31", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(plays, 2);
+    }
 }

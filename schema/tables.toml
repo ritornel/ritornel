@@ -151,6 +151,7 @@ role = "durable_mutable"
 layer = "bookkeeping"
 backup = true
 replica = true
+replica_columns = ["id", "library_uuid", "hub_server_id", "hub_epoch", "rev", "derived_schema_version", "normalizer_version", "created_at_ms", "history_input_revision", "catalog_revision", "projected_catalog_revision", "history_rebuild_pending"]
 
 [library.library_revision]
 role = "durable_mutable"
@@ -193,6 +194,7 @@ role = "durable_mutable"
 layer = "evidence"
 backup = true
 replica = true
+replica_columns = ["id", "public_uuid", "content_hash", "dominant_color", "mime_type", "width", "height", "size_bytes", "rev"]
 
 [library.revision_image]
 role = "durable_mutable"
@@ -205,6 +207,7 @@ role = "durable_mutable"
 layer = "rebuildable"
 backup = true
 replica = true
+replica_columns = ["id", "artist_id", "kind", "image_id"]
 
 [library.sidecar]
 role = "durable_mutable"
@@ -223,6 +226,7 @@ role = "durable_immutable"
 layer = "decision"
 backup = true
 replica = true
+replica_columns = ["id", "kind", "public_uuid", "rev"]
 
 [library.entity_origin_memory]
 role = "durable_immutable"
@@ -265,72 +269,84 @@ role = "derived_catalog"
 layer = "decision"
 backup = false
 replica = true
+replica_columns = ["id", "public_uuid", "display_name", "display_sort_name", "match_name", "filed_name", "listed", "rev"]
 
 [library.artist_credit]
 role = "derived_catalog"
 layer = "decision"
 backup = false
 replica = true
+replica_columns = ["id", "display_text", "rev"]
 
 [library.artist_credit_name]
 role = "derived_catalog"
 layer = "decision"
 backup = false
 replica = true
+replica_columns = ["id", "artist_credit_id", "position", "artist_id", "credited_name", "join_phrase", "rev"]
 
 [library.recording]
 role = "derived_catalog"
 layer = "decision"
 backup = false
 replica = true
+replica_columns = ["id", "public_uuid", "display_title", "display_artist_credit_id", "rev"]
 
 [library.release_group]
 role = "derived_catalog"
 layer = "decision"
 backup = false
 replica = true
+replica_columns = ["id", "public_uuid", "presentation", "display_release_id", "display_primary_type", "display_secondary_types_json", "display_first_date", "display_first_year", "rev"]
 
 [library.release]
 role = "derived_catalog"
 layer = "decision"
 backup = false
 replica = true
+replica_columns = ["id", "public_uuid", "release_group_id", "display_title", "display_artist_credit_id", "display_date", "display_year", "display_image_id", "tile_key", "listed", "filed_artist", "filed_title", "plain_title", "sort_year", "added_at_ms", "plays", "rev"]
 
 [library.track]
 role = "derived_catalog"
 layer = "decision"
 backup = false
 replica = true
+replica_columns = ["id", "public_uuid", "recording_id", "release_id", "display_title", "display_artist_credit_id", "display_disc_number", "display_track_number", "display_duration_ms", "display_added_at_ms", "listed", "filed_title", "filed_album_artist", "album_year", "album_title", "plays", "rev"]
 
 [library.artist_tile_shelf]
 role = "derived_catalog"
 layer = "rebuildable"
 backup = false
 replica = true
+replica_columns = ["artist_id", "shelf", "year", "filed_title", "tile_key", "rev"]
 
 [library.listener_recording_state]
 role = "derived_history"
 layer = "rebuildable"
 backup = false
 replica = true
+replica_columns = ["listener_id", "recording_id", "plays", "last_played_at_ms", "last_played_date_ymd", "rating", "loved_sources", "loved", "updated_at_revision", "rev"]
 
 [library.album_play_totals]
 role = "derived_history"
 layer = "rebuildable"
 backup = false
 replica = true
+replica_columns = ["listener_id", "tile_key", "plays", "last_played_at_ms", "last_played_date_ymd", "updated_at_revision", "rev"]
 
 [library.entity_successor]
 role = "derived_catalog"
 layer = "rebuildable"
 backup = false
 replica = true
+replica_columns = ["entity_id", "kind", "successor_id", "rev"]
 
 [library.listener]
 role = "durable_mutable"
 layer = "bookkeeping"
 backup = true
 replica = true
+replica_columns = ["id", "public_uuid", "name"]
 
 [library.history_endpoint]
 role = "durable_mutable"
