@@ -3843,6 +3843,44 @@ fn an_artist_named_with_a_symbol_keeps_its_row_from_normaliser_2_or_1() {
 }
 
 #[test]
+fn normalizer_3_artist_key_stays_current_when_library_fallback_is_1() {
+    let mut world = World::default();
+    world.add(file("A/1.flac", 1).song("Lanterns", "Harbour Lights +", 200));
+    world.add(file("B/2.flac", 2).song("Flares", "Harbour Lights", 200));
+    let a7 = ArtistIdKey::from_raw(7);
+    world.library.artist_keys = vec![ExistingArtistKey {
+        kind: ArtistKeyKind::Name,
+        value: "harbour lights +".to_owned(),
+        artist: a7,
+        normalizer_version: Some(NORMALIZER_VERSION),
+    }];
+    world.next = 10;
+    world.library.artist_keys_by = Some(1);
+    let resolution = world.settle();
+    let plus = resolution
+        .artists
+        .iter()
+        .find(|out| out.match_name == "harbour lights +")
+        .unwrap();
+    assert_eq!(plus.r, Ref::Row(a7));
+    let plain = resolution
+        .artists
+        .iter()
+        .find(|out| out.match_name == "harbour lights")
+        .unwrap();
+    assert_ne!(plain.r, Ref::Row(a7));
+    assert_eq!(
+        world
+            .library
+            .artist_keys
+            .iter()
+            .filter(|k| k.kind == ArtistKeyKind::Name && k.value == "harbour lights +")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn an_ineligible_copy_cannot_hide_a_recordings_eligible_runner_up() {
     let song = |path, audio, album, seconds, mbid: Option<&str>| {
         file(path, audio)

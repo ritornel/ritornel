@@ -449,6 +449,7 @@ fn check(v01: &Connection) -> Result<(), Error> {
             "this library.db holds no library: create one under v0.1, or start v0.2 without it",
         ));
     }
+    normalizer_version(v01, "")?;
     Ok(())
 }
 
@@ -583,6 +584,7 @@ fn copy(
         return Err(refused("a command receipt disagrees with its revision"));
     }
     copy_sources(transaction)?;
+    let meta_norm = normalizer_version(transaction, "v01.")?.to_string();
     let (pruned_artists, pruned_artist_credits) = prune_orphan_artists(transaction, keep)?;
     let mut copied = Vec::new();
     let mut play_event = None;
@@ -668,6 +670,14 @@ fn copy(
                  SELECT id, catalogue, request_kind, request_key, includes, status,
                         zstd_compress(body), body_hash, received_at_ms, rev
                  FROM v01.lookup_response",
+            )?,
+            "library_meta" => copy_unchanged_with(
+                transaction,
+                "library_meta",
+                &kind,
+                without_rowid,
+                &[("normalizer_version", &meta_norm)],
+                "",
             )?,
             "play_event" => play_event = Some((kind, without_rowid)),
             _ => {
@@ -767,6 +777,25 @@ fn copy(
         transaction.execute_batch(sql)?;
     }
     Ok((copied, pruned_artists, pruned_artist_credits))
+}
+
+fn normalizer_version(db: &Connection, prefix: &str) -> Result<i64, Error> {
+    let sql = format!(
+        "SELECT CAST(value_json AS BLOB) FROM {prefix}library_setting
+         WHERE key = 'identity.versions'"
+    );
+    let Some(bytes): Option<Vec<u8>> = db.query_row(&sql, [], |r| r.get(0)).optional()? else {
+        return Ok(1);
+    };
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
+        .map_err(|e| refused(format!("invalid identity.versions: {e}")))?;
+    match map.get("normalizer") {
+        None | Some(serde_json::Value::Null) => Ok(1),
+        Some(v) => v
+            .as_i64()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| refused("invalid identity.versions normalizer version")),
+    }
 }
 
 fn sync_rule_artist_uuids(json: &str) -> Result<Vec<[u8; 16]>, Error> {

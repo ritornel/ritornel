@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, types::Value};
 
 use crate::sqlite::Location;
-use crate::{Error, HistorySnapshotToken, LibraryStore};
+use crate::{Error, LibraryStore};
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -164,14 +164,7 @@ impl LibraryStore {
                 let uri = readonly_file_uri(source);
                 replica.execute("ATTACH DATABASE ?1 AS hub", [uri])?;
                 let tx = replica.unchecked_transaction()?;
-                let pending: bool = tx.query_row(
-                    "SELECT history_rebuild_pending FROM hub.library_meta WHERE id = 1",
-                    [],
-                    crate::sql_row::scalar,
-                )?;
-                if pending {
-                    return Err(Error::HistoryRebuilding);
-                }
+                ensure_replica_ready(&tx, "hub")?;
                 for (table, cols) in REPLICA_TABLES {
                     let sql = format!(
                         "INSERT INTO main.\"{table}\" ({cols}) SELECT {cols} FROM hub.\"{table}\""
@@ -183,7 +176,7 @@ impl LibraryStore {
             }
             Location::Memory(_) => {
                 self.read_snapshot(|src| {
-                    HistorySnapshotToken::take(src)?;
+                    ensure_replica_ready(src, "main")?;
                     copy_from_connection(src, &replica)
                 })?;
             }
@@ -218,6 +211,17 @@ impl LibraryStore {
         drop(cleanup);
         Ok(())
     }
+}
+
+fn ensure_replica_ready(conn: &Connection, schema: &str) -> Result<(), Error> {
+    let sql = format!(
+        "SELECT (history_rebuild_pending <> 0 OR derived_schema_version = 0)
+         FROM {schema}.library_meta WHERE id = 1"
+    );
+    if conn.query_row(&sql, [], crate::sql_row::scalar)? {
+        return Err(Error::HistoryRebuilding);
+    }
+    Ok(())
 }
 
 fn readonly_file_uri(path: &str) -> String {
@@ -649,5 +653,75 @@ mod tests {
         assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 1);
         assert!(store.export_catalog_replica(&replica_path).is_err());
         assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn export_catalog_replica_refuses_unprojected_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let server = ServerIdentity {
+            server_id: crate::Id::from_bytes([1; 16]),
+            public_key: [0; 32],
+            name: "hub".to_owned(),
+            role: Role::Unassigned,
+            library_id: None,
+            created_at_ms: 1_000,
+        };
+        let req = WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (store, _) = LibraryStore::create(
+            &db_path,
+            &server,
+            req,
+            |_| "{}".to_owned(),
+            Arc::new(FixedClock::at(1_000)),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        store.close().unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE library_meta SET derived_schema_version = 0 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reopened = LibraryStore::open(
+            &db_path,
+            server.server_id,
+            Arc::new(FixedClock::at(1_000)),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let replica_path = out_dir.path().join("catalog.db");
+        let err = reopened.export_catalog_replica(&replica_path).unwrap_err();
+        assert!(matches!(err, Error::HistoryRebuilding), "{err:?}");
+        assert!(!replica_path.exists());
+        assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
+
+        let (mem_store, _) = LibraryStore::create_in_memory(
+            &server,
+            WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| "{}".to_owned(),
+            Arc::new(FixedClock::at(1_000)),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        mem_store.exec_for_test("UPDATE library_meta SET derived_schema_version = 0 WHERE id = 1");
+        let mem_replica = out_dir.path().join("mem-catalog.db");
+        let mem_err = mem_store.export_catalog_replica(&mem_replica).unwrap_err();
+        assert!(matches!(mem_err, Error::HistoryRebuilding), "{mem_err:?}");
+        assert!(!mem_replica.exists());
+        assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
     }
 }

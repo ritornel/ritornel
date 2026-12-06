@@ -1377,6 +1377,16 @@ impl LibraryStore {
     pub fn notify_next_enqueue_for_test(&self, tx: std::sync::mpsc::SyncSender<()>) {
         self.writer.notify_next_enqueue(tx);
     }
+
+    #[cfg(test)]
+    pub(crate) fn exec_for_test(&self, sql: &'static str) {
+        self.writer
+            .call(move |connection| {
+                connection.execute_batch(sql)?;
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 struct ImmediateTx<'a> {

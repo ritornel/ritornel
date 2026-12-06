@@ -840,7 +840,7 @@ fn matches_in_place(schema: usize) {
     );
     assert!(one::<bool>(
         &imported,
-        "SELECT derived_schema_version = 1 AND normalizer_version = 1 FROM library_meta"
+        "SELECT derived_schema_version = 0 AND normalizer_version = 1 FROM library_meta"
     ));
     assert_eq!(
         one::<Option<i64>>(&imported, "SELECT dominant_color FROM image WHERE id = 19"),
@@ -2720,4 +2720,94 @@ fn preserves_artists_from_server_playback_contexts() {
         one::<i64>(&out, "SELECT count(*) FROM artist WHERE id = 977"),
         0
     );
+}
+
+#[test]
+fn normalizer_version_comes_from_versions_setting_and_rejects_invalid() {
+    let cases = [
+        (
+            Some(r#"{"extractor":1,"resolver":2,"normalizer":3}"#),
+            Ok(3),
+        ),
+        (None, Ok(1)),
+        (Some(r#"{"extractor":1,"resolver":2}"#), Ok(1)),
+        (Some(r#"{"extractor":1,"normalizer":null}"#), Ok(1)),
+        (Some(r#"{"normalizer":"3"}"#), Err(())),
+        (Some(r#"{"normalizer":0}"#), Err(())),
+        (Some(r#"{"normalizer":-1}"#), Err(())),
+        (Some(r#"{"normalizer":1.5}"#), Err(())),
+        (Some("[]"), Err(())),
+    ];
+    for (idx, (setting, expected)) in cases.into_iter().enumerate() {
+        let (dir, source) = v01_hub([0x01; 16], 16);
+        let lib = source.join("library.db");
+        match setting {
+            Some(json) => change(
+                &source,
+                "library.db",
+                &format!(
+                    "INSERT INTO library_setting (key, value_json, rev)
+                     VALUES ('identity.versions', '{json}', 2)
+                     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json;"
+                ),
+            ),
+            None => change(
+                &source,
+                "library.db",
+                "DELETE FROM library_setting WHERE key = 'identity.versions';",
+            ),
+        }
+        let dst = dir.path().join(format!("out-{idx}.db"));
+        let res = import(&lib, &dst);
+        match expected {
+            Ok(ver) => {
+                res.unwrap();
+                let out = Connection::open(&dst).unwrap();
+                assert_eq!(
+                    one::<i64>(&out, "SELECT normalizer_version FROM library_meta"),
+                    ver,
+                    "case {idx}: {setting:?}"
+                );
+            }
+            Err(()) => {
+                assert!(
+                    matches!(res, Err(Error::Refused(_))),
+                    "case {idx}: {setting:?} => {res:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_identity_versions_bytes_before_migration_0005() {
+    for (idx, expr) in [
+        "CAST(X'80' AS TEXT)",
+        "'{'",
+        "'{\"normalizer\":\"bad\"}'",
+        "'{\"normalizer\":0}'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = folder();
+        let src = dir.path().join(format!("pre5-{idx}.db"));
+        {
+            let mut db = Connection::open(&src).unwrap();
+            in_place(&mut db, 2).unwrap();
+            db.execute_batch(include_str!("fixtures/library/0002.sql"))
+                .unwrap();
+            in_place(&mut db, 4).unwrap();
+            db.execute_batch(&format!(
+                "UPDATE library_setting SET value_json = {expr} WHERE key = 'identity.versions';"
+            ))
+            .unwrap();
+        }
+        let dst = dir.path().join(format!("out-{idx}.db"));
+        let res = import(&src, &dst);
+        assert!(
+            matches!(res, Err(Error::Refused(_))),
+            "pre-0005 case {idx} ({expr}): {res:?}"
+        );
+    }
 }

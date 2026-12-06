@@ -1455,3 +1455,21 @@ fn preserves_server_playback_context_artists_in_parity() {
     hub.change("library.db", "DELETE FROM artist WHERE id = 961");
     mismatches(&output(hub.run(&[]), false), "library.artist");
 }
+
+#[test]
+fn preserves_normalizer_version_from_v01_setting() {
+    let hub = Hub::with_legacy(
+        16,
+        r#"UPDATE library_setting SET value_json = '{"extractor":1,"resolver":2,"normalizer":3}'
+           WHERE key = 'identity.versions';"#,
+    );
+    output(hub.run(&[]), true);
+    change_evidence(&hub.new, "UPDATE library_meta SET normalizer_version = 1");
+    mismatches(&output(hub.run(&[]), false), "library.library_meta");
+
+    let no_setting = Hub::with_legacy(
+        16,
+        "DELETE FROM library_setting WHERE key = 'identity.versions';",
+    );
+    output(no_setting.run(&[]), true);
+}
