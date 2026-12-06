@@ -414,10 +414,9 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
                 leads.push(ch);
             }
         }
-        if words.len() == 1 {
+        if let Some(&first_word) = words.first() {
             for prefix in ["the", "an", "a"] {
-                if let Some(ch) = typed
-                    .spaced
+                if let Some(ch) = first_word
                     .strip_prefix(prefix)
                     .and_then(|s| s.chars().next())
                     && !leads.contains(&ch)

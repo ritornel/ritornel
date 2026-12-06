@@ -1653,6 +1653,7 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                     "the wall",
                     "the a.b.c.",
                     "thewall",
+                    "thewall 2",
                     "another",
                     "AC/DC",
                 ] {
@@ -1673,6 +1674,7 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                                 | "the wall"
                                 | "the a.b.c."
                                 | "thewall"
+                                | "thewall 2"
                                 | "another"
                         ) {
                             assert!(
@@ -1790,6 +1792,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     ("Trio K", "Alphabet", "A.B.C."),
                     ("Rival Band", "Night Run", "Don't Stop"),
                     ("Mora", "Brick", "The Wall"),
+                    ("Mora Two", "Brick 2", "The Wall 2"),
                     ("Lumen", "Primer", "The A.B.C."),
                     ("Kestrel", "Fork", "Another Way"),
                     ("Sora", "Future", "U2topia"),
@@ -1801,7 +1804,9 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     ("Current", "Dots", "A.C.D.C."),
                     ("Field", "Pasture", "An Ox"),
                     ("Cave", "Sound", "An Echo"),
+                    ("Cave Two", "Sound 2", "An Echo 2"),
                     ("Sun", "Morning", "A Day"),
+                    ("Sun Two", "Morning 2", "A Day 2"),
                     ("Book", "Chapter", "A Story"),
                     ("Vex", "Static", "!!! Hello"),
                 ]) {
@@ -1995,11 +2000,14 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         "the wall",
         "the a.b.c.",
         "thewall",
+        "thewall 2",
         "another",
         "AC/DC",
         "an ox",
         "anecho",
+        "anecho 2",
         "aday",
+        "aday 2",
         "astory",
         "zqx",
     ] {
@@ -2066,6 +2074,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     has_song("dont stop", "Don't Stop");
     has_song("the wall", "The Wall");
     has_song("thewall", "The Wall");
+    has_song("thewall 2", "The Wall 2");
     has_song("the a.b.c.", "The A.B.C.");
     has_song("AC/DC", "AC/DC");
     has_song("AC/DC", "A.C.D.C.");
@@ -2073,18 +2082,15 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     has_song("AC/DC", "Tribute To AC/DC");
     has_song("an ox", "An Ox");
     has_song("anecho", "An Echo");
+    has_song("anecho 2", "An Echo 2");
     has_song("aday", "A Day");
+    has_song("aday 2", "A Day 2");
     has_song("astory", "A Story");
     has_song("another", "Another Way");
-    let query_only = rusqlite::Connection::open(&replica_path).unwrap();
+    let mut query_only = rusqlite::Connection::open(&replica_path).unwrap();
     query_only.execute_batch("PRAGMA query_only = ON;").unwrap();
-    assert!(
-        rusqlite::Transaction::new_unchecked(
-            &query_only,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .is_err()
-    );
+    query_only.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+    assert!(query_only.unchecked_transaction().is_err());
     let qo_res = ritornel_catalog::Catalog::search_connection(&query_only, "AC/DC", 10).unwrap();
     assert!(!qo_res.songs.is_empty());
     has_song("!!!", "!!! Hello");

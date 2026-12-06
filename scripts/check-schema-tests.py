@@ -286,4 +286,15 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
     )
     expect(False, "replica.sql search_text missing album column")
 
+    write(
+        root / "schema/replica.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL) STRICT;\n"
+        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'trigram remove_diacritics 1');\n",
+    )
+    write(
+        root / "schema/server.sql",
+        good_server_sql + "CREATE TABLE search_text_data (id INTEGER PRIMARY KEY) STRICT;\n",
+    )
+    expect(False, "unclassified search_text_data table in server.sql")
+
 sys.exit(1 if failed else 0)
