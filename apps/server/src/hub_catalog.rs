@@ -663,7 +663,7 @@ fn failed(error: &RpcError) -> Error {
 
 /// Where a master is kept once pulled: one file per revision, named so that a
 /// decoder that goes by the extension finds it.
-fn kept_path(cache: &Path, copy: &HubCopy) -> PathBuf {
+pub(crate) fn kept_path(cache: &Path, copy: &HubCopy) -> PathBuf {
     let extension: String = copy
         .extension
         .chars()
@@ -870,8 +870,7 @@ impl HubCatalog {
         }
         let master = self.masters.of(fetch.appearance, &self.uplink)?;
         master.cut_off()?;
-        let readied = self.ready(fetch, &master, wanted);
-        (readied == Readied::Ready).then(|| fetching(&master))
+        (self.ready(fetch, &master, wanted) == Readied::Ready).then(|| fetching(&master))
     }
 
     /// The master, kept here already, or on its way and come as far as the
@@ -904,7 +903,8 @@ impl HubCatalog {
             .map_err(Error::Io)?;
         let pulled = "the master could not be pulled from the hub";
         match self.ready(fetch, &master, wanted) {
-            // One that cannot be played is the player's to say so of.
+            // One that cannot be played is never kept; the player still says
+            // so if waiting.
             Readied::Ready | Readied::Unplayable => Ok(fetching(&master)),
             Readied::Unwanted => Err(self.unwanted()),
             Readied::CutOff(why) => Err(match master.cut_off() {
@@ -917,13 +917,16 @@ impl HubCatalog {
 
     fn ready(&self, fetch: Fetch, master: &Master, wanted: &Wanted) -> Readied {
         let (wanted, uplink) = (Arc::clone(wanted), Arc::clone(&self.uplink));
-        let from_ms = u64::try_from(fetch.position_ms).unwrap_or(0);
-        ready(
+        let readied = ready(
             master.kept(),
             master.arriving(),
-            (from_ms, AHEAD_MS),
+            (u64::try_from(fetch.position_ms).unwrap_or(0), AHEAD_MS),
             move || wanted() && !uplink.stopped(),
-        )
+        );
+        if readied == Readied::Unplayable {
+            master.mark_unplayable();
+        }
+        readied
     }
 
     /// What a fetch that ended early says.

@@ -64,6 +64,10 @@ impl CutOff {
 #[derive(Debug)]
 enum Stage {
     Coming,
+    /// Rejected by the decoder; `fetching` tells whether its pull still runs.
+    Unplayable {
+        fetching: bool,
+    },
     /// No more of it has come since then.
     CutOff(CutOff, Instant),
 }
@@ -100,7 +104,7 @@ impl Master {
     /// Why no more of it is coming, if none is.
     pub(crate) fn cut_off(&self) -> Option<CutOff> {
         match &*lock(&self.stage) {
-            Stage::Coming => None,
+            Stage::Coming | Stage::Unplayable { .. } => None,
             Stage::CutOff(why, _) => Some(why.clone()),
         }
     }
@@ -109,7 +113,10 @@ impl Master {
     fn stopped(&self, cut: CutOff) {
         let mut stage = lock(&self.stage);
         self.arriving.cut_off(cut.why().to_owned());
-        *stage = Stage::CutOff(cut, Instant::now());
+        match &mut *stage {
+            Stage::Unplayable { fetching } => *fetching = false,
+            stage => *stage = Stage::CutOff(cut, Instant::now()),
+        }
     }
 
     /// Goes on with it, if no more of it was coming. Whether it is to be begun.
@@ -140,17 +147,40 @@ impl Master {
         // two, one sees the other's.
         let stage = lock(&self.stage);
         self.cancel.send_replace(true);
-        matches!(*stage, Stage::Coming)
+        matches!(*stage, Stage::Coming | Stage::Unplayable { fetching: true })
     }
 
     fn is_rejected(&self) -> bool {
         *self.cancel.borrow()
     }
 
-    /// Gives it its kept name, unless it has been rejected. Whether it did.
+    fn is_fetching(&self) -> bool {
+        let stage = lock(&self.stage);
+        matches!(*stage, Stage::Coming | Stage::Unplayable { fetching: true })
+    }
+
+    /// Marks this master as rejected by the decoder so it is never kept, and
+    /// discards its kept file if promotion already finished.
+    pub(crate) fn mark_unplayable(&self) {
+        let mut stage = lock(&self.stage);
+        let fetching = matches!(*stage, Stage::Coming | Stage::Unplayable { fetching: true });
+        *stage = Stage::Unplayable { fetching };
+        if self.arriving.facts().is_some() && self.arriving.facts() == facts_of(&self.kept) {
+            discard(&self.kept);
+        }
+    }
+
+    /// Whether all its bytes have come while still arriving and playable, so
+    /// only keeping it remains.
+    fn may_finish(&self) -> bool {
+        matches!(*lock(&self.stage), Stage::Coming) && self.arriving.is_whole()
+    }
+
+    /// Gives it its kept name, unless it has been rejected or marked
+    /// unplayable. Whether it did.
     fn promote(&self) -> std::io::Result<bool> {
-        let _stage = lock(&self.stage);
-        if self.is_rejected() {
+        let stage = lock(&self.stage);
+        if self.is_rejected() || !matches!(*stage, Stage::Coming) {
             return Ok(false);
         }
         std::fs::rename(&self.part, &self.kept)?;
@@ -197,12 +227,13 @@ impl Masters {
         index: &Arc<HubCache>,
     ) -> std::io::Result<Arc<Master>> {
         let mut pulling = lock(&self.pulling);
-        let held = pulling
+        if let Some(held) = pulling
             .iter()
-            .find(|held| held.kept == kept && Arc::ptr_eq(&held.through, through))
-            .filter(|held| !held.is_rejected())
-            .cloned();
-        if let Some(held) = held {
+            .find(|held| {
+                !held.is_rejected() && held.kept == kept && Arc::ptr_eq(&held.through, through)
+            })
+            .cloned()
+        {
             let mut appearances = lock(&held.appearances);
             if !appearances.contains(&appearance) {
                 appearances.push(appearance);
@@ -215,9 +246,8 @@ impl Masters {
         }
         index.record_cache_miss();
         let (part, file) = partial(kept)?;
-        let arriving = Arriving::new(file, copy.size_bytes, lead(copy)).inspect_err(|_| {
-            discard(&part);
-        })?;
+        let arriving =
+            Arriving::new(file, copy.size_bytes, lead(copy)).inspect_err(|_| discard(&part))?;
         let master = Arc::new(Master {
             copy: copy.clone(),
             kept: kept.to_owned(),
@@ -251,8 +281,7 @@ impl Masters {
     /// there is one: what came through another is of a library this server may
     /// have left.
     pub(crate) fn of(&self, appearance: Id, through: &Arc<Uplink>) -> Option<Arc<Master>> {
-        let pulling = lock(&self.pulling);
-        pulling
+        lock(&self.pulling)
             .iter()
             .find(|held| {
                 Arc::ptr_eq(&held.through, through)
@@ -262,17 +291,20 @@ impl Masters {
             .cloned()
     }
 
-    /// Lets go of every master on its way that nothing reads, but the one to
-    /// be kept at `kept`: what the player waits for has the link to itself.
+    /// Lets go of every master on its way that nothing reads and that may not
+    /// still finish, but the one to be kept at `kept`: what the player waits
+    /// for has the link to itself.
     pub(crate) fn let_go_unread(&self, kept: &Path) {
-        self.let_go(|held| held.kept != kept && !held.is_read());
+        self.let_go(|held| held.kept != kept && !held.is_read() && !held.may_finish());
     }
 
-    /// Lets go of every master on its way that nothing reads and that is for
-    /// none of the tracks `awaited`: the player has left them.
+    /// Lets go of every master on its way that nothing reads, may not still
+    /// finish, and is for none of the tracks `awaited`: the player has left
+    /// them.
     pub(crate) fn let_go_left(&self, awaited: &[Id]) {
         self.let_go(|held| {
             !held.is_read()
+                && !held.may_finish()
                 && !lock(&held.appearances)
                     .iter()
                     .any(|id| awaited.contains(id))
@@ -314,13 +346,10 @@ impl Masters {
     /// to the end.
     pub(crate) fn wait_for_others(&self, kept: &Path, wanted: &dyn Fn() -> bool) -> bool {
         let mut pulling = lock(&self.pulling);
-        loop {
-            let others = pulling
-                .iter()
-                .any(|held| held.kept != kept && held.cut_off().is_none());
-            if !others {
-                return true;
-            }
+        while pulling
+            .iter()
+            .any(|held| held.kept != kept && held.is_fetching())
+        {
             (pulling, _) = self
                 .changed
                 .wait_timeout(pulling, LOOK)
@@ -332,6 +361,7 @@ impl Masters {
             }
             pulling = lock(&self.pulling);
         }
+        true
     }
 
     /// The masters that came whole since this was last asked.
@@ -688,6 +718,17 @@ mod tests {
     /// A master of 64 bytes to be kept in `scratch`, pulled through `through`,
     /// whole but for its name, and held by `masters` as one that comes.
     fn coming(masters: &Masters, scratch: &Scratch, through: &Arc<Uplink>) -> Arc<Master> {
+        coming_with(masters, scratch, through, 0..64)
+    }
+
+    /// Like [`coming`], but marks only `arrived` as having come so callers can
+    /// test both partial and whole masters before `keep` runs.
+    fn coming_with(
+        masters: &Masters,
+        scratch: &Scratch,
+        through: &Arc<Uplink>,
+        arrived: Range<u64>,
+    ) -> Arc<Master> {
         let copy = HubCopy {
             source_item_id: (Id::from_bytes([1; 16])).into(),
             revision: 1,
@@ -696,11 +737,11 @@ mod tests {
             size_bytes: 64,
             extension: "flac".to_owned(),
         };
-        let kept = scratch.path().join("master.flac");
+        let kept = crate::hub_catalog::kept_path(scratch.path(), &copy);
         let (part, mut file) = partial(&kept).unwrap();
         file.write_all(&[5; 64]).unwrap();
         let arriving = Arriving::new(file, 64, 1).unwrap();
-        arriving.arrived(0..64);
+        arriving.arrived(arrived);
         let master = Arc::new(Master {
             copy,
             kept,
@@ -788,7 +829,7 @@ mod tests {
         let scratch = Scratch::new();
         let masters = Masters::default();
         let through = Arc::new(uplink());
-        let master = coming(&masters, &scratch, &through);
+        let master = coming_with(&masters, &scratch, &through, 0..32);
         let read = Arc::clone(&master.arriving);
         masters.let_go_left(&[]);
         assert!(!master.is_rejected());
@@ -797,6 +838,119 @@ mod tests {
         assert!(!master.is_rejected());
         masters.let_go_left(&[Id::from_bytes([8; 16])]);
         assert!(master.is_rejected());
+    }
+
+    #[tokio::test]
+    async fn whole_master_survives_leaving_while_syncing() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let through = Arc::new(uplink());
+        let index = HubCache::open(None);
+        let master = coming(&masters, &scratch, &through);
+        masters.let_go_left(&[]);
+        masters.let_go_unread(&scratch.path().join("other.flac"));
+        assert_eq!(lock(&masters.pulling).len(), 1);
+        assert!(!master.is_rejected());
+        assert!(master.part.exists());
+        assert!(keep(&master, &index, 0));
+        assert!(master.kept.exists());
+    }
+
+    #[tokio::test]
+    async fn cut_off_whole_master_is_let_go_when_left() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let through = Arc::new(uplink());
+        let master = coming_with(&masters, &scratch, &through, 32..64);
+        master.arriving.arrived(0..32);
+        assert!(master.arriving.is_whole());
+        master.stopped(CutOff::Unreachable("gone".to_owned()));
+        masters.let_go_left(&[]);
+        assert!(lock(&masters.pulling).is_empty());
+        assert!(master.is_rejected());
+        assert!(!master.part.exists());
+    }
+
+    #[tokio::test]
+    async fn unplayable_whole_master_is_not_kept_when_left() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let through = Arc::new(uplink());
+        let master = coming(&masters, &scratch, &through);
+        master.mark_unplayable();
+        masters.let_go_left(&[]);
+        assert!(master.is_rejected());
+        assert!(!master.promote().unwrap());
+        assert!(!master.kept.exists());
+    }
+
+    #[tokio::test]
+    async fn unplayable_whole_master_is_not_promoted() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let through = Arc::new(uplink());
+        let index = HubCache::open(None);
+        let master = coming(&masters, &scratch, &through);
+        master.mark_unplayable();
+        assert!(!keep(&master, &index, 0));
+        assert!(!master.kept.exists());
+        assert!(index.cached_copy(TRACK, scratch.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn promoted_whole_master_marked_unplayable_is_discarded() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let through = Arc::new(uplink());
+        let index = HubCache::open(None);
+        let master = coming(&masters, &scratch, &through);
+        assert!(keep(&master, &index, 0));
+        assert!(master.kept.exists());
+        assert!(index.cached_copy(TRACK, scratch.path()).is_some());
+        master.mark_unplayable();
+        assert!(!master.kept.exists());
+        assert!(index.cached_copy(TRACK, scratch.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn unplayable_master_is_not_resumed_after_stopped() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let through = Arc::new(uplink());
+        let master = coming(&masters, &scratch, &through);
+        master.mark_unplayable();
+        assert!(master.is_fetching());
+        master.stopped(CutOff::Unreachable("gone".to_owned()));
+        assert!(!master.is_fetching());
+        assert!(!master.goes_on());
+        assert!(!master.promote().unwrap());
+        assert!(masters.wait_for_others(&scratch.path().join("other.flac"), &|| false));
+        masters.let_go_left(&[]);
+        assert!(lock(&masters.pulling).is_empty());
+        assert!(master.is_rejected());
+        assert!(!master.part.exists());
+
+        let cut = coming(&masters, &scratch, &through);
+        cut.stopped(CutOff::Unreachable("gone".to_owned()));
+        cut.mark_unplayable();
+        assert!(!cut.is_fetching());
+        assert!(!cut.goes_on());
+    }
+
+    #[tokio::test]
+    async fn pull_skips_rejected_entry_for_active_one() {
+        let scratch = Scratch::new();
+        let masters = Arc::new(Masters::default());
+        let through = Arc::new(uplink());
+        let index = Arc::new(HubCache::open(None));
+        let rejected = coming(&masters, &scratch, &through);
+        rejected.reject();
+        let active = coming(&masters, &scratch, &through);
+        let other = Id::from_bytes([8; 16]);
+        let pulled = masters
+            .pull(other, &active.copy, &active.kept, &through, &index)
+            .unwrap();
+        assert!(Arc::ptr_eq(&pulled, &active));
     }
 
     #[tokio::test]
@@ -827,7 +981,7 @@ mod tests {
                 size_bytes: 4,
                 extension: "flac".to_owned(),
             };
-            let kept = scratch.path().join("master.flac");
+            let kept = crate::hub_catalog::kept_path(scratch.path(), &copy);
             let (part, file) = partial(&kept).unwrap();
             let mut writer = file.try_clone().unwrap();
             let arriving = Arc::new(Arriving::new(file, 4, 1).unwrap());
