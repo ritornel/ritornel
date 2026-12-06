@@ -503,12 +503,19 @@ pub(crate) const CORRECTIONS: &str = "SELECT c.observation_id, c.verb, c.target_
              THEN ta_canon.id ELSE NULL END,
         c.source_item_id, t.target_observation_id
     FROM history_adjustment c
+    LEFT JOIN history_adjustment_target t ON t.adjustment_id = c.observation_id
     LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
     LEFT JOIN entity_successor sta ON sta.entity_id = c.track_id
     LEFT JOIN track ta_canon ON ta_canon.id = coalesce(sta.successor_id, c.track_id)
     LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
-    LEFT JOIN history_adjustment_target t ON t.adjustment_id = c.observation_id
     ORDER BY c.observation_id, t.target_observation_id";
+
+pub(crate) const PLAY_LISTEN_MEMBERS: &str = "SELECT o.external_key, o.zone_name, o.record,
+        peo.role = 'primary', o.played_at_ms, o.id
+    FROM play_event_observation peo
+    JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'capture'
+    WHERE peo.play_event_id = ?1
+    ORDER BY peo.role, peo.observation_id";
 
 /// Every correction, with its targets, window and recording override.
 pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Error> {
@@ -1223,6 +1230,13 @@ pub(crate) fn rederive(
 /// so that a rebuild under way derives every play again rather than keep
 /// what it worked out before.
 pub(crate) fn inputs_changed(write: &Write<'_>) -> Result<(), Error> {
+    let current: i64 = write
+        .connection()
+        .prepare_cached("SELECT history_input_revision FROM library_meta WHERE id = 1")?
+        .query_row([], |row| row.get(0))?;
+    if current == write.rev() {
+        return Ok(());
+    }
     write
         .connection()
         .prepare_cached("UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1")?
@@ -1927,7 +1941,7 @@ pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Res
     if crate::history_heard::catalog_changed(write.connection(), write.rev(), scoped)? {
         write.touch(crate::InvalidationSet::STATS);
     }
-    crate::totals::sync_for_catalog_change(write.connection(), write.rev(), &[], scoped)?;
+    crate::totals::sync_for_catalog_change(write.connection(), write.rev(), scoped)?;
     Ok(())
 }
 
@@ -2271,33 +2285,38 @@ fn play_rows(
         }
         found.push((row.get(0)?, play));
     }
-    let mut behind = connection.prepare_cached(
-        "SELECT o.external_key, o.zone_name, o.record
-         FROM play_event_observation peo
-         JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'capture'
-         WHERE peo.play_event_id = ?1
-         ORDER BY peo.role = 'primary' DESC, o.played_at_ms, o.id",
-    )?;
+    let mut behind = connection.prepare_cached(PLAY_LISTEN_MEMBERS)?;
     let mut plays = Vec::with_capacity(found.len());
     for (event, mut play) in found {
-        play.listens = behind
+        let mut ordered: Vec<_> = behind
             .query_map([event], |row| {
                 let record: ListenRecord = record_of(row, 2)?;
                 let key: Vec<u8> = row.get(0)?;
-                Ok(ListenRow {
-                    listen_id: <[u8; 16]>::try_from(key).map_or(record.listen_id, Id::from_bytes),
-                    started_at_ms: record.started_at_ms,
-                    ended_at_ms: record.ended_at_ms,
-                    start_reason: record.start_reason,
-                    end_reason: record.end_reason,
-                    start_position_ms: record.start_position_ms,
-                    end_position_ms: record.end_position_ms,
-                    ms_played: record.ms_played,
-                    continues: record.continues,
-                    zone: row.get(1)?,
-                })
+                let primary: bool = row.get(3)?;
+                let played_at_ms: Option<i64> = row.get(4)?;
+                let obs_id: i64 = row.get(5)?;
+                Ok((
+                    (!primary, played_at_ms, obs_id),
+                    ListenRow {
+                        listen_id: <[u8; 16]>::try_from(key)
+                            .map_or(record.listen_id, Id::from_bytes),
+                        started_at_ms: record.started_at_ms,
+                        ended_at_ms: record.ended_at_ms,
+                        start_reason: record.start_reason,
+                        end_reason: record.end_reason,
+                        start_position_ms: record.start_position_ms,
+                        end_position_ms: record.end_position_ms,
+                        ms_played: record.ms_played,
+                        continues: record.continues,
+                        zone: row.get(1)?,
+                    },
+                ))
             })?
             .collect::<Result<_, _>>()?;
+        if ordered.len() > 1 {
+            ordered.sort_by_key(|(k, _)| *k);
+        }
+        play.listens = ordered.into_iter().map(|(_, r)| r).collect();
         plays.push(play);
     }
     Ok(plays)

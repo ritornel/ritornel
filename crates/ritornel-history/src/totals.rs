@@ -27,6 +27,12 @@ struct RecSync<'a> {
 pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
     let listeners = all_listeners(connection)?;
     let active = listeners.first().copied();
+    let mut live_tiles = BTreeSet::new();
+    let mut tile_stmt = connection
+        .prepare_cached("SELECT DISTINCT tile_key FROM release WHERE tile_key IS NOT NULL")?;
+    for row in tile_stmt.query_map([], |r| r.get::<_, i64>(0))? {
+        live_tiles.insert(row?);
+    }
     for listener in listeners {
         let ratings = ritornel_store::ratings::said_totals(connection, listener, None)?;
         let plays = read_recording_plays(connection, listener, None)?;
@@ -45,7 +51,8 @@ pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
 
         let albums = read_album_plays(connection, listener, None)?;
         let existing_albums = read_existing_album_totals(connection, listener, None)?;
-        let mut tiles: BTreeSet<i64> = albums.keys().copied().collect();
+        let mut tiles = live_tiles.clone();
+        tiles.extend(albums.keys().copied());
         tiles.extend(existing_albums.keys().copied());
         apply_album_rows(
             connection,
@@ -71,15 +78,9 @@ pub(crate) fn sync_for_recordings(
     sync_listener_scope(connection, rev, listener, recordings, &[])
 }
 
-/// Updates totals for the canonical recordings bound to `items` for `listener`.
-pub(crate) fn sync_for_source_items(
-    connection: &Connection,
-    rev: i64,
-    listener: i64,
-    items: &[i64],
-) -> Result<(), Error> {
+fn source_items_recordings(connection: &Connection, items: &[i64]) -> Result<Vec<i64>, Error> {
     if items.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let json = serde_json::to_string(items)?;
     let mut stmt = connection.prepare_cached(
@@ -88,9 +89,19 @@ pub(crate) fn sync_for_source_items(
          LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
          WHERE a.source_item_id IN (SELECT value FROM json_each(?1))",
     )?;
-    let recs: Vec<i64> = stmt
+    Ok(stmt
         .query_map([json], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()?)
+}
+
+/// Updates totals for the canonical recordings bound to `items` for `listener`.
+pub(crate) fn sync_for_source_items(
+    connection: &Connection,
+    rev: i64,
+    listener: i64,
+    items: &[i64],
+) -> Result<(), Error> {
+    let recs = source_items_recordings(connection, items)?;
     sync_for_recordings(connection, rev, listener, &recs)
 }
 
@@ -120,31 +131,19 @@ pub(crate) fn sync_for_plays(
     Ok(())
 }
 
-/// Updates totals for catalog changes described by `inputs` (and any plays
-/// touched by `rebind_items` in `extra_keys`).
+/// Updates totals for catalog changes described by `inputs`.
 pub(crate) fn sync_for_catalog_change(
     connection: &Connection,
     rev: i64,
-    extra_keys: &[(i64, i64)],
     inputs: Option<&HistoryInputs>,
 ) -> Result<(), Error> {
     let Some(inputs) = inputs.filter(|i| !i.everything) else {
         return sync_all(connection, rev);
     };
-    let mut shared_recs = BTreeSet::new();
+    let mut shared_recs: BTreeSet<i64> = source_items_recordings(connection, &inputs.source_items)?
+        .into_iter()
+        .collect();
     let mut tiles = BTreeSet::new();
-    if !inputs.source_items.is_empty() {
-        let json = serde_json::to_string(&inputs.source_items)?;
-        let mut stmt = connection.prepare_cached(
-            "SELECT DISTINCT coalesce(s.successor_id, a.recording_id)
-             FROM placement a
-             LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
-             WHERE a.source_item_id IN (SELECT value FROM json_each(?1))",
-        )?;
-        for row in stmt.query_map([json], |r| r.get::<_, i64>(0))? {
-            shared_recs.insert(row?);
-        }
-    }
     if !inputs.entities.is_empty() {
         let json = serde_json::to_string(&inputs.entities)?;
         let mut rec_stmt = connection.prepare_cached(
@@ -169,7 +168,12 @@ pub(crate) fn sync_for_catalog_change(
             "SELECT rel.tile_key, rel.release_group_id, -rel.id
              FROM release rel
              WHERE rel.id IN (SELECT value FROM json_each(?1))
-                OR rel.release_group_id IN (SELECT value FROM json_each(?1))",
+                OR rel.release_group_id IN (SELECT value FROM json_each(?1))
+                OR rel.id IN (
+                  SELECT t.release_id FROM track t
+                  WHERE t.id IN (SELECT value FROM json_each(?1))
+                    AND t.release_id IS NOT NULL
+                )",
         )?;
         for row in tile_stmt.query_map([&json], |r| {
             Ok((
@@ -183,23 +187,11 @@ pub(crate) fn sync_for_catalog_change(
             tiles.insert(gid);
             tiles.insert(neg_id);
         }
-        tiles.extend(inputs.entities.iter().copied());
-        tiles.extend(inputs.entities.iter().map(|id| -id));
     }
-    let mut per_listener: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-    for &(listener, rec) in extra_keys {
-        per_listener.entry(listener).or_default().push(rec);
-    }
-    let listeners = all_listeners(connection)?;
     let shared_vec: Vec<i64> = shared_recs.into_iter().collect();
     let tile_vec: Vec<i64> = tiles.into_iter().collect();
-    for listener in listeners {
-        let mut recs = per_listener.remove(&listener).unwrap_or_default();
-        recs.extend(shared_vec.iter().copied());
-        sync_listener_scope(connection, rev, listener, &recs, &tile_vec)?;
-    }
-    for (listener, recs) in per_listener {
-        sync_listener_scope(connection, rev, listener, &recs, &tile_vec)?;
+    for listener in all_listeners(connection)? {
+        sync_listener_scope(connection, rev, listener, &shared_vec, &tile_vec)?;
     }
     Ok(())
 }
@@ -298,18 +290,12 @@ fn read_recording_plays(
     listener: i64,
     rec_json: Option<&str>,
 ) -> Result<HashMap<i64, PlayAgg>, Error> {
-    let sql = if rec_json.is_some() {
-        "SELECT pe.recording_id, count(*), max(pe.event_at_ms),
-                (SELECT p2.local_date_ymd FROM play_event p2
-                 WHERE p2.listener_id = ?1 AND p2.recording_id = pe.recording_id
-                   AND p2.counts = 1 AND p2.excluded = 0 AND p2.event_at_ms IS NOT NULL
-                 ORDER BY p2.event_at_ms DESC, p2.local_date_ymd IS NULL, p2.id DESC
-                 LIMIT 1)
-         FROM play_event pe
-         WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-           AND pe.recording_id IN (SELECT value FROM json_each(?2))
-         GROUP BY pe.recording_id"
+    let filter = if rec_json.is_some() {
+        "AND pe.recording_id IN (SELECT value FROM json_each(?2))"
     } else {
+        "AND pe.recording_id IS NOT NULL"
+    };
+    let sql = format!(
         "SELECT pe.recording_id, count(*), max(pe.event_at_ms),
                 (SELECT p2.local_date_ymd FROM play_event p2
                  WHERE p2.listener_id = ?1 AND p2.recording_id = pe.recording_id
@@ -317,11 +303,10 @@ fn read_recording_plays(
                  ORDER BY p2.event_at_ms DESC, p2.local_date_ymd IS NULL, p2.id DESC
                  LIMIT 1)
          FROM play_event pe
-         WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-           AND pe.recording_id IS NOT NULL
+         WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 {filter}
          GROUP BY pe.recording_id"
-    };
-    let mut stmt = connection.prepare_cached(sql)?;
+    );
+    let mut stmt = connection.prepare_cached(&sql)?;
     let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)));
     if let Some(json) = rec_json {
         Ok(stmt
@@ -339,17 +324,15 @@ fn read_existing_recording_state(
     listener: i64,
     rec_json: Option<&str>,
 ) -> Result<HashMap<i64, ExistingRec>, Error> {
-    let sql = if rec_json.is_some() {
+    let filter = rec_json
+        .map(|_| "AND recording_id IN (SELECT value FROM json_each(?2))")
+        .unwrap_or("");
+    let sql = format!(
         "SELECT recording_id, plays, last_played_at_ms, last_played_date_ymd,
                 rating, loved_sources
-         FROM listener_recording_state
-         WHERE listener_id = ?1 AND recording_id IN (SELECT value FROM json_each(?2))"
-    } else {
-        "SELECT recording_id, plays, last_played_at_ms, last_played_date_ymd,
-                rating, loved_sources
-         FROM listener_recording_state WHERE listener_id = ?1"
-    };
-    let mut stmt = connection.prepare_cached(sql)?;
+         FROM listener_recording_state WHERE listener_id = ?1 {filter}"
+    );
+    let mut stmt = connection.prepare_cached(&sql)?;
     let map_row = |r: &rusqlite::Row<'_>| {
         Ok((
             r.get(0)?,
@@ -428,49 +411,31 @@ fn read_album_plays(
     listener: i64,
     tile_json: Option<&str>,
 ) -> Result<HashMap<i64, PlayAgg>, Error> {
-    let sql = if tile_json.is_some() {
-        "WITH tile_plays AS (
-           SELECT DISTINCT rel.tile_key, pe.id AS play_id, pe.event_at_ms, pe.local_date_ymd
-           FROM release rel
-           JOIN track ta ON ta.release_id = rel.id AND ta.filed_title IS NOT NULL
-           LEFT JOIN entity_successor sr
-             ON sr.entity_id = ta.recording_id AND sr.kind = 'recording'
-           JOIN play_event pe ON pe.listener_id = ?1
-             AND pe.recording_id = coalesce(sr.successor_id, ta.recording_id)
-             AND pe.counts = 1 AND pe.excluded = 0
-           WHERE rel.tile_key IN (SELECT value FROM json_each(?2))
-         ),
-         ranked AS (
-           SELECT tile_key, event_at_ms, local_date_ymd,
-                  row_number() OVER (
-                    PARTITION BY tile_key
-                    ORDER BY event_at_ms IS NULL, event_at_ms DESC,
-                             local_date_ymd IS NULL, play_id DESC
-                  ) AS rn
-           FROM tile_plays
-         ),
-         agg AS (
-           SELECT tile_key, count(*) AS plays, max(event_at_ms) AS last_at
-           FROM tile_plays GROUP BY tile_key
-         )
-         SELECT a.tile_key, a.plays, a.last_at, r.local_date_ymd
-         FROM agg a
-         LEFT JOIN ranked r
-           ON r.tile_key = a.tile_key AND r.rn = 1 AND r.event_at_ms IS NOT NULL"
+    let tile_plays = if tile_json.is_some() {
+        "SELECT DISTINCT rel.tile_key, pe.id AS play_id, pe.event_at_ms, pe.local_date_ymd
+         FROM release rel
+         JOIN track ta ON ta.release_id = rel.id AND ta.filed_title IS NOT NULL
+         LEFT JOIN entity_successor sr
+           ON sr.entity_id = ta.recording_id AND sr.kind = 'recording'
+         JOIN play_event pe ON pe.listener_id = ?1
+           AND pe.recording_id = coalesce(sr.successor_id, ta.recording_id)
+           AND pe.counts = 1 AND pe.excluded = 0
+         WHERE rel.tile_key IN (SELECT value FROM json_each(?2))"
     } else {
-        "WITH tile_plays AS (
-           SELECT DISTINCT rel.tile_key, pe.id AS play_id, pe.event_at_ms, pe.local_date_ymd
-           FROM play_event pe
-           JOIN track ta ON ta.filed_title IS NOT NULL
-             AND (ta.recording_id = pe.recording_id
-               OR ta.recording_id IN (
-                 SELECT entity_id FROM entity_successor
-                 WHERE kind = 'recording' AND successor_id = pe.recording_id
-               ))
-           JOIN release rel ON rel.id = ta.release_id AND rel.tile_key IS NOT NULL
-           WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-             AND pe.recording_id IS NOT NULL
-         ),
+        "SELECT DISTINCT rel.tile_key, pe.id AS play_id, pe.event_at_ms, pe.local_date_ymd
+         FROM play_event pe
+         JOIN track ta ON ta.filed_title IS NOT NULL
+           AND (ta.recording_id = pe.recording_id
+             OR ta.recording_id IN (
+               SELECT entity_id FROM entity_successor
+               WHERE kind = 'recording' AND successor_id = pe.recording_id
+             ))
+         JOIN release rel ON rel.id = ta.release_id AND rel.tile_key IS NOT NULL
+         WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
+           AND pe.recording_id IS NOT NULL"
+    };
+    let sql = format!(
+        "WITH tile_plays AS ({tile_plays}),
          ranked AS (
            SELECT tile_key, event_at_ms, local_date_ymd,
                   row_number() OVER (
@@ -488,8 +453,8 @@ fn read_album_plays(
          FROM agg a
          LEFT JOIN ranked r
            ON r.tile_key = a.tile_key AND r.rn = 1 AND r.event_at_ms IS NOT NULL"
-    };
-    let mut stmt = connection.prepare_cached(sql)?;
+    );
+    let mut stmt = connection.prepare_cached(&sql)?;
     let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)));
     if let Some(json) = tile_json {
         Ok(stmt
@@ -507,15 +472,14 @@ fn read_existing_album_totals(
     listener: i64,
     tile_json: Option<&str>,
 ) -> Result<HashMap<i64, ExistingAlbum>, Error> {
-    let sql = if tile_json.is_some() {
+    let filter = tile_json
+        .map(|_| "AND tile_key IN (SELECT value FROM json_each(?2))")
+        .unwrap_or("");
+    let sql = format!(
         "SELECT tile_key, plays, last_played_at_ms, last_played_date_ymd
-         FROM album_play_totals
-         WHERE listener_id = ?1 AND tile_key IN (SELECT value FROM json_each(?2))"
-    } else {
-        "SELECT tile_key, plays, last_played_at_ms, last_played_date_ymd
-         FROM album_play_totals WHERE listener_id = ?1"
-    };
-    let mut stmt = connection.prepare_cached(sql)?;
+         FROM album_play_totals WHERE listener_id = ?1 {filter}"
+    );
+    let mut stmt = connection.prepare_cached(&sql)?;
     let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)));
     if let Some(json) = tile_json {
         Ok(stmt
@@ -553,15 +517,15 @@ fn apply_album_rows(
         .prepare_cached("UPDATE release SET plays = ?2 WHERE tile_key = ?1 AND plays IS NOT ?2")?;
     for &tk in tiles {
         let desired = albums.get(&tk).copied().unwrap_or((0, None, None));
+        if is_active {
+            upd_release.execute((tk, desired.0))?;
+        }
         let prev = existing.get(&tk).copied();
         if prev.is_none() && desired == (0, None, None) {
             continue;
         }
         if prev != Some(desired) {
             upsert.execute((listener, tk, desired.0, desired.1, desired.2, rev))?;
-        }
-        if is_active {
-            upd_release.execute((tk, desired.0))?;
         }
     }
     Ok(())

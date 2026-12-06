@@ -329,6 +329,8 @@ fn text(value: rusqlite::types::ValueRef<'_>) -> &str {
 const SQL_SONG_BARE_RANGE: &str =
     "SELECT t.id, t.display_title FROM track t WHERE t.listed = 1 AND t.filed_title >= '~'";
 
+const SQL_SONG_SHORT_FTS_SCAN: &str = "SELECT rowid, title FROM search_text";
+
 const SQL_SONG_PREFIX_RANGE: &str = "SELECT t.id, t.display_title FROM track t
      WHERE t.listed = 1 AND t.filed_title >= ?1 AND t.filed_title < ?2";
 
@@ -339,6 +341,7 @@ const SQL_SONG_FTS_MATCH: &str = "SELECT t.id, t.display_title
 
 enum SongCandidateQuery {
     Bare,
+    ShortFts,
     Prefix(String, String),
     Fts(String),
 }
@@ -368,15 +371,10 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
     if typed.spaced.is_empty() {
         return vec![SongCandidateQuery::Bare];
     }
-    let words: Vec<&str> = typed.spaced.split(' ').filter(|w| !w.is_empty()).collect();
     if typed.spaced.chars().count() < 3 {
-        let mut out = Vec::new();
-        if let Some(&first) = words.first() {
-            let (lo, hi) = prefix_range_for(first);
-            out.push(SongCandidateQuery::Prefix(lo, hi));
-        }
-        return out;
+        return vec![SongCandidateQuery::ShortFts];
     }
+    let words: Vec<&str> = typed.spaced.split(' ').filter(|w| !w.is_empty()).collect();
     let fts_terms: Vec<String> = words
         .iter()
         .filter(|w| w.chars().count() >= 3)
@@ -384,16 +382,14 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
         .collect();
     let mut out = Vec::new();
     if fts_terms.is_empty() {
-        if let Some(&first) = words.first() {
-            let (lo, hi) = prefix_range_for(first);
-            out.push(SongCandidateQuery::Prefix(lo, hi));
-        }
+        out.push(SongCandidateQuery::ShortFts);
     } else {
-        out.push(SongCandidateQuery::Fts(fts_terms.join(" AND ")));
-        // Single squashed tokens like "tinfield" / "acdc" may span punctuation
-        // in `search_text`; cover their 2-char leading prefix via `track_title`.
-        if words.len() == 1 {
-            let lead: String = typed.spaced.chars().take(2).collect();
+        out.push(SongCandidateQuery::Fts(fts_terms.join(" OR ")));
+        // Squashed titles like "A.B.C." or "Don't Stop" strip punctuation on
+        // word 0 in `Typed::tier`; probe `track_title` with the 1-char lead.
+        let mut lead = String::new();
+        if let Some(first) = typed.squashed.chars().next() {
+            lead.push(first);
             let (lo, hi) = prefix_range_for(&lead);
             out.push(SongCandidateQuery::Prefix(lo, hi));
         }
@@ -408,6 +404,7 @@ pub fn song_search_sql_for(text: &str) -> Vec<&'static str> {
         .into_iter()
         .map(|q| match q {
             SongCandidateQuery::Bare => SQL_SONG_BARE_RANGE,
+            SongCandidateQuery::ShortFts => SQL_SONG_SHORT_FTS_SCAN,
             SongCandidateQuery::Prefix(..) => SQL_SONG_PREFIX_RANGE,
             SongCandidateQuery::Fts(..) => SQL_SONG_FTS_MATCH,
         })
@@ -415,8 +412,8 @@ pub fn song_search_sql_for(text: &str) -> Vec<&'static str> {
 }
 
 fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked, Error> {
-    // Narrow candidates via `track_title` prefix range (`< 3` chars / bare) or
-    // `search_text` trigram (`>= 3` chars), then rank with Rust tiers.
+    // Narrow candidates via `track_title` range / `search_text` FTS5 index,
+    // then rank with Rust tiers without scanning `track`.
     let mut seen: HashSet<i64> = HashSet::new();
     let mut titled = Vec::new();
     let mut collect = |rows: &mut rusqlite::Rows<'_>| -> Result<(), Error> {
@@ -436,6 +433,11 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
         match query {
             SongCandidateQuery::Bare => {
                 let mut stmt = connection.prepare_cached(SQL_SONG_BARE_RANGE)?;
+                let mut rows = stmt.query([])?;
+                collect(&mut rows)?;
+            }
+            SongCandidateQuery::ShortFts => {
+                let mut stmt = connection.prepare_cached(SQL_SONG_SHORT_FTS_SCAN)?;
                 let mut rows = stmt.query([])?;
                 collect(&mut rows)?;
             }
@@ -517,24 +519,12 @@ fn live_songs(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, (i64
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          WHERE ta.filed_title IS NOT NULL";
-    // A long list is most of the table, which one pass reads faster.
-    if keys.len() > 4 * CHUNK {
-        let wanted: HashSet<i64> = keys.iter().copied().collect();
-        let mut statement = connection.prepare(columns)?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            if wanted.contains(&row.get(0)?) {
-                each(row)?;
-            }
-        }
-    } else {
-        for_each_in(
-            connection,
-            &format!("{columns} AND ta.id IN ({{}})"),
-            keys,
-            &mut each,
-        )?;
-    }
+    for_each_in(
+        connection,
+        &format!("{columns} AND ta.id IN ({{}})"),
+        keys,
+        &mut each,
+    )?;
     Ok(live)
 }
 

@@ -236,6 +236,39 @@ fn replica_schema_matches_the_committed_snapshot() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/replica.sql");
     let committed = std::fs::read_to_string(&path).unwrap();
     assert_eq!(committed.trim(), ritornel_store::REPLICA_SCHEMA.trim());
+
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'search_text%'
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        tables,
+        vec![
+            "album_play_totals",
+            "artist",
+            "artist_credit",
+            "artist_credit_name",
+            "artist_image",
+            "artist_tile_shelf",
+            "entity",
+            "entity_successor",
+            "image",
+            "library_meta",
+            "listener",
+            "listener_recording_state",
+            "recording",
+            "release",
+            "release_group",
+            "track",
+        ]
+    );
 }
 
 #[test]
@@ -593,6 +626,22 @@ fn device_log_object_source_item_and_import_run_triggers_hold() {
         [],
     )
     .unwrap();
+
+    // A device endpoint cannot be reassigned once an observation references its file.
+    lib.execute(
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+         VALUES (3, randomblob(16), 'device_log', 'ipod2', 1)",
+        [],
+    )
+    .unwrap();
+    let dev_err = lib
+        .execute("UPDATE device SET endpoint_id = 3 WHERE id = 1", [])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        dev_err.contains("endpoint cannot change"),
+        "unexpected device endpoint error: {dev_err}"
+    );
 
     // import_run moves only one way: 'applied' -> 'undone', never back.
     lib.execute(

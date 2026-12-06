@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  5581334c60aba19236d4ed4c62c6991cf80e28480994899c0d88b0e6379d3a18
+--   0001_initial  d7be74efda298f3844b6ab5db7802eac665e2eb9f5e80445438d5b5731230a9a
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1132,6 +1132,18 @@ WHEN NEW.endpoint_id IS NOT NULL
   AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
 BEGIN
   SELECT RAISE(ABORT, 'a device has the endpoint of a device log');
+END;
+
+CREATE TRIGGER device_endpoint_unchanged_after_observation
+BEFORE UPDATE OF endpoint_id ON device
+WHEN NEW.endpoint_id IS NOT OLD.endpoint_id
+  AND EXISTS (
+    SELECT 1 FROM device_object so
+    JOIN history_observation ho ON ho.device_object_id = so.id
+    WHERE so.device_id = NEW.id
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'a device endpoint cannot change once observations reference its files');
 END;
 
 CREATE TRIGGER history_endpoint_device_stays

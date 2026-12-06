@@ -1004,6 +1004,7 @@ impl Plan {
                 }
             }
         }
+        let mut extra_history_entities = Vec::new();
         for (i, app) in res.appearances.iter().enumerate() {
             if self.appearances.get(i).copied().unwrap_or(false)
                 && let Some(r_idx) = app.release
@@ -1014,6 +1015,16 @@ impl Plan {
                     && let Some(&gid) = group_rows.get(rel.group)
                 {
                     dirty_tiles.insert(gid);
+                }
+                if let Some(old_key) = app.r.row()
+                    && let Some(&(_, Some(old_rel))) = self.existing_appearances.get(&old_key)
+                    && old_rel.raw() != rid
+                {
+                    dirty_tiles.insert(-old_rel.raw());
+                    extra_history_entities.push(old_rel.raw());
+                    if let Some(old_gid) = self.existing_release_groups.get(&old_rel) {
+                        dirty_tiles.insert(old_gid.raw());
+                    }
                 }
             }
         }
@@ -1034,6 +1045,16 @@ impl Plan {
                     }
                     Kind::TrackAppearance => {
                         departed_tracks.push(entity.raw());
+                        if let Some(&(_, Some(old_rel))) = self
+                            .existing_appearances
+                            .get(&TrackKey::from_raw(entity.raw()))
+                        {
+                            dirty_tiles.insert(-old_rel.raw());
+                            extra_history_entities.push(old_rel.raw());
+                            if let Some(old_gid) = self.existing_release_groups.get(&old_rel) {
+                                dirty_tiles.insert(old_gid.raw());
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1115,6 +1136,7 @@ impl Plan {
         let versions_json = self.versions.then(|| versions(self.resolver));
         // A release or track appearance a file reaches now and did not, or the other way round.
         let mut history = self.history;
+        history.entities.extend(extra_history_entities);
         for key in self.before_live.keys().chain(after_live.keys()) {
             if matches!(key.0, Kind::Release | Kind::TrackAppearance)
                 && self.before_live.contains_key(key) != after_live.contains_key(key)

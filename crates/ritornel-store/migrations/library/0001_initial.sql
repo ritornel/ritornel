@@ -1118,6 +1118,18 @@ BEGIN
   SELECT RAISE(ABORT, 'a device has the endpoint of a device log');
 END;
 
+CREATE TRIGGER device_endpoint_unchanged_after_observation
+BEFORE UPDATE OF endpoint_id ON device
+WHEN NEW.endpoint_id IS NOT OLD.endpoint_id
+  AND EXISTS (
+    SELECT 1 FROM device_object so
+    JOIN history_observation ho ON ho.device_object_id = so.id
+    WHERE so.device_id = NEW.id
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'a device endpoint cannot change once observations reference its files');
+END;
+
 CREATE TRIGGER history_endpoint_device_stays
 BEFORE UPDATE OF kind ON history_endpoint
 WHEN OLD.kind = 'device_log' AND NEW.kind <> 'device_log'
