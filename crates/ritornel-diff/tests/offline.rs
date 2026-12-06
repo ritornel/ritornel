@@ -1099,3 +1099,340 @@ fn play_event_is_ours_matches_domain_by_primary_kind() {
     change_evidence(&hub.new, "UPDATE play_event SET is_ours=1 WHERE id=1");
     mismatches(&output(hub.run(&[]), false), "library.play_event");
 }
+
+#[test]
+fn prunes_orphan_artists_credits_in_parity_across_versions() {
+    let sql14 = "INSERT INTO artist
+        (id, public_id, redirect_to_id, canonical_id, display_name, rev)
+      VALUES
+        (101, X'aa000000000040008000000000000101', NULL, 101, 'Silent Drift', 2),
+        (102, X'aa000000000040008000000000000102', NULL, 102, 'Paper Anchor', 2);
+      INSERT INTO artist_credit (id, display_text, rev) VALUES (102, 'Paper Anchor', 2);
+      INSERT INTO artist_credit_name
+        (id, artist_credit_id, position, artist_id, credited_name, rev)
+      VALUES (102, 102, 0, 102, 'Paper Anchor', 2);";
+    let sql15 = "INSERT INTO entity (id, kind, public_uuid, rev) VALUES
+        (809, 'artist', X'aa000000000040008000000000000101', 2),
+        (817, 'artist', X'aa000000000040008000000000000102', 2);
+      INSERT INTO artist (id, public_id, display_name, rev) VALUES
+        (809, X'aa000000000040008000000000000101', 'Silent Drift', 2),
+        (817, X'aa000000000040008000000000000102', 'Paper Anchor', 2);
+      INSERT INTO artist_credit (id, display_text, rev) VALUES (102, 'Paper Anchor', 2);
+      INSERT INTO artist_credit_name
+        (id, artist_credit_id, position, artist_id, credited_name, rev)
+      VALUES (102, 102, 0, 817, 'Paper Anchor', 2);";
+    for (schema, sql, e_bare, e_cred) in [
+        (14, sql14, 809, 817),
+        (15, sql15, 809, 817),
+        (16, sql15, 809, 817),
+    ] {
+        let hub = Hub::with_legacy(schema, sql);
+        let json = output(hub.run(&["--format", "json"]), true);
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let ledger = report["ledger"].as_object().unwrap();
+        assert_eq!(ledger["library.entity pruned"], 2, "schema {schema}");
+        assert_eq!(ledger["library.artist pruned"], 2, "schema {schema}");
+        assert_eq!(ledger["library.artist_credit pruned"], 1, "schema {schema}");
+        assert_eq!(
+            ledger["library.artist_credit_name pruned"], 1,
+            "schema {schema}"
+        );
+
+        // Re-inserting pruned rows in target must fail parity (no blanket ignore).
+        change_evidence(
+            &hub.new,
+            &format!(
+                "INSERT INTO entity VALUES
+                   ({e_bare}, 'artist', X'aa000000000040008000000000000101', 2);
+                 INSERT INTO artist (id, public_id, display_name, rev) VALUES
+                   ({e_bare}, X'aa000000000040008000000000000101', 'Silent Drift', 2);
+                 INSERT INTO entity VALUES
+                   ({e_cred}, 'artist', X'aa000000000040008000000000000102', 2);
+                 INSERT INTO artist (id, public_id, display_name, rev) VALUES
+                   ({e_cred}, X'aa000000000040008000000000000102', 'Paper Anchor', 2);
+                 INSERT INTO artist_credit VALUES (102, 'Paper Anchor', 2);
+                 INSERT INTO artist_credit_name
+                   VALUES (102, 102, 0, {e_cred}, 'Paper Anchor', '', 2);"
+            ),
+        );
+        let failed = output(hub.run(&[]), false);
+        for table in [
+            "library.entity",
+            "library.artist",
+            "library.artist_credit",
+            "library.artist_credit_name",
+        ] {
+            mismatches(&failed, table);
+        }
+    }
+}
+
+#[test]
+fn preserves_referenced_artists_in_parity_for_every_condition() {
+    let payload = concat!(
+        "{\"v\":1,\"listener\":\"a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1\",",
+        "\"appearance\":\"71717171-7171-7171-7171-717171717171\",",
+        "\"asset\":\"81818181-8181-8181-8181-818181818181\",\"copyKind\":\"master\",",
+        "\"sourceItem\":\"91919191-9191-9191-9191-919191919191\",\"sourceRevision\":1,",
+        "\"seekCount\":0,\"pauseCount\":0,\"contextKind\":\"artist\",",
+        "\"contextRef\":\"aa000000-0000-4000-8000-000000000114\",\"shuffle\":false,",
+        "\"listenId\":\"f0f0f0f0-f0f0-f0f0-f0f0-f0f0f0f0f050\",",
+        "\"playedOnServer\":\"01010101-0101-0101-0101-010101010101\",",
+        "\"startedAtMs\":1794776500000,\"startedMonoMs\":1000000,",
+        "\"boot\":\"babababa-baba-baba-baba-babababababa\",\"startReason\":\"user_pick\",",
+        "\"startPositionMs\":0,\"trackDurationMs\":200000,\"msPlayed\":100000,",
+        "\"heardRanges\":[[0,100000]],\"maxPositionMs\":100000,\"endPositionMs\":100000,",
+        "\"endReason\":\"stopped\",\"endedAtMs\":1794776600000,\"endedMonoMs\":1100000}"
+    );
+    let conflict_album = "{\"v\":1,\"contextKind\":\"album\",\
+        \"contextRef\":\"aa000000-0000-4000-8000-000000000198\"}";
+    let conflict_artist = "{\"v\":1,\"contextKind\":\"artist\",\
+        \"contextRef\":\"aa000000-0000-4000-8000-000000000119\"}";
+    let listen_album = concat!(
+        "{\"v\":1,\"listener\":\"a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1\",",
+        "\"appearance\":\"71717171-7171-7171-7171-717171717171\",",
+        "\"asset\":\"81818181-8181-8181-8181-818181818181\",\"copyKind\":\"master\",",
+        "\"sourceItem\":\"91919191-9191-9191-9191-919191919191\",\"sourceRevision\":1,",
+        "\"seekCount\":0,\"pauseCount\":0,\"contextKind\":\"album\",",
+        "\"contextRef\":\"aa000000-0000-4000-8000-000000000119\",\"shuffle\":false,",
+        "\"listenId\":\"f0f0f0f0-f0f0-f0f0-f0f0-f0f0f0f0f051\",",
+        "\"playedOnServer\":\"01010101-0101-0101-0101-010101010101\",",
+        "\"startedAtMs\":1794776500000,\"startedMonoMs\":1000000,",
+        "\"boot\":\"babababa-baba-baba-baba-babababababa\",\"startReason\":\"user_pick\",",
+        "\"startPositionMs\":0,\"trackDurationMs\":200000,\"msPlayed\":100000,",
+        "\"heardRanges\":[[0,100000]],\"maxPositionMs\":100000,\"endPositionMs\":100000,",
+        "\"endReason\":\"stopped\",\"endedAtMs\":1794776600000,\"endedMonoMs\":1100000}"
+    );
+    let rule_direct = concat!(
+        "{\"list\":\"songs\",\"query\":{\"filter\":{\"version\":1,\"where\":",
+        "{\"is\":\"by_artist\",\"artistId\":\"AA000000-0000-4000-8000-000000000115\"}}}}"
+    );
+    let rule_escaped = concat!(
+        "{\"list\":\"songs\",\"query\":{\"text\":\"aa000000-0000-4000-8000-000000000199\",",
+        "\"filter\":{\"version\":1,\"where\":{\"is\":\"all\",\"of\":[",
+        "{\"is\":\"by_artist\",",
+        "\"\\u0061rtistId\":\"\\u0061a000000-0000-4000-8000-000000000116\"},",
+        "{\"is\":\"artists\",",
+        "\"artistIds\":[\"art_aa000000000040008000000000000117\"]},",
+        "{\"is\":\"with_artist\",",
+        "\"artistId\":\"artist_aa000000000040008000000000000118\"},",
+        "{\"is\":\"rated_at_least\",\"rating\":80,",
+        "\"artistId\":\"aa000000-0000-4000-8000-000000000198\"}]}}}}"
+    );
+    let sql14 = format!(
+        "INSERT INTO artist
+           (id, public_id, redirect_to_id, canonical_id, display_name, rev)
+         VALUES
+           (101, X'aa000000000040008000000000000101', NULL, 101, 'Keep Picture', 2),
+           (102, X'aa000000000040008000000000000102', NULL, 102, 'Keep Key', 2),
+           (103, X'aa000000000040008000000000000103', NULL, 103, 'Keep Heard Direct', 2),
+           (104, X'aa000000000040008000000000000104', NULL, 104, 'Keep Heard Lib', 2),
+           (105, X'aa000000000040008000000000000105', NULL, 105, 'Keep Multi A', 2),
+           (106, X'aa000000000040008000000000000106', NULL, 106, 'Keep Multi B', 2),
+           (107, X'aa000000000040008000000000000107', NULL, 107, 'Keep Rec Credit', 2),
+           (108, X'aa000000000040008000000000000108', NULL, 108, 'Keep Rel Credit', 2),
+           (109, X'aa000000000040008000000000000109', NULL, 109, 'Keep Track Credit', 2),
+           (110, X'aa000000000040008000000000000110', 111, 111, 'Keep Redirect From', 2),
+           (111, X'aa000000000040008000000000000111', NULL, 111, 'Keep Redirect To', 2),
+           (112, X'aa000000000040008000000000000112', NULL, 112, 'Keep Active Edit', 2),
+           (113, X'aa000000000040008000000000000113', NULL, 113, 'Keep Withdrawn', 2),
+           (114, X'aa000000000040008000000000000114', NULL, 114, 'Keep Listen Ctx', 2),
+           (115, X'aa000000000040008000000000000115', NULL, 115, 'Keep Sync Rule', 2),
+           (116, X'aa000000000040008000000000000116', NULL, 116, 'Keep Escaped', 2),
+           (117, X'aa000000000040008000000000000117', NULL, 117, 'Keep Art Prefix', 2),
+           (118, X'aa000000000040008000000000000118', NULL, 118, 'Keep Artist Pfx', 2),
+           (119, X'aa000000000040008000000000000119', NULL, 119, 'Keep Conflict', 2),
+           (198, X'aa000000000040008000000000000198', NULL, 198, 'Prune Wrong Pred', 2),
+           (199, X'aa000000000040008000000000000199', NULL, 199, 'Prune Text Only', 2);
+         INSERT INTO artist_credit (id, display_text, rev) VALUES
+           (101, 'Keep Picture', 2),
+           (105, 'Keep Multi A & Keep Multi B', 2),
+           (107, 'Keep Rec Credit', 2),
+           (108, 'Keep Rel Credit', 2),
+           (109, 'Keep Track Credit', 2);
+         INSERT INTO artist_credit_name
+           (id, artist_credit_id, position, artist_id, credited_name, rev)
+         VALUES
+           (101, 101, 0, 101, 'Keep Picture', 2),
+           (105, 105, 0, 105, 'Keep Multi A', 2),
+           (106, 105, 1, 106, 'Keep Multi B', 2),
+           (107, 107, 0, 107, 'Keep Rec Credit', 2),
+           (108, 108, 0, 108, 'Keep Rel Credit', 2),
+           (109, 109, 0, 109, 'Keep Track Credit', 2);
+         INSERT INTO artist_picture
+           (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
+         VALUES (101, 'portrait', 19, 1, '101/portrait.png', 'name', 2);
+         INSERT INTO artist_key (key_kind, key_value, artist_id, normalizer_version, rev)
+         VALUES ('name', 'keep key', 102, 1, 2);
+         INSERT INTO heard_artist (id, artist_id, name_key, name, library_artist_id, rev) VALUES
+           (103, 103, NULL, NULL, NULL, 2),
+           (104, NULL, 'keep heard lib', 'Keep Heard Lib', 104, 2);
+         INSERT INTO recording
+           (id, public_id, redirect_to_id, canonical_id, display_title,
+            display_artist_credit_id, rev)
+         VALUES (50, X'ee000000000040008000000000000050', NULL, 50, 'Rec Ref', 107, 2);
+         INSERT INTO release
+           (id, public_id, release_group_id, redirect_to_id, canonical_id, display_title,
+            display_artist_credit_id, rev)
+         VALUES (50, X'ee000000000040008000000000000051', 1, NULL, 50, 'Rel Ref', 108, 2);
+         INSERT INTO track_appearance
+           (id, public_id, recording_id, release_id, redirect_to_id, canonical_id,
+            display_title, display_artist_credit_id, rev)
+         VALUES (50, X'ee000000000040008000000000000052', 50, 50, NULL, 50, 'Trk', 109, 2);
+         INSERT INTO metadata_edit
+           (id, entity_kind, entity_id, field, value, ordinal, actor_kind, edited_at_ms,
+            withdrawn_at_ms, rev)
+         VALUES
+           (50, 'artist', 112, 'display_name', 'Edited', 0, 'person', 100, NULL, 2),
+           (51, 'artist', 113, 'display_name', 'Withdrawn', 0, 'person', 100, 200, 2);
+         INSERT INTO history_observation
+           (id, endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
+            received_at_utc_ms, zone_basis, payload_json, rev)
+         VALUES
+           (950, 1, X'f0f0f0f0f0f0f0f0f0f0f0f0f0f0f050', 'listen', 1, 1,
+            1794776600000, 1794776601000, 'none', '{payload}', 7),
+           (951, 1, X'f0f0f0f0f0f0f0f0f0f0f0f0f0f0f051', 'listen', 1, 1,
+            1794776600000, 1794776601000, 'none', '{listen_album}', 7);
+         INSERT INTO observation_listen
+           (observation_id, played_on_server_id, source_revision_no, queued_appearance_id,
+            audio_asset_id, copy_kind, started_at_utc_ms, ended_at_utc_ms, started_mono_ms,
+            ended_mono_ms, boot_id, start_reason, start_position_ms, end_position_ms,
+            max_position_ms, track_duration_ms, ms_played, heard_ranges_json,
+            heard_ranges_approximate, seek_count, pause_count, end_reason,
+            context_kind, context_ref, shuffle, rev)
+         VALUES
+           (950, 1, 1, 1, 1, 'master', 1794776500000, 1794776600000, 1000000, 1100000,
+            X'babababababababababababababababa', 'user_pick', 0, 100000, 100000, 200000, 100000,
+            '[[0,100000]]', 0, 0, 0, 'stopped', 'artist',
+            X'aa000000000040008000000000000114', 0, 7),
+           (951, 1, 1, 1, 1, 'master', 1794776500000, 1794776600000, 1000000, 1100000,
+            X'babababababababababababababababa', 'user_pick', 0, 100000, 100000, 200000, 100000,
+            '[[0,100000]]', 0, 0, 0, 'stopped', 'album',
+            X'aa000000000040008000000000000119', 0, 7);
+         INSERT INTO history_ingest_conflict
+           (id, endpoint_id, source_key, existing_observation_id, payload_json,
+            received_at_utc_ms, rev)
+         VALUES
+           (1, 1, X'f0f0f0f0f0f0f0f0f0f0f0f0f0f0f051', 951, '{conflict_album}',
+            1794776602000, 7),
+           (2, 1, X'f0f0f0f0f0f0f0f0f0f0f0f0f0f0f051', 951, '{conflict_artist}',
+            1794776603000, 7);
+         INSERT INTO sync_rule
+           (id, public_id, target_id, role, position, query_json, unit, rev)
+         VALUES
+           (50, X'bb000000000040008000000000000050', 1, 'always', 1,
+            '{rule_direct}', 'tracks', 8),
+           (51, X'bb000000000040008000000000000051', 1, 'always', 2,
+            '{rule_escaped}', 'tracks', 8);"
+    );
+    let hub14 = Hub::with_legacy(14, &sql14);
+    let out14 = output(hub14.run(&["--format", "json"]), true);
+    let r14: serde_json::Value = serde_json::from_str(&out14).unwrap();
+    assert_eq!(r14["ledger"]["library.artist pruned"], 2);
+    assert_eq!(r14["ledger"]["library.artist_credit pruned"], 0);
+
+    let hub16 = Hub::with_legacy(
+        16,
+        "INSERT INTO entity (id, kind, public_uuid, rev) VALUES
+           (961, 'artist', X'aa000000000040008000000000000120', 2),
+           (969, 'artist', X'aa000000000040008000000000000121', 2),
+           (977, 'artist', X'aa000000000040008000000000000122', 2),
+           (985, 'artist', X'aa000000000040008000000000000123', 2),
+           (993, 'artist', X'aa000000000040008000000000000124', 2),
+           (1001, 'artist', X'aa000000000040008000000000000125', 2),
+           (1009, 'artist', X'aa000000000040008000000000000126', 2),
+           (1017, 'artist', X'aa000000000040008000000000000127', 2),
+           (1025, 'artist', X'aa000000000040008000000000000128', 2);
+         INSERT INTO artist (id, public_id, display_name, rev) VALUES
+           (961, X'aa000000000040008000000000000120', 'Keep Origin Mem', 2),
+           (969, X'aa000000000040008000000000000121', 'Keep Emptied Mem', 2),
+           (977, X'aa000000000040008000000000000122', 'Keep Succ From', 2),
+           (985, X'aa000000000040008000000000000123', 'Keep Succ To', 2),
+           (993, X'aa000000000040008000000000000124', 'Keep Active Merge From', 2),
+           (1001, X'aa000000000040008000000000000125', 'Keep Active Merge To', 2),
+           (1009, X'aa000000000040008000000000000126', 'Keep Withdrawn Merge From', 2),
+           (1017, X'aa000000000040008000000000000127', 'Keep Withdrawn Merge To', 2),
+           (1025, X'aa000000000040008000000000000128', 'Keep Post15 Conflict', 2);
+         INSERT INTO history_ingest_conflict
+           (id, endpoint_id, source_key, existing_observation_id, payload_json,
+            received_at_utc_ms, rev)
+         VALUES
+           (1, 1, X'f0f0f0f0f0f0f0f0f0f0f0f0f0f0f050', 900,
+            '{\"v\":1,\"contextKind\":\"artist\",
+              \"contextRef\":\"aa000000-0000-4000-8000-000000000128\"}',
+            1794776603000, 7);
+         INSERT INTO entity_origin_memory (entity_id, source_item_id, rev)
+         VALUES (961, 1, 2);
+         INSERT INTO entity_emptied_memory (entity_id, source_item_id, rev)
+         VALUES (969, 1, 2);
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         VALUES (977, 'artist', 985, 2);
+         INSERT INTO curation_decision
+           (id, public_uuid, kind, decision_origin, actor_kind, record,
+            withdraws_id, decided_at_ms, rev)
+         VALUES
+           (900, X'dd000000000040008000000000000900', 'entity_merge', 'actor', 'person',
+            '{\"entityKind\":\"artist\",\"fromEntityId\":993,\"toEntityId\":1001}',
+            NULL, 100, 2),
+           (901, X'dd000000000040008000000000000901', 'entity_merge', 'actor', 'person',
+            '{\"entityKind\":\"artist\",\"fromEntityId\":1009,\"toEntityId\":1017}',
+            NULL, 100, 2),
+           (902, X'dd000000000040008000000000000902', 'withdraw', 'actor', 'person',
+            '{}', 901, 200, 2);",
+    );
+    let out16 = output(hub16.run(&["--format", "json"]), true);
+    let r16: serde_json::Value = serde_json::from_str(&out16).unwrap();
+    assert_eq!(r16["ledger"]["library.artist pruned"], 0);
+    assert_eq!(r16["ledger"]["library.artist_credit pruned"], 0);
+}
+
+#[test]
+fn preserves_server_playback_context_artists_in_parity() {
+    let hub = Hub::with_legacy(
+        16,
+        "INSERT INTO entity (id, kind, public_uuid, rev) VALUES
+           (961, 'artist', X'aa000000000040008000000000000130', 2),
+           (969, 'artist', X'aa000000000040008000000000000131', 2),
+           (977, 'artist', X'aa000000000040008000000000000132', 2);
+         INSERT INTO artist (id, public_id, display_name, rev) VALUES
+           (961, X'aa000000000040008000000000000130', 'Keep Queue Ctx', 2),
+           (969, X'aa000000000040008000000000000131', 'Keep Staging Ctx', 2),
+           (977, X'aa000000000040008000000000000132', 'Prune Album Ctx', 2);",
+    );
+    Connection::open(hub.old.join("server.db"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO queue_entry
+               (id, player_pid, public_id, appearance_pid, position,
+                context_kind, context_ref, added_at_ms)
+             VALUES
+               (1, X'01010101010101010101010101010101', X'11111111111140008000000000000001',
+                X'22222222222240008000000000000001', 0, 'artist',
+                X'aa000000000040008000000000000130', 1000),
+               (2, X'01010101010101010101010101010101', X'11111111111140008000000000000002',
+                X'22222222222240008000000000000002', 1, 'album',
+                X'aa000000000040008000000000000132', 1001);
+             INSERT INTO listen_staging
+               (id, listen_id, listener_pid, played_on_server_pid, player_pid,
+                appearance_pid, asset_pid, copy_kind, source_item_pid, source_revision_no,
+                started_at_utc_ms, started_mono_ms, boot_id, start_reason,
+                start_position_ms, track_duration_ms, context_kind, context_ref,
+                shuffle, checkpoint_position_ms, checkpoint_at_ms)
+             VALUES
+               (1, X'33333333333340008000000000000001', X'44444444444440008000000000000001',
+                X'01010101010101010101010101010101', X'01010101010101010101010101010101',
+                X'55555555555540008000000000000001', X'66666666666640008000000000000001',
+                'master', X'77777777777740008000000000000001', 1, 1000, 100,
+                X'88888888888840008000000000000001', 'user_pick', 0, 200000, 'artist',
+                X'aa000000000040008000000000000131', 0, 500, 1500);",
+        )
+        .unwrap();
+    fs::remove_dir_all(&hub.new).unwrap();
+    import_hub(&hub.old, &hub.new).unwrap();
+
+    let json = output(hub.run(&["--format", "json"]), true);
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(report["ledger"]["library.artist pruned"], 1);
+    hub.change("library.db", "DELETE FROM artist WHERE id = 961");
+    mismatches(&output(hub.run(&[]), false), "library.artist");
+}
