@@ -10,7 +10,8 @@
 
 use std::path::Path;
 
-use rusqlite::{OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use sha2::{Digest, Sha256};
 
 use crate::migrate::{self, Migration};
 use crate::sqlite::Location;
@@ -107,6 +108,16 @@ fn has_table(db: &rusqlite::Connection, name: &str) -> Result<bool, Error> {
         [name],
         |row| row.get(0),
     )?)
+}
+
+/// Reads the highest recorded migration version in the database at `path`, if any.
+pub fn recorded_schema(path: &Path) -> Result<Option<i64>, Error> {
+    let Some(conn) = open_existing(path)? else {
+        return Ok(None);
+    };
+    Ok(migrate::recorded(&conn)
+        .ok()
+        .and_then(|rows| rows.last().map(|m| m.version)))
 }
 
 /// The committed application state a pre-migration snapshot protects. Only
@@ -323,14 +334,27 @@ fn pending_in(
     Ok((from > 0 && from < known).then_some(Pending { from, to: known }))
 }
 
-/// Copies the database at `from` to a new file at `to`, which must not
-/// exist, and checks the copy. The source may be in use: the copy is of
-/// the last commit before it began.
-///
-/// The copy is synced to its disk before this returns, and a copy that
-/// fails SQLite's quick check is an error, so what is returned is a
-/// database that opens.
-pub fn copy_database(from: &Path, to: &Path) -> Result<(), Error> {
+/// Computes the lowercase SHA-256 hex digest of the file at `path`.
+pub fn sha256_file(path: &Path) -> Result<String, Error> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(Error::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(Error::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(buf.get(..n).unwrap_or(&buf));
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    Ok(hex)
+}
+
+fn vacuum_into(from: &Path, to: &Path) -> Result<(), Error> {
     let target = to.to_str().ok_or(Error::Invalid(
         "a backup's path must be text that SQLite can be given",
     ))?;
@@ -339,21 +363,131 @@ pub fn copy_database(from: &Path, to: &Path) -> Result<(), Error> {
     }
     let source = Location::File(from.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     source.execute("VACUUM INTO ?1", [target])?;
-    drop(source);
+    Ok(())
+}
+
+fn sync_file(path: &Path) -> Result<(), Error> {
     // Opened to write, as Windows asks of a file it is to flush.
     std::fs::OpenOptions::new()
         .write(true)
-        .open(to)
-        .and_then(|file| file.sync_all())
-        .map_err(Error::Io)?;
+        .open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(Error::Io)
+}
 
-    let copy = Location::File(to.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+fn sync_and_quick_check(path: &Path) -> Result<(), Error> {
+    sync_file(path)?;
+    let copy = Location::File(path.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let verdict: String = copy.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-    if verdict == "ok" {
-        Ok(())
+    (verdict == "ok")
+        .then_some(())
+        .ok_or(Error::Corrupt("the copy failed SQLite's quick check"))
+}
+
+/// Copies the database at `from` to a new file at `to`, which must not
+/// exist, and checks the copy. The source may be in use: the copy is of
+/// the last commit before it began.
+///
+/// The copy is synced to its disk before this returns, and a copy that
+/// fails SQLite's quick check is an error, so what is returned is a
+/// database that opens.
+pub fn copy_database(from: &Path, to: &Path) -> Result<(), Error> {
+    vacuum_into(from, to)?;
+    sync_and_quick_check(to)
+}
+
+fn vacuum_tx<T>(
+    from: &Path,
+    to: &Path,
+    compact: bool,
+    f: impl FnOnce(&Connection) -> Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    vacuum_into(from, to)?;
+    let conn = Location::File(to.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res = f(&conn);
+    if matches!(res, Ok(Some(_))) {
+        conn.execute_batch(if compact { "COMMIT; VACUUM;" } else { "COMMIT" })?;
+        drop(conn);
+        sync_and_quick_check(to)?;
     } else {
-        Err(Error::Corrupt("the copy failed SQLite's quick check"))
+        let _ = conn.execute_batch("ROLLBACK");
+        drop(conn);
+        let _ = std::fs::remove_file(to);
     }
+    res
+}
+
+/// Creates a durable-only online backup of `server.db` at `to`, clearing
+/// non-backup cache tables and unbinding scrobbling atomically in one
+/// transaction before compacting, syncing, and running `PRAGMA quick_check`.
+pub fn copy_durable_server(from: &Path, to: &Path) -> Result<bool, Error> {
+    let copied = vacuum_tx(from, to, true, |conn| {
+        for t in ritornel_store::SERVER_TABLES.iter().filter(|t| !t.backup) {
+            if has_table(conn, t.name)? {
+                let sql = format!("DELETE FROM \"{}\"", t.name.replace('"', "\"\""));
+                conn.execute(&sql, [])?;
+            }
+        }
+        crate::service_session::unbind_copy(conn).map(Some)
+    })?;
+    Ok(copied.unwrap_or(false))
+}
+
+fn library_meta_state(conn: &Connection) -> Result<(bool, i64, i64), Error> {
+    if !has_table(conn, "library_meta")? {
+        return Err(Error::Corrupt("missing library_meta table"));
+    }
+    conn.query_row(
+        "SELECT projected_catalog_revision != catalog_revision OR history_rebuild_pending != 0,
+                derived_schema_version, normalizer_version
+         FROM library_meta WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()?
+    .ok_or(Error::Corrupt("missing library_meta row"))
+}
+
+/// Result of attempting an online copy of `library.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnlineLibraryBackup {
+    /// Catalog projection or history rebuild is still settling; no copy was kept.
+    Settling,
+    /// Consistent snapshot completed and verified.
+    Copied {
+        held: bool,
+        derived_schema: Option<i64>,
+        normalizer: Option<i64>,
+    },
+}
+
+/// Creates an online backup of `library.db` at `to` once catalog and history
+/// rebuild revisions are settled, applying the restore scrobble hold
+/// atomically in one transaction before syncing and running `PRAGMA quick_check`.
+pub fn copy_online_library(
+    from: &Path,
+    to: &Path,
+    taken_at_ms: i64,
+) -> Result<OnlineLibraryBackup, Error> {
+    let source = Location::File(from.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if library_meta_state(&source)?.0 {
+        return Ok(OnlineLibraryBackup::Settling);
+    }
+    drop(source);
+    let copied = vacuum_tx(from, to, false, |conn| {
+        let (unsettled, d, n) = library_meta_state(conn)?;
+        if unsettled {
+            return Ok(None);
+        }
+        let held = ritornel_history::hold_sending(conn, taken_at_ms)?;
+        Ok(Some(OnlineLibraryBackup::Copied {
+            held,
+            derived_schema: Some(d),
+            normalizer: Some(n),
+        }))
+    })?;
+    Ok(copied.unwrap_or(OnlineLibraryBackup::Settling))
 }
 
 /// Holds back scrobbling per account in `copy`, a backup's copy of a library
@@ -367,11 +501,7 @@ pub fn hold_sending(copy: &Path, taken_at_ms: i64) -> Result<bool, Error> {
     let connection = Location::File(copy.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let held = ritornel_history::hold_sending(&connection, taken_at_ms)?;
     drop(connection);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(copy)
-        .and_then(|file| file.sync_all())
-        .map_err(Error::Io)?;
+    sync_file(copy)?;
     Ok(held)
 }
 
@@ -386,11 +516,7 @@ pub fn unbind_scrobbling(copy: &Path) -> Result<bool, Error> {
     let connection = Location::File(copy.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let unbound = crate::service_session::unbind_copy(&connection)?;
     drop(connection);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(copy)
-        .and_then(|file| file.sync_all())
-        .map_err(Error::Io)?;
+    sync_file(copy)?;
     Ok(unbound)
 }
 
@@ -965,5 +1091,126 @@ mod tests {
                 .unwrap();
             assert!(!before.unchanged(&server_path, &library_path).unwrap());
         }
+    }
+
+    #[test]
+    fn copy_online_library_refuses_unsettled_catalog_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("library.db");
+        let dst = dir.path().join("copy.db");
+        let server = open(&dir.path().join("server.db"));
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+        let (library, _) = crate::LibraryStore::create(
+            &src,
+            &identity,
+            crate::WriteRequest {
+                method: "test.init",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            Arc::new(FixedClock::at(1_760_000_000_000)),
+            Arc::new(crate::testing::CountingEntropy::default()),
+        )
+        .unwrap();
+        library.close().unwrap();
+
+        let conn = Connection::open(&src).unwrap();
+        conn.execute(
+            "UPDATE library_meta SET catalog_revision = catalog_revision + 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let res = copy_online_library(&src, &dst, 1_760_000_000_000).unwrap();
+        assert_eq!(res, OnlineLibraryBackup::Settling);
+        assert!(!dst.exists());
+
+        let conn = Connection::open(&src).unwrap();
+        conn.execute(
+            "UPDATE library_meta
+             SET catalog_revision = projected_catalog_revision, history_rebuild_pending = 1
+             WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let res = copy_online_library(&src, &dst, 1_760_000_000_000).unwrap();
+        assert_eq!(res, OnlineLibraryBackup::Settling);
+        assert!(!dst.exists());
+
+        let conn = Connection::open(&src).unwrap();
+        conn.execute(
+            "UPDATE library_meta
+             SET history_rebuild_pending = 0, derived_schema_version = 2, normalizer_version = 4
+             WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            copy_online_library(&src, &dst, 1_760_000_000_000).unwrap(),
+            OnlineLibraryBackup::Copied {
+                held: false,
+                derived_schema: Some(2),
+                normalizer: Some(4),
+            }
+        );
+
+        let missing_meta = dir.path().join("empty.db");
+        drop(Connection::open(&missing_meta).unwrap());
+        let err = copy_online_library(&missing_meta, &dir.path().join("c2.db"), 1_760_000_000_000)
+            .unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "{err:?}");
+    }
+
+    #[test]
+    fn copy_durable_server_clears_ephemeral_tables_and_unbinds_scrobbling() {
+        use crate::{PlaceCheck, ScrobblingPlace, ServiceKey};
+        let scratch = Scratch::new("durable-srv");
+        let src = scratch.0.join("server.db");
+        let dst = scratch.0.join("copy.db");
+        let store = open(&src);
+        let account = Id::from_bytes([7; 16]);
+        let place = ScrobblingPlace::new("this machine", "/invented/data".to_owned());
+        store
+            .save_service_session("lastfm", account, "someone", &ServiceKey::new("KEY"), false)
+            .unwrap();
+        store.set_scrobbling("lastfm", Some(&place)).unwrap();
+        drop(store);
+
+        let raw = Connection::open(&src).unwrap();
+        raw.execute(
+            "INSERT INTO transcode_entry
+               (cache_key, present, codec, size_bytes, file_hash, sampled_hash,
+                created_at_ms, last_used_at_ms)
+             VALUES ('0000000000000000000000000000000000000000000000000000000000000001',
+                     1, 'opus', 123, zeroblob(32), zeroblob(32), 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+
+        assert!(copy_durable_server(&src, &dst).unwrap());
+        let copy_conn = Connection::open(&dst).unwrap();
+        let tx_count: i64 = copy_conn
+            .query_row("SELECT count(*) FROM transcode_entry", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tx_count, 0);
+        drop(copy_conn);
+        let reopened = open(&dst);
+        assert_eq!(
+            reopened
+                .check_scrobbling_place("lastfm", Some(&place))
+                .unwrap(),
+            PlaceCheck::Restored
+        );
+        assert_eq!(
+            recorded_schema(&dst).unwrap(),
+            Some(crate::SERVER_SCHEMA_VERSION)
+        );
+        assert_eq!(sha256_file(&dst).unwrap().len(), 64);
     }
 }

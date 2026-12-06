@@ -465,6 +465,13 @@ impl std::error::Error for ConfigError {
     }
 }
 
+/// Validates `config.toml` text against known server configuration fields.
+pub(crate) fn validate_toml(text: &str) -> Result<(), String> {
+    toml::from_str::<File>(text)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Reads `config.toml` in the data directory `root`, if there is one, and
 /// resolves every setting.
 pub(crate) fn load(root: &Path, flags: &Flags, env: Env<'_>) -> Result<Settings, Error> {

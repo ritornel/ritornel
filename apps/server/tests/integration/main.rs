@@ -13,6 +13,7 @@
 mod support;
 
 mod attribution;
+mod backup_online;
 mod conformance_record;
 mod contract;
 #[cfg(feature = "portable-sync")]

@@ -7,7 +7,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::Path;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -19,10 +21,13 @@ use windows_sys::Win32::Foundation::{
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
-    GetFileInformationByHandleEx, SYNCHRONIZE,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
+    FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+    SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -44,6 +49,131 @@ pub enum Open {
 /// still be read, written, renamed and deleted by others. A name that is
 /// empty, `.` or `..`, or holds a separator, a colon or a NUL, is refused.
 pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result<File> {
+    let (access, mut options) = match open {
+        Open::Folder => (
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE,
+        ),
+        Open::Read => (FILE_GENERIC_READ, 0),
+        Open::Attributes => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0),
+    };
+    if !follow {
+        options |= FILE_OPEN_REPARSE_POINT;
+    }
+    open_in_raw(
+        dir,
+        name,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        options | FILE_SYNCHRONOUS_IO_NONALERT,
+    )
+}
+
+/// Opens a configured root directory at `path` (following symlinks on the root itself),
+/// pinning a handle so every child operation inside stays link-safe.
+pub fn open_root(path: &Path) -> io::Result<File> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::other("not a directory"));
+    }
+    Ok(file)
+}
+
+fn check_entry(file: &File, is_dir: bool) -> io::Result<()> {
+    if crate::file::is_link(file)? || file.metadata()?.is_dir() != is_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected entry kind",
+        ));
+    }
+    Ok(())
+}
+
+/// Opens a regular non-link file or directory `name` inside `dir` without
+/// following reparse points and without delete/rename sharing.
+pub fn open_pinned_in(dir: &File, name: &OsStr, is_dir: bool) -> io::Result<File> {
+    let (access, flag) = if is_dir {
+        (
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE,
+        )
+    } else {
+        (FILE_GENERIC_READ, 0)
+    };
+    let file = open_in_raw(
+        dir,
+        name,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        flag | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )?;
+    check_entry(&file, is_dir)?;
+    Ok(file)
+}
+
+fn set_disposition<T>(file: &File, class: i32, info: &T) -> io::Result<()> {
+    let size = u32::try_from(std::mem::size_of::<T>()).unwrap_or(u32::MAX);
+    // SAFETY: `file` is open with `DELETE`; `info` is valid for `size` bytes.
+    let ok = unsafe {
+        let p = (info as *const T).cast();
+        SetFileInformationByHandle(file.as_raw_handle() as HANDLE, class, p, size)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Opens `name` inside `dir` without following reparse points, checks its type
+/// and optional volume+file ID on the open handle, and marks it for deletion (preferring
+/// POSIX delete semantics with `FileDispositionInfo` fallback).
+pub fn delete_verified_in(
+    dir: &File,
+    name: &OsStr,
+    expected_id: Option<(u64, u128)>,
+    is_dir: bool,
+) -> io::Result<()> {
+    let dir_flag = if is_dir { FILE_DIRECTORY_FILE } else { 0 };
+    let file = open_in_raw(
+        dir,
+        name,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        0,
+        dir_flag | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )?;
+    check_entry(&file, is_dir)?;
+    if let Some(exp) = expected_id
+        && crate::file::identity(&file)? != Some(exp)
+    {
+        return Err(io::Error::other("directory identity changed"));
+    }
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    if let Err(err) = set_disposition(&file, FileDispositionInfoEx, &ex) {
+        if !matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
+            return Err(err);
+        }
+        set_disposition(
+            &file,
+            FileDispositionInfo,
+            &FILE_DISPOSITION_INFO { DeleteFile: true },
+        )?;
+    }
+    Ok(())
+}
+
+fn open_in_raw(
+    dir: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    options: u32,
+) -> io::Result<File> {
     let wide: Vec<u16> = name.encode_wide().collect();
     let plain = !wide.is_empty()
         && name != "."
@@ -72,19 +202,6 @@ pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result
         SecurityDescriptor: std::ptr::null(),
         SecurityQualityOfService: std::ptr::null(),
     };
-    let (access, mut options) = match open {
-        Open::Folder => (
-            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_DIRECTORY_FILE,
-        ),
-        Open::Read => (FILE_GENERIC_READ, 0),
-        Open::Attributes => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0),
-    };
-    // Synchronous, as the standard library's own handles are.
-    options |= FILE_SYNCHRONOUS_IO_NONALERT;
-    if !follow {
-        options |= FILE_OPEN_REPARSE_POINT;
-    }
     let mut handle: HANDLE = std::ptr::null_mut();
     // SAFETY: plain data, for which all zeroes is valid.
     let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
@@ -98,7 +215,7 @@ pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result
             &mut status,
             std::ptr::null(),
             0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            share,
             FILE_OPEN,
             options,
             std::ptr::null(),
