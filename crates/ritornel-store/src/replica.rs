@@ -16,7 +16,7 @@ struct StagedReplicaCleanup<'a>(&'a Path);
 
 impl Drop for StagedReplicaCleanup<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
+        let _ = std::fs::remove_dir_all(self.0);
     }
 }
 
@@ -135,15 +135,20 @@ impl LibraryStore {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("catalog.db");
-        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staged = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-        if staged.try_exists().unwrap_or(true) {
-            let _ = std::fs::remove_file(&staged);
-        }
+        let stage_dir = loop {
+            let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!(".{file_name}.{}.{seq}.stage", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        };
+        let cleanup = StagedReplicaCleanup(&stage_dir);
+        let staged = stage_dir.join("catalog.db");
         let staged_target = staged.to_str().ok_or(Error::Invalid(
             "a replica's path must be text that SQLite can be given",
         ))?;
-        let cleanup = StagedReplicaCleanup(&staged);
 
         let replica = Connection::open_with_flags(
             ":memory:",
@@ -211,8 +216,8 @@ impl LibraryStore {
         if verdict != "ok" {
             return Err(Error::Corrupt("the replica failed SQLite's quick check"));
         }
-        std::fs::rename(&staged, to).map_err(Error::Io)?;
-        std::mem::forget(cleanup);
+        std::fs::hard_link(&staged, to).map_err(Error::Io)?;
+        drop(cleanup);
         Ok(())
     }
 }
@@ -270,6 +275,17 @@ pub fn sync_replica_totals(
     recordings: &[ReplicaRecordingState],
     albums: &[ReplicaAlbumTotal],
 ) -> Result<(), Error> {
+    if recordings
+        .iter()
+        .any(|r| r.updated_at_revision > through_revision)
+        || albums
+            .iter()
+            .any(|a| a.updated_at_revision > through_revision)
+    {
+        return Err(Error::Invalid(
+            "totals delta revision exceeds batch through_revision",
+        ));
+    }
     let tx = replica.transaction()?;
     {
         let mut upsert_rec = tx.prepare_cached(
@@ -289,8 +305,15 @@ pub fn sync_replica_totals(
                 OR (excluded.updated_at_revision = listener_recording_state.updated_at_revision
                     AND excluded.rev >= listener_recording_state.rev)",
         )?;
-        let mut update_track =
-            tx.prepare_cached("UPDATE track SET plays = ?1 WHERE recording_id = ?2")?;
+        let mut update_track = tx.prepare_cached(
+            "UPDATE track SET plays = ?1
+             WHERE plays IS NOT ?1
+               AND (recording_id = ?2
+                 OR recording_id IN (
+                   SELECT entity_id FROM entity_successor
+                   WHERE kind = 'recording' AND successor_id = ?2
+                 ))",
+        )?;
         for row in recordings {
             let changed = upsert_rec.execute((
                 row.listener_id,
@@ -341,16 +364,9 @@ pub fn sync_replica_totals(
             }
         }
     }
-    let watermark = recordings
-        .iter()
-        .map(|row| row.updated_at_revision)
-        .chain(albums.iter().map(|row| row.updated_at_revision))
-        .chain([through_revision])
-        .max()
-        .unwrap_or(through_revision);
     tx.execute(
         "UPDATE library_meta SET rev = max(rev, ?1) WHERE id = 1",
-        [watermark],
+        [through_revision],
     )?;
     tx.commit()?;
     Ok(())
@@ -378,17 +394,23 @@ mod tests {
                  VALUES (1, randomblob(16), 1, 1, 10, 1, 3, 100, 10, 1, 1, 0);
                  INSERT INTO entity (id, kind, public_uuid, rev)
                  VALUES (10, 'recording', randomblob(16), 1),
+                        (11, 'recording', randomblob(16), 1),
                         (20, 'release_group', randomblob(16), 1),
                         (21, 'release', randomblob(16), 1),
-                        (30, 'track', randomblob(16), 1);
-                 INSERT INTO recording (id, public_uuid, rev) VALUES (10, randomblob(16), 1);
+                        (30, 'track', randomblob(16), 1),
+                        (31, 'track', randomblob(16), 1);
+                 INSERT INTO recording (id, public_uuid, rev)
+                 VALUES (10, randomblob(16), 1), (11, randomblob(16), 1);
+                 INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (11, 'recording', 10, 1);
                  INSERT INTO release_group (id, public_uuid, rev) VALUES (20, randomblob(16), 1);
                  INSERT INTO release
                    (id, public_uuid, release_group_id, tile_key, listed, plays, rev)
                  VALUES (21, randomblob(16), 20, 20, 1, 0, 1);
                  INSERT INTO track
                    (id, public_uuid, recording_id, release_id, listed, plays, rev)
-                 VALUES (30, randomblob(16), 10, 21, 1, 0, 1);",
+                 VALUES (30, randomblob(16), 10, 21, 1, 0, 1),
+                        (31, randomblob(16), 11, 21, 1, 0, 1);",
             )
             .unwrap();
 
@@ -473,6 +495,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!((track_plays, rel_plays, meta_rev), (0, 0, 20));
+
+        // Reject rows newer than through_revision without moving watermark.
+        let future = ReplicaRecordingState {
+            updated_at_revision: 40,
+            rev: 40,
+            plays: 5,
+            ..rec20
+        };
+        assert!(matches!(
+            sync_replica_totals(&mut replica, 1, 22, &[future], &[]),
+            Err(Error::Invalid(_))
+        ));
+        let rev_after_err: i64 = replica
+            .query_row(
+                "SELECT rev FROM library_meta WHERE id = 1",
+                [],
+                crate::sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(rev_after_err, 20);
+
+        // Merged predecessor recording track (31 -> recording 11 -> successor 10) updates too.
+        let rec25 = ReplicaRecordingState {
+            updated_at_revision: 25,
+            rev: 25,
+            plays: 4,
+            ..rec20
+        };
+        sync_replica_totals(&mut replica, 1, 25, &[rec25], &[]).unwrap();
+        let pred_track_plays: i64 = replica
+            .query_row(
+                "SELECT plays FROM track WHERE id = 31",
+                [],
+                crate::sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(pred_track_plays, 4);
     }
 
     #[test]
@@ -533,6 +592,8 @@ mod tests {
             .unwrap();
         store.export_catalog_replica(&replica_path).unwrap();
         assert!(replica_path.exists());
+        assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 1);
+        assert!(store.export_catalog_replica(&replica_path).is_err());
         assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 1);
     }
 }

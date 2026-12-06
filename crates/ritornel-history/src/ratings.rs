@@ -65,6 +65,10 @@ impl crate::History<'_> {
                     write.rev(),
                 ],
             )?;
+            connection.execute(
+                "UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1",
+                [write.rev()],
+            )?;
             crate::totals::sync_for_recordings(
                 connection,
                 write.rev(),

@@ -134,8 +134,10 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
 
     lib_tables: dict[str, list[str]] = {}
     lib_triggers: dict[str, set[str]] = {}
+    lib_text = ""
     if library_sql.exists():
-        lib_tables, lib_triggers, _ = parse_sql_schema(library_sql.read_text(encoding="utf-8"))
+        lib_text = library_sql.read_text(encoding="utf-8")
+        lib_tables, lib_triggers, _ = parse_sql_schema(lib_text)
         for tbl, cols in sorted(lib_tables.items()):
             for col in cols:
                 if col.startswith("secret_"):
@@ -197,6 +199,50 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
                                 f"schema/library.sql: durable_immutable table '{name}' "
                                 f"is missing trigger '{req}'"
                             )
+            replica_sql = root / "schema" / "replica.sql"
+            if replica_sql.exists():
+                rep_text = replica_sql.read_text(encoding="utf-8")
+                rep_tables, _, rep_autoinc = parse_sql_schema(rep_text)
+                if rep_autoinc:
+                    errors.append("schema/replica.sql: AUTOINCREMENT is forbidden in replica")
+                expected_rep = {
+                    n
+                    for n, e in lib_declared.items()
+                    if isinstance(e, dict) and e.get("replica") is True and n != "search_text"
+                }
+                actual_rep = set(rep_tables)
+                for missing in sorted(expected_rep - actual_rep):
+                    errors.append(
+                        f"schema/replica.sql: missing replica=true table '{missing}'"
+                    )
+                for extra in sorted(actual_rep - expected_rep):
+                    errors.append(
+                        f"schema/replica.sql: table '{extra}' is not marked replica=true"
+                    )
+                for name in sorted(actual_rep & set(lib_tables)):
+                    extra_cols = set(rep_tables[name]) - set(lib_tables[name])
+                    if extra_cols:
+                        errors.append(
+                            f"schema/replica.sql: {name} has unknown columns {sorted(extra_cols)}"
+                        )
+                rep_has_fts = (
+                    re.search(
+                        r"\bCREATE\s+VIRTUAL\s+TABLE\s+search_text\s+USING\s+fts5\b",
+                        rep_text,
+                        re.IGNORECASE,
+                    )
+                    is not None
+                )
+                lib_has_fts = (
+                    re.search(
+                        r"\bCREATE\s+VIRTUAL\s+TABLE\s+search_text\s+USING\s+fts5\b",
+                        lib_text,
+                        re.IGNORECASE,
+                    )
+                    is not None
+                )
+                if rep_has_fts != lib_has_fts:
+                    errors.append("schema/replica.sql: search_text FTS5 disagrees with library.sql")
 
     declared = manifest.get("server")
     if not isinstance(declared, dict):

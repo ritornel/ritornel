@@ -1639,7 +1639,17 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                         "analyzed={analyzed} missed {index}: {steps:?}"
                     );
                 }
-                for q in ["q9", "42", "pine", "tinfield", "!!!"] {
+                for q in [
+                    "q9",
+                    "42",
+                    "pine",
+                    "tinfield",
+                    "!!!",
+                    "th",
+                    "iv",
+                    "abc",
+                    "dont stop",
+                ] {
                     for sql in ritornel_catalog::list::song_search_sql_for(q) {
                         let steps = explain(conn, sql, true);
                         for step in &steps {
@@ -1660,6 +1670,7 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
     let replica_path = library.scratch.path().join("budget-catalog.db");
     library.store.export_catalog_replica(&replica_path).unwrap();
     let mut conn = rusqlite::Connection::open(&replica_path).unwrap();
+    conn.set_prepared_statement_cache_capacity(0);
     let stmts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&stmts);
     let _ = conn.authorizer(Some(move |ctx: AuthContext<'_>| {
@@ -1670,10 +1681,13 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
     }));
     let before = stmts.load(Ordering::Relaxed);
     let _ = ritornel_catalog::Catalog::search_connection(&conn, "a", 10).unwrap();
-    let search_stmts = stmts.load(Ordering::Relaxed) - before;
+    let short_stmts = stmts.load(Ordering::Relaxed) - before;
+    let mid = stmts.load(Ordering::Relaxed);
+    let _ = ritornel_catalog::Catalog::search_connection(&conn, "pine", 10).unwrap();
+    let long_stmts = stmts.load(Ordering::Relaxed) - mid;
     assert!(
-        search_stmts <= 40,
-        "search executed too many SELECTs: {search_stmts}"
+        short_stmts <= 45 && long_stmts <= 30,
+        "search executed too many SELECTs: short={short_stmts}, long={long_stmts}"
     );
 }
 
@@ -1713,6 +1727,11 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     ("Pine", "Pine", "Pine"),
                     ("Pinegrove", "Cardinal", "Old Friends"),
                     ("The Pines", "Dark So Gold", "Cry Cry America"),
+                    ("Orin", "Live Album", "Live at U2"),
+                    ("Tarin", "Movement Four", "Symphony IV"),
+                    ("Dorian", "Opening", "The Boy"),
+                    ("Trio K", "Alphabet", "A.B.C."),
+                    ("Rival Band", "Night Run", "Don't Stop"),
                 ]) {
                     let (aid, apid) = alloc("artist")?;
                     let match_name = ritornel_domain::normalize::normalize(artist_name);
@@ -1818,7 +1837,19 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     )
     .unwrap();
 
-    for query_text in ["Q9", "IX", "42", "abcd", "!!!", "Pine"] {
+    for query_text in [
+        "Q9",
+        "IX",
+        "42",
+        "abcd",
+        "!!!",
+        "Pine",
+        "u2",
+        "IV",
+        "th",
+        "abc",
+        "dont stop",
+    ] {
         let mut hub = library.store.search(query_text, 10).unwrap();
         let rep = ritornel_catalog::Catalog::search_connection(&replica, query_text, 10).unwrap();
         // A satellite `catalog.db` replica intentionally omits `placement`/`source_item`,
@@ -1839,6 +1870,29 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
             "expected matches for {query_text:?}"
         );
     }
+    let has_song = |q: &str, wanted: &str| {
+        let h = library.store.search(q, 100).unwrap();
+        let r = ritornel_catalog::Catalog::search_connection(&replica, q, 100).unwrap();
+        assert!(
+            h.songs
+                .iter()
+                .any(|s| s.song.title.as_deref() == Some(wanted)),
+            "hub {q:?} missing {wanted:?}: {:?}",
+            h.songs
+        );
+        assert!(
+            r.songs
+                .iter()
+                .any(|s| s.song.title.as_deref() == Some(wanted)),
+            "replica {q:?} missing {wanted:?}: {:?}",
+            r.songs
+        );
+    };
+    has_song("u2", "Live at U2");
+    has_song("IV", "Symphony IV");
+    has_song("th", "The Boy");
+    has_song("abc", "A.B.C.");
+    has_song("dont stop", "Don't Stop");
     let abcd = ritornel_catalog::Catalog::search_connection(&replica, "abcd", 10).unwrap();
     assert_eq!(abcd.artists[0].name.as_deref(), Some("AB/CD"));
     let pine = ritornel_catalog::Catalog::search_connection(&replica, "Pine", 10).unwrap();
@@ -1878,7 +1932,100 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
         })
         .unwrap();
 
-    // Update rating incrementally, expand one played group via curation, and retire one track.
+    // Update rating incrementally (verifying `history_input_revision` advances),
+    // retire 1 of 2 tracks on a surviving release while keeping `placement`
+    // (real scanner retirement path), and expand a collapsed group that has
+    // both a played edition and an unplayed sibling edition.
+    let unplayed_edition = library
+        .store
+        .write(
+            WriteRequest {
+                method: "test.unplayedEdition",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let conn = write.connection();
+                let rev = write.rev();
+                let (rel_src, rel_plays): (i64, i64) = conn.query_row(
+                    "SELECT id, plays FROM release WHERE release_group_id = ?1 LIMIT 1",
+                    [rg1],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let (ed2, ed2_pid) = (980_001_i64, crate::Id::new_v7(1000, [0x71; 10]));
+                let (rec2, rec2_pid) = (980_002_i64, crate::Id::new_v7(1000, [0x72; 10]));
+                let (tk2, tk2_pid) = (980_003_i64, crate::Id::new_v7(1000, [0x73; 10]));
+                let (si_unplayed, si_pid) = (980_004_i64, crate::Id::new_v7(1000, [0x74; 10]));
+                for (id, kind, pid) in [
+                    (ed2, "release", ed2_pid),
+                    (rec2, "recording", rec2_pid),
+                    (tk2, "track", tk2_pid),
+                ] {
+                    conn.execute(
+                        "INSERT INTO entity (id, kind, public_uuid, rev)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        (id, kind, pid.as_bytes(), rev),
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO release
+                       (id, public_uuid, release_group_id, display_title,
+                        display_artist_credit_id, tile_key, listed, filed_artist,
+                        filed_title, plain_title, plays, rev)
+                     SELECT ?1, ?2, release_group_id, 'Unplayed Sibling',
+                            display_artist_credit_id, ?3, 0, filed_artist,
+                            'unplayed sibling', 'unplayed sibling', ?4, ?5
+                     FROM release WHERE id = ?6",
+                    (ed2, ed2_pid.as_bytes(), rg1, rel_plays, rev, rel_src),
+                )?;
+                conn.execute(
+                    "INSERT INTO recording (id, public_uuid, display_title, rev)
+                     VALUES (?1, ?2, 'Silent Bonus', ?3)",
+                    (rec2, rec2_pid.as_bytes(), rev),
+                )?;
+                conn.execute(
+                    "INSERT INTO track
+                       (id, public_uuid, recording_id, release_id, display_title,
+                        listed, filed_title, plays, rev)
+                     VALUES (?1, ?2, ?3, ?4, 'Silent Bonus', 1, 'silent bonus', 0, ?5)",
+                    (tk2, tk2_pid.as_bytes(), rec2, ed2, rev),
+                )?;
+                conn.execute(
+                    "INSERT INTO source_item
+                       (id, public_uuid, source_instance_id, item_kind, provider_key,
+                        first_seen_at_ms, current_recording_id, rev)
+                     SELECT ?1, ?2, source_instance_id, 'file', 'unplayed/01.flac',
+                            1000, ?3, ?4
+                     FROM source_item WHERE id = ?5",
+                    (si_unplayed, si_pid.as_bytes(), rec2, rev, si2),
+                )?;
+                conn.execute(
+                    "INSERT INTO source_item_revision
+                       (source_item_id, revision_no, observed_at_ms, payload_hash,
+                        payload_zstd, rev)
+                     SELECT ?1, 1, 1000, zeroblob(32), payload_zstd, ?2
+                     FROM source_item_revision WHERE source_item_id = ?3 LIMIT 1",
+                    (si_unplayed, rev, si2),
+                )?;
+                conn.execute(
+                    "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     VALUES (?1, ?2, ?3, 'new', ?4)",
+                    (si_unplayed, rec2, tk2, rev),
+                )?;
+                conn.execute(
+                    "INSERT INTO entity_origin_memory (entity_id, source_item_id, rev)
+                     VALUES (?1, ?2, ?3), (?4, ?2, ?3), (?5, ?2, ?3)",
+                    (ed2, si_unplayed, rev, rec2, tk2),
+                )?;
+                write.advance_catalog_revision();
+                Ok(ed2.to_string())
+            },
+        )
+        .unwrap()
+        .result_json
+        .parse::<i64>()
+        .unwrap();
+
     let rec1_pid: ritornel_contract::Id = library
         .store
         .read(|c| {
@@ -1893,7 +2040,7 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
             Ok(crate::Id::from_bytes(bytes))
         })
         .unwrap();
-    library
+    let rated = library
         .store
         .history()
         .set_rating(
@@ -1907,6 +2054,17 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
             |_, _| String::new(),
         )
         .unwrap();
+    let history_input_rev: i64 = library
+        .store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(history_input_rev, rated.revision);
     library
         .store
         .write(
@@ -1934,11 +2092,11 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
                         rev,
                     ),
                 )?;
+                // Retire track keeping `placement` intact (real scanner behavior).
                 conn.execute(
                     "UPDATE source_item SET retired_at_ms = 2000, rev = ?1 WHERE id = ?2",
                     (rev, si2),
                 )?;
-                conn.execute("DELETE FROM placement WHERE source_item_id = ?1", [si2])?;
                 write.advance_catalog_revision();
                 Ok(String::new())
             },
@@ -2000,6 +2158,13 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
     };
 
     let before_rebuild = snapshot();
+    assert!(
+        before_rebuild
+            .releases
+            .iter()
+            .any(|&(id, plays)| id == unplayed_edition && plays == 0),
+        "unplayed expanded sibling edition must reset to 0 plays"
+    );
     assert!(
         before_rebuild
             .albums
@@ -2208,4 +2373,123 @@ fn filtered_discography_guest_does_not_leak_sibling_edition() {
         view.sections[0].shelf,
         Some(ritornel_contract::Shelf::AppearsOn)
     );
+}
+
+#[test]
+fn removing_last_guest_track_drops_release_from_unfiltered_discography() {
+    let library = library(0);
+    crate::invent::seed_showcase(
+        &library.store,
+        &library.servers,
+        &library.scratch.path().join("root"),
+        crate::invent::testing::NOW,
+    )
+    .unwrap();
+    let (guest_id, guest_pid, si_guest, surviving_rel) = library
+        .store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT s.artist_id, a.public_uuid, p.source_item_id, t.release_id
+                 FROM artist_tile_shelf s
+                 JOIN artist a ON a.id = s.artist_id
+                 JOIN release r ON r.tile_key = s.tile_key
+                 JOIN track t ON t.release_id = r.id AND t.filed_title IS NOT NULL
+                 JOIN recording rec ON rec.id = t.recording_id
+                 JOIN artist_credit_name acn
+                   ON acn.artist_credit_id =
+                      coalesce(t.display_artist_credit_id, rec.display_artist_credit_id)
+                  AND acn.artist_id = s.artist_id
+                 JOIN placement p ON p.track_id = t.id
+                 WHERE s.shelf = 4
+                   AND EXISTS (
+                     SELECT 1 FROM track t2
+                     WHERE t2.release_id = t.release_id AND t2.id <> t.id
+                       AND t2.filed_title IS NOT NULL
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM track t3
+                     JOIN recording rec3 ON rec3.id = t3.recording_id
+                     JOIN artist_credit_name acn3
+                       ON acn3.artist_credit_id =
+                          coalesce(t3.display_artist_credit_id, rec3.display_artist_credit_id)
+                     JOIN release r3 ON r3.id = t3.release_id
+                     WHERE t3.id <> t.id AND t3.filed_title IS NOT NULL
+                       AND r3.tile_key = s.tile_key AND acn3.artist_id = s.artist_id
+                   )
+                 LIMIT 1",
+                [],
+                |r| {
+                    let bytes: [u8; 16] = r.get::<_, Vec<u8>>(1)?.try_into().unwrap();
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        crate::Id::from_bytes(bytes),
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+
+    let query = Query {
+        sort: Some(vec![Sort {
+            key: SortKey::Discography,
+        }]),
+        filter: Some(Filter {
+            version: FILTER_VERSION,
+            predicate: Predicate::WithArtist {
+                artist_id: guest_pid.into(),
+            },
+        }),
+        ..Query::default()
+    };
+    let before = open(&library, ListKind::Albums, &query);
+    assert!(!before.ids.is_empty());
+
+    library
+        .store
+        .write(
+            WriteRequest {
+                method: "test.retireGuest",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let conn = write.connection();
+                conn.execute(
+                    "UPDATE source_item SET retired_at_ms = 2000, rev = ?1 WHERE id = ?2",
+                    (write.rev(), si_guest),
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    library
+        .store
+        .resolve(WriteRequest {
+            method: "test.resolve",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+
+    let after = open(&library, ListKind::Albums, &query);
+    assert!(
+        after.ids.len() < before.ids.len(),
+        "{before:?} -> {after:?}"
+    );
+    let shelf_left: i64 = library
+        .store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM artist_tile_shelf s
+                 JOIN release r ON r.tile_key = s.tile_key
+                 WHERE s.artist_id = ?1 AND r.id = ?2",
+                (guest_id, surviving_rel),
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(shelf_left, 0);
 }

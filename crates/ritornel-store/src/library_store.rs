@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -724,19 +724,18 @@ impl LibraryStore {
                 let migrated = migrate::run(connection, migrate::LIBRARY, &*clock)?;
                 let now_ms = clock.now_ms();
                 let library_id = new_id(now_ms, &*entropy)?;
-                let transaction =
-                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let tx = ImmediateTx::begin(connection)?;
                 // The registry row and the pointer are what make this
                 // server the one that may write, so they go in ahead of
                 // the write that every other row of revision 1 is part of.
                 // The pointer's counter starts at 0 and that write takes 1.
-                transaction.execute(
+                tx.conn.execute(
                     "INSERT INTO server (public_uuid, name, created_at_ms, rev)
                      VALUES (?1, ?2, ?3, 1)",
                     (hub.as_bytes(), &name, now_ms),
                 )?;
-                let hub_row = transaction.last_insert_rowid();
-                transaction.execute(
+                let hub_row = tx.conn.last_insert_rowid();
+                tx.conn.execute(
                     "INSERT INTO library_meta
                        (id, library_uuid, hub_server_id, hub_epoch, rev,
                         derived_schema_version, normalizer_version, created_at_ms)
@@ -749,14 +748,8 @@ impl LibraryStore {
                         now_ms,
                     ),
                 )?;
-                let (written, _, _) = write_in(
-                    &transaction,
-                    hub,
-                    &request,
-                    now_ms,
-                    &*entropy,
-                    None,
-                    |write| {
+                let (written, _, _) =
+                    write_in(tx.conn, hub, &request, now_ms, &*entropy, None, |write| {
                         first_rows(write, hub_row)?;
                         Ok(receipt(&LibraryMeta {
                             library_id,
@@ -766,9 +759,8 @@ impl LibraryStore {
                             derived_schema_version: DERIVED_SCHEMA_VERSION,
                             normalizer_version: NORMALIZER_VERSION,
                         }))
-                    },
-                )?;
-                transaction.commit()?;
+                    })?;
+                tx.commit()?;
                 Ok((migrated, library_id, written))
             })?
         };
@@ -943,13 +935,12 @@ impl LibraryStore {
             .get("history input hook lock poisoned")?;
         let write_revs = Arc::clone(&self.write_revs);
         self.writer.call(move |connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = ImmediateTx::begin(connection)?;
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
             let (written, shown, scope) = write_in(
-                &transaction,
+                tx.conn,
                 hub,
                 &request,
                 clock.now_ms(),
@@ -963,7 +954,7 @@ impl LibraryStore {
             if !written.replayed {
                 write_revs.record(scope, written.revision);
             }
-            transaction.commit()?;
+            tx.commit()?;
             // The one place a write is known to have committed. A replayed
             // command wrote nothing, so there is nothing to tell. Catch any
             // hook panic here so a durable commit is never reported as failed.
@@ -1086,23 +1077,20 @@ impl LibraryStore {
                 "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
                 [current_catalog_rev],
             )?;
-            let write = Write {
-                connection: tx.conn,
-                rev,
-                now_ms,
-                entropy: &*entropy,
-                nothing_shown: Cell::new(false),
-                touched: Cell::new(Some(delta.touched)),
-                catalog_changed: Cell::new(false),
-                history_input_changed: Cell::new(!delta.history.is_empty()),
-                scope: Cell::new(WriteScope::NonCatalog),
-            };
-            flush_history_input(
-                &write,
+            let touched = flush_history_input(
+                tx.conn,
+                HistoryHookWrite {
+                    rev,
+                    now_ms,
+                    entropy: &*entropy,
+                    nothing_shown: false,
+                    touched: Some(delta.touched),
+                    scope: WriteScope::NonCatalog,
+                    changed: !delta.history.is_empty(),
+                },
                 on_history_input_change.as_ref(),
                 Some(&delta.history),
             )?;
-            let touched = write.touched();
             let shown = !touched.is_empty();
             let result_json = std::mem::take(&mut delta.result_json);
             record_revision(
@@ -1771,26 +1759,58 @@ fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64), Error> 
     }
 }
 
+struct HistoryHookWrite<'a> {
+    rev: i64,
+    now_ms: i64,
+    entropy: &'a dyn Entropy,
+    nothing_shown: bool,
+    touched: Option<InvalidationSet>,
+    scope: WriteScope,
+    changed: bool,
+}
+
 fn flush_history_input(
-    write: &Write<'_>,
+    connection: &mut Connection,
+    mut meta: HistoryHookWrite<'_>,
     on_history_input_change: Option<&HistoryInputHook>,
     inputs: Option<&HistoryInputs>,
-) -> Result<(), Error> {
-    if !write.history_input_changed.get() {
-        return Ok(());
+) -> Result<InvalidationSet, Error> {
+    if meta.changed {
+        connection.execute(
+            "UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1",
+            [meta.rev],
+        )?;
+        if let Some(hook) = on_history_input_change {
+            // Flush any buffered FTS5 `search_text` updates from catalog projection before
+            // installing the history-only authorizer (statement savepoints inside `UPDATE`
+            // otherwise trigger `fts5SavepointMethod` under `history_projection_authorizer`).
+            connection.execute_batch("SAVEPOINT _fts5_flush; RELEASE _fts5_flush;")?;
+            let guard = AuthorizerGuard::install(connection, history_projection_authorizer)?;
+            let write = Write {
+                connection: guard.connection,
+                rev: meta.rev,
+                now_ms: meta.now_ms,
+                entropy: meta.entropy,
+                nothing_shown: Cell::new(meta.nothing_shown),
+                touched: Cell::new(meta.touched),
+                catalog_changed: Cell::new(false),
+                history_input_changed: Cell::new(true),
+                scope: Cell::new(meta.scope),
+            };
+            hook(&write, inputs)?;
+            meta.touched = write.touched.get();
+            meta.nothing_shown = write.nothing_shown.get();
+        }
     }
-    write.connection().execute(
-        "UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1",
-        [write.rev()],
-    )?;
-    if let Some(hook) = on_history_input_change {
-        hook(write, inputs)?;
-    }
-    Ok(())
+    Ok(if meta.nothing_shown {
+        InvalidationSet::NONE
+    } else {
+        meta.touched.unwrap_or(InvalidationSet::ALL_VISIBLE)
+    })
 }
 
 fn write_in(
-    transaction: &Transaction<'_>,
+    connection: &mut Connection,
     hub: Id,
     request: &WriteRequest,
     now_ms: i64,
@@ -1799,37 +1819,59 @@ fn write_in(
     work: impl FnOnce(&Write<'_>) -> Result<String, Error>,
 ) -> Result<(Written, bool, WriteScope), Error> {
     if let Some(command) = &request.command
-        && let Some(written) = stored_receipt(transaction, command)?
+        && let Some(written) = stored_receipt(connection, command)?
     {
         return Ok((written, false, WriteScope::NonCatalog));
     }
 
-    let (rev, mut catalog_revision) = take_revision(transaction, hub)?;
-    let write = Write {
-        connection: transaction,
-        rev,
-        now_ms,
-        entropy,
-        nothing_shown: Cell::new(false),
-        touched: Cell::new(None),
-        catalog_changed: Cell::new(false),
-        history_input_changed: Cell::new(false),
-        scope: Cell::new(WriteScope::Arbitrary),
+    let (rev, mut catalog_revision) = take_revision(connection, hub)?;
+    let (result_json, nothing_shown, touched, catalog_changed, changed, scope) = {
+        let write = Write {
+            connection,
+            rev,
+            now_ms,
+            entropy,
+            nothing_shown: Cell::new(false),
+            touched: Cell::new(None),
+            catalog_changed: Cell::new(false),
+            history_input_changed: Cell::new(false),
+            scope: Cell::new(WriteScope::Arbitrary),
+        };
+        let result_json = work(&write)?;
+        (
+            result_json,
+            write.nothing_shown.get(),
+            write.touched.get(),
+            write.catalog_changed.get(),
+            write.history_input_changed.get(),
+            write.scope.get(),
+        )
     };
-    let result_json = work(&write)?;
-    if write.catalog_changed.get() {
-        transaction.execute(
+    if catalog_changed {
+        connection.execute(
             "UPDATE library_meta SET catalog_revision = ?1 WHERE id = 1",
             [rev],
         )?;
         catalog_revision = rev;
     }
-    flush_history_input(&write, on_history_input_change, None)?;
-    let touched = write.touched();
+    let touched = flush_history_input(
+        connection,
+        HistoryHookWrite {
+            rev,
+            now_ms,
+            entropy,
+            nothing_shown,
+            touched,
+            scope,
+            changed,
+        },
+        on_history_input_change,
+        None,
+    )?;
     let shown = !touched.is_empty();
 
     record_revision(
-        transaction,
+        connection,
         rev,
         catalog_revision,
         now_ms,
@@ -1845,7 +1887,7 @@ fn write_in(
             touched,
         },
         shown,
-        write.scope.get(),
+        scope,
     ))
 }
 

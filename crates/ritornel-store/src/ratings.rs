@@ -57,37 +57,31 @@ pub fn said_totals(
     if recordings.is_some_and(<[i64]>::is_empty) {
         return Ok(HashMap::new());
     }
-    let mut statement = match recordings {
-        None => connection.prepare_cached(&RatingRow::select_sql(
-            "FROM listener_rating lr
-             LEFT JOIN placement a ON a.source_item_id = lr.source_item_id
-             LEFT JOIN entity_successor sra ON sra.entity_id = a.recording_id
-             LEFT JOIN entity_successor srr ON srr.entity_id = lr.recording_id
-             WHERE lr.listener_id = ?1
-             ORDER BY lr.id",
-        ))?,
-        Some(_) => connection.prepare_cached(&RatingRow::select_sql(
-            "FROM listener_rating lr
-             LEFT JOIN placement a ON a.source_item_id = lr.source_item_id
-             LEFT JOIN entity_successor sra ON sra.entity_id = a.recording_id
-             LEFT JOIN entity_successor srr ON srr.entity_id = lr.recording_id
-             WHERE lr.listener_id = ?1
-               AND (lr.recording_id IN (SELECT value FROM json_each(?2))
-                 OR lr.recording_id IN (
-                   SELECT entity_id FROM entity_successor
-                   WHERE successor_id IN (SELECT value FROM json_each(?2))
-                 )
-                 OR lr.source_item_id IN (
-                   SELECT a2.source_item_id FROM placement a2
-                   WHERE a2.recording_id IN (SELECT value FROM json_each(?2))
-                      OR a2.recording_id IN (
-                        SELECT entity_id FROM entity_successor
-                        WHERE successor_id IN (SELECT value FROM json_each(?2))
-                      )
-                 ))
-             ORDER BY lr.id",
-        ))?,
+    let scope = if recordings.is_some() {
+        "AND (lr.recording_id IN (SELECT value FROM json_each(?2))
+           OR lr.recording_id IN (
+             SELECT entity_id FROM entity_successor
+             WHERE successor_id IN (SELECT value FROM json_each(?2))
+           )
+           OR lr.source_item_id IN (
+             SELECT a2.source_item_id FROM placement a2
+             WHERE a2.recording_id IN (SELECT value FROM json_each(?2))
+                OR a2.recording_id IN (
+                  SELECT entity_id FROM entity_successor
+                  WHERE successor_id IN (SELECT value FROM json_each(?2))
+                )
+           ))"
+    } else {
+        ""
     };
+    let mut statement = connection.prepare_cached(&RatingRow::select_sql(&format!(
+        "FROM listener_rating lr
+         LEFT JOIN placement a ON a.source_item_id = lr.source_item_id
+         LEFT JOIN entity_successor sra ON sra.entity_id = a.recording_id
+         LEFT JOIN entity_successor srr ON srr.entity_id = lr.recording_id
+         WHERE lr.listener_id = ?1 {scope}
+         ORDER BY lr.id"
+    )))?;
     let rows = match recordings {
         None => statement.query([listener])?,
         Some(ids) => {

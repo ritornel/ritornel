@@ -10,7 +10,9 @@
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
-use crate::history_store::{CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, SCROBBLES_AT};
+use crate::history_store::{
+    CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, PLAY_LISTEN_MEMBERS, SCROBBLES_AT,
+};
 use crate::history_streams::{STREAM_CANDIDATES, STREAMS_NEAR};
 use crate::import_store::IMPORTS_IN;
 use crate::testing::FixedClock;
@@ -117,6 +119,22 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
         (PINNED, "adjustment_reverse", &[]),
     ];
     let connection = library();
+    connection
+        .execute_batch(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT n, 'track', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 10000 + n, 'recording', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO recording (id, public_uuid, rev)
+             SELECT 10000 + n, randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO track (id, public_uuid, recording_id, rev)
+             SELECT n, randomblob(16), 10000 + n, 1 FROM seq;",
+        )
+        .unwrap();
     for analyzed in [false, true] {
         if analyzed {
             connection.execute_batch("ANALYZE").unwrap();
@@ -135,18 +153,14 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
                 "{index} unused, analyzed {analyzed}: {steps:?}\n{sql}"
             );
         }
-        // `play_members(play_event_id, role, observation_id)` prevents temp sorts
-        // when reading one play's observations in role order.
-        let members_sql = "SELECT observation_id, role, joined_by FROM play_event_observation
-                           WHERE play_event_id = ?1 ORDER BY role, observation_id";
-        let member_steps = plan(&connection, members_sql);
+        let member_steps = plan(&connection, PLAY_LISTEN_MEMBERS);
         assert!(
             member_steps.iter().all(|s| !s.contains("TEMP B-TREE")),
-            "play_members temp sort: {member_steps:?}"
+            "play_members temp sort (analyzed={analyzed}): {member_steps:?}"
         );
         assert!(
             member_steps.iter().any(|s| s.contains("play_members")),
-            "play_members unused: {member_steps:?}"
+            "play_members unused (analyzed={analyzed}): {member_steps:?}"
         );
     }
 }
