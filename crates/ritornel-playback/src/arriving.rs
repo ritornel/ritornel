@@ -143,6 +143,11 @@ impl Arriving {
         self.lock().is_ok_and(|state| state.here.is_empty())
     }
 
+    /// Whether all its bytes have come, kept or not.
+    pub fn is_whole(&self) -> bool {
+        self.lock().is_ok_and(|s| s.missing_from(0) >= self.len)
+    }
+
     fn update(&self, f: impl FnOnce(&mut State)) {
         if let Ok(mut state) = self.lock() {
             f(&mut state);
