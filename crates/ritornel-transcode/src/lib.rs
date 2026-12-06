@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use cli::{FlacEncoder, LameEncoder, OpusEncoder};
 pub use profile::{Dsp, Mp3, Profile, ReplayGain, Target, Vbr};
-pub use ritornel_audio::decode::PcmSpec;
+pub use ritornel_audio::decode::OutputSpec as PcmSpec;
 pub use ritornel_audio::gain::{GainTag, GainTags};
 pub use selection::{SourceChoice, SourceCopy, choose_source};
 
@@ -318,24 +318,6 @@ pub enum MasterChoice {
     PassThrough(Master, Codec),
     Encode(Master),
     Blocked(TranscodeBlocked),
-}
-
-/// Gives [`TranscodePool`] read/write access to [`ritornel_store::ServerStore`],
-/// allowing wrapper newtypes in downstream crates to share ownership cleanly.
-pub trait StoreAccess: Send + Sync + 'static {
-    fn store(&self) -> &ritornel_store::ServerStore;
-}
-
-impl StoreAccess for ritornel_store::ServerStore {
-    fn store(&self) -> &ritornel_store::ServerStore {
-        self
-    }
-}
-
-impl<T: StoreAccess + ?Sized> StoreAccess for std::sync::Arc<T> {
-    fn store(&self) -> &ritornel_store::ServerStore {
-        (**self).store()
-    }
 }
 
 #[cfg(test)]

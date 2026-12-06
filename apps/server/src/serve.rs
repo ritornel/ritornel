@@ -165,12 +165,15 @@ fn run(
     if media_session {
         server.start_media_session(runtime.handle())?;
     }
+    #[cfg(feature = "transcode")]
     let encoders = server
         .encoders()
         .iter()
         .map(|id| format!("{} {}", id.family, id.version))
         .collect::<Vec<_>>()
         .join(", ");
+    #[cfg(not(feature = "transcode"))]
+    let encoders = String::new();
     info!(
         server_id = %server.server_id(),
         name = %server.name(),

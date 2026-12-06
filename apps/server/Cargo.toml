@@ -7,19 +7,22 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["audio-output", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "upnp"]
+default = ["audio-output", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
 # The system's audio output, through the engine: CoreAudio on macOS and iOS,
 # WASAPI on Windows, and ALSA on Linux, where it needs ALSA's development
 # files to build. The
 # headless hub is built without it, links no audio library, and has no
 # player unless `--output null` asks for one. See docs/internals/platforms.md.
 audio-output = ["ritornel-engine/audio-output"]
+# Local audio encoding, derivative cache, and transfer packaging.
+# Omitted on iOS and minimal builds.
+transcode = ["dep:ritornel-transcode", "ritornel-engine/transcode"]
 # Mounted players and folder targets, including their platform volume watchers.
-portable-sync = ["dep:ritornel-sync", "dep:roxmltree", "ritornel-engine/portable-sync"]
+portable-sync = ["dep:ritornel-sync", "dep:roxmltree", "ritornel-engine/portable-sync", "transcode"]
 # Additional cover formats for collections with BMP, GIF or WebP artwork.
 extra-image-formats = [
     "ritornel-engine/extra-image-formats",
-    "ritornel-transcode/extra-image-formats",
+    "ritornel-transcode?/extra-image-formats",
 ]
 # Last.fm: the import of a history, loved tracks, and scrobbling, through
 # `ritornel-lastfm`. A server built without it links no Last.fm code, and
@@ -55,7 +58,7 @@ ritornel-engine = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }
 ritornel-source.workspace = true
-ritornel-transcode.workspace = true
+ritornel-transcode = { workspace = true, optional = true }
 # The players and folders the library is synced to, and every device family,
 # through sync. A mounted volume needs no system library, so the hub links none
 # for it.

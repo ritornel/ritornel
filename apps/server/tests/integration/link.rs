@@ -2735,6 +2735,7 @@ async fn a_satellites_client_that_unsubscribes_is_unsubscribed_at_the_hub() {
     .await;
 }
 
+#[cfg(feature = "transcode")]
 #[tokio::test(flavor = "multi_thread")]
 async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
     use ritornel_engine::playback::FileFacts;
@@ -2908,6 +2909,7 @@ async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
     .await;
 }
 
+#[cfg(feature = "transcode")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() {
     use ritornel_client::contract::methods::TranscodeRun;

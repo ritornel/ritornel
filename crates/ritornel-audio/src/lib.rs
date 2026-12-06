@@ -568,31 +568,5 @@ pub fn read_packets(
     ))
 }
 
-#[cfg(feature = "test-helpers")]
-pub fn read_test_audio(path: &std::path::Path) -> Result<(String, Audio, Vec<Tag>), ReadError> {
-    let bytes = std::fs::read(path).map_err(|error| io_failed(&error))?;
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
-        hint.with_extension(ext);
-    }
-    let mut format = probe(Box::new(std::io::Cursor::new(bytes.clone())), &hint)?;
-    let container = format.format_info().short_name.to_owned();
-    let (tags, _) = metadata(format.as_mut());
-    if matches!(container.as_str(), "mp1" | "mp2" | "mp3" | "flac") {
-        let mut cursor = std::io::Cursor::new(&bytes);
-        let end = audio_end(&mut cursor).map_err(|error| io_failed(&error))?;
-        let trimmed = usize::try_from(end).unwrap_or(bytes.len());
-        if trimmed < bytes.len() {
-            let sliced = bytes.get(..trimmed).unwrap_or(&bytes).to_vec();
-            format = probe(Box::new(std::io::Cursor::new(sliced)), &hint)?;
-        }
-    }
-    let (audio, error) = read_packets(format.as_mut())?;
-    if let Some(error) = error {
-        return Err(error);
-    }
-    Ok((container, audio, tags))
-}
-
 #[cfg(test)]
 mod tests;

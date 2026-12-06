@@ -143,6 +143,16 @@ impl Source {
             }
             None => ritornel_audio::decode::Source::of(&opened.inner, start_ms)?,
         };
+        #[cfg(test)]
+        let mut inner = inner;
+        #[cfg(test)]
+        if opened
+            .path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("unreadable-"))
+        {
+            inner.fail_next_packet();
+        }
         Ok(Self {
             inner,
             wait: Arc::clone(wait),

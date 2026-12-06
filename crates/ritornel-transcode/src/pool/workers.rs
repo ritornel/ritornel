@@ -3,51 +3,28 @@
 
 use super::{CancelOnDrop, KeyWork};
 use ritornel_store::Error;
-use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use tokio::sync::{Semaphore, oneshot};
 
 type Task = Box<dyn FnOnce() + Send>;
 
-struct WorkerQueue {
-    tasks: VecDeque<Task>,
-    closed: bool,
-}
-
 pub(super) struct Workers {
-    queue: Arc<Mutex<WorkerQueue>>,
-    ready: Arc<Condvar>,
+    send: mpsc::Sender<Task>,
+    receive: Arc<Mutex<mpsc::Receiver<Task>>>,
     threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     permits: Arc<Semaphore>,
     limit: usize,
     name: &'static str,
 }
 
-impl Drop for Workers {
-    fn drop(&mut self) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.closed = true;
-            self.ready.notify_all();
-        }
-    }
-}
-
-/// Closes the queue and joins threads so outstanding work and pin releases
-/// drain before the server closes its store or unlocks its data directory.
-pub(super) struct JoinWorkers {
-    queue: Arc<Mutex<WorkerQueue>>,
-    ready: Arc<Condvar>,
-    threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
-}
+/// The pool drops its sender first. Threads drain outstanding work and pin
+/// releases before the server closes its store or unlocks its data directory.
+pub(super) struct JoinWorkers(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
 impl Drop for JoinWorkers {
     fn drop(&mut self) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.closed = true;
-            self.ready.notify_all();
-        }
-        let Ok(mut threads) = self.threads.lock() else {
+        let Ok(mut threads) = self.0.lock() else {
             return;
         };
         for thread in threads.drain(..) {
@@ -57,37 +34,28 @@ impl Drop for JoinWorkers {
 }
 
 impl Workers {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "admission is bounded by semaphore permits; pin releases must never block"
+    )]
     pub(super) fn new(limit: usize, name: &'static str) -> (Self, JoinWorkers) {
-        let queue = Arc::new(Mutex::new(WorkerQueue {
-            tasks: VecDeque::new(),
-            closed: false,
-        }));
-        let ready = Arc::new(Condvar::new());
+        let (send, receive) = mpsc::channel();
         let threads = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
-                queue: queue.clone(),
-                ready: ready.clone(),
+                send,
+                receive: Arc::new(Mutex::new(receive)),
                 threads: threads.clone(),
                 permits: Arc::new(Semaphore::new(limit)),
                 limit,
                 name,
             },
-            JoinWorkers {
-                queue,
-                ready,
-                threads,
-            },
+            JoinWorkers(threads),
         )
     }
 
     pub(super) fn release(&self, work: impl FnOnce() + Send + 'static) {
-        if let Ok(mut queue) = self.queue.lock()
-            && !queue.closed
-        {
-            queue.tasks.push_back(Box::new(work));
-            self.ready.notify_one();
-        }
+        let _ = self.send.send(Box::new(work));
     }
 
     pub(super) async fn run<T: Send + 'static>(
@@ -113,12 +81,24 @@ impl Workers {
                 .lock()
                 .map_err(|_| Error::Io(std::io::Error::other("transcode threads lock poisoned")))?;
             if threads.len() < self.limit - self.permits.available_permits() {
-                let queue = self.queue.clone();
-                let ready = self.ready.clone();
+                let receive = self.receive.clone();
                 threads.push(
                     thread::Builder::new()
                         .name(self.name.into())
-                        .spawn(move || worker_loop(&queue, &ready))
+                        .spawn(move || {
+                            loop {
+                                let task = {
+                                    let Ok(guard) = receive.lock() else {
+                                        break;
+                                    };
+                                    guard.recv()
+                                };
+                                let Ok(task) = task else { break };
+                                // Dropping the reply reports a failed worker to every waiter.
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                            }
+                        })
                         .map_err(Error::Io)?,
                 );
             }
@@ -126,50 +106,17 @@ impl Workers {
         let cancel = CancelOnDrop::default();
         let stopped = cancel.0.clone();
         let (reply, result) = oneshot::channel();
-        {
-            let mut queue = self
-                .queue
-                .lock()
-                .map_err(|_| Error::Io(std::io::Error::other("transcode queue lock poisoned")))?;
-            if queue.closed {
-                return Err(Error::Io(std::io::Error::other("transcode pool is closed")));
-            }
-            queue.tasks.push_back(Box::new(move || {
+        self.send
+            .send(Box::new(move || {
                 let _held = (key, gate, permit);
                 let outcome = super::super::check_cancel(&stopped)
                     .map_err(Error::Io)
                     .and_then(|()| work(&stopped));
                 let _ = reply.send(outcome);
-            }));
-            self.ready.notify_one();
-        }
+            }))
+            .map_err(|_| Error::Io(std::io::Error::other("transcode pool is closed")))?;
         result
             .await
             .map_err(|_| Error::Io(std::io::Error::other("transcode task panicked")))?
-    }
-}
-
-fn worker_loop(queue: &Mutex<WorkerQueue>, ready: &Condvar) {
-    loop {
-        let task = {
-            let Ok(mut guard) = queue.lock() else {
-                return;
-            };
-            loop {
-                if let Some(task) = guard.tasks.pop_front() {
-                    break Some(task);
-                }
-                if guard.closed {
-                    break None;
-                }
-                let Ok(next) = ready.wait(guard) else {
-                    return;
-                };
-                guard = next;
-            }
-        };
-        let Some(task) = task else { break };
-        // Dropping the reply reports a failed worker to every waiter.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
     }
 }

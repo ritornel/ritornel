@@ -1,9 +1,11 @@
 //! Link-session downloads. Only decoded digests enter the cache lookup.
 
 use super::*;
+#[cfg(feature = "transcode")]
 use ritornel_transcode::Codec;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+#[cfg(feature = "transcode")]
 pub(super) async fn cached(
     State(core): State<Arc<Core>>,
     auth: Authenticated,
@@ -44,6 +46,11 @@ pub(super) async fn cached(
         Ok((tokio::fs::File::open(path).await?, transfer))
     })
     .await
+}
+
+#[cfg(not(feature = "transcode"))]
+pub(super) async fn cached() -> Response {
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
 /// Open the file only for GET. Keep its cache pin, if any, until the last chunk.

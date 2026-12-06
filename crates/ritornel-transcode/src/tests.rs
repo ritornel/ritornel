@@ -2,8 +2,14 @@ use super::*;
 use ritornel_domain::payload::{Audio, Tag};
 
 pub(crate) fn read_audio(path: &Path) -> (Option<String>, Audio, Vec<Tag>) {
-    let (container, audio, tags) = ritornel_audio::read_test_audio(path).unwrap();
-    (Some(container), audio, tags)
+    let payload = ritornel_catalog::media::read_file(
+        path.parent().unwrap(),
+        path.file_name().unwrap().to_str().unwrap(),
+        0,
+        0,
+        Vec::new(),
+    );
+    (payload.container, payload.audio.unwrap(), payload.tags)
 }
 
 /// A WAV file of CD audio exactly `sectors` long, its samples made from

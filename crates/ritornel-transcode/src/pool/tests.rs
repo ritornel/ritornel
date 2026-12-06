@@ -1,6 +1,3 @@
-// `#[tokio::test]` expands to `Builder::new_current_thread().block_on(...)`.
-#![allow(clippy::disallowed_methods)]
-
 use super::*;
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{FakeEncoder, GainTag, tests::mp3};
@@ -91,13 +88,13 @@ async fn batch<'pool>(
 }
 
 struct Started {
-    finish: mpsc::SyncSender<io::Result<()>>,
+    finish: mpsc::Sender<io::Result<()>>,
     thread: std::thread::ThreadId,
 }
 
 async fn wait_for_encoder(
     batch: &mut (impl Future + Unpin),
-    started: &mut tokio::sync::mpsc::Receiver<Started>,
+    started: &mut tokio::sync::mpsc::UnboundedReceiver<Started>,
 ) -> Started {
     tokio::time::timeout(WAIT, async {
         tokio::select! {
@@ -109,10 +106,14 @@ async fn wait_for_encoder(
     .unwrap()
 }
 
-struct Held(tokio::sync::mpsc::Sender<Started>);
+struct Held(tokio::sync::mpsc::UnboundedSender<Started>);
 
-fn held() -> (Arc<dyn Encoder>, tokio::sync::mpsc::Receiver<Started>) {
-    let (send, receive) = tokio::sync::mpsc::channel(32);
+#[allow(clippy::disallowed_methods)]
+fn held() -> (
+    Arc<dyn Encoder>,
+    tokio::sync::mpsc::UnboundedReceiver<Started>,
+) {
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
     (Arc::new(Held(send)), receive)
 }
 
@@ -123,6 +124,7 @@ impl Encoder for Held {
     fn supports(&self, profile: Profile) -> bool {
         FakeEncoder.supports(profile)
     }
+    #[allow(clippy::disallowed_methods)]
     fn encode(
         &self,
         _pcm: Pcm,
@@ -131,9 +133,9 @@ impl Encoder for Held {
         output: &Path,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
-        let (finish, result) = mpsc::sync_channel(1);
+        let (finish, result) = mpsc::channel();
         self.0
-            .try_send(Started {
+            .send(Started {
                 finish,
                 thread: std::thread::current().id(),
             })
@@ -154,6 +156,7 @@ impl Encoder for Held {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn two_workers_encode_together_and_a_third_item_waits() {
     let setup = Setup::new(2, u64::MAX);
@@ -192,6 +195,7 @@ async fn two_workers_encode_together_and_a_third_item_waits() {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_limited_batch_leaves_the_other_workers_to_others() {
     let setup = Setup::new(2, u64::MAX);
@@ -224,6 +228,7 @@ async fn a_limited_batch_leaves_the_other_workers_to_others() {
     assert_eq!(done.len(), 2);
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn cancelling_one_job_leaves_its_shared_encode_and_surviving_pin_intact() {
     let setup = Setup::new(1, 0);
@@ -274,6 +279,7 @@ async fn cancelling_one_job_leaves_its_shared_encode_and_surviving_pin_intact() 
     assert_eq!(setup.dir.path().join("tmp").read_dir().unwrap().count(), 0);
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_shared_error_reaches_both_callers_and_the_next_attempt_can_retry() {
     let setup = Setup::new(1, 0);
@@ -355,6 +361,7 @@ fn encodes(setup: &Setup) -> i64 {
         .unwrap()
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn retags_share_one_encode_and_each_copy_is_what_it_says() {
     let setup = Setup::new(2, u64::MAX);
@@ -390,6 +397,7 @@ async fn retags_share_one_encode_and_each_copy_is_what_it_says() {
     tokio::time::timeout(WAIT, work).await.unwrap();
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn gain_in_the_audio_is_not_tagged_as_well() {
     let setup = Setup::new(1, u64::MAX);
@@ -421,6 +429,7 @@ async fn gain_in_the_audio_is_not_tagged_as_well() {
     assert!(setup.pool.prepare(unread).await.is_err());
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_transfer_owns_its_file_and_a_reader_holds_it() {
     let setup = Setup::new(1, 0);
@@ -442,6 +451,7 @@ async fn a_transfer_owns_its_file_and_a_reader_holds_it() {
     assert_eq!(scratch_files(&setup), 0);
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_copy_whose_file_has_gone_is_made_again_only_if_it_is_the_same() {
     let setup = Setup::new(1, 0);
@@ -467,6 +477,7 @@ async fn a_copy_whose_file_has_gone_is_made_again_only_if_it_is_the_same() {
     ));
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_copy_a_reader_holds_still_counts_among_those_that_stand() {
     let setup = Setup::new(1, 0);
@@ -488,6 +499,7 @@ async fn a_copy_a_reader_holds_still_counts_among_those_that_stand() {
     assert_eq!(scratch_files(&setup), PREPARED);
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn readers_of_a_lost_copy_share_the_one_that_is_made_again() {
     let setup = Setup::new(2, 0);
@@ -522,6 +534,7 @@ async fn readers_of_a_lost_copy_share_the_one_that_is_made_again() {
     assert_eq!(setup.pool.context.prepared.available_permits(), PREPARED);
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done() {
     let setup = Setup::new(2, 0);
@@ -537,10 +550,10 @@ async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done()
     }
     fs::remove_file(lost).unwrap();
 
-    let (begin, mut begun) = tokio::sync::mpsc::channel(4);
-    let (finish, finished) = mpsc::sync_channel::<()>(1);
+    let (begin, mut begun) = tokio::sync::mpsc::unbounded_channel();
+    let (finish, finished) = mpsc::channel::<()>();
     *context.before_copy.lock().unwrap() = Some(Box::new(move || {
-        begin.try_send(()).unwrap();
+        begin.send(()).unwrap();
         let _ = finished.recv_timeout(WAIT);
     }));
     let mut abandoned = Box::pin(copy.reader());
@@ -581,6 +594,7 @@ async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done()
 
 // What is open can be unlinked, and stays on the disk.
 #[cfg(unix)]
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_lost_copy_a_reader_has_open_counts_beside_the_one_made_again() {
     let setup = Setup::new(1, 0);
@@ -632,6 +646,7 @@ async fn a_lost_copy_a_reader_has_open_counts_beside_the_one_made_again() {
     drop(others);
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_once() {
     let setup = Setup::new(1, 0);
@@ -678,6 +693,7 @@ async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_o
     assert_eq!(left, 0);
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_window_is_as_much_as_may_stand_now_and_never_waits_while_it_holds_any() {
     let setup = Setup::new(1, 0);
@@ -727,6 +743,7 @@ impl Encoder for Copies {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn one_failed_track_says_nothing_of_the_others() {
     let setup = Setup::new(1, u64::MAX);
@@ -752,6 +769,7 @@ async fn one_failed_track_says_nothing_of_the_others() {
 }
 
 #[cfg(unix)]
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
     use rustix::process::{Pid, WaitOptions, waitpid};
@@ -839,6 +857,7 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
     assert_eq!(entries, 0);
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn dropping_an_incomplete_batch_releases_earlier_results_and_stops_the_last_encode() {
     let setup = Setup::new(1, 0);
@@ -889,6 +908,7 @@ async fn dropping_an_incomplete_batch_releases_earlier_results_and_stops_the_las
     .unwrap();
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn closing_the_pool_reports_a_failed_deferred_eviction() {
     let setup = Setup::new(1, 0);
@@ -918,6 +938,7 @@ async fn closing_the_pool_reports_a_failed_deferred_eviction() {
     assert_eq!(indexed, 1, "an unsuccessful unlink must be retryable");
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn cached_audio_is_available_with_every_encoder_busy() {
     let setup = Setup::new(1, u64::MAX);
@@ -937,11 +958,12 @@ async fn cached_audio_is_available_with_every_encoder_busy() {
     busy.await.unwrap();
 }
 
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
     struct Unwind {
         encoder: Held,
-        unwinding: tokio::sync::mpsc::Sender<mpsc::SyncSender<()>>,
+        unwinding: tokio::sync::mpsc::UnboundedSender<mpsc::Sender<()>>,
     }
     impl Encoder for Unwind {
         fn probe(&self) -> io::Result<Option<EncoderId>> {
@@ -960,8 +982,8 @@ async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
         ) -> io::Result<()> {
             let result = self.encoder.encode(pcm, p, k, out, cancel);
             if cancel.load(Ordering::Acquire) {
-                let (release, wait) = mpsc::sync_channel(1);
-                self.unwinding.try_send(release).unwrap();
+                let (release, wait) = mpsc::channel();
+                self.unwinding.send(release).unwrap();
                 let _ = wait.recv_timeout(WAIT);
             }
             result
@@ -969,8 +991,8 @@ async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
     }
     let setup = Setup::new(2, 0);
     let job = setup.job(1);
-    let (start, mut started) = tokio::sync::mpsc::channel(32);
-    let (unwinding, mut stopped) = tokio::sync::mpsc::channel(32);
+    let (start, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (unwinding, mut stopped) = tokio::sync::mpsc::unbounded_channel();
     let encoder: Arc<dyn Encoder> = Arc::new(Unwind {
         encoder: Held(start),
         unwinding,

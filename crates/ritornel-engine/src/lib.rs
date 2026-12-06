@@ -57,7 +57,7 @@ mod platform;
 pub mod playback;
 #[cfg(test)]
 mod proposal_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "transcode"))]
 mod replay_gain_tests;
 #[cfg(test)]
 mod resolver_task_tests;
@@ -75,21 +75,17 @@ mod sync_schema_tests;
 #[cfg(test)]
 mod testing;
 mod timekeeping;
-pub use ritornel_transcode as transcode;
-
-impl ritornel_transcode::StoreAccess for ServerStore {
-    fn store(&self) -> &ritornel_store::ServerStore {
-        self
-    }
-}
+#[cfg(feature = "transcode")]
+pub(crate) use ritornel_transcode as transcode;
 
 pub use ritornel_catalog::covers;
 #[cfg(test)]
 pub(crate) use ritornel_catalog::media;
+#[cfg(feature = "transcode")]
+pub(crate) use ritornel_catalog::replay_gain;
 use ritornel_catalog::scan;
 pub(crate) use ritornel_catalog::{
-    artist_pictures, curation_store, list, lookup_store, replay_gain, resolver_task, scan_store,
-    walk,
+    artist_pictures, curation_store, list, lookup_store, resolver_task, scan_store, walk,
 };
 
 pub(crate) use ritornel_store::{

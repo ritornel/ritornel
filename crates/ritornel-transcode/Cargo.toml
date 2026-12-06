@@ -30,7 +30,7 @@ default = []
 extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
 
 [dev-dependencies]
-ritornel-audio = { workspace = true, features = ["test-helpers"] }
+ritornel-catalog = { workspace = true, features = ["test-helpers"] }
 ritornel-store = { workspace = true, features = ["test-helpers"] }
 tokio = { version = "1.54.1", features = ["rt"] }
 

@@ -32,9 +32,6 @@ pub struct OutputSpec {
     pub channels: usize,
 }
 
-/// Alias used by transcoding callers for decoded PCM stream parameters.
-pub type PcmSpec = OutputSpec;
-
 /// What a loaded track is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Format {
@@ -173,7 +170,7 @@ pub struct Source {
     pub tags: GainTags,
     /// What every sample is multiplied by; 1 leaves the step out.
     pub gain: f32,
-    /// For a test: a file named `unreadable-...` fails at its first packet.
+    /// For a test: fails at the next packet when armed explicitly.
     #[cfg(any(test, feature = "test-helpers"))]
     fails: bool,
     /// For a test: the packets read.
@@ -480,10 +477,7 @@ impl Source {
             decoded: false,
             buffered: false,
             #[cfg(any(test, feature = "test-helpers"))]
-            fails: opened
-                .path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("unreadable-")),
+            fails: false,
             #[cfg(any(test, feature = "test-helpers"))]
             packets: 0,
             samples: Vec::new(),
@@ -504,6 +498,12 @@ impl Source {
     /// Plays or decodes the track at the ReplayGain `mode` asks for.
     pub fn set_replay_gain(&mut self, mode: ReplayGain) {
         self.gain = mode.select(self.tags).factor();
+    }
+
+    /// Arms a test-only failure on the next decoded packet.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn fail_next_packet(&mut self) {
+        self.fails = true;
     }
 
     fn seek_opus(&mut self, start_ms: u64, end: Option<u64>) -> Result<(), DecodeError> {

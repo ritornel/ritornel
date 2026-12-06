@@ -8,7 +8,7 @@
 //! The rest of `mod.rs` is pure: how each kernel writes the boot it is on,
 //! read by every system's tests.
 
-pub(crate) use ritornel_catalog::platform::read_at;
+pub(crate) use ritornel_audio::platform::read_at;
 #[cfg(test)]
 #[path = "../../../../fixtures/support/folders.rs"]
 mod folders;

@@ -2695,6 +2695,7 @@ dependencies = [
  "image",
  "lofty",
  "ritornel-audio",
+ "ritornel-catalog",
  "ritornel-contract",
  "ritornel-domain",
  "ritornel-store",

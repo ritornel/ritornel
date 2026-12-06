@@ -90,10 +90,56 @@ mod ratings;
 mod record;
 pub(crate) mod routed_source;
 mod settings;
+#[cfg(feature = "transcode")]
 mod transcode;
-pub(crate) use transcode::{ENCODE_JOB, PRUNE_JOB};
+#[cfg(not(feature = "transcode"))]
+mod transcode {
+    use super::{Core, ErrorCode, RpcError, Session, Stores};
+    use ritornel_contract::transcode::{JobStarted, TranscodeRunParams, TranscodeStatus};
+    use std::sync::atomic::AtomicBool;
+
+    pub(crate) const ENCODE_JOB: &str = "transcode.start";
+    pub(crate) const PRUNE_JOB: &str = "transcode.prune";
+
+    impl Core {
+        pub(super) fn transcode_status(
+            &self,
+            _stores: &Stores,
+        ) -> Result<Option<TranscodeStatus>, RpcError> {
+            Ok(None)
+        }
+
+        pub(super) fn transcode_run(
+            &self,
+            _stores: &Stores,
+            _session: &Session,
+            _p: &TranscodeRunParams,
+            _show_paths: bool,
+        ) -> Result<JobStarted, RpcError> {
+            Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "transcode pool is unavailable",
+            ))
+        }
+
+        pub(crate) fn run_transcode(&self, job: ritornel_engine::Job, _shutdown: &AtomicBool) {
+            let ended = self.with_stores(|stores| {
+                stores.server().finish_job(
+                    job.id,
+                    ritornel_engine::JobState::Failed,
+                    Some("transcoding is not enabled in this build".to_owned()),
+                )
+            });
+            if let Some(Ok(job)) = ended {
+                self.publish_job(&job);
+            }
+        }
+    }
+}
 mod watch;
+#[cfg(feature = "transcode")]
 pub(crate) use transcode::Transcodes;
+pub(crate) use transcode::{ENCODE_JOB, PRUNE_JOB};
 
 pub(crate) use backup::record_backup;
 pub(crate) use calls::job_state;
@@ -227,6 +273,7 @@ pub(crate) struct CoreServices {
     pub(crate) catalogue: Option<Arc<dyn ritornel_source::Catalogue>>,
     pub(crate) watch: Option<crate::watch::Watching>,
     pub(crate) backups: Option<crate::backup::Backups>,
+    #[cfg(feature = "transcode")]
     pub(crate) transcodes: Option<std::sync::Weak<Transcodes>>,
     pub(crate) cache_bytes: Option<u64>,
     pub(crate) start_up: settings::StartUp,
@@ -623,7 +670,7 @@ impl Core {
         let _ = rx.wait_for(|&count| count == 0).await;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "transcode"))]
     pub(crate) fn waiting_in_flight(&self) -> bool {
         self.in_flight.receiver_count() > 0
     }
@@ -2929,6 +2976,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "transcode")]
     #[test]
     fn a_transcode_receipt_replays_after_cancellation_and_rejects_changed_params() {
         use ritornel_transcode::{TranscodeCache, TranscodePool};
@@ -2943,7 +2991,7 @@ mod tests {
         let cache =
             TranscodeCache::open(&store, &scratch.path().join("cache"), config.budget).unwrap();
         let service = Arc::new(Transcodes {
-            pool: Arc::new(TranscodePool::new(Arc::clone(&store), cache, config.workers).unwrap()),
+            pool: Arc::new(TranscodePool::new(store.inner_arc(), cache, config.workers).unwrap()),
             config,
             origins: Default::default(),
             encoders: vec![],

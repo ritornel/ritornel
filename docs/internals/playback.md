@@ -8,7 +8,7 @@ See [`docs/internals/contract.md`](contract.md) for playback/queue RPCs and even
 
 ## Audio pipeline
 
-Playback is split into three stages separated by lock-free queues (`crates/ritornel-engine/src/playback/audio/`):
+Playback is split into three stages separated by lock-free queues (decoder and resampler in `crates/ritornel-audio/src/decode.rs`, engine `Arriving` adapter, ring, and output in `crates/ritornel-engine/src/playback/audio/`):
 
 ```text
 control (Player)     load / seek / unload, queue next, play / pause ↓   events, progress ↑
@@ -19,7 +19,7 @@ output callback      rtrb ring → 20 ms fade, volume → cpal device (or null o
 ```
 
 - **Renderer boundary (`playback/renderer.rs`):** `Player` drives any implementation of `Renderer` (`LocalAudioBackend` / `AudioRenderer` in production, a deterministic fake in tests) and never touches the decoder, ring buffer, or audio device directly. Playback is modeled as numbered **spans** (one unbroken run of a track from a position): loading starts a span, seeking replaces it with a new span, and a preloaded next track joins seamlessly. The output reports `Event::Began` on the first frame rendered and exactly one `Event::Ended` (`End::{Joined, Drained, Failed, Replaced}`) with its rendered audio (`Played::Frames` at the output sample rate or `Played::Millis`), plus live `Progress { span, played, waiting, lost }`.
-- **Decode and DSP (`audio/decode.rs`):** Files are decoded by `symphonia` (`=0.6.1`, `features = ["all"]`) into 32-bit float samples (exact for 16-bit and 24-bit audio). For Ogg Opus, Symphonia reads the packets and `opus1` decodes them at 48 kHz. Playback applies the OpusHead output gain before ReplayGain (including Opus R128 tags converted to the ReplayGain reference level), skips the encoder delay, and trims the final packet to the end granule. Seeks warm the decoder with up to one second of preceding audio, and positions and gapless joins count audible frames. Tracks outside `1_000..=768_000` Hz are rejected. Symphonia does not trim AAC encoder priming and padding samples. Each processing step is skipped when unneeded:
+- **Decode and DSP (`ritornel-audio/src/decode.rs` and engine `audio/decode.rs` adapter):** Files are decoded by `symphonia` (`=0.6.1`, `features = ["all"]`) into 32-bit float samples (exact for 16-bit and 24-bit audio). For Ogg Opus, Symphonia reads the packets and `opus1` decodes them at 48 kHz. Playback applies the OpusHead output gain before ReplayGain (including Opus R128 tags converted to the ReplayGain reference level), skips the encoder delay, and trims the final packet to the end granule. Seeks warm the decoder with up to one second of preceding audio, and positions and gapless joins count audible frames. Tracks outside `1_000..=768_000` Hz are rejected. Symphonia does not trim AAC encoder priming and padding samples. Each processing step is skipped when unneeded:
   - **ReplayGain:** `ReplayGain::Album` (used when `ContextKind::Album`, falling back to track gain) or `ReplayGain::Track` (all other contexts), limiting peak amplitude to `PEAK_HEADROOM = 0.891` (-1 dB) to leave headroom for inter-sample peaks during resampling; untagged tracks play at unity (`1.0`).
   - **Channels:** Adapted only when the track's channel count differs from the output's.
   - **Resampling:** `rubato` (`=5.1.0`) fixed-ratio FFT resampler (`RESAMPLER_CHUNK = 1024`), skipped when the track's sample rate matches the output's.

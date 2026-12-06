@@ -166,9 +166,22 @@ for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "gi
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # MusicBrainz plugin brings.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
+        failed = True
+
+# iOS builds (aarch64-apple-ios with audio-output only) never link transcode or portable sync.
+ios = names(
+    cargo(
+        "tree", "--manifest-path", "Cargo.toml", "--package", "ritornel-server",
+        "--target", "aarch64-apple-ios", "--no-default-features", "--features", "audio-output",
+        "--edges", "normal", "--prefix", "none", "--format", "{p}",
+    )
+)
+for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune"):
+    if crate in ios:
+        print(f"error: aarch64-apple-ios ritornel-server must not depend on {crate}", file=sys.stderr)
         failed = True
 
 if failed:

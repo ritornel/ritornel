@@ -11,7 +11,6 @@ use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
 
 use ritornel_domain::layout;
 
@@ -93,15 +92,7 @@ test_helper! {
     }
 }
 
-pub fn mtime_ms(metadata: &std::fs::Metadata) -> i64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
-}
+pub use ritornel_audio::facts::mtime_ms;
 
 /// Whether a scan skips this path component. Three leading dots can be
 /// part of an album or track name.

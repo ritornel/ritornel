@@ -9,7 +9,6 @@ use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -299,11 +298,16 @@ fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
     };
     let until = Instant::now() + Duration::from_secs(2);
     let (send, read) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("transcode-probe".into())
         .spawn(move || {
             let _ = send.send(probe_banner(banner));
-        })?;
+        })
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     let status = wait(&mut child, || {
         if Instant::now() >= until {
             Err(io::Error::new(
@@ -342,17 +346,15 @@ fn diagnostic(file: impl Read) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "polls child process exit under a deadline without blocking async workers"
+)]
 fn wait(child: &mut Child, check: impl Fn() -> io::Result<()>) -> io::Result<ExitStatus> {
-    let pause = Condvar::new();
-    let gate = Mutex::new(());
     loop {
         match check().and_then(|()| child.try_wait()) {
             Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                if let Ok(guard) = gate.lock() {
-                    let _ = pause.wait_timeout(guard, Duration::from_millis(10));
-                }
-            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -658,6 +660,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn child_failures_do_not_publish_partial_output() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("audio");
@@ -686,7 +689,8 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(60);
             while let Some(left) = dir.path().read_dir().unwrap().next() {
                 assert!(Instant::now() < deadline, "never removed {left:?}");
-                std::thread::park_timeout(Duration::from_millis(5));
+                // sleep: between looks; the deadline bounds them.
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
     }

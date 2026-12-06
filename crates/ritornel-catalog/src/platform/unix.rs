@@ -132,8 +132,3 @@ pub(crate) fn met_a_link(error: &std::io::Error) -> bool {
 pub(crate) fn entry_missing(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
-
-/// Reads into `buffer` from `at` in `file`, leaving no place of its own.
-pub fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buffer, at)
-}

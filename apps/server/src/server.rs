@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ritornel_contract::local::Preparing;
 use ritornel_contract::{Id, PermissionSet, TokenRole};
 use ritornel_engine::{Clock, Entropy, PlaceCheck, SQLITE_VERSION, ServerStore};
+#[cfg(feature = "transcode")]
 use ritornel_transcode::{
     Encoder, EncoderId, FlacEncoder, LameEncoder, OpusEncoder, TranscodeCache, TranscodePool,
 };
@@ -17,7 +18,9 @@ use tracing::{error, info, warn};
 
 use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
-use crate::dispatch::{Core, CoreServices, Stores, Transcodes};
+#[cfg(feature = "transcode")]
+use crate::dispatch::Transcodes;
+use crate::dispatch::{Core, CoreServices, Stores};
 use crate::jobs::Worker;
 use crate::listener::{self, Listening};
 use crate::playback;
@@ -26,6 +29,7 @@ use crate::server_json::ServerJson;
 use crate::ticket::Tickets;
 use crate::{Bounds, Error, Listen, Run, library, memory};
 
+#[cfg(feature = "transcode")]
 async fn probe_encoders() -> Vec<EncoderId> {
     let (lame, opus, flac) = tokio::join!(
         tokio::task::spawn_blocking(|| LameEncoder.probe()),
@@ -77,6 +81,7 @@ impl Drop for Transports {
 #[derive(Debug)]
 pub struct Server {
     core: Arc<Core>,
+    #[cfg(feature = "transcode")]
     transcodes: Arc<Transcodes>,
     /// The worker that runs jobs.
     worker: Worker,
@@ -338,15 +343,19 @@ impl Server {
         let listener = listener::bind(listen).await?;
         let endpoint = listener.local_addr().map_err(Error::Runtime)?;
         let store = Arc::new(store);
-        let transcode_cache = TranscodeCache::open(&store, &dir.cache()?, run.transcode.budget)?;
-        let transcode_pool =
-            TranscodePool::new(store.clone(), transcode_cache, run.transcode.workers)?;
-        let transcodes = Arc::new(Transcodes {
-            pool: Arc::new(transcode_pool),
-            config: run.transcode,
-            encoders: probe_encoders().await,
-            origins: run.origins,
-        });
+        #[cfg(feature = "transcode")]
+        let transcodes = {
+            let transcode_cache =
+                TranscodeCache::open(&store, &dir.cache()?, run.transcode.budget)?;
+            let transcode_pool =
+                TranscodePool::new(store.inner_arc(), transcode_cache, run.transcode.workers)?;
+            Arc::new(Transcodes {
+                pool: Arc::new(transcode_pool),
+                config: run.transcode,
+                encoders: probe_encoders().await,
+                origins: run.origins,
+            })
+        };
         let stores = Stores::new(store, library);
         let core = Core::new(
             stores,
@@ -364,6 +373,7 @@ impl Server {
                 catalogue: crate::dispatch::catalogue(run.musicbrainz_url.as_deref()),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
+                #[cfg(feature = "transcode")]
                 transcodes: Some(Arc::downgrade(&transcodes)),
                 cache_bytes: run.cache_bytes,
                 start_up: crate::dispatch::StartUp {
@@ -421,6 +431,7 @@ impl Server {
         )?;
         drop(steps);
         Ok(Self {
+            #[cfg(feature = "transcode")]
             transcodes,
             transports: Transports(Arc::clone(&core)),
             worker,
@@ -439,16 +450,19 @@ impl Server {
     }
 
     /// Machine-local audio and package cache for this run.
+    #[cfg(feature = "transcode")]
     pub fn transcode_cache(&self) -> &TranscodeCache {
         self.transcodes.pool.cache()
     }
 
     /// Batch encoder and packager shared by callers on this server.
+    #[cfg(feature = "transcode")]
     pub fn transcode_pool(&self) -> &TranscodePool {
         &self.transcodes.pool
     }
 
     /// Encoder programs discovered on this machine at startup.
+    #[cfg(feature = "transcode")]
     pub fn encoders(&self) -> &[EncoderId] {
         &self.transcodes.encoders
     }
@@ -684,14 +698,19 @@ impl Server {
         // a blocking thread (emptying their logs).
         let core = Arc::clone(&self.core);
         run_blocking(move || {
-            let err = |msg| Error::Runtime(std::io::Error::other(msg));
-            let released = Arc::into_inner(self.transcodes)
-                .ok_or_else(|| err("transcode service is still in use"))
-                .and_then(|s| {
-                    Arc::into_inner(s.pool)
-                        .ok_or_else(|| err("a transcode download is still in use"))
-                })
-                .and_then(|pool| pool.close().map_err(Error::Store));
+            #[cfg(feature = "transcode")]
+            let released = {
+                let err = |msg| Error::Runtime(std::io::Error::other(msg));
+                Arc::into_inner(self.transcodes)
+                    .ok_or_else(|| err("transcode service is still in use"))
+                    .and_then(|s| {
+                        Arc::into_inner(s.pool)
+                            .ok_or_else(|| err("a transcode download is still in use"))
+                    })
+                    .and_then(|pool| pool.close().map_err(Error::Store))
+            };
+            #[cfg(not(feature = "transcode"))]
+            let released: Result<(), Error> = Ok(());
             released.and(core.close_store())
         })
         .await??;
@@ -1452,6 +1471,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "transcode")]
     #[test]
     fn a_stop_waits_for_in_flight_work_before_closing_transcodes_and_stores() {
         watched(|| async {

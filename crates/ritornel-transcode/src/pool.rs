@@ -7,12 +7,12 @@ mod workers;
 use super::cache::Object;
 use super::{
     Artwork, AudioAsset, CacheEntry, Codec, Derivative, Encoder, EncoderId, GainTags, Package,
-    PackageSource, Pcm, Pin, PinOwner, Profile, ReplayGain, StoreAccess, Tags, TranscodeCache,
+    PackageSource, Pcm, Pin, PinOwner, Profile, ReplayGain, Tags, TranscodeCache,
 };
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use futures_util::{StreamExt, stream};
 use ritornel_audio::FileFacts;
-use ritornel_store::{Error, Id, JobCancel};
+use ritornel_store::{Error, Id, JobCancel, ServerStore};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
@@ -160,7 +160,7 @@ impl Drop for Lease {
         );
         let error = self.context.release_error.clone();
         self.context.index.release(move || {
-            if let Err(failed) = cache.release(store.store(), pin.id)
+            if let Err(failed) = cache.release(&store, pin.id)
                 && let Ok(mut guard) = error.lock()
             {
                 guard.get_or_insert(failed);
@@ -201,7 +201,7 @@ impl Drop for CancelOnDrop {
 }
 
 struct Context {
-    store: Arc<dyn StoreAccess>,
+    store: Arc<ServerStore>,
     cache: Arc<TranscodeCache>,
     keys: Arc<Keys>,
     workers: Workers,
@@ -295,7 +295,7 @@ impl Context {
 
     fn pin(&self) -> Result<Pin, Error> {
         Ok(Pin {
-            id: self.store.store().new_id()?,
+            id: self.store.new_id()?,
             owner: PinOwner::SyncBatch,
         })
     }
@@ -321,9 +321,7 @@ impl Context {
                 let pin = ctx.pin()?;
                 let entry = ctx
                     .cache
-                    .ensure(ctx.store.store(), object, pin, cancel, |out| {
-                        produce(out, cancel)
-                    })?;
+                    .ensure(&ctx.store, object, pin, cancel, |out| produce(out, cancel))?;
                 Ok(ctx.lease(pin, entry))
             })
             .await?)
@@ -338,7 +336,7 @@ impl Context {
         self.index
             .run(Some(slot), move |_| {
                 let pin = ctx.pin()?;
-                let hit = ctx.cache.lookup(ctx.store.store(), object, pin)?;
+                let hit = ctx.cache.lookup(&ctx.store, object, pin)?;
                 Ok(hit.map(|entry| ctx.lease(pin, entry)))
             })
             .await
@@ -660,7 +658,7 @@ impl TranscodePool {
 
     /// Threads start on demand. One pool owns all flights for the cache.
     pub fn new(
-        store: impl StoreAccess,
+        store: Arc<ServerStore>,
         cache: TranscodeCache,
         workers: NonZeroUsize,
     ) -> Result<Self, Error> {
@@ -674,7 +672,7 @@ impl TranscodePool {
             context: Arc::new(Context {
                 workers: threads,
                 index,
-                store: Arc::new(store),
+                store,
                 cache: Arc::new(cache),
                 release_error: Arc::default(),
                 keys: Arc::default(),
@@ -694,12 +692,12 @@ impl TranscodePool {
             .index
             .run(None, move |_| {
                 let pin = Pin {
-                    id: ctx.store.store().new_id()?,
+                    id: ctx.store.new_id()?,
                     owner: PinOwner::HttpTransfer,
                 };
                 Ok(ctx
                     .cache
-                    .transfer(ctx.store.store(), key, pin)?
+                    .transfer(&ctx.store, key, pin)?
                     .map(|entry| ctx.lease(pin, entry)))
             })
             .await?;
@@ -789,7 +787,7 @@ impl TranscodePool {
         });
         let made = self.make(recipe.clone(), slot).await?;
         Ok(PreparedTransfer {
-            id: self.context.store.store().new_id()?,
+            id: self.context.store.new_id()?,
             codec: recipe.source().codec(),
             bytes: made.bytes,
             digest: made.digest,

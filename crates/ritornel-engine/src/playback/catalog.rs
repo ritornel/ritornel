@@ -20,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use crate::playback::arriving::Arriving;
 use crate::playback::renderer::FileFacts;
 use crate::{Error, Id, LibraryStore};
+#[cfg(feature = "transcode")]
 use ritornel_transcode::{
     AudioAsset, Codec, Master, MasterChoice, Profile, SourceChoice, SourceCopy, choose_source,
 };
@@ -595,6 +596,7 @@ impl LibraryStore {
     /// The copy of an appearance on `server` to send in `profile`, by
     /// [`choose_source`], with what the scan recorded of it. A copy whose
     /// file is not there now is passed over, and no file is opened.
+    #[cfg(feature = "transcode")]
     pub fn transcode_master(
         &self,
         appearance: Id,
