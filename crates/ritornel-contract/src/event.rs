@@ -29,12 +29,8 @@ pub enum Topic {
     /// One job's full summary, whenever it changes: at most four times a
     /// second for one job. Subscribing requires `status:read`.
     Jobs,
-    /// The library changed: a hint to read again what is on screen that is
-    /// not a view.
+    /// The library changed: a hint to read again what is on screen.
     Library,
-    /// A view this session holds may be out of date. Holding a view is the
-    /// subscription: no session subscribes to this topic to get it.
-    List,
     /// The player's state, whole, whenever it changes.
     Playback,
     /// Where the playing entry is, about once a second.
@@ -58,7 +54,6 @@ impl Topic {
         Self::Players,
         Self::Jobs,
         Self::Library,
-        Self::List,
         Self::Playback,
         Self::Progress,
         Self::Queue,
@@ -75,7 +70,7 @@ impl Topic {
                 Permission::StatusRead,
             ],
             Self::Jobs => &[Permission::StatusRead],
-            Self::Library | Self::List | Self::Devices => &[Permission::LibraryRead],
+            Self::Library | Self::Devices => &[Permission::LibraryRead],
             Self::Playback | Self::Progress | Self::Queue => &[Permission::PlaybackControl],
         }
     }
@@ -87,7 +82,6 @@ impl Topic {
             Self::Players => "players",
             Self::Jobs => "jobs",
             Self::Library => "library",
-            Self::List => "list",
             Self::Playback => "playback",
             Self::Progress => "progress",
             Self::Queue => "queue",
@@ -109,8 +103,6 @@ pub enum Event {
     Jobs(Box<JobsEvent>),
     /// The library changed.
     Library(LibraryEvent),
-    /// A view may be out of date.
-    List(ListEvent),
     /// The player's state changed.
     Playback(Box<PlaybackEvent>),
     /// Where the playing entry is.
@@ -149,7 +141,6 @@ impl Event {
             Self::Servers(_) => Topic::Servers,
             Self::Jobs(_) => Topic::Jobs,
             Self::Library(_) => Topic::Library,
-            Self::List(_) => Topic::List,
             Self::Playback(_) => Topic::Playback,
             Self::Progress(_) => Topic::Progress,
             Self::Queue(_) => Topic::Queue,
@@ -180,7 +171,7 @@ impl LibraryChange {
 }
 
 /// What an event on the `library` topic carries. Events that were not yet
-/// sent are merged: the highest revision, and every kind of change either
+/// sent are merged: the highest revisions, and every kind of change either
 /// had.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -189,25 +180,12 @@ pub struct LibraryEvent {
     /// The library revision after the change. A client that has read
     /// something at this revision or a later one may keep it.
     pub library_revision: u64,
+    /// The projected catalog revision after the change. A client reading
+    /// stateless catalog list pages stamped with `catalogRevision` may keep
+    /// pages read at this revision or later.
+    pub catalog_revision: u64,
     /// What kind of change it was, in order and each once.
     pub changed: Vec<LibraryChange>,
-}
-
-/// What an event on the `list` topic carries: one view this session holds
-/// may be out of date.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListEvent {
-    /// The view.
-    pub view: String,
-    /// The library revision after the change.
-    pub library_revision: u64,
-    /// `false`: only what rows say changed, and the client reads the
-    /// windows on screen again in place. `true`: which rows the view should
-    /// hold, or their order, may have changed, and the client opens a view
-    /// that replaces it.
-    pub reorder: bool,
 }
 
 /// What an event on the `servers` topic carries.
@@ -338,24 +316,21 @@ mod tests {
     }
 
     #[test]
-    fn a_library_event_says_what_changed_and_a_list_event_names_its_view() {
+    fn library_event_serializes_changes() {
         let library = Event::Library(LibraryEvent {
             library_revision: 4711,
+            catalog_revision: 4200,
             changed: vec![LibraryChange::Membership, LibraryChange::Metadata],
         });
         assert_eq!(
             serde_json::to_value(&library).unwrap(),
-            json!({ "topic": "library", "libraryRevision": 4711, "changed": ["membership", "metadata"] })
+            json!({
+                "topic": "library",
+                "libraryRevision": 4711,
+                "catalogRevision": 4200,
+                "changed": ["membership", "metadata"],
+            })
         );
-        let list = Event::List(ListEvent {
-            view: "v7".to_owned(),
-            library_revision: 4711,
-            reorder: true,
-        });
-        let wire =
-            json!({ "topic": "list", "view": "v7", "libraryRevision": 4711, "reorder": true });
-        assert_eq!(serde_json::to_value(&list).unwrap(), wire);
-        assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), list);
-        assert_eq!(list.topic(), Topic::List);
+        assert_eq!(library.topic(), Topic::Library);
     }
 }

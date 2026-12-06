@@ -71,6 +71,12 @@ pub enum LinkHandoffParams {
     Load {
         movement: PlaybackMoveParams,
         attempt: HandoffId,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "strict_handoff_snapshot_opt"
+        )]
+        #[cfg_attr(test, ts(optional = nullable))]
         snapshot: Option<HandoffSnapshot>,
     },
     Release {
@@ -91,4 +97,143 @@ pub enum HandoffResult {
     NotLoaded,
     /// The source handled the release.
     Released,
+}
+
+fn strict_handoff_snapshot_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<HandoffSnapshot>, D::Error> {
+    crate::list::strict_opt_with(d, |val| {
+        crate::list::check_fields(
+            val,
+            &[
+                "entries",
+                "entryId",
+                "positionMs",
+                "playing",
+                "shuffle",
+                "repeat",
+                "observationId",
+                "listenerId",
+                "queueRevision",
+            ],
+        )?;
+        if let Some(entries) = val.get("entries").and_then(serde_json::Value::as_array) {
+            for e in entries {
+                crate::list::check_fields(
+                    e,
+                    &["entryId", "trackId", "context", "shufflePosition"],
+                )?;
+                e.get("context")
+                    .map_or(Ok(()), crate::playback::check_strict_play_context)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Id;
+    use serde_json::json;
+
+    #[test]
+    fn taken_response_tolerates_additive_play_context_fields() {
+        let id = |b: u8| Id::from_bytes([b; 16]);
+        let wire = json!({
+            "step": "taken",
+            "snapshot": {
+                "entries": [{
+                    "entryId": QueueEntryId::from(id(1)),
+                    "trackId": TrackId::from(id(2)),
+                    "context": {
+                        "type": "query",
+                        "futureNote": "v17",
+                    },
+                    "shufflePosition": null,
+                }],
+                "entryId": QueueEntryId::from(id(1)),
+                "positionMs": 12_000,
+                "playing": true,
+                "shuffle": false,
+                "repeat": "off",
+                "observationId": null,
+                "listenerId": null,
+                "queueRevision": 3,
+            }
+        });
+        let taken: HandoffResult = serde_json::from_value(wire).unwrap();
+        match taken {
+            HandoffResult::Taken { snapshot } => {
+                assert_eq!(snapshot.entries[0].context, PlayContext::Query);
+            }
+            other => panic!("expected Taken, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_params_rejects_unknown_fields_in_snapshot_entry_context() {
+        let id = |b: u8| Id::from_bytes([b; 16]);
+        let wire = json!({
+            "step": "load",
+            "movement": {
+                "commandId": CommandId::from(id(1)),
+                "from": PlayerId::from(id(2)),
+                "to": PlayerId::from(id(3)),
+                "entryId": QueueEntryId::from(id(4)),
+            },
+            "attempt": HandoffId::from(id(5)),
+            "snapshot": {
+                "entries": [{
+                    "entryId": QueueEntryId::from(id(4)),
+                    "trackId": TrackId::from(id(6)),
+                    "context": {
+                        "type": "query",
+                        "futureNote": "v17",
+                    },
+                    "shufflePosition": null,
+                }],
+                "entryId": QueueEntryId::from(id(4)),
+                "positionMs": 12_000,
+                "playing": true,
+                "shuffle": false,
+                "repeat": "off",
+                "observationId": null,
+                "listenerId": null,
+                "queueRevision": 3,
+            }
+        });
+        let err = serde_json::from_value::<LinkHandoffParams>(wire).unwrap_err();
+        assert!(err.to_string().contains("futureNote"), "{err}");
+    }
+
+    #[test]
+    fn load_params_accepts_omitted_and_null_snapshot() {
+        let id = |b: u8| Id::from_bytes([b; 16]);
+        let movement = json!({
+            "commandId": CommandId::from(id(1)),
+            "from": PlayerId::from(id(2)),
+            "to": PlayerId::from(id(3)),
+            "entryId": QueueEntryId::from(id(4)),
+        });
+        for wire in [
+            json!({
+                "step": "load",
+                "movement": movement,
+                "attempt": HandoffId::from(id(5)),
+            }),
+            json!({
+                "step": "load",
+                "movement": movement,
+                "attempt": HandoffId::from(id(5)),
+                "snapshot": null,
+            }),
+        ] {
+            let decoded: LinkHandoffParams = serde_json::from_value(wire).unwrap();
+            assert!(matches!(
+                decoded,
+                LinkHandoffParams::Load { snapshot: None, .. }
+            ));
+        }
+    }
 }

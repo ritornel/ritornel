@@ -11,10 +11,12 @@ use std::task::Poll;
 use std::time::Duration;
 
 use crate::Stream;
-use ritornel_contract::methods::{EventsSubscribe, EventsUnsubscribe, Method, ServerHello};
+use ritornel_contract::methods::{
+    EventsSubscribe, EventsUnsubscribe, Method, ServerHello, TracksList,
+};
 use ritornel_contract::{
-    Capability, ContractRange, Descriptor, EVENT_METHOD, Event, Frame, HelloParams, Id, Request,
-    RequestId, Response, Subscriptions, Topic, TopicsParams,
+    Capability, ContractRange, Descriptor, EVENT_METHOD, Event, Frame, HelloParams, Id, ListParams,
+    Page, Request, RequestId, Response, Section, Subscriptions, Topic, TopicsParams,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -23,6 +25,20 @@ use tokio::task::coop;
 use crate::error::transport;
 use crate::transport::{Incoming, Lost, Transport};
 use crate::{Credential, Error};
+
+/// All items and optional sections collected across paginated list calls
+/// within a single consistent revision snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeList<T> {
+    /// Collected items in list order.
+    pub items: Vec<T>,
+    /// Section jump indices from the first page when requested.
+    pub sections: Vec<Section>,
+    /// Projected catalog revision shared by every page in this snapshot.
+    pub catalog_revision: u64,
+    /// Durable library revision shared by every page in this snapshot.
+    pub library_revision: u64,
+}
 
 /// Bounded capacity of the outbound call queue before callers feel backpressure.
 const CALL_QUEUE_CAPACITY: usize = 64;
@@ -474,6 +490,66 @@ impl Client {
         }
         .await;
         self.observed(M::NAME, result)
+    }
+
+    /// Reads all pages of a paginated list RPC within a single consistent
+    /// snapshot (`catalogRevision`, plus `libraryRevision` for track lists or
+    /// queries reading mutable plays/ratings), retrying up to three times on
+    /// concurrent writes.
+    pub async fn read_all_pages<M, T>(&self, base: &ListParams) -> Result<WholeList<T>, Error>
+    where
+        M: Method<Params = ListParams, Result = Page<T>>,
+    {
+        let page_size = base.limit.unwrap_or(500);
+        let mut pinned = base.clone();
+        if pinned.as_of_ms.is_none() && pinned.reads_relative_time() {
+            pinned.as_of_ms = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+            );
+        }
+        let check_lib = M::NAME == TracksList::NAME || pinned.reads_mutable_state();
+        for _ in 0..3 {
+            let (mut items, mut sections, mut revs, mut drifted) =
+                (Vec::new(), Vec::new(), None, false);
+            loop {
+                let offset = items.len() as u64;
+                let page = self
+                    .call::<M>(&ListParams {
+                        offset,
+                        limit: Some(page_size),
+                        include_sections: pinned.include_sections.filter(|_| offset == 0),
+                        ..pinned.clone()
+                    })
+                    .await?;
+                let cur = (page.catalog_revision, page.library_revision);
+                if revs.is_some_and(|(c, l)| cur.0 != c || (check_lib && cur.1 != l)) {
+                    drifted = true;
+                    break;
+                }
+                if revs.replace(cur).is_none() {
+                    sections = page.sections.unwrap_or_default();
+                }
+                if page.items.is_empty() && (page.total > 0 || offset > 0) {
+                    return Err(Error::Protocol("incomplete list page".into()));
+                }
+                items.extend(page.items);
+                if (items.len() as u64) >= page.total {
+                    break;
+                }
+            }
+            if !drifted {
+                let (catalog_revision, library_revision) = revs.unwrap_or((0, 0));
+                return Ok(WholeList {
+                    items,
+                    sections,
+                    catalog_revision,
+                    library_revision,
+                });
+            }
+        }
+        Err(Error::Protocol("catalog changed while reading list".into()))
     }
 
     /// `server.hello`: says who this program is, checks symmetric contract
@@ -2222,6 +2298,252 @@ mod tests {
             assert_eq!(remaining.player_id, Some(player.into()));
             assert_eq!(remaining.topics, vec![Topic::Playback]);
 
+            server.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn read_all_pages_retries_when_rated_at_least_library_revision_drifts() {
+            use ritornel_contract::methods::TracksList;
+            use ritornel_contract::{FILTER_VERSION, Filter, Predicate, SongRow};
+
+            let (client_tx, mut server_rx) = mpsc::channel::<String>(16);
+            let (server_tx, client_rx) = mpsc::channel::<String>(16);
+            let client = Client::over_memory(client_tx, client_rx);
+
+            let server = tokio::spawn(async move {
+                let mut calls = 0_u64;
+                while let Some(raw) = server_rx.recv().await {
+                    let Frame::Request(req) = Frame::decode(&raw).unwrap() else {
+                        continue;
+                    };
+                    assert_eq!(req.method, TracksList::NAME);
+                    calls += 1;
+                    let song = |b: u8| {
+                        let id = Id::from_bytes([b; 16]);
+                        SongRow {
+                            track_id: id.into(),
+                            recording_id: id.into(),
+                            release_id: None,
+                            title: Some(format!("T{b}")),
+                            artist_credit: None,
+                            album_title: None,
+                            disc: None,
+                            track: None,
+                            year: None,
+                            duration_ms: None,
+                            play_count: 0,
+                            last_played_at: None,
+                            added_at: None,
+                            copies: Vec::new(),
+                            rating: Some(90),
+                            loved: false,
+                        }
+                    };
+                    // Attempt 1: page 1 at (cat=3, lib=10), page 2 at (cat=3, lib=11).
+                    // Attempt 2: both pages stable at (cat=3, lib=11).
+                    let (offset, items, lib_rev) = match calls {
+                        1 => (0, vec![song(1)], 10),
+                        2 => (1, vec![song(2)], 11),
+                        3 => (0, vec![song(1)], 11),
+                        _ => (1, vec![song(2)], 11),
+                    };
+                    let page = Page {
+                        items,
+                        total: 2,
+                        offset,
+                        catalog_revision: 3,
+                        library_revision: lib_rev,
+                        sections: None,
+                    };
+                    server_tx
+                        .send(
+                            Frame::Response(Response {
+                                id: Some(req.id),
+                                outcome: Ok(serde_json::to_value(page).unwrap()),
+                            })
+                            .encode(),
+                        )
+                        .await
+                        .unwrap();
+                    if calls == 4 {
+                        break;
+                    }
+                }
+            });
+
+            let whole = client
+                .read_all_pages::<TracksList, SongRow>(&ListParams {
+                    filter: Some(Filter {
+                        version: FILTER_VERSION,
+                        predicate: Predicate::RatedAtLeast { rating: 80 },
+                    }),
+                    limit: Some(1),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(whole.items.len(), 2);
+            assert_eq!(whole.catalog_revision, 3);
+            assert_eq!(whole.library_revision, 11);
+            server.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn read_all_pages_retries_when_tracks_list_title_sort_library_revision_drifts() {
+            use ritornel_contract::methods::TracksList;
+            use ritornel_contract::{SongRow, SortKey};
+
+            let (client_tx, mut server_rx) = mpsc::channel::<String>(16);
+            let (server_tx, client_rx) = mpsc::channel::<String>(16);
+            let client = Client::over_memory(client_tx, client_rx);
+
+            let server = tokio::spawn(async move {
+                let mut calls = 0_u64;
+                while let Some(raw) = server_rx.recv().await {
+                    let Frame::Request(req) = Frame::decode(&raw).unwrap() else {
+                        continue;
+                    };
+                    assert_eq!(req.method, TracksList::NAME);
+                    calls += 1;
+                    let song = |b: u8, plays: u64| {
+                        let id = Id::from_bytes([b; 16]);
+                        SongRow {
+                            track_id: id.into(),
+                            recording_id: Id::from_bytes([0xaa; 16]).into(),
+                            release_id: None,
+                            title: Some(format!("T{b}")),
+                            artist_credit: None,
+                            album_title: None,
+                            disc: None,
+                            track: None,
+                            year: None,
+                            duration_ms: None,
+                            play_count: plays,
+                            last_played_at: None,
+                            added_at: None,
+                            copies: Vec::new(),
+                            rating: None,
+                            loved: false,
+                        }
+                    };
+                    let (offset, items, lib_rev) = match calls {
+                        1 => (0, vec![song(1, 5)], 10),
+                        2 => (1, vec![song(2, 6)], 11),
+                        3 => (0, vec![song(1, 6)], 11),
+                        _ => (1, vec![song(2, 6)], 11),
+                    };
+                    let page = Page {
+                        items,
+                        total: 2,
+                        offset,
+                        catalog_revision: 3,
+                        library_revision: lib_rev,
+                        sections: None,
+                    };
+                    server_tx
+                        .send(
+                            Frame::Response(Response {
+                                id: Some(req.id),
+                                outcome: Ok(serde_json::to_value(page).unwrap()),
+                            })
+                            .encode(),
+                        )
+                        .await
+                        .unwrap();
+                    if calls == 4 {
+                        break;
+                    }
+                }
+            });
+
+            let whole = client
+                .read_all_pages::<TracksList, SongRow>(&ListParams {
+                    sort: Some(SortKey::Title),
+                    limit: Some(1),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(whole.items.len(), 2);
+            assert_eq!(whole.items[0].play_count, 6);
+            assert_eq!(whole.items[1].play_count, 6);
+            assert_eq!(whole.library_revision, 11);
+            server.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn read_all_pages_pins_as_of_ms_once_for_relative_time_filters() {
+            use ritornel_contract::{
+                FILTER_VERSION, Filter, ListParams, Page, Predicate, SongRow, TrackId,
+                methods::TracksList,
+            };
+
+            let (client_tx, mut server_rx) = mpsc::channel::<String>(16);
+            let (server_tx, client_rx) = mpsc::channel::<String>(16);
+            let client = Client::over_memory(client_tx, client_rx);
+            let server = tokio::spawn(async move {
+                let mut seen_as_of: Vec<Option<i64>> = Vec::new();
+                for calls in 1..=2_u64 {
+                    let text = server_rx.recv().await.unwrap();
+                    let Frame::Request(req) = Frame::decode(&text).unwrap() else {
+                        panic!("expected request");
+                    };
+                    let params: ListParams = serde_json::from_value(req.params.unwrap()).unwrap();
+                    seen_as_of.push(params.as_of_ms);
+                    let id = Id::from_bytes([calls as u8; 16]);
+                    let song = SongRow {
+                        track_id: TrackId::from(id),
+                        recording_id: id.into(),
+                        release_id: None,
+                        title: Some(format!("Song {calls}")),
+                        artist_credit: None,
+                        album_title: None,
+                        disc: None,
+                        track: None,
+                        year: None,
+                        duration_ms: None,
+                        play_count: 1,
+                        last_played_at: None,
+                        added_at: None,
+                        copies: Vec::new(),
+                        rating: None,
+                        loved: false,
+                    };
+                    let page = Page {
+                        items: vec![song],
+                        total: 2,
+                        offset: calls - 1,
+                        catalog_revision: 4,
+                        library_revision: 9,
+                        sections: None,
+                    };
+                    server_tx
+                        .send(
+                            Frame::Response(Response {
+                                id: Some(req.id),
+                                outcome: Ok(serde_json::to_value(page).unwrap()),
+                            })
+                            .encode(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                assert!(seen_as_of[0].is_some());
+                assert_eq!(seen_as_of[0], seen_as_of[1]);
+            });
+
+            let whole = client
+                .read_all_pages::<TracksList, SongRow>(&ListParams {
+                    filter: Some(Filter {
+                        version: FILTER_VERSION,
+                        predicate: Predicate::PlayedWithin { days: 7 },
+                    }),
+                    limit: Some(1),
+                    ..ListParams::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(whole.items.len(), 2);
             server.await.unwrap();
         }
     }

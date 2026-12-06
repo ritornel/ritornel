@@ -6,15 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    LibraryCreate, LibraryScan, LinkInvite, LinkManage, LinkStatusCall, ListOpen, OpsLogsCall,
-    OpsRuntime, PlaybackGet, PlaybackPlay, ServerStatus, ServersList, SourcesAdd,
+    LibraryCreate, LibraryScan, LinkInvite, LinkManage, LinkStatusCall, OpsLogsCall, OpsRuntime,
+    PlaybackGet, PlaybackPlay, ServerStatus, ServersList, SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, LibraryCreateParams,
-    LinkInviteParams, LinkManageParams, ListKind, ListOpenParams, LogLevel, NoParams,
-    OpsLogsParams, OpsRuntimeParams, Permission, PermissionSet, PlaySource, PlaybackGetParams,
-    PlaybackPlayParams, PlaybackStatus, Query, Row, ScanStartParams, ServerRole, SourcesAddParams,
-    TokenRole, Topic, Window,
+    LinkInviteParams, LinkManageParams, ListParams, LogLevel, NoParams, OpsLogsParams,
+    OpsRuntimeParams, Permission, PermissionSet, PlaySource, PlaybackGetParams, PlaybackPlayParams,
+    PlaybackStatus, ScanStartParams, ServerRole, SourcesAddParams, TokenRole, Topic,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -116,21 +115,13 @@ async fn scan_track(scratch: &Scratch, hub: &mut Client) -> ritornel_client::con
     }
     hub.unsubscribe(&[Topic::Jobs]).await.unwrap();
     let list = hub
-        .call::<ListOpen>(&ListOpenParams {
-            kind: ListKind::Songs,
-            query: Query::default(),
-            window: Some(Window {
-                offset: 0,
-                limit: 10,
-            }),
-            replaces: None,
+        .call::<TracksList>(&ListParams {
+            limit: Some(10),
+            ..ListParams::default()
         })
         .await
         .unwrap();
-    let Row::Song(track) = &list.rows[0] else {
-        panic!("expected song row");
-    };
-    track.track_id.into()
+    list.items[0].track_id.into()
 }
 
 fn error_code(error: &ritornel_client::Error) -> Option<ErrorCode> {

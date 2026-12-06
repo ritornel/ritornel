@@ -116,8 +116,9 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
         }
         Predicate::AddedWithin { days } => found(
             connection,
-            "SELECT id, release_id FROM track WHERE display_added_at_ms >= ?1",
-            &[&since(now_ms, *days)],
+            "SELECT id, release_id FROM track
+             WHERE display_added_at_ms >= ?1 AND display_added_at_ms <= ?2",
+            &[&since(now_ms, *days), &now_ms],
         ),
         Predicate::PlayedWithin { days } => {
             // Never decide from plays a rebuild has half derived.
@@ -129,9 +130,9 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
                  WHERE coalesce(sr.successor_id, ta.recording_id) IN (
                    SELECT recording_id FROM listener_recording_state
                    WHERE listener_id = (SELECT min(id) FROM listener)
-                     AND last_played_at_ms >= ?1)
+                     AND last_played_at_ms >= ?1 AND last_played_at_ms <= ?2)
                    AND ta.filed_title IS NOT NULL",
-                &[&since(now_ms, *days)],
+                &[&since(now_ms, *days), &now_ms],
             )
         }
         Predicate::OfKind { kind } => found(
@@ -227,8 +228,8 @@ pub(super) enum Records {
     Set(HashSet<i64>, HashSet<i64>),
     /// It is of this kind.
     Kind(&'static str),
-    /// It came no earlier.
-    Added(i64),
+    /// It came within `[since, until]`.
+    Added(i64, i64),
 }
 
 impl Records {
@@ -239,7 +240,7 @@ impl Records {
     ) -> Result<Self, Error> {
         Ok(match predicate {
             Predicate::OfKind { kind } => Self::Kind(kind_name(*kind)),
-            Predicate::AddedWithin { days } => Self::Added(since(now_ms, *days)),
+            Predicate::AddedWithin { days } => Self::Added(since(now_ms, *days), now_ms),
             Predicate::Albums { albums } => {
                 let (groups, releases) = album_keys(connection, albums)?;
                 Self::Set(
@@ -276,13 +277,17 @@ impl Records {
                     || record.releases.iter().any(|one| releases.contains(one))
             }
             Self::Kind(kind) => record.kind == Some(kind),
-            Self::Added(since) => record.added.is_some_and(|at| at >= *since),
+            Self::Added(since, until) => {
+                record.added.is_some_and(|at| at >= *since && at <= *until)
+            }
         }
     }
 }
 
-/// How many plays of each recording count.
+/// How many plays of each canonical recording count.
 pub(super) fn plays(connection: &Connection) -> Result<HashMap<i64, u64>, Error> {
+    // Never sort from plays a rebuild has half derived.
+    ritornel_store::HistorySnapshotToken::take(connection)?;
     let mut statement = connection.prepare(
         "SELECT recording_id, plays FROM listener_recording_state
          WHERE listener_id = (SELECT min(id) FROM listener) AND plays > 0",

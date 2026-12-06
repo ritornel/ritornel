@@ -27,12 +27,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, size,
 };
-use ritornel_contract::methods::{AlbumsGet, HistoryAlbum, ListClose, ListOpen};
+use ritornel_contract::methods::{AlbumsGet, AlbumsList, HistoryAlbum};
 use ritornel_contract::{
     AlbumGetParams, AlbumPage, AlbumRef, AlbumTile, AlbumVersion, ContextKind, Event,
-    FILTER_VERSION, Filter, HistoryAlbumParams, HistoryOf, Id, LibraryChange, ListKind,
-    ListOpenParams, PlayContext, PlaySource, Predicate, Quality, Query, Row, Sort, SortKey,
-    ViewParams,
+    FILTER_VERSION, Filter, HistoryAlbumParams, HistoryOf, Id, LibraryChange, ListParams,
+    PlayContext, PlaySource, Predicate, Quality, SortKey,
 };
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
@@ -350,44 +349,25 @@ impl Album {
                 .as_ref()
                 .and_then(|credit| credit.artist_ids.first().copied())
             {
-                let opened = client
-                    .call::<ListOpen>(&ListOpenParams {
-                        kind: ListKind::Albums,
-                        query: Query {
-                            filter: Some(Filter {
-                                version: FILTER_VERSION,
-                                predicate: Predicate::ByArtist { artist_id: artist },
-                            }),
-                            sort: Some(vec![Sort {
-                                key: SortKey::Discography,
-                            }]),
-                            ..Query::default()
-                        },
-                        window: Some(ritornel_contract::Window {
-                            offset: 0,
-                            limit: MORE + 1,
+                let page_albums = client
+                    .call::<AlbumsList>(&ListParams {
+                        filter: Some(Filter {
+                            version: FILTER_VERSION,
+                            predicate: Predicate::ByArtist { artist_id: artist },
                         }),
-                        replaces: None,
+                        sort: Some(SortKey::Discography),
+                        offset: 0,
+                        limit: Some(MORE + 1),
+                        ..ListParams::default()
                     })
                     .await;
-                match opened {
-                    Ok(opened) => {
-                        let _ = client
-                            .call::<ListClose>(&ViewParams {
-                                view: opened.view.clone(),
-                            })
-                            .await;
+                match page_albums {
+                    Ok(list) => {
                         let mine = [Id::from(page.release_group_id), Id::from(page.release_id)];
                         Some(
-                            opened
-                                .rows
+                            list.items
                                 .into_iter()
-                                .filter_map(|row| match row {
-                                    Row::Album(tile) if !mine.contains(&tile.album.id()) => {
-                                        Some(tile)
-                                    }
-                                    _ => None,
-                                })
+                                .filter(|tile| !mine.contains(&tile.album.id()))
                                 .take(MORE as usize)
                                 .collect(),
                         )
@@ -1517,6 +1497,7 @@ mod tests {
             soft: theme::soft("Invented Album"),
             no_cover: None,
             artist_id: None,
+            year: None,
         };
         let (page, cx) = cx.add_window_view(|window, cx| {
             let player = cx.new(|cx| Player::unheard(&link, cx));

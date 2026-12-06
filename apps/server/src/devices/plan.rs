@@ -104,7 +104,10 @@ impl From<Error> for NoPlan {
 impl From<ListError> for NoPlan {
     fn from(error: ListError) -> Self {
         match error {
-            ListError::Invalid(why) | ListError::Unsupported(why) => Self::Wrong(why),
+            ListError::Invalid(why) | ListError::NotFound(why) | ListError::Unsupported(why) => {
+                Self::Wrong(why)
+            }
+            ListError::PageTooLarge => Self::Wrong(error.to_string()),
             ListError::Engine(error) => Self::Engine(error),
         }
     }

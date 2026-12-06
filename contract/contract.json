@@ -62,6 +62,12 @@
               ],
               "description": "Who it is by."
             },
+            "catalogRevision": {
+              "description": "The projected catalog revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "dominantColor": {
               "anyOf": [
                 {
@@ -195,7 +201,8 @@
             "tracks",
             "versions",
             "dominantColor",
-            "libraryRevision"
+            "libraryRevision",
+            "catalogRevision"
           ],
           "type": "object"
         },
@@ -385,6 +392,63 @@
             "versionCount",
             "imageId",
             "quality"
+          ],
+          "type": "object"
+        },
+        "AlbumTotals": {
+          "description": "Current play count across all tracks of an album tile (a release group or an expanded release) for one listener.",
+          "properties": {
+            "lastPlayedAtMs": {
+              "description": "Timestamp of the most recent dated counting play (Unix milliseconds), if any.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "lastPlayedDateYmd": {
+              "description": "Local calendar date of that play (`YYYYMMDD`), if any.",
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "listenerId": {
+              "description": "Listener whose album play totals changed.",
+              "pattern": "^listener_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "listener"
+            },
+            "playCount": {
+              "description": "Total counting, non-excluded plays across the album's tracks.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "ref": {
+              "$ref": "#/$defs/fromServer/$defs/AlbumRef",
+              "description": "The album tile (`release_group` or expanded `release`)."
+            },
+            "rev": {
+              "description": "Library revision stamped on the row itself for monotonic tie-breaking.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "updatedAtRevision": {
+              "description": "Highest library revision touching this album's play totals.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "listenerId",
+            "ref",
+            "playCount",
+            "updatedAtRevision",
+            "rev"
           ],
           "type": "object"
         },
@@ -948,6 +1012,12 @@
               "type": "string",
               "x-ritornel-id-prefix": "artist"
             },
+            "catalogRevision": {
+              "description": "The projected catalog revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "dominantColor": {
               "anyOf": [
                 {
@@ -1008,7 +1078,8 @@
             "imageId",
             "portrait",
             "dominantColor",
-            "libraryRevision"
+            "libraryRevision",
+            "catalogRevision"
           ],
           "type": "object"
         },
@@ -5441,11 +5512,6 @@
               "type": "string"
             },
             {
-              "const": "view_expired",
-              "description": "The view is no longer valid. The client opens it again.",
-              "type": "string"
-            },
-            {
               "const": "unavailable",
               "description": "The thing exists but cannot be reached now. The client shows a calm state and tries later.",
               "type": "string"
@@ -5546,20 +5612,6 @@
               "properties": {
                 "topic": {
                   "const": "library",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "topic"
-              ],
-              "type": "object"
-            },
-            {
-              "$ref": "#/$defs/fromServer/$defs/ListEvent",
-              "description": "A view may be out of date.",
-              "properties": {
-                "topic": {
-                  "const": "list",
                   "type": "string"
                 }
               },
@@ -5891,19 +5943,6 @@
               ]
             }
           },
-          "type": "object"
-        },
-        "GoneRow": {
-          "description": "A row the library no longer has.",
-          "properties": {
-            "gone": {
-              "description": "Always `true`.",
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "gone"
-          ],
           "type": "object"
         },
         "HandoffEntry": {
@@ -9226,8 +9265,14 @@
           "type": "object"
         },
         "LibraryEvent": {
-          "description": "What an event on the `library` topic carries. Events that were not yet sent are merged: the highest revision, and every kind of change either had.",
+          "description": "What an event on the `library` topic carries. Events that were not yet sent are merged: the highest revisions, and every kind of change either had.",
           "properties": {
+            "catalogRevision": {
+              "description": "The projected catalog revision after the change. A client reading stateless catalog list pages stamped with `catalogRevision` may keep pages read at this revision or later.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "changed": {
               "description": "What kind of change it was, in order and each once.",
               "items": {
@@ -9244,6 +9289,7 @@
           },
           "required": [
             "libraryRevision",
+            "catalogRevision",
             "changed"
           ],
           "type": "object"
@@ -9603,33 +9649,17 @@
               "minimum": 0,
               "type": "integer"
             },
-            "maxViews": {
+            "maxPageRows": {
               "default": 0,
-              "description": "How many views a session may hold. Opening one more ends the one used least recently, and a call on it fails with `view_expired`. 0 from a server that has no lists.",
+              "description": "The most items one `{artists,albums,tracks}.list` page sends.",
               "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "maxWindowRows": {
-              "default": 0,
-              "description": "The most rows one `list.window` sends.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "viewIdleMs": {
-              "default": 0,
-              "description": "How long a view lasts unused, in milliseconds, before the server ends it.",
-              "format": "uint64",
               "minimum": 0,
               "type": "integer"
             }
           },
           "required": [
             "maxMessageBytes",
-            "maxViews",
-            "maxWindowRows",
-            "viewIdleMs"
+            "maxPageRows"
           ],
           "type": "object"
         },
@@ -9982,41 +10012,41 @@
           ],
           "type": "object"
         },
-        "ListClosed": {
-          "description": "The result of `list.close`.",
+        "LinkTotalsSince": {
+          "description": "The result of `link.totalsSince`.",
           "properties": {
-            "closed": {
-              "description": "Whether a view by that ID was open. Closing one that is not changes nothing.",
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "closed"
-          ],
-          "type": "object"
-        },
-        "ListEvent": {
-          "description": "What an event on the `list` topic carries: one view this session holds may be out of date.",
-          "properties": {
+            "albums": {
+              "description": "Album play total updates since `sinceRevision`.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/AlbumTotals"
+              },
+              "type": "array"
+            },
             "libraryRevision": {
-              "description": "The library revision after the change.",
+              "description": "Hub library revision at the snapshot where totals were read.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
-            "reorder": {
-              "description": "`false`: only what rows say changed, and the client reads the windows on screen again in place. `true`: which rows the view should hold, or their order, may have changed, and the client opens a view that replaces it.",
-              "type": "boolean"
+            "nextCursor": {
+              "description": "Present when more entries remain at `libraryRevision`.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
-            "view": {
-              "description": "The view.",
-              "type": "string"
+            "recordings": {
+              "description": "Recording totals and rating updates since `sinceRevision`.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/RecordingTotals"
+              },
+              "type": "array"
             }
           },
           "required": [
-            "view",
             "libraryRevision",
-            "reorder"
+            "recordings",
+            "albums"
           ],
           "type": "object"
         },
@@ -10039,91 +10069,6 @@
               "type": "string"
             }
           ]
-        },
-        "ListLocated": {
-          "description": "The result of `list.locate`.",
-          "properties": {
-            "index": {
-              "description": "The row's index, or `null` when the view does not hold it.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "index"
-          ],
-          "type": "object"
-        },
-        "ListOpened": {
-          "description": "The result of `list.open`.",
-          "properties": {
-            "anchorIndex": {
-              "description": "Where the anchor row of the view this replaces is in this one. It is left out when nothing was replaced, no anchor was named, or the anchor is not in this view.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "libraryRevision": {
-              "description": "The library revision the view was resolved at.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "offset": {
-              "description": "The index of the first row in `rows`.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "rows": {
-              "description": "The rows of the window asked for, in order. Empty when none was.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/Row"
-              },
-              "type": "array"
-            },
-            "total": {
-              "description": "How many rows the view has. It never changes: a scrollbar can be exact.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "view": {
-              "description": "The view's ID, for the calls that read it.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "view",
-            "total",
-            "libraryRevision",
-            "offset",
-            "rows"
-          ],
-          "type": "object"
-        },
-        "ListSections": {
-          "description": "The result of `list.sections`.",
-          "properties": {
-            "sections": {
-              "description": "The sections, in the view's order. Letters for an order by name or title, years for an order by year, stretches of time for an order by when. Empty for an order that has none.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/Section"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "sections"
-          ],
-          "type": "object"
         },
         "ListSupport": {
           "description": "What a list of each kind supports, as the descriptor says.",
@@ -10151,34 +10096,6 @@
             "kind",
             "sorts",
             "predicates"
-          ],
-          "type": "object"
-        },
-        "ListWindow": {
-          "description": "The result of `list.window`.",
-          "properties": {
-            "offset": {
-              "description": "The index of the first row in `rows`.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "rows": {
-              "description": "The rows, in order. Fewer than asked for at the end of the view.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/Row"
-              },
-              "type": "array"
-            },
-            "view": {
-              "description": "The view.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "view",
-            "offset",
-            "rows"
           ],
           "type": "object"
         },
@@ -10215,6 +10132,45 @@
           "required": [
             "network",
             "port"
+          ],
+          "type": "object"
+        },
+        "Located": {
+          "description": "The result of `artists.locate`, `albums.locate`, and `tracks.locate`.",
+          "properties": {
+            "catalogRevision": {
+              "description": "Projected catalog revision read in the same snapshot.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "index": {
+              "description": "The row's index, or `null` when absent.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "libraryRevision": {
+              "description": "Durable library revision read in the same snapshot.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total": {
+              "description": "Total matching items in the evaluated list.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "index",
+            "total",
+            "catalogRevision",
+            "libraryRevision"
           ],
           "type": "object"
         },
@@ -10885,6 +10841,168 @@
               "type": "string"
             }
           ]
+        },
+        "Page_of_AlbumTile": {
+          "description": "One stateless page of list items, stamped with the `catalogRevision` of the snapshot in which the items were read.",
+          "properties": {
+            "catalogRevision": {
+              "description": "Projected catalog revision read in the same snapshot as `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "items": {
+              "description": "The items in this page, in order.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/AlbumTile"
+              },
+              "type": "array"
+            },
+            "libraryRevision": {
+              "description": "Durable library revision read in the same snapshot as `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offset": {
+              "description": "The index of the first item in `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sections": {
+              "description": "Section jump indices when `includeSections` was requested.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/Section"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "total": {
+              "description": "Total matching items across the whole list.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "items",
+            "total",
+            "offset",
+            "catalogRevision",
+            "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "Page_of_ArtistRow": {
+          "description": "One stateless page of list items, stamped with the `catalogRevision` of the snapshot in which the items were read.",
+          "properties": {
+            "catalogRevision": {
+              "description": "Projected catalog revision read in the same snapshot as `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "items": {
+              "description": "The items in this page, in order.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtistRow"
+              },
+              "type": "array"
+            },
+            "libraryRevision": {
+              "description": "Durable library revision read in the same snapshot as `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offset": {
+              "description": "The index of the first item in `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sections": {
+              "description": "Section jump indices when `includeSections` was requested.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/Section"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "total": {
+              "description": "Total matching items across the whole list.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "items",
+            "total",
+            "offset",
+            "catalogRevision",
+            "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "Page_of_SongRow": {
+          "description": "One stateless page of list items, stamped with the `catalogRevision` of the snapshot in which the items were read.",
+          "properties": {
+            "catalogRevision": {
+              "description": "Projected catalog revision read in the same snapshot as `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "items": {
+              "description": "The items in this page, in order.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/SongRow"
+              },
+              "type": "array"
+            },
+            "libraryRevision": {
+              "description": "Durable library revision read in the same snapshot as `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offset": {
+              "description": "The index of the first item in `items`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sections": {
+              "description": "Section jump indices when `includeSections` was requested.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/Section"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "total": {
+              "description": "Total matching items across the whole list.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "items",
+            "total",
+            "offset",
+            "catalogRevision",
+            "libraryRevision"
+          ],
+          "type": "object"
         },
         "Penalties": {
           "description": "What made a tags-and-duration distance, each from 0 to 1.",
@@ -13123,6 +13241,81 @@
           ],
           "type": "object"
         },
+        "RecordingTotals": {
+          "description": "Current play count, last-played timestamp, and rating/love state for one listener and canonical recording.",
+          "properties": {
+            "lastPlayedAtMs": {
+              "description": "Timestamp of the most recent dated counting play (Unix milliseconds), if any.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "lastPlayedDateYmd": {
+              "description": "Local calendar date of that play (`YYYYMMDD`), if any.",
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "listenerId": {
+              "description": "Listener whose recording state changed.",
+              "pattern": "^listener_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "listener"
+            },
+            "lovedSources": {
+              "description": "Count of independent sources loving this recording (`loved = lovedSources > 0`).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "playCount": {
+              "description": "Total counting, non-excluded plays across all editions.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rating": {
+              "description": "Listener star rating (`0..=100`), if set.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "recordingId": {
+              "description": "Canonical recording ID.",
+              "pattern": "^recording_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "recording"
+            },
+            "rev": {
+              "description": "Library revision stamped on the row itself for monotonic tie-breaking.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "updatedAtRevision": {
+              "description": "Highest library revision touching this recording's totals or rating.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "listenerId",
+            "recordingId",
+            "playCount",
+            "lovedSources",
+            "updatedAtRevision",
+            "rev"
+          ],
+          "type": "object"
+        },
         "Repeat": {
           "description": "Repeat. See \"Queue and session\" in docs/internals/playback.md.",
           "oneOf": [
@@ -13295,67 +13488,6 @@
             "reviews"
           ],
           "type": "object"
-        },
-        "Row": {
-          "description": "One row of a view.",
-          "oneOf": [
-            {
-              "$ref": "#/$defs/fromServer/$defs/ArtistRow",
-              "description": "A row of a list of artists.",
-              "properties": {
-                "type": {
-                  "const": "artist",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type"
-              ],
-              "type": "object"
-            },
-            {
-              "$ref": "#/$defs/fromServer/$defs/AlbumTile",
-              "description": "A row of a list of records.",
-              "properties": {
-                "type": {
-                  "const": "album",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type"
-              ],
-              "type": "object"
-            },
-            {
-              "$ref": "#/$defs/fromServer/$defs/SongRow",
-              "description": "A row of a list of songs.",
-              "properties": {
-                "type": {
-                  "const": "song",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type"
-              ],
-              "type": "object"
-            },
-            {
-              "$ref": "#/$defs/fromServer/$defs/GoneRow",
-              "description": "A row the library no longer has, at the index it had.",
-              "properties": {
-                "type": {
-                  "const": "gone",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type"
-              ],
-              "type": "object"
-            }
-          ]
         },
         "RpcError": {
           "description": "A JSON-RPC error object.",
@@ -13792,6 +13924,12 @@
               },
               "type": "array"
             },
+            "catalogRevision": {
+              "description": "The projected catalog revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "libraryRevision": {
               "description": "The library revision this was read at.",
               "format": "uint64",
@@ -13822,12 +13960,13 @@
             "albums",
             "songs",
             "top",
-            "libraryRevision"
+            "libraryRevision",
+            "catalogRevision"
           ],
           "type": "object"
         },
         "Section": {
-          "description": "Where one section of a view begins.",
+          "description": "Where one section of a list begins.",
           "properties": {
             "index": {
               "description": "The index of its first row.",
@@ -14907,7 +15046,7 @@
           "type": "object"
         },
         "SortKey": {
-          "description": "An order a list can be read in. Every order ends in a fixed tiebreak, so that it is total and a view of the same query twice has the same order.",
+          "description": "An order a list can be read in. Every order ends in a fixed tiebreak, so that it is total and a read of the same query twice has the same order.",
           "oneOf": [
             {
               "const": "name",
@@ -15635,7 +15774,7 @@
             },
             "query": {
               "$ref": "#/$defs/fromServer/$defs/Query",
-              "description": "What it names, in order: a query as `list.open` takes one."
+              "description": "What it names, in order: a query as catalog list calls take one."
             },
             "role": {
               "$ref": "#/$defs/fromServer/$defs/DeviceRole",
@@ -16450,12 +16589,7 @@
             },
             {
               "const": "library",
-              "description": "The library changed: a hint to read again what is on screen that is not a view.",
-              "type": "string"
-            },
-            {
-              "const": "list",
-              "description": "A view this session holds may be out of date. Holding a view is the subscription: no session subscribes to this topic to get it.",
+              "description": "The library changed: a hint to read again what is on screen.",
               "type": "string"
             },
             {
@@ -17190,6 +17324,7 @@
           "type": "object"
         },
         "AlbumGetParams": {
+          "additionalProperties": false,
           "description": "The params of `albums.get`.",
           "properties": {
             "ref": {
@@ -17202,10 +17337,54 @@
           ],
           "type": "object"
         },
+        "AlbumLocateTarget": {
+          "description": "What `albums.locate` searches for.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Locate a specific album (release group or expanded release).",
+              "properties": {
+                "ref": {
+                  "$ref": "#/$defs/toServer/$defs/AlbumRef",
+                  "description": "The album reference."
+                },
+                "type": {
+                  "const": "album",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "ref"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Locate the first album whose sort text starts with `text`, or the insertion point after where it would be.",
+              "properties": {
+                "text": {
+                  "description": "Typed prefix text.",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "prefix",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "text"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "AlbumRef": {
           "description": "What an Albums tile points at.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "A release group shown as one tile.",
               "properties": {
                 "id": {
@@ -17226,6 +17405,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "One release of a group shown expanded.",
               "properties": {
                 "id": {
@@ -17246,6 +17426,57 @@
               "type": "object"
             }
           ]
+        },
+        "AlbumsLocateParams": {
+          "additionalProperties": false,
+          "description": "The params of `albums.locate`.",
+          "properties": {
+            "asOfMs": {
+              "description": "Optional reference clock timestamp (Unix milliseconds) for relative-time predicates so a `.locate` after paginated reads uses the same instant.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/Filter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter matching the list query."
+            },
+            "sort": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/SortKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order matching the list query."
+            },
+            "target": {
+              "$ref": "#/$defs/toServer/$defs/AlbumLocateTarget",
+              "description": "What to locate."
+            },
+            "text": {
+              "description": "A substring matching the list query.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
         },
         "AnswerParams": {
           "description": "The params of `curation.answer`.",
@@ -17298,6 +17529,102 @@
           },
           "required": [
             "artistId"
+          ],
+          "type": "object"
+        },
+        "ArtistLocateTarget": {
+          "description": "What `artists.locate` searches for.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Locate a specific artist by ID.",
+              "properties": {
+                "artistId": {
+                  "description": "The artist ID.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "type": {
+                  "const": "artist",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "artistId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Locate the first artist whose sort text starts with `text`, or the insertion point after where it would be.",
+              "properties": {
+                "text": {
+                  "description": "Typed prefix text.",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "prefix",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "text"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ArtistsLocateParams": {
+          "additionalProperties": false,
+          "description": "The params of `artists.locate`.",
+          "properties": {
+            "asOfMs": {
+              "description": "Optional reference clock timestamp (Unix milliseconds) for relative-time predicates so a `.locate` after paginated reads uses the same instant.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/Filter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter matching the list query."
+            },
+            "sort": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/SortKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order matching the list query."
+            },
+            "target": {
+              "$ref": "#/$defs/toServer/$defs/ArtistLocateTarget",
+              "description": "What to locate."
+            },
+            "text": {
+              "description": "A substring matching the list query.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "target"
           ],
           "type": "object"
         },
@@ -18168,6 +18495,7 @@
           "type": "object"
         },
         "Filter": {
+          "additionalProperties": false,
           "description": "A filter: a versioned query tree (\"Large lists\" in docs/internals/contract.md). Version 1 supports the [`Predicate`] variants below.",
           "properties": {
             "version": {
@@ -18188,6 +18516,7 @@
           "type": "object"
         },
         "HandoffEntry": {
+          "additionalProperties": false,
           "description": "An entry in queue order. Shuffle positions preserve the separate play order.",
           "properties": {
             "context": {
@@ -18223,6 +18552,7 @@
           "type": "object"
         },
         "HandoffSnapshot": {
+          "additionalProperties": false,
           "description": "The source at the instant it paused. The listen key follows the music.",
           "properties": {
             "entries": {
@@ -18451,6 +18781,7 @@
           "type": "object"
         },
         "HistoryAlbumParams": {
+          "additionalProperties": false,
           "description": "The params of `history.album`: the library's album, by its record or one release, or an album heard, by its artist's key and its own, as `history.albums` gives them. Keys that name exactly one of the library's records answer with that record.",
           "properties": {
             "artistKey": {
@@ -19277,6 +19608,36 @@
           },
           "type": "object"
         },
+        "LinkTotalsSinceParams": {
+          "additionalProperties": false,
+          "description": "The params of `link.totalsSince`: asks the hub for recording and album totals updated after `sinceRevision`.",
+          "properties": {
+            "cursor": {
+              "description": "Continuation token returned as `nextCursor` from an earlier page. Binds both the snapshot `libraryRevision` and `sinceRevision`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "description": "Maximum combined recording and album entries in this response page.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "sinceRevision": {
+              "default": 0,
+              "description": "Highest library revision already applied on the satellite. `0` returns all current recording and album totals. Pass the same `sinceRevision` on every page while following `nextCursor`, and advance the stored watermark only after receiving the final page (`nextCursor` omitted).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
         "ListKind": {
           "description": "What a list holds.",
           "oneOf": [
@@ -19297,99 +19658,142 @@
             }
           ]
         },
-        "ListLocateParams": {
-          "description": "The params of `list.locate`: a view, and a row's ID or the start of its name. Exactly one of the two is given.",
+        "ListParams": {
+          "additionalProperties": false,
+          "description": "The params of `artists.list`, `albums.list`, and `tracks.list`.",
           "properties": {
-            "id": {
-              "description": "The row's ID: an `artistId`, an album's `ref` ID or a `trackId`.",
+            "asOfMs": {
+              "description": "Optional reference clock timestamp (Unix milliseconds) for relative-time predicates so multi-page reads evaluate one instant across pages.",
+              "format": "int64",
               "type": [
-                "string",
+                "integer",
                 "null"
               ]
             },
-            "prefix": {
-              "description": "The start of what the view is ordered by, as typed, for type-to-find. It finds the first row whose sort text begins with it, or else the first row after where it would be.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "view": {
-              "description": "The view.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "view"
-          ],
-          "type": "object"
-        },
-        "ListOpenParams": {
-          "description": "The params of `list.open`.",
-          "properties": {
-            "kind": {
-              "$ref": "#/$defs/toServer/$defs/ListKind",
-              "description": "What the list holds."
-            },
-            "query": {
-              "$ref": "#/$defs/toServer/$defs/Query",
-              "default": {},
-              "description": "Which rows, and in what order."
-            },
-            "replaces": {
+            "filter": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/toServer/$defs/Replaces"
+                  "$ref": "#/$defs/toServer/$defs/Filter"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "The view this one replaces."
+              "description": "A condition every row must satisfy."
             },
-            "window": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/toServer/$defs/Window"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The rows to send with the answer, so that a screen can draw at once. Left out, none are sent."
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        "ListWindowParams": {
-          "description": "The params of `list.window`.",
-          "properties": {
+            "includeSections": {
+              "description": "Whether to include section jump indices in the response.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "limit": {
-              "description": "How many rows, at most the descriptor's `maxWindowRows`.",
+              "description": "Maximum number of items to return, at most `limits.maxPageRows`.",
               "format": "uint64",
               "minimum": 0,
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "offset": {
-              "description": "The index of the first row.",
+              "default": 0,
+              "description": "The index of the first item to return.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
-            "view": {
-              "description": "The view.",
-              "type": "string"
+            "sort": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/SortKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The order. Left out, the collection takes its default order."
+            },
+            "text": {
+              "description": "A substring that the row's title, artist or album must contain.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
-          "required": [
-            "view",
-            "offset",
-            "limit"
-          ],
           "type": "object"
+        },
+        "LoadTracksAction": {
+          "description": "What `player.loadTracks` asks a satellite player to do with hub-resolved tracks.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Replace the queue and begin playback.",
+              "properties": {
+                "shuffle": {
+                  "description": "Shuffle on or off from now. Left out, the player's setting stays.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "start": {
+                  "description": "Zero-based index into `trackIds` to start from.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "play",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Insert the resolved tracks into the queue.",
+              "properties": {
+                "expectedRevision": {
+                  "description": "The queue revision the edit was decided on.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "place": {
+                  "$ref": "#/$defs/toServer/$defs/QueuePlace",
+                  "description": "Where in the queue to place them."
+                },
+                "playIfEmpty": {
+                  "description": "Whether to play if the queue was empty when added.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "add",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "place"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "LogLevel": {
           "description": "The least severe level the server logs.",
@@ -20173,6 +20577,7 @@
           "description": "Why tracks were queued, which every listen of them records.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "Picked one by one.",
               "properties": {
                 "type": {
@@ -20186,6 +20591,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "As an album: this release.",
               "properties": {
                 "releaseId": {
@@ -20206,6 +20612,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "From this artist's page.",
               "properties": {
                 "artistId": {
@@ -20226,6 +20633,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "From a playlist.",
               "properties": {
                 "type": {
@@ -20239,6 +20647,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "From a list query.",
               "properties": {
                 "type": {
@@ -20252,6 +20661,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "By an agent.",
               "properties": {
                 "type": {
@@ -20290,9 +20700,10 @@
           "type": "object"
         },
         "PlaySource": {
-          "description": "What `playback.play` plays.",
+          "description": "What `playback.play` plays and `queue.edit` adds.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "These track appearances, in this order.",
               "properties": {
                 "trackIds": {
@@ -20316,6 +20727,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A release, in disc and track order.",
               "properties": {
                 "releaseId": {
@@ -20336,20 +20748,59 @@
               "type": "object"
             },
             {
-              "description": "Every row of a list of songs this session holds a view of, in the view's order: play from here, over a list of any length.",
+              "additionalProperties": false,
+              "description": "Every track matched by a stateless list query, in its sort order.",
               "properties": {
-                "type": {
-                  "const": "view",
-                  "type": "string"
+                "collection": {
+                  "$ref": "#/$defs/toServer/$defs/QueryCollection",
+                  "description": "The collection queried (`tracks` for track rows)."
                 },
-                "view": {
-                  "description": "The view.",
+                "filter": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/toServer/$defs/Filter"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Filter narrowing the query."
+                },
+                "sort": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/toServer/$defs/SortKey"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The sort order. Defaults to the collection's default when omitted."
+                },
+                "startTrackId": {
+                  "description": "Track appearance in the resolved list to start playback from.",
+                  "pattern": "^track_[0-9a-f]{32}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-ritornel-id-prefix": "track"
+                },
+                "text": {
+                  "description": "Text search query within the collection.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "query",
                   "type": "string"
                 }
               },
               "required": [
                 "type",
-                "view"
+                "collection"
               ],
               "type": "object"
             }
@@ -20484,6 +20935,7 @@
           "type": "object"
         },
         "PlaybackPlayParams": {
+          "additionalProperties": false,
           "description": "The params of `playback.play`.",
           "properties": {
             "commandId": {
@@ -20851,6 +21303,47 @@
             }
           ]
         },
+        "PlayerLoadTracksParams": {
+          "additionalProperties": false,
+          "description": "The params of `player.loadTracks`: hub-resolved tracks sent by the hub to a linked satellite player for remote `playback.play` or `queue.edit`.",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/toServer/$defs/LoadTracksAction",
+              "description": "Whether to replace the queue and play or insert into the queue."
+            },
+            "commandFingerprint": {
+              "description": "Lowercase hex SHA-256 fingerprint of the controller command rewritten into this call, preserving receipt identity across hub cache eviction.",
+              "type": "string"
+            },
+            "commandId": {
+              "description": "The command's ID, made by the originating controller.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "context": {
+              "$ref": "#/$defs/toServer/$defs/PlayContext",
+              "description": "Why they are played or queued, resolved by the hub."
+            },
+            "trackIds": {
+              "description": "The resolved track appearances in order.",
+              "items": {
+                "pattern": "^track_[0-9a-f]{32}$",
+                "type": "string",
+                "x-ritornel-id-prefix": "track"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "commandId",
+            "trackIds",
+            "context",
+            "action",
+            "commandFingerprint"
+          ],
+          "type": "object"
+        },
         "PlayerSummary": {
           "description": "The fields shown for a reachable player.",
           "properties": {
@@ -20886,6 +21379,7 @@
           "description": "A condition on a row.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "Records whose artist credit names this artist, or songs whose credit does: an artist's records and songs.",
               "properties": {
                 "artistId": {
@@ -20906,6 +21400,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Records whose artist credit names this artist, or that have a song whose credit does: everything of theirs, and the records of others they appear on. Records only.",
               "properties": {
                 "artistId": {
@@ -20926,6 +21421,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Songs on no record: files that name no album. Songs only.",
               "properties": {
                 "is": {
@@ -20939,6 +21435,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Songs rated at least so, and records with such a song.",
               "properties": {
                 "is": {
@@ -20960,6 +21457,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Songs and records that came into the library in the last so many days. A record came in when the oldest of its songs did.",
               "properties": {
                 "days": {
@@ -20980,6 +21478,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Songs with a play that counts in the last so many days, and records with such a song.",
               "properties": {
                 "days": {
@@ -21000,6 +21499,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Records of this kind, or the songs on them. A record whose kind is not known is of none.",
               "properties": {
                 "is": {
@@ -21018,6 +21518,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Records whose artist credit names any of these artists, or songs whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist.",
               "properties": {
                 "artistIds": {
@@ -21041,6 +21542,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "These records, or the songs on them.",
               "properties": {
                 "albums": {
@@ -21062,6 +21564,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "These songs. Songs only.",
               "properties": {
                 "is": {
@@ -21085,6 +21588,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Every one of these holds. At most one of them may name an artist.",
               "properties": {
                 "is": {
@@ -21219,6 +21723,7 @@
           "type": "object"
         },
         "Query": {
+          "additionalProperties": false,
           "description": "What a list is of, and in what order.",
           "properties": {
             "filter": {
@@ -21252,66 +21757,15 @@
           },
           "type": "object"
         },
-        "QueueAddParams": {
-          "description": "The params of a `queue.edit` that adds.",
-          "properties": {
-            "commandId": {
-              "description": "The command's ID, made by the client.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "context": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/toServer/$defs/PlayContext"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Why it is queued. With none, a release is queued as an album and tracks by hand."
-            },
-            "expectedRevision": {
-              "description": "The queue revision the edit was decided on. If the queue has moved past it, the edit is refused with `conflict` and changes nothing.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "place": {
-              "$ref": "#/$defs/toServer/$defs/QueuePlace",
-              "description": "Where."
-            },
-            "playIfEmpty": {
-              "description": "Whether to play what was added, from the entry that plays first, if the queue was empty when the server made the edit. Left out, or with anything in the queue, the player stays as it is, and with nothing current waits, stopped, on that entry.",
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "playerId": {
-              "description": "Target from `players.list`. Omit to use this server's own player.",
-              "pattern": "^player_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "player"
-            },
-            "source": {
-              "$ref": "#/$defs/toServer/$defs/PlaySource",
-              "description": "What to add."
+        "QueryCollection": {
+          "description": "Which catalog collection a playback query reads tracks from.",
+          "oneOf": [
+            {
+              "const": "tracks",
+              "description": "Tracks (`tracks.list`).",
+              "type": "string"
             }
-          },
-          "required": [
-            "commandId",
-            "source",
-            "place"
-          ],
-          "type": "object"
+          ]
         },
         "QueueClearParams": {
           "description": "The params of a `queue.edit` that clears.",
@@ -21350,16 +21804,69 @@
           "description": "The params of `queue.edit`: the change to make.",
           "oneOf": [
             {
-              "$ref": "#/$defs/toServer/$defs/QueueAddParams",
+              "additionalProperties": false,
               "description": "Adds tracks.",
               "properties": {
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "context": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/toServer/$defs/PlayContext"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Why it is queued. With none, a release is queued as an album and tracks by hand."
+                },
+                "expectedRevision": {
+                  "description": "The queue revision the edit was decided on. If the queue has moved past it, the edit is refused with `conflict` and changes nothing.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "place": {
+                  "$ref": "#/$defs/toServer/$defs/QueuePlace",
+                  "description": "Where."
+                },
+                "playIfEmpty": {
+                  "description": "Whether to play what was added, from the entry that plays first, if the queue was empty when the server made the edit. Left out, or with anything in the queue, the player stays as it is, and with nothing current waits, stopped, on that entry.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "playerId": {
+                  "description": "Target from `players.list`. Omit to use this server's own player.",
+                  "pattern": "^player_[0-9a-f]{32}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-ritornel-id-prefix": "player"
+                },
+                "source": {
+                  "$ref": "#/$defs/toServer/$defs/PlaySource",
+                  "description": "What to add."
+                },
                 "type": {
                   "const": "add",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId",
+                "source",
+                "place"
               ],
               "type": "object"
             },
@@ -21503,6 +22010,7 @@
           "description": "Where a `queue.edit` that adds puts what it adds.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "Straight after the current entry, in queue order and in play order.",
               "properties": {
                 "type": {
@@ -21516,6 +22024,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "At the end of the queue, and while shuffled at a random place among the entries still to play.",
               "properties": {
                 "type": {
@@ -21529,6 +22038,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Straight after this entry, in both orders.",
               "properties": {
                 "entryId": {
@@ -21731,26 +22241,6 @@
             }
           ]
         },
-        "Replaces": {
-          "description": "The view a new one replaces, and the row to keep in place.",
-          "properties": {
-            "anchor": {
-              "description": "The ID of the row the client wants to keep where it is on screen, such as the first one visible: an `artistId`, an album's `ref` ID or a `trackId`.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "view": {
-              "description": "The view. It is closed when the new one opens, and calls on it fail with `view_expired` from then on.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "view"
-          ],
-          "type": "object"
-        },
         "ResolveDeviceParams": {
           "description": "The params of `devices.resolve`. Either `choices` names conflicts or `all` covers every one of the plan, each at the signature it holds.",
           "properties": {
@@ -21854,7 +22344,7 @@
               ]
             },
             "text": {
-              "description": "What was typed. Case and accents are ignored, as `list.open` ignores them, and so is the punctuation between words.",
+              "description": "What was typed. Case and accents are ignored, as catalog list queries ignore them, and so is the punctuation between words.",
               "type": "string"
             }
           },
@@ -22172,6 +22662,7 @@
           ]
         },
         "Sort": {
+          "additionalProperties": false,
           "description": "One key of a query's order.",
           "properties": {
             "key": {
@@ -22185,7 +22676,7 @@
           "type": "object"
         },
         "SortKey": {
-          "description": "An order a list can be read in. Every order ends in a fixed tiebreak, so that it is total and a view of the same query twice has the same order.",
+          "description": "An order a list can be read in. Every order ends in a fixed tiebreak, so that it is total and a read of the same query twice has the same order.",
           "oneOf": [
             {
               "const": "name",
@@ -22575,6 +23066,7 @@
           "type": "object"
         },
         "SyncRuleSpec": {
+          "additionalProperties": false,
           "description": "One rule of what a device holds, as it is set.",
           "properties": {
             "limit": {
@@ -22592,7 +23084,7 @@
             },
             "query": {
               "$ref": "#/$defs/toServer/$defs/Query",
-              "description": "What it names, in order: a query as `list.open` takes one."
+              "description": "What it names, in order: a query as catalog list calls take one."
             },
             "role": {
               "$ref": "#/$defs/toServer/$defs/DeviceRole",
@@ -22695,12 +23187,7 @@
             },
             {
               "const": "library",
-              "description": "The library changed: a hint to read again what is on screen that is not a view.",
-              "type": "string"
-            },
-            {
-              "const": "list",
-              "description": "A view this session holds may be out of date. Holding a view is the subscription: no session subscribes to this topic to get it.",
+              "description": "The library changed: a hint to read again what is on screen.",
               "type": "string"
             },
             {
@@ -22764,6 +23251,51 @@
             "trackId"
           ],
           "type": "object"
+        },
+        "TrackLocateTarget": {
+          "description": "What `tracks.locate` searches for.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Locate a specific track appearance by ID.",
+              "properties": {
+                "trackId": {
+                  "description": "The track ID.",
+                  "pattern": "^track_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "track"
+                },
+                "type": {
+                  "const": "track",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "trackId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Locate the first track whose sort text starts with `text`, or the insertion point after where it would be.",
+              "properties": {
+                "text": {
+                  "description": "Typed prefix text.",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "prefix",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "text"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "TrackSummary": {
           "description": "What a track shows: one appearance's displayed fields.",
@@ -22866,6 +23398,57 @@
           },
           "required": [
             "trackId"
+          ],
+          "type": "object"
+        },
+        "TracksLocateParams": {
+          "additionalProperties": false,
+          "description": "The params of `tracks.locate`.",
+          "properties": {
+            "asOfMs": {
+              "description": "Optional reference clock timestamp (Unix milliseconds) for relative-time predicates so a `.locate` after paginated reads uses the same instant.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/Filter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter matching the list query."
+            },
+            "sort": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/SortKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order matching the list query."
+            },
+            "target": {
+              "$ref": "#/$defs/toServer/$defs/TrackLocateTarget",
+              "description": "What to locate."
+            },
+            "text": {
+              "description": "A substring matching the list query.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "target"
           ],
           "type": "object"
         },
@@ -22981,19 +23564,6 @@
           ],
           "type": "string"
         },
-        "ViewParams": {
-          "description": "The params of a call that names only a view: `list.sections` and `list.close`.",
-          "properties": {
-            "view": {
-              "description": "The view.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "view"
-          ],
-          "type": "object"
-        },
         "WatchingParams": {
           "description": "The params of `sources.setWatching`.",
           "properties": {
@@ -23011,28 +23581,6 @@
           "required": [
             "commandId",
             "on"
-          ],
-          "type": "object"
-        },
-        "Window": {
-          "description": "A stretch of a view's rows: from `offset`, at most `limit` of them.",
-          "properties": {
-            "limit": {
-              "description": "How many rows, at most the descriptor's `maxWindowRows`.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "offset": {
-              "description": "The index of the first row.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "offset",
-            "limit"
           ],
           "type": "object"
         }
@@ -23058,7 +23606,6 @@
     "eventsServers": "events.servers",
     "lastfm": "lastfm",
     "link": "link",
-    "lists": "lists",
     "mediaArt": "media.art",
     "playback": "playback",
     "players": "players"
@@ -23066,46 +23613,42 @@
   "capabilityInfo": {
     "curation.lookup": {
       "forwarded": true,
-      "since": 15
+      "since": 17
     },
     "devices": {
       "forwarded": true,
-      "since": 15
+      "since": 17
     },
     "events.library": {
       "forwarded": true,
-      "since": 15
+      "since": 17
     },
     "events.servers": {
       "forwarded": false,
-      "since": 15
+      "since": 17
     },
     "lastfm": {
       "forwarded": true,
-      "since": 15
+      "since": 17
     },
     "link": {
       "forwarded": false,
-      "since": 15
-    },
-    "lists": {
-      "forwarded": true,
-      "since": 15
+      "since": 17
     },
     "media.art": {
       "forwarded": false,
-      "since": 15
+      "since": 17
     },
     "playback": {
       "forwarded": false,
-      "since": 15
+      "since": 17
     },
     "players": {
       "forwarded": false,
-      "since": 15
+      "since": 17
     }
   },
-  "contractVersion": 16,
+  "contractVersion": 17,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -23135,7 +23678,45 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/AlbumPage"
       },
-      "since": 15
+      "since": 17
+    },
+    "albums.list": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/ListParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Page_of_AlbumTile"
+      },
+      "since": 17
+    },
+    "albums.locate": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/AlbumsLocateParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Located"
+      },
+      "since": 17
     },
     "artists.get": {
       "kind": "query",
@@ -23154,7 +23735,45 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ArtistPage"
       },
-      "since": 15
+      "since": 17
+    },
+    "artists.list": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/ListParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Page_of_ArtistRow"
+      },
+      "since": 17
+    },
+    "artists.locate": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/ArtistsLocateParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Located"
+      },
+      "since": 17
     },
     "curation.answer": {
       "kind": "query",
@@ -23173,7 +23792,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/AnswerGot"
       },
-      "since": 15
+      "since": 17
     },
     "curation.answers": {
       "kind": "query",
@@ -23192,7 +23811,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/AnswerList"
       },
-      "since": 15
+      "since": 17
     },
     "curation.apply": {
       "kind": "command",
@@ -23211,7 +23830,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Answered"
       },
-      "since": 15
+      "since": 17
     },
     "curation.discs": {
       "kind": "query",
@@ -23230,7 +23849,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DiscList"
       },
-      "since": 15
+      "since": 17
     },
     "curation.get": {
       "kind": "query",
@@ -23249,7 +23868,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ProposalGot"
       },
-      "since": 15
+      "since": 17
     },
     "curation.list": {
       "kind": "query",
@@ -23268,7 +23887,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/CurationList"
       },
-      "since": 15
+      "since": 17
     },
     "curation.lookup": {
       "kind": "command",
@@ -23287,7 +23906,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LookupDone"
       },
-      "since": 15
+      "since": 17
     },
     "curation.preview": {
       "kind": "query",
@@ -23306,7 +23925,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PreviewShown"
       },
-      "since": 15
+      "since": 17
     },
     "devices.actions": {
       "kind": "query",
@@ -23325,7 +23944,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncActions"
       },
-      "since": 15
+      "since": 17
     },
     "devices.addFolder": {
       "kind": "command",
@@ -23345,7 +23964,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceUpdated"
       },
-      "since": 15
+      "since": 17
     },
     "devices.eject": {
       "kind": "command",
@@ -23364,7 +23983,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceDone"
       },
-      "since": 15
+      "since": 17
     },
     "devices.forget": {
       "kind": "command",
@@ -23383,7 +24002,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceDone"
       },
-      "since": 15
+      "since": 17
     },
     "devices.formats": {
       "kind": "query",
@@ -23402,7 +24021,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceFormats"
       },
-      "since": 15
+      "since": 17
     },
     "devices.get": {
       "kind": "query",
@@ -23421,7 +24040,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceDetail"
       },
-      "since": 15
+      "since": 17
     },
     "devices.list": {
       "kind": "query",
@@ -23440,7 +24059,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceList"
       },
-      "since": 15
+      "since": 17
     },
     "devices.music": {
       "kind": "query",
@@ -23459,7 +24078,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceMusic"
       },
-      "since": 15
+      "since": 17
     },
     "devices.plays": {
       "kind": "query",
@@ -23478,7 +24097,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DevicePlays"
       },
-      "since": 15
+      "since": 17
     },
     "devices.resolve": {
       "kind": "command",
@@ -23497,7 +24116,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceUpdated"
       },
-      "since": 15
+      "since": 17
     },
     "devices.set": {
       "kind": "command",
@@ -23516,7 +24135,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceUpdated"
       },
-      "since": 15
+      "since": 17
     },
     "devices.sync": {
       "kind": "command",
@@ -23535,7 +24154,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceStarted"
       },
-      "since": 15
+      "since": 17
     },
     "devices.unmanaged": {
       "kind": "query",
@@ -23554,7 +24173,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DeviceUnmanaged"
       },
-      "since": 15
+      "since": 17
     },
     "events.subscribe": {
       "kind": "session",
@@ -23571,7 +24190,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Subscriptions"
       },
-      "since": 15
+      "since": 17
     },
     "events.unsubscribe": {
       "kind": "session",
@@ -23588,7 +24207,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Subscriptions"
       },
-      "since": 15
+      "since": 17
     },
     "health.dismiss": {
       "kind": "command",
@@ -23607,7 +24226,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Dismissed"
       },
-      "since": 15
+      "since": 17
     },
     "history.album": {
       "kind": "query",
@@ -23626,7 +24245,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryOf"
       },
-      "since": 15
+      "since": 17
     },
     "history.albums": {
       "kind": "query",
@@ -23645,7 +24264,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HeardAlbums"
       },
-      "since": 15
+      "since": 17
     },
     "history.artist": {
       "kind": "query",
@@ -23664,7 +24283,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryOf"
       },
-      "since": 15
+      "since": 17
     },
     "history.artists": {
       "kind": "query",
@@ -23683,7 +24302,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HeardArtists"
       },
-      "since": 15
+      "since": 17
     },
     "history.export": {
       "kind": "command",
@@ -23702,7 +24321,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryExported"
       },
-      "since": 15
+      "since": 17
     },
     "history.onThisDay": {
       "kind": "query",
@@ -23721,7 +24340,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/OnThisDay"
       },
-      "since": 15
+      "since": 17
     },
     "history.rebuild": {
       "kind": "command",
@@ -23740,7 +24359,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryRebuilt"
       },
-      "since": 15
+      "since": 17
     },
     "history.recent": {
       "kind": "query",
@@ -23759,7 +24378,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/RecentPlays"
       },
-      "since": 15
+      "since": 17
     },
     "history.recording": {
       "kind": "query",
@@ -23778,7 +24397,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/RecordingHistory"
       },
-      "since": 15
+      "since": 17
     },
     "history.setTimeZones": {
       "kind": "command",
@@ -23797,7 +24416,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/TimeZonesSet"
       },
-      "since": 15
+      "since": 17
     },
     "history.stream": {
       "kind": "query",
@@ -23816,7 +24435,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryStream"
       },
-      "since": 15
+      "since": 17
     },
     "history.timeZones": {
       "kind": "query",
@@ -23835,7 +24454,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/TimeZonePeriods"
       },
-      "since": 15
+      "since": 17
     },
     "images.folders": {
       "kind": "query",
@@ -23854,7 +24473,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImageFolders"
       },
-      "since": 15
+      "since": 17
     },
     "images.import": {
       "kind": "command",
@@ -23873,7 +24492,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImagesImported"
       },
-      "since": 15
+      "since": 17
     },
     "imports.get": {
       "kind": "query",
@@ -23892,7 +24511,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportRun"
       },
-      "since": 15
+      "since": 17
     },
     "imports.list": {
       "kind": "query",
@@ -23911,7 +24530,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportRuns"
       },
-      "since": 15
+      "since": 17
     },
     "imports.run": {
       "kind": "command",
@@ -23930,7 +24549,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportsJobStarted"
       },
-      "since": 15
+      "since": 17
     },
     "imports.stage": {
       "kind": "command",
@@ -23949,7 +24568,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportsStaged"
       },
-      "since": 15
+      "since": 17
     },
     "jobs.cancel": {
       "kind": "command",
@@ -23968,7 +24587,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobCancelled"
       },
-      "since": 15
+      "since": 17
     },
     "jobs.get": {
       "kind": "query",
@@ -23987,7 +24606,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobDetail"
       },
-      "since": 15
+      "since": 17
     },
     "jobs.list": {
       "kind": "query",
@@ -24006,7 +24625,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobsList"
       },
-      "since": 15
+      "since": 17
     },
     "lastfm.report": {
       "kind": "query",
@@ -24025,7 +24644,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LastfmReport"
       },
-      "since": 15
+      "since": 17
     },
     "lastfm.setScrobbling": {
       "kind": "command",
@@ -24044,7 +24663,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ScrobblingSet"
       },
-      "since": 15
+      "since": 17
     },
     "lastfm.signInFinish": {
       "kind": "command",
@@ -24063,7 +24682,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SignInFinished"
       },
-      "since": 15
+      "since": 17
     },
     "lastfm.signInStart": {
       "kind": "session",
@@ -24082,7 +24701,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SignInStarted"
       },
-      "since": 15
+      "since": 17
     },
     "lastfm.signOut": {
       "kind": "command",
@@ -24101,7 +24720,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SignedOut"
       },
-      "since": 15
+      "since": 17
     },
     "lastfm.status": {
       "kind": "query",
@@ -24120,7 +24739,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LastfmStatus"
       },
-      "since": 15
+      "since": 17
     },
     "lastfm.sync": {
       "kind": "command",
@@ -24139,7 +24758,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LastfmSyncStarted"
       },
-      "since": 15
+      "since": 17
     },
     "library.create": {
       "kind": "command",
@@ -24158,7 +24777,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibraryCreated"
       },
-      "since": 15
+      "since": 17
     },
     "library.editMetadata": {
       "kind": "command",
@@ -24177,7 +24796,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Receipt"
       },
-      "since": 15
+      "since": 17
     },
     "library.scan": {
       "kind": "command",
@@ -24196,7 +24815,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ScanStarted"
       },
-      "since": 15
+      "since": 17
     },
     "library.search": {
       "kind": "query",
@@ -24215,7 +24834,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SearchResults"
       },
-      "since": 15
+      "since": 17
     },
     "library.setRating": {
       "kind": "command",
@@ -24234,7 +24853,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/RatingSet"
       },
-      "since": 15
+      "since": 17
     },
     "library.setSettings": {
       "kind": "command",
@@ -24253,7 +24872,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibrarySettingsSet"
       },
-      "since": 15
+      "since": 17
     },
     "library.settings": {
       "kind": "query",
@@ -24272,7 +24891,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibrarySettings"
       },
-      "since": 15
+      "since": 17
     },
     "library.stats": {
       "kind": "query",
@@ -24291,7 +24910,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibraryStats"
       },
-      "since": 15
+      "since": 17
     },
     "link.confirm": {
       "kind": "session",
@@ -24308,7 +24927,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/NoParams"
       },
-      "since": 15
+      "since": 17
     },
     "link.copies": {
       "kind": "query",
@@ -24327,7 +24946,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkCopies"
       },
-      "since": 15
+      "since": 17
     },
     "link.event": {
       "kind": "session",
@@ -24347,7 +24966,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/NoParams"
       },
-      "since": 15
+      "since": 17
     },
     "link.handoff": {
       "kind": "session",
@@ -24366,7 +24985,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HandoffResult"
       },
-      "since": 15
+      "since": 17
     },
     "link.invite": {
       "kind": "session",
@@ -24385,7 +25004,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkInvite"
       },
-      "since": 15
+      "since": 17
     },
     "link.manage": {
       "kind": "command",
@@ -24404,7 +25023,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkManaged"
       },
-      "since": 15
+      "since": 17
     },
     "link.observation": {
       "kind": "command",
@@ -24424,7 +25043,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkObserved"
       },
-      "since": 15
+      "since": 17
     },
     "link.ping": {
       "kind": "session",
@@ -24443,7 +25062,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkPinged"
       },
-      "since": 15
+      "since": 17
     },
     "link.renew": {
       "kind": "session",
@@ -24460,7 +25079,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkRenewed"
       },
-      "since": 15
+      "since": 17
     },
     "link.snapshot": {
       "kind": "query",
@@ -24479,7 +25098,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkSnapshot"
       },
-      "since": 15
+      "since": 17
     },
     "link.status": {
       "kind": "query",
@@ -24498,102 +25117,26 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkStatus"
       },
-      "since": 15
+      "since": 17
     },
-    "list.close": {
-      "kind": "session",
-      "linkAccess": "satellite_to_hub",
-      "linkOnly": false,
-      "needs": [
-        "library:read"
-      ],
-      "onSatellite": "forward",
-      "params": {
-        "$ref": "#/$defs/toServer/$defs/ViewParams"
-      },
-      "playerRouted": false,
-      "requiresCapability": "lists",
-      "requiresHub": false,
-      "result": {
-        "$ref": "#/$defs/fromServer/$defs/ListClosed"
-      },
-      "since": 15
-    },
-    "list.locate": {
+    "link.totalsSince": {
       "kind": "query",
       "linkAccess": "satellite_to_hub",
-      "linkOnly": false,
+      "linkOnly": true,
       "needs": [
         "library:read"
       ],
-      "onSatellite": "forward",
+      "onSatellite": "local",
       "params": {
-        "$ref": "#/$defs/toServer/$defs/ListLocateParams"
+        "$ref": "#/$defs/toServer/$defs/LinkTotalsSinceParams"
       },
       "playerRouted": false,
-      "requiresCapability": "lists",
+      "requiresCapability": null,
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/ListLocated"
+        "$ref": "#/$defs/fromServer/$defs/LinkTotalsSince"
       },
-      "since": 15
-    },
-    "list.open": {
-      "kind": "session",
-      "linkAccess": "satellite_to_hub",
-      "linkOnly": false,
-      "needs": [
-        "library:read"
-      ],
-      "onSatellite": "forward",
-      "params": {
-        "$ref": "#/$defs/toServer/$defs/ListOpenParams"
-      },
-      "playerRouted": false,
-      "requiresCapability": "lists",
-      "requiresHub": false,
-      "result": {
-        "$ref": "#/$defs/fromServer/$defs/ListOpened"
-      },
-      "since": 15
-    },
-    "list.sections": {
-      "kind": "query",
-      "linkAccess": "satellite_to_hub",
-      "linkOnly": false,
-      "needs": [
-        "library:read"
-      ],
-      "onSatellite": "forward",
-      "params": {
-        "$ref": "#/$defs/toServer/$defs/ViewParams"
-      },
-      "playerRouted": false,
-      "requiresCapability": "lists",
-      "requiresHub": false,
-      "result": {
-        "$ref": "#/$defs/fromServer/$defs/ListSections"
-      },
-      "since": 15
-    },
-    "list.window": {
-      "kind": "query",
-      "linkAccess": "satellite_to_hub",
-      "linkOnly": false,
-      "needs": [
-        "library:read"
-      ],
-      "onSatellite": "forward",
-      "params": {
-        "$ref": "#/$defs/toServer/$defs/ListWindowParams"
-      },
-      "playerRouted": false,
-      "requiresCapability": "lists",
-      "requiresHub": false,
-      "result": {
-        "$ref": "#/$defs/fromServer/$defs/ListWindow"
-      },
-      "since": 15
+      "since": 17
     },
     "media.token": {
       "kind": "session",
@@ -24612,7 +25155,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/MediaToken"
       },
-      "since": 15
+      "since": 17
     },
     "ops.conflicts": {
       "kind": "query",
@@ -24632,7 +25175,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ConflictsReport"
       },
-      "since": 15
+      "since": 17
     },
     "ops.db": {
       "kind": "query",
@@ -24652,7 +25195,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DbInspection"
       },
-      "since": 15
+      "since": 17
     },
     "ops.entity": {
       "kind": "query",
@@ -24671,7 +25214,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/EntityProvenance"
       },
-      "since": 15
+      "since": 17
     },
     "ops.identityReview": {
       "kind": "query",
@@ -24690,7 +25233,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ReviewList"
       },
-      "since": 15
+      "since": 17
     },
     "ops.logs": {
       "kind": "query",
@@ -24711,7 +25254,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/OpsLogs"
       },
-      "since": 15
+      "since": 17
     },
     "ops.play": {
       "kind": "query",
@@ -24730,7 +25273,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlayProvenance"
       },
-      "since": 15
+      "since": 17
     },
     "ops.revisions": {
       "kind": "query",
@@ -24749,7 +25292,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibraryRevisionsPage"
       },
-      "since": 15
+      "since": 17
     },
     "ops.runtime": {
       "kind": "query",
@@ -24769,7 +25312,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/RuntimeSnapshot"
       },
-      "since": 15
+      "since": 17
     },
     "ops.table": {
       "kind": "query",
@@ -24789,7 +25332,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/TablePage"
       },
-      "since": 15
+      "since": 17
     },
     "playback.get": {
       "kind": "query",
@@ -24808,7 +25351,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackState"
       },
-      "since": 15
+      "since": 17
     },
     "playback.jump": {
       "kind": "command",
@@ -24827,7 +25370,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
     },
     "playback.move": {
       "kind": "command",
@@ -24846,7 +25389,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Receipt"
       },
-      "since": 15
+      "since": 17
     },
     "playback.pause": {
       "kind": "command",
@@ -24865,7 +25408,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
     },
     "playback.play": {
       "kind": "command",
@@ -24884,7 +25427,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
     },
     "playback.resume": {
       "kind": "command",
@@ -24903,7 +25446,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
     },
     "playback.seek": {
       "kind": "command",
@@ -24922,7 +25465,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
     },
     "playback.set": {
       "kind": "command",
@@ -24941,7 +25484,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
     },
     "playback.setMediaTarget": {
       "kind": "session",
@@ -24960,7 +25503,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/MediaTarget"
       },
-      "since": 15
+      "since": 17
     },
     "playback.skip": {
       "kind": "command",
@@ -24979,7 +25522,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
     },
     "playback.stop": {
       "kind": "command",
@@ -24998,7 +25541,26 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
+    },
+    "player.loadTracks": {
+      "kind": "command",
+      "linkAccess": "hub_to_satellite",
+      "linkOnly": true,
+      "needs": [
+        "playback:control"
+      ],
+      "onSatellite": "local",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/PlayerLoadTracksParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "playback",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
+      },
+      "since": 17
     },
     "players.list": {
       "kind": "query",
@@ -25015,7 +25577,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlayersList"
       },
-      "since": 15
+      "since": 17
     },
     "queue.edit": {
       "kind": "command",
@@ -25034,7 +25596,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
       },
-      "since": 15
+      "since": 17
     },
     "queue.window": {
       "kind": "query",
@@ -25053,7 +25615,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/QueueWindow"
       },
-      "since": 15
+      "since": 17
     },
     "server.backup": {
       "kind": "command",
@@ -25072,7 +25634,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/BackedUp"
       },
-      "since": 15
+      "since": 17
     },
     "server.hello": {
       "kind": "session",
@@ -25089,7 +25651,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Descriptor"
       },
-      "since": 15
+      "since": 17
     },
     "server.setSettings": {
       "kind": "command",
@@ -25108,7 +25670,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServerSettingsSet"
       },
-      "since": 15
+      "since": 17
     },
     "server.settings": {
       "kind": "query",
@@ -25127,7 +25689,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServerSettings"
       },
-      "since": 15
+      "since": 17
     },
     "server.status": {
       "kind": "query",
@@ -25146,7 +25708,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServerStatus"
       },
-      "since": 15
+      "since": 17
     },
     "servers.list": {
       "kind": "query",
@@ -25163,7 +25725,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServersList"
       },
-      "since": 15
+      "since": 17
     },
     "sources.add": {
       "kind": "command",
@@ -25182,7 +25744,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SourceAdded"
       },
-      "since": 15
+      "since": 17
     },
     "sources.items": {
       "kind": "query",
@@ -25201,7 +25763,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SourceItems"
       },
-      "since": 15
+      "since": 17
     },
     "sources.list": {
       "kind": "query",
@@ -25220,7 +25782,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SourcesList"
       },
-      "since": 15
+      "since": 17
     },
     "sources.setWatching": {
       "kind": "command",
@@ -25239,7 +25801,7 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/WatchingSet"
       },
-      "since": 15
+      "since": 17
     },
     "tracks.get": {
       "kind": "query",
@@ -25258,7 +25820,45 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/TrackDetail"
       },
-      "since": 15
+      "since": 17
+    },
+    "tracks.list": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/ListParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Page_of_SongRow"
+      },
+      "since": 17
+    },
+    "tracks.locate": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/TracksLocateParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Located"
+      },
+      "since": 17
     },
     "transcode.run": {
       "kind": "command",
@@ -25277,10 +25877,10 @@
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobStarted"
       },
-      "since": 15
+      "since": 17
     }
   },
-  "minContractVersion": 15,
+  "minContractVersion": 17,
   "nonceParam": "nonce",
   "permissions": [
     "library:read",
@@ -25346,12 +25946,6 @@
       "perPlayer": false
     },
     "library": {
-      "needsAny": [
-        "library:read"
-      ],
-      "perPlayer": false
-    },
-    "list": {
       "needsAny": [
         "library:read"
       ],

@@ -1,5 +1,5 @@
 //! Contract tests for an artist's page and an album's: `artists.get`,
-//! `albums.get`, and the lists the pages read through views (an artist's
+//! `albums.get`, and the stateless lists the pages read (an artist's
 //! discography and their songs on no record); and `history.recording`, what
 //! Lean back says of a song. A real server inside the
 //! test, on an invented library with the hand-made showcase in it, talked
@@ -13,14 +13,14 @@ use std::path::{Path, PathBuf};
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    AlbumsGet, ArtistsGet, HistoryRecording, ImagesFolders, ImagesImport, LibrarySearch, ListOpen,
-    ListSectionsCall,
+    AlbumsGet, AlbumsList, ArtistsGet, ArtistsList, HistoryRecording, ImagesFolders, ImagesImport,
+    LibrarySearch, TracksList,
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumRef, AlbumTile, ArtistGetParams, ArtistPage, ArtistRow, ErrorCode,
-    FILTER_VERSION, Filter, Id, ImageFolder, ImportImagesParams, ListKind, ListOpenParams,
-    ListOpened, MAX_SEARCH_RESULTS, NoParams, Predicate, Query, RecordType, RecordingHistoryParams,
-    Row, SearchParams, SearchResults, Shelf, SongRow, Sort, SortKey, ViewParams, Window,
+    FILTER_VERSION, Filter, Id, ImageFolder, ImportImagesParams, ListKind, ListParams,
+    MAX_SEARCH_RESULTS, NoParams, Page, Predicate, RecordType, RecordingHistoryParams,
+    SearchParams, SearchResults, Shelf, SongRow, SortKey,
 };
 use ritornel_server::Bounds;
 
@@ -62,19 +62,13 @@ fn filter(predicate: Predicate) -> Option<Filter> {
     })
 }
 
-fn open(kind: ListKind, predicate: Predicate, sort: Option<SortKey>) -> ListOpenParams {
-    ListOpenParams {
-        kind,
-        query: Query {
-            filter: filter(predicate),
-            sort: sort.map(|key| vec![Sort { key }]),
-            ..Query::default()
-        },
-        window: Some(Window {
-            offset: 0,
-            limit: 500,
-        }),
-        replaces: None,
+fn list_params(predicate: Predicate, sort: Option<SortKey>) -> ListParams {
+    ListParams {
+        filter: filter(predicate),
+        sort,
+        limit: Some(500),
+        include_sections: Some(true),
+        ..ListParams::default()
     }
 }
 
@@ -105,54 +99,33 @@ async fn coloured_artist(client: &Client, artist_id: Id) -> ArtistPage {
 /// The artist of this name.
 async fn artist(client: &Client, name: &str) -> ArtistRow {
     let found = client
-        .call::<ListOpen>(&ListOpenParams {
-            kind: ListKind::Artists,
-            query: Query {
-                text: Some(name.to_owned()),
-                ..Query::default()
-            },
-            window: Some(Window {
-                offset: 0,
-                limit: 50,
-            }),
-            replaces: None,
+        .call::<ArtistsList>(&ListParams {
+            text: Some(name.to_owned()),
+            limit: Some(50),
+            ..ListParams::default()
         })
         .await
         .unwrap();
     found
-        .rows
+        .items
         .into_iter()
-        .find_map(|row| match row {
-            Row::Artist(artist) if artist.name.as_deref() == Some(name) => Some(artist),
-            _ => None,
-        })
+        .find(|artist| artist.name.as_deref() == Some(name))
         .unwrap_or_else(|| panic!("no artist named {name}"))
-}
-
-fn tiles(opened: &ListOpened) -> Vec<AlbumTile> {
-    opened
-        .rows
-        .iter()
-        .map(|row| match row {
-            Row::Album(album) => album.clone(),
-            other => panic!("{other:?}"),
-        })
-        .collect()
 }
 
 /// An artist's discography: its rows, and where each shelf begins.
 struct Discography {
-    opened: ListOpened,
+    page: Page<AlbumTile>,
     sections: Vec<(Shelf, usize)>,
 }
 
 impl Discography {
     fn total(&self) -> u64 {
-        self.opened.total
+        self.page.total
     }
 
     fn tiles(&self) -> Vec<AlbumTile> {
-        tiles(&self.opened)
+        self.page.items.clone()
     }
 
     /// The records of each shelf, in order.
@@ -172,24 +145,16 @@ impl Discography {
     }
 }
 
-/// Opens an artist's discography and reads its sections.
+/// Lists an artist's discography and reads its sections.
 async fn discography(client: &Client, predicate: Predicate) -> Discography {
-    let opened = client
-        .call::<ListOpen>(&open(
-            ListKind::Albums,
-            predicate,
-            Some(SortKey::Discography),
-        ))
+    let page = client
+        .call::<AlbumsList>(&list_params(predicate, Some(SortKey::Discography)))
         .await
         .unwrap();
-    let sections = client
-        .call::<ListSectionsCall>(&ViewParams {
-            view: opened.view.clone(),
-        })
-        .await
-        .unwrap()
-        .sections;
-    let sections = sections
+    let sections = page
+        .sections
+        .as_deref()
+        .unwrap_or_default()
         .iter()
         .map(|section| {
             let shelf = section
@@ -199,7 +164,7 @@ async fn discography(client: &Client, predicate: Predicate) -> Discography {
             (shelf, section.index as usize)
         })
         .collect();
-    Discography { opened, sections }
+    Discography { page, sections }
 }
 
 fn title(tile: &AlbumTile) -> &str {
@@ -337,8 +302,7 @@ async fn songs_on_no_record_are_found_by_artist(via: Via) {
     let client = running.greeted(via).await;
     let calla = artist(&client, "Calla Brandt").await;
     let loose = client
-        .call::<ListOpen>(&open(
-            ListKind::Songs,
+        .call::<TracksList>(&list_params(
             Predicate::All {
                 of: vec![
                     Predicate::ByArtist {
@@ -352,14 +316,12 @@ async fn songs_on_no_record_are_found_by_artist(via: Via) {
         .await
         .unwrap();
     assert_eq!(loose.total, 3);
-    for row in &loose.rows {
-        let Row::Song(song) = row else { panic!() };
+    for song in &loose.items {
         assert_eq!(song.release_id, None);
         assert_eq!(song.album_title, None);
     }
     let all = client
-        .call::<ListOpen>(&open(
-            ListKind::Songs,
+        .call::<TracksList>(&list_params(
             Predicate::ByArtist {
                 artist_id: calla.artist_id,
             },
@@ -376,19 +338,16 @@ async fn a_list_that_cannot_be_asked_for_is_refused(via: Via) {
     let calla = artist(&client, "Calla Brandt").await;
     let odile = artist(&client, "Odile Castellan").await;
     // A discography of nobody in particular.
-    let mut nobody = open(
-        ListKind::Albums,
-        Predicate::NoRecord,
-        Some(SortKey::Discography),
-    );
-    nobody.query.filter = None;
+    let nobody = ListParams {
+        sort: Some(SortKey::Discography),
+        ..ListParams::default()
+    };
     assert_eq!(
-        refused(client.call::<ListOpen>(&nobody).await),
+        refused(client.call::<AlbumsList>(&nobody).await),
         ErrorCode::Invalid
     );
     // Two artists at once.
-    let two = open(
-        ListKind::Albums,
+    let two = list_params(
         Predicate::All {
             of: vec![
                 Predicate::ByArtist {
@@ -402,24 +361,23 @@ async fn a_list_that_cannot_be_asked_for_is_refused(via: Via) {
         None,
     );
     assert_eq!(
-        refused(client.call::<ListOpen>(&two).await),
+        refused(client.call::<AlbumsList>(&two).await),
         ErrorCode::Invalid
     );
     // Records on no record, and songs filed as a discography.
-    let records = open(ListKind::Albums, Predicate::NoRecord, None);
+    let records = list_params(Predicate::NoRecord, None);
     assert_eq!(
-        refused(client.call::<ListOpen>(&records).await),
+        refused(client.call::<AlbumsList>(&records).await),
         ErrorCode::Invalid
     );
-    let songs = open(
-        ListKind::Songs,
+    let songs = list_params(
         Predicate::ByArtist {
             artist_id: calla.artist_id,
         },
         Some(SortKey::Discography),
     );
     assert_eq!(
-        refused(client.call::<ListOpen>(&songs).await),
+        refused(client.call::<TracksList>(&songs).await),
         ErrorCode::Invalid
     );
 }
@@ -538,21 +496,14 @@ async fn an_album_is_its_tracks_in_order_with_its_other_versions(via: Via) {
 
     // A record of several artists names each song's own.
     let harbour = client
-        .call::<ListOpen>(&ListOpenParams {
-            kind: ListKind::Albums,
-            query: Query {
-                text: Some("Songs for the Harbour".to_owned()),
-                ..Query::default()
-            },
-            window: Some(Window {
-                offset: 0,
-                limit: 5,
-            }),
-            replaces: None,
+        .call::<AlbumsList>(&ListParams {
+            text: Some("Songs for the Harbour".to_owned()),
+            limit: Some(5),
+            ..ListParams::default()
         })
         .await
         .unwrap();
-    let harbour = tiles(&harbour)[0].clone();
+    let harbour = harbour.items[0].clone();
     let page = client
         .call::<AlbumsGet>(&AlbumGetParams {
             album: harbour.album,

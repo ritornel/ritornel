@@ -7,30 +7,12 @@
 use std::collections::HashMap;
 
 use ritornel_contract::{
-    AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, Format, GoneRow, Id, ListKind, Quality, Row,
-    SongRow, TrackCopy,
+    AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, Format, Id, Quality, SongRow, TrackCopy,
 };
 use rusqlite::Connection;
 
 use super::{fold, for_each_in};
 use crate::Error;
-
-/// The rows with these keys, in order.
-pub(super) fn read(
-    connection: &Connection,
-    kind: ListKind,
-    keys: &[i64],
-) -> Result<Vec<Row>, Error> {
-    match kind {
-        ListKind::Artists => artists(connection, keys),
-        ListKind::Albums => albums(connection, keys),
-        ListKind::Songs => songs(connection, keys),
-    }
-}
-
-fn gone() -> Row {
-    Row::Gone(GoneRow { gone: true })
-}
 
 fn id(bytes: [u8; 16]) -> Id {
     Id::from_bytes(bytes)
@@ -101,7 +83,10 @@ struct Records {
     tiles: HashMap<i64, ArtistTile>,
 }
 
-fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
+pub(super) fn artists(
+    connection: &Connection,
+    keys: &[i64],
+) -> Result<Vec<Option<ArtistRow>>, Error> {
     let mut found: HashMap<i64, (Id, Option<String>, Option<String>)> = HashMap::new();
     for_each_in(
         connection,
@@ -194,11 +179,10 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
         .collect();
     let tracks = track_counts(connection, &shown)?;
 
-    keys.iter()
+    Ok(keys
+        .iter()
         .map(|key| {
-            let Some((artist_id, name, sort_name)) = found.get(key) else {
-                return Ok(gone());
-            };
+            let (artist_id, name, sort_name) = found.get(key)?;
             let tiles = records.get(key).map(|records| &records.tiles);
             let album_count = tiles.map_or(0, HashMap::len) as u64;
             let track_count = tiles.map_or(0, |tiles| {
@@ -226,7 +210,7 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                         .and_then(|tile| tile.art.map(id))
                 })
             };
-            Ok(Row::Artist(ArtistRow {
+            Some(ArtistRow {
                 artist_id: (*artist_id).into(),
                 name: name.clone(),
                 sort_name: sort_name.clone(),
@@ -234,9 +218,9 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 track_count,
                 image_id: portrait.or_else(cover).map(Into::into),
                 portrait: portrait.is_some(),
-            }))
+            })
         })
-        .collect()
+        .collect())
 }
 
 /// How many tracks each of these releases has, and how long they are.
@@ -272,7 +256,10 @@ struct ShownRelease {
     art: Option<Id>,
 }
 
-fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
+pub(super) fn albums(
+    connection: &Connection,
+    keys: &[i64],
+) -> Result<Vec<Option<AlbumTile>>, Error> {
     let groups: Vec<i64> = keys.iter().copied().filter(|key| *key > 0).collect();
     let expanded: Vec<i64> = keys
         .iter()
@@ -390,18 +377,13 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     )?;
     let qualities = qualities(connection, &release_of)?;
 
-    keys.iter()
+    Ok(keys
+        .iter()
         .map(|key| {
-            let Some(release_key) = shown_of.get(key) else {
-                return Ok(gone());
-            };
-            let Some(release) = shown.get(release_key) else {
-                return Ok(gone());
-            };
+            let release_key = shown_of.get(key)?;
+            let release = shown.get(release_key)?;
             let (album, year, group) = if *key < 0 {
-                let Some((release_id, group)) = release_rows.get(&-key) else {
-                    return Ok(gone());
-                };
+                let (release_id, group) = release_rows.get(&-key)?;
                 (
                     AlbumRef::Release {
                         id: (*release_id).into(),
@@ -410,9 +392,7 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                     *group,
                 )
             } else {
-                let Some((group_id, _, first_year)) = group_rows.get(key) else {
-                    return Ok(gone());
-                };
+                let (group_id, _, first_year) = group_rows.get(key)?;
                 (
                     AlbumRef::ReleaseGroup {
                         id: (*group_id).into(),
@@ -422,7 +402,7 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 )
             };
             let (track_count, duration_ms) = tracks.get(release_key).copied().unwrap_or((0, 0));
-            Ok(Row::Album(AlbumTile {
+            Some(AlbumTile {
                 album,
                 title: release.title.clone(),
                 artist_credit: release
@@ -436,9 +416,9 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                     .map_or(1, |live| live.len().max(1) as u64),
                 image_id: release.art.map(Into::into),
                 quality: qualities.get(release_key).cloned(),
-            }))
+            })
         })
-        .collect()
+        .collect())
 }
 
 /// How good a format is, best last: lossless before lossy, then more bits,
@@ -545,7 +525,7 @@ struct Appearance {
     added_at: Option<i64>,
 }
 
-fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
+pub(super) fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Option<SongRow>>, Error> {
     let mut found: HashMap<i64, Appearance> = HashMap::new();
     for_each_in(
         connection,
@@ -584,8 +564,7 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     let credit_keys: Vec<i64> = found.values().filter_map(|song| song.credit).collect();
     let credits = credits(connection, &credit_keys)?;
 
-    // Plays, through the counted-plays index ("Queries" in
-    // docs/internals/history.md).
+    // Plays, shared with `link.totalsSince` ("Queries" in docs/internals/history.md).
     let recordings: Vec<i64> = found.values().map(|song| song.recording).collect();
     let mut plays: HashMap<i64, (u64, Option<i64>)> = HashMap::new();
     let mut said: HashMap<i64, ritornel_store::ratings::Said> = HashMap::new();
@@ -625,15 +604,14 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
         });
     })?;
 
-    keys.iter()
+    Ok(keys
+        .iter()
         .map(|key| {
-            let Some(song) = found.get(key) else {
-                return Ok(gone());
-            };
+            let song = found.get(key)?;
             let (play_count, last_played_at) =
                 plays.get(&song.recording).copied().unwrap_or((0, None));
             let said = said.get(&song.recording).copied().unwrap_or_default();
-            Ok(Row::Song(SongRow {
+            Some(SongRow {
                 track_id: song.public_id.into(),
                 recording_id: song.recording_id.into(),
                 release_id: song.release_id.map(Into::into),
@@ -650,7 +628,7 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 copies: copies.remove(key).unwrap_or_default(),
                 rating: said.rating.and_then(|value| u32::try_from(value).ok()),
                 loved: said.loved,
-            }))
+            })
         })
-        .collect()
+        .collect())
 }

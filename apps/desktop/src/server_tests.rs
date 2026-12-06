@@ -362,12 +362,12 @@ fn desktop_settings_wall_and_art_queries_run_against_real_server(cx: &mut gpui::
     );
     assert!(add_ok.load(Ordering::SeqCst));
 
-    // Wall replaces its live list view once the scan commits and emits `Event::List`.
-    wait_until(cx, "wall opened list view and loaded scanned rows", |cx| {
+    // Wall loads scanned rows once the library change event arrives.
+    wait_until(cx, "wall opened list and loaded scanned rows", |cx| {
         cx.executor().advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         wall.read_with(cx, |wall, _| {
-            wall.has_open_view() && wall.row_total() >= 1 && wall.loaded_rows() >= 1
+            wall.is_open() && wall.row_total() >= 1 && wall.loaded_rows() >= 1
         })
     });
 

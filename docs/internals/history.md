@@ -112,7 +112,7 @@ Local calendar fields (`local_date` as `YYYYMMDD`, `month_day` as `MMDD`, `local
 
 ## Queries
 
-History views query `play_event` directly using its partial indexes (`play_event_recent`, `play_event_counted`, `play_event_on_this_day`), and the lists of what was heard read each play's links to it ("History by artist and album"); there is no rollup table to keep in sync:
+History queries read `play_event` directly using its partial indexes (`play_event_recent`, `play_event_counted`, `play_event_on_this_day`), while the lists of what was heard read each play's links to it ("History by artist and album"); there is no per-play-history rollup table to keep in sync. Separately, `link.totalsSince` paginates `listener_recording_state` and `album_play_totals` by their revision keyset indexes `(updated_at_revision, listener_id, ...)`:
 
 | Query / Module | Behavior |
 |---|---|

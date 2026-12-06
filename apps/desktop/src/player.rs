@@ -20,18 +20,17 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Entity, Subscription, Task};
 use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{
-    AlbumsGet, LibrarySetRating, ListClose, ListOpen, Method, PlaybackGet, PlaybackJump,
-    PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSetMediaTarget,
-    PlaybackSkip, QueueEdit, QueueWindow,
+    AlbumsGet, LibrarySetRating, Method, PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay,
+    PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSetMediaTarget, PlaybackSkip, QueueEdit,
+    QueueWindow,
 };
 use ritornel_contract::{
-    AlbumGetParams, AlbumRef, ContextKind, ErrorCode, FILTER_VERSION, Filter, Id, ListKind,
-    ListOpenParams, MediaTarget, PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams,
-    PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
-    PlaybackSkipParams, PlaybackState, PlaybackStatus, Predicate, ProgressEvent, Query,
-    QueueAddParams, QueueEditParams, QueueEntry, QueueMoveParams, QueueOrder, QueuePlace,
-    QueueRemoveParams, QueueWindowParams, RatingSetParams, Repeat, SkipDirection, Sort, SortKey,
-    Topic, TrackSummary, ViewParams,
+    AlbumGetParams, AlbumRef, ContextKind, ErrorCode, FILTER_VERSION, Filter, Id, MediaTarget,
+    PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackJumpParams,
+    PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
+    PlaybackStatus, Predicate, ProgressEvent, QueryCollection, QueueAddParams, QueueEditParams,
+    QueueEntry, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams,
+    RatingSetParams, Repeat, SkipDirection, SortKey, Topic, TrackSummary,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -1599,60 +1598,36 @@ impl Player {
         })
     }
 
-    /// An artist's songs, record by record, as a view their page's Play plays.
-    fn artist_songs(
-        &mut self,
-        artist: Id,
-        cx: &mut Context<Self>,
-    ) -> Task<Option<(PlaySource, PlayContext, String)>> {
-        let opened = self.send::<ListOpen>(
-            ListOpenParams {
-                kind: ListKind::Songs,
-                query: Query {
-                    filter: Some(Filter {
-                        version: FILTER_VERSION,
-                        predicate: Predicate::ByArtist {
-                            artist_id: artist.into(),
-                        },
-                    }),
-                    sort: Some(vec![Sort {
-                        key: SortKey::Album,
-                    }]),
-                    ..Query::default()
-                },
-                window: None,
-                replaces: None,
+    /// An artist's songs, record by record, as a query their page's Play plays.
+    fn artist_songs(artist: Id) -> (PlaySource, PlayContext) {
+        (
+            PlaySource::Query {
+                collection: QueryCollection::Tracks,
+                sort: Some(SortKey::Album),
+                filter: Some(Filter {
+                    version: FILTER_VERSION,
+                    predicate: Predicate::ByArtist {
+                        artist_id: artist.into(),
+                    },
+                }),
+                text: None,
+                start_track_id: None,
             },
-            cx,
-        );
-        cx.spawn(async move |_, _| {
-            let opened = opened.await?;
-            Some((
-                PlaySource::View {
-                    view: opened.view.clone(),
-                },
-                PlayContext::of(ContextKind::Artist, Some(artist)),
-                opened.view,
-            ))
-        })
+            PlayContext::of(ContextKind::Artist, Some(artist)),
+        )
     }
 
     /// What a record's or an artist's menu does: queue it, play it or shuffle it.
     pub(crate) fn many(&mut self, many: Many, doing: Doing, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let read = match &many {
-                Many::Record { album, .. } => this
-                    .update(cx, |player, cx| player.record_songs(*album, cx))
-                    .ok()?
-                    .await
-                    .map(|(source, context)| (source, context, None)),
-                Many::Artist { id, .. } => this
-                    .update(cx, |player, cx| player.artist_songs(*id, cx))
-                    .ok()?
-                    .await
-                    .map(|(source, context, view)| (source, context, Some(view))),
+            let (source, context) = match &many {
+                Many::Record { album, .. } => {
+                    this.update(cx, |player, cx| player.record_songs(*album, cx))
+                        .ok()?
+                        .await?
+                }
+                Many::Artist { id, .. } => Self::artist_songs(*id),
             };
-            let (source, context, view) = read?;
             let name = format!("“{}”", many.name());
             let done = this
                 .update(cx, |player, cx| match doing {
@@ -1663,12 +1638,6 @@ impl Player {
                 })
                 .ok()?;
             done.await;
-            if let Some(view) = view {
-                this.update(cx, |player, cx| {
-                    player.send::<ListClose>(ViewParams { view }, cx).detach();
-                })
-                .ok();
-            }
             Some(())
         })
         .detach();

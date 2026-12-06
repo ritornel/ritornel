@@ -575,10 +575,9 @@ impl Fake {
                 device.ok_or_else(none)?;
                 with(json!({}))
             }
-            "list.open" => json!({
-                "view": "v", "total": 0, "libraryRevision": 1, "offset": 0, "rows": [],
+            "albums.list" | "artists.list" | "tracks.list" => json!({
+                "total": 0, "offset": 0, "catalogRevision": 1, "libraryRevision": 1, "items": [],
             }),
-            "list.close" => json!({ "closed": true }),
             _ => return Err(refusal(ErrorCode::Unsupported, "")),
         })
     }
@@ -2744,13 +2743,13 @@ fn a_question_that_failed_is_asked_again_with_the_next_read(cx: &mut TestAppCont
     }];
     let fake = Fake::with(vec![device]);
     fake.there().run_rows = vec![failed(2, "no_space")];
-    for method in ["devices.actions", "list.open"] {
+    for method in ["devices.actions", "albums.list"] {
         fake.refuse(method, Some(refusal(ErrorCode::Unavailable, "")));
     }
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.until(|fake| !fake.asked("list.open").is_empty());
-    for method in ["devices.actions", "list.open"] {
+    open.until(|fake| !fake.asked("albums.list").is_empty());
+    for method in ["devices.actions", "albums.list"] {
         open.fake.refuse(method, None);
     }
     open.heard(1, &[DeviceChange::State], None);
@@ -2759,7 +2758,7 @@ fn a_question_that_failed_is_asked_again_with_the_next_read(cx: &mut TestAppCont
     assert!(!open.drawn("notice"), "listed again");
     open.heard(1, &[DeviceChange::State], None);
     open.settle();
-    open.until(|fake| fake.asked("list.open").len() >= 2);
+    open.until(|fake| fake.asked("albums.list").len() >= 2);
 
     // So is more of a list that is there already.
     open.fake

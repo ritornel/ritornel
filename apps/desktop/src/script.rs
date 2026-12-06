@@ -60,8 +60,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AsyncApp, TouchPhase, px, size};
-use ritornel_contract::methods::{ListClose, ListOpen};
-use ritornel_contract::{ListKind, ListOpenParams, Query, Row, ViewParams, Window};
+use ritornel_contract::methods::{AlbumsList, ArtistsList};
+use ritornel_contract::{AlbumTile, ArtistRow, ListParams};
 
 use crate::shell::{MainWindow, Shell};
 
@@ -543,9 +543,9 @@ enum Target {
     Album,
 }
 
-/// Looks up an artist or album by exact name via a temporary 50-row server
-/// list view (closing the view even on a miss) and opens its page in `window`,
-/// or logs a miss to stderr. Does nothing when no server session is attached.
+/// Looks up an artist or album by exact name via stateless `{artists,albums}.list`
+/// (up to 50 matches) and opens its page in `window`, or logs a miss to stderr.
+/// Does nothing when no server session is attached.
 async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, rest: &str) {
     let wanted = rest.trim();
     let net = window
@@ -557,40 +557,41 @@ async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, 
     let Some(net) = net else { return };
     let client = Arc::clone(&net.client);
     let text = wanted.to_owned();
-    let kind = match target {
-        Target::Artist => ListKind::Artists,
-        Target::Album => ListKind::Albums,
-    };
+    enum Found {
+        Artist(ArtistRow),
+        Album(AlbumTile),
+    }
+
     let found = net
         .rt()
         .spawn(async move {
-            let opened = client
-                .call::<ListOpen>(&ListOpenParams {
-                    kind,
-                    query: Query {
-                        text: Some(text.clone()),
-                        ..Query::default()
-                    },
-                    window: Some(Window {
-                        offset: 0,
-                        limit: 50,
-                    }),
-                    replaces: None,
-                })
-                .await
-                .ok()?;
-            let _ = client
-                .call::<ListClose>(&ViewParams {
-                    view: opened.view.clone(),
-                })
-                .await;
-            opened.rows.into_iter().find(|row| match (target, row) {
-                (Target::Artist, Row::Artist(artist)) => {
-                    artist.name.as_deref() == Some(text.as_str())
-                }
-                (Target::Album, Row::Album(tile)) => tile.title.as_deref() == Some(text.as_str()),
-                _ => false,
-            })
+            let params = ListParams {
+                text: Some(text.clone()),
+                filter: None,
+                sort: None,
+                offset: 0,
+                limit: Some(50),
+                include_sections: None,
+                as_of_ms: None,
+            };
+            match target {
+                Target::Artist => client
+                    .call::<ArtistsList>(&params)
+                    .await
+                    .ok()?
+                    .items
+                    .into_iter()
+                    .find(|artist| artist.name.as_deref() == Some(text.as_str()))
+                    .map(Found::Artist),
+                Target::Album => client
+                    .call::<AlbumsList>(&params)
+                    .await
+                    .ok()?
+                    .items
+                    .into_iter()
+                    .find(|tile| tile.title.as_deref() == Some(text.as_str()))
+                    .map(Found::Album),
+            }
         })
         .await
         .ok()
@@ -599,7 +600,7 @@ async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, 
         let _ = window.update(cx, |root, window, cx| {
             if let Some(shell) = shell_of(root, cx) {
                 shell.update(cx, |shell, cx| match row {
-                    Row::Artist(artist) => {
+                    Found::Artist(artist) => {
                         shell.open_artist(
                             artist.artist_id.into(),
                             wanted.to_owned().into(),
@@ -607,11 +608,10 @@ async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, 
                             cx,
                         );
                     }
-                    Row::Album(tile) => {
+                    Found::Album(tile) => {
                         let row = Arc::new(crate::wall::TileRow::of_album(tile));
                         shell.open_album(row, None, None, window, cx);
                     }
-                    _ => {}
                 });
             }
         });

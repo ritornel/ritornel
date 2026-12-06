@@ -11,18 +11,20 @@ use std::sync::atomic::Ordering;
 
 use ritornel_contract::methods::{
     Method, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
-    PlaybackSkip, PlaybackStop, QueueEdit,
+    PlaybackSkip, PlaybackStop, PlayerLoadTracks, QueueEdit, TracksList, TracksLocate,
 };
 use ritornel_contract::{
-    ContextKind, CopyInUse, ErrorCode, Id, LinkPlayerEvent, ListKind, OutputInfo, OutputMode,
-    OutputProblem, PlayContext, PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent,
-    PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
-    PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent, QueueAddParams,
-    QueueClearParams, QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder,
-    QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, Repeat, RpcError,
-    SkipDirection, Source, SourceItems, SourcesItemsParams, TrackSummary,
+    ContextKind, CopyInUse, ErrorCode, Filter, Id, LinkPlayerEvent, ListParams, LoadTracksAction,
+    Located, OutputInfo, OutputMode, OutputProblem, Page, PlayContext, PlaySource, PlaybackChanged,
+    PlaybackCommandParams, PlaybackEvent, PlaybackJumpParams, PlaybackPlayParams,
+    PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus,
+    PlayerLoadTracksParams, ProgressEvent, QueryCollection, QueueAddParams, QueueClearParams,
+    QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
+    QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, Repeat, RpcError, SkipDirection,
+    SongRow, SortKey, Source, SourceItems, SourcesItemsParams, TrackId, TrackLocateTarget,
+    TrackSummary, TracksLocateParams,
 };
-use ritornel_engine::{Command, LibraryStore, ServerStore};
+use ritornel_engine::{Command, Fingerprint, LibraryStore, MAX_PAGE_ROWS, ServerStore};
 use ritornel_playback::{
     self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
     PlayerEvent, PlayerState, Request, Settings, Status, TrackDisplay, folder_tracks,
@@ -33,7 +35,7 @@ use tracing::{error, warn};
 use crate::hub_catalog::{FetchFailure, HubCatalog, LocalHubCatalog};
 
 use super::external::{External, LiveView, PlayerGuard, Slot};
-use super::lists::expired;
+use super::lists::list_error;
 use super::{Core, StoreHandles, Stores, fingerprint};
 use crate::session::Session;
 
@@ -51,12 +53,12 @@ fn local_catalog<'a>(
     }
 }
 
-/// The most rows a view read from the hub to be played may have.
-pub(super) const MAX_VIEW_FROM_HUB: usize = 20_000;
+/// The most tracks a query read from the hub to be played may have.
+pub(super) const MAX_QUERY_FROM_HUB: usize = 20_000;
 
-/// The rows one window of a view read from the hub asks for: the most the
-/// contract sends at once.
-const MAX_WINDOW_ROWS: usize = crate::views::MAX_WINDOW_ROWS as usize;
+/// Explicit `Unavailable` detail reason returned when `query_from_hub` cannot
+/// reach an open direct session (e.g. closed concurrently, or a hub link fallback).
+pub(super) const PLAYBACK_QUERY_SESSION_CLOSED_REASON: &str = "query_session_closed";
 
 /// The most queue entries one `queue.window` returns.
 const MAX_WINDOW: u32 = 500;
@@ -67,6 +69,25 @@ fn unsigned(number: i64) -> u64 {
 
 pub(super) fn signed(number: u64) -> i64 {
     i64::try_from(number).unwrap_or(i64::MAX)
+}
+
+fn forward_typed<M: Method>(
+    uplink: &Arc<crate::uplink::Uplink>,
+    session: &Arc<Session>,
+    params: &M::Params,
+) -> Result<M::Result, RpcError> {
+    let val = serde_json::to_value(params)
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    serde_json::from_value(uplink.forward(session, M::NAME, Some(val))?)
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+}
+
+fn queue_place(place: QueuePlace) -> Place {
+    match place {
+        QueuePlace::Next => Place::Next,
+        QueuePlace::End => Place::End,
+        QueuePlace::After { entry_id } => Place::After(entry_id.into()),
+    }
 }
 
 /// Repeat, as the engine has it.
@@ -946,57 +967,106 @@ impl Core {
         self.dir.root().join("cache").join("audio")
     }
 
-    /// The songs of a view the session holds at the hub, in order, preserving
-    /// `None` for gone rows so start-index checks match [`Self::songs_from_view`].
-    fn view_from_hub(&self, session: &Session, view: &str) -> Result<Vec<Option<Id>>, RpcError> {
-        let (Some(uplink), Some(session)) = (self.uplink(), self.shared(session)) else {
-            return Err(expired(view));
+    /// Resolves a `PlaySource::Query` on the hub via `tracks.list`.
+    fn query_from_hub(
+        &self,
+        session: &Session,
+        collection: QueryCollection,
+        sort: Option<SortKey>,
+        filter: Option<&Filter>,
+        text: Option<&str>,
+        start_track_id: Option<TrackId>,
+    ) -> Result<(Vec<Id>, Option<usize>), RpcError> {
+        let QueryCollection::Tracks = collection;
+        let uplink = self
+            .uplink()
+            .ok_or_else(|| refused(ritornel_engine::Error::NoLibrary))?;
+        let session = self.shared(session).ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::Unavailable,
+                "the playback query session is closed",
+            )
+            .with_detail("reason", PLAYBACK_QUERY_SESSION_CLOSED_REASON)
+        })?;
+        let check_lib =
+            sort == Some(SortKey::Plays) || filter.is_some_and(Filter::reads_mutable_state);
+        let as_of_ms = filter
+            .is_some_and(Filter::reads_relative_time)
+            .then(|| self.clock.now_ms());
+        let drifted = |snap: Option<(u64, u64)>, cat: u64, lib: u64| {
+            snap.is_some_and(|(c, l)| cat != c || (check_lib && lib != l))
         };
-        let (mut ids, mut offset) = (Vec::new(), 0_usize);
-        loop {
-            let remaining = MAX_VIEW_FROM_HUB.saturating_sub(offset);
-            let limit = if remaining == 0 {
-                1
-            } else {
-                remaining.min(MAX_WINDOW_ROWS)
-            };
-            let params = serde_json::json!({
-                "view": view,
-                "offset": offset,
-                "limit": limit,
-            });
-            let window: ritornel_contract::ListWindow =
-                serde_json::from_value(uplink.forward(&session, "list.window", Some(params))?)
-                    .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))?;
-            if window.rows.is_empty() {
-                break;
-            }
-            if remaining == 0 || offset + window.rows.len() > MAX_VIEW_FROM_HUB {
-                return Err(RpcError::new(
-                    ErrorCode::Invalid,
-                    format!("a remote player accepts at most {MAX_VIEW_FROM_HUB} view rows"),
-                ));
-            }
-            let got = window.rows.len();
-            offset += got;
-            for row in window.rows {
-                match row {
-                    ritornel_contract::Row::Song(song) => ids.push(Some(song.track_id.into())),
-                    // Preserve gone slots so start checks match songs_from_view.
-                    ritornel_contract::Row::Gone(_) => ids.push(None),
-                    _ => {
-                        return Err(RpcError::new(
-                            ErrorCode::Invalid,
-                            "only a list of songs can be played",
-                        ));
-                    }
+        'retry: for _ in 0..3 {
+            let (mut tracks, mut offset, mut snap) = (Vec::new(), 0_usize, None);
+            loop {
+                let rem = MAX_QUERY_FROM_HUB.saturating_sub(offset);
+                let limit = rem.clamp(1, MAX_PAGE_ROWS as usize);
+                let page: Page<SongRow> = forward_typed::<TracksList>(
+                    &uplink,
+                    &session,
+                    &ListParams {
+                        text: text.map(str::to_owned),
+                        filter: filter.cloned(),
+                        sort,
+                        as_of_ms,
+                        offset: offset as u64,
+                        limit: Some(limit as u64),
+                        include_sections: None,
+                    },
+                )?;
+                if drifted(snap, page.catalog_revision, page.library_revision) {
+                    continue 'retry;
+                }
+                snap.get_or_insert((page.catalog_revision, page.library_revision));
+                if page.items.is_empty() {
+                    break;
+                }
+                if rem == 0 || offset + page.items.len() > MAX_QUERY_FROM_HUB {
+                    return Err(RpcError::new(
+                        ErrorCode::Invalid,
+                        format!("a remote player accepts at most {MAX_QUERY_FROM_HUB} tracks"),
+                    ));
+                }
+                let got = page.items.len();
+                offset += got;
+                tracks.extend(page.items.into_iter().map(|s| Id::from(s.track_id)));
+                if (offset as u64) >= page.total || got < limit {
+                    break;
                 }
             }
-            if got < limit {
-                break;
+            let Some(track_id) = start_track_id else {
+                return Ok((tracks, None));
+            };
+            if let Some(pos) = tracks.iter().position(|&id| id == Id::from(track_id)) {
+                return Ok((tracks, Some(pos)));
             }
+            let located: Located = forward_typed::<TracksLocate>(
+                &uplink,
+                &session,
+                &TracksLocateParams {
+                    text: text.map(str::to_owned),
+                    filter: filter.cloned(),
+                    sort,
+                    as_of_ms,
+                    target: TrackLocateTarget::Track { track_id },
+                },
+            )?;
+            if drifted(snap, located.catalog_revision, located.library_revision) {
+                continue;
+            }
+            let pos = located
+                .index
+                .and_then(|idx| usize::try_from(idx).ok())
+                .filter(|&p| p < tracks.len())
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::NotFound, "that song is not in the query")
+                })?;
+            return Ok((tracks, Some(pos)));
         }
-        Ok(ids)
+        Err(RpcError::new(
+            ErrorCode::Unavailable,
+            "the catalog changed while resolving the query",
+        ))
     }
 
     /// Drains/shuts down `on`, cancels Now Playing, and clears `live` and
@@ -1067,10 +1137,18 @@ impl Core {
     /// A request for the player: the command, and how its answer is
     /// written.
     fn request<M: Method>(&self, key: Id, params: &M::Params) -> Result<Request, RpcError> {
+        self.request_with_fingerprint::<M>(key, fingerprint::<M>(params)?)
+    }
+
+    fn request_with_fingerprint<M: Method>(
+        &self,
+        key: Id,
+        fp: Fingerprint,
+    ) -> Result<Request, RpcError> {
         Ok(Request {
             command: Command {
                 id: key,
-                fingerprint: fingerprint::<M>(params)?,
+                fingerprint: fp,
             },
             method: M::NAME,
             answer: Box::new(move |summary| {
@@ -1130,24 +1208,24 @@ impl Core {
         let Some((state, playing)) = snapshot else {
             return Ok((Vec::new(), rx));
         };
-        let queue_revision = state.queue_revision;
-        let progress = state.entry_id.map(|entry_id| ProgressEvent {
-            player_id: None,
-            entry_id,
-            position_ms: state.position_ms,
-            playing,
-        });
         let mut events = vec![
             LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
                 player_id: None,
-                state,
+                state: state.clone(),
             })),
             LinkPlayerEvent::Queue(QueueEvent {
                 player_id: None,
-                queue_revision,
+                queue_revision: state.queue_revision,
             }),
         ];
-        events.extend(progress.map(LinkPlayerEvent::Progress));
+        if let Some(entry_id) = state.entry_id {
+            events.push(LinkPlayerEvent::Progress(ProgressEvent {
+                player_id: None,
+                entry_id,
+                position_ms: state.position_ms,
+                playing,
+            }));
+        }
         Ok((events, rx))
     }
 
@@ -1163,26 +1241,39 @@ impl Core {
         Err(on.empty())
     }
 
+    fn answered_before_fp(
+        handles: &StoreHandles,
+        method_name: &str,
+        key: Id,
+        fp: Fingerprint,
+    ) -> Result<Option<PlaybackChanged>, RpcError> {
+        let command = Command {
+            id: key,
+            fingerprint: fp,
+        };
+        let Some(stored) = handles.server.stored_result(command).map_err(refused)? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&stored).map(Some).map_err(|error| {
+            RpcError::new(
+                ErrorCode::Internal,
+                format!("the stored result of {method_name} could not be read: {error}"),
+            )
+        })
+    }
+
     /// What a command carried out before answered, read before anything it
-    /// names is resolved, as the view it played from may have ended since.
+    /// names is resolved, as the query it played from may have changed since.
     /// The write checks again, for one sent twice at once.
     fn answered_before<M: Method>(
         handles: &StoreHandles,
         key: Id,
         params: &M::Params,
     ) -> Result<Option<PlaybackChanged>, RpcError> {
-        let command = Command {
-            id: key,
-            fingerprint: fingerprint::<M>(params)?,
-        };
-        let Some(stored) = handles.server.stored_result(command).map_err(refused)? else {
-            return Ok(None);
-        };
-        Self::parse_stored::<M>(&stored).map(Some)
+        Self::answered_before_fp(handles, M::NAME, key, fingerprint::<M>(params)?)
     }
 
-    /// The tracks a source names. A view's rows the library no longer has
-    /// are left out, and the start moves with them.
+    /// The tracks a source names.
     fn source_tracks(
         &self,
         handles: &StoreHandles,
@@ -1199,18 +1290,14 @@ impl Core {
             )),
             PlaySource::Release { release_id } => {
                 let id = Id::from(*release_id);
-                let local = handles
-                    .library
-                    .as_deref()
-                    .map(|library| library.release_tracks(id).map_err(refused));
-                let tracks = match local {
-                    Some(result) => result?,
+                let tracks = match handles.library.as_deref() {
+                    Some(lib) => lib.release_tracks(id),
                     None => self
                         .hub_catalog()
                         .ok_or_else(|| refused(ritornel_engine::Error::NoLibrary))?
-                        .release_tracks(id)
-                        .map_err(refused)?,
+                        .release_tracks(id),
                 }
+                .map_err(refused)?
                 .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "no such release"))?;
                 Ok((
                     tracks.iter().map(|track| track.appearance).collect(),
@@ -1218,58 +1305,46 @@ impl Core {
                     start,
                 ))
             }
-            // On a satellite the view is held at the hub, and read from it.
-            PlaySource::View { view } if self.uplink().is_some() => {
-                let ids = self.view_from_hub(session, view)?;
-                Self::resolve_view_ids(ids, start)
+            PlaySource::Query {
+                collection,
+                sort,
+                filter,
+                text,
+                start_track_id,
+            } => {
+                if start.is_some() && start_track_id.is_some() {
+                    return Err(RpcError::new(
+                        ErrorCode::Invalid,
+                        "specify either start or startTrackId, not both",
+                    ));
+                }
+                let (tracks, query_start) = if self.uplink().is_some() {
+                    self.query_from_hub(
+                        session,
+                        *collection,
+                        *sort,
+                        filter.as_ref(),
+                        text.as_deref(),
+                        *start_track_id,
+                    )?
+                } else {
+                    let library = handles
+                        .library
+                        .as_deref()
+                        .ok_or_else(|| refused(ritornel_engine::Error::NoLibrary))?;
+                    library
+                        .resolve_playback_query(
+                            *collection,
+                            *sort,
+                            filter.as_ref(),
+                            text.as_deref(),
+                            *start_track_id,
+                        )
+                        .map_err(list_error)?
+                };
+                Ok((tracks, (ContextKind::Query, None), query_start.or(start)))
             }
-            PlaySource::View { view } => {
-                Self::songs_from_view(handles.library.as_deref(), session, view, start, None)
-            }
         }
-    }
-
-    fn resolve_view_ids(ids: Vec<Option<Id>>, start: Option<usize>) -> Result<Resolved, RpcError> {
-        if let Some(start) = start
-            && ids.get(start).is_some_and(Option::is_none)
-        {
-            return Err(RpcError::new(ErrorCode::NotFound, "that song is gone"));
-        }
-        let moved = start.map(|start| {
-            ids.iter()
-                .take(start)
-                .filter(|found| found.is_some())
-                .count()
-        });
-        let tracks = ids.into_iter().flatten().collect();
-        Ok((tracks, (ContextKind::Query, None), moved))
-    }
-
-    pub(super) fn songs_from_view(
-        library: Option<&LibraryStore>,
-        session: &Session,
-        view: &str,
-        start: Option<usize>,
-        max_rows: Option<usize>,
-    ) -> Result<Resolved, RpcError> {
-        let resolved = session.view(view).ok_or_else(|| expired(view))?;
-        if resolved.kind != ListKind::Songs {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                "only a list of songs can be played",
-            ));
-        }
-        if let Some(max) = max_rows
-            && resolved.ids.len() > max
-        {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                format!("a remote player accepts at most {max} view rows"),
-            ));
-        }
-        let library = library.ok_or_else(|| refused(ritornel_engine::Error::NoLibrary))?;
-        let ids = library.song_ids(&resolved.ids).map_err(refused)?;
-        Self::resolve_view_ids(ids, start)
     }
 
     /// Resolves tracks, context, start index, and satellite validation before
@@ -1281,18 +1356,26 @@ impl Core {
         source: &PlaySource,
         start: Option<u32>,
         context: Option<PlayContext>,
-        tracks_known: bool,
     ) -> Result<(Resolved, bool), RpcError> {
         let (tracks, default_context, start) =
             self.source_tracks(handles, session, source, start)?;
-        let already_known =
-            tracks_known || matches!(source, PlaySource::View { .. } | PlaySource::Release { .. });
+        let already_known = matches!(
+            source,
+            PlaySource::Query { .. } | PlaySource::Release { .. }
+        );
         let validated = !already_known && self.validate_satellite_tracks(handles, &tracks)?;
         if !tracks.is_empty() {
             self.ensure_satellite_listener(handles)?;
         }
         let context = context.map_or(default_context, |c| (c.kind(), c.reference()));
         Ok(((tracks, context, start), already_known || validated))
+    }
+
+    fn ensure_player(&self, on: &Slot) -> Result<(), RpcError> {
+        if on.external.is_none() && !self.has_player() {
+            return Err(no_player());
+        }
+        Ok(())
     }
 
     fn precheck_player<M: Method>(
@@ -1302,10 +1385,54 @@ impl Core {
         key: Id,
         params: &M::Params,
     ) -> Result<Option<PlaybackChanged>, RpcError> {
-        if on.external.is_none() && !self.has_player() {
-            return Err(no_player());
-        }
+        self.ensure_player(on)?;
         Self::answered_before::<M>(handles, key, params)
+    }
+
+    fn apply_load_action<M: Method>(
+        &self,
+        handles: &StoreHandles,
+        on: &Slot,
+        session: &Session,
+        cmd: (Id, Fingerprint),
+        loaded: (Vec<Id>, (ContextKind, Option<Id>), bool),
+        action: LoadTracksAction,
+    ) -> Result<PlaybackChanged, RpcError> {
+        let ((key, fp), (tracks, context, known), actor) = (cmd, loaded, session.public_id());
+        let context = (context_kind(context.0), context.1);
+        self.command_with_fingerprint::<M>(handles, on, key, fp, |p, r, s, l| match action {
+            LoadTracksAction::Play { start, shuffle } => p.play(
+                r,
+                PlayTracks {
+                    tracks,
+                    start: start.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                    context,
+                    actor,
+                    shuffle,
+                    known,
+                },
+                s,
+                l,
+            ),
+            LoadTracksAction::Add {
+                place,
+                expected_revision,
+                play_if_empty,
+            } => p.add(
+                r,
+                expected_revision.map(signed),
+                AddTracks {
+                    known,
+                    tracks,
+                    place: queue_place(place),
+                    context,
+                    actor,
+                    play_if_empty: play_if_empty.unwrap_or(false),
+                },
+                s,
+                l,
+            ),
+        })
     }
 
     pub(super) fn playback_play(
@@ -1314,11 +1441,9 @@ impl Core {
         on: &Slot,
         session: &Session,
         params: &PlaybackPlayParams,
-        tracks_known: bool,
     ) -> Result<PlaybackChanged, RpcError> {
-        if let Some(answer) =
-            self.precheck_player::<PlaybackPlay>(handles, on, params.command_id.into(), params)?
-        {
+        let key: Id = params.command_id.into();
+        if let Some(answer) = self.precheck_player::<PlaybackPlay>(handles, on, key, params)? {
             return Ok(answer);
         }
         let ((tracks, context, start), known) = self.resolve_tracks(
@@ -1327,22 +1452,50 @@ impl Core {
             &params.source,
             params.start,
             params.context,
-            tracks_known,
         )?;
-        let what = PlayTracks {
-            tracks,
-            start,
-            context: (context_kind(context.0), context.1),
-            actor: session.public_id(),
-            shuffle: params.shuffle,
-            known,
-        };
-        self.command::<PlaybackPlay>(
+        self.apply_load_action::<PlaybackPlay>(
             handles,
             on,
-            params.command_id.into(),
-            params,
-            |player, request, server, library| player.play(request, what, server, library),
+            session,
+            (key, fingerprint::<PlaybackPlay>(params)?),
+            (tracks, context, known),
+            LoadTracksAction::Play {
+                start: start.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+                shuffle: params.shuffle,
+            },
+        )
+    }
+
+    /// `player.loadTracks`: applies hub-resolved tracks on a linked satellite player.
+    pub(super) fn player_load_tracks(
+        &self,
+        handles: &StoreHandles,
+        on: &Slot,
+        session: &Session,
+        params: &PlayerLoadTracksParams,
+    ) -> Result<PlaybackChanged, RpcError> {
+        self.ensure_player(on)?;
+        let key: Id = params.command_id.into();
+        let effective_fp = ritornel_contract::hex::decode_array::<32>(&params.command_fingerprint)
+            .map(Fingerprint::from_bytes)
+            .ok_or_else(|| RpcError::new(ErrorCode::Invalid, "invalid commandFingerprint"))?;
+        if let Some(answer) =
+            Self::answered_before_fp(handles, PlayerLoadTracks::NAME, key, effective_fp)?
+        {
+            return Ok(answer);
+        }
+        let tracks: Vec<Id> = params.track_ids.iter().map(|&id| id.into()).collect();
+        if !tracks.is_empty() {
+            self.ensure_satellite_listener(handles)?;
+        }
+        let context = (params.context.kind(), params.context.reference());
+        self.apply_load_action::<PlayerLoadTracks>(
+            handles,
+            on,
+            session,
+            (key, effective_fp),
+            (tracks, context, true),
+            params.action,
         )
     }
 
@@ -1519,7 +1672,23 @@ impl Core {
             Option<&dyn Catalog>,
         ) -> Result<Done, ritornel_engine::Error>,
     ) -> Result<PlaybackChanged, RpcError> {
-        let request = self.request::<M>(key, params)?;
+        self.command_with_fingerprint::<M>(handles, on, key, fingerprint::<M>(params)?, act)
+    }
+
+    fn command_with_fingerprint<M: Method>(
+        &self,
+        handles: &StoreHandles,
+        on: &Slot,
+        key: Id,
+        fp: Fingerprint,
+        act: impl FnOnce(
+            &mut Player,
+            Request,
+            &ServerStore,
+            Option<&dyn Catalog>,
+        ) -> Result<Done, ritornel_engine::Error>,
+    ) -> Result<PlaybackChanged, RpcError> {
+        let request = self.request_with_fingerprint::<M>(key, fp)?;
         let done =
             self.with_player(on.lock_player()?, handles, on, |player, server, library| {
                 let done = act(player, request, server, library)?;
@@ -1646,40 +1815,25 @@ impl Core {
         session: &Session,
         edit: &QueueEditParams,
         params: &QueueAddParams,
-        tracks_known: bool,
     ) -> Result<PlaybackChanged, RpcError> {
-        if let Some(answer) =
-            self.precheck_player::<QueueEdit>(handles, on, params.command_id.into(), edit)?
-        {
+        let key: Id = params.command_id.into();
+        if let Some(answer) = self.precheck_player::<QueueEdit>(handles, on, key, edit)? {
             return Ok(answer);
         }
-        let ((tracks, context, _), known) = self.resolve_tracks(
-            handles,
-            session,
-            &params.source,
-            None,
-            params.context,
-            tracks_known,
-        )?;
-        let what = AddTracks {
-            known,
-            tracks,
-            place: match params.place {
-                QueuePlace::Next => Place::Next,
-                QueuePlace::End => Place::End,
-                QueuePlace::After { entry_id } => Place::After(entry_id.into()),
-            },
-            context: (context_kind(context.0), context.1),
-            actor: session.public_id(),
-            play_if_empty: params.play_if_empty.unwrap_or(false),
+        let action = LoadTracksAction::Add {
+            place: params.place,
+            expected_revision: params.expected_revision,
+            play_if_empty: params.play_if_empty,
         };
-        let expected = params.expected_revision.map(signed);
-        self.command::<QueueEdit>(
+        let ((tracks, context, _), known) =
+            self.resolve_tracks(handles, session, &params.source, None, params.context)?;
+        self.apply_load_action::<QueueEdit>(
             handles,
             on,
-            params.command_id.into(),
-            edit,
-            |player, request, server, library| player.add(request, expected, what, server, library),
+            session,
+            (key, fingerprint::<QueueEdit>(edit)?),
+            (tracks, context, known),
+            action,
         )
     }
 
@@ -1712,11 +1866,7 @@ impl Core {
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
         let entries: Vec<Id> = params.entry_ids.iter().map(|&id| id.into()).collect();
-        let place = match params.place {
-            QueuePlace::Next => Place::Next,
-            QueuePlace::End => Place::End,
-            QueuePlace::After { entry_id } => Place::After(entry_id.into()),
-        };
+        let place = queue_place(params.place);
         self.command::<QueueEdit>(
             handles,
             on,

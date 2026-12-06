@@ -294,18 +294,9 @@ pub struct Limits {
     /// The largest frame the server reads, in bytes. It closes a socket
     /// that sends a larger one.
     pub max_message_bytes: u64,
-    /// How many views a session may hold. Opening one more ends the one
-    /// used least recently, and a call on it fails with `view_expired`.
-    /// 0 from a server that has no lists.
+    /// The most items one `{artists,albums,tracks}.list` page sends.
     #[serde(default)]
-    pub max_views: u32,
-    /// The most rows one `list.window` sends.
-    #[serde(default)]
-    pub max_window_rows: u32,
-    /// How long a view lasts unused, in milliseconds, before the server
-    /// ends it.
-    #[serde(default)]
-    pub view_idle_ms: u64,
+    pub max_page_rows: u32,
 }
 
 /// The descriptor: the result of `server.hello`. It is the public
@@ -1137,9 +1128,7 @@ mod tests {
             capabilities: vec![capability::EVENTS_SERVERS.to_owned()],
             limits: Limits {
                 max_message_bytes: 1_048_576,
-                max_views: 16,
-                max_window_rows: 500,
-                view_idle_ms: 600_000,
+                max_page_rows: 500,
             },
             lists: Vec::new(),
             art_sizes: vec![64, 128],
@@ -1207,9 +1196,7 @@ mod tests {
             "capabilities": ["events.servers"],
             "limits": {
                 "maxMessageBytes": 1_048_576,
-                "maxViews": 16,
-                "maxWindowRows": 500,
-                "viewIdleMs": 600_000,
+                "maxPageRows": 500,
             },
             "lists": [],
             "artSizes": [64, 128],
@@ -1250,9 +1237,7 @@ mod tests {
             "capabilities": ["events.servers", "from.the.future"],
             "limits": {
                 "maxMessageBytes": 1_048_576,
-                "maxViews": 16,
-                "maxWindowRows": 500,
-                "viewIdleMs": 600_000,
+                "maxPageRows": 500,
                 "maxIds": 1000,
             },
             "lists": [],
@@ -1285,8 +1270,8 @@ mod tests {
     #[test]
     fn descriptor_can_and_can_feature_gate_hub_and_satellite_calls() {
         use crate::methods::{
-            CurationLookup, LastfmReportCall, LastfmSignInStart, LastfmStatusCall, LibraryStats,
-            LinkHandoff, LinkInvite, LinkSnapshotCall, ListOpen, PlaybackGet, ServerStatus,
+            AlbumsList, CurationLookup, LastfmReportCall, LastfmSignInStart, LastfmStatusCall,
+            LibraryStats, LinkHandoff, LinkInvite, LinkSnapshotCall, PlaybackGet, ServerStatus,
             SourcesAdd,
         };
 
@@ -1295,10 +1280,7 @@ mod tests {
                 role: ServerRole::Satellite,
                 contract_version: crate::CONTRACT_VERSION,
                 min_contract_version: crate::MIN_CONTRACT_VERSION,
-                capabilities: vec![
-                    capability::PLAYBACK.to_owned(),
-                    capability::LISTS.to_owned(),
-                ],
+                capabilities: vec![capability::PLAYBACK.to_owned()],
                 ..public()
             },
             permissions: Permission::ALL.to_vec(),
@@ -1310,16 +1292,13 @@ mod tests {
             ]),
             hub_contract_version: Some(crate::CONTRACT_VERSION),
             hub_min_contract_version: Some(crate::MIN_CONTRACT_VERSION),
-            hub_capabilities: Some(vec![
-                capability::LISTS.to_owned(),
-                capability::CURATION_LOOKUP.to_owned(),
-            ]),
+            hub_capabilities: Some(vec![capability::CURATION_LOOKUP.to_owned()]),
         };
 
         assert!(sat.can::<ServerStatus>());
         assert!(sat.can::<LibraryStats>());
-        assert!(sat.can::<ListOpen>());
-        assert!(sat.can_feature(Capability::Lists));
+        assert!(sat.can::<AlbumsList>());
+        assert!(sat.can_feature(Capability::CurationLookup));
         assert!(sat.can::<CurationLookup>());
         assert!(sat.can::<PlaybackGet>());
         assert!(sat.can::<LastfmStatusCall>());
@@ -1383,12 +1362,11 @@ mod tests {
         assert!(!unassigned.can::<PlaybackGet>());
         assert!(!unassigned.can_for_session::<LinkSnapshotCall>(true));
 
-        // Unknown/disconnected hub blocks forwarded calls and forwarded features
-        // (including `lists`, even when the satellite advertises `lists` locally).
+        // Unknown/disconnected hub blocks forwarded calls and forwarded features.
         sat.hub_contract_version = None;
         assert!(!sat.can::<LibraryStats>());
-        assert!(!sat.can::<ListOpen>());
-        assert!(!sat.can_feature(Capability::Lists));
+        assert!(!sat.can::<AlbumsList>());
+        assert!(!sat.can_feature(Capability::EventsLibrary));
         assert!(!sat.can_feature(Capability::CurationLookup));
 
         // Monotonic revision check: older `servers` events cannot clobber newer state.

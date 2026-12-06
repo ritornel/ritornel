@@ -2343,8 +2343,11 @@ fn confirmation_batch_dependencies_do_not_depend_on_request_order() {
 }
 
 #[test]
-fn list_key_follows_entity_successor_for_albums_and_songs() {
-    use ritornel_contract::{ListKind, ReleaseGroupId, ReleaseId, TrackId};
+fn locate_follows_entity_successor_to_canonical_row() {
+    use ritornel_contract::{
+        AlbumLocateTarget, AlbumRef, AlbumsLocateParams, ListParams, ReleaseGroupId, ReleaseId,
+        TrackId, TrackLocateTarget, TracksLocateParams,
+    };
 
     let rig = album();
     let (bonus_rel_pid, bonus_ta_pid): (Id, Id) = rig
@@ -2362,44 +2365,67 @@ fn list_key_follows_entity_successor_for_albums_and_songs() {
             )?)
         })
         .unwrap();
-    let main_rel_id: i64 = rig
-        .one("SELECT id FROM release WHERE display_title = 'Tin Weather'")
-        .parse()
+    let (main_rel_id, main_rel_pid): (i64, Id) = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT id, public_uuid FROM release WHERE display_title = 'Tin Weather'",
+                [],
+                |r| Ok((r.get(0)?, Id::from_bytes(r.get(1)?))),
+            )?)
+        })
         .unwrap();
 
     confirm(&rig, 1, group(&rig)).unwrap();
 
-    let canonical_ta_id: i64 = rig
-        .one(
-            "SELECT a.track_id FROM source_item si
-             JOIN placement a ON a.source_item_id = si.id
-             WHERE si.provider_key LIKE '%Glass Harbour%'",
-        )
-        .parse()
+    let canonical_ta_pid: Id = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT t.public_uuid FROM source_item si
+                 JOIN placement a ON a.source_item_id = si.id
+                 JOIN track t ON t.id = a.track_id
+                 WHERE si.provider_key LIKE '%Glass Harbour%'",
+                [],
+                |r| Ok(Id::from_bytes(r.get(0)?)),
+            )?)
+        })
         .unwrap();
+    let tracks = rig.library.list_tracks(&ListParams::default()).unwrap();
+    let expected_track = tracks
+        .items
+        .iter()
+        .position(|song| song.track_id == TrackId::from(canonical_ta_pid))
+        .map(|i| i as u64);
+    assert!(expected_track.is_some());
     assert_eq!(
         rig.library
-            .list_key(
-                ListKind::Albums,
-                &ReleaseId::from(bonus_rel_pid).to_string()
-            )
-            .unwrap(),
-        Some(-main_rel_id)
-    );
-    assert_eq!(
-        rig.library
-            .list_key(ListKind::Songs, &TrackId::from(bonus_ta_pid).to_string())
-            .unwrap(),
-        Some(canonical_ta_id)
+            .locate_track(&TracksLocateParams {
+                text: None,
+                filter: None,
+                sort: None,
+                as_of_ms: None,
+                target: TrackLocateTarget::Track {
+                    track_id: TrackId::from(bonus_ta_pid),
+                },
+            })
+            .unwrap()
+            .index,
+        expected_track
     );
 
-    // Also verify `list_key` follows a release_group successor created by confirm.
-    let (old_group_pid, main_group_id): (Id, i64) = rig
+    // Also verify `locate_album` follows a release_group successor created by confirm.
+    let (old_group_pid, main_group_id, main_group_pid): (Id, i64, Id) = rig
         .library
         .read(|conn| {
             let main_g: i64 = conn.query_row(
                 "SELECT release_group_id FROM release WHERE id = ?1",
                 [main_rel_id],
+                |r| r.get(0),
+            )?;
+            let main_g_pid: [u8; 16] = conn.query_row(
+                "SELECT public_uuid FROM release_group WHERE id = ?1",
+                [main_g],
                 |r| r.get(0),
             )?;
             let old_g: [u8; 16] = conn.query_row(
@@ -2409,17 +2435,88 @@ fn list_key_follows_entity_successor_for_albums_and_songs() {
                 [main_g],
                 |r| r.get(0),
             )?;
-            Ok((Id::from_bytes(old_g), main_g))
+            Ok((Id::from_bytes(old_g), main_g, Id::from_bytes(main_g_pid)))
         })
         .unwrap();
+    let collapsed = rig
+        .library
+        .locate_album(&AlbumsLocateParams {
+            text: None,
+            filter: None,
+            sort: None,
+            as_of_ms: None,
+            target: AlbumLocateTarget::Album {
+                album: AlbumRef::ReleaseGroup {
+                    id: ReleaseGroupId::from(old_group_pid),
+                },
+            },
+        })
+        .unwrap();
+    let canonical_group = rig
+        .library
+        .locate_album(&AlbumsLocateParams {
+            text: None,
+            filter: None,
+            sort: None,
+            as_of_ms: None,
+            target: AlbumLocateTarget::Album {
+                album: AlbumRef::ReleaseGroup {
+                    id: ReleaseGroupId::from(main_group_pid),
+                },
+            },
+        })
+        .unwrap();
+    assert!(canonical_group.index.is_some());
+    assert_eq!(collapsed.index, canonical_group.index);
+
+    // Expanding the release group exposes individual releases so `locate_album`
+    // follows the release successor created by confirm too.
+    rig.library
+        .write(
+            crate::WriteRequest {
+                method: "test.expand",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let conn = write.connection();
+                conn.execute(
+                    "UPDATE release_group SET presentation = 'expanded', rev = ?1 WHERE id = ?2",
+                    (write.rev(), main_group_id),
+                )?;
+                conn.execute(
+                    "UPDATE release SET tile_key = -id, listed = 1, rev = ?1
+                     WHERE release_group_id = ?2 AND tile_key IS NOT NULL",
+                    (write.rev(), main_group_id),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let albums = rig.library.list_albums(&ListParams::default()).unwrap();
+    let main_rel_ref = ReleaseId::from(main_rel_pid);
+    let expected_album = albums
+        .items
+        .iter()
+        .position(|tile| matches!(tile.album, AlbumRef::Release { id } if id == main_rel_ref))
+        .map(|i| i as u64);
+    assert!(expected_album.is_some());
     assert_eq!(
         rig.library
-            .list_key(
-                ListKind::Albums,
-                &ReleaseGroupId::from(old_group_pid).to_string()
-            )
-            .unwrap(),
-        Some(main_group_id)
+            .locate_album(&AlbumsLocateParams {
+                text: None,
+                filter: None,
+                sort: None,
+                as_of_ms: None,
+                target: AlbumLocateTarget::Album {
+                    album: AlbumRef::Release {
+                        id: ReleaseId::from(bonus_rel_pid),
+                    },
+                },
+            })
+            .unwrap()
+            .index,
+        expected_album
     );
 }
 

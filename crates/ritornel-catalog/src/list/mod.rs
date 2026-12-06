@@ -1,17 +1,10 @@
-//! Catalog list views. See "Large lists" in
+//! Catalog stateless lists, locating, and link totals. See "Large lists" in
 //! docs/internals/contract.md.
 //!
-//! [`Catalog::list_open`] resolves a query once, in one short read
-//! transaction, into the ordered row IDs a view holds, the sections that
-//! jump to a letter or a year, and the library revision it was resolved at.
-//! The IDs are the tables' own integer keys, one `i64` a row, and never
-//! leave the server. An Albums tile is a release group shown as one tile,
-//! held as its key, or a release of a group shown expanded, held as its key
-//! negated.
-//!
-//! [`Catalog::list_rows`] reads the rows of a stretch of those IDs as
-//! the library has them now. A row the library no longer has is
-//! [`Row::Gone`].
+//! [`Catalog::list_artists`], [`Catalog::list_albums`], and [`Catalog::list_tracks`]
+//! resolve a query inside one short read snapshot, slice `[offset, offset + limit)`,
+//! read the rows in the same snapshot transaction, and stamp `catalogRevision`
+//! from `projected_catalog_revision`.
 //!
 //! The order is worked out here and not in SQL, because it is the order a
 //! person files things in (`fold`), which SQLite's collations do not know:
@@ -30,58 +23,45 @@ mod search;
 #[cfg(feature = "test-helpers")]
 pub use search::song_search_sql_for;
 
+use std::collections::HashMap;
 use std::fmt;
 
 use ritornel_contract::{
-    AlbumPage, AlbumRef, ArtistRow, Id, ListKind, Query, Row, Section, SortKey,
+    AlbumLocateTarget, AlbumPage, AlbumRef, AlbumTile, AlbumsLocateParams, ArtistLocateTarget,
+    ArtistRow, ArtistsLocateParams, Filter, Id, LinkTotalsSince, LinkTotalsSinceParams, ListKind,
+    ListParams, Located, Page, Query, QueryCollection, Section, SongRow, SortKey, TrackId,
+    TrackLocateTarget, TracksLocateParams,
 };
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Catalog, Error};
 
-/// A query resolved into the rows a view holds.
+/// The most rows one `{artists,albums,tracks}.list` page returns.
+pub const MAX_PAGE_ROWS: u64 = 500;
+/// The default page size when `limit` is omitted.
+const DEFAULT_PAGE_ROWS: u64 = 100;
+
+/// Internal resolved query result within one read snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct View {
-    /// What the rows are.
-    pub kind: ListKind,
-    /// The order they are in.
-    pub sort: SortKey,
-    /// Whether plays decide which rows there are, or their order.
-    pub by_plays: bool,
-    /// Whether ratings decide which rows there are.
-    pub by_ratings: bool,
-    /// The library revision the query was resolved at.
-    pub revision: i64,
-    /// The rows, in order, by their keys in `library.db`.
-    pub ids: Vec<i64>,
-    /// Where each letter, year or stretch of time begins.
-    pub sections: Vec<Section>,
+pub(super) struct Resolved {
+    pub(super) catalog_revision: u64,
+    pub(super) library_revision: u64,
+    pub(super) total: u64,
+    pub(super) offset: u64,
+    pub(super) ids: Vec<i64>,
+    pub(super) sections: Vec<Section>,
 }
 
-impl View {
-    /// Whether its rows show plays: a song's play count and when it was
-    /// last played, which a play taken in changes.
-    pub fn shows_plays(&self) -> bool {
-        matches!(self.kind, ListKind::Songs)
-    }
-
-    /// What the view costs to hold, in bytes, near enough.
-    pub fn bytes(&self) -> usize {
-        self.ids.capacity() * std::mem::size_of::<i64>()
-            + self
-                .sections
-                .iter()
-                .map(|section| std::mem::size_of::<Section>() + section.label.capacity())
-                .sum::<usize>()
-    }
-}
-
-/// Why a list could not be opened.
+/// Why a list or locate query could not be fulfilled.
 #[derive(Debug)]
 pub enum ListError {
     /// The query is wrong for the list: an order or a predicate it does not
-    /// take, or more than one order.
+    /// take.
     Invalid(String),
+    /// A requested page limit exceeds `MAX_PAGE_ROWS`.
+    PageTooLarge,
+    /// A requested start track or entity was not found in the resolved list.
+    NotFound(String),
     /// The query is written in a version of the filter language this
     /// server does not read.
     Unsupported(String),
@@ -92,7 +72,8 @@ pub enum ListError {
 impl fmt::Display for ListError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(why) | Self::Unsupported(why) => f.write_str(why),
+            Self::Invalid(why) | Self::NotFound(why) | Self::Unsupported(why) => f.write_str(why),
+            Self::PageTooLarge => write!(f, "a page is at most {MAX_PAGE_ROWS} rows"),
             Self::Engine(error) => error.fmt(f),
         }
     }
@@ -113,104 +94,217 @@ impl From<rusqlite::Error> for ListError {
 }
 
 impl Catalog {
-    /// Resolves `query` on a list of `kind` into the rows a view holds.
-    pub fn list_open(&self, kind: ListKind, query: &Query) -> Result<View, ListError> {
-        let plan = open::Plan::of(kind, query)?;
-        let now_ms = self.now_ms();
-        // One read transaction, so the revision is the one the rows were
-        // read at.
-        self.read_snapshot(move |connection| open::resolve(connection, &plan, now_ms))
+    fn list_page<T>(
+        &self,
+        kind: ListKind,
+        params: &ListParams,
+        read_rows: impl FnOnce(&Connection, &[i64]) -> Result<Vec<Option<T>>, Error> + Send,
+    ) -> Result<Page<T>, ListError> {
+        let limit = params.limit.unwrap_or(DEFAULT_PAGE_ROWS);
+        if limit > MAX_PAGE_ROWS {
+            return Err(ListError::PageTooLarge);
+        }
+        let (offset, limit) = (
+            usize::try_from(params.offset).unwrap_or(usize::MAX),
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
+        let plan = open::Plan::from_parts(
+            kind,
+            params.text.as_deref(),
+            params.filter.as_ref(),
+            params.sort,
+        )?;
+        let include_sections = params.include_sections.unwrap_or(false);
+        let now_ms = params.as_of_ms.unwrap_or_else(|| self.now_ms());
+        self.read_snapshot(move |connection| {
+            let resolved = open::resolve(
+                connection,
+                &plan,
+                now_ms,
+                Some((offset, limit)),
+                include_sections,
+            )?;
+            let items = if resolved.ids.is_empty() {
+                Vec::new()
+            } else {
+                read_rows(connection, &resolved.ids)?
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            };
+            Ok(Page {
+                items,
+                total: resolved.total,
+                offset: resolved.offset,
+                catalog_revision: resolved.catalog_revision,
+                library_revision: resolved.library_revision,
+                sections: include_sections.then_some(resolved.sections),
+            })
+        })
+        .map_err(ListError::Engine)
+    }
+
+    /// Reads one stateless page of artists matching `params`.
+    pub fn list_artists(&self, params: &ListParams) -> Result<Page<ArtistRow>, ListError> {
+        self.list_page(ListKind::Artists, params, rows::artists)
+    }
+
+    /// Reads one stateless page of albums matching `params`.
+    pub fn list_albums(&self, params: &ListParams) -> Result<Page<AlbumTile>, ListError> {
+        self.list_page(ListKind::Albums, params, rows::albums)
+    }
+
+    /// Reads one stateless page of track appearances matching `params`.
+    pub fn list_tracks(&self, params: &ListParams) -> Result<Page<SongRow>, ListError> {
+        self.list_page(ListKind::Songs, params, rows::songs)
+    }
+
+    fn locate_in(
+        &self,
+        kind: ListKind,
+        (text, filter, sort, as_of_ms): (
+            &Option<String>,
+            &Option<Filter>,
+            Option<SortKey>,
+            Option<i64>,
+        ),
+        target: open::LocateTarget,
+    ) -> Result<Located, ListError> {
+        let plan = open::Plan::from_parts(kind, text.as_deref(), filter.as_ref(), sort)?;
+        let now_ms = as_of_ms.unwrap_or_else(|| self.now_ms());
+        self.read_snapshot(move |connection| open::locate(connection, &plan, now_ms, target))
             .map_err(ListError::Engine)
     }
 
-    /// The rows of a list of `kind` with these keys, in the same order, as
-    /// the library has them now.
-    pub fn list_rows(&self, kind: ListKind, ids: &[i64]) -> Result<Vec<Row>, Error> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = ids.to_vec();
-        self.read_snapshot(move |connection| rows::read(connection, kind, &ids))
+    /// Locates an artist by ID or prefix within the resolved `artists.list` order.
+    pub fn locate_artist(&self, p: &ArtistsLocateParams) -> Result<Located, ListError> {
+        let target = match &p.target {
+            ArtistLocateTarget::Artist { artist_id } => open::LocateTarget::Key {
+                id: (*artist_id).into(),
+                album_group: None,
+            },
+            ArtistLocateTarget::Prefix { text } => open::LocateTarget::Prefix(text.clone()),
+        };
+        self.locate_in(
+            ListKind::Artists,
+            (&p.text, &p.filter, p.sort, p.as_of_ms),
+            target,
+        )
     }
 
-    /// The key a row of a list of `kind` is held by, from the ID a client
-    /// knows it by: the row's prefixed ID, which names the kind of album it
-    /// is, or its bare UUID, which may name either. `None` if no row of that
-    /// kind has that ID.
-    pub fn list_key(&self, kind: ListKind, id: &str) -> Result<Option<i64>, Error> {
-        use open::AlbumKind;
-        use ritornel_contract::{ArtistId, ReleaseGroupId, ReleaseId, TrackId};
-        let typed = match kind {
-            ListKind::Artists => id.parse::<ArtistId>().map(|id| (id.into(), None)),
-            ListKind::Albums => (id.parse::<ReleaseGroupId>())
-                .map(|id| (id.into(), Some(AlbumKind::Group)))
-                .or_else(|_| {
-                    let release = id.parse::<ReleaseId>()?;
-                    Ok((release.into(), Some(AlbumKind::Release)))
-                }),
-            ListKind::Songs => id.parse::<TrackId>().map(|id| (id.into(), None)),
+    /// Locates an album by `AlbumRef` or prefix within the resolved `albums.list` order.
+    pub fn locate_album(&self, p: &AlbumsLocateParams) -> Result<Located, ListError> {
+        let target = match &p.target {
+            AlbumLocateTarget::Album { album } => open::LocateTarget::Key {
+                id: album.id(),
+                album_group: Some(matches!(album, AlbumRef::ReleaseGroup { .. })),
+            },
+            AlbumLocateTarget::Prefix { text } => open::LocateTarget::Prefix(text.clone()),
         };
-        let Ok((id, album)) = typed.or_else(|_| id.parse::<crate::Id>().map(|id| (id, None)))
-        else {
-            return Ok(None);
-        };
-        self.read(move |connection| open::key_of(connection, kind, id, album))
+        self.locate_in(
+            ListKind::Albums,
+            (&p.text, &p.filter, p.sort, p.as_of_ms),
+            target,
+        )
     }
 
-    /// The index in `resolved` of the first row whose sort text starts with
-    /// `prefix`, or of the first one after where it would be. `None` for an
-    /// order by when or by kind of record, or a view with no rows.
-    pub fn list_locate_prefix(&self, resolved: &View, prefix: &str) -> Result<Option<u64>, Error> {
-        if matches!(
-            resolved.sort,
-            SortKey::Added | SortKey::Discography | SortKey::Plays
-        ) || resolved.ids.is_empty()
-        {
-            return Ok(None);
-        }
-        self.read(|connection| open::locate_prefix(connection, resolved, prefix))
+    /// Locates a track by ID or prefix within the resolved `tracks.list` order.
+    pub fn locate_track(&self, p: &TracksLocateParams) -> Result<Located, ListError> {
+        let target = match &p.target {
+            TrackLocateTarget::Track { track_id } => open::LocateTarget::Key {
+                id: (*track_id).into(),
+                album_group: None,
+            },
+            TrackLocateTarget::Prefix { text } => open::LocateTarget::Prefix(text.clone()),
+        };
+        self.locate_in(
+            ListKind::Songs,
+            (&p.text, &p.filter, p.sort, p.as_of_ms),
+            target,
+        )
+    }
+
+    /// Resolves a playback query into ordered public track IDs and optional
+    /// start index for `start_track_id`.
+    pub fn resolve_playback_query(
+        &self,
+        collection: QueryCollection,
+        sort: Option<SortKey>,
+        filter: Option<&Filter>,
+        text: Option<&str>,
+        start_track_id: Option<TrackId>,
+    ) -> Result<(Vec<Id>, Option<usize>), ListError> {
+        let QueryCollection::Tracks = collection;
+        let plan = open::Plan::from_parts(ListKind::Songs, text, filter, sort)?;
+        let now_ms = self.now_ms();
+        self.read_snapshot(move |connection| {
+            let resolved = open::resolve(connection, &plan, now_ms, None, false)?;
+            let start = match start_track_id {
+                Some(tid) => match open::key_of(connection, ListKind::Songs, tid.into(), None)? {
+                    None => return Ok(Err("that song is gone".to_owned())),
+                    Some(k) => match resolved.ids.iter().position(|id| *id == k) {
+                        None => return Ok(Err("that song is not in the query".to_owned())),
+                        pos => pos,
+                    },
+                },
+                None => None,
+            };
+            let mut found = HashMap::new();
+            for_each_in(
+                connection,
+                "SELECT id, public_uuid FROM track WHERE id IN ({}) AND filed_title IS NOT NULL",
+                &resolved.ids,
+                |row| {
+                    found.insert(row.get::<_, i64>(0)?, Id::from_bytes(row.get(1)?));
+                    Ok(())
+                },
+            )?;
+            let mut tracks = Vec::with_capacity(resolved.ids.len());
+            let mut adjusted = None;
+            for (idx, key) in resolved.ids.iter().enumerate() {
+                if let Some(&id) = found.get(key) {
+                    if start == Some(idx) {
+                        adjusted = Some(tracks.len());
+                    }
+                    tracks.push(id);
+                }
+            }
+            if start.is_some() && adjusted.is_none() {
+                return Ok(Err("that song is gone".to_owned()));
+            }
+            Ok(Ok((tracks, adjusted)))
+        })
+        .map_err(ListError::Engine)?
+        .map_err(ListError::NotFound)
+    }
+
+    /// Reads one chunk of recording and album totals updated after
+    /// `params.since_revision`.
+    pub fn totals_since_page(
+        &self,
+        params: &LinkTotalsSinceParams,
+    ) -> Result<LinkTotalsSince, Error> {
+        let params = params.clone();
+        self.read_snapshot(move |connection| ritornel_store::read_totals_since(connection, &params))
+    }
+
+    /// Reads recording and album totals updated after `since_revision`.
+    #[cfg(feature = "test-helpers")]
+    pub fn totals_since(&self, since_revision: u64) -> Result<LinkTotalsSince, Error> {
+        self.totals_since_page(&LinkTotalsSinceParams {
+            since_revision,
+            cursor: None,
+            limit: None,
+        })
+    }
+
+    /// Validates that `query` is well-formed for `kind`.
+    pub fn validate_query(&self, kind: ListKind, query: &Query) -> Result<(), ListError> {
+        open::Plan::of(kind, query).map(|_| ())
     }
 
     fn now_ms(&self) -> i64 {
         self.clock().now_ms()
-    }
-
-    /// The public IDs of the songs a view of songs holds, by their keys,
-    /// in the order given: `None` for one the library no longer has.
-    pub fn song_ids(&self, keys: &[i64]) -> Result<Vec<Option<Id>>, Error> {
-        self.read(|connection| {
-            // Even when scanning the catalog, keep only the requested view's keys.
-            let mut found: std::collections::HashMap<i64, Option<Id>> =
-                keys.iter().map(|&key| (key, None)).collect();
-            let mut each = |row: &rusqlite::Row<'_>| {
-                if let Some(song) = found.get_mut(&row.get::<_, i64>(0)?) {
-                    *song = Some(Id::from_bytes(row.get(1)?));
-                }
-                Ok(())
-            };
-            // A long view is most of the table, which one scan reads faster
-            // than a lookup a row.
-            if keys.len() > 4 * CHUNK {
-                let mut statement = connection
-                    .prepare("SELECT id, public_uuid FROM track WHERE filed_title IS NOT NULL")?;
-                let mut rows = statement.query([])?;
-                while let Some(row) = rows.next()? {
-                    each(row)?;
-                }
-            } else {
-                for_each_in(
-                    connection,
-                    "SELECT id, public_uuid FROM track
-                     WHERE id IN ({}) AND filed_title IS NOT NULL",
-                    keys,
-                    each,
-                )?;
-            }
-            Ok(keys
-                .iter()
-                .map(|key| found.get(key).copied().flatten())
-                .collect())
-        })
     }
 
     /// An album's page: the release `album` names, or the one its group is
@@ -221,10 +315,10 @@ impl Catalog {
         self.read_snapshot(move |connection| pages::album(connection, album))
     }
 
-    /// The artist with this ID, as the Artists list has them, and the
-    /// library revision they were read at. `None` if the library has no
-    /// such artist.
-    pub fn artist_row(&self, artist: Id) -> Result<Option<(ArtistRow, u64)>, Error> {
+    /// The artist with this ID, as the Artists list has them, with the
+    /// library and projected catalog revisions they were read at. `None` if
+    /// the library has no such artist.
+    pub fn artist_row(&self, artist: Id) -> Result<Option<(ArtistRow, u64, u64)>, Error> {
         self.read_snapshot(move |connection| pages::artist(connection, artist))
     }
 }
@@ -243,9 +337,20 @@ pub fn row_tracks(
     limit: Option<usize>,
     now_ms: i64,
 ) -> Result<Vec<RowTracks>, ListError> {
+    if kind == ListKind::Artists {
+        return Err(ListError::Invalid(
+            "a device's source is a list of albums or of songs".to_owned(),
+        ));
+    }
     let plan = open::Plan::of(kind, query)?;
-    let mut ids = open::resolve(connection, &plan, now_ms)?.ids;
-    ids.truncate(limit.unwrap_or(usize::MAX));
+    let ids = open::resolve(
+        connection,
+        &plan,
+        now_ms,
+        Some((0, limit.unwrap_or(usize::MAX))),
+        false,
+    )?
+    .ids;
     let mut statement = connection.prepare(
         "SELECT ta.id,
                 CASE WHEN ta.release_id IS NOT NULL
@@ -259,52 +364,46 @@ pub fn row_tracks(
     let tracks: RowTracks = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    match kind {
-        ListKind::Artists => Err(ListError::Invalid(
-            "a device's source is a list of albums or of songs".to_owned(),
-        )),
-        ListKind::Songs => {
-            let releases: std::collections::HashMap<i64, Option<i64>> =
-                tracks.into_iter().collect();
-            Ok(ids
-                .into_iter()
-                .map(|id| vec![(id, releases.get(&id).copied().flatten())])
-                .collect())
-        }
-        ListKind::Albums => {
-            let mut on: std::collections::HashMap<i64, RowTracks> =
-                std::collections::HashMap::new();
-            for (track, release) in tracks {
-                if let Some(release) = release {
-                    on.entry(release).or_default().push((track, Some(release)));
-                }
-            }
-            let releases = open::releases(connection, None)?;
-            let shown: std::collections::HashMap<i64, i64> = open::tiles(&releases)
-                .into_iter()
-                .filter_map(|tile| Some((tile.key, releases.get(tile.shown)?.id)))
-                .collect();
-            Ok(ids
-                .into_iter()
-                .map(|key| {
-                    shown
-                        .get(&key)
-                        .and_then(|release| on.get(release))
-                        .cloned()
-                        .unwrap_or_default()
-                })
-                .collect())
+    if kind == ListKind::Songs {
+        let releases: HashMap<i64, Option<i64>> = tracks.into_iter().collect();
+        return Ok(ids
+            .into_iter()
+            .map(|id| vec![(id, releases.get(&id).copied().flatten())])
+            .collect());
+    }
+    let mut on: HashMap<i64, RowTracks> = HashMap::new();
+    for (track, release) in tracks {
+        if let Some(release) = release {
+            on.entry(release).or_default().push((track, Some(release)));
         }
     }
+    let releases = open::releases(connection, None)?;
+    let shown: HashMap<i64, i64> = open::tiles(&releases)
+        .into_iter()
+        .filter_map(|tile| Some((tile.key, releases.get(tile.shown)?.id)))
+        .collect();
+    Ok(ids
+        .into_iter()
+        .map(|key| {
+            shown
+                .get(&key)
+                .and_then(|r| on.get(r))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect())
 }
 
 /// The Albums tiles of these release groups, in the same order, read on a
 /// connection already in a read transaction.
-pub fn album_tiles(connection: &Connection, groups: &[i64]) -> Result<Vec<Row>, Error> {
+pub fn album_tiles(
+    connection: &Connection,
+    groups: &[i64],
+) -> Result<Vec<Option<AlbumTile>>, Error> {
     if groups.is_empty() {
         return Ok(Vec::new());
     }
-    rows::read(connection, ListKind::Albums, groups)
+    rows::albums(connection, groups)
 }
 
 /// Canonical entity key for a catalog table row by public ID, following
@@ -364,7 +463,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use ritornel_contract::{ListKind, Query, Row, Sort, SortKey};
+    use ritornel_contract::{ListKind, Query, Sort, SortKey};
     use ritornel_store::{
         REPLICA_SCHEMA, ReplicaAlbumTotal, ReplicaRecordingState, sync_replica_totals,
     };
@@ -448,14 +547,14 @@ mod tests {
             ..Query::default()
         };
         let song_plan = open::Plan::of(ListKind::Songs, &q).unwrap();
-        let song_view = open::resolve(&replica, &song_plan, 0).unwrap();
+        let song_view = open::resolve(&replica, &song_plan, 0, None, false).unwrap();
         assert_eq!(song_view.ids, [30, 31]);
-        let song_rows = rows::read(&replica, ListKind::Songs, &song_view.ids).unwrap();
+        let song_rows = rows::songs(&replica, &song_view.ids).unwrap();
         let song_plays: Vec<_> = song_rows
             .into_iter()
-            .map(|r| match r {
-                Row::Song(s) => (s.title, s.play_count),
-                other => panic!("unexpected row {other:?}"),
+            .map(|r| {
+                let s = r.expect("song row");
+                (s.title, s.play_count)
             })
             .collect();
         assert_eq!(
@@ -467,15 +566,12 @@ mod tests {
         );
 
         let album_plan = open::Plan::of(ListKind::Albums, &q).unwrap();
-        let album_view = open::resolve(&replica, &album_plan, 0).unwrap();
+        let album_view = open::resolve(&replica, &album_plan, 0, None, false).unwrap();
         assert_eq!(album_view.ids, [20, 22]);
-        let album_rows = rows::read(&replica, ListKind::Albums, &album_view.ids).unwrap();
+        let album_rows = rows::albums(&replica, &album_view.ids).unwrap();
         let album_titles: Vec<_> = album_rows
             .into_iter()
-            .map(|r| match r {
-                Row::Album(a) => a.title,
-                other => panic!("unexpected row {other:?}"),
-            })
+            .map(|r| r.expect("album row").title)
             .collect();
         assert_eq!(
             album_titles,

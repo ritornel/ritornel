@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -80,6 +80,11 @@ impl Fingerprint {
         hash.update([0]);
         hash.update(params);
         Self(hash.finalize().into())
+    }
+
+    /// Reconstructs a fingerprint from its 32 SHA-256 bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 
     /// The fingerprint as it is stored.
@@ -192,6 +197,8 @@ pub struct Committed {
     /// `catalog_revision` from `rev`, migration backfills this field with the
     /// receipt's `rev` as a conservative upper-bound fence.
     pub catalog_revision: i64,
+    /// The library's `projected_catalog_revision` after this write committed.
+    pub projected_catalog_revision: i64,
     /// The contract call or the internal writer it was, as its
     /// [`WriteRequest`] names it.
     pub method: &'static str,
@@ -295,6 +302,23 @@ pub struct CatalogDurableDelta {
     pub history: HistoryInputs,
     /// Optional serialized result JSON (recorded when `request.command` is `Some`).
     pub result_json: String,
+}
+
+/// Reads `(library_revision, catalog_revision)` for stateless list and search
+/// snapshots from `library_meta`.
+pub fn list_catalog_revisions(connection: &Connection) -> Result<(u64, u64), Error> {
+    let (rev, catalog_rev): (i64, i64) = connection.query_row(
+        "SELECT rev, projected_catalog_revision FROM library_meta WHERE id = 1",
+        [],
+        |r| {
+            let mut cur = crate::sql_row::RowCursor::new(r, 2)?;
+            Ok((cur.next_col()?, cur.next_col()?))
+        },
+    )?;
+    Ok((
+        u64::try_from(rev).unwrap_or(0),
+        u64::try_from(catalog_rev).unwrap_or(0),
+    ))
 }
 
 /// What a catalog projection changed that history derivation reads: plays'
@@ -411,6 +435,7 @@ struct WriteRevs {
     arbitrary: AtomicI64,
     items: AtomicI64,
     curation: AtomicI64,
+    pending_portrait_rev: AtomicU64,
 }
 
 impl WriteRevs {
@@ -447,6 +472,8 @@ pub struct Write<'a> {
     touched: Cell<Option<InvalidationSet>>,
     /// Set when durable catalog inputs changed (`library_meta.catalog_revision`).
     catalog_changed: Cell<bool>,
+    /// Set when projected catalog tables changed (`library_meta.projected_catalog_revision`).
+    projected_catalog_changed: Cell<bool>,
     /// Set when catalog or identity inputs to history derivation changed.
     history_input_changed: Cell<bool>,
     /// Narrow mutation scope so `ResolverTask` can skip full-table sync scans.
@@ -511,6 +538,19 @@ impl Write<'_> {
     /// `library_meta.catalog_revision` to `rev`.
     pub fn advance_catalog_revision(&self) {
         self.catalog_changed.set(true);
+    }
+
+    /// Marks that this write changed durable inputs to catalog projection
+    /// (scanned source files or curation decisions) *and* updated projected
+    /// catalog tables directly (e.g. artist portraits or test fixtures).
+    ///
+    /// Advances `catalog_revision` to `rev`, and advances
+    /// `projected_catalog_revision` to `rev` only when projection was already
+    /// caught up (`projected_catalog_revision == old_catalog_revision`), so a
+    /// pending catalog projection lag is never masked.
+    pub fn advance_catalog_and_projection(&self) {
+        self.catalog_changed.set(true);
+        self.projected_catalog_changed.set(true);
     }
 
     /// The stored result of `command` if it was carried out before, read
@@ -726,7 +766,7 @@ impl LibraryStore {
                         now_ms,
                     ),
                 )?;
-                let (written, _, _) =
+                let (written, _, _, _, _) =
                     write_in(tx.conn, hub, &request, now_ms, &*entropy, None, |write| {
                         first_rows(write, hub_row)?;
                         Ok(receipt(&LibraryMeta {
@@ -907,17 +947,17 @@ impl LibraryStore {
             cancel.check()?;
         }
         let (clock, entropy, hub) = (Arc::clone(&self.clock), Arc::clone(&self.entropy), self.hub);
+        let write_revs = Arc::clone(&self.write_revs);
         let on_commit = self.on_commit.get("commit hook lock poisoned")?;
         let on_history_input_change = self
             .on_history_input_change
             .get("history input hook lock poisoned")?;
-        let write_revs = Arc::clone(&self.write_revs);
         self.writer.call(move |connection| {
             let tx = ImmediateTx::begin(connection)?;
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
-            let (written, shown, scope) = write_in(
+            let (written, shown, scope, projected_catalog_revision, pending_portrait) = write_in(
                 tx.conn,
                 hub,
                 &request,
@@ -933,6 +973,11 @@ impl LibraryStore {
                 write_revs.record(scope, written.revision);
             }
             tx.commit()?;
+            if !written.replayed && pending_portrait != 0 {
+                write_revs
+                    .pending_portrait_rev
+                    .store(pending_portrait, Ordering::Release);
+            }
             // The one place a write is known to have committed. A replayed
             // command wrote nothing, so there is nothing to tell. Catch any
             // hook panic here so a durable commit is never reported as failed.
@@ -944,6 +989,7 @@ impl LibraryStore {
                     Committed {
                         revision: written.revision,
                         catalog_revision: written.catalog_revision,
+                        projected_catalog_revision,
                         method: request.method,
                         shown,
                         touched: written.touched,
@@ -991,6 +1037,7 @@ impl LibraryStore {
             cancel.check()?;
         }
         let (clock, entropy, hub) = (Arc::clone(&self.clock), Arc::clone(&self.entropy), self.hub);
+        let write_revs = Arc::clone(&self.write_revs);
         let on_commit = self.on_commit.get("commit hook lock poisoned")?;
         let on_history_input_change = self
             .on_history_input_change
@@ -1016,7 +1063,7 @@ impl LibraryStore {
                 });
             }
 
-            let (rev, current_catalog_rev) = take_revision(tx.conn, hub)?;
+            let (rev, current_catalog_rev, _) = take_revision(tx.conn, hub)?;
             if current_catalog_rev != expected_catalog_revision {
                 return Err(Error::PlanStale);
             }
@@ -1045,6 +1092,10 @@ impl LibraryStore {
             };
 
             let moved_recordings = apply_catalog_durable_delta(tx.conn, rev, &delta)?;
+            let pending_portrait = write_revs.pending_portrait_rev.load(Ordering::Acquire);
+            if pending_portrait != 0 && pending_portrait <= current_catalog_rev as u64 {
+                delta.touched |= InvalidationSet::PORTRAITS;
+            }
             let history = &mut delta.history;
             history.everything |= delta.align_source_items;
             history
@@ -1080,6 +1131,14 @@ impl LibraryStore {
                 &result_json,
             )?;
             tx.commit()?;
+            if pending_portrait != 0 && pending_portrait <= current_catalog_rev as u64 {
+                let _ = write_revs.pending_portrait_rev.compare_exchange(
+                    pending_portrait,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
 
             let written = Written {
                 revision: rev,
@@ -1094,6 +1153,7 @@ impl LibraryStore {
                     Committed {
                         revision: written.revision,
                         catalog_revision: written.catalog_revision,
+                        projected_catalog_revision: current_catalog_rev,
                         method: request.method,
                         shown,
                         touched: written.touched,
@@ -1157,7 +1217,7 @@ impl LibraryStore {
             {
                 return Ok(written);
             }
-            let (rev, catalog_revision) = take_revision(tx.conn, hub)?;
+            let (rev, catalog_revision, projected_catalog_revision) = take_revision(tx.conn, hub)?;
             let now_ms = clock.now_ms();
             let result_json = {
                 let guard = AuthorizerGuard::install(tx.conn, history_projection_authorizer)?;
@@ -1197,6 +1257,7 @@ impl LibraryStore {
                     Committed {
                         revision: written.revision,
                         catalog_revision: written.catalog_revision,
+                        projected_catalog_revision,
                         method: request.method,
                         shown,
                         touched: written.touched,
@@ -1220,7 +1281,7 @@ impl LibraryStore {
         self.writer.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (rev, _) = take_revision(&transaction, hub)?;
+            let (rev, _, _) = take_revision(&transaction, hub)?;
             let result = {
                 let write = Write {
                     connection: &transaction,
@@ -1230,6 +1291,7 @@ impl LibraryStore {
                     nothing_shown: Cell::new(false),
                     touched: Cell::new(None),
                     catalog_changed: Cell::new(false),
+                    projected_catalog_changed: Cell::new(false),
                     history_input_changed: Cell::new(false),
                     scope: Cell::new(WriteScope::NonCatalog),
                 };
@@ -1724,23 +1786,28 @@ sql_row! {
     struct RevisionStepRow {
         rev: i64,
         catalog_revision: i64,
+        projected_catalog_revision: i64,
     }
 }
 
-fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64), Error> {
+fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64, i64), Error> {
     // The counter moves only while the pointer names this server, so no
     // write gets as far as a row in a library that is not this server's.
     let step: Option<RevisionStepRow> = connection
         .query_row(
             "UPDATE library_meta SET rev = rev + 1
              WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_uuid = ?1)
-             RETURNING rev, catalog_revision",
+             RETURNING rev, catalog_revision, projected_catalog_revision",
             [hub.as_bytes()],
             RevisionStepRow::decode,
         )
         .optional()?;
     match step {
-        Some(step) => Ok((step.rev, step.catalog_revision)),
+        Some(step) => Ok((
+            step.rev,
+            step.catalog_revision,
+            step.projected_catalog_revision,
+        )),
         None => Err(match read_meta(connection)? {
             Some(meta) => not_the_hub(&meta, hub),
             None => Error::NoLibrary,
@@ -1783,6 +1850,7 @@ fn flush_history_input(
                 nothing_shown: Cell::new(meta.nothing_shown),
                 touched: Cell::new(meta.touched),
                 catalog_changed: Cell::new(false),
+                projected_catalog_changed: Cell::new(false),
                 history_input_changed: Cell::new(true),
                 scope: Cell::new(meta.scope),
             };
@@ -1806,15 +1874,24 @@ fn write_in(
     entropy: &dyn Entropy,
     on_history_input_change: Option<&HistoryInputHook>,
     work: impl FnOnce(&Write<'_>) -> Result<String, Error>,
-) -> Result<(Written, bool, WriteScope), Error> {
+) -> Result<(Written, bool, WriteScope, i64, u64), Error> {
     if let Some(command) = &request.command
         && let Some(written) = stored_receipt(connection, command)?
     {
-        return Ok((written, false, WriteScope::NonCatalog));
+        return Ok((written, false, WriteScope::NonCatalog, 0, 0));
     }
 
-    let (rev, mut catalog_revision) = take_revision(connection, hub)?;
-    let (result_json, nothing_shown, touched, catalog_changed, changed, scope) = {
+    let (rev, mut catalog_revision, mut projected_catalog_revision) =
+        take_revision(connection, hub)?;
+    let (
+        result_json,
+        nothing_shown,
+        touched,
+        catalog_changed,
+        projected_catalog_changed,
+        changed,
+        scope,
+    ) = {
         let write = Write {
             connection,
             rev,
@@ -1823,6 +1900,7 @@ fn write_in(
             nothing_shown: Cell::new(false),
             touched: Cell::new(None),
             catalog_changed: Cell::new(false),
+            projected_catalog_changed: Cell::new(false),
             history_input_changed: Cell::new(false),
             scope: Cell::new(WriteScope::Arbitrary),
         };
@@ -1832,16 +1910,25 @@ fn write_in(
             write.nothing_shown.get(),
             write.touched.get(),
             write.catalog_changed.get(),
+            write.projected_catalog_changed.get(),
             write.history_input_changed.get(),
             write.scope.get(),
         )
     };
+    let was_synced = projected_catalog_revision == catalog_revision;
     if catalog_changed {
         connection.execute(
             "UPDATE library_meta SET catalog_revision = ?1 WHERE id = 1",
             [rev],
         )?;
         catalog_revision = rev;
+    }
+    if projected_catalog_changed && was_synced {
+        connection.execute(
+            "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
+            [rev],
+        )?;
+        projected_catalog_revision = rev;
     }
     let touched = flush_history_input(
         connection,
@@ -1877,6 +1964,12 @@ fn write_in(
         },
         shown,
         scope,
+        projected_catalog_revision,
+        if projected_catalog_changed && !was_synced {
+            rev as u64
+        } else {
+            0
+        },
     ))
 }
 
@@ -2832,6 +2925,7 @@ mod tests {
                 [Committed {
                     revision: 2,
                     catalog_revision: 0,
+                    projected_catalog_revision: 0,
                     method: "test.touch",
                     shown: true,
                     touched: InvalidationSet::METADATA | InvalidationSet::RATINGS,
@@ -2863,6 +2957,7 @@ mod tests {
                 Some(&Committed {
                     revision: 4,
                     catalog_revision: 0,
+                    projected_catalog_revision: 0,
                     method: "test.silent",
                     shown: false,
                     touched: InvalidationSet::NONE,

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 16,
+  "contractVersion": 17,
   "name": "held_and_lost_connection",
   "description": "Real ritornel-server targeted player subscriptions, mid-flight held calls lost on abrupt disconnect, and idempotent retry on reconnect.",
   "sessions": [
@@ -13,9 +13,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 16,
+              "contractVersion": 17,
               "kind": "cli",
-              "minContractVersion": 15,
+              "minContractVersion": 17,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -41,18 +41,15 @@
               "capabilities": [
                 "events.servers",
                 "events.library",
-                "lists",
                 "media.art",
                 "link",
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 16,
+              "contractVersion": 17,
               "limits": {
                 "maxMessageBytes": 1048576,
-                "maxViews": 16,
-                "maxWindowRows": 500,
-                "viewIdleMs": 600000
+                "maxPageRows": 500
               },
               "lists": [
                 {
@@ -105,7 +102,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 15,
+              "minContractVersion": 17,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",
@@ -241,9 +238,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 16,
+              "contractVersion": 17,
               "kind": "cli",
-              "minContractVersion": 15,
+              "minContractVersion": 17,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -269,18 +266,15 @@
               "capabilities": [
                 "events.servers",
                 "events.library",
-                "lists",
                 "media.art",
                 "link",
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 16,
+              "contractVersion": 17,
               "limits": {
                 "maxMessageBytes": 1048576,
-                "maxViews": 16,
-                "maxWindowRows": 500,
-                "viewIdleMs": 600000
+                "maxPageRows": 500
               },
               "lists": [
                 {
@@ -333,7 +327,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 15,
+              "minContractVersion": 17,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",

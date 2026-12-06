@@ -21,17 +21,17 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use ritornel_client::contract::methods::{
     EventsSubscribe, JobsCancel, JobsGet, JobsList, LibraryCreate, LibraryScan, LibraryStats,
-    ListOpen, Method, OpsConflicts, OpsDbCall, OpsEntity, OpsIdentityReview, OpsPlay, OpsRevisions,
-    OpsTable, ServerHello, ServerStatus, ServersList, SourcesAdd, SourcesList, SourcesSetWatching,
+    Method, OpsConflicts, OpsDbCall, OpsEntity, OpsIdentityReview, OpsPlay, OpsRevisions, OpsTable,
+    ServerHello, ServerStatus, ServersList, SourcesAdd, SourcesList, SourcesSetWatching,
+    TracksList,
 };
 use ritornel_client::contract::{
     ART_SIZES, CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Event, HelloParams, Id,
     JobCancelParams, JobGetParams, JobState, JobTarget, LibraryCreateParams, LibraryStatus, Limits,
-    ListKind, ListOpenParams, ListSupport, NoParams, OpsConflictsParams, OpsDb, OpsEntityParams,
-    OpsOrder, OpsPlayParams, OpsRevisionsParams, OpsTableParams, Permission, PermissionSet,
-    PublicDescriptor, Query, Receipt, ReceiptStatus, Row, ScanStartParams, ServerInfo, ServerRole,
-    SourceKind, SourcesAddParams, TokenRole, Topic, WatchingParams, Window, capability,
-    descriptor_proof, hex, route,
+    ListParams, ListSupport, NoParams, OpsConflictsParams, OpsDb, OpsEntityParams, OpsOrder,
+    OpsPlayParams, OpsRevisionsParams, OpsTableParams, Permission, PermissionSet, PublicDescriptor,
+    Receipt, ReceiptStatus, ScanStartParams, ServerInfo, ServerRole, SourceKind, SourcesAddParams,
+    TokenRole, Topic, WatchingParams, capability, descriptor_proof, hex, route,
 };
 use ritornel_client::{Client, Credential, NotRunning, local};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -86,7 +86,6 @@ fn public_descriptor(running: &Running) -> PublicDescriptor {
         capabilities: [
             capability::EVENTS_SERVERS,
             capability::EVENTS_LIBRARY,
-            capability::LISTS,
             capability::MEDIA_ART,
             capability::LINK,
         ]
@@ -97,9 +96,7 @@ fn public_descriptor(running: &Running) -> PublicDescriptor {
         .collect(),
         limits: Limits {
             max_message_bytes: 1 << 20,
-            max_views: 16,
-            max_window_rows: 500,
-            view_idle_ms: 600_000,
+            max_page_rows: 500,
         },
         lists: ListSupport::all(),
         art_sizes: ART_SIZES.to_vec(),
@@ -2616,20 +2613,13 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
 
         // ops.entity returns full provenance with abs_path for Owner.
         let songs = owner
-            .call::<ListOpen>(&ListOpenParams {
-                kind: ListKind::Songs,
-                query: Query::default(),
-                window: Some(Window {
-                    offset: 0,
-                    limit: 10,
-                }),
-                replaces: None,
+            .call::<TracksList>(&ListParams {
+                limit: Some(10),
+                ..ListParams::default()
             })
             .await
             .unwrap();
-        let Row::Song(song) = &songs.rows[0] else {
-            panic!("expected song row");
-        };
+        let song = &songs.items[0];
         let prov = owner
             .call::<OpsEntity>(&OpsEntityParams::Recording {
                 recording_id: song.recording_id,

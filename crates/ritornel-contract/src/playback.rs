@@ -9,7 +9,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ArtistId, CommandId, ImageId, PlayerId, QueueEntryId, RecordingId, ReleaseId, ServerId, TrackId,
+    ArtistId, CommandId, Filter, ImageId, PlayerId, QueueEntryId, RecordingId, ReleaseId, ServerId,
+    SortKey, TrackId,
 };
 use crate::{Id, Receipt};
 
@@ -281,6 +282,35 @@ pub enum PlayContext {
     Agent,
 }
 
+pub(crate) fn check_strict_play_context<E: serde::de::Error>(
+    val: &serde_json::Value,
+) -> Result<(), E> {
+    crate::list::check_tagged(
+        val,
+        "type",
+        &[
+            ("manual", &["type"]),
+            ("playlist", &["type"]),
+            ("query", &["type"]),
+            ("agent", &["type"]),
+            ("album", &["type", "releaseId"]),
+            ("artist", &["type", "artistId"]),
+        ],
+    )
+}
+
+fn strict_play_context<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PlayContext, D::Error> {
+    crate::list::strict_with(deserializer, check_strict_play_context)
+}
+
+fn strict_play_context_opt<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PlayContext>, D::Error> {
+    crate::list::strict_opt_with(deserializer, check_strict_play_context)
+}
+
 impl PlayContext {
     /// The context of this kind that refers to `reference`, as a server keeps
     /// it. An album or artist context that refers to nothing is a manual one.
@@ -321,13 +351,23 @@ impl PlayContext {
     }
 }
 
-/// What `playback.play` plays.
+/// Which catalog collection a playback query reads tracks from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum QueryCollection {
+    /// Tracks (`tracks.list`).
+    Tracks,
+}
+
+/// What `playback.play` plays and `queue.edit` adds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum PlaySource {
     /// These track appearances, in this order.
@@ -340,12 +380,89 @@ pub enum PlaySource {
         /// The release.
         release_id: ReleaseId,
     },
-    /// Every row of a list of songs this session holds a view of, in the
-    /// view's order: play from here, over a list of any length.
-    View {
-        /// The view.
-        view: String,
+    /// Every track matched by a stateless list query, in its sort order.
+    Query {
+        /// The collection queried (`tracks` for track rows).
+        collection: QueryCollection,
+        /// The sort order. Defaults to the collection's default when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        sort: Option<SortKey>,
+        /// Filter narrowing the query.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::list::strict_filter_opt"
+        )]
+        #[cfg_attr(test, ts(optional))]
+        filter: Option<Filter>,
+        /// Text search query within the collection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        text: Option<String>,
+        /// Track appearance in the resolved list to start playback from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        start_track_id: Option<TrackId>,
     },
+}
+
+/// What `player.loadTracks` asks a satellite player to do with hub-resolved
+/// tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LoadTracksAction {
+    /// Replace the queue and begin playback.
+    Play {
+        /// Zero-based index into `trackIds` to start from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        start: Option<u32>,
+        /// Shuffle on or off from now. Left out, the player's setting stays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        shuffle: Option<bool>,
+    },
+    /// Insert the resolved tracks into the queue.
+    Add {
+        /// Where in the queue to place them.
+        #[serde(deserialize_with = "strict_queue_place")]
+        place: QueuePlace,
+        /// The queue revision the edit was decided on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        expected_revision: Option<u64>,
+        /// Whether to play if the queue was empty when added.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        play_if_empty: Option<bool>,
+    },
+}
+
+/// The params of `player.loadTracks`: hub-resolved tracks sent by the hub to
+/// a linked satellite player for remote `playback.play` or `queue.edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlayerLoadTracksParams {
+    /// The command's ID, made by the originating controller.
+    pub command_id: CommandId,
+    /// The resolved track appearances in order.
+    pub track_ids: Vec<TrackId>,
+    /// Why they are played or queued, resolved by the hub.
+    #[serde(deserialize_with = "strict_play_context")]
+    pub context: PlayContext,
+    /// Whether to replace the queue and play or insert into the queue.
+    pub action: LoadTracksAction,
+    /// Lowercase hex SHA-256 fingerprint of the controller command rewritten
+    /// into this call, preserving receipt identity across hub cache eviction.
+    pub command_fingerprint: String,
 }
 
 /// The params of `playback.get`.
@@ -376,7 +493,7 @@ pub struct MediaTarget {
 /// The params of `playback.play`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackPlayParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,7 +510,11 @@ pub struct PlaybackPlayParams {
     pub start: Option<u32>,
     /// Why it is played. With none, a release is played as an album and
     /// tracks by hand.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_context_opt"
+    )]
     #[cfg_attr(test, ts(optional))]
     pub context: Option<PlayContext>,
     /// Shuffle on or off from now: on plays the start first and the rest
@@ -569,7 +690,7 @@ pub struct QueueWindowParams {
 /// Where a `queue.edit` that adds puts what it adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueuePlace {
     /// Straight after the current entry, in queue order and in play order.
     Next,
@@ -584,10 +705,24 @@ pub enum QueuePlace {
     },
 }
 
+fn strict_queue_place<'de, D: serde::Deserializer<'de>>(d: D) -> Result<QueuePlace, D::Error> {
+    crate::list::strict_with(d, |val| {
+        crate::list::check_tagged(
+            val,
+            "type",
+            &[
+                ("next", &["type"]),
+                ("end", &["type"]),
+                ("after", &["type", "entryId"]),
+            ],
+        )
+    })
+}
+
 /// The params of a `queue.edit` that adds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueAddParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -598,10 +733,15 @@ pub struct QueueAddParams {
     /// What to add.
     pub source: PlaySource,
     /// Where.
+    #[serde(deserialize_with = "strict_queue_place")]
     pub place: QueuePlace,
     /// Why it is queued. With none, a release is queued as an album and
     /// tracks by hand.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_context_opt"
+    )]
     #[cfg_attr(test, ts(optional))]
     pub context: Option<PlayContext>,
     /// The queue revision the edit was decided on. If the queue has moved
@@ -653,6 +793,7 @@ pub struct QueueMoveParams {
     pub entry_ids: Vec<QueueEntryId>,
     /// Where they go: straight after the current entry, straight after
     /// another, or last, in both orders.
+    #[serde(deserialize_with = "strict_queue_place")]
     pub place: QueuePlace,
     /// As for an add.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -907,5 +1048,113 @@ mod tests {
                 "queueRevision": 4,
             })
         );
+    }
+
+    #[test]
+    fn load_tracks_params_rejects_unknown_fields() {
+        let track_id = TrackId::from(Id::from_bytes([0xd1; 16]));
+        let command_id = CommandId::from(Id::from_bytes([0xd2; 16]));
+        let fp = "00".repeat(32);
+        let err = serde_json::from_value::<PlayerLoadTracksParams>(json!({
+            "commandId": command_id,
+            "trackIds": [track_id],
+            "context": { "type": "manual" },
+            "action": { "type": "play" },
+            "commandFingerprint": fp,
+            "unexpectedField": true,
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unexpectedField"), "{err}");
+
+        let action_err = serde_json::from_value::<PlayerLoadTracksParams>(json!({
+            "commandId": command_id,
+            "trackIds": [track_id],
+            "context": { "type": "manual" },
+            "action": { "type": "play", "bogusActionFlag": true },
+            "commandFingerprint": fp,
+        }))
+        .unwrap_err();
+        assert!(
+            action_err.to_string().contains("bogusActionFlag"),
+            "{action_err}"
+        );
+
+        let query_err = serde_json::from_value::<PlaySource>(json!({
+            "type": "query",
+            "collection": "tracks",
+            "filters": { "version": 1, "where": { "is": "no_record" } },
+        }))
+        .unwrap_err();
+        assert!(query_err.to_string().contains("filters"), "{query_err}");
+
+        // `PlayContext` remains tolerant when decoded directly (responses), while
+        // request params (`PlaybackPlayParams`, `QueueAddParams`, `PlayerLoadTracksParams`)
+        // strictly reject unknown fields on `PlayContext`.
+        let release_id = ReleaseId::from(Id::from_bytes([0xd3; 16]));
+        assert!(
+            serde_json::from_value::<PlayContext>(json!({
+                "type": "album",
+                "releaseId": release_id,
+                "futureHint": "v17",
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<PlayContext>(json!({
+                "type": "query",
+                "futureHint": "v17",
+            }))
+            .is_ok()
+        );
+
+        let ctx_err = serde_json::from_value::<PlaybackPlayParams>(json!({
+            "commandId": command_id,
+            "source": { "type": "release", "releaseId": release_id },
+            "context": {
+                "type": "album",
+                "releaseId": release_id,
+                "unexpectedContextFlag": true,
+            },
+        }))
+        .unwrap_err();
+        assert!(
+            ctx_err.to_string().contains("unexpectedContextFlag"),
+            "{ctx_err}"
+        );
+
+        let unit_ctx_err = serde_json::from_value::<PlayerLoadTracksParams>(json!({
+            "commandId": command_id,
+            "trackIds": [track_id],
+            "context": { "type": "query", "bogus": true },
+            "action": { "type": "play" },
+            "commandFingerprint": fp,
+        }))
+        .unwrap_err();
+        assert!(unit_ctx_err.to_string().contains("bogus"), "{unit_ctx_err}");
+
+        let place_err = serde_json::from_value::<QueueAddParams>(json!({
+            "commandId": command_id,
+            "source": { "type": "release", "releaseId": release_id },
+            "place": { "type": "next", "bogus": true },
+        }))
+        .unwrap_err();
+        assert!(place_err.to_string().contains("bogus"), "{place_err}");
+
+        let play_err = serde_json::from_value::<PlaybackPlayParams>(json!({
+            "commandId": command_id,
+            "source": { "type": "release", "releaseId": release_id },
+            "shufle": true,
+        }))
+        .unwrap_err();
+        assert!(play_err.to_string().contains("shufle"), "{play_err}");
+
+        let add_err = serde_json::from_value::<QueueAddParams>(json!({
+            "commandId": command_id,
+            "source": { "type": "release", "releaseId": release_id },
+            "place": { "type": "next" },
+            "context": { "type": "manual", "extraCtx": 1 },
+        }))
+        .unwrap_err();
+        assert!(add_err.to_string().contains("extraCtx"), "{add_err}");
     }
 }
