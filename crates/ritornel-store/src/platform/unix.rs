@@ -31,3 +31,10 @@ pub(crate) fn ensure_owner_only(path: &Path, create: bool) -> Result<(), Error> 
     }
     Ok(())
 }
+
+/// Flushes a directory entry update (such as a `hard_link`) to stable storage.
+pub(crate) fn sync_dir(path: &Path) -> Result<(), Error> {
+    std::fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(Error::Io)
+}

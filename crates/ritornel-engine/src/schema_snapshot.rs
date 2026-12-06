@@ -538,9 +538,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
     assert_eq!(checked, 45);
 }
 
-#[test]
-fn device_log_object_source_item_and_import_run_triggers_hold() {
-    let lib = library();
+fn seed_device_fixture(lib: &rusqlite::Connection) {
     lib.execute_batch("PRAGMA recursive_triggers = ON;")
         .unwrap();
     lib.execute_batch(
@@ -590,6 +588,12 @@ fn device_log_object_source_item_and_import_run_triggers_hold() {
                    100, 1);",
     )
     .unwrap();
+}
+
+#[test]
+fn device_log_object_source_item_triggers_hold() {
+    let lib = library();
+    seed_device_fixture(&lib);
 
     // device_log with device_object_id requires non-null matching source_item_id.
     assert!(
@@ -626,6 +630,40 @@ fn device_log_object_source_item_and_import_run_triggers_hold() {
         [],
     )
     .unwrap();
+}
+
+#[test]
+fn device_endpoint_triggers_hold() {
+    let lib = library();
+    seed_device_fixture(&lib);
+
+    lib.execute(
+        "INSERT INTO history_observation
+           (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, device_read_id, device_object_id,
+            record_version, record, ingested_at_revision, rev)
+         VALUES (randomblob(16), 1, X'03', 'device_log', 1, 1, 100, 100, 'none', 1, 1, 1, '{}',
+                 1, 1)",
+        [],
+    )
+    .unwrap();
+
+    // A device endpoint kind cannot change or be replaced via DELETE+INSERT while a device uses it.
+    assert!(
+        lib.execute(
+            "UPDATE history_endpoint SET kind = 'import' WHERE id = 1",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        lib.execute(
+            "INSERT OR REPLACE INTO history_endpoint (id, public_uuid, kind, name, rev)
+             VALUES (1, randomblob(16), 'service', 'scrobble', 2)",
+            [],
+        )
+        .is_err()
+    );
 
     // A device endpoint cannot be reassigned once an observation references its file.
     lib.execute(
@@ -691,6 +729,12 @@ fn device_log_object_source_item_and_import_run_triggers_hold() {
         snap_err.contains("endpoint cannot change"),
         "unexpected device snapshot error: {snap_err}"
     );
+}
+
+#[test]
+fn import_run_triggers_hold() {
+    let lib = library();
+    seed_device_fixture(&lib);
 
     // import_run moves only one way: 'applied' -> 'undone', never back.
     lib.execute(

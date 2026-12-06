@@ -4,9 +4,9 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::ensure_owner_only;
+pub(crate) use unix::{ensure_owner_only, sync_dir};
 
 #[cfg(not(unix))]
 mod other;
 #[cfg(not(unix))]
-pub(crate) use other::ensure_owner_only;
+pub(crate) use other::{ensure_owner_only, sync_dir};

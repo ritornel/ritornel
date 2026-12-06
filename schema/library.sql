@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  c343cc1c7101fa807d8ba90ada4a035dff3fc0aa4fa4e86cc3b851d1f942d566
+--   0001_initial  3a4eca6fbff9450c3c286f9ea3fe9fbf45ed5e71856d5f0a2431291faaafadb5
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1179,6 +1179,16 @@ BEGIN
   SELECT RAISE(ABORT, 'an endpoint a device is read from stays one');
 END;
 
+CREATE TRIGGER history_endpoint_device_no_delete
+BEFORE DELETE ON history_endpoint
+WHEN OLD.kind = 'device_log'
+  AND (EXISTS (SELECT 1 FROM device WHERE endpoint_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM device_read WHERE endpoint_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM device_counter_snapshot WHERE endpoint_id = OLD.id))
+BEGIN
+  SELECT RAISE(ABORT, 'an endpoint a device is read from stays one');
+END;
+
 CREATE TRIGGER device_read_endpoint_kind
 BEFORE INSERT ON device_read
 WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
@@ -1423,6 +1433,8 @@ CREATE TABLE entity_successor (
   FOREIGN KEY (entity_id, kind) REFERENCES entity (id, kind),
   FOREIGN KEY (successor_id, kind) REFERENCES entity (id, kind)
 ) STRICT;
+
+CREATE INDEX entity_successor_successor ON entity_successor (successor_id, kind, entity_id);
 
 CREATE TABLE curation_decision (
   id                  INTEGER PRIMARY KEY,

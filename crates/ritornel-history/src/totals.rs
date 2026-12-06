@@ -33,6 +33,25 @@ pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
             &live_tiles,
         )?;
     }
+    if let Some(active_id) = active {
+        connection.execute(
+            "UPDATE track SET plays = 0
+             WHERE plays > 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM listener_recording_state lrs
+                 WHERE lrs.listener_id = ?1
+                   AND lrs.recording_id = coalesce(
+                     (SELECT successor_id FROM entity_successor
+                      WHERE entity_id = track.recording_id AND kind = 'recording'),
+                     track.recording_id
+                   )
+                   AND lrs.plays > 0
+               )",
+            [active_id],
+        )?;
+    } else {
+        connection.execute("UPDATE track SET plays = 0 WHERE plays > 0", [])?;
+    }
     Ok(())
 }
 
@@ -399,12 +418,8 @@ fn apply_recording_rows(
     Ok(())
 }
 
-fn read_album_plays(
-    connection: &Connection,
-    listener: i64,
-    tile_json: Option<&str>,
-) -> Result<HashMap<i64, PlayAgg>, Error> {
-    let tile_plays = if tile_json.is_some() {
+pub(crate) fn album_plays_sql(scoped: bool) -> String {
+    let tile_plays = if scoped {
         "SELECT DISTINCT rel.tile_key, pe.id AS play_id, pe.event_at_ms, pe.local_date_ymd
          FROM release rel
          JOIN track ta ON ta.release_id = rel.id AND ta.filed_title IS NOT NULL
@@ -415,19 +430,22 @@ fn read_album_plays(
            AND pe.counts = 1 AND pe.excluded = 0
          WHERE rel.tile_key IN (SELECT value FROM json_each(?2))"
     } else {
-        "SELECT DISTINCT rel.tile_key, pe.id AS play_id, pe.event_at_ms, pe.local_date_ymd
-         FROM play_event pe
-         JOIN track ta ON ta.filed_title IS NOT NULL
-           AND (ta.recording_id = pe.recording_id
-             OR ta.recording_id IN (
-               SELECT entity_id FROM entity_successor
-               WHERE kind = 'recording' AND successor_id = pe.recording_id
-             ))
-         JOIN release rel ON rel.id = ta.release_id AND rel.tile_key IS NOT NULL
-         WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-           AND pe.recording_id IS NOT NULL"
+        "SELECT DISTINCT rt.tile_key, pe.id AS play_id, pe.event_at_ms, pe.local_date_ymd
+         FROM (
+           SELECT DISTINCT coalesce(sr.successor_id, ta.recording_id) AS rec_id, rel.tile_key
+           FROM track ta
+           JOIN release rel ON rel.id = ta.release_id
+           LEFT JOIN entity_successor sr
+             ON sr.entity_id = ta.recording_id AND sr.kind = 'recording'
+           WHERE ta.filed_title IS NOT NULL AND rel.tile_key IS NOT NULL
+         ) rt
+         CROSS JOIN play_event pe
+           ON pe.listener_id = ?1
+          AND pe.recording_id = rt.rec_id
+          AND pe.counts = 1
+          AND pe.excluded = 0"
     };
-    let sql = format!(
+    format!(
         "WITH tile_plays AS ({tile_plays}),
          ranked AS (
            SELECT tile_key, event_at_ms, local_date_ymd,
@@ -446,7 +464,15 @@ fn read_album_plays(
          FROM agg a
          LEFT JOIN ranked r
            ON r.tile_key = a.tile_key AND r.rn = 1 AND r.event_at_ms IS NOT NULL"
-    );
+    )
+}
+
+fn read_album_plays(
+    connection: &Connection,
+    listener: i64,
+    tile_json: Option<&str>,
+) -> Result<HashMap<i64, PlayAgg>, Error> {
+    let sql = album_plays_sql(tile_json.is_some());
     query_listener_map(connection, &sql, listener, tile_json, |r| {
         Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
     })
@@ -546,5 +572,65 @@ mod tests {
             .query_row("SELECT plays FROM track WHERE id = 31", [], |r| r.get(0))
             .unwrap();
         assert_eq!(plays, 2);
+    }
+
+    #[test]
+    fn sync_all_resets_track_plays_when_merge_undone() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        ritornel_store::migrate::run(
+            &mut conn,
+            ritornel_store::migrate::LIBRARY,
+            &FixedClock::at(0),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (1, 100, 'test');
+             INSERT INTO listener (id, public_uuid, name, zone_periods_json, rev)
+               VALUES (1, randomblob(16), 'me', '[]', 1);
+             INSERT INTO entity (id, kind, public_uuid, rev)
+               VALUES (10, 'recording', randomblob(16), 1),
+                      (11, 'recording', randomblob(16), 1),
+                      (20, 'release_group', randomblob(16), 1),
+                      (21, 'release', randomblob(16), 1),
+                      (31, 'track', randomblob(16), 1);
+             INSERT INTO recording (id, public_uuid, rev)
+               VALUES (10, randomblob(16), 1), (11, randomblob(16), 1);
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+               VALUES (11, 'recording', 10, 1);
+             INSERT INTO release_group (id, public_uuid, rev) VALUES (20, randomblob(16), 1);
+             INSERT INTO release
+               (id, public_uuid, release_group_id, tile_key, listed, plays, rev)
+               VALUES (21, randomblob(16), 20, 20, 1, 0, 1);
+             INSERT INTO track
+               (id, public_uuid, recording_id, release_id, listed, plays, filed_title, rev)
+               VALUES (31, randomblob(16), 11, 21, 1, 0, 'song', 1);
+             INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+               VALUES (1, randomblob(16), 'import', 'lastfm', 1);
+             INSERT INTO play_event
+               (id, public_uuid, listener_id, recording_id, event_at_ms, time_anchor, clock_basis,
+                zone_basis, calendar_basis, evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, is_ours, rev)
+               VALUES (1, randomblob(16), 1, 10, 1000, 'start', 'source_utc', 'none', 'none',
+                       'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 0, 1),
+                      (2, randomblob(16), 1, 10, 2000, 'start', 'source_utc', 'none', 'none',
+                       'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 0, 1);",
+        )
+        .unwrap();
+        sync_all(&conn, 2).unwrap();
+        let before: i64 = conn
+            .query_row("SELECT plays FROM track WHERE id = 31", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, 2);
+
+        conn.execute(
+            "DELETE FROM entity_successor WHERE entity_id = 11 AND kind = 'recording'",
+            [],
+        )
+        .unwrap();
+        sync_all(&conn, 3).unwrap();
+        let after: i64 = conn
+            .query_row("SELECT plays FROM track WHERE id = 31", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, 0);
     }
 }

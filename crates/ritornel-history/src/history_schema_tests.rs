@@ -144,7 +144,18 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
              SELECT 30000 + n, randomblob(16), 20000 + n, 20000 + n, 1 FROM seq;
              WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
              INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
-             SELECT n, randomblob(16), 10000 + n, 30000 + n, 'song', 1 FROM seq;",
+             SELECT n, randomblob(16), 10000 + n, 30000 + n, 'song', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             SELECT 10000 + n, 'recording', 10000 + (n % 1199) + 1, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO play_event
+               (id, public_uuid, listener_id, recording_id, event_at_ms, time_anchor, clock_basis,
+                zone_basis, calendar_basis, evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, is_ours, rev)
+             SELECT n, randomblob(16), 1, 10000 + n, 1000 + n, 'start', 'source_utc', 'none',
+                    'none', 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 0, 1
+             FROM seq;",
         )
         .unwrap();
     for analyzed in [false, true] {
@@ -180,8 +191,37 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
             "track_recording unused (analyzed={analyzed}): {tile_steps:?}"
         );
         assert!(
+            tile_steps
+                .iter()
+                .any(|s| s.contains("entity_successor_successor")),
+            "entity_successor_successor unused (analyzed={analyzed}): {tile_steps:?}"
+        );
+        assert!(
             tile_steps.iter().all(|s| !s.contains("release_tile")),
             "affected tile lookup walked release_tile (analyzed={analyzed}): {tile_steps:?}"
+        );
+        let full_album_sql = crate::totals::album_plays_sql(false);
+        let album_steps = plan(&connection, &full_album_sql);
+        assert!(
+            album_steps.iter().any(|s| s.contains("play_event_counted")),
+            "play_event_counted unused (analyzed={analyzed}): {album_steps:?}"
+        );
+        assert!(
+            album_steps
+                .iter()
+                .all(|s| !s.starts_with("SCAN play_event") && !s.starts_with("SCAN pe")),
+            "full-rebuild album plays scanned play_event (analyzed={analyzed}): {album_steps:?}"
+        );
+        let successor_steps = plan(
+            &connection,
+            "SELECT entity_id FROM entity_successor
+             WHERE successor_id IN (SELECT value FROM json_each(?1))",
+        );
+        assert!(
+            successor_steps
+                .iter()
+                .any(|s| s.contains("entity_successor_successor")),
+            "entity_successor_successor unused for ratings ({analyzed}): {successor_steps:?}"
         );
     }
 }

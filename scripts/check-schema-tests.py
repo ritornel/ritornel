@@ -183,6 +183,13 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
     write(root / "schema/tables.toml", rep_manifest)
     write(
         root / "schema/replica.sql",
+        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL) STRICT;\n"
+        "ALTER TABLE artist_image ADD COLUMN path TEXT;\n",
+    )
+    expect(False, "ALTER TABLE ADD COLUMN leaking hub column into schema/replica.sql")
+
+    write(
+        root / "schema/replica.sql",
         "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL) STRICT;\n",
     )
     expect(True, "valid schema/replica.sql subset matching replica_columns")

@@ -366,7 +366,9 @@ fn schema(db: &Connection) -> Vec<String> {
                 "device_counter_snapshot_of_its_read"
                     | "device_endpoint_unchanged_after_observation"
                     | "device_no_delete_after_history"
+                    | "entity_successor_successor"
                     | "history_endpoint_device_stays"
+                    | "history_endpoint_device_no_delete"
                     | "history_endpoint_device_log_stays"
                     | "history_endpoint_device_counter_stays"
                     | "play_members"
@@ -419,8 +421,11 @@ fn schema(db: &Connection) -> Vec<String> {
                 &name,
             ));
             let mut idx_list = described("SELECT * FROM pragma_index_list(?1)", &name);
-            if name == "play_event_observation" {
-                idx_list.retain(|line| !line.contains("\"play_members\""));
+            if name == "play_event_observation" || name == "entity_successor" {
+                idx_list.retain(|line| {
+                    !line.contains("\"play_members\"")
+                        && !line.contains("\"entity_successor_successor\"")
+                });
                 let mut seq = 0_usize;
                 for line in &mut idx_list {
                     if let Some(open) = line.find("[Integer(")
