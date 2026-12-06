@@ -98,13 +98,32 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
     }
 }
 
+/// What came of one appearance of an encode batch, as `job.checkpoint_json`
+/// keeps it: by its bare appearance ID, as it always has.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct KeptItem {
+    pub(super) appearance_id: Id,
+    #[serde(flatten)]
+    pub(super) outcome: ritornel_contract::TranscodeOutcome,
+}
+
+impl From<KeptItem> for ritornel_contract::TranscodeItem {
+    fn from(kept: KeptItem) -> Self {
+        Self {
+            track_id: kept.appearance_id.into(),
+            outcome: kept.outcome,
+        }
+    }
+}
+
 /// What came of each appearance of an encode batch that has ended. Why one
 /// failed can name a path.
 fn transcodes(
     job: &ritornel_engine::Job,
     show_paths: bool,
 ) -> Result<Vec<ritornel_contract::TranscodeItem>, RpcError> {
-    use super::transcode::{ENCODE_JOB, KeptItem};
+    use super::transcode::ENCODE_JOB;
     use ritornel_contract::{TranscodeItem, TranscodeOutcome};
     if job.kind != ENCODE_JOB || job.state != ritornel_engine::JobState::Succeeded {
         return Ok(Vec::new());

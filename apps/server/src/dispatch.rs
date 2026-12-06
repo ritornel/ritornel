@@ -2766,7 +2766,7 @@ fn read_params<M: Method>(params: Option<Value>) -> Result<M::Params, RpcError> 
 
 #[cfg(test)]
 mod tests {
-    use ritornel_contract::{CommandId, DeviceId, ImportRunId, ServerId, TrackId};
+    use ritornel_contract::{CommandId, DeviceId, ImportRunId, ServerId};
     use std::path::Path;
     use std::time::Instant;
 
@@ -2938,6 +2938,7 @@ mod tests {
     #[cfg(feature = "transcode")]
     #[test]
     fn a_transcode_receipt_replays_after_cancellation_and_rejects_changed_params() {
+        use ritornel_contract::TrackId;
         use ritornel_transcode::{TranscodeCache, TranscodePool};
         let scratch = crate::testing::Scratch::new();
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();

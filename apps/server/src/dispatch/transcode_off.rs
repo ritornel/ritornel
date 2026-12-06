@@ -1,6 +1,6 @@
 //! Stub transcode RPC handlers when the `transcode` Cargo feature is disabled.
 
-use super::{Core, ErrorCode, RpcError, Session, Stores};
+use super::{Core, RpcError, Session, Stores};
 use ritornel_contract::transcode::{JobStarted, TranscodeRunParams, TranscodeStatus};
 use std::sync::atomic::AtomicBool;
 
@@ -22,10 +22,7 @@ impl Core {
         _p: &TranscodeRunParams,
         _show_paths: bool,
     ) -> Result<JobStarted, RpcError> {
-        Err(RpcError::new(
-            ErrorCode::Unavailable,
-            "transcode pool is unavailable",
-        ))
+        Err(RpcError::not_built("transcoding"))
     }
 
     pub(crate) fn run_transcode(&self, job: ritornel_engine::Job, _shutdown: &AtomicBool) {

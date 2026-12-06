@@ -5,8 +5,8 @@ use super::{Core, Stores};
 use crate::session::Session;
 use ritornel_contract::methods::{Method, TranscodeRun};
 use ritornel_contract::transcode::{
-    EncoderCapability, JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome,
-    TranscodeParams, TranscodeRunParams, TranscodeStatus,
+    EncoderCapability, JobStarted, TranscodeBlocked, TranscodeOutcome, TranscodeParams,
+    TranscodeRunParams, TranscodeStatus,
 };
 use ritornel_contract::{ErrorCode, Id, Receipt, RpcError, Setting};
 use ritornel_engine::{
@@ -37,24 +37,7 @@ struct BatchRequest {
     profile: Profile,
 }
 
-/// What came of one appearance of an encode batch, as `job.checkpoint_json`
-/// keeps it: by its bare appearance ID, as it always has.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct KeptItem {
-    appearance_id: Id,
-    #[serde(flatten)]
-    outcome: TranscodeOutcome,
-}
-
-impl From<KeptItem> for TranscodeItem {
-    fn from(kept: KeptItem) -> Self {
-        Self {
-            track_id: kept.appearance_id.into(),
-            outcome: kept.outcome,
-        }
-    }
-}
+use super::calls::KeptItem;
 
 /// What is to be done for one appearance of a batch.
 enum Planned {
