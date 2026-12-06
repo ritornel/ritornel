@@ -9,6 +9,7 @@ pub(crate) fn read_audio(path: &Path) -> (Option<String>, Audio, Vec<Tag>) {
         0,
         Vec::new(),
     );
+    assert_eq!(payload.error, None);
     (payload.container, payload.audio.unwrap(), payload.tags)
 }
 

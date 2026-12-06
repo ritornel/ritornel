@@ -28,13 +28,13 @@ The headless hub is the server built for Linux with `--no-default-features --fea
 
 A private-network hub built with the `upnp` feature (enabled by default, or opted into on headless Linux via `--features upnp`) discovers external renderers with mDNS and SSDP multicast. The browser and SOAP client use pure-Rust networking code on all platforms. A loopback-only listener leaves multicast discovery off and probes only the devices in its settings.
 
-The headless player is the server built for Linux with `--no-default-features --features audio-output`: sound through ALSA's `default` device, and no media session, Last.fm, portable sync, or GIF, BMP and WebP decoding. JPEG and PNG decoding remain available. It links `libasound` and libc. It is meant for a small board such as a Raspberry Pi, with `--name` saying what the speakers are called. `scripts/player-footprint.sh` reports its size and its memory at idle on the machine it runs on.
+The headless player is the server built for Linux with `--no-default-features --features audio-output`: sound through ALSA's `default` device, and no media session, Last.fm, portable sync, transcode (transcode RPCs and downloads are refused as unavailable), or GIF, BMP and WebP decoding. JPEG and PNG decoding remain available. It links `libasound` and libc. It is meant for a small board such as a Raspberry Pi, with `--name` saying what the speakers are called. `scripts/player-footprint.sh` reports its size and its memory at idle on the machine it runs on.
 
 Sound goes through `cpal` everywhere, and media keys go through `souvlaki` on macOS, `zbus` on Linux, and the `windows` crate's WinRT bindings in `ritornel-windows` on Windows.
 
 ### Embedded iOS player
 
-An app can build `ritornel-server` for `aarch64-apple-ios` with `--no-default-features --features audio-output`. Set `IPHONEOS_DEPLOYMENT_TARGET` to the host app’s deployment target when building so the Rust linker and native dependencies use the same minimum OS version. This build omits `portable-sync` and `extra-image-formats` (GIF, BMP and WebP). The app exchanges RPCs, events and JPEG covers in process while the satellite uses its network link to reach the hub.
+An app can build `ritornel-server` for `aarch64-apple-ios` with `--no-default-features --features audio-output`. Set `IPHONEOS_DEPLOYMENT_TARGET` to the host app’s deployment target when building so the Rust linker and native dependencies use the same minimum OS version. This build omits `portable-sync`, `transcode` (refusing transcode calls as unavailable), and `extra-image-formats` (GIF, BMP and WebP). The app exchanges RPCs, events and JPEG covers in process while the satellite uses its network link to reach the hub.
 
 The host configures and activates its audio session and decides when to pause or resume playback after a route change or interruption. The engine opens the default Core Audio output through CPAL. It records `DeviceChanged` when the previous route disappears and keeps the stream. It treats `StreamInvalidated` as a lost stream.
 
