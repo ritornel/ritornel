@@ -66,6 +66,7 @@ const REMAPS: &[(&str, &str, i64, bool)] = &[
 
 const DISCARDS: &[(&str, &str)] = &[
     ("schema_migration", "version name checksum applied_at_ms"),
+    ("library_command", "id"), // Only the receipt rowid retires. Its command UUID survives.
     // Detail revisions retired with their rows; the envelope/run owns the surviving revision.
     ("observation_listen", "rev"),
     ("observation_import", "rev"),
@@ -221,6 +222,44 @@ pub(super) fn register_comparison_functions(db: &Connection) -> rusqlite::Result
     })
 }
 
+fn legacy_table(table: &str) -> &str {
+    match table {
+        "device" => "sync_target",
+        "device_identity" => "sync_target_identity",
+        "device_epoch" => "sync_target_epoch",
+        "device_object" => "sync_object",
+        "device_unmanaged" => "sync_unmanaged",
+        "image" => "picture",
+        "revision_image" => "revision_picture",
+        "artist_image" => "artist_picture",
+        "track" => "track_appearance",
+        _ => table,
+    }
+}
+
+fn legacy_column<'a>(table: &str, col: &'a str) -> &'a str {
+    match (table, col) {
+        (_, "device_id") => "target_id",
+        (_, "device_object_id") => "sync_object_id",
+        (_, "track_id") if table != "placement" => "appearance_id",
+        (_, "image_id") => "picture_id",
+        (_, "display_image_id") => "display_picture_id",
+        (_, "external_key") => "source_key",
+        (_, "continues_external_key") => "continues_source_key",
+        (_, "usb_product_id") => "usb_pid",
+        (_, "usb_vendor_id") => "usb_vid",
+        (_, "device_run_nonce" | "session_uuid") => "session_pid",
+        (_, "inventory_uuid") => "inventory_pid",
+        (_, "job_uuid") => "job_pid",
+        (_, "player_uuid") => "player_pid",
+        (_, "root_uuid") => "root_pid",
+        (_, "rule_uuid") => "rule_pid",
+        ("sync_run", "command_uuid") => "command_id",
+        ("history_adjustment" | "listener_rating", "actor_session_uuid") => "actor_session_pid",
+        _ => col,
+    }
+}
+
 pub(super) fn projection(
     table: &str,
     layout: &mut Layout,
@@ -228,6 +267,11 @@ pub(super) fn projection(
     hub: bool,
 ) -> Result<String> {
     let before = |n| version.is_some_and(|v| v < n);
+    let table = if version.is_some() {
+        legacy_table(table)
+    } else {
+        table
+    };
     let legacy = before(15);
     let artist = if legacy {
         "n.artist_id*8+1"
@@ -243,7 +287,26 @@ pub(super) fn projection(
     };
     let mut columns = Vec::new();
     for (i, col) in layout.columns.iter().enumerate() {
-        let expression = match (table, col.as_str()) {
+        let col = if version.is_some() {
+            legacy_column(table, col)
+        } else {
+            col
+        };
+        let expression = match (table, col) {
+            ("library_meta", "derived_schema_version" | "normalizer_version")
+                if version.is_some() =>
+            {
+                "1".into()
+            }
+            ("picture", "dominant_color") if version.is_some() => "NULL".into(),
+            ("sync_object", "replaces_object_id") if version.is_some() => {
+                "(SELECT old_object FROM replacements WHERE new_object=t.id)".into()
+            }
+            ("sync_action", "object_key") if version.is_some() => {
+                "CASE WHEN t.id NOT IN (SELECT action FROM mtp_placeholders)
+                 THEN t.object_key END"
+                    .into()
+            }
             ("history_observation", "record") if version.is_some() => {
                 "legacy_record(t.kind,t.payload_json,t.fields)".into()
             }
@@ -268,7 +331,7 @@ pub(super) fn projection(
                 "source_item_revision",
                 "container" | "scan_error_kind" | "scan_error_message" | "opus_output_gain_q8",
             ) if version.is_some() => {
-                let path = match col.as_str() {
+                let path = match col {
                     "container" => "/container",
                     "scan_error_kind" => "/error/kind",
                     "scan_error_message" => "/error/message",
@@ -320,9 +383,7 @@ pub(super) fn projection(
             }
             ("library_meta", "history_rebuild_pending") if version.is_some() => "0".into(),
             ("library_meta", "history_input_revision") if legacy => "t.rev".into(),
-            ("library_meta" | "library_command", "catalog_revision") if before(16) => {
-                "t.rev".into()
-            }
+            ("library_meta", "catalog_revision") if before(16) => "t.rev".into(),
             ("library_meta", "projected_catalog_revision") if before(16) => {
                 "iif(EXISTS(SELECT 1 FROM library_setting WHERE key='identity.resolution_pending')
                 OR EXISTS(SELECT 1 FROM source_item WHERE item_kind='file' AND current_revision_id
@@ -331,7 +392,7 @@ pub(super) fn projection(
             }
             _ => match REMAPS
                 .iter()
-                .find(|(t, c, _, _)| legacy && t == &table && c == col)
+                .find(|(t, c, _, _)| legacy && t == &table && *c == col)
             {
                 Some((_, _, tag, true)) => format!("abs(t.{col}*8+{tag})"),
                 Some((_, _, tag, false)) => format!("t.{col}*8+{tag}"),
@@ -341,6 +402,20 @@ pub(super) fn projection(
         columns.push(expression);
     }
     let from = match table {
+        "library_revision" if version.is_some() => {
+            let catalog = if before(16) {
+                "c.rev"
+            } else {
+                "c.catalog_revision"
+            };
+            format!(
+                "(SELECT r.rev,r.method,r.client_kind AS actor_kind,
+                r.client_session_pid AS actor_session_uuid,r.committed_at_ms,
+                coalesce(c.command_id,r.command_id) AS command_uuid,c.request_fingerprint,
+                c.result_json,coalesce({catalog},0) AS catalog_revision
+                FROM library_revision r LEFT JOIN library_command c ON c.rev=r.rev)"
+            )
+        }
         "placement" if version.is_some() => PLACEMENT.into(),
         "device_skip_choice" if version.is_some() => skips(!before(14), hub),
         "source"
@@ -449,6 +524,21 @@ pub(super) fn compare(
             FROM source_item_facts",
         )?;
     }
+    old.create_scalar_function("matches_upload", 3, function_flags(), |ctx| {
+        let key = ctx.get_raw(0).as_str()?;
+        let Some(plan) = key
+            .strip_prefix("pending:")
+            .and_then(|s| s.parse::<Id>().ok())
+        else {
+            return Ok(false);
+        };
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"ritornel-sync-run-action");
+        hash.update(&ctx.get::<[u8; 16]>(1)?);
+        hash.update(plan.as_bytes());
+        Ok(hash.finalize().as_bytes().first_chunk() == Some(&ctx.get::<[u8; 16]>(2)?))
+    })?;
+    old.execute_batch(include_str!("projections/devices.sql"))?;
     old.execute_batch(include_str!("projections/sources.sql"))?;
     old.execute_batch(include_str!("projections/history.sql"))?;
     old.execute_batch("PRAGMA query_only=ON")?;
@@ -457,6 +547,17 @@ pub(super) fn compare(
         crate::records::listens_agree(&old)?,
     );
     for (name, sql) in [
+        (
+            "command receipts agree with revisions",
+            "SELECT NOT EXISTS (SELECT 1 FROM library_command c
+             LEFT JOIN library_revision r ON r.rev=c.rev WHERE r.rev IS NULL
+             OR r.method <> c.method OR r.committed_at_ms <> c.created_at_ms
+             OR (r.command_id IS NOT NULL AND r.command_id <> c.command_id))",
+        ),
+        (
+            "MTP placeholders identify unfinished uploads",
+            "SELECT NOT EXISTS (SELECT 1 FROM mtp_placeholders WHERE NOT valid)",
+        ),
         (
             "stream detail agrees with payload",
             "SELECT NOT EXISTS (SELECT 1 FROM stream_fields s JOIN history_observation o
