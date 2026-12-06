@@ -147,10 +147,13 @@ def parse_sql_schema(sql_text: str) -> tuple[dict[str, list[str]], dict[str, set
 
 
 def sqlite_table_columns(
-    sql_text: str, rel_path: str, errors: list[str]
+    sql_text: str,
+    rel_path: str,
+    errors: list[str],
+    allow_search_text_shadows: bool = False,
 ) -> tuple[dict[str, list[str]], dict[str, tuple[list[str], str]]] | None:
     """Execute SQL schema in memory and inspect tables and FTS5 definitions."""
-    cleaned = SHADOW_TABLE_DDL_RE.sub("", sql_text)
+    cleaned = SHADOW_TABLE_DDL_RE.sub("", sql_text) if allow_search_text_shadows else sql_text
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(cleaned)
@@ -161,11 +164,11 @@ def sqlite_table_columns(
         tables: dict[str, list[str]] = {}
         fts_defs: dict[str, tuple[list[str], str]] = {}
         for name, ddl in rows:
-            if name in SEARCH_TEXT_SHADOW_TABLES:
+            if allow_search_text_shadows and name in SEARCH_TEXT_SHADOW_TABLES:
                 continue
             escaped = name.replace('"', '""')
             cols = [row[1] for row in conn.execute(f'PRAGMA table_xinfo("{escaped}")')]
-            if name == "search_text":
+            if allow_search_text_shadows and name == "search_text":
                 tok_match = FTS_TOKENIZE_RE.search(ddl or "")
                 tok = " ".join(_unquote_ident(tok_match.groups()).split()) if tok_match else ""
                 fts_defs[name] = (cols, tok)
@@ -191,7 +194,9 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
     if library_sql.exists():
         lib_text = library_sql.read_text(encoding="utf-8")
         _, lib_triggers, _ = parse_sql_schema(lib_text)
-        loaded = sqlite_table_columns(lib_text, "schema/library.sql", errors)
+        loaded = sqlite_table_columns(
+            lib_text, "schema/library.sql", errors, allow_search_text_shadows=True
+        )
         if loaded is None:
             return
         lib_tables, lib_fts = loaded
@@ -265,7 +270,9 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
             if replica_sql.exists():
                 rep_text = replica_sql.read_text(encoding="utf-8")
                 _, _, rep_autoinc = parse_sql_schema(rep_text)
-                loaded_rep = sqlite_table_columns(rep_text, "schema/replica.sql", errors)
+                loaded_rep = sqlite_table_columns(
+                    rep_text, "schema/replica.sql", errors, allow_search_text_shadows=True
+                )
                 if loaded_rep is None:
                     rep_tables, rep_fts = {}, {}
                 else:

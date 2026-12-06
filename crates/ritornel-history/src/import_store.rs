@@ -2137,6 +2137,40 @@ mod tests {
             })
             .unwrap();
 
+        let (before_old_plays, before_old_track_plays, before_new_plays, before_new_track_plays): (
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = store
+            .read(|conn| {
+                Ok((
+                    conn.query_row(
+                        "SELECT plays FROM listener_recording_state WHERE recording_id = 104",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row("SELECT plays FROM track WHERE id = 105", [], |r| r.get(0))?,
+                    conn.query_row(
+                        "SELECT coalesce((SELECT plays FROM listener_recording_state
+                                          WHERE recording_id = 107), 0)",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row("SELECT plays FROM track WHERE id = 108", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            (
+                before_old_plays,
+                before_old_track_plays,
+                before_new_plays,
+                before_new_track_plays
+            ),
+            (1, 1, 0, 0)
+        );
+
         assert_eq!(history.match_library_for(account).unwrap(), 1);
         assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
         let (old_plays, old_track_plays, new_plays, new_track_plays, unrelated_rev): (
