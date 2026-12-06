@@ -185,6 +185,7 @@ pub(crate) fn apply_active_decision_rows(
 ) -> Result<(), Error> {
     let mut confirm_values: Vec<(i64, StoredValue)> = Vec::new();
     let mut raw_joins: Vec<StoredJoin> = Vec::new();
+    let mut group_choices: Vec<(bool, GroupChoiceRecord)> = Vec::new();
     let item_keys = |ids: Vec<i64>| ids.into_iter().map(SourceItemKey::from_raw).collect();
     for (id, kind, record) in decisions {
         if undone.contains(&id) {
@@ -283,32 +284,30 @@ pub(crate) fn apply_active_decision_rows(
                             && let Some(rel) =
                                 library.releases.get_mut(&ReleaseKey::from_raw(rel_id))
                         {
-                            rel.chosen_group =
-                                Some(ReleaseGroupKey::from_raw(rec.release_group_id));
+                            let grp = ReleaseGroupKey::from_raw(rec.release_group_id);
+                            rel.chosen_group = Some(grp);
+                            library.groups.entry(grp).or_default();
                         }
                     }
-                    "group_presentation" => {
-                        if let Some(group) = library
-                            .groups
-                            .get_mut(&ReleaseGroupKey::from_raw(rec.release_group_id))
-                        {
-                            group.presentation = rec.presentation;
-                        }
-                    }
-                    _ => {
-                        if let Some(group) = library
-                            .groups
-                            .get_mut(&ReleaseGroupKey::from_raw(rec.release_group_id))
-                        {
-                            group.preferred_release = rec.release_id.map(ReleaseKey::from_raw);
-                        }
-                    }
+                    _ => group_choices.push((kind == "group_presentation", rec)),
                 }
             }
             _ => {}
         }
     }
 
+    for (is_pres, rec) in group_choices {
+        if let Some(group) = library
+            .groups
+            .get_mut(&ReleaseGroupKey::from_raw(rec.release_group_id))
+        {
+            if is_pres {
+                group.presentation = rec.presentation;
+            } else {
+                group.preferred_release = rec.release_id.map(ReleaseKey::from_raw);
+            }
+        }
+    }
     for join in raw_joins {
         library.answer_joins.push(Join {
             album: join.album,

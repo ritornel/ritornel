@@ -342,9 +342,7 @@ fn settle(
                      FROM track t LEFT JOIN release r ON r.id = t.release_id
                      WHERE t.id = ?1",
                 )?
-                .query_row([track_id], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()?
-                .unwrap_or((None, None)),
+                .query_row([track_id], |row| Ok((row.get(0)?, row.get(1)?)))?,
             None => (None, None),
         };
         connection

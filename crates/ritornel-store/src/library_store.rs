@@ -281,8 +281,9 @@ pub struct CatalogDurableDelta {
     pub artist_key_inserts: Vec<(&'static str, String, i64, Option<i64>)>,
     /// Changed item bindings (`placement`, `source_item`).
     pub bindings: Vec<BindingRecord>,
-    /// `(release_id, release_group_id)` bulk updates for `placement` when a release moves groups.
-    pub release_group_updates: Vec<(i64, i64)>,
+    /// `(from_release_id, to_release_id, release_group_id)` bulk updates for `placement`
+    /// when a release merges or moves release groups.
+    pub release_link_updates: Vec<(i64, i64, i64)>,
     /// Realign all `source_item.current_recording_id` rows when successors changed.
     pub align_source_items: bool,
     /// `(entity_kind, entity_id, source_item_id)` rows to insert into `entity_origin_memory`.
@@ -1602,13 +1603,13 @@ fn apply_catalog_durable_delta(
             )?
             .execute((binding.source_item_id, binding.effective_recording_id, rev))?;
     }
-    if !delta.release_group_updates.is_empty() {
+    if !delta.release_link_updates.is_empty() {
         let mut stmt = connection.prepare_cached(
-            "UPDATE placement SET release_group_id = ?2, rev = ?3
-             WHERE release_id = ?1 AND release_group_id IS NOT ?2",
+            "UPDATE placement SET release_id = ?2, release_group_id = ?3, rev = ?4
+             WHERE release_id = ?1 AND (release_id IS NOT ?2 OR release_group_id IS NOT ?3)",
         )?;
-        for &(release_id, release_group_id) in &delta.release_group_updates {
-            stmt.execute((release_id, release_group_id, rev))?;
+        for &(from_rel, to_rel, grp_id) in &delta.release_link_updates {
+            stmt.execute((from_rel, to_rel, grp_id, rev))?;
         }
     }
     if delta.align_source_items {

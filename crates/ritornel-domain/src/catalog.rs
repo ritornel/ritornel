@@ -1318,16 +1318,13 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 .and_then(|at| forming.get(at))
                 .map(|release| release.r);
             let fits = |row: &TrackKey| {
-                if let Some((recording, release)) = library.appearances.get(row) {
-                    let release = release.map(release_canon).map(Ref::Row);
-                    Ref::Row(*recording) == active.assign && release == wanted_release
-                } else {
-                    active.item.current.is_some_and(|c| {
-                        c.appearance == Some(*row)
-                            && Ref::Row(c.recording) == active.assign
-                            && c.release.map(release_canon).map(Ref::Row) == wanted_release
+                library
+                    .appearances
+                    .get(row)
+                    .is_some_and(|(recording, release)| {
+                        let release = release.map(release_canon).map(Ref::Row);
+                        Ref::Row(*recording) == active.assign && release == wanted_release
                     })
-                }
             };
             let held = if active.pinned {
                 active.item.current.and_then(|current| current.appearance)
@@ -2166,19 +2163,9 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                     .unwrap_or_default();
                 item_members.extend(&rel_items);
                 if let Some(Ref::Row(rel_row)) = releases.get(index).map(|release| release.r)
-                    && let Some(group) = library
-                        .releases
-                        .get(&rel_row)
-                        .map(|existing| existing.group)
-                        .or_else(|| {
-                            formed.get(index).and_then(|f| {
-                                f.members
-                                    .iter()
-                                    .filter_map(|a| a.item.current.and_then(|c| c.release_group))
-                                    .next()
-                            })
-                        })
+                    && let Some(existing) = library.releases.get(&rel_row)
                 {
+                    let group = existing.group;
                     if group_conflicts_fixed(group, comp_idx) {
                         continue;
                     }
@@ -2243,12 +2230,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     }
     after_group_of_item.extend(frozen_items.iter().filter_map(|item| {
         let rel = release_of(item)?;
-        let grp = library
-            .releases
-            .get(&rel)
-            .map(|r| r.group)
-            .or_else(|| item.current.and_then(|c| c.release_group))?;
-        Some((item.id, Ref::Row(grp)))
+        Some((item.id, Ref::Row(library.releases.get(&rel)?.group)))
     }));
     let group_successors = derive_successors(
         Kind::ReleaseGroup,

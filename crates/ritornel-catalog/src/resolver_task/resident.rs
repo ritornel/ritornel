@@ -422,10 +422,8 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         let release = r.get::<_, Option<i64>>(3)?.map(ReleaseKey::from_raw);
         let release_group = r.get::<_, Option<i64>>(4)?.map(ReleaseGroupKey::from_raw);
         if let (Some(rel), Some(grp)) = (release, release_group)
-            && let Some(prev) = placement_groups.insert(rel, grp)
-            && prev != grp
+            && *placement_groups.entry(rel).or_insert(grp) != grp
         {
-            placement_groups.insert(rel, prev);
             disagreed_releases.insert(rel);
         }
         if r.get::<_, String>(9)? != "file" {
@@ -577,15 +575,19 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         library.appearances.entry(app).or_insert((rec, rel));
     }
     for (rel, grp) in placement_groups {
-        if let Some(existing) = library.releases.get(&rel)
-            && existing.group != grp
-        {
-            disagreed_releases.insert(rel);
-        }
-        library.releases.entry(rel).or_insert(ExistingRelease {
-            chosen_group: None,
-            group: grp,
-        });
+        library
+            .releases
+            .entry(rel)
+            .and_modify(|e| {
+                if e.group != grp {
+                    disagreed_releases.insert(rel);
+                    e.group = grp;
+                }
+            })
+            .or_insert(ExistingRelease {
+                chosen_group: None,
+                group: grp,
+            });
         library.groups.entry(grp).or_default();
     }
     shown.disagreed_releases = disagreed_releases;
@@ -1283,16 +1285,31 @@ impl ResidentCatalog {
                 });
             }
         }
-        for &(rel_raw, grp_raw) in &delta.release_group_updates {
-            let rel = ReleaseKey::from_raw(rel_raw);
-            let grp = ReleaseGroupKey::from_raw(grp_raw);
-            self.shown.disagreed_releases.remove(&rel);
+        for &(from_raw, to_raw, grp_raw) in &delta.release_link_updates {
+            let (from_k, to_k, grp_k) = (
+                ReleaseKey::from_raw(from_raw),
+                ReleaseKey::from_raw(to_raw),
+                ReleaseGroupKey::from_raw(grp_raw),
+            );
+            self.shown.disagreed_releases.remove(&from_k);
+            self.shown.disagreed_releases.remove(&to_k);
             for item in &mut self.library.items {
                 if let Some(current) = &mut item.current
-                    && current.release == Some(rel)
+                    && current.release == Some(from_k)
                 {
-                    current.release_group = Some(grp);
+                    current.release = Some(to_k);
+                    current.release_group = Some(grp_k);
                 }
+            }
+            for (_, rel) in self.library.appearances.values_mut() {
+                if *rel == Some(from_k) {
+                    *rel = Some(to_k);
+                }
+            }
+            if from_k == to_k
+                && let Some(ex) = self.library.releases.get_mut(&from_k)
+            {
+                ex.group = grp_k;
             }
         }
 

@@ -4778,10 +4778,28 @@ fn live_replaced_founders_preserve_release_and_group_after_derived_wipe() {
                 .contains_key(&(Kind::ReleaseGroup, EntityKey::from(group)))
     );
 
-    // Simulate a full derived wipe: clear derived appearance/release/group maps.
+    // Simulate a full derived wipe: clear derived maps and re-seed from durable `current`.
     world.library.appearances.clear();
     world.library.releases.clear();
     world.library.groups.clear();
+    for item in &world.library.items {
+        if let Some(c) = item.current {
+            if let Some(app) = c.appearance {
+                world
+                    .library
+                    .appearances
+                    .entry(app)
+                    .or_insert((c.recording, c.release));
+            }
+            if let (Some(r), Some(g)) = (c.release, c.release_group) {
+                world.library.releases.entry(r).or_insert(ExistingRelease {
+                    chosen_group: None,
+                    group: g,
+                });
+                world.library.groups.entry(g).or_default();
+            }
+        }
+    }
 
     let rebuilt = world.settle();
     assert_eq!(world.release(t2), Some(rel));

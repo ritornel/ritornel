@@ -1491,6 +1491,10 @@ fn flags_inconsistent_placement_release_links() {
         report["checks"]["v2 library placements sharing track_id agree on release_id"],
         false
     );
+    assert_eq!(
+        report["checks"]["v2 library placements with track_id agree with track.release_id"],
+        false
+    );
 
     let hub2 = Hub::new();
     hub2.change(

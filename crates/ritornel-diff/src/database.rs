@@ -196,6 +196,13 @@ impl Database {
                             OR count(release_group_id) < count(*)
                     )",
                 ),
+                (
+                    "placements with track_id agree with track.release_id",
+                    "SELECT NOT EXISTS (
+                        SELECT 1 FROM placement p JOIN track t ON t.id = p.track_id
+                        WHERE p.release_id IS NOT t.release_id
+                    )",
+                ),
             ] {
                 let ok: bool = db.query_row(sql, [], |r| r.get(0))?;
                 report.checks.insert(format!("{prefix} {name}"), ok);
