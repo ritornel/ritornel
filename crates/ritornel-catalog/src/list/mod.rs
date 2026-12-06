@@ -180,11 +180,11 @@ impl Catalog {
             // than a lookup a row.
             if keys.len() > 4 * CHUNK {
                 let mut statement = connection.prepare(concat!(
-                    "SELECT id, public_id FROM track_appearance
+                    "SELECT id, public_id FROM track
                      WHERE NOT EXISTS (
-                       SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+                       SELECT 1 FROM entity_successor WHERE entity_id = track.id
                      ) AND ",
-                    reached!("track_appearance")
+                    reached!("track")
                 ))?;
                 let mut rows = statement.query([])?;
                 while let Some(row) = rows.next()? {
@@ -194,12 +194,12 @@ impl Catalog {
                 for_each_in(
                     connection,
                     concat!(
-                        "SELECT id, public_id FROM track_appearance
+                        "SELECT id, public_id FROM track
                          WHERE id IN ({})
                            AND NOT EXISTS (
-                             SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+                             SELECT 1 FROM entity_successor WHERE entity_id = track.id
                            ) AND ",
-                        reached!("track_appearance")
+                        reached!("track")
                     ),
                     keys,
                     each,
@@ -249,7 +249,7 @@ pub fn row_tracks(
         "SELECT ta.id,
                 CASE WHEN ta.release_id IS NOT NULL
                      THEN coalesce(srel.successor_id, ta.release_id) END
-         FROM track_appearance ta
+         FROM track ta
          LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
          WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
         reached!("ta"),

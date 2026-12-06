@@ -294,7 +294,7 @@ impl Catalog {
                 let release = release.ok_or(Error::NotFound("no such release"))?;
                 let mut statement = connection.prepare(
                     "SELECT DISTINCT si.source_instance_id, si.provider_key
-                     FROM track_appearance ta
+                     FROM track ta
                      LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
                      JOIN placement a ON a.track_id = ta.id
                      JOIN source_item si ON si.id = a.source_item_id

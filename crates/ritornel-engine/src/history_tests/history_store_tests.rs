@@ -478,7 +478,7 @@ fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds
                 write.connection().execute(
                     "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
                      SELECT si.id, ta.recording_id, ta.id, 'new', ?3
-                     FROM source_item si, track_appearance ta WHERE si.public_id = ?1 AND ta.public_id = ?2",
+                     FROM source_item si, track ta WHERE si.public_id = ?1 AND ta.public_id = ?2",
                     (item.as_bytes(), appearance.as_bytes(), write.rev()),
                 )?;
                 rebind(write)?;
@@ -519,7 +519,7 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                 let connection = write.connection();
                 connection.execute(
                     "INSERT INTO history_observation
-                       (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
+                       (endpoint_id, external_key, kind, listener_id, captured_at_utc_ms,
                         received_at_utc_ms, zone_basis, record_version, record, rev)
                      VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), x'0c',
                              'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
@@ -537,7 +537,7 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                      SELECT ?1, o.id, ?3 FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      JOIN server s ON s.id = e.server_id
-                     WHERE s.public_id = ?2 AND o.source_key = ?4",
+                     WHERE s.public_id = ?2 AND o.external_key = ?4",
                     (correction, server.as_bytes(), write.rev(), key.as_bytes()),
                 )?;
                 Ok(String::new())
@@ -740,7 +740,7 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                  JOIN placement a ON a.source_item_id = si.id
-                 JOIN track_appearance ta ON ta.id = a.track_id",
+                 JOIN track ta ON ta.id = a.track_id",
                 [],
                 |row| {
                     Ok((
@@ -1425,7 +1425,7 @@ fn exclude_listen(at: &Library, key: Id) {
                 let connection = write.connection();
                 connection.execute(
                     "INSERT INTO history_observation
-                       (endpoint_id, source_key, kind, listener_id, captured_at_utc_ms,
+                       (endpoint_id, external_key, kind, listener_id, captured_at_utc_ms,
                         received_at_utc_ms, zone_basis, record_version, record, rev)
                      VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), ?2,
                              'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
@@ -1443,7 +1443,7 @@ fn exclude_listen(at: &Library, key: Id) {
                      SELECT ?1, o.id, ?3 FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      JOIN server s ON s.id = e.server_id
-                     WHERE s.public_id = ?2 AND o.source_key = ?4",
+                     WHERE s.public_id = ?2 AND o.external_key = ?4",
                     (correction, server.as_bytes(), write.rev(), key.as_bytes()),
                 )?;
                 Ok(String::new())
@@ -2346,7 +2346,7 @@ fn import_keys_oldest_first(at: &Library, endpoint: Id) -> Vec<Vec<u8>> {
     at.library
         .read(move |connection| {
             let mut stmt = connection.prepare(
-                "SELECT o.source_key FROM history_observation o
+                "SELECT o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  WHERE e.public_id = ?1 AND o.kind = 'import'
                  ORDER BY o.played_at_ms, o.id",
@@ -2762,7 +2762,7 @@ fn recording_only_correction_on_a_listen_shows_and_exports_the_new_recording() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT e.public_id, o.source_key FROM history_observation o
+                "SELECT e.public_id, o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  WHERE o.kind = 'listen'",
                 [],
@@ -2888,7 +2888,7 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
                 write.connection().execute(
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
                      SELECT a.id, 'track', b.id, ?3
-                     FROM track_appearance a, track_appearance b
+                     FROM track a, track b
                      WHERE a.public_id = ?1 AND b.public_id = ?2",
                     (
                         app_1.as_bytes().as_slice(),
@@ -2984,7 +2984,7 @@ fn pending_delivery_is_withdrawn_when_its_listen_is_corrected_or_unbound() {
         .library
         .read(|connection| {
             let mut stmt = connection.prepare(
-                "SELECT e.public_id, o.source_key FROM history_observation o
+                "SELECT e.public_id, o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  WHERE o.kind = 'listen'
                  ORDER BY o.id",
@@ -3729,7 +3729,7 @@ fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() 
                          JOIN history_observation o ON o.id = x.observation_id
                          JOIN play_event_observation y ON y.play_event_id = x.play_event_id
                          JOIN history_observation l ON l.id = y.observation_id
-                         WHERE o.source_key = ?1 AND l.kind = 'listen'",
+                         WHERE o.external_key = ?1 AND l.kind = 'listen'",
                         [key],
                         |row| row.get::<_, i64>(0),
                     )?)
@@ -4209,7 +4209,7 @@ fn metadata_edit_refreshes_never_attempted_delivery_but_withdraws_attempted_deli
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT rel.public_id FROM track_appearance ta
+                "SELECT rel.public_id FROM track ta
                  JOIN release rel ON rel.id = ta.release_id
                  WHERE ta.public_id = ?1",
                 [appearance.as_bytes().as_slice()],

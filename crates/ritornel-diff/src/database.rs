@@ -170,6 +170,18 @@ impl Database {
             names.iter().eq(tables.keys()),
         );
         let prefix = format!("{label} {}", self.name());
+        if matches!(self, Self::Library) {
+            let ok = db.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM sync_action a JOIN device_identity i
+                 ON i.device_id=a.device_id
+                 WHERE i.transport='mtp' AND a.object_key LIKE 'pending:%')",
+                [],
+                |r| r.get(0),
+            )?;
+            report
+                .checks
+                .insert(format!("{prefix} MTP keys assigned or NULL"), ok);
+        }
         let ok: bool = db.query_row("PRAGMA integrity_check", [], |r| {
             Ok(r.get::<_, String>(0)? == "ok")
         })?;

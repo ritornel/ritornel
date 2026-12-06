@@ -39,7 +39,7 @@ max_desktop_deps = 556
 [schema]
 # Final v0.2 targets: 60 library base tables (+ 1 FTS5), 0 views, 14 server
 # tables, and 16 replica tables (+ 1 FTS5).
-max_library_tables = 64
+max_library_tables = 63
 max_library_virtual_tables = 1
 max_library_views = 0
 max_server_tables = 14

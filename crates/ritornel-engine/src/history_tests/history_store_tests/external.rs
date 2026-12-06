@@ -23,7 +23,7 @@ fn endpoints(library: &LibraryStore) -> Vec<(String, Id, Id)> {
     library
         .read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT e.name, e.player_pid, s.public_id FROM history_endpoint e
+                "SELECT e.name, e.player_uuid, s.public_id FROM history_endpoint e
                  JOIN server s ON s.id = e.server_id WHERE e.kind = 'player' ORDER BY e.id",
             )?;
             let rows = statement.query_map([], |row| {
@@ -348,7 +348,7 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         let connection = rusqlite::Connection::open(&path).unwrap();
         let after = listens(
             &connection,
-            "SELECT id, record, concat_ws('|', played_at_ms, quote(continues_source_key), rev)
+            "SELECT id, record, concat_ws('|', played_at_ms, quote(continues_external_key), rev)
              FROM history_observation WHERE kind = 'listen' ORDER BY id",
         );
         assert_eq!(after, before);
@@ -364,7 +364,7 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
             .unwrap();
         assert_eq!(said, 0);
         let named: Vec<(String, Option<[u8; 16]>)> = connection
-            .prepare("SELECT kind, player_pid FROM history_endpoint ORDER BY id")
+            .prepare("SELECT kind, player_uuid FROM history_endpoint ORDER BY id")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
@@ -397,19 +397,20 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
     let refused = [
         // A second endpoint of one player, one that names none, and another
         // kind that does.
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_pid)
-         VALUES (randomblob(16), 'player', 1, 'again', 1, (SELECT player_pid FROM history_endpoint WHERE id = 1))",
+        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_uuid)
+         VALUES (randomblob(16), 'player', 1, 'again', 1, (SELECT player_uuid
+           FROM history_endpoint WHERE id = 1))",
         "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev)
          VALUES (randomblob(16), 'player', 1, 'nobody', 1)",
-        "INSERT INTO history_endpoint (public_id, kind, name, rev, player_pid)
+        "INSERT INTO history_endpoint (public_id, kind, name, rev, player_uuid)
          VALUES (randomblob(16), 'service', 'x', 1, randomblob(16))",
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_pid)
+        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_uuid)
          VALUES (randomblob(16), 'player', 1, 'short', 1, x'01')",
         // One that stops naming its player, or becomes another kind, and
         // another kind that comes to name one.
-        "UPDATE history_endpoint SET player_pid = NULL WHERE id = 1",
+        "UPDATE history_endpoint SET player_uuid = NULL WHERE id = 1",
         "UPDATE history_endpoint SET kind = 'import' WHERE id = 1",
-        "UPDATE history_endpoint SET player_pid = randomblob(16) WHERE id = 3",
+        "UPDATE history_endpoint SET player_uuid = randomblob(16) WHERE id = 3",
         "UPDATE history_endpoint SET kind = 'player', server_id = 1 WHERE id = 3",
         // A listen is still immutable.
         "UPDATE history_observation SET record = '{}' WHERE kind = 'listen'",

@@ -738,7 +738,7 @@ mod tests {
             .unwrap();
             let appearance = lib.last_insert_rowid();
             lib.execute(
-                "INSERT INTO track_appearance
+                "INSERT INTO track
                    (id, public_id, recording_id, release_id, display_title,
                     display_artist_credit_id, display_disc_number, display_track_number,
                     display_duration_ms, rev)

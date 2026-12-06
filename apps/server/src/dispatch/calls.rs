@@ -2,7 +2,7 @@
 //! "Commands, playback, and jobs" in docs/internals/contract.md.
 
 use std::path::Path;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{
     ArtistsImportPictures, JobsCancel, Method, ScanStart, SourcesAdd,
@@ -292,7 +292,7 @@ impl Core {
     /// Runs `work` on the library, or says this server holds none.
     pub(super) fn library<T>(
         stores: &Stores,
-        work: impl FnOnce(&LibraryStore) -> Result<T, RpcError>,
+        work: impl FnOnce(&Arc<LibraryStore>) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         let library = stores
             .library

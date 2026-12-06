@@ -53,7 +53,7 @@ pub struct DeviceLogRead<'a> {
 /// What the live inventory established before the hub reads the log.
 #[derive(Debug, Clone, Default)]
 pub struct DeviceLogInventory {
-    /// Open sync_object rows whose file has changed on the player.
+    /// Open device_object rows whose file has changed on the player.
     pub changed_objects: BTreeSet<i64>,
     /// The sync run that read this log, when its preflight triggered the read.
     pub run: Option<Id>,
@@ -128,7 +128,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     setup = 'ready' AND read_plays = 1,
                     setup = 'forgotten',
                     log_clock, json_extract(probe_json, '$.logClock'), music_root
-             FROM sync_target WHERE public_id = ?1",
+             FROM device WHERE public_id = ?1",
             [target.as_bytes()],
             |row| {
                 let log_clock: Option<String> = row.get(6)?;
@@ -167,7 +167,7 @@ fn ensure_endpoint(write: &Write<'_>, target: &mut Target) -> Result<i64, Error>
     )?;
     let endpoint = connection.last_insert_rowid();
     connection.execute(
-        "UPDATE sync_target
+        "UPDATE device
          SET endpoint_id = ?2, log_clock = ?3, rev = ?4
          WHERE id = ?1",
         (target.row, endpoint, effective.as_str(), write.rev()),
@@ -256,7 +256,7 @@ struct Lifetime {
 }
 
 /// `path` with the music root it is under spelled as it is set, which is how
-/// a `sync_object` spells it. A folder that was on the player before keeps
+/// a `device_object` spells it. A folder that was on the player before keeps
 /// its own spelling, and its log says that one: FAT takes `music` for
 /// `Music`. Below the root, files are recorded under the spelling found.
 ///
@@ -309,9 +309,7 @@ fn only_one<'a>(mut of: impl Iterator<Item = &'a Lifetime>) -> Option<Lifetime> 
 /// The target's current open storage epoch, if any.
 fn open_epoch_of(connection: &Connection, target: i64) -> Result<Option<i64>, Error> {
     Ok(connection
-        .prepare_cached(
-            "SELECT id FROM sync_target_epoch WHERE target_id = ?1 AND ended_at_ms IS NULL",
-        )?
+        .prepare_cached("SELECT id FROM device_epoch WHERE device_id = ?1 AND ended_at_ms IS NULL")?
         .query_row([target], |row| row.get(0))
         .optional()?)
 }
@@ -319,7 +317,7 @@ fn open_epoch_of(connection: &Connection, target: i64) -> Result<Option<i64>, Er
 /// What a read of a log is, where its lines are resolved.
 struct Reading<'a> {
     connection: &'a Connection,
-    /// The target's open storage epoch whose `sync_object` lifetimes this read
+    /// The target's open storage epoch whose `device_object` lifetimes this read
     /// may attribute against. `None` matches no lifetime.
     epoch_id: Option<i64>,
     music_root: &'a str,
@@ -348,7 +346,7 @@ impl Reading<'_> {
         let path = under_music_root(&path, self.music_root);
         let mut statement = self.connection.prepare_cached(
             "SELECT so.id, so.source_item_id, so.written_at_ms, so.ended_at_ms
-             FROM sync_object so
+             FROM device_object so
              WHERE so.epoch_id = ?1 AND so.object_key = ?2
                AND (so.ended_at_ms IS NULL OR so.ended_at_ms > so.written_at_ms)
              ORDER BY so.written_at_ms, so.id",
@@ -364,7 +362,7 @@ impl Reading<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Resolves one log line to a `sync_object` lifetime in the open epoch.
+    /// Resolves one log line to a `device_object` lifetime in the open epoch.
     ///
     /// - For lines whose text an earlier generation held (`held_before`),
     ///   keeps timestamp-first resolution so copies in a rotated log still
@@ -484,7 +482,7 @@ struct Before {
 fn held_before(connection: &Connection, target: &Target) -> Result<Before, Error> {
     let read_ms = connection.query_row(
         "SELECT max(at) FROM (
-           SELECT last_read_at_ms AS at FROM sync_target WHERE id = ?1
+           SELECT last_read_at_ms AS at FROM device WHERE id = ?1
            UNION ALL SELECT read_at_ms FROM device_log_read WHERE endpoint_id = ?2)",
         (target.row, target.endpoint),
         |row| row.get(0),
@@ -608,7 +606,7 @@ impl ToIngest {
             {
                 let updated = connection.execute(
                     "UPDATE sync_run SET plays_read = plays_read + ?3, rev = ?4
-                     WHERE public_id = ?1 AND target_id = ?2 AND ended_at_ms IS NULL",
+                     WHERE public_id = ?1 AND device_id = ?2 AND ended_at_ms IS NULL",
                     (run.as_bytes(), target.row, sql_int(done.lines), write.rev()),
                 )?;
                 if updated != 1 {
@@ -617,7 +615,7 @@ impl ToIngest {
             }
         }
         write.connection().execute(
-            "UPDATE sync_target SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
+            "UPDATE device SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
             (target.row, self.read_at_ms, write.rev()),
         )?;
         Ok(done)
@@ -719,7 +717,7 @@ impl ToIngest {
         }
         if target.read {
             connection.execute(
-                "UPDATE sync_target SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
+                "UPDATE device SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
                 (target.row, self.read_at_ms, write.rev()),
             )?;
         }
@@ -839,9 +837,9 @@ impl ToIngest {
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
-                   (endpoint_id, source_key, kind, source_item_id, listener_id,
+                   (endpoint_id, external_key, kind, source_item_id, listener_id,
                     captured_at_utc_ms, received_at_utc_ms, zone_basis, local_date, local_hour,
-                    played_at_ms, device_read_id, sync_object_id, host_zone, record_version,
+                    played_at_ms, device_read_id, device_object_id, host_zone, record_version,
                     record, rev)
                  VALUES (?1, ?2, 'device_log', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10, ?11, ?12,
                          ?13, ?14, ?15)",
@@ -912,27 +910,27 @@ fn sql_int(number: u64) -> i64 {
 /// counter-derived plays), with what is known of sending each to the endpoint
 /// `?2`. A track that was skipped, by the position it reached, is no play and
 /// is left out.
-const PLAYS: &str = "FROM sync_target t
+const PLAYS: &str = "FROM device t
     JOIN history_observation o
       ON o.endpoint_id = t.endpoint_id AND o.kind IN ('device_log', 'device_counter')
     LEFT JOIN device_log_read r ON r.id = o.device_read_id
-    LEFT JOIN sync_object held ON held.id = o.sync_object_id
+    LEFT JOIN device_object held ON held.id = o.device_object_id
     LEFT JOIN play_event_observation peo ON peo.observation_id = o.id
     LEFT JOIN play_event pe ON pe.id = peo.play_event_id
     LEFT JOIN play_event_observation ppeo
       ON ppeo.play_event_id = pe.id AND ppeo.role = 'primary'
     LEFT JOIN history_observation po ON po.id = ppeo.observation_id
     LEFT JOIN device_log_read pr ON pr.id = po.device_read_id
-    LEFT JOIN sync_target pt
+    LEFT JOIN device pt
       ON pt.endpoint_id = po.endpoint_id AND pt.setup <> 'forgotten'
     LEFT JOIN entity_successor s_heard
-      ON s_heard.entity_id = coalesce(pe.appearance_id, held.appearance_id)
-    LEFT JOIN track_appearance ta
-      ON ta.id = coalesce(s_heard.successor_id, pe.appearance_id, held.appearance_id)
+      ON s_heard.entity_id = coalesce(pe.track_id, held.track_id)
+    LEFT JOIN track ta
+      ON ta.id = coalesce(s_heard.successor_id, pe.track_id, held.track_id)
     LEFT JOIN recording rec ON rec.id = coalesce(pe.recording_id, ta.recording_id)
     LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
     LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, ta.release_id)
-    LEFT JOIN picture pic ON pic.id = rel.display_picture_id
+    LEFT JOIN image pic ON pic.id = rel.display_image_id
     LEFT JOIN artist_credit ac
       ON ac.id = coalesce(ta.display_artist_credit_id, rec.display_artist_credit_id)
     LEFT JOIN history_delivery del ON del.id = (
@@ -970,7 +968,7 @@ struct Sent {
 }
 
 const SENT: &str = concat!(
-    "o.sync_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
+    "o.device_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
     CASE WHEN pe.clock_basis = 'device_wall' THEN pe.event_at_utc_ms END,
     CASE WHEN pe.id IS NOT NULL THEN pr.device_clock_ms ELSE r.device_clock_ms END,
     CASE WHEN pe.id IS NOT NULL THEN pr.host_clock_ms ELSE r.host_clock_ms END,
@@ -1196,7 +1194,7 @@ impl crate::History<'_> {
         self.read(move |connection| {
             let read: Option<Option<i64>> = connection
                 .query_row(
-                    "SELECT last_read_at_ms FROM sync_target
+                    "SELECT last_read_at_ms FROM device
                      WHERE public_id = ?1 AND setup = 'ready' AND read_plays = 1
                        AND scrobble_plays = 1 AND endpoint_id IS NOT NULL",
                     [target.as_bytes()],
@@ -1280,7 +1278,7 @@ impl crate::History<'_> {
             let periods = crate::history_store::zone_periods(connection)?;
             let last_read_ms: Option<i64> = connection
                 .query_row(
-                    "SELECT last_read_at_ms FROM sync_target WHERE public_id = ?1",
+                    "SELECT last_read_at_ms FROM device WHERE public_id = ?1",
                     [target.as_bytes()],
                     |row| row.get(0),
                 )

@@ -85,7 +85,7 @@ fn a_page_counts_the_bound_plays_of_its_artist_and_its_album_as_counting_by_hand
             Ok(connection.query_row(
                 "SELECT count(*), min(pe.local_date), max(pe.local_date) FROM play_event pe
                  JOIN recording r ON r.id = pe.recording_id
-                 LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+                 LEFT JOIN track ta ON ta.id = pe.track_id
                  JOIN artist_credit_name acn
                    ON acn.artist_credit_id = coalesce(ta.display_artist_credit_id,
                                                       r.display_artist_credit_id)
@@ -220,7 +220,7 @@ fn plays_of(artist: Id) -> String {
     format!(
         "SELECT pe.id FROM play_event pe
          JOIN recording r ON r.id = pe.recording_id
-         LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+         LEFT JOIN track ta ON ta.id = pe.track_id
          JOIN artist_credit_name acn
            ON acn.artist_credit_id = coalesce(ta.display_artist_credit_id,
                                               r.display_artist_credit_id)
@@ -351,11 +351,11 @@ fn played_most_skips_a_record_the_albums_list_no_longer_has() {
                JOIN artist a ON a.id = acn.artist_id WHERE a.public_id = {artist_blob} LIMIT 1)
              WHERE id IN (
                SELECT min(pe.recording_id) FROM play_event pe
-               JOIN track_appearance ta ON ta.id = pe.appearance_id
+               JOIN track ta ON ta.id = pe.track_id
                JOIN release rel ON rel.id = ta.release_id
                WHERE pe.counts = 1
                GROUP BY rel.release_group_id LIMIT 8);
-             UPDATE track_appearance SET display_artist_credit_id = (
+             UPDATE track SET display_artist_credit_id = (
                SELECT r.display_artist_credit_id FROM recording r WHERE r.id = recording_id)"
         ),
     );
@@ -382,7 +382,7 @@ fn played_most_skips_a_record_the_albums_list_no_longer_has() {
         &format!(
             "UPDATE source_item SET retired_at_ms = 1 WHERE id IN (
                SELECT a.source_item_id FROM placement a
-               JOIN track_appearance ta ON ta.id = a.track_id
+               JOIN track ta ON ta.id = a.track_id
                JOIN release rel ON rel.id = ta.release_id
                JOIN release_group rg ON rg.id = rel.release_group_id
                WHERE rg.public_id IN ({}))",

@@ -157,12 +157,12 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
     // Its tracks, in disc and track order; a track with no number after
     // those with one.
     let mut statement = connection.prepare(concat!(
-        "SELECT id FROM track_appearance
+        "SELECT id FROM track
          WHERE release_id = ?1
            AND NOT EXISTS (
-             SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+             SELECT 1 FROM entity_successor WHERE entity_id = track.id
            ) AND ",
-        reached!("track_appearance"),
+        reached!("track"),
         " ORDER BY display_disc_number IS NULL, display_disc_number,
                     display_track_number IS NULL, display_track_number, id"
     ))?;
@@ -191,11 +191,11 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
     for_each_in(
         connection,
         concat!(
-            "SELECT id, release_id FROM track_appearance
+            "SELECT id, release_id FROM track
              WHERE NOT EXISTS (
-               SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+               SELECT 1 FROM entity_successor WHERE entity_id = track.id
              ) AND release_id IN ({}) AND ",
-            reached!("track_appearance")
+            reached!("track")
         ),
         &others,
         |row| {

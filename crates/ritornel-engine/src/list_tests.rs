@@ -313,7 +313,8 @@ fn accents_match_both_ways() {
                     [],
                 )?;
                 write.connection().execute(
-                    "UPDATE track_appearance SET display_title = 'Sigur Rós Café' WHERE id = (SELECT min(id) FROM track_appearance)",
+                    "UPDATE track SET display_title = 'Sigur Rós Café' WHERE id = (SELECT min(id)
+                      FROM track)",
                     [],
                 )?;
                 Ok(String::new())
@@ -512,7 +513,7 @@ fn a_row_that_has_gone_since_the_view_was_opened_is_gone_at_its_index() {
                     (other, artist, write.rev()),
                 )?;
                 let other: i64 = connection.query_row(
-                    "SELECT min(id) FROM track_appearance WHERE id <> ?1",
+                    "SELECT min(id) FROM track WHERE id <> ?1",
                     [song],
                     |row| row.get(0),
                 )?;
@@ -700,7 +701,7 @@ fn a_record_shown_as_various_artists_before_keeps_its_rows_as_unknown_artists() 
     rig.put("Field Notes/01.flac", "b.no-artist.flac");
     rig.scan();
     let rows = "SELECT r.id, r.release_group_id, ta.id, ta.recording_id
-                FROM release r JOIN track_appearance ta ON ta.release_id = r.id
+                FROM release r JOIN track ta ON ta.release_id = r.id
                 WHERE r.display_title = 'Field Notes'";
     let before = rig.one(rows);
     let shown = "SELECT ac.display_text FROM release r
@@ -801,7 +802,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     let ghost = rig.one(&format!(
         "SELECT r.id, rg.public_id, ta.id FROM release r
          JOIN release_group rg ON rg.id = r.release_group_id
-         JOIN track_appearance ta ON ta.release_id = r.id
+         JOIN track ta ON ta.release_id = r.id
          WHERE NOT {reached}"
     ));
     let [release, group, song] = ghost.split('|').collect::<Vec<_>>()[..] else {
@@ -862,9 +863,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     // The superseded row is not in any list view, while direct lookups by its
     // old ID follow the derived entity_successor to the live album it joined.
     assert_eq!(rig.library.song_ids(&[song]).unwrap(), [None]);
-    let id = rig.one(&format!(
-        "SELECT public_id FROM track_appearance WHERE id = {song}"
-    ));
+    let id = rig.one(&format!("SELECT public_id FROM track WHERE id = {song}"));
     let id: Vec<u8> = (0..id.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap())
@@ -1007,16 +1006,35 @@ fn a_scanned_song_is_found_with_either_spelling_of_a_folded_letter() {
 #[test]
 fn indexed_search_files_a_song_by_its_display_title() {
     let lib = library(5);
-    lib.store.write(WriteRequest { method: "test.write", command: None, client: None }, |write| {
-        let db = write.connection();
-        let mut statement = db.prepare("SELECT min(id) FROM track_appearance GROUP BY recording_id ORDER BY recording_id LIMIT 2")?;
-        let ids = statement.query_map([], |row| row.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
-        for (key, title) in ids.into_iter().zip(["Å Harbor Frost", "The Harbor Dusk"]) {
-            db.execute("UPDATE track_appearance SET display_title = ?1 WHERE id = ?2", (title, key))?;
-            db.execute("UPDATE search_text SET title = ?1 WHERE rowid = ?2", (fold(title), key))?;
-        }
-        Ok(String::new())
-    }).unwrap();
+    lib.store
+        .write(
+            WriteRequest {
+                method: "test.write",
+                command: None,
+                client: None,
+            },
+            |write| {
+                let db = write.connection();
+                let mut statement = db.prepare(
+                    "SELECT min(id) FROM track GROUP BY recording_id ORDER BY recording_id LIMIT 2",
+                )?;
+                let ids = statement
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (key, title) in ids.into_iter().zip(["Å Harbor Frost", "The Harbor Dusk"]) {
+                    db.execute(
+                        "UPDATE track SET display_title = ?1 WHERE id = ?2",
+                        (title, key),
+                    )?;
+                    db.execute(
+                        "UPDATE search_text SET title = ?1 WHERE rowid = ?2",
+                        (fold(title), key),
+                    )?;
+                }
+                Ok(String::new())
+            },
+        )
+        .unwrap();
     let songs = lib.store.search("harbor", 10).unwrap().songs;
     assert_eq!(
         songs
@@ -1237,15 +1255,15 @@ fn a_song_no_file_reaches_any_more_keeps_its_record_in_no_list() {
     // Its files are another song's now, or it is merged into another.
     let retired = "UPDATE source_item SET retired_at_ms = 1 WHERE id IN (
          SELECT asg.source_item_id FROM placement asg
-         JOIN track_appearance ta ON ta.id = asg.track_id
+         JOIN track ta ON ta.id = asg.track_id
          WHERE ta.public_id = ";
     let merged = "INSERT OR IGNORE INTO entity_successor (entity_id, kind, successor_id, rev)
          SELECT ta.id, 'track',
-           (SELECT o.id FROM track_appearance o WHERE o.id <> ta.id
+           (SELECT o.id FROM track o WHERE o.id <> ta.id
               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = o.id)
             LIMIT 1), 1
-         FROM track_appearance ta
-         WHERE ta.id IN (SELECT id FROM track_appearance WHERE public_id = ";
+         FROM track ta
+         WHERE ta.id IN (SELECT id FROM track WHERE public_id = ";
     for (query, gone) in [
         (&rated, retired),
         (&played, retired),
@@ -1460,7 +1478,7 @@ fn searching_by_joined_words_returns_a_merged_recording_once() {
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
           SELECT id, 'recording', (SELECT min(id) FROM recording), 1 FROM recording
           WHERE id <> (SELECT min(id) FROM recording);
-          UPDATE track_appearance SET display_title = 'Tin-Field';
+          UPDATE track SET display_title = 'Tin-Field';
           UPDATE search_text SET title = 'tin-field';",
                 )?;
                 Ok(String::new())

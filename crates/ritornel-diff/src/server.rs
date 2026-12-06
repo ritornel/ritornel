@@ -127,7 +127,7 @@ pub(crate) fn compare(
     coverage.transferred(
         "sync_eject",
         "target_pid ejected_at_ms",
-        "library.sync_target",
+        "library.device",
         ejects,
         report,
     )?;

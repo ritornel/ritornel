@@ -158,12 +158,6 @@ layer = "bookkeeping"
 backup = true
 replica = false
 
-[library.library_command]
-role = "durable_mutable"
-layer = "bookkeeping"
-backup = true
-replica = false
-
 [library.library_setting]
 role = "durable_mutable"
 layer = "bookkeeping"
@@ -194,19 +188,19 @@ layer = "evidence"
 backup = true
 replica = false
 
-[library.picture]
+[library.image]
 role = "durable_mutable"
 layer = "evidence"
 backup = true
 replica = true
 
-[library.revision_picture]
+[library.revision_image]
 role = "durable_mutable"
 layer = "evidence"
 backup = true
 replica = false
 
-[library.artist_picture]
+[library.artist_image]
 role = "durable_mutable"
 layer = "rebuildable"
 backup = true
@@ -302,7 +296,7 @@ layer = "decision"
 backup = false
 replica = true
 
-[library.track_appearance]
+[library.track]
 role = "derived_catalog"
 layer = "decision"
 backup = false
@@ -440,19 +434,19 @@ layer = "rebuildable"
 backup = false
 replica = false
 
-[library.sync_target]
+[library.device]
 role = "durable_mutable"
 layer = "decision"
 backup = true
 replica = false
 
-[library.sync_target_identity]
+[library.device_identity]
 role = "durable_mutable"
 layer = "bookkeeping"
 backup = true
 replica = false
 
-[library.sync_target_epoch]
+[library.device_epoch]
 role = "durable_mutable"
 layer = "bookkeeping"
 backup = true
@@ -464,7 +458,7 @@ layer = "decision"
 backup = true
 replica = false
 
-[library.sync_object]
+[library.device_object]
 role = "durable_mutable"
 layer = "evidence"
 backup = true
@@ -482,7 +476,7 @@ layer = "evidence"
 backup = true
 replica = false
 
-[library.sync_unmanaged]
+[library.device_unmanaged]
 role = "durable_mutable"
 layer = "rebuildable"
 backup = true

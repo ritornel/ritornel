@@ -73,7 +73,7 @@ fn tracks(library: &LibraryStore) -> Vec<(String, String, String)> {
         .read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT ac.display_text, rel.display_title, ta.display_title
-                 FROM track_appearance ta
+                 FROM track ta
                  JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
                  JOIN release rel ON rel.id = ta.release_id
                  ORDER BY ta.id",

@@ -634,7 +634,7 @@ fn ledger_counts_dropped_rows() {
         0
     );
     assert_eq!(
-        ledger.rows("sync_eject", Some("library.db sync_target.ejected_at_ms")),
+        ledger.rows("sync_eject", Some("library.db device.ejected_at_ms")),
         0
     );
 }
@@ -938,7 +938,7 @@ fn import_counts_rows_for_library() {
         1
     );
     assert_eq!(
-        ledger.rows("sync_eject", Some("library.db sync_target.ejected_at_ms")),
+        ledger.rows("sync_eject", Some("library.db device.ejected_at_ms")),
         1
     );
 }

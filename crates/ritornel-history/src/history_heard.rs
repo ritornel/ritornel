@@ -372,7 +372,7 @@ impl<'c> Linker<'c> {
         let found = self
             .connection
             .prepare_cached(
-                "SELECT ta.display_artist_credit_id, rc.release_group_id FROM track_appearance ta
+                "SELECT ta.display_artist_credit_id, rc.release_group_id FROM track ta
                  LEFT JOIN entity_successor sr ON sr.entity_id = ta.release_id
                  LEFT JOIN release rc ON rc.id = coalesce(sr.successor_id, ta.release_id)
                  WHERE ta.id = ?1",
@@ -736,7 +736,7 @@ const PLAYS_OF: &str = "AND pe.id IN (
     WITH e(id) AS (SELECT value FROM json_each(?1)
                    UNION SELECT entity_id FROM entity_successor
                    WHERE successor_id IN (SELECT value FROM json_each(?1))),
-         t(id) AS (SELECT id FROM e UNION SELECT id FROM track_appearance WHERE release_id IN e),
+         t(id) AS (SELECT id FROM e UNION SELECT id FROM track WHERE release_id IN e),
          hit(id) AS (SELECT id FROM t
                      UNION SELECT entity_id FROM entity_successor WHERE successor_id IN t)
     SELECT x.play_event_id FROM placement a
@@ -844,7 +844,7 @@ fn bound_plays(connection: &Connection, only: Option<&str>) -> Result<Vec<BoundP
 /// `scoped`.
 pub(crate) fn bound_plays_sql(scoped: bool) -> String {
     format!(
-        "SELECT pe.id, pe.listener_id, pe.recording_id, pe.appearance_id, peo.observation_id,
+        "SELECT pe.id, pe.listener_id, pe.recording_id, pe.track_id, peo.observation_id,
                 pe.counts = 1 AND pe.excluded = 0, pe.local_date, pe.event_at_utc_ms,
                 (SELECT group_concat(h.artist_id) FROM play_event_artist pa
                  JOIN heard_artist h ON h.id = pa.heard_artist_id

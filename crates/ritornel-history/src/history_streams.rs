@@ -176,7 +176,7 @@ pub(crate) const STREAMS_NEAR: &str = "SELECT o.id FROM history_endpoint e
 /// [`stored_stream`] reads them from the third column, endpoint by
 /// endpoint, as [`STREAMS_NEAR`] reads them.
 pub(crate) const STREAM_CANDIDATES: &str =
-    "SELECT o.id, o.played_at_ms, o.source_key, o.record FROM history_endpoint e
+    "SELECT o.id, o.played_at_ms, o.external_key, o.record FROM history_endpoint e
      CROSS JOIN history_observation o
        ON o.kind = 'stream_import' AND o.endpoint_id = e.id
       AND o.played_at_ms BETWEEN ?1 AND ?2";
@@ -260,7 +260,7 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE history_endpoint (id INTEGER PRIMARY KEY);
              CREATE TABLE history_observation (id INTEGER PRIMARY KEY, endpoint_id INTEGER,
-               kind TEXT, played_at_ms INTEGER, source_key BLOB, record TEXT);
+               kind TEXT, played_at_ms INTEGER, external_key BLOB, record TEXT);
              INSERT INTO history_endpoint VALUES (1);
              INSERT INTO history_observation VALUES (1, 1, 'import', 1000, x'01', '{}'),
                (2, 1, 'import', 2000, x'02', '{}'), (3, 1, 'import', 3000, x'03', '{}');",

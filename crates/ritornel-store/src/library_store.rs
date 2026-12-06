@@ -56,12 +56,12 @@ macro_rules! reached {
 }
 
 /// Whether a file reaches the release with this alias: one of its songs
-/// is [`reached!`], found by `track_appearance_release`.
+/// is [`reached!`], found by `track_release`.
 #[macro_export]
 macro_rules! reached_release {
     ($r:literal) => {
         concat!(
-            "EXISTS (SELECT 1 FROM track_appearance y WHERE y.release_id = ",
+            "EXISTS (SELECT 1 FROM track y WHERE y.release_id = ",
             $r,
             ".id AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = y.id) AND ",
             $crate::reached!("y"),
@@ -88,7 +88,7 @@ pub fn add_player_endpoint(
 ) -> Result<i64, Error> {
     let connection = write.connection();
     connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_pid)
+        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_uuid)
          VALUES (?1, 'player', ?2, ?3, ?4, ?5)",
         (
             write.new_id()?.as_bytes(),
@@ -153,7 +153,7 @@ pub enum SubjectKind {
 }
 
 impl SubjectKind {
-    /// The kind as `session.subject_kind`, `library_revision.client_kind` and
+    /// The kind as `session.subject_kind`, `library_revision.actor_kind` and
     /// every `actor_kind` column hold it.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -189,7 +189,7 @@ pub struct WriteRequest {
 
 impl WriteRequest {
     /// Who a row this write makes is attributed to, as its `actor_kind` and
-    /// `actor_session_pid` hold it: the client's kind and session, or a
+    /// `actor_session_uuid` hold it: the client's kind and session, or a
     /// person with no session when there is no client.
     pub fn actor(&self) -> (&'static str, Option<[u8; 16]>) {
         match self.client {
@@ -290,7 +290,7 @@ pub struct BindingRecord {
     pub recording_id: i64,
     /// Effective canonical `recording.id` (after following `entity_successor`).
     pub effective_recording_id: i64,
-    /// Bound `track_appearance.id`, if any.
+    /// Bound `track.id`, if any.
     pub appearance_id: Option<i64>,
     /// `placement.method`.
     pub method: &'static str,
@@ -567,8 +567,8 @@ impl Drop for HistoryRebuildGuard<'_> {
 
 sql_row! {
     struct StoredReceiptRow {
-        request_fingerprint: Vec<u8>,
-        result_json: String,
+        request_fingerprint: Option<Vec<u8>>,
+        result_json: Option<String>,
         rev: i64,
         catalog_revision: i64,
     }
@@ -872,9 +872,8 @@ impl LibraryStore {
     /// write's result as JSON. Before it runs, the transaction takes the
     /// next library revision, which `work` stamps on every row it inserts
     /// or changes. After it, the transaction logs the `library_revision`
-    /// row and, for a command, the `library_command` receipt, and commits
-    /// them with the rows. If anything fails, nothing is kept: no revision
-    /// is used up, and a rejected command leaves no receipt.
+    /// row with any command receipt and commits it with the changes. A failed write
+    /// uses no revision, and a rejected command leaves no receipt.
     ///
     /// A command that was carried out before is not carried out again: the
     /// same ID with the same fingerprint returns the stored result, and
@@ -1079,7 +1078,7 @@ impl LibraryStore {
             let touched = write.touched();
             let shown = !touched.is_empty();
             let result_json = std::mem::take(&mut delta.result_json);
-            record_revision_and_command(
+            record_revision(
                 tx.conn,
                 rev,
                 current_catalog_rev,
@@ -1166,7 +1165,7 @@ impl LibraryStore {
     pub fn has_sync_targets(&self) -> Result<bool, Error> {
         self.read(|db| {
             Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sync_target WHERE setup <> 'forgotten')",
+                "SELECT EXISTS(SELECT 1 FROM device WHERE setup <> 'forgotten')",
                 [],
                 sql_row::scalar,
             )?)
@@ -1243,11 +1242,25 @@ impl LibraryStore {
         self.reader.call(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT result_json FROM library_command WHERE command_id = ?1",
+                    "SELECT result_json FROM library_revision WHERE command_uuid = ?1
+                      AND result_json IS NOT NULL",
                     [command.as_bytes()],
                     sql_row::scalar,
                 )
                 .optional()?)
+        })
+    }
+
+    /// Discards the payload of a completed job step once a later checkpoint
+    /// is durable. Its command ID and fingerprint still prevent re-execution.
+    pub fn prune_command_result(&self, command: Id) -> Result<(), Error> {
+        self.writer.call(move |connection| {
+            connection.execute(
+                "UPDATE library_revision SET result_json = NULL
+                 WHERE command_uuid = ?1 AND result_json IS NOT NULL",
+                [command.as_bytes()],
+            )?;
+            Ok(())
         })
     }
 
@@ -1476,7 +1489,7 @@ fn fire_commit_hook(hook: &CommitHook, committed: Committed) {
     }
 }
 
-fn record_revision_and_command(
+fn record_revision(
     connection: &Connection,
     rev: i64,
     catalog_revision: i64,
@@ -1484,14 +1497,14 @@ fn record_revision_and_command(
     request: &WriteRequest,
     result_json: &str,
 ) -> Result<(), Error> {
-    let command_id = request.command.map(|command| command.id);
+    let command = request.command.as_ref();
     connection.execute(
         "INSERT INTO library_revision
-           (rev, command_id, method, client_session_pid, client_kind, committed_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+           (rev, method, actor_session_uuid, actor_kind, committed_at_ms, command_uuid,
+            request_fingerprint, result_json, catalog_revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         (
             rev,
-            command_id.as_ref().map(Id::as_bytes),
             request.method,
             request
                 .client
@@ -1499,25 +1512,12 @@ fn record_revision_and_command(
                 .map(|client| client.session.as_bytes()),
             request.client.map(|client| client.kind.as_str()),
             now_ms,
+            command.map(|c| c.id.as_bytes()),
+            command.map(|c| c.fingerprint.as_bytes()),
+            command.map(|_| result_json),
+            catalog_revision,
         ),
     )?;
-    if let Some(command) = &request.command {
-        connection.execute(
-            "INSERT INTO library_command
-               (command_id, request_fingerprint, method, result_json,
-                rev, catalog_revision, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (
-                command.id.as_bytes(),
-                command.fingerprint.0,
-                request.method,
-                result_json,
-                rev,
-                catalog_revision,
-                now_ms,
-            ),
-        )?;
-    }
     Ok(())
 }
 
@@ -1526,18 +1526,22 @@ fn record_revision_and_command(
 fn stored_receipt(connection: &Connection, command: &Command) -> Result<Option<Written>, Error> {
     let stored = StoredReceiptRow::query_optional(
         connection,
-        "FROM library_command WHERE command_id = ?1",
+        "FROM library_revision WHERE command_uuid = ?1",
         [command.id.as_bytes()],
     )?;
     match stored {
         None => Ok(None),
-        Some(row) if row.request_fingerprint == command.fingerprint.0 => Ok(Some(Written {
-            revision: row.rev,
-            catalog_revision: row.catalog_revision,
-            result_json: row.result_json,
-            replayed: true,
-            touched: InvalidationSet::NONE,
-        })),
+        Some(row) if row.request_fingerprint.as_deref() == Some(command.fingerprint.as_bytes()) => {
+            Ok(Some(Written {
+                revision: row.rev,
+                catalog_revision: row.catalog_revision,
+                result_json: row
+                    .result_json
+                    .ok_or(Error::Invalid("command result has been pruned"))?,
+                replayed: true,
+                touched: InvalidationSet::NONE,
+            }))
+        }
         Some(_) => Err(Error::CommandMismatch {
             command: command.id,
         }),
@@ -1629,7 +1633,7 @@ fn write_in(
     let touched = write.touched();
     let shown = !touched.is_empty();
 
-    record_revision_and_command(
+    record_revision(
         transaction,
         rev,
         catalog_revision,
@@ -1843,11 +1847,12 @@ mod tests {
             store.meta().unwrap().revision,
             rows(
                 store,
-                "SELECT rev, method, hex(command_id) FROM library_revision ORDER BY rev",
+                "SELECT rev, method, hex(command_uuid) FROM library_revision ORDER BY rev",
             ),
             rows(
                 store,
-                "SELECT rev, method, hex(command_id), result_json FROM library_command ORDER BY id",
+                "SELECT rev, method, hex(command_uuid), result_json FROM library_revision
+                  WHERE command_uuid IS NOT NULL ORDER BY rev",
             ),
         )
     }
@@ -1932,7 +1937,7 @@ mod tests {
         assert_eq!(
             rows(
                 &store,
-                "SELECT rev, hex(command_id), method, hex(client_session_pid), client_kind,
+                "SELECT rev, hex(command_uuid), method, hex(actor_session_uuid), actor_kind,
                         committed_at_ms
                  FROM library_revision"
             ),
@@ -1950,9 +1955,9 @@ mod tests {
         assert_eq!(
             rows(
                 &store,
-                "SELECT hex(command_id), request_fingerprint, method, result_json, rev,
-                        created_at_ms
-                 FROM library_command"
+                "SELECT hex(command_uuid), request_fingerprint, method, result_json, rev,
+                        committed_at_ms
+                 FROM library_revision"
             ),
             [format!(
                 "{}|{fingerprint}|library.create|created {} at 1|1|{T0}",
@@ -2021,7 +2026,7 @@ mod tests {
         assert_eq!(
             rows(
                 &store,
-                "SELECT rev, hex(command_id), method, hex(client_session_pid), client_kind,
+                "SELECT rev, hex(command_uuid), method, hex(actor_session_uuid), actor_kind,
                         committed_at_ms
                  FROM library_revision WHERE rev = 2"
             ),
@@ -2035,8 +2040,8 @@ mod tests {
         assert_eq!(
             rows(
                 &store,
-                "SELECT hex(command_id), method, result_json, rev, created_at_ms
-                 FROM library_command WHERE rev = 2"
+                "SELECT hex(command_uuid), method, result_json, rev, committed_at_ms
+                 FROM library_revision WHERE rev = 2"
             ),
             [format!(
                 "{}|test.write|set first at 2|2|{}",
@@ -2060,7 +2065,7 @@ mod tests {
         assert_eq!(
             rows(
                 &store,
-                "SELECT rev, command_id, method, client_session_pid, client_kind
+                "SELECT rev, command_uuid, method, actor_session_uuid, actor_kind
                  FROM library_revision WHERE rev = 2"
             ),
             ["2|-|history.ingest|-|-"]
@@ -2118,6 +2123,53 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!((bookkeeping(&store), settings(&store)), before);
+    }
+
+    #[test]
+    fn pruned_command_preserves_identity() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let first = command(0xc1, "a");
+        store
+            .write(request("test.write", Some(first)), set("first"))
+            .unwrap();
+        store
+            .writer
+            .call(|db| {
+                let sql = "UPDATE library_revision SET result_json = 'other' WHERE rev = 2";
+                assert!(db.execute(sql, []).is_err(), "{sql}");
+                Ok(())
+            })
+            .unwrap();
+        store.prune_command_result(first.id).unwrap();
+        assert_eq!(store.command_result(first.id).unwrap(), None);
+        let before = bookkeeping(&store);
+        assert!(matches!(
+            store.write(request("test.write", Some(first)), set("second")),
+            Err(Error::Invalid("command result has been pruned"))
+        ));
+        assert!(matches!(
+            store.replay(&command(0xc1, "b")),
+            Err(Error::CommandMismatch { .. })
+        ));
+        assert_eq!(bookkeeping(&store), before);
+        assert_eq!(settings(&store), ["first|2"]);
+        store
+            .writer
+            .call(|db| {
+                for sql in [
+                    "UPDATE library_revision SET rowid = 99 WHERE rev = 2",
+                    "UPDATE library_revision SET request_fingerprint = NULL WHERE rev = 2",
+                    "UPDATE library_revision SET catalog_revision = 99 WHERE rev = 2",
+                    "UPDATE library_revision SET result_json = 'restored' WHERE rev = 2",
+                    "DELETE FROM library_revision WHERE rev = 2",
+                    "INSERT OR REPLACE INTO library_revision (rev, method, committed_at_ms)
+                 VALUES (2, 'other', 1)",
+                ] {
+                    assert!(db.execute(sql, []).is_err(), "{sql}");
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -2813,7 +2865,7 @@ mod tests {
                             );
                         }
                         assert!(
-                            durable_checked >= 49,
+                            durable_checked >= 48,
                             "checked {durable_checked} durable tables"
                         );
                         assert!(
@@ -2899,7 +2951,7 @@ mod tests {
                             .expect("INSERT release");
                         projection
                             .execute(
-                                "INSERT INTO track_appearance
+                                "INSERT INTO track
                                    (id, public_id, recording_id, release_id, display_title,
                                     display_artist_credit_id, rev)
                                  VALUES (?1, ?2, ?3, ?4, 'Song', ?5, ?6)",
@@ -2912,7 +2964,7 @@ mod tests {
                                     rev,
                                 ),
                             )
-                            .expect("INSERT track_appearance");
+                            .expect("INSERT track");
                         projection
                             .execute(
                                 "INSERT INTO search_text (rowid, title, artist, album)

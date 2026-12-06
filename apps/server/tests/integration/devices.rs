@@ -4684,7 +4684,7 @@ async fn ejected_at_stamps_disk_siblings_skips_reattached_pullout_and_clears_on_
         let lib = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
         let ejected: Option<i64> = lib
             .query_row(
-                "SELECT ejected_at_ms FROM sync_target WHERE public_id = ?1",
+                "SELECT ejected_at_ms FROM device WHERE public_id = ?1",
                 [two.as_bytes()],
                 |row| row.get(0),
             )
@@ -5568,8 +5568,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
         let portrait_id = Id::from_bytes([0xde; 16]);
         let cinder_cover_id: Id;
         {
-            let db =
-                rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+            let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
                 "INSERT INTO source
                    (role, kind, public_id, server_id, name, created_at_ms, rev)
@@ -5580,13 +5579,15 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             .unwrap();
             let folder = db.last_insert_rowid();
             db.execute(
-                "INSERT INTO picture (id, public_id, content_hash, mime_type, width, height, size_bytes, rev)
+                "INSERT INTO image
+                  (id, public_id, content_hash, mime_type, width, height, size_bytes, rev)
                  VALUES (900, ?1, randomblob(32), 'image/jpeg', 16, 16, 100, 1)",
                 [portrait_id.as_bytes()],
             )
             .unwrap();
             db.execute(
-                "INSERT INTO artist_picture (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
+                "INSERT INTO artist_image
+                  (artist_id, kind, image_id, folder_id, path, matched_by, rev)
                  SELECT id, 'portrait', 900, ?1, 'moss/portrait.jpg', 'name', 1
                  FROM artist
                  WHERE display_name = 'Moss Arcade'
@@ -5601,7 +5602,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
                 .query_row(
                     "SELECT p.public_id
                      FROM release r
-                     JOIN picture p ON p.id = r.display_picture_id
+                     JOIN image p ON p.id = r.display_image_id
                      JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
                      WHERE ac.display_text = 'Cinder Loop'
                        AND NOT EXISTS (
@@ -8236,7 +8237,7 @@ async fn zune_mtp_enabling_read_plays_mid_run_aborts_before_removing_unread_trac
         {
             let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
-                "UPDATE sync_target SET read_plays = 1 WHERE public_id = ?1",
+                "UPDATE device SET read_plays = 1 WHERE public_id = ?1",
                 [device.as_bytes()],
             )
             .unwrap();
@@ -8324,7 +8325,7 @@ async fn zune_mtp_enabling_read_plays_after_planned_aborts_before_first_remove()
         {
             let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
             db.execute(
-                "UPDATE sync_target SET read_plays = 1 WHERE public_id = ?1",
+                "UPDATE device SET read_plays = 1 WHERE public_id = ?1",
                 [device.as_bytes()],
             )
             .unwrap();

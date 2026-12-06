@@ -224,11 +224,17 @@ impl Covers {
         servers: &ServerStore,
         art: Id,
     ) -> Result<Option<ArtColor>, CoverError> {
-        if let Some(known) = self.quick_color(art) {
-            return Ok(known);
+        if let Some(color) = library.image_color(art)? {
+            return Ok(Some(color));
         }
-        let sources = library.picture_sources(art)?;
-        self.color_from(art, &servers.roots()?, &sources)
+        let color = match self.quick_color(art) {
+            Some(known) => known,
+            None => self.color_from(art, &servers.roots()?, &library.picture_sources(art)?)?,
+        };
+        if let Some(color) = color {
+            library.remember_image_color(art, color)?;
+        }
+        Ok(color)
     }
 
     /// The colour of `art`, worked out from the first of `sources` that
@@ -502,6 +508,56 @@ fn read_source(roots: &[(String, String)], source: &Source) -> Option<Vec<u8>> {
 }
 
 impl Catalog {
+    /// The durable hue and saturation of an image, once measured.
+    pub fn image_color(&self, art: Id) -> Result<Option<ArtColor>, Error> {
+        use rusqlite::OptionalExtension;
+        self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT dominant_color >> 8, dominant_color & 255 FROM image
+                     WHERE public_id = ?1 AND dominant_color IS NOT NULL",
+                    [art.as_bytes()],
+                    |row| {
+                        Ok(ArtColor {
+                            hue: row.get(0)?,
+                            saturation: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// Stores a measured color once, stamping the image with its library revision.
+    fn remember_image_color(&self, art: Id, color: ArtColor) -> Result<(), Error> {
+        let request = crate::WriteRequest {
+            method: "image.color",
+            command: None,
+            client: None,
+        };
+        match self.write(request, move |write| {
+            let changed = write.connection().execute(
+                "UPDATE image SET dominant_color = (?2 << 8) | ?3, rev = ?4
+                 WHERE public_id = ?1 AND dominant_color IS NULL",
+                (art.as_bytes(), color.hue, color.saturation, write.rev()),
+            )?;
+            if changed == 0 {
+                return Err(Error::Unchanged);
+            }
+            write.mark_non_catalog();
+            write.changes_nothing_shown();
+            Ok(String::new())
+        }) {
+            Ok(_) | Err(Error::Unchanged | Error::NotTheHub { .. }) => Ok(()),
+            Err(Error::Sqlite(e))
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Read the original bytes of the first available source matching the artwork digest.
     pub fn original_cover(
         &self,
@@ -515,16 +571,16 @@ impl Catalog {
     }
 
     /// Where the picture `art` may be read from, best first: an artist's
-    /// portrait in a picture folder, by `artist_picture_picture`, then the
+    /// portrait in a picture folder, by `artist_image_image`, then the
     /// files it came with that are still there, folder images before
-    /// embedded ones, by `revision_picture_picture`.
+    /// embedded ones, by `revision_image_image`.
     pub fn picture_sources(&self, art: Id) -> Result<Vec<Source>, Error> {
         self.read(move |connection: &Connection| {
             let mut sources = Vec::new();
             let mut statement = connection.prepare(
                 "SELECT f.name, ap.path, p.content_hash
-                 FROM picture p
-                 JOIN artist_picture ap ON ap.picture_id = p.id
+                 FROM image p
+                 JOIN artist_image ap ON ap.image_id = p.id
                  JOIN source f ON f.id = ap.folder_id
                  WHERE p.public_id = ?1
                  ORDER BY ap.id
@@ -541,8 +597,8 @@ impl Catalog {
             }
             let mut statement = connection.prepare(
                 "SELECT lr.name, si.provider_key, rp.file_name, p.content_hash
-                 FROM picture p
-                 JOIN revision_picture rp ON rp.picture_id = p.id
+                 FROM image p
+                 JOIN revision_image rp ON rp.image_id = p.id
                  JOIN source_item_revision sr ON sr.id = rp.revision_id
                  JOIN source_item si ON si.current_revision_id = sr.id AND si.id = sr.source_item_id
                  JOIN source src ON src.id = si.source_instance_id

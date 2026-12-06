@@ -16,7 +16,7 @@
 //! unchanged, and reads only what is left. A step that committed just
 //! before a crash, and whose number was never saved, is found by its
 //! command ID and counted as done, and its counters are read from what it
-//! stored as its result (`StepResult`). Once the resolver's step has
+//! stored as its result (`StepDelta`). Once the resolver's step has
 //! committed, nothing is walked again, and once imported tracks are matched,
 //! the scan is finished.
 //!
@@ -119,17 +119,30 @@ impl Verdict {
     }
 }
 
-/// What a step of the scan's own stores as its result in the library, in
-/// the transaction that commits it: the checkpoint as it is once the step
-/// has committed. The checkpoint in `server.db` is saved after, and a crash
-/// between the two leaves this to carry on from. The resolver's step stores
-/// what it wrote ([`Resolved`]) instead.
+/// A file step stores only the counts it changed. The job checkpoint owns
+/// cumulative counts and the judgments for the remaining files.
 #[derive(Debug, Serialize, Deserialize)]
-struct StepResult {
-    checkpoint: Checkpoint,
-    /// Legacy pre-v0.2 flag retained for deserializing old scan checkpoints.
-    #[serde(default)]
-    last: bool,
+struct StepDelta {
+    counts: ScanSummary,
+    dirty: bool,
+}
+
+fn combine(a: ScanSummary, b: ScanSummary, op: fn(u64, u64) -> u64) -> ScanSummary {
+    ScanSummary {
+        files: op(a.files, b.files),
+        unchanged: op(a.unchanged, b.unchanged),
+        new: op(a.new, b.new),
+        changed: op(a.changed, b.changed),
+        moved: op(a.moved, b.moved),
+        returned: op(a.returned, b.returned),
+        retired: op(a.retired, b.retired),
+        missing: op(a.missing, b.missing),
+        unreadable: op(a.unreadable, b.unreadable),
+        bytes_read: op(a.bytes_read, b.bytes_read),
+        assignments: op(a.assignments, b.assignments),
+        recordings: op(a.recordings, b.recordings),
+        releases: op(a.releases, b.releases),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,23 +484,20 @@ impl ScanRun {
             .unwrap_or_default();
         // A step that committed and whose checkpoint was never saved is
         // found by its command ID, and is not done again. What it counted
-        // is in what it stored. A step an older build wrote stored only how
-        // many rows it wrote, and its counts are not known.
+        // is in what it stored.
         let (mut step, mut summary, mut dirty, mut matching) = (
             job.step,
             checkpoint.summary,
             checkpoint.dirty,
             checkpoint.matching,
         );
-        let mut verdicts = checkpoint.verdicts;
         while let Some(result) = library.command_result(step_command(job.public_id, step + 1))? {
             step += 1;
             dirty = true;
             matching = false;
-            if let Ok(stored) = serde_json::from_str::<StepResult>(&result) {
-                summary = stored.checkpoint.summary;
-                dirty = stored.checkpoint.dirty;
-                verdicts = stored.checkpoint.verdicts;
+            if let Ok(delta) = serde_json::from_str::<StepDelta>(&result) {
+                summary = combine(summary, delta.counts, u64::saturating_add);
+                dirty = delta.dirty;
             } else if let Ok(resolved) = serde_json::from_str::<Resolved>(&result) {
                 summary.assignments += resolved.assignments;
                 summary.recordings += resolved.recordings;
@@ -496,8 +506,7 @@ impl ScanRun {
         }
         // Everything that needs the root is done before the resolver's step.
         // Once the resolver's step has committed, nothing is walked again: a
-        // root that is offline now does not fail a scan that was done. A
-        // legacy pre-v0.2 final step receipt (`last = true`) is already done.
+        // root that is offline now does not fail a scan that was done.
         let last = match step {
             0 => None,
             _ => library.command_result(step_command(job.public_id, step))?,
@@ -505,11 +514,7 @@ impl ScanRun {
         let resolved = last
             .as_deref()
             .is_some_and(|result| serde_json::from_str::<Resolved>(result).is_ok());
-        let finished = last
-            .as_deref()
-            .and_then(|result| serde_json::from_str::<StepResult>(result).ok())
-            .is_some_and(|stored| stored.last);
-        if resolved || finished {
+        if resolved {
             dirty = false;
         }
         Ok(Self {
@@ -520,11 +525,8 @@ impl ScanRun {
             // A scan whose resolve committed (or whose changes were already
             // projected before `Phase::Resolve`) may have stopped before it
             // judged the tracks; resume directly in `Phase::Match` without
-            // walking the root again. A legacy pre-v0.2 final step receipt is
-            // already done.
-            phase: if finished {
-                Phase::Done
-            } else if resolved || matching {
+            // walking the root again.
+            phase: if resolved || matching {
                 Phase::Match
             } else {
                 Phase::Walk
@@ -547,7 +549,7 @@ impl ScanRun {
             moves: VecDeque::new(),
             judged: VecDeque::new(),
             recording: 0,
-            verdicts,
+            verdicts: checkpoint.verdicts,
             known_sidecars: HashMap::new(),
             sidecar_queue: Vec::new(),
             sidecar_ops: Vec::new(),
@@ -697,12 +699,6 @@ impl ScanRun {
         }
     }
 
-    /// What a step of the scan's own stores as its result: the checkpoint
-    /// once it has committed, with `summary` as its counters.
-    fn step_result(&self, summary: ScanSummary) -> Result<String, Error> {
-        stored(summary, true, &self.verdicts)
-    }
-
     /// What follows every library commit of the job that the resolver
     /// must see.
     fn committed(&mut self) -> Result<(), Error> {
@@ -721,6 +717,7 @@ impl ScanRun {
     /// The half of a step that touches the databases and no file. It
     /// returns the summary once the scan is finished.
     pub fn commit(&mut self, library: &Catalog) -> Result<Option<ScanSummary>, Error> {
+        let before = self.summary;
         match self.phase {
             Phase::Walk => self.sort_walk(library)?,
             Phase::Read => self.record(library)?,
@@ -737,7 +734,7 @@ impl ScanRun {
                 if !ops.is_empty() {
                     self.verify_root()?;
                     let request = self.next_step();
-                    let receipt = self.step_result(self.summary)?;
+                    let receipt = stored(before, self.summary, true)?;
                     library.record_with(
                         request,
                         self.source.row,
@@ -759,7 +756,7 @@ impl ScanRun {
                 if !gone.is_empty() {
                     self.verify_root()?;
                     let request = self.next_step();
-                    let receipt = self.step_result(self.summary)?;
+                    let receipt = stored(before, self.summary, true)?;
                     library.mark_missing(request, gone, receipt, self.cancel.clone())?;
                     self.committed()?;
                 }
@@ -773,7 +770,7 @@ impl ScanRun {
                 if !ops.is_empty() {
                     self.verify_root()?;
                     let request = self.next_step_as(SIDECARS_METHOD);
-                    let receipt = stored(self.summary, self.dirty, &self.verdicts)?;
+                    let receipt = stored(before, self.summary, self.dirty)?;
                     library.record_sidecars(
                         request,
                         self.source.row,
@@ -1014,7 +1011,7 @@ impl ScanRun {
         }
         self.verify_root()?;
         let request = self.next_step();
-        let receipt = self.step_result(counted)?;
+        let receipt = stored(self.summary, counted, true)?;
         library.record_with(request, self.source.row, ops, receipt, self.cancel.clone())?;
         self.summary = counted;
         self.committed()
@@ -1133,9 +1130,14 @@ impl ScanRun {
     /// cut off between the two would find it the only file with its audio.
     ///
     /// The files are judged together, before the first batch of groups is
-    /// recorded, and the verdicts are kept with each step until theirs is.
+    /// recorded, and the job checkpoints the verdicts before the first group is written.
     fn record_replaced(&mut self, library: &Catalog) -> Result<(), Error> {
-        self.judge(library)?;
+        // Save newly judged files in the job checkpoint before recording a batch.
+        if self.judge(library)? {
+            self.verify_root()?;
+            return Ok(());
+        }
+        let before = self.summary;
         let mut ops = Vec::new();
         for group in self.judged.drain(..self.recording) {
             let verdicts: HashMap<i64, bool> = (group.replaced.iter())
@@ -1170,14 +1172,14 @@ impl ScanRun {
         }
         self.verify_root()?;
         let request = self.next_step();
-        let receipt = self.step_result(self.summary)?;
+        let receipt = stored(before, self.summary, true)?;
         library.record_with(request, self.source.row, ops, receipt, self.cancel.clone())?;
         self.committed()
     }
 
     /// Judges the replaced files that have no verdict, or one on another
     /// file.
-    fn judge(&mut self, library: &Catalog) -> Result<(), Error> {
+    fn judge(&mut self, library: &Catalog) -> Result<bool, Error> {
         let unjudged: Vec<(i64, &Payload)> = (self.judged.iter())
             .flat_map(Group::left)
             .filter(|(item, payload)| {
@@ -1186,7 +1188,7 @@ impl ScanRun {
             })
             .collect();
         if unjudged.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let (model, _) = library.load()?;
         let index: HashMap<i64, usize> = (model.items.iter().enumerate())
@@ -1212,7 +1214,7 @@ impl ScanRun {
             .map(|((item, payload), kept)| (item, Verdict::of(payload, kept)))
             .collect();
         self.verdicts.extend(verdicts);
-        Ok(())
+        Ok(true)
     }
 
     /// Compares the sidecars the walk found near the audio with those the
@@ -1332,6 +1334,17 @@ impl ScanRun {
         }
     }
 
+    /// Checkpoints the scan before releasing the preceding step's replay payload.
+    /// The newest receipt identifies a resolver step when the worker restarts.
+    pub fn save_progress(&mut self, server: &ServerStore, library: &Catalog) -> Result<Job, Error> {
+        let saved = server.save_progress(self.job.id, self.progress())?;
+        if self.step > self.job.step && self.step > 1 {
+            library.prune_command_result(step_command(self.job.public_id, self.step - 1))?;
+        }
+        self.job.step = self.step;
+        Ok(saved)
+    }
+
     /// The job's counters and checkpoint as they now are, to be saved.
     pub fn progress(&self) -> Progress {
         let checkpoint = Checkpoint {
@@ -1370,22 +1383,10 @@ impl ScanRun {
     }
 }
 
-/// What a step stores as its result (`StepResult`): the checkpoint, with
-/// `summary` as its counters, `dirty` as it is once the step has committed,
-/// and the verdicts left to record.
-fn stored(
-    summary: ScanSummary,
-    dirty: bool,
-    verdicts: &BTreeMap<i64, Verdict>,
-) -> Result<String, Error> {
-    Ok(serde_json::to_string(&StepResult {
-        checkpoint: Checkpoint {
-            summary,
-            dirty,
-            matching: false,
-            verdicts: verdicts.clone(),
-        },
-        last: false,
+fn stored(before: ScanSummary, after: ScanSummary, dirty: bool) -> Result<String, Error> {
+    Ok(serde_json::to_string(&StepDelta {
+        counts: combine(after, before, u64::saturating_sub),
+        dirty,
     })?)
 }
 
@@ -1410,7 +1411,7 @@ pub fn run_scan(
         run.prepare(&stop, &mut |_| {})?;
         let finished = run.commit(library)?;
         server.add_job_items(run.job.id, run.take_items())?;
-        server.save_progress(run.job.id, run.progress())?;
+        run.save_progress(server, library)?;
         if let Some(summary) = finished {
             return Ok(summary);
         }

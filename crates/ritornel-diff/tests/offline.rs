@@ -32,6 +32,10 @@ impl Hub {
     }
 
     fn at(schema: usize) -> Self {
+        Self::with_legacy(schema, "")
+    }
+
+    fn with_legacy(schema: usize, sql: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("v1 #%");
         let new = dir.path().join("v2");
@@ -69,6 +73,7 @@ impl Hub {
                 .unwrap();
         }
         in_place(&mut library, schema).unwrap();
+        library.execute_batch(sql).unwrap();
         drop(library);
         let server = Connection::open(old.join("server.db")).unwrap();
         server.execute_batch(fixture!("v01_server.sql")).unwrap();
@@ -243,7 +248,7 @@ fn credit_ids_may_be_reallocated() {
         UPDATE artist_credit_name SET id=id+100,artist_credit_id=artist_credit_id+100;
         UPDATE recording SET display_artist_credit_id=display_artist_credit_id+100;
         UPDATE release SET display_artist_credit_id=display_artist_credit_id+100;
-        UPDATE track_appearance SET display_artist_credit_id=display_artist_credit_id+100;",
+        UPDATE track SET display_artist_credit_id=display_artist_credit_id+100;",
     );
     output(hub.run(&[]), true);
     hub.change(
@@ -288,14 +293,15 @@ impl Restore {
                 .unwrap();
             } else {
                 db.execute_batch(
-                    r#"INSERT INTO library_revision(rev,method,committed_at_ms)
-                    VALUES(7,'test',10);
+                    r#"INSERT INTO library_revision
+                    (rev,method,committed_at_ms,command_uuid,request_fingerprint)
+                    VALUES(7,'test',10,zeroblob(16),zeroblob(32));
                     INSERT INTO listener VALUES(1,zeroblob(16),'Listener',7,0);
                     INSERT INTO history_endpoint(id,public_id,kind,name,rev)
                     VALUES(2,zeroblob(16),'service','Last.fm',7);
                     INSERT INTO source(id,public_id,role,kind,name,created_at_ms,rev)
                     VALUES(3,zeroblob(16),'items','lastfm','Account',10,7);
-                    INSERT INTO history_observation (id,endpoint_id,source_key,kind,listener_id,
+                    INSERT INTO history_observation (id,endpoint_id,external_key,kind,listener_id,
                         captured_at_utc_ms,received_at_utc_ms,zone_basis,played_at_ms,
                         record_version,record,rev)
                     VALUES(4,2,zeroblob(16),'import',1,10,11,'none',10,1,
@@ -498,11 +504,11 @@ fn raw_sync_rows_survive_import() {
         .unwrap();
     hub.change(
         "library.db",
-        "DELETE FROM sync_unmanaged;
-        UPDATE sync_object SET last_observed_at_ms=coalesce(last_observed_at_ms,0)+1;",
+        "DELETE FROM device_unmanaged;
+        UPDATE device_object SET last_observed_at_ms=coalesce(last_observed_at_ms,0)+1;",
     );
     let out = output(hub.run(&[]), false);
-    for table in ["library.sync_unmanaged:", "library.sync_object:"] {
+    for table in ["library.device_unmanaged:", "library.device_object:"] {
         assert!(
             out.lines()
                 .any(|l| l.starts_with(table) && l.contains("mismatched keys"))
@@ -532,11 +538,11 @@ fn missing_schema_objects_are_named() {
     let hub = Hub::new();
     hub.change(
         "library.db",
-        "DROP TRIGGER entity_no_update; DROP INDEX artist_picture_picture",
+        "DROP TRIGGER entity_no_update; DROP INDEX artist_image_image",
     );
     let out = output(hub.run(&[]), false);
     assert!(out.contains("trigger entity_no_update schema: failed"));
-    assert!(out.contains("index artist_picture_picture schema: failed"));
+    assert!(out.contains("index artist_image_image schema: failed"));
 }
 
 #[test]
@@ -665,6 +671,151 @@ fn mismatches(out: &str, table: &str) {
 }
 
 #[test]
+fn receipt_fold_preserves_replay_and_permanent_identity() {
+    let hub = Hub::with_legacy(
+        16,
+        "UPDATE library_command SET catalog_revision=0 WHERE rev=4",
+    );
+    output(hub.run(&[]), true);
+    let original = hub.dir.path().join("original.db");
+    let library = hub.new.join("library.db");
+    fs::copy(&library, &original).unwrap();
+    for (rev, mutation) in [
+        (1, "request_fingerprint=randomblob(32)"),
+        (4, "result_json=NULL"),
+        (4, "catalog_revision=rev"),
+        (4, "actor_kind='agent'"),
+        (4, "actor_session_uuid=NULL"),
+        (4, "committed_at_ms=0"),
+        (5, "command_uuid=NULL"),
+    ] {
+        change_evidence(
+            &hub.new,
+            &format!("UPDATE library_revision SET {mutation} WHERE rev={rev}"),
+        );
+        mismatches(&output(hub.run(&[]), false), "library.library_revision");
+        fs::copy(&original, &library).unwrap();
+    }
+    change_evidence(
+        &hub.old,
+        "UPDATE library_command SET method='wrong' WHERE rev=4",
+    );
+    assert!(output(hub.run(&[]), false).contains("command receipts agree with revisions: failed"));
+}
+
+#[test]
+fn restore_checks_pruned_receipt_identity() {
+    let r = Restore::new();
+    change_evidence(
+        &r.backup,
+        "UPDATE library_revision SET request_fingerprint=NULL",
+    );
+    let out = output(r.check(None), false);
+    for leg in ["source/backup", "backup/restored"] {
+        mismatches(&out, &format!("{leg} library.library_revision"));
+    }
+}
+
+#[test]
+fn replacement_points_to_the_previous_lifetime() {
+    let hub = Hub::with_legacy(
+        16,
+        "UPDATE sync_object SET ended_at_ms=1794780010000,end_reason='replaced' WHERE id=1;
+        INSERT INTO sync_object
+            (id,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+             object_key,projection_key,size_bytes,sampled_hash,file_hash,written_at_ms,rev)
+        SELECT 2,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
+               'assigned',projection_key,size_bytes,sampled_hash,file_hash,ended_at_ms,rev
+        FROM sync_object WHERE id=1;
+        UPDATE sync_action SET kind='replace',object_id=1,object_key='assigned',
+            issued_at_ms=1794780010000,expect_old_bytes=1000,expect_old_sampled=zeroblob(32);",
+    );
+    output(hub.run(&[]), true);
+    change_evidence(
+        &hub.new,
+        "UPDATE device_object SET replaces_object_id=NULL WHERE id=2",
+    );
+    mismatches(&output(hub.run(&[]), false), "library.device_object");
+}
+
+// Known v0.1 journal ID for run [a4;16] and plan action [bc;16].
+const PENDING: &str = "UPDATE sync_action SET kind='add',state='issued',ended_at_ms=NULL,
+    public_id=x'd229d33f0a7bc6a74d7c9c87524e4274',
+    object_key='pending:bcbcbcbc-bcbc-bcbc-bcbc-bcbcbcbcbcbc' WHERE id=1";
+const MTP: &str = "UPDATE sync_target_identity SET transport='mtp',
+    volume_serial=NULL,volume_bytes=NULL,mtp_serial='player',usb_vid=1,usb_pid=2;";
+
+#[test]
+fn mtp_upload_clears_only_the_authenticated_key() {
+    let hub = Hub::with_legacy(13, &format!("{MTP}{PENDING}"));
+    output(hub.run(&[]), true);
+    change_evidence(&hub.new, PENDING);
+    let out = output(hub.run(&[]), false);
+    mismatches(&out, "library.sync_action");
+    assert!(out.contains("v2 library MTP keys assigned or NULL: failed"));
+
+    change_evidence(&hub.new, "UPDATE sync_action SET object_key=NULL");
+    let replace = "UPDATE sync_action SET kind='replace',object_id=1,
+        expect_old_bytes=1000,expect_old_sampled=zeroblob(32)";
+    for dir in [&hub.old, &hub.new] {
+        change_evidence(dir, replace);
+    }
+    output(hub.run(&[]), true);
+    for mutation in [
+        "state='done'",
+        "kind='remove',expect_old_bytes=0,expect_old_sampled=zeroblob(32)",
+        "object_key='pending:bad'",
+        "object_key='pending:00000000-0000-0000-0000-000000000000'",
+    ] {
+        change_evidence(
+            &hub.old,
+            &format!("{PENDING}; UPDATE sync_action SET {mutation}"),
+        );
+        assert!(
+            output(hub.run(&[]), false)
+                .contains("MTP placeholders identify unfinished uploads: failed")
+        );
+    }
+}
+
+#[test]
+fn path_device_keeps_literal_pending_key() {
+    let hub = Hub::with_legacy(13, PENDING);
+    output(hub.run(&[]), true);
+    change_evidence(&hub.new, "UPDATE sync_action SET object_key=NULL");
+    mismatches(&output(hub.run(&[]), false), "library.sync_action");
+}
+
+#[test]
+fn renamed_storage_values_survive_import() {
+    let hub = Hub::new();
+    change_evidence(
+        &hub.new,
+        "UPDATE library_meta SET normalizer_version=2;
+        UPDATE image SET dominant_color=1;
+        UPDATE revision_image SET file_name='moved.png';
+        UPDATE sync_run SET job_uuid=zeroblob(16);
+        UPDATE history_observation SET external_key=randomblob(16) WHERE id=4;
+        UPDATE device_epoch SET root_uuid=zeroblob(16);
+        UPDATE device SET ejected_at_ms=NULL;
+        UPDATE track SET display_title='changed';",
+    );
+    let out = output(hub.run(&[]), false);
+    for table in [
+        "library_meta",
+        "image",
+        "revision_image",
+        "sync_run",
+        "history_observation",
+        "device_epoch",
+        "device",
+        "track",
+    ] {
+        mismatches(&out, &format!("library.{table}"));
+    }
+}
+
+#[test]
 fn cold_evidence_compares_decompressed_bytes() {
     let hub = Hub::new();
     // A single raw zstd block containing {}, with the optional frame content size omitted.
@@ -702,7 +853,7 @@ fn folded_sources_preserve_references_and_revision_facts() {
     let hub = Hub::new();
     change_evidence(
         &hub.new,
-        "UPDATE artist_picture SET folder_id=(SELECT id FROM source WHERE name='First');
+        "UPDATE artist_image SET folder_id=(SELECT id FROM source WHERE name='First');
         UPDATE source SET id=105 WHERE role='pictures' AND name='Second';
         UPDATE source_item_revision SET scan_error_message=NULL WHERE id=99;
         UPDATE sidecar SET current=0 WHERE id=71;
@@ -711,7 +862,7 @@ fn folded_sources_preserve_references_and_revision_facts() {
     let out = output(hub.run(&[]), false);
     for table in [
         "source",
-        "artist_picture",
+        "artist_image",
         "source_item_revision",
         "sidecar",
         "source_item_facts",
@@ -799,7 +950,7 @@ fn history_records_preserve_lookup_columns_and_adjustments() {
         "UPDATE history_observation SET record=json_set(record,'$.readId',2) WHERE id=920;
         UPDATE history_observation SET played_at_ms=played_at_ms+1 WHERE id=4;
         UPDATE history_observation SET record=json_set(record,'$.reasonEnd','changed') WHERE id=910;
-        UPDATE history_adjustment SET appearance_id=NULL WHERE observation_id=611;
+        UPDATE history_adjustment SET track_id=NULL WHERE observation_id=611;
         UPDATE history_adjustment_target SET target_observation_id=1;
         UPDATE import_run_stream SET platform='ios' WHERE run_id=2;",
     );

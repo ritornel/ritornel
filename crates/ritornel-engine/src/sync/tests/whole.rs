@@ -92,13 +92,13 @@ fn rig() -> Rig {
     })
     .unwrap();
     rig.sql(&format!(
-        "INSERT INTO sync_target
+        "INSERT INTO device
            (id, public_id, kind, family, removable, name, setup, format_json, folder_purpose,
             cover_px, id3v1, layout, music_root, reserve_bytes, when_full, on_library_change,
             read_plays, scrobble_plays, created_at_ms, rev)
          VALUES (1, X'{target}', 'folder', 'folder', 0, 'Invented folder', 'ready', '{format}',
                  'plain_copy', 500, 0, 'artist_album', 'Music', 0, 'ask', 'nothing', 0, 0, 1, 1);
-         INSERT INTO sync_target_epoch (id, target_id, number, root_pid, started_at_ms, rev)
+         INSERT INTO device_epoch (id, device_id, number, root_uuid, started_at_ms, rev)
          VALUES (1, 1, 1, X'{root}', 1, 1);",
         target = hex(TARGET.as_bytes()),
         root = ROOT.to_hex(),
@@ -149,7 +149,7 @@ impl Rig {
         self.library
             .read(|connection| {
                 Ok(connection.query_row(
-                    "SELECT id FROM track_appearance WHERE public_id = ?1",
+                    "SELECT id FROM track WHERE public_id = ?1",
                     [public.as_bytes()],
                     |row| row.get(0),
                 )?)
@@ -200,7 +200,7 @@ impl Rig {
         let saved = serde_json::to_string(&SavedQuery { list, query }).unwrap();
         self.sql(&format!(
             "INSERT INTO sync_rule
-               (public_id, target_id, role, position, query_json, unit, row_limit, rev)
+               (public_id, device_id, role, position, query_json, unit, row_limit, rev)
              VALUES (X'{}', 1, '{role}', {n}, '{saved}', '{unit}', {limit}, 1)",
             hex(&[n; 16])
         ));
@@ -355,7 +355,7 @@ impl Rig {
     fn cut_off(&mut self, run: i64, looked: &mut Looked, done: usize) {
         self.sql(&format!(
             "INSERT INTO sync_run
-               (id, public_id, target_id, command_id, job_pid, host_server_id, epoch_id,
+               (id, public_id, device_id, command_uuid, job_uuid, host_server_id, epoch_id,
                 plan_revision, library_revision, begin_again, accept_cut, skip_retags, outcome,
                 opened_at_ms, ended_at_ms, rev)
              VALUES ({run}, X'{}', 1, randomblob(16), randomblob(16),
@@ -405,7 +405,7 @@ impl Rig {
         let number = |n: Option<u64>| n.map_or("NULL".to_owned(), |n| n.to_string());
         self.sql(&format!(
             "INSERT INTO sync_action
-               (public_id, run_id, target_id, ordinal, kind, reason, appearance_id, source_item_id,
+               (public_id, run_id, device_id, ordinal, kind, reason, track_id, source_item_id,
                 source_revision_id, object_id, object_key, projection_key, expect_old_bytes, expect_old_sampled,
                 expect_new_bytes, expect_new_hash, expect_new_sampled, bytes, state,
                 detail_json, issued_at_ms, rev)
@@ -514,13 +514,13 @@ fn a_run_cut_off_is_settled_by_what_the_device_shows_and_the_next_plan_does_the_
         ]
     );
     at.cut_off(1, &mut first, 2);
-    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+    assert_eq!(at.count("SELECT count(*) FROM device_object"), 0);
     // Two files match what was meant, and the plan has the other two.
     let mut second = at.look();
     assert_eq!(second.plan.counts.add.tracks, 2);
     assert_eq!(second.plan.managed, 2);
     assert_eq!(
-        at.count("SELECT count(*) FROM sync_object WHERE written_at_ms = 1794776399995"),
+        at.count("SELECT count(*) FROM device_object WHERE written_at_ms = 1794776399995"),
         2,
         "as of when they were asked for: a play since is of that file"
     );
@@ -555,7 +555,7 @@ fn a_run_cut_off_is_settled_by_what_the_device_shows_and_the_next_plan_does_the_
     at.cut_off(3, &mut retag, 4);
     assert!(at.told().is_empty());
     assert_eq!(
-        at.count("SELECT count(*) FROM sync_object WHERE end_reason = 'replaced'"),
+        at.count("SELECT count(*) FROM device_object WHERE end_reason = 'replaced'"),
         4
     );
 }
@@ -569,7 +569,7 @@ fn a_replacement_recovered_takes_over_at_one_moment() {
     at.look();
     at.sql("UPDATE artist_credit SET display_text = 'The Moss Arcade'");
     // The files were written long before they were asked to be replaced.
-    at.sql("DROP TRIGGER sync_object_ends_once; UPDATE sync_object SET written_at_ms = 5");
+    at.sql("DROP TRIGGER device_object_ends_once; UPDATE device_object SET written_at_ms = 5");
     let mut retag = at.look();
     at.cut_off(2, &mut retag, 4);
     // Found an hour later, each took over when it was asked for.
@@ -577,8 +577,8 @@ fn a_replacement_recovered_takes_over_at_one_moment() {
     at.look();
     assert_eq!(
         at.count(&format!(
-            "SELECT count(*) FROM sync_object old
-             JOIN sync_object new ON new.object_key = old.object_key
+            "SELECT count(*) FROM device_object old
+             JOIN device_object new ON new.object_key = old.object_key
               AND new.written_at_ms = old.ended_at_ms
              WHERE old.end_reason = 'replaced' AND new.ended_at_ms IS NULL
                AND old.ended_at_ms = {}",
@@ -590,7 +590,7 @@ fn a_replacement_recovered_takes_over_at_one_moment() {
     // before it began, and the next begins there.
     at.sql("UPDATE artist_credit SET display_text = 'Moss Arcades'");
     at.sql(&format!(
-        "UPDATE sync_object SET written_at_ms = {} WHERE ended_at_ms IS NULL",
+        "UPDATE device_object SET written_at_ms = {} WHERE ended_at_ms IS NULL",
         T0 + 9
     ));
     let mut again = at.look();
@@ -598,14 +598,14 @@ fn a_replacement_recovered_takes_over_at_one_moment() {
     at.look();
     assert_eq!(
         at.count(&format!(
-            "SELECT count(*) FROM sync_object WHERE ended_at_ms = {0} AND written_at_ms = {0}",
+            "SELECT count(*) FROM device_object WHERE ended_at_ms = {0} AND written_at_ms = {0}",
             T0 + 9
         )),
         4
     );
     assert_eq!(
         at.count(&format!(
-            "SELECT count(*) FROM sync_object WHERE ended_at_ms IS NULL AND written_at_ms = {}",
+            "SELECT count(*) FROM device_object WHERE ended_at_ms IS NULL AND written_at_ms = {}",
             T0 + 9
         )),
         4
@@ -625,7 +625,7 @@ fn a_replace_by_another_format_cut_short_between_its_two_files_leaves_the_new_on
         },
     })
     .unwrap();
-    at.sql(&format!("UPDATE sync_target SET format_json = '{format}'"));
+    at.sql(&format!("UPDATE device SET format_json = '{format}'"));
     let mut encoded = at.look();
     assert_eq!(encoded.plan.counts.replace.format.tracks, 4);
     let mut action = encoded.plan.actions[0].clone();
@@ -696,7 +696,7 @@ fn an_action_in_doubt_is_done_only_if_all_of_its_file_is_there() {
         )
         .unwrap();
     assert_eq!((settled.done, settled.conflicts), (0, 4));
-    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+    assert_eq!(at.count("SELECT count(*) FROM device_object"), 0);
 }
 
 #[test]
@@ -706,7 +706,7 @@ fn what_is_in_doubt_and_is_neither_side_is_a_conflict_and_is_signed_before_the_n
     let mut first = at.look();
     at.cut_off(1, &mut first, 4);
     at.look();
-    at.sql("UPDATE track_appearance SET display_title = display_title || ' II'");
+    at.sql("UPDATE track SET display_title = display_title || ' II'");
     let mut retag = at.look();
     assert_eq!(retag.plan.counts.replace.tags.tracks, 4);
     at.cut_off(2, &mut retag, 1);
@@ -829,7 +829,7 @@ fn a_crash_at_the_finish_is_a_complete_run_and_a_library_put_back_is_behind() {
         MarkerState::EpochEnded
     );
     // A run of another storage says nothing of this one.
-    at.sql("UPDATE sync_target_epoch SET ended_at_ms = 5");
+    at.sql("UPDATE device_epoch SET ended_at_ms = 5");
     assert_eq!(state(), MarkerState::RecordBehind);
     let gone: Vec<DoubtFound> = at
         .library
@@ -853,7 +853,7 @@ fn a_crash_at_the_finish_is_a_complete_run_and_a_library_put_back_is_behind() {
         )
         .unwrap();
     assert_eq!((settled.done, settled.not_done), (0, 4));
-    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+    assert_eq!(at.count("SELECT count(*) FROM device_object"), 0);
 }
 
 #[test]
@@ -1201,20 +1201,20 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
     // What was written before is about as long as it was, whatever its tags,
     // and just as long where nothing changed.
     at.sql(&format!(
-        "INSERT INTO sync_object
-           (target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
+        "INSERT INTO device_object
+           (device_id, epoch_id, track_id, source_item_id, source_revision_id, object_key,
             projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
          VALUES (1, 1, {a1}, 2, 2, 'Music/x.flac', X'{}', 333, zeroblob(32), zeroblob(32), 1, 1);
-         UPDATE track_appearance SET display_title = 'Lanterns' WHERE id = {a1};",
+         UPDATE track SET display_title = 'Lanterns' WHERE id = {a1};",
         hex(second.key.as_bytes())
     ));
     at.sql(&format!(
-        "UPDATE track_appearance SET display_title = 'Lanternfish' WHERE id = {a1}"
+        "UPDATE track SET display_title = 'Lanternfish' WHERE id = {a1}"
     ));
     let unchanged = file(&at.inputs().unwrap(), a1).size;
     assert_eq!((unchanged.bytes, unchanged.exact), (333, true));
     at.sql(&format!(
-        "UPDATE track_appearance SET display_title = 'Lanterns' WHERE id = {a1}"
+        "UPDATE track SET display_title = 'Lanterns' WHERE id = {a1}"
     ));
     let third = file(&at.inputs().unwrap(), a1);
     assert_eq!(

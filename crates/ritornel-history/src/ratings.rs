@@ -51,7 +51,7 @@ impl crate::History<'_> {
             let listener = listener.ok_or(Error::Invalid("the library has no listener"))?;
             connection.execute(
                 "INSERT INTO listener_rating
-                   (listener_id, recording_id, kind, value, cleared, actor_kind, actor_session_pid,
+                   (listener_id, recording_id, kind, value, cleared, actor_kind, actor_session_uuid,
                     rated_at_ms, rev)
                  VALUES (?1, ?2, 'rating', ?3, ?4, ?5, ?6, ?7, ?8)",
                 rusqlite::params![

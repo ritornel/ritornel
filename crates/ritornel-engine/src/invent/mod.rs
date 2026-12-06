@@ -574,7 +574,7 @@ const TABLES: &[&str] = &[
     "audio_asset",
     "source_item",
     "source_item_revision",
-    "picture",
+    "image",
 ];
 
 impl Rows {
@@ -693,7 +693,7 @@ impl Rows {
         statements: &mut Statements<'_>,
         painted: &Painted,
     ) -> Result<i64, Error> {
-        let key = self.key("picture");
+        let key = self.key("image");
         let public_id = self.public_id();
         statements.picture.execute((
             key,
@@ -889,7 +889,7 @@ impl Rows {
         statements
             .entity
             .execute((appearance, "track", appearance_id, rev))?;
-        statements.track_appearance.execute((
+        statements.track.execute((
             appearance,
             appearance_id,
             track.recording,
@@ -1016,7 +1016,7 @@ impl Rows {
         }
         if let Some(picture) = track.picture {
             statements
-                .revision_picture
+                .revision_image
                 .execute((revision, picture, rev))?;
         }
         statements.search_text.execute((
@@ -1040,14 +1040,14 @@ struct Statements<'a> {
     release_group: rusqlite::Statement<'a>,
     recording: rusqlite::Statement<'a>,
     release: rusqlite::Statement<'a>,
-    track_appearance: rusqlite::Statement<'a>,
+    track: rusqlite::Statement<'a>,
     audio_asset: rusqlite::Statement<'a>,
     source_item: rusqlite::Statement<'a>,
     source_item_revision: rusqlite::Statement<'a>,
     source_item_facts: rusqlite::Statement<'a>,
     placement: rusqlite::Statement<'a>,
     origin_memory: rusqlite::Statement<'a>,
-    revision_picture: rusqlite::Statement<'a>,
+    revision_image: rusqlite::Statement<'a>,
     search_text: rusqlite::Statement<'a>,
     shows: rusqlite::Statement<'a>,
     current_revision: rusqlite::Statement<'a>,
@@ -1073,7 +1073,8 @@ impl<'a> Statements<'a> {
             artist_credit: connection.prepare("INSERT INTO artist_credit (id, display_text, rev) VALUES (?1, ?2, ?3)")?,
             artist_credit_name: connection.prepare("INSERT INTO artist_credit_name (artist_credit_id, position, artist_id, credited_name, rev)
                  VALUES (?1, 0, ?2, ?3, ?4)")?,
-            picture: connection.prepare("INSERT INTO picture (id, public_id, content_hash, mime_type, width, height, size_bytes, rev)
+            picture: connection.prepare("INSERT INTO image
+              (id, public_id, content_hash, mime_type, width, height, size_bytes, rev)
                  VALUES (?1, ?2, ?3, 'image/jpeg', ?4, ?4, ?5, ?6)")?,
             release_group: connection.prepare("INSERT INTO release_group (id, public_id, display_release_id, display_primary_type,
                                             display_first_date, display_first_year, rev,
@@ -1087,11 +1088,11 @@ impl<'a> Statements<'a> {
             release: connection.prepare(
                 "INSERT INTO release
                    (id, public_id, release_group_id, display_title, display_artist_credit_id,
-                    display_date, display_year, display_picture_id, rev)
+                    display_date, display_year, display_image_id, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?,
-            track_appearance: connection.prepare(
-                "INSERT INTO track_appearance
+            track: connection.prepare(
+                "INSERT INTO track
                    (id, public_id, recording_id, release_id, display_title,
                     display_artist_credit_id, display_disc_number, display_track_number,
                     display_duration_ms, display_added_at_ms, rev)
@@ -1121,7 +1122,8 @@ impl<'a> Statements<'a> {
                 "INSERT OR IGNORE INTO entity_origin_memory (entity_id, source_item_id, rev)
                  VALUES (?1, ?2, ?3)",
             )?,
-            revision_picture: connection.prepare("INSERT INTO revision_picture (revision_id, picture_id, position, source_kind, file_name, rev)
+            revision_image: connection.prepare("INSERT INTO revision_image
+              (revision_id, image_id, position, source_kind, file_name, rev)
                      VALUES (?1, ?2, 0, 'folder_image', 'cover.jpg', ?3)")?,
             search_text: connection.prepare("INSERT INTO search_text (rowid, title, artist, album) VALUES (?1, ?2, ?3, ?4)")?,
         })
@@ -1354,13 +1356,13 @@ impl Churn {
             })?;
         let releases = library.read(|connection: &Connection| {
             let mut statement = connection.prepare(
-                "SELECT release_id, id FROM track_appearance
+                "SELECT release_id, id FROM track
                  WHERE release_id IS NOT NULL
                    AND NOT EXISTS (
-                     SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+                     SELECT 1 FROM entity_successor WHERE entity_id = track.id
                    )
                    AND NOT EXISTS (
-                     SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.release_id
+                     SELECT 1 FROM entity_successor WHERE entity_id = track.release_id
                    )
                  ORDER BY release_id, id",
             )?;
@@ -1549,12 +1551,13 @@ impl Churn {
                 (revision, item),
             )?;
             connection.execute(
-                "INSERT INTO revision_picture (revision_id, picture_id, position, source_kind, file_name, rev)
+                "INSERT INTO revision_image
+                  (revision_id, image_id, position, source_kind, file_name, rev)
                  VALUES (?1, ?2, 0, 'folder_image', 'cover.jpg', ?3)",
                 (revision, picture, write.rev()),
             )?;
             connection.execute(
-                "UPDATE release SET display_picture_id = ?1, rev = ?2 WHERE id = ?3",
+                "UPDATE release SET display_image_id = ?1, rev = ?2 WHERE id = ?3",
                 (picture, write.rev(), release),
             )?;
             Ok(String::new())

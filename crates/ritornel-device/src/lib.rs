@@ -1143,7 +1143,7 @@ mod tests {
         // Placeholders, wrong lengths, and uppercase hex are rejected for Persistent.
         for bad in [
             "",
-            "pending:0123456789abcdef0123456789abcdef",
+            "invalid:0123456789abcdef0123456789abcdef",
             "0123456789ABCDEF000000000100018D",
             "100018d",
             "0123456789abcdef000000000100018d0",

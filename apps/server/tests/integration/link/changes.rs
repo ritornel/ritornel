@@ -695,7 +695,7 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         let heard = |name: &str| -> Vec<Vec<u8>> {
             rusqlite::Connection::open(scratch.data_dir(name).join("library.db"))
                 .unwrap()
-                .prepare("SELECT source_key FROM history_observation")
+                .prepare("SELECT external_key FROM history_observation")
                 .unwrap()
                 .query_map([], |row| row.get(0))
                 .unwrap()

@@ -31,7 +31,7 @@ fn library() -> Connection {
     connection
         .execute_batch(&format!(
             "PRAGMA foreign_keys = OFF;
-             INSERT INTO history_endpoint (id, public_id, kind, server_id, name, rev, player_pid)
+             INSERT INTO history_endpoint (id, public_id, kind, server_id, name, rev, player_uuid)
              VALUES (1, randomblob(16), 'player', 1, 'player', 1, randomblob(16)),
                     (2, randomblob(16), 'service', NULL, 'service', 1, NULL),
                     (3, randomblob(16), 'import', NULL, 'streams', 1, NULL),
@@ -45,8 +45,8 @@ fn library() -> Connection {
                     (2, 5, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {EACH})
              INSERT INTO history_observation
-               (endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
-                received_at_utc_ms, zone_basis, played_at_ms, continues_source_key,
+               (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_utc_ms,
+                received_at_utc_ms, zone_basis, played_at_ms, continues_external_key,
                 device_read_id, record_version, record, rev)
              SELECT 1, CAST(printf('%016d', i) AS BLOB), 'listen', 1, 1, 0, 0, 'none',
                     i * 60000,

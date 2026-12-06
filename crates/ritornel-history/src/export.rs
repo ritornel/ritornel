@@ -44,9 +44,9 @@
 //! without Ritornel, which plays there are, which observations make each,
 //! and whether each counts: a play Ritornel scrobbled comes back in an
 //! import as its echo, which joins the play rather than making another.
-//! In `plays.csv`, `endpoint` and `source_key` identify the primary
+//! In `plays.csv`, `endpoint` and `external_key` identify the primary
 //! observation. `corroborated_by` lists the others as space-separated
-//! `endpoint:source_key` pairs. Display names come from the play's track
+//! `endpoint:external_key` pairs. Display names come from the play's track
 //! appearance, or the queued appearance for an unbound listen. The title
 //! and artist can fall back to the recording. Missing names are taken
 //! from the primary import when available.
@@ -243,7 +243,7 @@ fn manifest(
             |row| Ok(json!({ "id": key(row.get(0)?), "name": row.get::<_, String>(1)? })),
         )?,
         "endpoints": list(
-            "SELECT e.public_id, e.kind, e.name, e.player_pid, s.public_id
+            "SELECT e.public_id, e.kind, e.name, e.player_uuid, s.public_id
              FROM history_endpoint e LEFT JOIN server s ON s.id = e.server_id ORDER BY e.id",
             |row| Ok(json!({
                 "id": key(row.get(0)?),
@@ -310,7 +310,7 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let periods = crate::history_store::zone_periods(connection)?;
     let mut statement = connection.prepare(
-        "SELECT o.id, e.public_id, o.source_key, o.kind, l.public_id,
+        "SELECT o.id, e.public_id, o.external_key, o.kind, l.public_id,
                 o.captured_at_utc_ms, o.received_at_utc_ms, o.sent_at_utc_ms, o.clock_skew_ms,
                 o.zone_name, o.zone_basis, o.utc_offset_minutes, o.local_date, o.local_hour,
                 raw.raw_zstd, o.record,
@@ -413,7 +413,7 @@ fn listen(connection: &Connection, text: &str) -> Result<Value, Error> {
         .optional()?;
     let queued: Option<(Option<String>, Option<String>)> = connection
         .prepare_cached(
-            "SELECT ta.display_title, rel.display_title FROM track_appearance ta
+            "SELECT ta.display_title, rel.display_title FROM track ta
              LEFT JOIN release rel ON rel.id = ta.release_id
              WHERE ta.public_id = ?1",
         )?
@@ -530,8 +530,8 @@ fn device_log(
          FROM history_observation o
          JOIN device_log_read r ON r.id = o.device_read_id
          JOIN server s ON s.id = r.host_server_id
-         LEFT JOIN sync_object held ON held.id = o.sync_object_id
-         LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
+         LEFT JOIN device_object held ON held.id = o.device_object_id
+         LEFT JOIN track ta ON ta.id = held.track_id
          WHERE o.id = ?1"
     ))?;
     Ok(statement.query_row([observation], |row| {
@@ -605,8 +605,8 @@ fn device_counter(connection: &Connection, observation: i64, text: &str) -> Resu
          JOIN device_counter_read r ON r.id = ?2
          JOIN device_counter_snapshot s ON s.id = ?3
          JOIN server srv ON srv.id = r.host_server_id
-         LEFT JOIN sync_object held ON held.id = o.sync_object_id
-         LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
+         LEFT JOIN device_object held ON held.id = o.device_object_id
+         LEFT JOIN track ta ON ta.id = held.track_id
          WHERE o.id = ?1",
     )?;
     let at = (observation, counter.read_id, counter.snapshot_id);
@@ -637,7 +637,7 @@ fn device_counter(connection: &Connection, observation: i64, text: &str) -> Resu
 fn correction(connection: &Connection, observation: i64) -> Result<Value, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT c.verb, l.public_id, e.public_id, c.target_from_utc_ms, c.target_to_utc_ms,
-                c.clock_offset_ms, c.note, c.actor_session_pid,
+                c.clock_offset_ms, c.note, c.actor_session_uuid,
                 c.verb = 'set_recording', rec.public_id, now.public_id, ta.public_id,
                 si.public_id,
                 CASE WHEN coalesce(sr_ta.successor_id, ta_now.recording_id) = now.id
@@ -648,9 +648,9 @@ fn correction(connection: &Connection, observation: i64) -> Result<Value, Error>
          LEFT JOIN recording rec ON rec.id = c.recording_id
          LEFT JOIN entity_successor s_rec ON s_rec.entity_id = rec.id
          LEFT JOIN recording now ON now.id = coalesce(s_rec.successor_id, rec.id)
-         LEFT JOIN track_appearance ta ON ta.id = c.appearance_id
+         LEFT JOIN track ta ON ta.id = c.track_id
          LEFT JOIN entity_successor s_ta ON s_ta.entity_id = ta.id
-         LEFT JOIN track_appearance ta_now ON ta_now.id = coalesce(s_ta.successor_id, ta.id)
+         LEFT JOIN track ta_now ON ta_now.id = coalesce(s_ta.successor_id, ta.id)
          LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_now.recording_id
          LEFT JOIN source_item si ON si.id = c.source_item_id
          WHERE c.observation_id = ?1",
@@ -689,7 +689,7 @@ fn correction(connection: &Connection, observation: i64) -> Result<Value, Error>
         Ok(object)
     })?;
     let mut targets = connection.prepare_cached(
-        "SELECT e.public_id, o.source_key FROM history_adjustment_target t
+        "SELECT e.public_id, o.external_key FROM history_adjustment_target t
          JOIN history_observation o ON o.id = t.target_observation_id
          JOIN history_endpoint e ON e.id = o.endpoint_id
          WHERE t.adjustment_id = ?1 ORDER BY t.id",
@@ -714,7 +714,7 @@ fn ratings(connection: &Connection, path: &Path) -> Result<u64, Error> {
         "SELECT l.public_id, r.kind, r.value, r.cleared, r.rated_at_ms,
                 rec.public_id, rec.display_title, credit.display_text,
                 si.public_id, si.item_kind, si.provider_key, src.public_id,
-                e.public_id, r.actor_kind, r.actor_session_pid,
+                e.public_id, r.actor_kind, r.actor_session_uuid,
                 now.public_id, now.display_title, now_credit.display_text
          FROM listener_rating r
          JOIN listener l ON l.id = r.listener_id
@@ -772,7 +772,7 @@ fn ratings(connection: &Connection, path: &Path) -> Result<u64, Error> {
 fn deliveries(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let mut statement = connection.prepare(
-        "SELECT oe.public_id, o.source_key, de.public_id, d.state, d.sent_timestamp_s,
+        "SELECT oe.public_id, o.external_key, de.public_id, d.state, d.sent_timestamp_s,
                 d.artist, d.title, d.album, d.album_artist, d.track_number, d.duration_ms,
                 d.accepted_artist, d.accepted_title, d.ignored_code, d.detail,
                 d.attempts, d.created_at_ms, d.updated_at_ms
@@ -850,7 +850,7 @@ const PLAY_COLUMNS: [&str; 18] = [
 fn runs(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let mut statement = connection.prepare(
-        "SELECT r.id, r.public_id, e.public_id, s.public_id, r.session_pid, r.reader,
+        "SELECT r.id, r.public_id, e.public_id, s.public_id, r.session_uuid, r.reader,
                 r.records_hash, r.streams, r.new_streams, r.created_at_ms
          FROM import_run r
          JOIN history_endpoint e ON e.id = r.endpoint_id
@@ -893,7 +893,7 @@ fn runs(connection: &Connection, path: &Path) -> Result<u64, Error> {
 fn run_streams(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
     let mut statement = connection.prepare(
-        "SELECT r.public_id, e.public_id, o.source_key
+        "SELECT r.public_id, e.public_id, o.external_key
          FROM import_run_stream h
          JOIN import_run r ON r.id = h.run_id
          JOIN history_observation o ON o.id = h.observation_id
@@ -933,13 +933,13 @@ fn plays(
                 coalesce(ta.display_title, queued.display_title, rec.display_title),
                 coalesce(rel.display_title, queued_release.display_title),
                 p.ms_played, p.track_duration_ms, p.outcome, p.counts, p.excluded,
-                p.context_kind, e.kind, e.public_id, o.source_key,
-                (SELECT group_concat(hex(ce.public_id) || ':' || hex(co.source_key), ' ')
+                p.context_kind, e.kind, e.public_id, o.external_key,
+                (SELECT group_concat(hex(ce.public_id) || ':' || hex(co.external_key), ' ')
                  FROM play_event_observation c
                  JOIN history_observation co ON co.id = c.observation_id
                  JOIN history_endpoint ce ON ce.id = co.endpoint_id
                  WHERE c.play_event_id = p.id AND c.role = 'corroborating'),
-                p.recording_id IS NULL AND p.appearance_id IS NULL, o.kind, o.record
+                p.recording_id IS NULL AND p.track_id IS NULL, o.kind, o.record
          FROM play_event p
          JOIN listener l ON l.id = p.listener_id
          -- Every play has a primary observation, and one that somehow had
@@ -951,12 +951,12 @@ fn plays(
          -- The track as the library shows it: the play's own appearance,
          -- or for one not bound, the appearance its player's file was of, or
          -- its listen queued, before the recording's own title and credit.
-         LEFT JOIN sync_object held ON held.id = o.sync_object_id
-         LEFT JOIN track_appearance queued
-           ON p.recording_id IS NULL AND queued.id = held.appearance_id
+         LEFT JOIN device_object held ON held.id = o.device_object_id
+         LEFT JOIN track queued
+           ON p.recording_id IS NULL AND queued.id = held.track_id
          LEFT JOIN release queued_release ON queued_release.id = queued.release_id
          LEFT JOIN recording rec ON rec.id = p.recording_id
-         LEFT JOIN track_appearance ta ON ta.id = p.appearance_id
+         LEFT JOIN track ta ON ta.id = p.track_id
          LEFT JOIN release rel ON rel.id = ta.release_id
          LEFT JOIN artist_credit credit ON credit.id = coalesce(
            ta.display_artist_credit_id, queued.display_artist_credit_id,
@@ -964,7 +964,7 @@ fn plays(
          ORDER BY p.event_at_utc_ms IS NULL, p.event_at_utc_ms, p.id",
     )?;
     let mut queued = connection.prepare_cached(
-        "SELECT ac.display_text, ta.display_title, rel.display_title FROM track_appearance ta
+        "SELECT ac.display_text, ta.display_title, rel.display_title FROM track ta
          LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
          LEFT JOIN release rel ON rel.id = ta.release_id
          WHERE ta.public_id = ?1",

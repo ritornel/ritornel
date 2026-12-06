@@ -97,7 +97,7 @@ fn reachable(rig: &Rig) -> Vec<String> {
          FROM source_item si
          JOIN placement a ON a.source_item_id = si.id
          JOIN recording r ON r.id = a.recording_id
-         LEFT JOIN track_appearance ta ON ta.id = a.track_id
+         LEFT JOIN track ta ON ta.id = a.track_id
          LEFT JOIN release rel ON rel.id = ta.release_id
          LEFT JOIN release_group g ON g.id = rel.release_group_id
          WHERE si.retired_at_ms IS NULL
@@ -114,7 +114,7 @@ fn reachable(rig: &Rig) -> Vec<String> {
 /// that lead nowhere: what a queue or a rating naming them would lose.
 fn stranded(rig: &Rig) -> Vec<String> {
     rig.rows(
-        "SELECT 'appearance', count(*) FROM track_appearance ta
+        "SELECT 'appearance', count(*) FROM track ta
          WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
            AND EXISTS (SELECT 1 FROM entity_origin_memory m WHERE m.entity_id = ta.id)
            AND NOT EXISTS (SELECT 1 FROM placement a
@@ -132,7 +132,7 @@ fn stranded(rig: &Rig) -> Vec<String> {
 fn releases(rig: &Rig) -> Vec<String> {
     rig.rows(
         "SELECT rel.display_title, count(DISTINCT coalesce(ta.display_disc_number, 1)), count(*)
-         FROM placement a JOIN track_appearance ta ON ta.id = a.track_id
+         FROM placement a JOIN track ta ON ta.id = a.track_id
          JOIN release rel ON rel.id = ta.release_id
          JOIN source_item si ON si.id = a.source_item_id
          WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
@@ -168,7 +168,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
         rig.one(
             "SELECT DISTINCT display_primary_type FROM release_group g
                  JOIN release rel ON rel.release_group_id = g.id
-                 JOIN track_appearance ta ON ta.release_id = rel.id
+                 JOIN track ta ON ta.release_id = rel.id
                  JOIN placement a ON a.track_id = ta.id"
         ),
         "album"
@@ -257,7 +257,7 @@ fn a_bonus_disc_whose_release_stays_apart_gets_its_group_back_on_undo() {
     assert_eq!(
         rig.one(
             "SELECT count(DISTINCT rel.id) || '|' || count(DISTINCT rel.release_group_id)
-             FROM placement a JOIN track_appearance ta ON ta.id = a.track_id
+             FROM placement a JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id"
         ),
         "2|1",
@@ -346,7 +346,7 @@ fn a_rescan_a_re_resolve_a_rebuild_a_moved_folder_and_a_re_rip_leave_the_answer(
     rig.scan();
     assert_eq!(
         rig.rows("SELECT rel.display_title, count(DISTINCT coalesce(ta.display_disc_number, 1)), count(*)
-                  FROM placement a JOIN track_appearance ta ON ta.id = a.track_id
+                  FROM placement a JOIN track ta ON ta.id = a.track_id
                   JOIN release rel ON rel.id = ta.release_id
                   GROUP BY rel.id"),
         ["Tin Weather|2|5"]
@@ -376,7 +376,7 @@ fn a_rescan_a_re_resolve_a_rebuild_a_moved_folder_and_a_re_rip_leave_the_answer(
     );
     assert_eq!(
         rig.rows(
-            "SELECT count(*) FROM placement a JOIN track_appearance ta ON ta.id = a.track_id
+            "SELECT count(*) FROM placement a JOIN track ta ON ta.id = a.track_id
              GROUP BY ta.release_id"
         ),
         ["5"]
@@ -390,16 +390,16 @@ fn a_queued_song_from_the_bonus_disc_still_leads_to_its_file_after_the_join_and_
     let queued = rig.one(
         "SELECT hex(ta.public_id) FROM source_item si
          JOIN placement a ON a.source_item_id = si.id
-         JOIN track_appearance ta ON ta.id = a.track_id
+         JOIN track ta ON ta.id = a.track_id
          WHERE si.provider_key LIKE '%Glass Harbour%'",
     );
     // What the player reads: the appearance at the end of its redirects,
     // and the file bound to it.
     let plays = |rig: &Rig| {
         rig.one(&format!(
-            "SELECT si.provider_key FROM track_appearance q
+            "SELECT si.provider_key FROM track q
              LEFT JOIN entity_successor sq ON sq.entity_id = q.id
-             JOIN track_appearance ta ON ta.id = coalesce(sq.successor_id, q.id)
+             JOIN track ta ON ta.id = coalesce(sq.successor_id, q.id)
              JOIN placement a ON a.track_id = ta.id
              JOIN source_item si ON si.id = a.source_item_id
              WHERE hex(q.public_id) = '{queued}'"
@@ -1122,7 +1122,7 @@ fn a_yes_undone_from_a_batch_takes_its_part_of_the_albums_join_and_a_retag_stays
         rig.one(&format!(
             "SELECT hex(g.public_id) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
              JOIN release_group g ON g.id = rel.release_group_id
              WHERE si.provider_key LIKE '{folder}/%' LIMIT 1"
@@ -1202,7 +1202,7 @@ fn the_album_and_its_edition_together_make_one_release_of_two_discs_and_each_und
     assert_eq!(
         rig.rows(
             "SELECT ta.display_disc_number || '-' || ta.display_track_number FROM placement a
-             JOIN track_appearance ta ON ta.id = a.track_id ORDER BY 1"
+             JOIN track ta ON ta.id = a.track_id ORDER BY 1"
         ),
         ["1-1", "1-2", "1-3", "2-1", "2-2"]
     );
@@ -1275,7 +1275,7 @@ fn release_ids(rig: &Rig) -> (Id, Id) {
         let hex = rig.one(&format!(
             "SELECT hex(rel.public_id) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
              WHERE si.provider_key LIKE '{folder}/%' LIMIT 1"
         ));
@@ -1481,7 +1481,7 @@ fn a_spotify_stream_of_the_bonus_disc_follows_a_yes_and_its_undo() {
             "SELECT hex(r.public_id), hex(ta.public_id), hex(g.public_id) FROM play_event pe
              JOIN source_item si ON si.id = pe.source_item_id AND si.item_kind = 'spotify_track'
              JOIN recording r ON r.id = pe.recording_id
-             JOIN track_appearance ta ON ta.id = pe.appearance_id
+             JOIN track ta ON ta.id = pe.track_id
              JOIN play_event_album pa ON pa.play_event_id = pe.id
              JOIN heard_album h ON h.id = pa.heard_album_id
              JOIN release_group g ON g.id = h.release_group_id",
@@ -1492,7 +1492,7 @@ fn a_spotify_stream_of_the_bonus_disc_follows_a_yes_and_its_undo() {
             "SELECT hex(r.public_id), hex(ta.public_id), hex(g.public_id) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
              JOIN recording r ON r.id = a.recording_id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
              JOIN release_group g ON g.id = rel.release_group_id
              WHERE si.item_kind = 'file' AND rel.display_title = '{release}'
@@ -1531,7 +1531,7 @@ fn a_bonus_disc_a_scrobble_is_bound_to_is_led_to_where_its_files_went_and_back()
              LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
              JOIN recording r ON r.id = coalesce(sr.successor_id, a.recording_id)
              LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-             JOIN track_appearance ta ON ta.id = coalesce(sta.successor_id, a.track_id)
+             JOIN track ta ON ta.id = coalesce(sta.successor_id, a.track_id)
              LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
              JOIN release rel ON rel.id = coalesce(srel.successor_id, ta.release_id)
              WHERE si.item_kind = 'scrobble_subject'",
@@ -1542,7 +1542,7 @@ fn a_bonus_disc_a_scrobble_is_bound_to_is_led_to_where_its_files_went_and_back()
         rig.rows(
             "SELECT hex(r.public_id), hex(ta.public_id) FROM play_event pe
              JOIN recording r ON r.id = pe.recording_id
-             JOIN track_appearance ta ON ta.id = pe.appearance_id",
+             JOIN track ta ON ta.id = pe.track_id",
         )
     };
     let was = heard(&rig);
@@ -1569,7 +1569,7 @@ fn a_bonus_disc_a_scrobble_is_bound_to_is_led_to_where_its_files_went_and_back()
          FROM source_item si
          JOIN placement a ON a.source_item_id = si.id
          JOIN recording r ON r.id = a.recording_id
-         JOIN track_appearance ta ON ta.id = a.track_id
+         JOIN track ta ON ta.id = a.track_id
          JOIN release rel ON rel.id = ta.release_id
          WHERE si.item_kind = 'file' AND rel.display_title = 'Tin Weather'
            AND ta.display_disc_number = 2 AND ta.display_track_number = 1",
@@ -1630,7 +1630,7 @@ fn undoing_one_answer_of_a_batch_leaves_the_group_the_other_and_a_tagged_release
         rig.one(&format!(
             "SELECT hex(g.public_id) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
              JOIN release_group g ON g.id = rel.release_group_id
              WHERE si.provider_key LIKE '{folder}/%' LIMIT 1"
@@ -1755,7 +1755,7 @@ fn a_resolution_a_stopped_scan_still_owes_is_made_before_a_yes_and_is_not_its_ow
     );
     assert_eq!(
         rig.one(
-            "SELECT rel.display_title FROM track_appearance ta
+            "SELECT rel.display_title FROM track ta
                  JOIN placement a ON a.track_id = ta.id
                  JOIN release rel ON rel.id = ta.release_id
                  WHERE a.source_item_id = (SELECT id FROM source_item
@@ -1769,7 +1769,7 @@ fn a_resolution_a_stopped_scan_still_owes_is_made_before_a_yes_and_is_not_its_ow
             "SELECT si.provider_key, a.recording_id, a.track_id, ta.release_id
              FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              WHERE si.provider_key LIKE 'Pale Engine/%' ORDER BY 1",
         )
     };
@@ -2171,7 +2171,7 @@ fn a_play_never_counts_for_one_song_heard_as_another_after_a_yes_parts_their_fil
     let mismatched = |rig: &Rig| {
         rig.one(
             "SELECT count(*) FROM play_event pe
-             JOIN track_appearance ta ON ta.id = pe.appearance_id
+             JOIN track ta ON ta.id = pe.track_id
              LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
              LEFT JOIN entity_successor spr ON spr.entity_id = pe.recording_id
              WHERE coalesce(sr.successor_id, ta.recording_id)
@@ -2179,7 +2179,7 @@ fn a_play_never_counts_for_one_song_heard_as_another_after_a_yes_parts_their_fil
         )
     };
     assert_eq!(mismatched(&rig), "0");
-    let played = |rig: &Rig| rig.rows("SELECT recording_id, appearance_id FROM play_event");
+    let played = |rig: &Rig| rig.rows("SELECT recording_id, track_id FROM play_event");
     let was = played(&rig);
     // A yes puts the two on one release, where they are two songs: the
     // main disc's file is on a recording of its own, and the scrobble's
@@ -2210,7 +2210,7 @@ fn an_edition_said_first_in_a_batch_and_undone_alone_gives_its_discs_their_relea
         rig.rows(
             "SELECT si.provider_key, hex(ta.public_id), hex(rel.public_id) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
-             JOIN track_appearance ta ON ta.id = a.track_id
+             JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
              WHERE si.item_kind = 'file' ORDER BY 1",
         )
@@ -2344,7 +2344,7 @@ fn list_key_follows_entity_successor_for_albums_and_songs() {
                 "SELECT rel.public_id, ta.public_id
                  FROM source_item si
                  JOIN placement a ON a.source_item_id = si.id
-                 JOIN track_appearance ta ON ta.id = a.track_id
+                 JOIN track ta ON ta.id = a.track_id
                  JOIN release rel ON rel.id = ta.release_id
                  WHERE si.provider_key LIKE '%Glass Harbour%'",
                 [],
@@ -2487,7 +2487,7 @@ fn undo_after_migration_15_reclaims_release_group_uuid() {
                 Ok(c.query_row(
                     "SELECT g.public_id
                      FROM placement a
-                     JOIN track_appearance ta ON ta.id = a.track_id
+                     JOIN track ta ON ta.id = a.track_id
                      JOIN release rel ON rel.id = ta.release_id
                      JOIN release_group g ON g.id = rel.release_group_id
                      WHERE a.source_item_id = ?1",
@@ -2591,7 +2591,7 @@ fn undo_overlapping_answers_after_migration_15_reclaims_release_group_uuid() {
                 Ok(c.query_row(
                     "SELECT g.public_id
                      FROM placement a
-                     JOIN track_appearance ta ON ta.id = a.track_id
+                     JOIN track ta ON ta.id = a.track_id
                      JOIN release rel ON rel.id = ta.release_id
                      JOIN release_group g ON g.id = rel.release_group_id
                      WHERE a.source_item_id = ?1",

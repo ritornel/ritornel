@@ -133,7 +133,7 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
          LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
          JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
          JOIN release_group rg ON rg.id = r.release_group_id
-         LEFT JOIN picture p ON p.id = r.display_picture_id
+         LEFT JOIN image p ON p.id = r.display_image_id
          WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
            AND coalesce(sca.successor_id, acn.artist_id) IN ({}) AND ",
             reached_release!("r")
@@ -179,12 +179,12 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
         },
     )?;
 
-    // Their portraits, by `artist_picture`'s own key.
+    // Their portraits, by `artist_image`'s own key.
     let mut portraits: HashMap<i64, Id> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT ap.artist_id, p.public_id FROM artist_picture ap
-         JOIN picture p ON p.id = ap.picture_id
+        "SELECT ap.artist_id, p.public_id FROM artist_image ap
+         JOIN image p ON p.id = ap.image_id
          WHERE ap.kind = 'portrait' AND ap.artist_id IN ({})",
         &live,
         |row| {
@@ -194,7 +194,7 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     )?;
 
     // How many tracks the records they show have, by
-    // `track_appearance_release`.
+    // `track_release`.
     let shown: Vec<i64> = records
         .values()
         .flat_map(|records| records.tiles.values().map(|tile| tile.release))
@@ -256,11 +256,11 @@ pub(super) fn track_counts(
     for_each_in(
         connection,
         concat!(
-            "SELECT release_id, count(*), total(display_duration_ms) FROM track_appearance
+            "SELECT release_id, count(*), total(display_duration_ms) FROM track
              WHERE NOT EXISTS (
-               SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+               SELECT 1 FROM entity_successor WHERE entity_id = track.id
              ) AND release_id IN ({}) AND ",
-            reached!("track_appearance"),
+            reached!("track"),
             " GROUP BY release_id"
         ),
         releases,
@@ -368,7 +368,7 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
     for_each_in(
         connection,
         "SELECT r.id, r.display_title, r.display_year, r.display_artist_credit_id, p.public_id
-         FROM release r LEFT JOIN picture p ON p.id = r.display_picture_id
+         FROM release r LEFT JOIN image p ON p.id = r.display_image_id
          WHERE r.id IN ({})",
         &shown_keys,
         |row| {
@@ -390,17 +390,17 @@ fn albums(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
         .collect();
     let credits = credits(connection, &credit_keys)?;
     // Their tracks, once, for how many and how long, and for their copies,
-    // by `track_appearance_release`.
+    // by `track_release`.
     let mut release_of: HashMap<i64, i64> = HashMap::new();
     let mut tracks: HashMap<i64, (u64, u64)> = HashMap::new();
     for_each_in(
         connection,
         concat!(
-            "SELECT id, release_id, display_duration_ms FROM track_appearance
+            "SELECT id, release_id, display_duration_ms FROM track
              WHERE NOT EXISTS (
-               SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+               SELECT 1 FROM entity_successor WHERE entity_id = track.id
              ) AND release_id IN ({}) AND ",
-            reached!("track_appearance")
+            reached!("track")
         ),
         &shown_keys,
         |row| {
@@ -564,7 +564,7 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
                 ta.display_artist_credit_id, r.display_title, ta.display_disc_number,
                 ta.display_track_number, r.display_year, ta.display_duration_ms,
                 ta.display_added_at_ms
-         FROM track_appearance ta
+         FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          JOIN recording crc ON crc.id = coalesce(sr.successor_id, ta.recording_id)
          LEFT JOIN release r ON r.id = ta.release_id

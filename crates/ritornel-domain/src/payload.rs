@@ -135,7 +135,7 @@ pub struct Picture {
 pub struct FolderImage {
     /// The file's name, such as `cover.jpg`.
     pub name: String,
-    /// When the image was last modified. With `picture.size` it is what
+    /// When the image was last modified. With `image.size` it is what
     /// lets a rescan skip an unchanged folder.
     pub mtime_ms: i64,
     /// The picture.

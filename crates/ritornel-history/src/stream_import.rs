@@ -69,7 +69,7 @@ fn stored_streams(connection: &Connection) -> Result<Stored, Error> {
 
 /// A stored stream's source key and record: what [`stored_stream`] reads,
 /// from the observation `o`.
-pub(crate) const STORED_STREAM: &str = "o.source_key, o.record";
+pub(crate) const STORED_STREAM: &str = "o.external_key, o.record";
 
 /// A stored stream's record, at column `at`: as it was kept, with nothing of
 /// what it was played on, and the track as it spelled it.
@@ -103,7 +103,7 @@ fn offered(
     listener: ListenerKey,
 ) -> Result<(Vec<Scrobble>, u64, u64), Error> {
     let mut statement = connection.prepare(
-        "SELECT o.id, o.source_key, o.record, o.endpoint_id
+        "SELECT o.id, o.external_key, o.record, o.endpoint_id
            FROM service_account a
            JOIN history_observation o ON o.kind = 'import' AND o.endpoint_id = a.endpoint_id
           WHERE o.listener_id = ?1",
@@ -429,7 +429,7 @@ fn apply_in(
         |row| row.get(0),
     )?;
     let mut held_by_key = connection.prepare_cached(
-        "SELECT id FROM history_observation WHERE endpoint_id = ?1 AND source_key = ?2",
+        "SELECT id FROM history_observation WHERE endpoint_id = ?1 AND external_key = ?2",
     )?;
     let mut item_by_uri = connection.prepare_cached(
         "SELECT id FROM source_item WHERE source_instance_id = ?1 AND item_kind = ?2
@@ -485,7 +485,8 @@ fn apply_in(
         connection
             .prepare_cached(
                 "INSERT INTO history_observation
-                   (endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
+                   (endpoint_id, external_key, kind, source_item_id, listener_id,
+                     captured_at_utc_ms,
                     received_at_utc_ms, zone_basis, played_at_ms, record_version, record, rev)
                  VALUES (?1, ?2, 'stream_import', ?3, ?4, ?5, ?6, 'none', ?7, ?8, ?9, ?10)",
             )?
@@ -507,7 +508,7 @@ fn apply_in(
     }
     connection.execute(
         "INSERT INTO import_run
-           (public_id, endpoint_id, applied_by_server_id, session_pid, reader, records_hash,
+           (public_id, endpoint_id, applied_by_server_id, session_uuid, reader, records_hash,
             streams, new_streams, created_at_ms, rev)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![

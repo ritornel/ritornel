@@ -331,11 +331,11 @@ const DISPLAY_COLUMNS: &str = "ta.public_id, r.public_id, rel.public_id, ta.disp
     ac.display_text, rel.display_title, ta.display_disc_number, ta.display_track_number,
     ta.display_duration_ms, pic.public_id, r.id";
 
-const DISPLAY_JOINS: &str = "FROM track_appearance ta
+const DISPLAY_JOINS: &str = "FROM track ta
     LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
     JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
     LEFT JOIN release rel ON rel.id = ta.release_id
-    LEFT JOIN picture pic ON pic.id = rel.display_picture_id
+    LEFT JOIN image pic ON pic.id = rel.display_image_id
     LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id";
 
 /// A track as [`DISPLAY_COLUMNS`] reads it. What is said of it is read
@@ -387,7 +387,7 @@ fn track(connection: &Connection, appearance: Id) -> Result<Option<TrackDisplay>
         .query_row(
             &format!(
                 "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track_appearance x
+                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
                                 LEFT JOIN entity_successor s ON s.entity_id = x.id
                                 WHERE x.public_id = ?1)"
             ),
@@ -428,10 +428,10 @@ impl LibraryStore {
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT p.public_id FROM track_appearance ta
+                    "SELECT p.public_id FROM track ta
                      JOIN release r ON r.id = ta.release_id
-                     JOIN picture p ON p.id = r.display_picture_id
-                     WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track_appearance x
+                     JOIN image p ON p.id = r.display_image_id
+                     WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
                                     LEFT JOIN entity_successor s ON s.entity_id = x.id
                                     WHERE x.public_id = ?1)",
                     [appearance.as_bytes()],
@@ -448,7 +448,7 @@ impl LibraryStore {
         self.read(|connection| {
             let mut statement = connection.prepare_cached(&format!(
                 "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track_appearance x
+                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
                                 LEFT JOIN entity_successor s ON s.entity_id = x.id
                                 WHERE x.public_id = ?1)"
             ))?;
@@ -470,9 +470,9 @@ impl LibraryStore {
     pub(crate) fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare_cached(&format!(
-                "SELECT 1 FROM track_appearance x
+                "SELECT 1 FROM track x
                  LEFT JOIN entity_successor sx ON sx.entity_id = x.id
-                 JOIN track_appearance ta ON ta.id = coalesce(sx.successor_id, x.id)
+                 JOIN track ta ON ta.id = coalesce(sx.successor_id, x.id)
                  WHERE x.public_id = ?1 AND {}",
                 ritornel_store::REACHED_TA
             ))?;
@@ -524,7 +524,7 @@ impl LibraryStore {
                    AND s.public_id = ?2
                    AND a.track_id IS NOT NULL
                    AND coalesce(sta.successor_id, a.track_id) = (
-                     SELECT coalesce(sx.successor_id, x.id) FROM track_appearance x
+                     SELECT coalesce(sx.successor_id, x.id) FROM track x
                      LEFT JOIN entity_successor sx ON sx.entity_id = x.id
                      WHERE x.public_id = ?1)",
             )?;
@@ -658,11 +658,11 @@ impl LibraryStore {
                                     AND si.retired_at_ms IS NULL
                  JOIN placement a ON a.source_item_id = si.id
                  LEFT JOIN entity_successor sq ON sq.entity_id = a.track_id
-                 JOIN track_appearance ta ON ta.id = coalesce(sq.successor_id, a.track_id)
+                 JOIN track ta ON ta.id = coalesce(sq.successor_id, a.track_id)
                  LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                  JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
                  LEFT JOIN release rel ON rel.id = ta.release_id
-                 LEFT JOIN picture pic ON pic.id = rel.display_picture_id
+                 LEFT JOIN image pic ON pic.id = rel.display_image_id
                  LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
                  WHERE s.public_id = ?2
                    AND (si.provider_key = ?3 OR (si.provider_key >= ?4 AND si.provider_key < ?5))",

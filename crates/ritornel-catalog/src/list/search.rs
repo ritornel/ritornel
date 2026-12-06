@@ -276,14 +276,14 @@ fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranke
     for_each_in(
         connection,
         // In this order, by `release_display_artist_credit` and
-        // `track_appearance_release`: left to itself SQLite reads every song.
+        // `track_release`: left to itself SQLite reads every song.
         concat!(
             "SELECT coalesce(sa.successor_id, acn.artist_id),
                     coalesce(srec.successor_id, ta.recording_id)
              FROM artist_credit_name acn
              LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
              CROSS JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
-             CROSS JOIN track_appearance ta ON ta.release_id = r.id
+             CROSS JOIN track ta ON ta.release_id = r.id
              LEFT JOIN entity_successor srec ON srec.entity_id = ta.recording_id
              WHERE coalesce(sa.successor_id, acn.artist_id) IN ({})
                AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
@@ -330,7 +330,7 @@ fn albums(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked
         connection,
         concat!(
             "SELECT ta.release_id, coalesce(sr.successor_id, ta.recording_id)
-             FROM track_appearance ta
+             FROM track ta
              LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
              WHERE ta.release_id IN ({})
                AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
@@ -370,8 +370,8 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
     // anywhere in the stored title. Check liveness only for matching tiers.
     let mut titled = Vec::new();
     let mut statement = connection.prepare(
-        "SELECT id, display_title FROM track_appearance
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id)",
+        "SELECT id, display_title FROM track
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = track.id)",
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
@@ -444,7 +444,7 @@ fn live_songs(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, (i64
     };
     let columns = concat!(
         "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id), ta.release_id IS NULL
-         FROM track_appearance ta
+         FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
         reached!("ta")
@@ -520,9 +520,9 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
     let mut covers: HashMap<i64, Id> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT ta.id, p.public_id FROM track_appearance ta
+        "SELECT ta.id, p.public_id FROM track ta
          JOIN release r ON r.id = ta.release_id
-         JOIN picture p ON p.id = r.display_picture_id
+         JOIN image p ON p.id = r.display_image_id
          WHERE ta.id IN ({})",
         &songs.keys,
         |row| {

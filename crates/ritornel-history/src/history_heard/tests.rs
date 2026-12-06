@@ -240,7 +240,7 @@ impl Rig {
                     )?;
                     let appearance = c.last_insert_rowid();
                     c.execute(
-                        "INSERT INTO track_appearance
+                        "INSERT INTO track
                            (id, public_id, recording_id, release_id, display_title,
                             display_artist_credit_id, display_disc_number, display_track_number,
                             display_duration_ms, rev)
@@ -368,10 +368,7 @@ impl Rig {
                      UNION ALL SELECT ?1, 1, ?3, 'Odile Castellan', ?2",
                     (credit, rev, artist),
                 )?;
-                c.execute(
-                    "UPDATE track_appearance SET display_artist_credit_id = ?1",
-                    [credit],
-                )?;
+                c.execute("UPDATE track SET display_artist_credit_id = ?1", [credit])?;
                 crate::history_store::catalog_changed(write, None)?;
                 Ok(String::new())
             })
@@ -895,7 +892,7 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
                 "SELECT count(*) FROM play_event pe JOIN recording r ON r.id = pe.recording_id
                  WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
                    AND r.display_title = 'Low Tide'
-                   AND pe.appearance_id IS NOT NULL",
+                   AND pe.track_id IS NOT NULL",
                 [],
                 |row| row.get(0),
             )?)
@@ -1089,7 +1086,7 @@ mod scoped {
                 .library
                 .read(move |connection| {
                     Ok(connection.query_row(
-                        "SELECT e.public_id, o.source_key,
+                        "SELECT e.public_id, o.external_key,
                                 (SELECT public_id FROM recording WHERE display_title = ?1)
                          FROM history_observation o
                          JOIN history_endpoint e ON e.id = o.endpoint_id
@@ -1291,10 +1288,10 @@ mod scoped {
         let odile =
             "(SELECT display_artist_credit_id FROM release WHERE display_title = 'Harbour')";
         // The appearance's credit, which a play heard from it follows.
-        let appearance = rig.id("SELECT id FROM track_appearance WHERE display_title = 'Low Tide'");
+        let appearance = rig.id("SELECT id FROM track WHERE display_title = 'Low Tide'");
         rig.project(
             &[&format!(
-                "UPDATE track_appearance SET display_artist_credit_id = {odile}
+                "UPDATE track SET display_artist_credit_id = {odile}
                  WHERE display_title = 'Low Tide'"
             )],
             history(entities(vec![appearance])),
@@ -1307,12 +1304,12 @@ mod scoped {
         // The recording's, which a play follows when its appearance credits
         // no one.
         let lanterns = [
-            rig.id("SELECT id FROM track_appearance WHERE display_title = 'Paper Lanterns'"),
+            rig.id("SELECT id FROM track WHERE display_title = 'Paper Lanterns'"),
             rig.id("SELECT id FROM recording WHERE display_title = 'Paper Lanterns'"),
         ];
         rig.project(
             &[
-                "UPDATE track_appearance SET display_artist_credit_id = NULL
+                "UPDATE track SET display_artist_credit_id = NULL
                  WHERE display_title = 'Paper Lanterns'",
                 &format!(
                     "UPDATE recording SET display_artist_credit_id = {odile}
@@ -1382,12 +1379,12 @@ mod scoped {
                     (write.new_id()?.as_bytes().to_vec(), rev),
                 )?;
                 c.execute(
-                    "INSERT INTO track_appearance
+                    "INSERT INTO track
                        (id, public_id, recording_id, release_id, display_title,
                         display_artist_credit_id, rev)
                      SELECT ?1, (SELECT public_uuid FROM entity WHERE id = ?1), ta.recording_id,
                             r.id, ta.display_title, ta.display_artist_credit_id, ?2
-                     FROM track_appearance ta, release r
+                     FROM track ta, release r
                      WHERE ta.display_title = 'Low Tide' AND r.display_title = 'Harbour'",
                     (c.last_insert_rowid(), rev),
                 )?;
@@ -1403,7 +1400,7 @@ mod scoped {
                 "SELECT id FROM recording WHERE display_title = '{recording}'"
             )),
             appearance_id: Some(rig.id(&format!(
-                "SELECT max(ta.id) FROM track_appearance ta JOIN release r ON r.id = ta.release_id
+                "SELECT max(ta.id) FROM track ta JOIN release r ON r.id = ta.release_id
                  WHERE ta.display_title = '{recording}' AND r.display_title = '{appearance}'"
             ))),
             method: "new",
@@ -1571,7 +1568,7 @@ mod scoped {
             ),
             rig.credit("Wren Hollow"),
         );
-        let low_tide = rig.id("SELECT id FROM track_appearance WHERE display_title = 'Low Tide'");
+        let low_tide = rig.id("SELECT id FROM track WHERE display_title = 'Low Tide'");
         // A name the change does not reach, found wrong on purpose, is left.
         let astray = "UPDATE heard_artist SET library_artist_id = NULL
                       WHERE name_key = 'moss arcade'";
@@ -1582,7 +1579,7 @@ mod scoped {
             rig.sql(astray);
             rig.project(
                 &[&format!(
-                    "UPDATE track_appearance SET display_artist_credit_id = {credit}
+                    "UPDATE track SET display_artist_credit_id = {credit}
                      WHERE id = {low_tide}"
                 )],
                 history(entities(vec![low_tide])),

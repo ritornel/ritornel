@@ -452,7 +452,7 @@ WITH credits AS MATERIALIZED (
 SELECT pe.event_at_utc_ms, pe.local_date, rel.release_group_id
 FROM play_event pe
 JOIN recording song ON song.id = pe.recording_id
-LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+LEFT JOIN track ta ON ta.id = pe.track_id
 LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
 LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, ta.release_id)
 WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
@@ -461,7 +461,7 @@ WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
     WHERE r.display_artist_credit_id IN (SELECT artist_credit_id FROM credits)
       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
     UNION
-    SELECT coalesce(syr.successor_id, y.recording_id) FROM track_appearance y
+    SELECT coalesce(syr.successor_id, y.recording_id) FROM track y
     LEFT JOIN entity_successor syr ON syr.entity_id = y.recording_id
     WHERE y.display_artist_credit_id IN (SELECT artist_credit_id FROM credits))
   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = song.id)
@@ -476,7 +476,7 @@ WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
 pub(crate) const ALBUM_PLAYS: &str = "
 WITH heard AS (
   SELECT ta.id, ta.recording_id FROM release rel
-  JOIN track_appearance ta ON ta.release_id = rel.id
+  JOIN track ta ON ta.release_id = rel.id
   WHERE rel.release_group_id = ?2)
 SELECT pe.event_at_utc_ms, pe.local_date, NULL, pe.recording_id, pe.local_hour,
        pe.utc_offset_minutes
@@ -485,7 +485,7 @@ WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
   AND pe.recording_id IN (
     SELECT coalesce(sr.successor_id, heard.recording_id) FROM heard
     LEFT JOIN entity_successor sr ON sr.entity_id = heard.recording_id)
-  AND pe.appearance_id IN (SELECT id FROM heard)";
+  AND pe.track_id IN (SELECT id FROM heard)";
 
 /// The plays of an artist heard by name: those linked to their row. `?2`
 /// is the row.

@@ -385,7 +385,7 @@ fn scan_with(
         let step = core.with_library(|server, library| {
             let finished = scan.commit(library)?;
             server.add_job_items(row, scan.take_items())?;
-            Ok::<_, ritornel_engine::Error>((finished, server.save_progress(row, scan.progress())?))
+            Ok::<_, ritornel_engine::Error>((finished, scan.save_progress(server, library)?))
         });
         let (finished, job) = match step {
             Some(Ok(step)) => step,

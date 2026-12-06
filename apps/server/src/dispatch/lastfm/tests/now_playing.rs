@@ -334,7 +334,7 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
     db.execute(
         "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
          SELECT b.id, 'track', a.id, 1
-         FROM track_appearance a, track_appearance b
+         FROM track a, track b
          WHERE a.public_id = ?1 AND b.public_id = ?2",
         (
             id(0, "appearanceId").as_bytes(),
@@ -354,7 +354,7 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
     )
     .unwrap();
     db.execute(
-        "UPDATE track_appearance SET display_title=NULL, display_artist_credit_id=NULL
+        "UPDATE track SET display_title=NULL, display_artist_credit_id=NULL
         WHERE public_id=?1",
         [id(0, "appearanceId").as_bytes()],
     )

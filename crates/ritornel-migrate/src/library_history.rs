@@ -46,8 +46,8 @@ pub(crate) fn take(transaction: &Transaction<'_>) -> Result<(), Error> {
     transaction.execute_batch(
         "INSERT INTO main.history_adjustment
            (observation_id, verb, set_listener_id, target_endpoint_id, target_from_utc_ms,
-            target_to_utc_ms, clock_offset_ms, recording_id, appearance_id, source_item_id,
-            note, actor_session_pid, rev)
+            target_to_utc_ms, clock_offset_ms, recording_id, track_id, source_item_id,
+            note, actor_session_uuid, rev)
          SELECT c.observation_id, c.verb, c.set_listener_id, c.target_endpoint_id,
                 c.target_from_utc_ms, c.target_to_utc_ms, c.clock_offset_ms, r.recording_id,
                 r.appearance_id, r.source_item_id, c.note, c.actor_session_pid, c.rev
@@ -106,9 +106,10 @@ fn observations(transaction: &Transaction<'_>) -> Result<(), Error> {
          LEFT JOIN v01.observation_device_counter c ON c.observation_id = o.id
          ORDER BY o.id"
     ))?;
+    let into = KEPT.replace("source_key", "external_key");
     let mut write = transaction.prepare(&format!(
         "INSERT INTO main.history_observation
-           ({KEPT}, kind, played_at_ms, continues_source_key, device_read_id, sync_object_id,
+           ({into}, kind, played_at_ms, continues_external_key, device_read_id, device_object_id,
             host_zone, record_version, record)
          VALUES ({})",
         (1..=KEPT_COUNT + 8)

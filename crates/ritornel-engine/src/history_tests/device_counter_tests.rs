@@ -115,7 +115,7 @@ fn rig() -> Rig {
                     "SELECT a.track_id, ta.public_id,
                             coalesce(sr.successor_id, a.recording_id), si.current_revision_id
                      FROM placement a
-                     JOIN track_appearance ta ON ta.id = a.track_id
+                     JOIN track ta ON ta.id = a.track_id
                      LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
                      JOIN source_item si ON si.id = a.source_item_id
                      WHERE a.source_item_id = ?1",
@@ -254,7 +254,7 @@ impl Rig {
                             rule: None,
                             appearance: Some(track.appearance_pid),
                             album: Some(Id::from_bytes([0x04; 16])),
-                            path: Some(format!("pending:{action_id}")),
+                            path: None,
                             bytes: expected(run_n).signature.bytes,
                             exact: true,
                             state: None,
@@ -469,7 +469,7 @@ impl Rig {
                             rule: None,
                             appearance: Some(self.appearance_pid),
                             album: Some(Id::from_bytes([0x04; 16])),
-                            path: Some(format!("pending:{action_id}")),
+                            path: None,
                             bytes: expected(run_n).signature.bytes,
                             exact: true,
                             state: None,
@@ -902,6 +902,13 @@ fn retag_and_replace_behave_consistently_when_read_plays_starts_off() {
         [0xad; 32],
         Some((3, TEST_HEART_RATING)),
     );
+    assert_eq!(
+        at.count(
+            "SELECT count(*) FROM device_object new JOIN device_object old
+         ON old.id = new.replaces_object_id WHERE old.ended_at_ms = new.written_at_ms"
+        ),
+        2
+    );
     assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 0);
 
     // Enable read_plays at T0 + 2h and read both tracks:
@@ -986,7 +993,7 @@ fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add()
                         rule: None,
                         appearance: Some(at.appearance_pid),
                         album: Some(Id::from_bytes([0x04; 16])),
-                        path: Some(format!("pending:{action_id}")),
+                        path: None,
                         bytes: expected(2).signature.bytes,
                         exact: true,
                         state: None,
@@ -1091,7 +1098,7 @@ fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add()
                         rule: None,
                         appearance: Some(at.appearance_pid),
                         album: Some(Id::from_bytes([0x04; 16])),
-                        path: Some(format!("pending:{action_fail_id}")),
+                        path: None,
                         bytes: expected(2).signature.bytes,
                         exact: true,
                         state: None,
@@ -1196,7 +1203,7 @@ fn counter_export_v5_rebuild_corrections_and_out_of_band_album_key() {
         .read(|db| {
             let bytes: [u8; 16] = db.query_row(
                 "SELECT e.public_id FROM history_endpoint e
-                 JOIN sync_target t ON t.endpoint_id = e.id
+                 JOIN device t ON t.endpoint_id = e.id
                  WHERE t.public_id = ?1",
                 [at.target.as_bytes()],
                 |r| r.get(0),
@@ -1441,7 +1448,7 @@ fn unhearting_one_appearance_does_not_clear_love_on_separate_removed_appearance_
     at.library
         .write(request(), move |write| {
             write.connection().execute(
-                "UPDATE sync_object SET ended_at_ms = ?2, end_reason = 'removed', rev = ?3
+                "UPDATE device_object SET ended_at_ms = ?2, end_reason = 'removed', rev = ?3
                  WHERE id = ?1",
                 params![obj2, T0 + 2 * HOUR, write.rev()],
             )?;
@@ -1516,11 +1523,11 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
         })
         .unwrap();
 
-    // 1. Snapshot naming a wrong object_key for sync_object_id is rejected.
+    // 1. Snapshot naming a wrong object_key for device_object_id is rejected.
     let bad_key = at.library.write(request(), move |write| {
         write.connection().execute(
             "INSERT INTO device_counter_snapshot
-               (endpoint_id, read_id, sync_object_id, object_key, kind, at_ms,
+               (endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
                 play_count, rating, rev)
              VALUES (?1, NULL, ?2, 'wrong-key', 'written', ?3, 0, 0, ?4)",
             params![endpoint_id, obj1, T0 + 2 * HOUR, write.rev()],
@@ -1529,14 +1536,14 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
     });
     assert!(bad_key.is_err());
 
-    // 2. Observation naming a different source_item_id than sync_object.source_item_id is rejected.
+    // 2. The observation and its device object must name the same source item.
     let wrong_source_item = at.second_item;
     let bad_source = at.library.write(request(), move |write| {
         let connection = write.connection();
         connection.execute(
             "INSERT INTO history_observation
-               (endpoint_id, source_key, kind, source_item_id, listener_id,
-                captured_at_utc_ms, received_at_utc_ms, zone_basis, sync_object_id,
+               (endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_object_id,
                 record_version, record, rev)
              VALUES (?1, ?2, 'device_counter', ?3, ?4, ?5, ?5, 'none', ?6, 1, ?7, ?8)",
             params![
@@ -1559,7 +1566,7 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
     });
     assert!(
         bad_source.is_err(),
-        "a counter play must be of its sync_object's source item"
+        "a counter play must be of its device object's source item"
     );
 }
 

@@ -366,7 +366,7 @@ impl Catalog {
         self.read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT f.name, s.public_id,
-                        (SELECT count(*) FROM artist_picture p WHERE p.folder_id = f.id)
+                        (SELECT count(*) FROM artist_image p WHERE p.folder_id = f.id)
                  FROM source f JOIN server s ON s.id = f.server_id
                  WHERE f.role = 'pictures' ORDER BY f.id",
             )?;
@@ -381,8 +381,7 @@ impl Catalog {
                 .collect::<Result<_, _>>()?;
             let last = connection
                 .query_row(
-                    "SELECT r.committed_at_ms, c.result_json FROM library_revision r
-                     LEFT JOIN library_command c ON c.command_id = r.command_id
+                    "SELECT r.committed_at_ms, r.result_json FROM library_revision r
                      WHERE r.method IN ('artists.importPictures', 'artists.refreshPictures')
                      ORDER BY r.rev DESC LIMIT 1",
                     [],
@@ -581,7 +580,13 @@ impl Catalog {
                            (role, public_id, server_id, name, kind, created_at_ms, rev)
                          VALUES ('pictures', ?1, (SELECT id FROM server WHERE public_id = ?2),
                                  ?3, 'pictures', ?4, ?5) RETURNING id",
-                        (write.new_id()?.as_bytes(), hub.as_bytes(), &name, write.now_ms(), rev),
+                        (
+                            write.new_id()?.as_bytes(),
+                            hub.as_bytes(),
+                            &name,
+                            write.now_ms(),
+                            rev,
+                        ),
                         |row| row.get(0),
                     )?
                 }
@@ -605,15 +610,16 @@ impl Catalog {
                 let matched_by = if portrait.by_mbid { "mbid" } else { "name" };
                 // Only a portrait that changed takes this revision.
                 changed |= 0 < connection.execute(
-                    "INSERT INTO artist_picture
-                       (artist_id, kind, picture_id, folder_id, path, matched_by, source, chosen_by, rev)
+                    "INSERT INTO artist_image
+                       (artist_id, kind, image_id, folder_id, path, matched_by, source,
+                         chosen_by, rev)
                      VALUES (?1, 'portrait', ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT (artist_id, kind) DO UPDATE SET
-                       picture_id = excluded.picture_id, folder_id = excluded.folder_id,
+                       image_id = excluded.image_id, folder_id = excluded.folder_id,
                        path = excluded.path, matched_by = excluded.matched_by,
                        source = excluded.source, chosen_by = excluded.chosen_by, rev = excluded.rev
-                     WHERE (picture_id, folder_id, path, matched_by, source, chosen_by)
-                       IS NOT (excluded.picture_id, excluded.folder_id, excluded.path,
+                     WHERE (image_id, folder_id, path, matched_by, source, chosen_by)
+                       IS NOT (excluded.image_id, excluded.folder_id, excluded.path,
                                excluded.matched_by, excluded.source, excluded.chosen_by)",
                     (
                         portrait.artist,
@@ -628,13 +634,13 @@ impl Catalog {
                 )?;
             }
             let held: Vec<i64> = connection
-                .prepare("SELECT artist_id FROM artist_picture WHERE folder_id = ?1")?
+                .prepare("SELECT artist_id FROM artist_image WHERE folder_id = ?1")?
                 .query_map([folder_id], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
             let mut dropped = 0;
             for artist in held.into_iter().filter(|artist| !kept.contains(artist)) {
                 dropped += connection.execute(
-                    "DELETE FROM artist_picture WHERE folder_id = ?1 AND artist_id = ?2",
+                    "DELETE FROM artist_image WHERE folder_id = ?1 AND artist_id = ?2",
                     (folder_id, artist),
                 )?;
             }
@@ -654,8 +660,8 @@ impl Catalog {
             let mut statement = connection.prepare_cached(
                 "SELECT a.display_name, p.public_id
                  FROM artist a
-                 LEFT JOIN artist_picture ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
-                 LEFT JOIN picture p ON p.id = ap.picture_id
+                 LEFT JOIN artist_image ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
+                 LEFT JOIN image p ON p.id = ap.image_id
                  WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
                    AND a.display_name IS NOT NULL",
             )?;
@@ -681,7 +687,7 @@ fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Res
     let connection = write.connection();
     if let Some(row) = connection
         .query_row(
-            "SELECT id FROM picture WHERE content_hash = ?1",
+            "SELECT id FROM image WHERE content_hash = ?1",
             [&portrait.hash],
             |row| row.get(0),
         )
@@ -690,7 +696,7 @@ fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Res
         return Ok(row);
     }
     connection.execute(
-        "INSERT INTO picture (public_id, content_hash, mime_type, width, height, size_bytes, rev)
+        "INSERT INTO image (public_id, content_hash, mime_type, width, height, size_bytes, rev)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         (
             write.new_id()?.as_bytes(),

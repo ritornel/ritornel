@@ -402,7 +402,7 @@ fn releases_by(connection: &Connection, artist: i64) -> Result<Vec<i64>, Error> 
 /// song: measured at 100,000 records in the report of the pages' work.
 fn releases_crediting(connection: &Connection, artist: i64) -> Result<HashSet<i64>, Error> {
     let mut statement = connection.prepare(concat!(
-        "SELECT DISTINCT ta.release_id FROM track_appearance ta
+        "SELECT DISTINCT ta.release_id FROM track ta
          WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
            AND ta.release_id IS NOT NULL
            AND ta.display_artist_credit_id IN (
@@ -505,11 +505,11 @@ fn shown_of(releases: &[Release], members: &[usize], display: Option<i64>) -> us
 /// When each release came into the library: the oldest of its tracks.
 fn added(connection: &Connection) -> Result<HashMap<i64, i64>, Error> {
     let mut statement = connection.prepare(concat!(
-        "SELECT release_id, min(display_added_at_ms) FROM track_appearance
+        "SELECT release_id, min(display_added_at_ms) FROM track
          WHERE NOT EXISTS (
-           SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+           SELECT 1 FROM entity_successor WHERE entity_id = track.id
          ) AND release_id IS NOT NULL AND ",
-        reached!("track_appearance"),
+        reached!("track"),
         " GROUP BY release_id"
     ))?;
     let mut added = HashMap::new();
@@ -873,12 +873,12 @@ fn songs(
                         LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
                          WHERE acn.artist_credit_id = ta.display_artist_credit_id
                            AND coalesce(sa.successor_id, acn.artist_id) = ?1)
-               FROM track_appearance ta
+               FROM track ta
                LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
         reached!("ta")
     );
-    // Songs on no record are found by `track_appearance_release`.
+    // Songs on no record are found by `track_release`.
     let loose = format!("{all} AND ta.release_id IS NULL");
     let columns = if plan.no_record { loose.as_str() } else { all };
     let read = |row: &rusqlite::Row<'_>| -> Result<Song, rusqlite::Error> {
@@ -1040,7 +1040,7 @@ pub(super) fn key_of(
             Some(group) => Ok(Some(group)),
             None => Ok(super::canonical_id(connection, "release", id)?.map(|r| -r)),
         },
-        ListKind::Songs => super::canonical_id(connection, "track_appearance", id),
+        ListKind::Songs => super::canonical_id(connection, "track", id),
     }
 }
 
@@ -1075,7 +1075,7 @@ fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Fil
         (ListKind::Songs, SortKey::Title) => {
             return Ok(connection
                 .query_row(
-                    "SELECT display_title FROM track_appearance WHERE id = ?1",
+                    "SELECT display_title FROM track WHERE id = ?1",
                     [key],
                     |row| {
                         let title: Option<String> = row.get(0)?;
@@ -1085,7 +1085,7 @@ fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Fil
                 .optional()?
                 .map_or(Filed::Gone, Filed::Name));
         }
-        (ListKind::Songs, _) => "SELECT release_id FROM track_appearance WHERE id = ?1",
+        (ListKind::Songs, _) => "SELECT release_id FROM track WHERE id = ?1",
         (ListKind::Albums, _) if key < 0 => "SELECT ?1 * -1",
         // The release the tile shows, as `tiles` chooses it.
         (ListKind::Albums, _) => concat!(

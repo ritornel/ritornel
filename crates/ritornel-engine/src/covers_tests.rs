@@ -182,7 +182,7 @@ fn rendered(
     let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
     std::fs::write(root.join("Other").join(name), image).unwrap();
     rig.scan();
-    let rows = rig.rows("SELECT public_id, content_hash FROM picture");
+    let rows = rig.rows("SELECT public_id, content_hash FROM image");
     let [row] = &rows[..] else {
         panic!("{name}: {rows:?}");
     };
@@ -206,7 +206,7 @@ fn a_picture_of_any_format_read_is_served_as_a_jpeg() {
                 image::load_from_memory_with_format(&rendered.bytes, ImageFormat::Jpeg).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (64, 32), "{name}");
             assert_eq!(
-                rig.rows("SELECT mime_type, width, height FROM picture"),
+                rig.rows("SELECT mime_type, width, height FROM image"),
                 [format!("{}|80|40", format.to_mime_type())],
                 "{name}"
             );
@@ -339,8 +339,8 @@ fn a_scanned_picture_is_read_from_its_file_while_it_is_the_same_picture() {
     std::fs::write(root.join("Other/cover.jpg"), folder_image(40, 30)).unwrap();
     rig.scan();
     let pictures = rig.rows(
-        "SELECT p.public_id, rp.source_kind FROM picture p
-         JOIN revision_picture rp ON rp.picture_id = p.id ORDER BY rp.source_kind",
+        "SELECT p.public_id, rp.source_kind FROM image p
+         JOIN revision_image rp ON rp.image_id = p.id ORDER BY rp.source_kind",
     );
     let [embedded, folder] = &pictures[..] else {
         panic!("{pictures:?}");
@@ -376,7 +376,7 @@ fn a_picture_whose_folder_became_a_link_out_of_its_root_is_not_read() {
     let arts: Vec<Id> = rig
         .library
         .read(|db| {
-            let mut statement = db.prepare("SELECT public_id FROM picture ORDER BY id")?;
+            let mut statement = db.prepare("SELECT public_id FROM image ORDER BY id")?;
             let rows = statement.query_map([], |row| Ok(Id::from_bytes(row.get(0)?)))?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
@@ -420,7 +420,7 @@ fn repeated_folder_art_leaves_room_for_a_readable_copy() {
     let art = rig
         .library
         .read(|db| {
-            let id = db.query_row("SELECT public_id FROM picture", [], |row| row.get(0))?;
+            let id = db.query_row("SELECT public_id FROM image", [], |row| row.get(0))?;
             Ok(Id::from_bytes(id))
         })
         .unwrap();
@@ -445,6 +445,7 @@ fn a_colour_is_kept_with_the_covers_whether_a_cover_was_made_first_or_not() {
         .unwrap();
     assert!(color.is_some(), "a painted cover has a colour");
     assert_eq!(covers.cached_color(first), Some(color));
+    assert_eq!(library.store.image_color(first).unwrap(), color);
     // Made with a cover, from the picture decoded for it.
     let second = arts[1];
     covers
@@ -464,6 +465,17 @@ fn a_colour_is_kept_with_the_covers_whether_a_cover_was_made_first_or_not() {
         covers.color(&library.store, &library.servers, Id::from_bytes([3; 16])),
         Err(CoverError::NotFound)
     ));
+}
+
+#[test]
+fn released_library_still_serves_cover_colour() {
+    let library = library(5);
+    let covers = covers(&library);
+    let art = arts(&library)[0];
+    write(&library, "UPDATE library_meta SET hub_server_id = NULL");
+    let color = covers.color(&library.store, &library.servers, art).unwrap();
+    assert!(color.is_some());
+    assert_eq!(library.store.image_color(art).unwrap(), None);
 }
 
 #[test]

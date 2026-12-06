@@ -21,3 +21,10 @@ VALUES (611,2,x'1122','correction',1,10,10,'none','{"reason":"new match"}',7);
 INSERT INTO observation_correction(observation_id,verb,target_endpoint_id,note,rev)
 VALUES (611,'set_recording',1,'new match',7);
 INSERT INTO correction_recording VALUES (611,1,1,1,7);
+
+INSERT INTO revision_picture VALUES (72,1,19,4,'folder_image','cover.png',NULL,2);
+
+-- Some revisions have only the permanent identity, and some get it from the receipt.
+INSERT INTO library_command(command_id,request_fingerprint,method,result_json,rev,created_at_ms)
+SELECT coalesce(command_id,zeroblob(16)),zeroblob(32),method,'{"ok":true}',rev,committed_at_ms
+FROM library_revision WHERE rev IN (1,4);
