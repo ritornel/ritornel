@@ -1658,10 +1658,10 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                 ] {
                     let sqls = ritornel_catalog::list::song_search_sql_for(q);
                     if q == "another" {
-                        assert_eq!(sqls.len(), 2, "unexpected prefix probes for {q}: {sqls:?}");
+                        assert_eq!(sqls.len(), 4, "unexpected prefix probes for {q}: {sqls:?}");
                     }
                     if q == "AC/DC" {
-                        assert_eq!(sqls.len(), 1, "unexpected queries for {q}: {sqls:?}");
+                        assert_eq!(sqls.len(), 2, "unexpected queries for {q}: {sqls:?}");
                     }
                     for sql in sqls {
                         if matches!(
@@ -1674,7 +1674,6 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                                 | "the a.b.c."
                                 | "thewall"
                                 | "another"
-                                | "AC/DC"
                         ) {
                             assert!(
                                 !sql.ends_with("FROM search_text"),
@@ -1704,6 +1703,7 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
     let replica_path = library.scratch.path().join("budget-catalog.db");
     library.store.export_catalog_replica(&replica_path).unwrap();
     let mut conn = rusqlite::Connection::open(&replica_path).unwrap();
+    conn.execute_batch("ANALYZE;").unwrap();
     conn.set_prepared_statement_cache_capacity(0);
     let stmts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&stmts);
@@ -1723,33 +1723,29 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
     let _ = ritornel_catalog::Catalog::search_connection(&conn, "AC/DC", 10).unwrap();
     let acdc_stmts = stmts.load(Ordering::Relaxed) - before_acdc;
     assert!(
-        short_stmts <= 45 && long_stmts <= 30 && acdc_stmts <= 30,
+        short_stmts <= 55 && long_stmts <= 35 && acdc_stmts <= 25,
         "too many SELECTs: short={short_stmts}, long={long_stmts}, acdc={acdc_stmts}"
     );
-    let acdc_sqls = ritornel_catalog::list::song_search_sql_for("AC/DC");
-    assert_eq!(acdc_sqls.len(), 1);
-    let acdc_plan = explain(&conn, acdc_sqls[0], true);
+    let pine_prefix = ritornel_catalog::list::song_search_sql_for("pine")[1];
+    let pine_plan = explain(&conn, pine_prefix, true);
     assert!(
-        acdc_plan.iter().any(|s| s.contains("track_title")),
-        "AC/DC missed track_title index: {acdc_plan:?}"
+        pine_plan.iter().any(|s| s.contains("track_title")),
+        "prefix missed track_title index: {pine_plan:?}"
     );
     assert!(
-        acdc_plan.iter().all(|s| !s.starts_with("SCAN ")),
-        "AC/DC scanned table: {acdc_plan:?}"
+        pine_plan.iter().all(|s| !s.starts_with("SCAN ")),
+        "prefix scanned table: {pine_plan:?}"
     );
-    let mut acdc_stmt = conn.prepare(acdc_sqls[0]).unwrap();
-    let mut acdc_rows = acdc_stmt.query(("ac", "ad")).unwrap();
-    while acdc_rows.next().unwrap().is_some() {}
-    drop(acdc_rows);
-    let vm_steps = acdc_stmt.get_status(rusqlite::StatementStatus::VmStep);
+    let mut prefix_stmt = conn.prepare(pine_prefix).unwrap();
+    let mut prefix_rows = prefix_stmt.query(("p", "q")).unwrap();
+    while prefix_rows.next().unwrap().is_some() {}
+    drop(prefix_rows);
+    let vm_steps = prefix_stmt.get_status(rusqlite::StatementStatus::VmStep);
     assert_eq!(
-        acdc_stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+        prefix_stmt.get_status(rusqlite::StatementStatus::FullscanStep),
         0
     );
-    assert!(
-        vm_steps < 500,
-        "AC/DC prefix scan VM steps too high: {vm_steps}"
-    );
+    assert!(vm_steps < 500, "prefix scan VM steps too high: {vm_steps}");
 }
 
 #[test]
@@ -1800,6 +1796,13 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     ("Haze", "Spark", "U2"),
                     ("Bono Co", "Mini", "U.2"),
                     ("Bolt", "Voltage", "AC/DC"),
+                    ("Volt", "Arena", "Live at AC/DC"),
+                    ("Spark", "Homage", "Tribute To AC/DC"),
+                    ("Current", "Dots", "A.C.D.C."),
+                    ("Field", "Pasture", "An Ox"),
+                    ("Cave", "Sound", "An Echo"),
+                    ("Sun", "Morning", "A Day"),
+                    ("Book", "Chapter", "A Story"),
                     ("Vex", "Static", "!!! Hello"),
                 ]) {
                     let (aid, apid) = alloc("artist")?;
@@ -1994,6 +1997,10 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         "thewall",
         "another",
         "AC/DC",
+        "an ox",
+        "anecho",
+        "aday",
+        "astory",
         "zqx",
     ] {
         let mut hub = library.store.search(query_text, 10).unwrap();
@@ -2061,7 +2068,25 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     has_song("thewall", "The Wall");
     has_song("the a.b.c.", "The A.B.C.");
     has_song("AC/DC", "AC/DC");
+    has_song("AC/DC", "A.C.D.C.");
+    has_song("AC/DC", "Live at AC/DC");
+    has_song("AC/DC", "Tribute To AC/DC");
+    has_song("an ox", "An Ox");
+    has_song("anecho", "An Echo");
+    has_song("aday", "A Day");
+    has_song("astory", "A Story");
     has_song("another", "Another Way");
+    let query_only = rusqlite::Connection::open(&replica_path).unwrap();
+    query_only.execute_batch("PRAGMA query_only = ON;").unwrap();
+    assert!(
+        rusqlite::Transaction::new_unchecked(
+            &query_only,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .is_err()
+    );
+    let qo_res = ritornel_catalog::Catalog::search_connection(&query_only, "AC/DC", 10).unwrap();
+    assert!(!qo_res.songs.is_empty());
     has_song("!!!", "!!! Hello");
     let abcd = ritornel_catalog::Catalog::search_connection(&replica, "abcd", 10).unwrap();
     assert_eq!(abcd.artists[0].name.as_deref(), Some("AB/CD"));

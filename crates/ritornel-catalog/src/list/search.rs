@@ -374,27 +374,28 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
         .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
         .collect();
     let mut out = Vec::new();
-    if typed.spaced.chars().count() < 3 {
-        let (lo, hi) = prefix_range_for(&typed.squashed);
-        out.push(SongCandidateQuery::Prefix(lo, hi));
-        out.push(SongCandidateQuery::ShortFts);
-    } else if fts_terms.is_empty() {
-        // Multi-word queries whose words are all < 3 chars (e.g. "AC/DC" ->
-        // "ac dc", "A/B" -> "a b") cannot use trigram FTS, so probe the
-        // `track_title` prefix index instead of scanning `search_text`.
+    if typed.spaced.chars().count() < 3 || fts_terms.is_empty() {
         let mut prefixes = Vec::new();
-        if let Some(&first) = words.first() {
+        if typed.spaced.chars().count() >= 3
+            && let Some(&first) = words.first()
+        {
             if first.chars().count() >= 2 {
                 prefixes.push(first.to_owned());
             } else {
                 prefixes.push(format!("{first} "));
                 prefixes.push(typed.squashed.clone());
             }
+        } else {
+            prefixes.push(typed.squashed.clone());
         }
         for p in prefixes {
             let (lo, hi) = prefix_range_for(&p);
             out.push(SongCandidateQuery::Prefix(lo, hi));
         }
+        // Multi-word all-short queries like "AC/DC" ("ac dc") and "An Ox"
+        // cannot use trigram FTS, so include `ShortFts` alongside prefix
+        // probes for word-tier and punctuation-split matches.
+        out.push(SongCandidateQuery::ShortFts);
     } else {
         out.push(SongCandidateQuery::Fts(fts_terms.join(" OR ")));
         // Squashed titles like "A.B.C.", "Don't Stop", or "The Wall" (filed
@@ -413,14 +414,17 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
                 leads.push(ch);
             }
         }
-        if words.len() == 1
-            && let Some(ch) = typed
-                .spaced
-                .strip_prefix("the")
-                .and_then(|s| s.chars().next())
-            && !leads.contains(&ch)
-        {
-            leads.push(ch);
+        if words.len() == 1 {
+            for prefix in ["the", "an", "a"] {
+                if let Some(ch) = typed
+                    .spaced
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.chars().next())
+                    && !leads.contains(&ch)
+                {
+                    leads.push(ch);
+                }
+            }
         }
         for ch in leads {
             let (lo, hi) = prefix_range_for(&ch.to_string());
@@ -580,7 +584,10 @@ impl Catalog {
     ) -> Result<SearchResults, Error> {
         let typed = Typed::of(text);
         if connection.is_autocommit() {
-            let tx = connection.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(
+                connection,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
             return search(&tx, &typed, limit);
         }
         search(connection, &typed, limit)

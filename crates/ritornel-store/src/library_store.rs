@@ -210,9 +210,8 @@ pub struct Committed {
 pub type CommitHook = Arc<dyn Fn(Committed) + Send + Sync>;
 
 /// Runs inside the write transaction whenever a write marks history inputs as
-/// changed via [`Write::advance_history_input_revision`], right after
-/// `library_meta.history_input_revision` advances: with what a catalog
-/// projection changed, or `None` when anything may have.
+/// changed, right after `library_meta.history_input_revision` advances: with
+/// what a catalog projection changed, or `None` when anything may have.
 pub type HistoryInputHook =
     Arc<dyn Fn(&Write<'_>, Option<&HistoryInputs>) -> Result<(), Error> + Send + Sync>;
 
@@ -512,16 +511,6 @@ impl Write<'_> {
     /// `library_meta.catalog_revision` to `rev`.
     pub fn advance_catalog_revision(&self) {
         self.catalog_changed.set(true);
-    }
-
-    /// Marks that this write changed catalog or identity inputs to history
-    /// derivation (bindings, display projection, or entity successors):
-    /// advances `library_meta.history_input_revision` to `rev` and invokes
-    /// the store's [`HistoryInputHook`] inside the same transaction.
-    /// Ratings, history corrections, and listener time zones still update
-    /// derived history directly until the batched history projector lands.
-    pub fn advance_history_input_revision(&self) {
-        self.history_input_changed.set(true);
     }
 
     /// The stored result of `command` if it was carried out before, read
@@ -2983,7 +2972,7 @@ mod tests {
             // A rehearsed write rolls back and does not advance persisted `history_input_revision`.
             let rehearsed = store
                 .rehearse(|write| {
-                    write.advance_history_input_revision();
+                    write.history_input_changed.set(true);
                     Ok(write.rev())
                 })
                 .unwrap();
@@ -2996,7 +2985,7 @@ mod tests {
             let changed = store
                 .write(request("test.catalog", None), |write| {
                     write.touch(InvalidationSet::METADATA);
-                    write.advance_history_input_revision();
+                    write.history_input_changed.set(true);
                     set("catalog")(write)
                 })
                 .unwrap();
@@ -3011,7 +3000,7 @@ mod tests {
             // If the hook fails, the whole write rolls back cleanly.
             store.on_history_input_change(Arc::new(|_, _| Err(Error::Invalid("hook failed"))));
             let failed = store.write(request("test.fail", None), |write| {
-                write.advance_history_input_revision();
+                write.history_input_changed.set(true);
                 set("rolled_back")(write)
             });
             assert!(matches!(failed, Err(Error::Invalid("hook failed"))));
