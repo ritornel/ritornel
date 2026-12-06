@@ -449,11 +449,11 @@ impl Arriving {
             .sum()
     }
 
-    /// Whether a reader waits that what has come does not let go on.
-    pub(crate) fn is_waited_for(&self) -> bool {
+    /// Whether a waiting reader still lacks `bytes` contiguous bytes at its offset.
+    pub(crate) fn waits_for_bytes(&self, bytes: u64) -> bool {
         let state = self.lock();
         state.waiting.values().any(|at| {
-            let wanted = at.saturating_add(self.lead).min(self.len);
+            let wanted = at.saturating_add(bytes).min(self.len);
             state.missing_from(*at) < wanted
         })
     }
@@ -462,6 +462,7 @@ impl Arriving {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::StopOnDrop;
 
     fn arriving(len: u64) -> (Arriving, crate::testing::Scratch) {
         let scratch = crate::testing::Scratch::new();
@@ -555,6 +556,7 @@ mod tests {
         let playing = Wait::default();
         playing.play(Arc::clone(&starving), Arc::clone(&stop));
         std::thread::scope(|scope| {
+            let stop_reader = StopOnDrop(&stop);
             let read = scope.spawn(|| arriving.read_at(&mut [0; 64], 10, &playing));
             while starving.cut_off().is_none() {
                 std::thread::yield_now();
@@ -571,7 +573,7 @@ mod tests {
             while !starving.waits() {
                 std::thread::yield_now();
             }
-            stop.store(true, Ordering::SeqCst);
+            drop(stop_reader);
             assert!(read.join().unwrap().is_err());
         });
     }
@@ -585,7 +587,7 @@ mod tests {
         let wait = Wait::while_wanted(move || asks.is_empty());
         std::thread::scope(|scope| {
             let read = scope.spawn(|| arriving.read_at(&mut [0; 64], 10, &wait));
-            while !arriving.is_waited_for() {
+            while !arriving.waits_for_bytes(1) {
                 std::thread::yield_now();
             }
             arriving.arrived(50..60);
@@ -600,8 +602,9 @@ mod tests {
         arriving.lead = 30;
         let (starving, stop) = (Arc::new(Starving::default()), Arc::default());
         let playing = Wait::default();
-        playing.play(Arc::clone(&starving), stop);
+        playing.play(Arc::clone(&starving), Arc::clone(&stop));
         std::thread::scope(|scope| {
+            let _stop = StopOnDrop(&stop);
             let read = scope.spawn(|| arriving.read_at(&mut [0; 64], 10, &playing));
             while !starving.waits() {
                 std::thread::yield_now();

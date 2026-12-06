@@ -1,8 +1,17 @@
 //! A fixed clock and a predictable source of bytes, for the tests.
 
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 use crate::{Clock, Entropy, Error};
+
+/// Stops a scoped test thread before it is joined, even if the test panics.
+pub(crate) struct StopOnDrop<'a>(pub(crate) &'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 /// A clock that says what it was last told.
 #[derive(Debug)]
