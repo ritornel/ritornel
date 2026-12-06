@@ -715,17 +715,31 @@ fn sync_rule_artist_uuids(json: &str) -> Result<Vec<[u8; 16]>, Error> {
     let mut stack: Vec<&serde_json::Value> =
         root.pointer("/query/filter/where").into_iter().collect();
     while let Some(node) = stack.pop() {
-        if let Some(obj) = node.as_object() {
-            let ids = obj.get("artistId").into_iter().chain(
-                obj.get("artistIds")
-                    .and_then(|a| a.as_array())
-                    .into_iter()
-                    .flatten(),
-            );
-            out.extend(ids.filter_map(|v| v.as_str().and_then(parse_artist_uuid)));
-            if let Some(of) = obj.get("of").and_then(|a| a.as_array()) {
-                stack.extend(of);
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        match obj.get("is").and_then(|v| v.as_str()) {
+            Some("by_artist" | "with_artist") => {
+                out.extend(
+                    obj.get("artistId")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_artist_uuid),
+                );
             }
+            Some("artists") => {
+                if let Some(ids) = obj.get("artistIds").and_then(|v| v.as_array()) {
+                    out.extend(
+                        ids.iter()
+                            .filter_map(|v| v.as_str().and_then(parse_artist_uuid)),
+                    );
+                }
+            }
+            Some("all" | "any" | "not") => {
+                if let Some(of) = obj.get("of").and_then(|v| v.as_array()) {
+                    stack.extend(of);
+                }
+            }
+            _ => {}
         }
     }
     Ok(out)
@@ -776,6 +790,21 @@ pub fn exclude_kept_artists(
     let mut rules = conn.prepare(&format!("SELECT query_json FROM {prefix}sync_rule"))?;
     for rule in rules.query_map([], |r| r.get::<_, String>(0))? {
         for uuid in sync_rule_artist_uuids(&rule?)? {
+            rm_uuid.execute([uuid.as_slice()])?;
+        }
+    }
+    let mut conflicts = conn.prepare(&format!(
+        "SELECT payload_json FROM {prefix}history_ingest_conflict"
+    ))?;
+    for payload in conflicts.query_map([], |r| r.get::<_, String>(0))? {
+        let v: serde_json::Value = serde_json::from_str(&payload?)
+            .map_err(|e| refused(format!("invalid history_ingest_conflict payload: {e}")))?;
+        if v.get("contextKind").and_then(|k| k.as_str()) == Some("artist")
+            && let Some(uuid) = v
+                .get("contextRef")
+                .and_then(|r| r.as_str())
+                .and_then(parse_artist_uuid)
+        {
             rm_uuid.execute([uuid.as_slice()])?;
         }
     }
