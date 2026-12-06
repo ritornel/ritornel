@@ -1518,7 +1518,7 @@ fn searching_by_joined_words_returns_a_merged_recording_once() {
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
           SELECT id, 'recording', (SELECT min(id) FROM recording), 1 FROM recording
           WHERE id <> (SELECT min(id) FROM recording);
-          UPDATE track SET display_title = 'Tin-Field';
+          UPDATE track SET display_title = 'Tin-Field', filed_title = 'tin field';
           UPDATE search_text SET title = 'tin-field';",
                 )?;
                 Ok(String::new())
@@ -1595,83 +1595,19 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let library = played_and_rated();
-    let queries = [
-        (
-            "artist_name",
-            "artist_name",
-            "SELECT a.id, a.display_name, a.display_sort_name, a.filed_name
-             FROM artist a WHERE a.listed = 1 ORDER BY a.filed_name, a.id",
-        ),
-        (
-            "album_artist",
-            "album_artist",
-            "SELECT r.tile_key, r.filed_artist FROM release r
-             WHERE r.listed = 1
-             ORDER BY r.filed_artist, (r.sort_year IS NULL), r.sort_year,
-                      r.plain_title, r.tile_key",
-        ),
-        (
-            "album_title",
-            "album_title",
-            "SELECT r.tile_key, r.filed_title FROM release r
-             WHERE r.listed = 1 ORDER BY r.filed_title, r.filed_artist, r.tile_key",
-        ),
-        (
-            "album_year",
-            "album_year",
-            "SELECT r.tile_key, r.sort_year FROM release r
-             WHERE r.listed = 1
-             ORDER BY (r.sort_year IS NULL), r.sort_year DESC,
-                      r.filed_artist, r.plain_title, r.tile_key",
-        ),
-        (
-            "album_added",
-            "album_added",
-            "SELECT r.tile_key, r.added_at_ms FROM release r
-             WHERE r.listed = 1
-             ORDER BY (r.added_at_ms IS NULL), r.added_at_ms DESC, r.filed_artist,
-                      (r.sort_year IS NULL), r.sort_year, r.plain_title, r.tile_key",
-        ),
-        (
-            "album_plays",
-            "album_plays",
-            "SELECT r.tile_key FROM release r
-             WHERE r.listed = 1
-             ORDER BY r.plays DESC, r.filed_artist, (r.sort_year IS NULL),
-                      r.sort_year, r.plain_title, r.tile_key",
-        ),
-        (
-            "discography",
-            "discography",
-            "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
-             WHERE s.artist_id = ?1
-             ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key",
-        ),
-        (
-            "track_title",
-            "track_title",
-            "SELECT t.id, t.filed_title FROM track t
-             WHERE t.listed = 1 ORDER BY t.filed_title, t.id",
-        ),
-        (
-            "track_album",
-            "track_album",
-            "SELECT t.id, t.filed_album_artist FROM track t
-             WHERE t.listed = 1
-             ORDER BY (t.release_id IS NULL), t.filed_album_artist,
-                      (t.album_year IS NULL), t.album_year, t.album_title, t.release_id,
-                      (t.display_disc_number IS NULL), t.display_disc_number,
-                      (t.display_track_number IS NULL), t.display_track_number,
-                      (CASE WHEN t.release_id IS NULL THEN t.filed_title END), t.id",
-        ),
-        (
-            "track_plays",
-            "track_plays",
-            "SELECT t.id FROM track t
-             WHERE t.listed = 1
-             ORDER BY (t.plays IS NULL), t.plays DESC, t.filed_title, t.id",
-        ),
-    ];
+    let explain = |conn: &rusqlite::Connection, sql: &str, text_params: bool| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let val = if text_params {
+            rusqlite::types::Value::from("pine".to_owned())
+        } else {
+            rusqlite::types::Value::from(1_i64)
+        };
+        let params = vec![val; stmt.parameter_count()];
+        stmt.query_map(rusqlite::params_from_iter(params), |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
     for analyzed in [false, true] {
         if analyzed {
             library
@@ -1692,20 +1628,28 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
         library
             .store
             .read(|conn| {
-                for (name, index, sql) in queries {
-                    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                    let params = vec![rusqlite::types::Value::from(1_i64); stmt.parameter_count()];
-                    let steps: Vec<String> = stmt
-                        .query_map(rusqlite::params_from_iter(params), |row| row.get(3))?
-                        .collect::<Result<_, _>>()?;
+                for (index, sql) in ritornel_catalog::list::HOT_LIST_QUERIES {
+                    let steps = explain(conn, sql, false);
                     for step in &steps {
-                        assert!(!step.contains("TEMP B-TREE"), "{name}: {step}");
-                        assert!(!step.starts_with("SCAN "), "{name}: {step}");
+                        assert!(!step.contains("TEMP B-TREE"), "{index}: {step}");
+                        assert!(!step.starts_with("SCAN "), "{index}: {step}");
                     }
                     assert!(
                         steps.iter().any(|step| step.contains(index)),
-                        "{name} (analyzed={analyzed}) missed {index}: {steps:?}"
+                        "analyzed={analyzed} missed {index}: {steps:?}"
                     );
+                }
+                for q in ["q9", "42", "pine", "tinfield", "!!!"] {
+                    for sql in ritornel_catalog::list::song_search_sql_for(q) {
+                        let steps = explain(conn, sql, true);
+                        for step in &steps {
+                            assert!(!step.contains("TEMP B-TREE"), "{q}: {step}");
+                            assert!(
+                                !step.starts_with("SCAN ") || step.contains("VIRTUAL TABLE INDEX"),
+                                "{q}: unexpected scan {step}"
+                            );
+                        }
+                    }
                 }
                 Ok(())
             })
@@ -1761,11 +1705,11 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     Ok((id, pid))
                 };
                 for (acid, (artist_name, album_title, song_title)) in (910_000_i64..).zip([
-                    ("U2", "Achtung Baby", "One"),
-                    ("AC/DC", "Back in Black", "Hells Bells"),
+                    ("Q9", "Quiet Nine", "Zero"),
+                    ("AB/CD", "Back in Chalk", "Bell"),
                     ("!!!", "Louden Up Now", "Pardon My Freedom"),
-                    ("Adele", "25", "Hello"),
-                    ("Led Zeppelin", "IV", "Black Dog"),
+                    ("Maren", "42", "Clear"),
+                    ("Brak Vardo", "IX", "Cold Stone"),
                     ("Pine", "Pine", "Pine"),
                     ("Pinegrove", "Cardinal", "Old Friends"),
                     ("The Pines", "Dark So Gold", "Cry Cry America"),
@@ -1874,7 +1818,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     )
     .unwrap();
 
-    for query_text in ["U2", "IV", "25", "acdc", "!!!", "Pine"] {
+    for query_text in ["Q9", "IX", "42", "abcd", "!!!", "Pine"] {
         let mut hub = library.store.search(query_text, 10).unwrap();
         let rep = ritornel_catalog::Catalog::search_connection(&replica, query_text, 10).unwrap();
         // A satellite `catalog.db` replica intentionally omits `placement`/`source_item`,
@@ -1895,8 +1839,8 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
             "expected matches for {query_text:?}"
         );
     }
-    let acdc = ritornel_catalog::Catalog::search_connection(&replica, "acdc", 10).unwrap();
-    assert_eq!(acdc.artists[0].name.as_deref(), Some("AC/DC"));
+    let abcd = ritornel_catalog::Catalog::search_connection(&replica, "abcd", 10).unwrap();
+    assert_eq!(abcd.artists[0].name.as_deref(), Some("AB/CD"));
     let pine = ritornel_catalog::Catalog::search_connection(&replica, "Pine", 10).unwrap();
     let pine_names: Vec<_> = pine
         .artists
@@ -1904,4 +1848,364 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         .filter_map(|a| a.name.as_deref())
         .collect();
     assert_eq!(pine_names, ["Pine", "Pinegrove", "The Pines"]);
+}
+
+#[test]
+fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
+    let library = played_and_rated();
+    let (rg1, rec1, si2) = library
+        .store
+        .read(|conn| {
+            let rg1: i64 = conn.query_row(
+                "SELECT r.release_group_id FROM release r
+                 JOIN release_group rg ON rg.id = r.release_group_id
+                 JOIN album_play_totals apt ON apt.tile_key = rg.id AND apt.plays > 0
+                 WHERE rg.presentation IS NULL LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let (rec1, si2): (i64, i64) = conn.query_row(
+                "SELECT p.recording_id, p.source_item_id FROM placement p
+                 JOIN track t ON t.id = p.track_id
+                 JOIN release r ON r.id = t.release_id
+                 JOIN listener_recording_state lrs ON lrs.recording_id = p.recording_id
+                   AND lrs.plays > 0
+                 WHERE r.release_group_id <> ?1 LIMIT 1",
+                [rg1],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((rg1, rec1, si2))
+        })
+        .unwrap();
+
+    // Update rating incrementally, expand one played group via curation, and retire one track.
+    let rec1_pid: ritornel_contract::Id = library
+        .store
+        .read(|c| {
+            let bytes: [u8; 16] = c
+                .query_row(
+                    "SELECT public_uuid FROM recording WHERE id = ?1",
+                    [rec1],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )?
+                .try_into()
+                .unwrap();
+            Ok(crate::Id::from_bytes(bytes))
+        })
+        .unwrap();
+    library
+        .store
+        .history()
+        .set_rating(
+            WriteRequest {
+                method: "library.setRating",
+                command: None,
+                client: None,
+            },
+            rec1_pid,
+            Some(90),
+            |_, _| String::new(),
+        )
+        .unwrap();
+    library
+        .store
+        .write(
+            WriteRequest {
+                method: "test.curationAndRetire",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let conn = write.connection();
+                let rev = write.rev();
+                let pid = crate::Id::new_v7(1000, [0x42; 10]);
+                conn.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms,
+                        rev)
+                     VALUES (?1, 'group_presentation', 'actor', 'person', ?2, 1000, ?3)",
+                    (
+                        pid.as_bytes(),
+                        serde_json::json!({
+                            "releaseGroupId": rg1,
+                            "presentation": "expanded"
+                        })
+                        .to_string(),
+                        rev,
+                    ),
+                )?;
+                conn.execute(
+                    "UPDATE source_item SET retired_at_ms = 2000, rev = ?1 WHERE id = ?2",
+                    (rev, si2),
+                )?;
+                conn.execute("DELETE FROM placement WHERE source_item_id = ?1", [si2])?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    library
+        .store
+        .resolve(WriteRequest {
+            method: "test.resolve",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+
+    type RecRow = (i64, i64, i64, Option<i64>, i64);
+    #[derive(Debug, PartialEq)]
+    struct TotalsDump {
+        tracks: Vec<(i64, i64)>,
+        releases: Vec<(i64, i64)>,
+        recs: Vec<RecRow>,
+        albums: Vec<(i64, i64, i64)>,
+    }
+    let snapshot = || -> TotalsDump {
+        library
+            .store
+            .read(|c| {
+                let tracks = c
+                    .prepare("SELECT id, plays FROM track ORDER BY id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let releases = c
+                    .prepare("SELECT id, plays FROM release ORDER BY id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let recs = c
+                    .prepare(
+                        "SELECT listener_id, recording_id, plays, rating, loved
+                         FROM listener_recording_state ORDER BY listener_id, recording_id",
+                    )?
+                    .query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let albums = c
+                    .prepare(
+                        "SELECT listener_id, tile_key, plays FROM album_play_totals
+                         ORDER BY listener_id, tile_key",
+                    )?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(TotalsDump {
+                    tracks,
+                    releases,
+                    recs,
+                    albums,
+                })
+            })
+            .unwrap()
+    };
+
+    let before_rebuild = snapshot();
+    assert!(
+        before_rebuild
+            .albums
+            .iter()
+            .any(|&(_, tk, plays)| tk < 0 && plays > 0)
+    );
+    assert!(
+        before_rebuild
+            .albums
+            .iter()
+            .any(|&(_, tk, plays)| tk == rg1 && plays == 0)
+    );
+    assert!(
+        !before_rebuild
+            .albums
+            .iter()
+            .any(|&(_, tk, plays)| tk == rg1 && plays > 0)
+    );
+    library
+        .store
+        .history()
+        .rebuild_history(
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            false,
+            |_| String::new(),
+        )
+        .unwrap();
+    let after_rebuild = snapshot();
+    assert_eq!(before_rebuild, after_rebuild);
+}
+
+#[test]
+fn filtered_discography_guest_does_not_leak_sibling_edition() {
+    let library = library(1);
+    let id_for = |raw: i64| -> crate::Id {
+        let mut bytes = [0_u8; 16];
+        bytes[..8].copy_from_slice(&raw.to_be_bytes());
+        crate::Id::from_bytes(bytes)
+    };
+    let guest_pid = id_for(950_002);
+    let ed1_pid = id_for(950_004);
+    library
+        .store
+        .write(
+            WriteRequest {
+                method: "test.expandedGuestEdition",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let conn = write.connection();
+                let rev = write.rev();
+                let mut next = 950_000_i64;
+                let mut alloc = |kind: &str| -> rusqlite::Result<(i64, crate::Id)> {
+                    next += 1;
+                    let mut raw = [0_u8; 16];
+                    raw[..8].copy_from_slice(&next.to_be_bytes());
+                    let pid = crate::Id::from_bytes(raw);
+                    conn.execute(
+                        "INSERT INTO entity (id, kind, public_uuid, rev) VALUES (?1, ?2, ?3, ?4)",
+                        (next, kind, pid.as_bytes(), rev),
+                    )?;
+                    Ok((next, pid))
+                };
+                let (main_id, main_pid) = alloc("artist")?;
+                let (guest_id, _) = alloc("artist")?;
+                for (aid, pid, name) in [
+                    (main_id, main_pid, "Main Act"),
+                    (guest_id, guest_pid, "Guest Star"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO artist
+                           (id, public_uuid, display_name, match_name, filed_name, listed, rev)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                        (
+                            aid,
+                            pid.as_bytes(),
+                            name,
+                            ritornel_domain::normalize::normalize(name),
+                            fold::filed_text(name, None),
+                            rev,
+                        ),
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO artist_credit (id, display_text, rev)
+                     VALUES (960001, 'Main Act', ?1)",
+                    [rev],
+                )?;
+                conn.execute(
+                    "INSERT INTO artist_credit_name
+                       (artist_credit_id, position, artist_id, credited_name, rev)
+                     VALUES (960001, 0, ?1, 'Main Act', ?2)",
+                    (main_id, rev),
+                )?;
+                conn.execute(
+                    "INSERT INTO artist_credit (id, display_text, rev)
+                     VALUES (960002, 'Main Act feat. Guest Star', ?1)",
+                    [rev],
+                )?;
+                conn.execute(
+                    "INSERT INTO artist_credit_name
+                       (artist_credit_id, position, artist_id, credited_name, rev)
+                     VALUES (960002, 0, ?1, 'Main Act', ?3),
+                            (960002, 1, ?2, 'Guest Star', ?3)",
+                    (main_id, guest_id, rev),
+                )?;
+                let (rg_id, rg_pid) = alloc("release_group")?;
+                conn.execute(
+                    "INSERT INTO release_group (id, public_uuid, presentation, rev)
+                     VALUES (?1, ?2, 'expanded', ?3)",
+                    (rg_id, rg_pid.as_bytes(), rev),
+                )?;
+                let (ed1, _) = alloc("release")?;
+                let (ed2, ed2_pid) = alloc("release")?;
+                for (rel_id, rel_pid, title) in
+                    [(ed1, ed1_pid, "Edition A"), (ed2, ed2_pid, "Edition B")]
+                {
+                    let filed = fold::filed_text(title, None);
+                    conn.execute(
+                        "INSERT INTO release
+                           (id, public_uuid, release_group_id, display_title,
+                            display_artist_credit_id, tile_key, listed, filed_artist,
+                            filed_title, plain_title, plays, rev)
+                         VALUES (?1, ?2, ?3, ?4, 960001, ?5, 1, 'main act', ?6, ?6, 0, ?7)",
+                        (
+                            rel_id,
+                            rel_pid.as_bytes(),
+                            rg_id,
+                            title,
+                            -rel_id,
+                            &filed,
+                            rev,
+                        ),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO artist_tile_shelf
+                           (artist_id, tile_key, shelf, year, filed_title, rev)
+                         VALUES (?1, ?2, 0, NULL, ?3, ?4)",
+                        (main_id, -rel_id, &filed, rev),
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO artist_tile_shelf
+                       (artist_id, tile_key, shelf, year, filed_title, rev)
+                     VALUES (?1, ?2, 3, NULL, 'edition a', ?3)",
+                    (guest_id, -ed1, rev),
+                )?;
+                let (rec1, rec1_pid) = alloc("recording")?;
+                let (rec2, rec2_pid) = alloc("recording")?;
+                for (rec_id, rec_pid, rel_id, acid, title) in [
+                    (rec1, rec1_pid, ed1, 960002_i64, "Song One"),
+                    (rec2, rec2_pid, ed2, 960001_i64, "Song Two"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO recording
+                           (id, public_uuid, display_title, display_artist_credit_id, rev)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        (rec_id, rec_pid.as_bytes(), title, acid, rev),
+                    )?;
+                    let (tid, tpid) = alloc("track")?;
+                    conn.execute(
+                        "INSERT INTO track
+                           (id, public_uuid, recording_id, release_id, display_title,
+                            display_artist_credit_id, listed, filed_title, filed_album_artist,
+                            album_title, plays, rev)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 'main act', 'x', 0, ?8)",
+                        (
+                            tid,
+                            tpid.as_bytes(),
+                            rec_id,
+                            rel_id,
+                            title,
+                            acid,
+                            fold::filed_text(title, None),
+                            rev,
+                        ),
+                    )?;
+                }
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    let filtered = Query {
+        text: Some("edition".to_owned()),
+        sort: Some(vec![Sort {
+            key: SortKey::Discography,
+        }]),
+        filter: Some(Filter {
+            version: FILTER_VERSION,
+            predicate: Predicate::WithArtist {
+                artist_id: guest_pid.into(),
+            },
+        }),
+    };
+    let view = open(&library, ListKind::Albums, &filtered);
+    let rows = album_rows(&library, &filtered);
+    let ids: Vec<_> = rows.iter().map(|r| r.album).collect();
+    assert_eq!(ids, vec![AlbumRef::Release { id: ed1_pid.into() }]);
+    assert_eq!(
+        view.sections[0].shelf,
+        Some(ritornel_contract::Shelf::AppearsOn)
+    );
 }

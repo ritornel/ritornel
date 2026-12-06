@@ -293,17 +293,23 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
            VALUES (1, randomblob(16), 'player', 1, 'p', randomblob(16), 1),
                   (2, randomblob(16), 'device_log', 1, 'd', NULL, 1);
          INSERT INTO history_observation
-           (id, endpoint_id, external_key, kind, source_item_id, listener_id,
-            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record, rev)
-           VALUES (1, 1, X'01', 'capture', 1, 1, 100, 100, 'none', 100, 1, '{}', 1);
+           (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record,
+            ingested_at_revision, rev)
+           VALUES (1, randomblob(16), 1, X'01', 'capture', 1, 1, 100, 100, 'none', 100, 1, '{}',
+                   1, 1);
          INSERT INTO history_observation
-           (id, endpoint_id, external_key, kind, source_item_id, listener_id,
-            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record, rev)
-           VALUES (2, 1, X'02', 'correction', NULL, 1, 100, 100, 'none', NULL, 1, '{}', 1);
+           (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record,
+            ingested_at_revision, rev)
+           VALUES (2, randomblob(16), 1, X'02', 'correction', NULL, 1, 100, 100, 'none', NULL, 1,
+                   '{}', 1, 1);
          INSERT INTO history_observation
-           (id, endpoint_id, external_key, kind, source_item_id, listener_id,
-            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record, rev)
-           VALUES (3, 1, X'03', 'stream_import', 1, 1, 100, 100, 'none', 100, 1, '{}', 1);
+           (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record,
+            ingested_at_revision, rev)
+           VALUES (3, randomblob(16), 1, X'03', 'stream_import', 1, 1, 100, 100, 'none', 100, 1,
+                   '{}', 1, 1);
          INSERT INTO history_observation_raw
            (observation_id, raw_zstd, rev) VALUES (1, X'28B52FFD', 1);
          INSERT INTO history_adjustment
@@ -352,18 +358,18 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
 
     let server_checks: [(&str, &str, &str, &str); 1] = [(
         "schema_migration",
-        "UPDATE schema_migration SET rev = 99",
+        "UPDATE schema_migration SET name = 'x'",
         "DELETE FROM schema_migration",
-        "INSERT OR REPLACE INTO schema_migration (version, name, applied_at_ms, checksum, rev)
-         VALUES (1, 'x', 0, zeroblob(32), 99)",
+        "INSERT OR REPLACE INTO schema_migration (version, name, applied_at_ms, checksum)
+         VALUES (1, 'x', 0, zeroblob(32))",
     )];
     let library_checks: [(&str, &str, &str, &str); 14] = [
         (
             "schema_migration",
-            "UPDATE schema_migration SET rev = 99",
+            "UPDATE schema_migration SET name = 'x'",
             "DELETE FROM schema_migration",
-            "INSERT OR REPLACE INTO schema_migration (version, name, applied_at_ms, checksum, rev)
-             VALUES (1, 'x', 0, zeroblob(32), 99)",
+            "INSERT OR REPLACE INTO schema_migration (version, name, applied_at_ms, checksum)
+             VALUES (1, 'x', 0, zeroblob(32))",
         ),
         (
             "source_item_revision",
@@ -410,10 +416,11 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "UPDATE history_observation SET rev = 99 WHERE id = 1",
             "DELETE FROM history_observation WHERE id = 1",
             "INSERT OR REPLACE INTO history_observation
-               (id, endpoint_id, external_key, kind, source_item_id, listener_id,
+               (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                 captured_at_ms, received_at_ms, zone_basis, played_at_ms,
-                record_version, record, rev)
-             VALUES (1, 1, X'01', 'capture', 1, 1, 200, 200, 'none', 200, 1, '{}', 99)",
+                record_version, record, ingested_at_revision, rev)
+             VALUES (1, randomblob(16), 1, X'01', 'capture', 1, 1, 200, 200, 'none', 200, 1, '{}',
+                     99, 99)",
         ),
         (
             "history_observation_raw",
@@ -449,8 +456,8 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "UPDATE listener_rating SET rev = 99 WHERE id = 1",
             "DELETE FROM listener_rating WHERE id = 1",
             "INSERT OR REPLACE INTO listener_rating
-               (id, listener_id, recording_id, kind, value, cleared, rated_at_ms, rev)
-             VALUES (1, 1, 1, 'rating', 60, 0, 200, 99)",
+               (id, listener_id, recording_id, kind, value, cleared, actor_kind, rated_at_ms, rev)
+             VALUES (1, 1, 1, 'rating', 60, 0, 'person', 200, 99)",
         ),
         (
             "device_read",
@@ -459,7 +466,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "INSERT OR REPLACE INTO device_read
                (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
                 file_hash, file_bytes, read_at_ms, host_server_id, rev)
-             VALUES (1, 'log', 1, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
+             VALUES (1, 'log', 2, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
                      200, 1, 99)",
         ),
         (
@@ -469,20 +476,29 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "INSERT OR REPLACE INTO device_counter_snapshot
                (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
                 play_count, rating, rev)
-             VALUES (1, 1, NULL, 1, 'a.flac', 'written', 200, 2, 0, 99)",
+             VALUES (1, 2, NULL, 1, 'a.flac', 'written', 200, 2, 0, 99)",
         ),
     ];
 
     let mut checked = 0usize;
+    let assert_immutable = |scope: &str, table: &str, op: &str, res: rusqlite::Result<()>| {
+        let msg = res
+            .expect_err(&format!("{scope}.{table} {op} should fail"))
+            .to_string();
+        assert!(
+            msg.contains("immutable") || msg.contains("append-only"),
+            "{scope}.{table} {op} failed for unexpected reason: {msg}"
+        );
+    };
     for (table, upd, del, rep) in server_checks {
         for (op, sql) in [("UPDATE", upd), ("DELETE", del), ("REPLACE", rep)] {
-            assert!(srv.execute_batch(sql).is_err(), "server.{table} {op}");
+            assert_immutable("server", table, op, srv.execute_batch(sql));
             checked += 1;
         }
     }
     for (table, upd, del, rep) in library_checks {
         for (op, sql) in [("UPDATE", upd), ("DELETE", del), ("REPLACE", rep)] {
-            assert!(lib.execute_batch(sql).is_err(), "library.{table} {op}");
+            assert_immutable("library", table, op, lib.execute_batch(sql));
             checked += 1;
         }
     }
@@ -492,6 +508,8 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
 #[test]
 fn device_log_object_source_item_and_import_run_triggers_hold() {
     let lib = library();
+    lib.execute_batch("PRAGMA recursive_triggers = ON;")
+        .unwrap();
     lib.execute_batch(
         "INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (1, 100, 'test');
          INSERT INTO server (id, public_uuid, name, created_at_ms, rev)
@@ -544,10 +562,11 @@ fn device_log_object_source_item_and_import_run_triggers_hold() {
     assert!(
         lib.execute(
             "INSERT INTO history_observation
-               (endpoint_id, external_key, kind, source_item_id, listener_id,
+               (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                 captured_at_ms, received_at_ms, zone_basis, device_read_id, device_object_id,
-                record_version, record, rev)
-             VALUES (1, X'01', 'device_log', NULL, 1, 100, 100, 'none', 1, 1, 1, '{}', 1)",
+                record_version, record, ingested_at_revision, rev)
+             VALUES (randomblob(16), 1, X'01', 'device_log', NULL, 1, 100, 100, 'none', 1, 1, 1,
+                     '{}', 1, 1)",
             [],
         )
         .is_err()
@@ -555,20 +574,22 @@ fn device_log_object_source_item_and_import_run_triggers_hold() {
     assert!(
         lib.execute(
             "INSERT INTO history_observation
-               (endpoint_id, external_key, kind, source_item_id, listener_id,
+               (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                 captured_at_ms, received_at_ms, zone_basis, device_read_id, device_object_id,
-                record_version, record, rev)
-             VALUES (1, X'02', 'device_log', 2, 1, 100, 100, 'none', 1, 1, 1, '{}', 1)",
+                record_version, record, ingested_at_revision, rev)
+             VALUES (randomblob(16), 1, X'02', 'device_log', 2, 1, 100, 100, 'none', 1, 1, 1,
+                     '{}', 1, 1)",
             [],
         )
         .is_err()
     );
     lib.execute(
         "INSERT INTO history_observation
-           (endpoint_id, external_key, kind, source_item_id, listener_id,
+           (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
             captured_at_ms, received_at_ms, zone_basis, device_read_id, device_object_id,
-            record_version, record, rev)
-         VALUES (1, X'03', 'device_log', 1, 1, 100, 100, 'none', 1, 1, 1, '{}', 1)",
+            record_version, record, ingested_at_revision, rev)
+         VALUES (randomblob(16), 1, X'03', 'device_log', 1, 1, 100, 100, 'none', 1, 1, 1, '{}',
+                 1, 1)",
         [],
     )
     .unwrap();
@@ -594,5 +615,28 @@ fn device_log_object_source_item_and_import_run_triggers_hold() {
             [],
         )
         .is_err()
+    );
+    let del_err = lib
+        .execute("DELETE FROM import_run WHERE id = 1", [])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        del_err.contains("immutable"),
+        "unexpected delete error: {del_err}"
+    );
+    let rep_err = lib
+        .execute(
+            "INSERT OR REPLACE INTO import_run
+               (id, public_uuid, endpoint_id, applied_by_server_id, reader, records_hash,
+                streams, new_streams, state, applied_at_ms, created_at_ms, rev)
+             VALUES (1, randomblob(16), 2, 1, 'ritornelctl', zeroblob(32), 1, 1, 'applied',
+                     100, 100, 3)",
+            [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rep_err.contains("immutable"),
+        "unexpected replace error: {rep_err}"
     );
 }

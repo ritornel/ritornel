@@ -937,12 +937,13 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
 
 /// Drops the plays these observations support, and every link to them,
 /// which `heard` tidies when it finishes.
+/// Drops every derived play holding any observation in `observations`,
+/// returning `(listener_id, recording_id)` pairs from dropped plays.
 fn drop_plays_of(
-    write: &Write<'_>,
+    connection: &Connection,
     observations: &BTreeSet<i64>,
     heard: &mut crate::history_heard::Linker<'_>,
-) -> Result<(), Error> {
-    let connection = write.connection();
+) -> Result<Vec<(i64, i64)>, Error> {
     let mut plays = BTreeSet::new();
     let mut find = connection.prepare_cached(
         "SELECT play_event_id FROM play_event_observation WHERE observation_id = ?1",
@@ -953,6 +954,17 @@ fn drop_plays_of(
             .collect::<Result<_, _>>()?;
         plays.extend(found);
     }
+    let mut dropped_keys = Vec::new();
+    if !plays.is_empty() {
+        let json = serde_json::to_string(&plays.iter().copied().collect::<Vec<_>>())?;
+        let mut stmt = connection.prepare_cached(
+            "SELECT DISTINCT listener_id, recording_id FROM play_event
+             WHERE id IN (SELECT value FROM json_each(?1)) AND recording_id IS NOT NULL",
+        )?;
+        for row in stmt.query_map([json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            dropped_keys.push(row?);
+        }
+    }
     heard.unlink(&plays)?;
     for play in plays {
         connection
@@ -962,7 +974,20 @@ fn drop_plays_of(
             .prepare_cached("DELETE FROM play_event WHERE id = ?1")?
             .execute([play])?;
     }
-    Ok(())
+    Ok(dropped_keys)
+}
+
+/// Computes the deterministic 16-byte `history_observation.public_uuid` for
+/// `(endpoint, external_key)`.
+pub(crate) fn obs_uuid(
+    connection: &Connection,
+    endpoint: i64,
+    external_key: &[u8],
+) -> Result<[u8; 16], Error> {
+    let ep_uuid: [u8; 16] = connection
+        .prepare_cached("SELECT public_uuid FROM history_endpoint WHERE id = ?1")?
+        .query_row([endpoint], |row| row.get(0))?;
+    Ok(ritornel_store::observation_uuid(ep_uuid, external_key))
 }
 
 /// The endpoint's public ID and the source key of an observation, which a
@@ -974,14 +999,6 @@ fn keys(connection: &Connection, observation: i64) -> Result<([u8; 16], Vec<u8>)
              JOIN history_endpoint e ON e.id = o.endpoint_id WHERE o.id = ?1",
         )?
         .query_row([observation], |row| Ok((row.get(0)?, row.get(1)?)))?)
-}
-
-/// Writes derived plays.
-fn insert_plays(write: &Write<'_>, plays: &[Play]) -> Result<(), Error> {
-    let mut heard = crate::history_heard::Linker::new(write.connection(), write.rev());
-    link_plays(write, plays, &mut heard)?;
-    heard.finish()?;
-    crate::totals::sync_all(write.connection(), write.rev())
 }
 
 /// The columns of `play_event` a play is written with, in order, but `rev`.
@@ -1066,11 +1083,11 @@ pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayR
 
 /// Writes one play's rows and links it, with `heard`.
 pub(crate) fn insert_play(
-    write: &Write<'_>,
+    connection: &Connection,
+    rev: i64,
     rows: &PlayRows,
     heard: &mut crate::history_heard::Linker<'_>,
 ) -> Result<(), Error> {
-    let connection = write.connection();
     connection
         .prepare_cached(&format!(
             "INSERT INTO play_event ({PLAY_COLUMNS}, rev)
@@ -1078,7 +1095,7 @@ pub(crate) fn insert_play(
             "?, ".repeat(rows.values.len())
         ))?
         .execute(rusqlite::params_from_iter(
-            rows.values.iter().chain([&Value::Integer(write.rev())]),
+            rows.values.iter().chain([&Value::Integer(rev)]),
         ))?;
     let event = connection.last_insert_rowid();
     link_play(rows, event, heard)?;
@@ -1089,7 +1106,7 @@ pub(crate) fn insert_play(
                    (play_event_id, observation_id, role, joined_by, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
-            .execute((event, observation, role, joined_by, write.rev()))?;
+            .execute((event, observation, role, joined_by, rev))?;
     }
     Ok(())
 }
@@ -1120,13 +1137,14 @@ pub(crate) fn link_play(
 
 /// Writes derived plays and links them, with `heard`, which the caller
 /// finishes.
-fn link_plays(
-    write: &Write<'_>,
+fn link_plays_conn(
+    connection: &Connection,
+    rev: i64,
     plays: &[Play],
     heard: &mut crate::history_heard::Linker<'_>,
 ) -> Result<(), Error> {
     for play in plays.iter().filter(|play| !play.observations.is_empty()) {
-        insert_play(write, &play_rows_of(write.connection(), play)?, heard)?;
+        insert_play(connection, rev, &play_rows_of(connection, play)?, heard)?;
     }
     Ok(())
 }
@@ -1217,7 +1235,7 @@ pub(crate) fn rederive_new(
     rule: PlayRule,
 ) -> Result<(), Error> {
     let around = around(write.connection(), observations)?;
-    rederive_around(write, &around, rule)
+    rederive_around(write.connection(), write.rev(), &around, rule)
 }
 
 /// These observations, and every one chained to them or sharing a play
@@ -1259,15 +1277,25 @@ pub(crate) fn around(
 /// Drops the plays of `around`, observations [`around`] returned, and
 /// derives theirs again by `rule`.
 pub(crate) fn rederive_around(
-    write: &Write<'_>,
+    connection: &Connection,
+    rev: i64,
     around: &BTreeSet<i64>,
     rule: PlayRule,
 ) -> Result<(), Error> {
-    let connection = write.connection();
+    rederive_around_sync(connection, rev, around, rule, true)
+}
+
+pub(crate) fn rederive_around_sync(
+    connection: &Connection,
+    rev: i64,
+    around: &BTreeSet<i64>,
+    rule: PlayRule,
+    sync_totals: bool,
+) -> Result<(), Error> {
     // One linker drops the plays' links and makes the new ones, so that a
     // row the old plays and the new share is never dropped and made again.
-    let mut heard = crate::history_heard::Linker::new(connection, write.rev());
-    drop_plays_of(write, around, &mut heard)?;
+    let mut heard = crate::history_heard::Linker::new(connection, rev);
+    let dropped_keys = drop_plays_of(connection, around, &mut heard)?;
     let listens = listens(connection, Some(around))?;
     let imports = imports(connection, Some(around))?;
     let lines = device_lines(connection, Some(around))?;
@@ -1297,9 +1325,12 @@ pub(crate) fn rederive_around(
         lengths: &crate::history_streams::lengths(connection, &tracks)?,
         streams: &streams,
     });
-    link_plays(write, &plays, &mut heard)?;
+    link_plays_conn(connection, rev, &plays, &mut heard)?;
     heard.finish()?;
-    crate::totals::sync_all(write.connection(), write.rev())
+    if sync_totals {
+        crate::totals::sync_for_plays(connection, rev, &dropped_keys, &plays)?;
+    }
+    Ok(())
 }
 
 /// Every play, derived from scratch, as the rows a rebuild would write.
@@ -1331,11 +1362,26 @@ pub(crate) fn derive_every_play(write: &Write<'_>) -> Result<(), Error> {
 /// Drops every play and derives each again by `rule`, in the write.
 pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
     inputs_changed(write)?;
-    let connection = write.connection();
+    derive_every_play_conn(write.connection(), write.rev(), rule, true)
+}
+
+pub(crate) fn derive_every_play_conn(
+    connection: &Connection,
+    rev: i64,
+    rule: PlayRule,
+    sync_totals: bool,
+) -> Result<(), Error> {
     crate::history_heard::clear(connection)?;
     connection.execute("DELETE FROM play_event_observation", [])?;
     connection.execute("DELETE FROM play_event", [])?;
-    insert_plays(write, &derive_all(connection, rule)?)
+    let plays = derive_all(connection, rule)?;
+    let mut heard = crate::history_heard::Linker::new(connection, rev);
+    link_plays_conn(connection, rev, &plays, &mut heard)?;
+    heard.finish()?;
+    if sync_totals {
+        crate::totals::sync_all(connection, rev)?;
+    }
+    Ok(())
 }
 
 /// The derived tables, one line per play with its observations and links,
@@ -1489,21 +1535,23 @@ fn insert_correction(
     // it yet, such as a window a rebuild under way has not derived.
     inputs_changed(write)?;
     let connection = write.connection();
+    let obs_id = obs_uuid(connection, manual, key.as_bytes())?;
     connection
         .prepare_cached(
             "INSERT INTO history_observation
-               (endpoint_id, external_key, kind, listener_id, captured_at_ms,
-                received_at_ms, zone_basis, record_version, record, rev)
-             VALUES (?1, ?2, 'correction', ?3, ?4, ?4, 'none', ?5, ?6, ?7)",
+               (public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+                received_at_ms, zone_basis, ingested_at_revision, record_version, record, rev)
+             VALUES (?1, ?2, ?3, 'correction', ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?6)",
         )?
         .execute(rusqlite::params![
+            obs_id,
             manual,
             key.as_bytes(),
             listener,
             write.now_ms(),
+            write.rev(),
             RECORD_VERSION,
             record.to_string(),
-            write.rev(),
         ])?;
     let correction = connection.last_insert_rowid();
     let window = adjustment.window;
@@ -1871,12 +1919,12 @@ fn stale_bindings(connection: &Connection, items: Option<&str>) -> Result<BTreeS
 /// source items' new bindings, and what each play was heard as follows the
 /// catalog. Only what `inputs` says changed, when they are given.
 pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Result<(), Error> {
-    let inputs = inputs.filter(|inputs| !inputs.everything);
-    rebind_items(write, inputs.map(|inputs| inputs.source_items.as_slice()))?;
-    if crate::history_heard::catalog_changed(write.connection(), write.rev(), inputs)? {
+    let scoped = inputs.filter(|inputs| !inputs.everything);
+    rebind_items(write, scoped.map(|inputs| inputs.source_items.as_slice()))?;
+    if crate::history_heard::catalog_changed(write.connection(), write.rev(), scoped)? {
         write.touch(crate::InvalidationSet::STATS);
     }
-    crate::totals::sync_all(write.connection(), write.rev())?;
+    crate::totals::sync_for_catalog_change(write.connection(), write.rev(), &[], scoped)?;
     Ok(())
 }
 
@@ -2070,15 +2118,17 @@ fn ingest(
         .zone
         .as_deref()
         .and_then(|zone| derive::local_time(record.started_at_ms, zone));
+    let obs_id = obs_uuid(connection, endpoint, record.listen_id.as_bytes())?;
     connection.execute(
         "INSERT INTO history_observation
-           (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_ms,
-            received_at_ms, sent_at_ms, sent_mono_ms, sent_boot_id, clock_skew_ms,
+           (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, sent_at_ms, sent_mono_ms, sent_boot_id, clock_skew_ms,
             zone_name, zone_basis, utc_offset_minutes, local_date_ymd, local_hour, played_at_ms,
-            continues_external_key, record_version, record, rev)
-         VALUES (?1, ?2, 'capture', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20)",
+            continues_external_key, ingested_at_revision, record_version, record, rev)
+         VALUES (?1, ?2, ?3, 'capture', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                 ?17, ?18, ?19, ?20, ?21, ?19)",
         rusqlite::params![
+            obs_id,
             endpoint,
             record.listen_id.as_bytes(),
             source_item,
@@ -2100,9 +2150,9 @@ fn ingest(
             local.map(|local| local.hour),
             record.started_at_ms,
             record.continues.as_ref().map(Id::as_bytes),
+            write.rev(),
             RECORD_VERSION,
             payload,
-            write.rev(),
         ],
     )?;
     let observation = connection.last_insert_rowid();

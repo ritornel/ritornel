@@ -79,6 +79,15 @@ pub(super) fn register_legacy(db: &Connection, flags: FunctionFlags) -> rusqlite
         }
         Ok(canonical(Value::Object(fields)))
     })?;
+    db.create_scalar_function("observation_uuid", 2, flags, |ctx| {
+        let ep: [u8; 16] = ctx
+            .get_raw(0)
+            .as_blob()?
+            .try_into()
+            .map_err(|_| Error::UserFunctionError("invalid endpoint uuid".into()))?;
+        let key = ctx.get_raw(1).as_blob()?;
+        Ok(ritornel_store::observation_uuid(ep, key).to_vec())
+    })?;
     db.create_scalar_function("revision_scalar", 2, flags, |ctx| {
         let payload: Value = json(ctx, 0)?;
         let path = ctx.get_raw(1).as_str()?;

@@ -45,25 +45,25 @@ fn library() -> Connection {
                     (2, 'log', 5, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {EACH})
              INSERT INTO history_observation
-               (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_ms,
-                received_at_ms, zone_basis, played_at_ms, continues_external_key,
-                device_read_id, record_version, record, rev)
-             SELECT 1, CAST(printf('%016d', i) AS BLOB), 'capture', 1, 1, 0, 0, 'none',
-                    i * 60000,
+               (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_ms, received_at_ms, zone_basis, played_at_ms, continues_external_key,
+                device_read_id, ingested_at_revision, record_version, record, rev)
+             SELECT randomblob(16), 1, CAST(printf('%016d', i) AS BLOB), 'capture', 1, 1, 0, 0,
+                    'none', i * 60000,
                     iif(i % 10 = 0, CAST(printf('%016d', i - 1) AS BLOB), NULL),
-                    NULL, 1, '{{}}', 1 FROM n
+                    NULL, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 2, CAST(i AS BLOB), 'scrobble_import', 1, 1, 0, 0, 'none', i * 60000, NULL,
-                    NULL, 1, '{{}}', 1 FROM n
+             SELECT randomblob(16), 2, CAST(i AS BLOB), 'scrobble_import', 1, 1, 0, 0, 'none',
+                    i * 60000, NULL, NULL, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 3, CAST(i AS BLOB), 'stream_import', 1, 1, 0, 0, 'none', i * 60000, NULL,
-                    NULL, 1, '{{}}', 1 FROM n
+             SELECT randomblob(16), 3, CAST(i AS BLOB), 'stream_import', 1, 1, 0, 0, 'none',
+                    i * 60000, NULL, NULL, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 4 + i % 2, CAST(i AS BLOB), 'device_log', 1, 1, 0, 0, 'none', i * 60000,
-                    NULL, 1 + i % 2, 1, '{{}}', 1 FROM n
+             SELECT randomblob(16), 4 + i % 2, CAST(i AS BLOB), 'device_log', 1, 1, 0, 0, 'none',
+                    i * 60000, NULL, 1 + i % 2, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 6, CAST(i AS BLOB), 'correction', NULL, 1, 0, 0, 'none', NULL, NULL, NULL,
-                    1, '{{}}', 1 FROM n;
+             SELECT randomblob(16), 6, CAST(i AS BLOB), 'correction', NULL, 1, 0, 0, 'none',
+                    NULL, NULL, NULL, 1, 1, '{{}}', 1 FROM n;
              INSERT INTO history_adjustment (observation_id, verb, rev)
              SELECT id, iif(id % 2 = 0, 'join', 'exclude'), 1
              FROM history_observation WHERE kind = 'correction';
@@ -100,7 +100,7 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
     let shapes: [(&str, &str, &[&str]); 9] = [
         (
             CONTINUATION[0],
-            "sqlite_autoindex_history_observation_1",
+            "sqlite_autoindex_history_observation_2",
             &["ep"],
         ),
         (CONTINUATION[1], "observation_continuation", &[]),
@@ -135,6 +135,19 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
                 "{index} unused, analyzed {analyzed}: {steps:?}\n{sql}"
             );
         }
+        // `play_members(play_event_id, role, observation_id)` prevents temp sorts
+        // when reading one play's observations in role order.
+        let members_sql = "SELECT observation_id, role, joined_by FROM play_event_observation
+                           WHERE play_event_id = ?1 ORDER BY role, observation_id";
+        let member_steps = plan(&connection, members_sql);
+        assert!(
+            member_steps.iter().all(|s| !s.contains("TEMP B-TREE")),
+            "play_members temp sort: {member_steps:?}"
+        );
+        assert!(
+            member_steps.iter().any(|s| s.contains("play_members")),
+            "play_members unused: {member_steps:?}"
+        );
     }
 }
 

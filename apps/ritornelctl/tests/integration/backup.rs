@@ -231,7 +231,7 @@ fn an_export_is_read_back_without_ritornel_and_holds_a_skipped_listen_with_where
         .iter()
         .find(|line| line["listen"]["endReason"] == "next")
         .unwrap();
-    assert_eq!(skipped["kind"], "capture");
+    assert_eq!(skipped["kind"], "listen");
     assert_eq!(skipped["listen"]["startReason"], "user_pick");
     assert_eq!(
         skipped["listen"]["playedFrom"]["kind"],

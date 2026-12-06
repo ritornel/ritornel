@@ -515,10 +515,12 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                 let connection = write.connection();
                 connection.execute(
                     "INSERT INTO history_observation
-                       (endpoint_id, external_key, kind, listener_id, captured_at_ms,
-                        received_at_ms, zone_basis, record_version, record, rev)
-                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), x'0c',
-                             'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
+                       (public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+                        received_at_ms, zone_basis, record_version, record, ingested_at_revision,
+                        rev)
+                     VALUES (randomblob(16),
+                             (SELECT id FROM history_endpoint WHERE kind = 'manual'),
+                             x'0c', 'correction', 1, 0, 0, 'none', 1, '{}', ?1, ?1)",
                     [write.rev()],
                 )?;
                 let correction = connection.last_insert_rowid();
@@ -1424,10 +1426,12 @@ fn exclude_listen(at: &Library, key: Id) {
                 let connection = write.connection();
                 connection.execute(
                     "INSERT INTO history_observation
-                       (endpoint_id, external_key, kind, listener_id, captured_at_ms,
-                        received_at_ms, zone_basis, record_version, record, rev)
-                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), ?2,
-                             'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
+                       (public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+                        received_at_ms, zone_basis, record_version, record, ingested_at_revision,
+                        rev)
+                     VALUES (randomblob(16),
+                             (SELECT id FROM history_endpoint WHERE kind = 'manual'),
+                             ?2, 'correction', 1, 0, 0, 'none', 1, '{}', ?1, ?1)",
                     (write.rev(), key.as_bytes()),
                 )?;
                 let correction = connection.last_insert_rowid();
@@ -2017,7 +2021,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     // The skipped listen, with what it was played from.
     let listen = observations
         .iter()
-        .find(|line| line["kind"] == "capture" && line["listen"]["endReason"] == "next")
+        .find(|line| line["kind"] == "listen" && line["listen"]["endReason"] == "next")
         .unwrap();
     assert_eq!(endpoint_kind(&listen["endpoint"]), "player");
     // The server it played on is named.
@@ -2048,7 +2052,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     // The imported play, as the service gave it.
     let import = observations
         .iter()
-        .find(|line| line["kind"] == "scrobble_import")
+        .find(|line| line["kind"] == "import")
         .unwrap();
     assert_eq!(endpoint_kind(&import["endpoint"]), "service");
     assert_eq!(import["import"]["artist"], "Ada Example, \"Quoted\"");
@@ -3992,7 +3996,7 @@ fn an_outside_reader_joins_an_echo_under_corrected_names_to_its_play_from_the_ex
     // the first joins its play.
     let imports: Vec<&Value> = observations
         .iter()
-        .filter(|line| line["kind"] == "scrobble_import")
+        .filter(|line| line["kind"] == "import")
         .collect();
     assert_eq!(imports.len(), 2);
     let import = imports[0];
@@ -4023,7 +4027,7 @@ fn an_outside_reader_joins_an_echo_under_corrected_names_to_its_play_from_the_ex
         theirs
     );
     let listen = &echoed[0]["observation"];
-    assert!(observations.iter().any(|line| line["kind"] == "capture"
+    assert!(observations.iter().any(|line| line["kind"] == "listen"
         && line["endpoint"] == listen["endpoint"]
         && line["sourceKey"] == listen["sourceKey"]));
 

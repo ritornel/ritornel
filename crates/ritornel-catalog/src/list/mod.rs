@@ -23,10 +23,12 @@ pub mod fold;
 mod narrow;
 mod open;
 #[cfg(feature = "test-helpers")]
-pub use open::by_name_for_tests;
+pub use open::{HOT_LIST_QUERIES, by_name_for_tests};
 mod pages;
 mod rows;
 mod search;
+#[cfg(feature = "test-helpers")]
+pub use search::song_search_sql_for;
 
 use std::fmt;
 

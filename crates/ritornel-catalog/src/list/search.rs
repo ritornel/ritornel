@@ -326,17 +326,129 @@ fn text(value: rusqlite::types::ValueRef<'_>) -> &str {
     }
 }
 
+const SQL_SONG_BARE_RANGE: &str =
+    "SELECT t.id, t.display_title FROM track t WHERE t.listed = 1 AND t.filed_title >= '~'";
+
+const SQL_SONG_PREFIX_RANGE: &str = "SELECT t.id, t.display_title FROM track t
+     WHERE t.listed = 1 AND t.filed_title >= ?1 AND t.filed_title < ?2";
+
+const SQL_SONG_FTS_MATCH: &str = "SELECT t.id, t.display_title
+     FROM search_text st
+     JOIN track t ON t.id = st.rowid
+     WHERE st.title MATCH ?1 AND t.filed_title IS NOT NULL";
+
+enum SongCandidateQuery {
+    Bare,
+    Prefix(String, String),
+    Fts(String),
+}
+
+fn prefix_range_for(word: &str) -> (String, String) {
+    let base = if word.starts_with(|c: char| c.is_ascii_lowercase()) {
+        word.to_owned()
+    } else {
+        format!("~{word}")
+    };
+    let mut chars: Vec<char> = base.chars().collect();
+    let mut upper = base.clone();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = char::from_u32(last as u32 + 1) {
+            chars.push(next);
+            upper = chars.into_iter().collect();
+            break;
+        }
+    }
+    if upper == base {
+        upper.push(char::MAX);
+    }
+    (base, upper)
+}
+
+fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
+    if typed.spaced.is_empty() {
+        return vec![SongCandidateQuery::Bare];
+    }
+    let words: Vec<&str> = typed.spaced.split(' ').filter(|w| !w.is_empty()).collect();
+    if typed.spaced.chars().count() < 3 {
+        let mut out = Vec::new();
+        if let Some(&first) = words.first() {
+            let (lo, hi) = prefix_range_for(first);
+            out.push(SongCandidateQuery::Prefix(lo, hi));
+        }
+        return out;
+    }
+    let fts_terms: Vec<String> = words
+        .iter()
+        .filter(|w| w.chars().count() >= 3)
+        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .collect();
+    let mut out = Vec::new();
+    if fts_terms.is_empty() {
+        if let Some(&first) = words.first() {
+            let (lo, hi) = prefix_range_for(first);
+            out.push(SongCandidateQuery::Prefix(lo, hi));
+        }
+    } else {
+        out.push(SongCandidateQuery::Fts(fts_terms.join(" AND ")));
+        // Single squashed tokens like "tinfield" / "acdc" may span punctuation
+        // in `search_text`; cover their 2-char leading prefix via `track_title`.
+        if words.len() == 1 {
+            let lead: String = typed.spaced.chars().take(2).collect();
+            let (lo, hi) = prefix_range_for(&lead);
+            out.push(SongCandidateQuery::Prefix(lo, hi));
+        }
+    }
+    out
+}
+
+/// Production `library.search` SQL statements executed for `text`.
+#[cfg(feature = "test-helpers")]
+pub fn song_search_sql_for(text: &str) -> Vec<&'static str> {
+    song_candidate_queries(&Typed::of(text))
+        .into_iter()
+        .map(|q| match q {
+            SongCandidateQuery::Bare => SQL_SONG_BARE_RANGE,
+            SongCandidateQuery::Prefix(..) => SQL_SONG_PREFIX_RANGE,
+            SongCandidateQuery::Fts(..) => SQL_SONG_FTS_MATCH,
+        })
+        .collect()
+}
+
 fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked, Error> {
-    // Match the display title: punctuation or spaces can split a typed word
-    // anywhere in the stored title. Check liveness only for matching tiers.
+    // Narrow candidates via `track_title` prefix range (`< 3` chars / bare) or
+    // `search_text` trigram (`>= 3` chars), then rank with Rust tiers.
+    let mut seen: HashSet<i64> = HashSet::new();
     let mut titled = Vec::new();
-    let mut statement =
-        connection.prepare("SELECT id, display_title FROM track WHERE filed_title IS NOT NULL")?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let title = text(row.get_ref(1)?);
-        if let Some(tier) = typed.tier(title) {
-            titled.push((row.get::<_, i64>(0)?, tier, title.to_owned()));
+    let mut collect = |rows: &mut rusqlite::Rows<'_>| -> Result<(), Error> {
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if !seen.insert(id) {
+                continue;
+            }
+            let title = text(row.get_ref(1)?);
+            if let Some(tier) = typed.tier(title) {
+                titled.push((id, tier, title.to_owned()));
+            }
+        }
+        Ok(())
+    };
+    for query in song_candidate_queries(typed) {
+        match query {
+            SongCandidateQuery::Bare => {
+                let mut stmt = connection.prepare_cached(SQL_SONG_BARE_RANGE)?;
+                let mut rows = stmt.query([])?;
+                collect(&mut rows)?;
+            }
+            SongCandidateQuery::Prefix(lo, hi) => {
+                let mut stmt = connection.prepare_cached(SQL_SONG_PREFIX_RANGE)?;
+                let mut rows = stmt.query((lo, hi))?;
+                collect(&mut rows)?;
+            }
+            SongCandidateQuery::Fts(expr) => {
+                let mut stmt = connection.prepare_cached(SQL_SONG_FTS_MATCH)?;
+                let mut rows = stmt.query([expr])?;
+                collect(&mut rows)?;
+            }
         }
     }
     titled.sort_by_key(|(_, tier, _)| *tier);

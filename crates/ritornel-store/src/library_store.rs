@@ -370,6 +370,33 @@ impl CatalogProjection<'_> {
     }
 }
 
+/// What [`LibraryStore::commit_history_projection`] passes into the
+/// authorizer-guarded history projection closure.
+#[derive(Debug)]
+pub struct HistoryProjection<'a> {
+    connection: &'a Connection,
+    rev: i64,
+    now_ms: i64,
+}
+
+impl HistoryProjection<'_> {
+    /// The guarded writer connection (blocking writes to all durable tables
+    /// and non-`plays` catalog tables).
+    pub fn connection(&self) -> &Connection {
+        self.connection
+    }
+
+    /// The library revision stamped on projected rows.
+    pub fn rev(&self) -> i64 {
+        self.rev
+    }
+
+    /// The hub wall-clock timestamp for this write transaction.
+    pub fn now_ms(&self) -> i64 {
+        self.now_ms
+    }
+}
+
 /// The outcome of [`LibraryStore::commit_catalog_projection`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogProjectionCommit<T> {
@@ -1040,7 +1067,7 @@ impl LibraryStore {
             }
 
             let (output, mut delta) = {
-                let guard = CatalogAuthorizerGuard::install(tx.conn)?;
+                let guard = CatalogAuthorizerGuard::install_catalog(tx.conn)?;
                 let projection = CatalogProjection {
                     connection: guard.connection,
                     rev,
@@ -1048,12 +1075,13 @@ impl LibraryStore {
                 project(&projection, &allocated)?
             };
 
-            apply_catalog_durable_delta(tx.conn, rev, &delta)?;
+            let moved_recordings = apply_catalog_durable_delta(tx.conn, rev, &delta)?;
             let history = &mut delta.history;
             history.everything |= delta.align_source_items;
             history
                 .source_items
                 .extend(delta.bindings.iter().map(|b| b.source_item_id));
+            history.entities.extend(moved_recordings);
             tx.conn.execute(
                 "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
                 [current_catalog_rev],
@@ -1112,6 +1140,104 @@ impl LibraryStore {
                 output: Some(output),
                 delta: Some(delta),
             })
+        })
+    }
+
+    /// Sets `library_meta.history_rebuild_pending = 1` in store-owned code
+    /// unless `if_no_receipt` has already been committed.
+    pub fn start_history_rebuild(
+        &self,
+        request: WriteRequest,
+        if_no_receipt: Option<Command>,
+    ) -> Result<(), Error> {
+        let written = self.write(request, move |write| {
+            write.mark_non_catalog();
+            write.changes_nothing_shown();
+            if let Some(command) = &if_no_receipt
+                && write.stored_receipt(command)?.is_some()
+            {
+                return Err(Error::Unchanged);
+            }
+            write.connection().execute(
+                "UPDATE library_meta SET history_rebuild_pending = 1 WHERE id = 1",
+                [],
+            )?;
+            Ok(String::new())
+        });
+        written.map(|_| ())
+    }
+
+    /// Runs `work` inside one write transaction under the history-projection
+    /// `SQLITE_DENY` authorizer (blocking all durable tables including
+    /// `library_meta` and all non-`plays` catalog tables), optionally updates
+    /// `library_meta.history_rebuild_pending` in store-owned code after the
+    /// authorizer drops, and records `library_revision`.
+    pub fn commit_history_projection<F>(
+        &self,
+        request: WriteRequest,
+        clear_pending: bool,
+        touched: InvalidationSet,
+        work: F,
+    ) -> Result<Written, Error>
+    where
+        F: FnOnce(&HistoryProjection<'_>) -> Result<String, Error> + Send + 'static,
+    {
+        let (clock, hub) = (Arc::clone(&self.clock), self.hub);
+        let on_commit = self.on_commit.get("commit hook lock poisoned")?;
+        self.writer.call(move |connection| {
+            let tx = ImmediateTx::begin(connection)?;
+            if let Some(command) = &request.command
+                && let Some(written) = stored_receipt(tx.conn, command)?
+            {
+                return Ok(written);
+            }
+            let (rev, catalog_revision) = take_revision(tx.conn, hub)?;
+            let now_ms = clock.now_ms();
+            let result_json = {
+                let guard = AuthorizerGuard::install(tx.conn, history_projection_authorizer)?;
+                let projection = HistoryProjection {
+                    connection: guard.connection,
+                    rev,
+                    now_ms,
+                };
+                work(&projection)?
+            };
+            if clear_pending {
+                tx.conn.execute(
+                    "UPDATE library_meta SET history_rebuild_pending = 0 WHERE id = 1",
+                    [],
+                )?;
+            }
+            record_revision(
+                tx.conn,
+                rev,
+                catalog_revision,
+                now_ms,
+                &request,
+                &result_json,
+            )?;
+            tx.commit()?;
+            let shown = !touched.is_empty();
+            let written = Written {
+                revision: rev,
+                catalog_revision,
+                result_json,
+                replayed: false,
+                touched,
+            };
+            if let Some(hook) = on_commit {
+                fire_commit_hook(
+                    &hook,
+                    Committed {
+                        revision: written.revision,
+                        catalog_revision: written.catalog_revision,
+                        method: request.method,
+                        shown,
+                        touched: written.touched,
+                    },
+                );
+            }
+            Ok(written)
         })
     }
 
@@ -1313,26 +1439,37 @@ impl Drop for ImmediateTx<'_> {
     }
 }
 
-/// RAII guard installing the catalog-projection `SQLITE_DENY` authorizer and
-/// flushing the prepared statement cache on entry and exit (including unwinds).
-struct CatalogAuthorizerGuard<'a> {
+/// RAII guard installing a projection `SQLITE_DENY` authorizer and flushing
+/// the prepared statement cache on entry and exit (including unwinds).
+struct AuthorizerGuard<'a> {
     connection: &'a mut Connection,
 }
 
-impl<'a> CatalogAuthorizerGuard<'a> {
-    fn install(connection: &'a mut Connection) -> Result<Self, Error> {
-        connection.authorizer(Some(catalog_projection_authorizer))?;
+impl<'a> AuthorizerGuard<'a> {
+    fn install(
+        connection: &'a mut Connection,
+        authorizer: fn(AuthContext<'_>) -> Authorization,
+    ) -> Result<Self, Error> {
+        connection.authorizer(Some(authorizer))?;
         connection.flush_prepared_statement_cache();
         Ok(Self { connection })
     }
 }
 
-impl Drop for CatalogAuthorizerGuard<'_> {
+impl Drop for AuthorizerGuard<'_> {
     fn drop(&mut self) {
         let _ = self
             .connection
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         self.connection.flush_prepared_statement_cache();
+    }
+}
+
+type CatalogAuthorizerGuard<'a> = AuthorizerGuard<'a>;
+
+impl<'a> CatalogAuthorizerGuard<'a> {
+    fn install_catalog(connection: &'a mut Connection) -> Result<Self, Error> {
+        Self::install(connection, catalog_projection_authorizer)
     }
 }
 
@@ -1377,11 +1514,47 @@ fn catalog_projection_authorizer(ctx: AuthContext<'_>) -> Authorization {
     }
 }
 
+fn is_history_projection_table(name: &str) -> bool {
+    library_table(name).is_some_and(|entry| entry.role == LibraryTableRole::DerivedHistory)
+}
+
+/// SQLite `SQLITE_DENY` authorizer installed while history projection SQL runs.
+///
+/// Allows writes to `derived_history` tables plus `UPDATE` of `plays` on
+/// `track` and `release` on `main`; denies every durable table (including
+/// `library_meta`), all other `derived_catalog` tables/columns, `PRAGMA`,
+/// `ATTACH`, transactions/savepoints, and DDL.
+fn history_projection_authorizer(ctx: AuthContext<'_>) -> Authorization {
+    let on_main = ctx.database_name.is_none_or(|db| db == "main");
+    match ctx.action {
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Function { .. }
+        | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Insert { table_name } | AuthAction::Delete { table_name }
+            if on_main && is_history_projection_table(table_name) =>
+        {
+            Authorization::Allow
+        }
+        AuthAction::Update {
+            table_name,
+            column_name,
+        } if on_main
+            && (is_history_projection_table(table_name)
+                || (matches!(table_name, "track" | "release") && column_name == "plays")) =>
+        {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
+}
+
 fn apply_catalog_durable_delta(
     connection: &Connection,
     rev: i64,
     delta: &CatalogDurableDelta,
-) -> Result<(), Error> {
+) -> Result<Vec<i64>, Error> {
+    let mut moved_recordings = Vec::new();
     for (artist_id, old_value) in &delta.stale_artist_key_deletes {
         connection
             .prepare_cached(
@@ -1400,6 +1573,22 @@ fn apply_catalog_durable_delta(
             .execute((kind, value, artist_id, normalizer_version, rev))?;
     }
     for binding in &delta.bindings {
+        if let Some(old_rec) = connection
+            .prepare_cached(
+                "SELECT coalesce(s.successor_id, a.recording_id)
+                 FROM placement a
+                 LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+                 WHERE a.source_item_id = ?1",
+            )?
+            .query_row([binding.source_item_id], sql_row::scalar::<i64>)
+            .optional()?
+            && old_rec != binding.effective_recording_id
+        {
+            moved_recordings.push(old_rec);
+            moved_recordings.push(binding.effective_recording_id);
+        } else if !moved_recordings.contains(&binding.effective_recording_id) {
+            moved_recordings.push(binding.effective_recording_id);
+        }
         connection
             .prepare_cached(
                 "INSERT INTO placement
@@ -1480,7 +1669,7 @@ fn apply_catalog_durable_delta(
             (normalizer_version, DERIVED_SCHEMA_VERSION),
         )?;
     }
-    Ok(())
+    Ok(moved_recordings)
 }
 
 fn fire_commit_hook(hook: &CommitHook, committed: Committed) {
@@ -3181,6 +3370,81 @@ mod tests {
             let meta = store.meta().unwrap();
             assert_eq!(meta.revision, 5);
             assert_eq!(catalog_watermarks(&store), (5, 2));
+        }
+
+        #[test]
+        fn history_projection_authorizer_blocks_durable_and_allows_derived_history() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            store
+                .start_history_rebuild(request("history.rebuild.start", None), None)
+                .unwrap();
+
+            let probes: Vec<(&'static str, LibraryTableRole, String, String)> = store
+                .read(|conn| {
+                    Ok(crate::LIBRARY_TABLES
+                        .iter()
+                        .filter(|entry| entry.role != LibraryTableRole::DerivedHistory)
+                        .map(|entry| {
+                            (
+                                entry.name,
+                                entry.role,
+                                insert_stmt_for(conn, entry.name),
+                                update_stmt_for(conn, entry.name),
+                            )
+                        })
+                        .collect())
+                })
+                .unwrap();
+
+            store
+                .commit_history_projection(
+                    request("history.rebuild.finish", None),
+                    true,
+                    InvalidationSet::STATS,
+                    move |projection| {
+                        let conn = projection.connection();
+                        let mut durable_checked = 0usize;
+                        let mut catalog_checked = 0usize;
+                        for (name, role, ins, upd) in &probes {
+                            if role.is_durable() {
+                                durable_checked += 1;
+                            } else {
+                                catalog_checked += 1;
+                            }
+                            assert_auth_denied(conn.execute(ins, []), &format!("INSERT {name}"));
+                            assert_auth_denied(conn.execute(upd, []), &format!("UPDATE {name}"));
+                            assert_auth_denied(
+                                conn.execute(&format!("DELETE FROM \"{name}\" WHERE 0"), []),
+                                &format!("DELETE {name}"),
+                            );
+                        }
+                        assert_eq!(durable_checked, 43);
+                        assert_eq!(catalog_checked, 10);
+                        assert_auth_denied(
+                            conn.execute("PRAGMA foreign_keys = OFF", []),
+                            "PRAGMA foreign_keys",
+                        );
+                        conn.execute("UPDATE track SET plays = 0 WHERE 0", [])
+                            .expect("UPDATE track.plays");
+                        conn.execute("UPDATE release SET plays = 0 WHERE 0", [])
+                            .expect("UPDATE release.plays");
+                        conn.execute("DELETE FROM play_event WHERE 0", [])
+                            .expect("DELETE play_event");
+                        Ok("{}".to_owned())
+                    },
+                )
+                .unwrap();
+
+            let pending: bool = store
+                .read(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT history_rebuild_pending FROM library_meta WHERE id = 1",
+                        [],
+                        sql_row::scalar,
+                    )?)
+                })
+                .unwrap();
+            assert!(!pending);
         }
     }
 }

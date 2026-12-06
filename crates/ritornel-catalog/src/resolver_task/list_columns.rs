@@ -18,6 +18,10 @@ pub(super) struct ProjectedRows<'a> {
     pub(super) groups: &'a [i64],
     pub(super) releases: &'a [i64],
     pub(super) appearances: &'a [i64],
+    pub(super) full_sync: bool,
+    pub(super) departed_releases: &'a [i64],
+    pub(super) departed_tracks: &'a [i64],
+    pub(super) dirty_tiles: &'a HashSet<i64>,
 }
 
 struct LiveRel<'a> {
@@ -252,7 +256,7 @@ pub(super) fn project(
         }
     }
 
-    clear_stale_releases(conn, rev, &live_rels)?;
+    clear_stale_releases(conn, rev, &live_rels, rows)?;
 
     let mut live_artist_ids: HashSet<i64> = HashSet::with_capacity(res.artists.len());
     let mut update_artist = conn.prepare_cached(
@@ -316,24 +320,47 @@ pub(super) fn project(
             rev,
         ))?;
     }
-    clear_stale_tracks(conn, rev, &live_app_ids)?;
-    sync_shelves(conn, rev, &desired_shelves)?;
+    clear_stale_tracks(conn, rev, &live_app_ids, rows)?;
+    sync_shelves(conn, rev, &desired_shelves, rows)?;
 
     Ok(())
+}
+
+fn stale_ids(
+    conn: &CatalogProjection<'_>,
+    full_sync: bool,
+    scan_sql: &str,
+    departed: &[i64],
+    live: &HashSet<i64>,
+) -> Result<Vec<i64>, Error> {
+    if full_sync {
+        let mut stmt = conn.prepare_cached(scan_sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        Ok(rows
+            .filter_map(|r| r.ok().filter(|id| !live.contains(id)))
+            .collect())
+    } else {
+        Ok(departed
+            .iter()
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect())
+    }
 }
 
 fn clear_stale_releases(
     conn: &CatalogProjection<'_>,
     rev: i64,
     live: &HashSet<i64>,
+    rows: &ProjectedRows<'_>,
 ) -> Result<(), Error> {
-    let stale: Vec<i64> = {
-        let mut stmt = conn
-            .prepare_cached("SELECT id FROM release WHERE listed <> 0 OR tile_key IS NOT NULL")?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        rows.filter_map(|r| r.ok().filter(|id| !live.contains(id)))
-            .collect()
-    };
+    let stale = stale_ids(
+        conn,
+        rows.full_sync,
+        "SELECT id FROM release WHERE listed <> 0 OR tile_key IS NOT NULL",
+        rows.departed_releases,
+        live,
+    )?;
     let mut clear = conn.prepare_cached(
         "UPDATE release
          SET tile_key = NULL, listed = 0, filed_artist = NULL, filed_title = NULL,
@@ -351,13 +378,13 @@ fn clear_stale_artists(
     rev: i64,
     live: &HashSet<i64>,
 ) -> Result<(), Error> {
-    let stale: Vec<i64> = {
-        let mut stmt = conn
-            .prepare_cached("SELECT id FROM artist WHERE listed <> 0 OR filed_name IS NOT NULL")?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        rows.filter_map(|r| r.ok().filter(|id| !live.contains(id)))
-            .collect()
-    };
+    let stale = stale_ids(
+        conn,
+        true,
+        "SELECT id FROM artist WHERE listed <> 0 OR filed_name IS NOT NULL",
+        &[],
+        live,
+    )?;
     let mut clear = conn.prepare_cached(
         "UPDATE artist SET listed = 0, filed_name = NULL, rev = ?2 WHERE id = ?1",
     )?;
@@ -371,14 +398,15 @@ fn clear_stale_tracks(
     conn: &CatalogProjection<'_>,
     rev: i64,
     live: &HashSet<i64>,
+    rows: &ProjectedRows<'_>,
 ) -> Result<(), Error> {
-    let stale: Vec<i64> = {
-        let mut stmt = conn
-            .prepare_cached("SELECT id FROM track WHERE listed <> 0 OR filed_title IS NOT NULL")?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        rows.filter_map(|r| r.ok().filter(|id| !live.contains(id)))
-            .collect()
-    };
+    let stale = stale_ids(
+        conn,
+        rows.full_sync,
+        "SELECT id FROM track WHERE listed <> 0 OR filed_title IS NOT NULL",
+        rows.departed_tracks,
+        live,
+    )?;
     let mut clear = conn.prepare_cached(
         "UPDATE track
          SET listed = 0, filed_title = NULL, filed_album_artist = NULL,
@@ -395,15 +423,31 @@ fn sync_shelves(
     conn: &CatalogProjection<'_>,
     rev: i64,
     desired: &HashMap<(i64, i64), (i64, Option<i64>, String)>,
+    rows: &ProjectedRows<'_>,
 ) -> Result<(), Error> {
-    let existing: HashMap<(i64, i64), (i64, Option<i64>, String)> = {
+    if !rows.full_sync && rows.dirty_tiles.is_empty() {
+        return Ok(());
+    }
+    let existing: HashMap<(i64, i64), (i64, Option<i64>, String)> = if rows.full_sync {
         let mut stmt = conn.prepare_cached(
             "SELECT artist_id, tile_key, shelf, year, filed_title FROM artist_tile_shelf",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let found = stmt.query_map([], |r| {
             Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?, r.get(4)?)))
         })?;
-        rows.collect::<Result<_, _>>()?
+        found.collect::<Result<_, _>>()?
+    } else {
+        let tiles: Vec<i64> = rows.dirty_tiles.iter().copied().collect();
+        let json = serde_json::to_string(&tiles)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT artist_id, tile_key, shelf, year, filed_title
+             FROM artist_tile_shelf
+             WHERE tile_key IN (SELECT value FROM json_each(?1))",
+        )?;
+        let found = stmt.query_map([json], |r| {
+            Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?, r.get(4)?)))
+        })?;
+        found.collect::<Result<_, _>>()?
     };
     let mut del = conn
         .prepare_cached("DELETE FROM artist_tile_shelf WHERE artist_id = ?1 AND tile_key = ?2")?;
@@ -422,6 +466,9 @@ fn sync_shelves(
            rev = excluded.rev",
     )?;
     for (&(aid, tk), val) in desired {
+        if !rows.full_sync && !rows.dirty_tiles.contains(&tk) {
+            continue;
+        }
         if existing.get(&(aid, tk)) != Some(val) {
             upsert.execute((aid, val.0, val.1, &val.2, tk, rev))?;
         }
