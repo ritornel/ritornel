@@ -42,6 +42,7 @@
 //! without the file belongs to the data directory of the earliest backup in
 //! it, and a place whose owner is in doubt is written to by no one.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
@@ -49,18 +50,19 @@ use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 use ritornel_contract::local::Preparing;
 use ritornel_contract::{BackupReason, Id};
 use ritornel_engine::backup::{
-    Database, MigrationState, Pending, copy_database, hold_sending, pending_migrations,
-    recorded_id, unbind_scrobbling,
+    Database, MigrationState, OnlineLibraryBackup, Pending, copy_database, copy_durable_server,
+    copy_online_library, hold_sending, pending_migrations, recorded_id, recorded_schema,
+    sha256_file, unbind_scrobbling,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tracing::{info, warn};
 
 use crate::data_dir::DataDir;
 use crate::error::io_error;
 use crate::platform::{
-    close_to_others, create_new_private_dir, create_private_dir, create_private_file,
-    no_hard_links, plain_path, rename_dir, rename_new_file, sync_dir,
+    OpenedSubdir, close_to_others, create_new_private_dir, create_private_dir, create_private_file,
+    is_non_dir_or_link_error, no_hard_links, open_root_subdir, open_subdir_no_follow, plain_path,
+    rename_dir, rename_new_file, same_opened_file, sync_dir,
 };
 
 /// The version of `backup.json`.
@@ -130,6 +132,9 @@ To look inside without changing anything: sqlite3 -readonly library.db
     )
 }
 
+/// Default number of on-demand backups retained when pruning an owned folder.
+const DEFAULT_KEEP: usize = 30;
+
 /// What the README adds when the server copied scrobbles to Last.fm.
 const UNBOUND: &str = "
 This server scrobbles to Last.fm. A server started on this backup, wherever
@@ -143,6 +148,19 @@ const HELD: &str = "
 This library has a Last.fm account. A server started on it scrobbles nothing
 to Last.fm until that account has imported from there, which it does by
 itself: Last.fm may already have taken plays after the backup was taken.
+";
+
+#[cfg(feature = "lastfm")]
+const LASTFM_ENV: &str = ritornel_lastfm::CREDENTIALS_FILE;
+#[cfg(not(feature = "lastfm"))]
+const LASTFM_ENV: &str = "lastfm.env";
+
+/// What the README always explains about Last.fm API credentials.
+const OMIT_CREDENTIALS: &str = "
+Last.fm API credentials (SCROBL_API_KEY, SCROBL_API_SECRET, and lastfm.env)
+are never written into backups. If you used Last.fm scrobbling or history
+import, set SCROBL_API_KEY and SCROBL_API_SECRET or place lastfm.env in the
+restored data directory before starting the server.
 ";
 
 /// A backup that could not be taken.
@@ -166,6 +184,8 @@ pub(crate) enum BackupError {
     Unclear { place: PathBuf, why: String },
     /// Another backup is being taken.
     Busy,
+    /// Catalog projection or history rebuild is still settling.
+    Settling,
     /// A file could not be written.
     Io {
         doing: &'static str,
@@ -216,6 +236,9 @@ impl fmt::Display for BackupError {
                 marker = plain_path(&place.join(OWNER_FILE)).display(),
             ),
             Self::Busy => f.write_str("a backup is already being taken"),
+            Self::Settling => f.write_str(
+                "library catalog projection or history rebuild is settling; retry shortly",
+            ),
             Self::Io {
                 doing,
                 path,
@@ -303,8 +326,16 @@ impl Backups {
     ) -> Result<Taken, BackupError> {
         let place = self.place.as_deref().ok_or(BackupError::NoPlace)?;
         let _taking = self.taking.try_lock().map_err(|_| BackupError::Busy)?;
-        let _both = self.both.write().unwrap_or_else(PoisonError::into_inner);
-        to_place(dir, place, at_ms, reason, about)
+        let taken = {
+            let _both = self.both.write().unwrap_or_else(PoisonError::into_inner);
+            to_place(dir, place, at_ms, reason, about)?
+        };
+        if reason == BackupReason::OnDemand
+            && let Err(error) = prune(place, dir.root(), DEFAULT_KEEP, Some(&taken.path))
+        {
+            warn!(%error, "could not prune older backups");
+        }
+        Ok(taken)
     }
 }
 
@@ -403,8 +434,7 @@ fn owner(place: &Path) -> Result<Owner, BackupError> {
     inferred(place)
 }
 
-/// The data directory on the first line of [`OWNER_FILE`], as an editor
-/// may leave it: after a byte-order mark, and ending in `\r\n`.
+/// The data directory on the first line of [`OWNER_FILE`].
 fn named(place: &Path, file: &Path) -> Result<PathBuf, BackupError> {
     let bytes = std::fs::read(file)
         .map_err(|error| unclear(place, format!("cannot read {OWNER_FILE}: {error}")))?;
@@ -474,22 +504,71 @@ fn inferred(place: &Path) -> Result<Owner, BackupError> {
     Ok(Owner::Inferred(from.clone()))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ProducerVersions {
+    catalog: i64,
+    resolver: i64,
+    normalizer: i64,
+    extractor: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ManifestSchemas {
+    server: Option<i64>,
+    library: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    derived_schema: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    normalizer: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    producer: Option<ProducerVersions>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Manifest {
+    format: String,
+    version: u32,
+    taken_at: String,
+    taken_at_ms: Option<i64>,
+    reason: String,
+    server_version: String,
+    server_id: Option<Id>,
+    library_id: Option<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    includes_derived_tables: Option<bool>,
+    schemas: Option<ManifestSchemas>,
+    files: Option<Vec<String>>,
+    digests: Option<BTreeMap<String, String>>,
+    from: Option<PathBuf>,
+    canonical_from: Option<PathBuf>,
+}
+
 /// When the backup in `folder` was taken, and from which data directory,
 /// as its `backup.json` says.
 fn taken_from(folder: &Path) -> Result<(i64, PathBuf), String> {
-    let text = std::fs::read(folder.join("backup.json"))
+    let subdir =
+        open_root_subdir(folder).map_err(|error| format!("cannot read backup.json: {error}"))?;
+    let bytes = subdir
+        .read_regular_file("backup.json", 1_048_576)
         .map_err(|error| format!("cannot read backup.json: {error}"))?;
-    let manifest: serde_json::Value = serde_json::from_slice(&text)
-        .map_err(|error| format!("backup.json is not JSON: {error}"))?;
+    let m: Manifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("backup.json is not JSON: {e}"))?;
+    taken_from_manifest(&m)
+}
+
+fn taken_from_manifest(manifest: &Manifest) -> Result<(i64, PathBuf), String> {
     let at_ms = manifest
-        .get("takenAtMs")
-        .and_then(serde_json::Value::as_i64)
+        .taken_at_ms
         .ok_or("backup.json does not say when it was taken")?;
     let from = manifest
-        .get("from")
-        .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from)
+        .canonical_from
+        .as_ref()
+        .or(manifest.from.as_ref())
         .filter(|from| from.is_absolute())
+        .cloned()
         .ok_or("backup.json does not name the data directory it was taken from")?;
     Ok((at_ms, from))
 }
@@ -988,10 +1067,12 @@ fn fill(
     into: &Path,
     at_ms: i64,
     reason: BackupReason,
-    about: About,
+    mut about: About,
 ) -> Result<(), BackupError> {
     let mut files = Vec::new();
+    let mut digests = BTreeMap::new();
     let (mut held, mut unbound) = (false, false);
+    let (mut derived_schema, mut snapshot_normalizer) = (None, None);
     for (name, source) in [
         ("server.db", dir.server_db()),
         ("library.db", dir.library_db()),
@@ -1001,57 +1082,122 @@ fn fill(
         // which holds who it is, and of one that holds a library none
         // without library.db.
         if !present(&source)? {
-            let required = match name {
-                "server.db" => about.server_id.is_some(),
-                _ => about.library_id.is_some(),
-            };
-            if required {
-                return Err(BackupError::Io {
-                    doing: "copy",
-                    path: source.clone(),
-                    source: std::io::Error::from(std::io::ErrorKind::NotFound),
-                });
+            if (name == "server.db" && about.server_id.is_some())
+                || (name != "server.db" && about.library_id.is_some())
+            {
+                return Err(io("copy", &source)(std::io::ErrorKind::NotFound.into()));
             }
             continue;
         }
         let copy = into.join(name);
-        copy_database(&source, &copy).map_err(|error| BackupError::Copy(name, error))?;
-        if name == "library.db" {
-            // Put back, it holds plays Last.fm may have taken since.
-            held = hold_sending(&copy, at_ms).map_err(|error| BackupError::Copy(name, error))?;
+        let copy_err = |error| BackupError::Copy(name, error);
+        if reason == BackupReason::OnDemand {
+            if name == "library.db" {
+                match copy_online_library(&source, &copy, at_ms).map_err(copy_err)? {
+                    OnlineLibraryBackup::Settling => return Err(BackupError::Settling),
+                    OnlineLibraryBackup::Copied {
+                        held: h,
+                        derived_schema: ds,
+                        normalizer: nv,
+                    } => {
+                        held = h;
+                        derived_schema = ds;
+                        snapshot_normalizer = nv;
+                    }
+                }
+                about.library_id = recorded_id(&copy, Database::Library)
+                    .map_err(copy_err)?
+                    .or(about.library_id);
+                about.library_schema = recorded_schema(&copy)
+                    .map_err(copy_err)?
+                    .or(about.library_schema);
+            } else {
+                unbound = copy_durable_server(&source, &copy).map_err(copy_err)?;
+                about.server_id = recorded_id(&copy, Database::Server)
+                    .map_err(copy_err)?
+                    .or(about.server_id);
+                about.server_schema = recorded_schema(&copy)
+                    .map_err(copy_err)?
+                    .or(about.server_schema);
+            }
         } else {
-            // Put back, it scrobbles nothing until the owner says so: the
-            // server it was taken from may still be scrobbling.
-            unbound = unbind_scrobbling(&copy).map_err(|error| BackupError::Copy(name, error))?;
+            copy_database(&source, &copy).map_err(copy_err)?;
+            if name == "library.db" {
+                held = hold_sending(&copy, at_ms).map_err(copy_err)?;
+            } else {
+                unbound = unbind_scrobbling(&copy).map_err(copy_err)?;
+            }
         }
         // SQLite makes a file anyone may read, and server.db holds this
         // server's signing key.
         close_to_others(&copy).map_err(io("close", &copy))?;
-        files.push(name);
+        digests.insert(name.to_owned(), sha256_file(&copy).map_err(copy_err)?);
+        files.push(name.to_owned());
     }
     let config = dir.config_toml();
-    if present(&config)? {
-        // Read and written again, so that the copy is the owner's alone and
-        // can be synced whatever the file's own mode.
-        let text = std::fs::read(&config).map_err(io("read", &config))?;
-        write_synced(&into.join("config.toml"), &text)?;
-        files.push("config.toml");
+    let lfm_env = dir.root().join(LASTFM_ENV);
+    match std::fs::File::open(&config) {
+        Ok(file) => {
+            use std::io::Read as _;
+            let meta = file.metadata().map_err(io("inspect", &config))?;
+            let bad = |msg| io("copy", &config)(std::io::Error::other(msg));
+            if !meta.is_file() || same_opened_file(&file, &lfm_env).unwrap_or(true) {
+                return Err(bad("config.toml aliases lastfm.env or is not a file"));
+            }
+            let mut raw = Vec::new();
+            file.take(1_048_577)
+                .read_to_end(&mut raw)
+                .map_err(io("read", &config))?;
+            if raw.len() > 1_048_576 {
+                return Err(bad("config.toml exceeds 1 MiB"));
+            }
+            if !raw.is_empty() {
+                let text = std::str::from_utf8(&raw).map_err(|_| bad("not UTF-8"))?;
+                crate::config::validate_toml(text).map_err(|_| bad("invalid config.toml"))?;
+                let copy = into.join("config.toml");
+                write_synced(&copy, text.as_bytes())?;
+                let hash = sha256_file(&copy).map_err(|e| BackupError::Copy("config.toml", e))?;
+                digests.insert("config.toml".to_owned(), hash);
+                files.push("config.toml".to_owned());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io("read", &config)(error)),
     }
-    let manifest = json!({
-        "format": "ritornel-backup",
-        "version": MANIFEST_VERSION,
-        "takenAt": crate::logs::utc(at_ms),
-        "takenAtMs": at_ms,
-        "reason": reason.as_str(),
-        "serverVersion": env!("RITORNEL_VERSION_DISPLAY"),
-        "serverId": about.server_id,
-        "libraryId": about.library_id,
-        "schemas": { "server": about.server_schema, "library": about.library_schema },
-        "files": files,
-        "from": dir.root().to_string_lossy(),
-    });
-    let text = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-    write_synced(&into.join("backup.json"), text.as_bytes())?;
+    let producer = (reason == BackupReason::OnDemand && about.library_schema.is_some()).then_some(
+        ProducerVersions {
+            catalog: ritornel_engine::CATALOG_VERSION,
+            resolver: ritornel_engine::RESOLVER_VERSION,
+            normalizer: ritornel_engine::NORMALIZER_VERSION,
+            extractor: ritornel_engine::EXTRACTOR_VERSION,
+        },
+    );
+    let manifest = Manifest {
+        format: "ritornel-backup".to_owned(),
+        version: MANIFEST_VERSION,
+        taken_at: crate::logs::utc(at_ms),
+        taken_at_ms: Some(at_ms),
+        reason: reason.as_str().to_owned(),
+        server_version: env!("RITORNEL_VERSION_DISPLAY").to_owned(),
+        server_id: about.server_id,
+        library_id: about.library_id,
+        includes_derived_tables: Some(true),
+        schemas: Some(ManifestSchemas {
+            server: about.server_schema,
+            library: about.library_schema,
+            derived_schema,
+            normalizer: snapshot_normalizer,
+            producer,
+        }),
+        files: Some(files),
+        digests: Some(digests),
+        from: Some(dir.root().to_path_buf()),
+        canonical_from: Some(resolved(dir.root())),
+    };
+    let manifest_path = into.join("backup.json");
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|error| io("encode", &manifest_path)(std::io::Error::other(error)))?;
+    write_synced(&manifest_path, text.as_bytes())?;
     let mut readme = readme(dir.root(), about);
     if unbound {
         readme.push_str(UNBOUND);
@@ -1059,7 +1205,143 @@ fn fill(
     if held {
         readme.push_str(HELD);
     }
+    readme.push_str(OMIT_CREDENTIALS);
     write_synced(&into.join("README.txt"), readme.as_bytes())
+}
+
+fn skip_invalid<T>(res: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_non_dir_or_link_error(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn validate_backup_dir(
+    subdir: &OpenedSubdir,
+    expected_from: &Path,
+) -> std::io::Result<Option<(Manifest, Vec<String>)>> {
+    let Some(raw) = skip_invalid(subdir.read_regular_file("backup.json", 1_048_576))? else {
+        return Ok(None);
+    };
+    let Ok(m) = serde_json::from_slice::<Manifest>(&raw) else {
+        return Ok(None);
+    };
+    if m.format != "ritornel-backup"
+        || m.version != MANIFEST_VERSION
+        || m.reason != BackupReason::OnDemand.as_str()
+        || m.includes_derived_tables != Some(true)
+        || !taken_from_manifest(&m).is_ok_and(|(_, from)| same_dir(&from, expected_from))
+    {
+        return Ok(None);
+    }
+    let (Some(files), Some(digests)) = (m.files.as_deref(), m.digests.as_ref()) else {
+        return Ok(None);
+    };
+    let set: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    let allowed = |f: &&str| matches!(*f, "server.db" | "library.db" | "config.toml");
+    let valid_digests = digests.len() == set.len()
+        && set.iter().all(|n| {
+            digests
+                .get(*n)
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+    if set.len() != files.len()
+        || !set.contains("server.db")
+        || !set.iter().all(allowed)
+        || !valid_digests
+    {
+        return Ok(None);
+    }
+    let Some(actual) = skip_invalid(subdir.list_regular_files())? else {
+        return Ok(None);
+    };
+    let seen: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    let complete = seen.len() == set.len() + 2
+        && seen.contains("backup.json")
+        && seen.contains("README.txt")
+        && set.iter().all(|f| seen.contains(*f));
+    Ok(complete.then_some((m, actual)))
+}
+
+fn is_backup_folder_name(s: &str) -> bool {
+    let digits = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
+    s.strip_prefix("ritornel-backup-").is_some_and(|rest| {
+        let (ts, suf) = rest.split_at(rest.len().min(17));
+        let mut p = ts.split('-').map(str::len);
+        ts.len() == 17
+            && ts.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+            && [p.next(), p.next(), p.next(), p.next()] == [Some(4), Some(2), Some(2), Some(6)]
+            && (suf.is_empty() || suf.strip_prefix('-').is_some_and(digits))
+    })
+}
+
+/// Prunes older on-demand backups in `place` owned by `data_dir`, keeping the
+/// `keep` newest. Refuses folders lacking [`OWNER_FILE`], owned by another data
+/// directory, or whose owner cannot be verified, and never removes sibling
+/// files, unrelated directories, partial/corrupt folders, or foreign backups.
+pub(crate) fn prune(
+    place: &Path,
+    data_dir: &Path,
+    keep: usize,
+    exclude: Option<&Path>,
+) -> Result<usize, BackupError> {
+    let ours = resolved(data_dir);
+    let excluded = exclude.map(resolved);
+    match owner(place)? {
+        Owner::Named(owner) if same_dir(&owner, &ours) => {}
+        Owner::Named(owner) => return Err(foreign(place, owner, &ours)),
+        Owner::Inferred(_) => return Err(unclear(place, format!("missing {OWNER_FILE}"))),
+        Owner::Unknown => return Ok(0),
+    }
+    let mut saw_excluded = false;
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(place).map_err(io("list", place))? {
+        let entry = entry.map_err(io("list", place))?;
+        let raw_name = entry.file_name();
+        let Some(name_str) = raw_name.to_str().filter(|s| is_backup_folder_name(s)) else {
+            continue;
+        };
+        if excluded
+            .as_ref()
+            .is_some_and(|ex| same_dir(&entry.path(), ex))
+        {
+            saw_excluded = true;
+            continue;
+        }
+        let Some(subdir) = skip_invalid(open_subdir_no_follow(place, name_str))
+            .map_err(io("inspect", &place.join(name_str)))?
+        else {
+            continue;
+        };
+        if let Some((m, files)) =
+            validate_backup_dir(&subdir, &ours).map_err(io("inspect", &place.join(name_str)))?
+            && let Some(at_ms) = m.taken_at_ms
+        {
+            candidates.push((at_ms, name_str.to_owned(), subdir.identity(), files));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let keep_others = keep.saturating_sub(usize::from(saw_excluded));
+    let mut deleted = 0;
+    for (old_at_ms, old_name, old_id, files) in candidates.into_iter().skip(keep_others) {
+        let path = place.join(&old_name);
+        let subdir = open_subdir_no_follow(place, &old_name).map_err(io("prune", &path))?;
+        let v = validate_backup_dir(&subdir, &ours).map_err(io("prune", &path))?;
+        let unchanged = subdir.identity() == old_id
+            && v.is_some_and(|(m, cur)| m.taken_at_ms == Some(old_at_ms) && cur == files);
+        if !unchanged {
+            return Err(io("prune", &path)(std::io::Error::other("backup changed")));
+        }
+        subdir
+            .remove_verified(place, &old_name, &files, Some("backup.json"))
+            .map_err(io("prune", &path))?;
+        deleted += 1;
+    }
+    if deleted > 0 {
+        sync_dir(place).map_err(io("sync", place))?;
+    }
+    Ok(deleted)
 }
 
 /// Whether there is a file with something in it at `path`. One whose
@@ -1089,6 +1371,7 @@ mod tests {
     use std::sync::Arc;
 
     use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
+    use serde_json::json;
 
     use super::*;
     use crate::testing::Scratch;
@@ -2531,5 +2814,665 @@ mod tests {
                 .join("ritornel-backup-2025-11-21-170102-before-migration-2/server.db")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn owned_folder_pruning_preserves_siblings_foreign_backups() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let other = DataDir::prepare(scratch.path().join("other-data")).unwrap();
+        let place = elsewhere(&scratch);
+        let backups = Backups::new(Some(place.clone()));
+
+        let mut taken = Vec::new();
+        for i in 0..4_i64 {
+            taken.push(
+                backups
+                    .take(
+                        &dir,
+                        AT + i * 2_000,
+                        BackupReason::OnDemand,
+                        About::default(),
+                    )
+                    .unwrap()
+                    .path,
+            );
+        }
+        // Add sibling non-backup file, non-backup directory, partial folder,
+        // before-migration copy, unowned backup-named folder, and foreign backup.
+        let sibling_file = place.join("operator-notes.txt");
+        std::fs::write(&sibling_file, b"keep me").unwrap();
+        let unrelated_dir = place.join("manual-archive");
+        std::fs::create_dir(&unrelated_dir).unwrap();
+        std::fs::write(unrelated_dir.join("notes.txt"), b"keep dir").unwrap();
+        let partial_dir = place.join(".ritornel-backup-2025-11-21-170102.partial");
+        std::fs::create_dir(&partial_dir).unwrap();
+        let pre_mig = before_migrations(&dir, Some(&place), AT + 1_000, server_pending(), &|_| {})
+            .unwrap()
+            .taken
+            .unwrap()
+            .path;
+        let unowned_dir = place.join("ritornel-backup-2024-02-02-000000");
+        std::fs::create_dir(&unowned_dir).unwrap();
+        std::fs::write(unowned_dir.join("user-note.txt"), b"not ours").unwrap();
+        let foreign_backup = place.join("ritornel-backup-2024-01-01-000000");
+        std::fs::create_dir(&foreign_backup).unwrap();
+        std::fs::write(foreign_backup.join("server.db"), b"").unwrap();
+        std::fs::write(foreign_backup.join("README.txt"), b"foreign").unwrap();
+        std::fs::write(
+            foreign_backup.join("backup.json"),
+            serde_json::to_vec(&json!({
+                "format": "ritornel-backup",
+                "version": MANIFEST_VERSION,
+                "reason": "on_demand",
+                "takenAtMs": 1_000_i64,
+                "includesDerivedTables": true,
+                "files": ["server.db"],
+                "digests": { "server.db": "0".repeat(64) },
+                "from": other.root().to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let removed = prune(&place, dir.root(), 2, None).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!taken[0].exists());
+        assert!(!taken[1].exists());
+        assert!(taken[2].is_dir());
+        assert!(taken[3].is_dir());
+        assert!(sibling_file.is_file());
+        assert!(unrelated_dir.join("notes.txt").is_file());
+        assert!(partial_dir.is_dir());
+        assert!(pre_mig.is_dir());
+        assert!(unowned_dir.join("user-note.txt").is_file());
+        assert!(foreign_backup.is_dir());
+        assert!(place.join(OWNER_FILE).is_file());
+
+        // Pruning with a different data directory is refused and deletes nothing.
+        let err = prune(&place, other.root(), 0, None).unwrap_err();
+        assert!(matches!(err, BackupError::Foreign { .. }));
+        assert!(taken[2].is_dir());
+        assert!(taken[3].is_dir());
+
+        // A backup directory with a subdirectory named README.txt is never pruned recursively.
+        let weird = place.join("ritornel-backup-2023-01-01-000000");
+        std::fs::create_dir_all(weird.join("README.txt").join("nested")).unwrap();
+        std::fs::write(weird.join("server.db"), b"").unwrap();
+        std::fs::write(
+            weird.join("backup.json"),
+            serde_json::to_vec(&json!({
+                "format": "ritornel-backup",
+                "version": MANIFEST_VERSION,
+                "reason": "on_demand",
+                "takenAtMs": 1_000_i64,
+                "includesDerivedTables": true,
+                "files": ["server.db"],
+                "digests": { "server.db": "0".repeat(64) },
+                "from": dir.root().to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Incomplete backup (missing declared library.db on disk) never displaces a healthy backup.
+        let incomplete = place.join("ritornel-backup-2023-02-02-000000");
+        std::fs::create_dir(&incomplete).unwrap();
+        std::fs::write(incomplete.join("server.db"), b"").unwrap();
+        std::fs::write(incomplete.join("README.txt"), b"incomplete").unwrap();
+        std::fs::write(
+            incomplete.join("backup.json"),
+            serde_json::to_vec(&json!({
+                "format": "ritornel-backup",
+                "version": MANIFEST_VERSION,
+                "reason": "on_demand",
+                "takenAtMs": 2_000_i64,
+                "includesDerivedTables": true,
+                "files": ["server.db", "library.db"],
+                "digests": { "server.db": "0".repeat(64), "library.db": "0".repeat(64) },
+                "from": dir.root().to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prune(&place, dir.root(), 1, None).unwrap(), 1);
+        assert!(incomplete.is_dir());
+        assert!(weird.join("README.txt").join("nested").is_dir());
+        assert!(!taken[2].exists());
+        assert!(taken[3].is_dir());
+
+        // Pruning excludes the just-written backup even if the clock stepped backward.
+        let backdated = Backups::new(Some(place.clone()))
+            .take(&dir, 500, BackupReason::OnDemand, About::default())
+            .unwrap()
+            .path;
+        assert!(backdated.is_dir());
+        assert_eq!(prune(&place, dir.root(), 1, Some(&backdated)).unwrap(), 1);
+        assert!(backdated.is_dir());
+
+        // Pruning an unowned folder (Unknown or Inferred without OWNER_FILE) is safe.
+        let unknown = scratch.path().join("unknown-place");
+        std::fs::create_dir(&unknown).unwrap();
+        let unrelated = unknown.join("notes.txt");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        assert_eq!(prune(&unknown, dir.root(), 0, None).unwrap(), 0);
+        assert!(unrelated.is_file());
+        let legacy = unknown.join("ritornel-backup-2025-01-01-000000");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(
+            legacy.join("backup.json"),
+            serde_json::to_vec(&json!({
+                "format": "ritornel-backup",
+                "reason": "on_demand",
+                "takenAtMs": 1_000_i64,
+                "from": dir.root().to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prune(&unknown, dir.root(), 0, None),
+            Err(BackupError::Unclear { .. })
+        ));
+        assert!(legacy.is_dir());
+    }
+
+    #[test]
+    fn on_demand_backup_manifest_omits_lastfm_secrets() {
+        use ritornel_engine::LibraryStore;
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let fake_key = "test_key_never_copied_123";
+        let fake_secret = "test_secret_never_copied_456";
+        std::fs::write(
+            dir.root().join("lastfm.env"),
+            format!("SCROBL_API_KEY={fake_key}\nSCROBL_API_SECRET={fake_secret}\n"),
+        )
+        .unwrap();
+        crate::platform::close_to_others(&dir.root().join("lastfm.env")).unwrap();
+
+        {
+            let server_conn = rusqlite::Connection::open(dir.server_db()).unwrap();
+            server_conn
+                .execute(
+                    "INSERT INTO transcode_entry
+                       (cache_key, present, codec, size_bytes, file_hash, sampled_hash,
+                        created_at_ms, last_used_at_ms)
+                     VALUES ('0000000000000000000000000000000000000000000000000000000000000001',
+                             1, 'opus', 123, zeroblob(32), zeroblob(32), 1, 1)",
+                    [],
+                )
+                .unwrap();
+            server_conn
+                .execute(
+                    "INSERT INTO service_session
+                       (service, service_account_uuid, account_name, secret_session_key,
+                        subscriber, signed_in_at_ms, scrobble_from_ms, sign_in_again)
+                     VALUES ('lastfm', zeroblob(16), 'testuser', 'sk', 0, 100, 200, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        {
+            let library = LibraryStore::open(
+                &dir.library_db(),
+                server_id,
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+            )
+            .unwrap();
+            library
+                .history()
+                .ensure_service_account("lastfm", "testuser", None)
+                .unwrap();
+            library.close().unwrap();
+        }
+
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let taken = Backups::new(Some(place))
+            .take(&dir, AT, BackupReason::OnDemand, about)
+            .unwrap();
+
+        assert!(!taken.path.join("lastfm.env").exists());
+        for entry in std::fs::read_dir(&taken.path).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(fake_key));
+            assert!(!text.contains(fake_secret));
+        }
+
+        let manifest = manifest_of(&taken.path);
+        assert_eq!(manifest["includesDerivedTables"], true);
+        assert_eq!(
+            manifest["digests"]["server.db"].as_str().unwrap(),
+            sha256_file(&taken.path.join("server.db")).unwrap()
+        );
+        assert_eq!(
+            manifest["digests"]["library.db"].as_str().unwrap(),
+            sha256_file(&taken.path.join("library.db")).unwrap()
+        );
+        assert!(manifest["canonicalFrom"].is_string());
+        assert_eq!(manifest["schemas"]["derivedSchema"], 1);
+        assert_eq!(manifest["schemas"]["normalizer"], 1);
+        assert_eq!(
+            manifest["schemas"]["producer"]["catalog"],
+            ritornel_engine::CATALOG_VERSION
+        );
+        assert_eq!(
+            manifest["schemas"]["producer"]["resolver"],
+            ritornel_engine::RESOLVER_VERSION
+        );
+        assert_eq!(
+            manifest["schemas"]["producer"]["normalizer"],
+            ritornel_engine::NORMALIZER_VERSION
+        );
+        assert_eq!(
+            manifest["schemas"]["producer"]["extractor"],
+            ritornel_engine::EXTRACTOR_VERSION
+        );
+        // Manifest round-trips and passes backup directory validation.
+        let subdir = open_root_subdir(&taken.path).unwrap();
+        let (parsed, files) = validate_backup_dir(&subdir, &resolved(dir.root()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.includes_derived_tables, Some(true));
+        let reencoded: Manifest =
+            serde_json::from_slice(&serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert_eq!(reencoded, parsed);
+        assert!(files.contains(&"backup.json".to_owned()));
+
+        let readme = readme_of(&taken.path);
+        assert!(readme.contains("SCROBL_API_KEY"));
+        assert!(readme.contains("SCROBL_API_SECRET"));
+        assert!(readme.contains("lastfm.env"));
+
+        let b_server = rusqlite::Connection::open(taken.path.join("server.db")).unwrap();
+        let tx_count: i64 = b_server
+            .query_row("SELECT count(*) FROM transcode_entry", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tx_count, 0);
+        let scrobble_from: Option<i64> = b_server
+            .query_row(
+                "SELECT scrobble_from_ms FROM service_session WHERE service = 'lastfm'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(scrobble_from, None);
+
+        let b_lib = rusqlite::Connection::open(taken.path.join("library.db")).unwrap();
+        let held: String = b_lib
+            .query_row(
+                "SELECT value_json FROM library_setting WHERE key = 'scrobbling.held_until_import'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(held.contains(&AT.to_string()));
+        let derived_exists: bool = b_lib
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'play_event')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(derived_exists);
+    }
+
+    #[test]
+    fn backup_rejects_config_toml_aliasing_lastfm_env() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let lfm = dir.root().join("lastfm.env");
+        std::fs::write(&lfm, "SCROBL_API_KEY=k\nSCROBL_API_SECRET=s\n").unwrap();
+        std::fs::hard_link(&lfm, dir.config_toml()).unwrap();
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let err = Backups::new(Some(place))
+            .take(&dir, AT, BackupReason::OnDemand, about)
+            .unwrap_err();
+        assert!(
+            matches!(err, BackupError::Io { doing: "copy", .. }),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_symlinked_config_toml_rejects_lastfm_alias() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let external = scratch.path().join("dotfiles-config.toml");
+        std::fs::write(&external, "log_level = \"debug\"\n").unwrap();
+        symlink(&external, dir.config_toml()).unwrap();
+
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let taken = Backups::new(Some(place.clone()))
+            .take(&dir, AT, BackupReason::OnDemand, about)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(taken.path.join("config.toml")).unwrap(),
+            "log_level = \"debug\"\n"
+        );
+
+        // Reject symlink from lastfm.env -> config.toml as well as config.toml -> lastfm.env.
+        symlink(dir.config_toml(), dir.root().join("lastfm.env")).unwrap();
+        let err = Backups::new(Some(place))
+            .take(&dir, AT + 1_000, BackupReason::OnDemand, about)
+            .unwrap_err();
+        assert!(
+            matches!(err, BackupError::Io { doing: "copy", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn backup_rejects_credential_contents_in_config_toml() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        std::fs::write(
+            dir.config_toml(),
+            "SCROBL_API_KEY = \"k\"\nSCROBL_API_SECRET = \"s\"\n",
+        )
+        .unwrap();
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let err = Backups::new(Some(place.clone()))
+            .take(&dir, AT, BackupReason::OnDemand, about)
+            .unwrap_err();
+        assert!(
+            matches!(err, BackupError::Io { doing: "copy", .. }),
+            "{err}"
+        );
+
+        let comment_cfg = "# Set SCROBL_API_KEY in lastfm.env\nlog_level = \"debug\"\n";
+        std::fs::write(dir.config_toml(), comment_cfg).unwrap();
+        let taken = Backups::new(Some(place))
+            .take(&dir, AT + 1_000, BackupReason::OnDemand, about)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(taken.path.join("config.toml")).unwrap(),
+            comment_cfg
+        );
+    }
+
+    #[test]
+    fn online_backup_captures_committed_wal_under_active_writer() {
+        use ritornel_engine::backup::{OnlineLibraryBackup, copy_online_library};
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        with_library(&dir);
+        let writer = rusqlite::Connection::open(dir.library_db()).unwrap();
+        writer
+            .execute(
+                "INSERT INTO library_setting (key, value_json, rev)
+                 VALUES ('k1', '\"committed\"', 1)",
+                [],
+            )
+            .unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "INSERT INTO library_setting (key, value_json, rev)
+                 VALUES ('k2', '\"uncommitted\"', 2)",
+                [],
+            )
+            .unwrap();
+
+        let copy1 = scratch.path().join("copy1.db");
+        assert!(matches!(
+            copy_online_library(&dir.library_db(), &copy1, AT).unwrap(),
+            OnlineLibraryBackup::Copied { .. }
+        ));
+        let c1 = rusqlite::Connection::open(&copy1).unwrap();
+        let count1: i64 = c1
+            .query_row(
+                "SELECT count(*) FROM library_setting WHERE key IN ('k1', 'k2')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count1, 1);
+        drop(c1);
+
+        writer.execute_batch("COMMIT").unwrap();
+        let copy2 = scratch.path().join("copy2.db");
+        assert!(matches!(
+            copy_online_library(&dir.library_db(), &copy2, AT + 1_000).unwrap(),
+            OnlineLibraryBackup::Copied { .. }
+        ));
+        let c2 = rusqlite::Connection::open(&copy2).unwrap();
+        let count2: i64 = c2
+            .query_row(
+                "SELECT count(*) FROM library_setting WHERE key IN ('k1', 'k2')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count2, 2);
+    }
+
+    #[test]
+    fn backup_returns_settling_and_records_snapshot_library_meta_versions() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let conn = rusqlite::Connection::open(dir.library_db()).unwrap();
+        conn.execute(
+            "UPDATE library_meta SET catalog_revision = catalog_revision + 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            Backups::new(Some(place.clone())).take(&dir, AT, BackupReason::OnDemand, about),
+            Err(BackupError::Settling)
+        ));
+        conn.execute(
+            "UPDATE library_meta
+             SET catalog_revision = projected_catalog_revision,
+                 derived_schema_version = 7,
+                 normalizer_version = 9
+             WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let taken = Backups::new(Some(place))
+            .take(&dir, AT + 1_000, BackupReason::OnDemand, about)
+            .unwrap();
+        let manifest = manifest_of(&taken.path);
+        assert_eq!(manifest["schemas"]["derivedSchema"], 7);
+        assert_eq!(manifest["schemas"]["normalizer"], 9);
+        assert_eq!(
+            manifest["schemas"]["producer"]["normalizer"],
+            ritornel_engine::NORMALIZER_VERSION
+        );
+    }
+
+    #[test]
+    fn pruning_ignores_invalid_digest_format() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let older = Backups::new(Some(place.clone()))
+            .take(&dir, AT, BackupReason::OnDemand, about)
+            .unwrap();
+        let malformed = Backups::new(Some(place.clone()))
+            .take(&dir, AT + 1_000, BackupReason::OnDemand, about)
+            .unwrap();
+        let newest = Backups::new(Some(place.clone()))
+            .take(&dir, AT + 2_000, BackupReason::OnDemand, about)
+            .unwrap();
+        let mut bad_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(malformed.path.join("backup.json")).unwrap())
+                .unwrap();
+        bad_json["digests"]["server.db"] = serde_json::json!("not-hex");
+        std::fs::write(
+            malformed.path.join("backup.json"),
+            serde_json::to_vec(&bad_json).unwrap(),
+        )
+        .unwrap();
+        let subdir = open_root_subdir(&malformed.path).unwrap();
+        assert!(
+            validate_backup_dir(&subdir, &resolved(dir.root()))
+                .unwrap()
+                .is_none()
+        );
+        // Keeping 2 valid backups must keep both `newest` and `older`, and leave `malformed`
+        // untouched.
+        assert_eq!(prune(&place, dir.root(), 2, Some(&newest.path)).unwrap(), 0);
+        assert!(older.path.is_dir());
+        assert!(malformed.path.is_dir());
+        assert!(newest.path.is_dir());
+
+        // `includesDerivedTables: false` and non-timestamped folders (`ritornel-backup-keep`) are
+        // never pruned.
+        let mut durable_only = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(older.path.join("backup.json")).unwrap(),
+        )
+        .unwrap();
+        durable_only["includesDerivedTables"] = serde_json::json!(false);
+        std::fs::write(
+            older.path.join("backup.json"),
+            serde_json::to_vec(&durable_only).unwrap(),
+        )
+        .unwrap();
+        let manual = place.join("ritornel-backup-keep");
+        copy_all(&newest.path, &manual);
+        assert_eq!(prune(&place, dir.root(), 0, Some(&newest.path)).unwrap(), 0);
+        assert!(older.path.is_dir());
+        assert!(manual.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_backups_dir_prunes() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let real_place = scratch.path().join("real-backups");
+        std::fs::create_dir(&real_place).unwrap();
+        let link_place = scratch.path().join("link-backups");
+        symlink(&real_place, &link_place).unwrap();
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        for i in 0..=31i64 {
+            Backups::new(Some(link_place.clone()))
+                .take(&dir, AT + i * 1_000, BackupReason::OnDemand, about)
+                .unwrap();
+        }
+        let kept = std::fs::read_dir(&real_place)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("ritornel-backup-"))
+            })
+            .count();
+        assert_eq!(kept, 30);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruning_rejects_child_symlink_and_fifo_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let taken = Backups::new(Some(place.clone()))
+            .take(&dir, AT, BackupReason::OnDemand, about)
+            .unwrap();
+
+        let outside = scratch.path().join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let copy_sym = place.join("ritornel-backup-2020-01-01-000000");
+        copy_all(&taken.path, &copy_sym);
+        std::fs::remove_file(copy_sym.join("README.txt")).unwrap();
+        symlink(&outside, copy_sym.join("README.txt")).unwrap();
+        let subdir_sym =
+            open_subdir_no_follow(&place, "ritornel-backup-2020-01-01-000000").unwrap();
+        assert!(
+            validate_backup_dir(&subdir_sym, &resolved(dir.root()))
+                .unwrap()
+                .is_none()
+        );
+
+        let copy_fifo = place.join("ritornel-backup-2020-01-01-000001");
+        copy_all(&taken.path, &copy_fifo);
+        std::fs::remove_file(copy_fifo.join("backup.json")).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(copy_fifo.join("backup.json"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let subdir_fifo =
+            open_subdir_no_follow(&place, "ritornel-backup-2020-01-01-000001").unwrap();
+        assert!(
+            validate_backup_dir(&subdir_fifo, &resolved(dir.root()))
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(prune(&place, dir.root(), 0, Some(&taken.path)).unwrap(), 0);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        assert!(copy_sym.is_dir());
+        assert!(copy_fifo.is_dir());
     }
 }

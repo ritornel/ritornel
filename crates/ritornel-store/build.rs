@@ -42,6 +42,13 @@ fn library_role_variant(name: &str, entry: &toml::Table) -> Result<&'static str,
     }
 }
 
+fn backup_flag(section: &str, name: &str, entry: &toml::Table) -> Result<bool, String> {
+    entry
+        .get("backup")
+        .and_then(toml::Value::as_bool)
+        .ok_or_else(|| format!("[{section}.{name}] missing bool backup"))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let toml_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../../schema/tables.toml");
     println!("cargo:rerun-if-changed={}", toml_path.display());
@@ -59,9 +66,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             .as_table()
             .ok_or_else(|| format!("[server.{name}] is not a table"))?;
         let layer = layer_variant("server", name, entry)?;
+        let backup = backup_flag("server", name, entry)?;
         out.push_str(&format!(
             "    TableManifest {{ name: {name:?}, layer: ritornel_contract::TableLayer::{layer}, \
-             secret_columns: &{:?}, ops_public_columns: &{:?}, path_redacted_columns: &{:?} }},\n",
+             backup: {backup}, secret_columns: &{:?}, ops_public_columns: &{:?}, \
+             path_redacted_columns: &{:?} }},\n",
             strings(entry, "secret_columns")?,
             strings(entry, "ops_public_columns")?,
             strings(entry, "path_redacted_columns")?,
@@ -82,9 +91,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or_else(|| format!("[library.{name}] is not a table"))?;
         let role = library_role_variant(name, entry)?;
         let layer = layer_variant("library", name, entry)?;
+        let backup = backup_flag("library", name, entry)?;
         out.push_str(&format!(
             "    LibraryTableManifest {{ name: {name:?}, role: LibraryTableRole::{role}, \
-             layer: ritornel_contract::TableLayer::{layer} }},\n",
+             layer: ritornel_contract::TableLayer::{layer}, backup: {backup} }},\n",
         ));
     }
     out.push_str("];\n");

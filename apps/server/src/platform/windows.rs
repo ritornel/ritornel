@@ -223,6 +223,102 @@ pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     ritornel_windows::file::rename_through(from, to)
 }
 
+/// Returns whether an opened `file` and link-resolved `other` share the same volume and file ID.
+pub(crate) fn same_opened_file(file: &File, other: &Path) -> std::io::Result<bool> {
+    let ida = ritornel_windows::file::id_of(file)?;
+    match ritornel_windows::file::id(other) {
+        Ok(idb) => Ok(ida == idb),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn is_non_dir_or_link_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::InvalidData
+    ) || matches!(err.raw_os_error(), Some(267 | 1920 | 1921 | 4390))
+}
+
+/// An opened subdirectory held by handle with non-zero list access and no delete sharing.
+pub(crate) struct OpenedSubdir {
+    handle: File,
+    id: (u64, u128),
+}
+
+fn invalid_data(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
+impl OpenedSubdir {
+    pub(crate) fn identity(&self) -> (u64, u128) {
+        self.id
+    }
+
+    pub(crate) fn open_regular(&self, name: &str) -> std::io::Result<File> {
+        ritornel_windows::folder::open_pinned_in(&self.handle, name.as_ref(), false)
+    }
+
+    pub(crate) fn list_regular_files(&self) -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in ritornel_windows::folder::list(&self.handle)? {
+            if entry.is_link() || entry.is_folder() {
+                return Err(invalid_data("non-regular entry"));
+            }
+            let s = entry
+                .name
+                .to_str()
+                .ok_or_else(|| invalid_data("non-UTF-8 entry name"))?;
+            names.push(s.to_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub(crate) fn remove_verified(
+        self,
+        parent: &Path,
+        name: &str,
+        expected_files: &[String],
+        delete_last: Option<&str>,
+    ) -> std::io::Result<()> {
+        use ritornel_windows::folder::{delete_verified_in, open_root};
+        use std::ffi::OsStr;
+        for file in super::verify_and_order_removal(
+            self.list_regular_files()?,
+            expected_files,
+            delete_last,
+        )? {
+            delete_verified_in(&self.handle, OsStr::new(&file), None, false)?;
+        }
+        let expected_id = self.id;
+        drop(self);
+        let parent_dir = open_root(parent)?;
+        delete_verified_in(&parent_dir, OsStr::new(name), Some(expected_id), true)
+    }
+}
+
+fn subdir(handle: File) -> std::io::Result<OpenedSubdir> {
+    let id = ritornel_windows::file::identity(&handle)?
+        .ok_or_else(|| invalid_data("missing directory identity"))?;
+    Ok(OpenedSubdir { handle, id })
+}
+
+pub(crate) fn open_root_subdir(path: &Path) -> std::io::Result<OpenedSubdir> {
+    subdir(ritornel_windows::folder::open_root(path)?)
+}
+
+pub(crate) fn open_subdir_no_follow(parent: &Path, name: &str) -> std::io::Result<OpenedSubdir> {
+    let parent_handle = ritornel_windows::folder::open_root(parent)?;
+    subdir(ritornel_windows::folder::open_pinned_in(
+        &parent_handle,
+        std::ffi::OsStr::new(name),
+        true,
+    )?)
+}
+
 /// Files inherit access from their directory, including the default under
 /// the user's LocalAppData. A custom directory keeps the access its owner chose.
 pub(crate) fn close_to_others(_path: &Path) -> std::io::Result<()> {
