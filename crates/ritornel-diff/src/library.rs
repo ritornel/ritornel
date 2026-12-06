@@ -461,6 +461,9 @@ pub(super) fn projection(
         {
             format!("expected_{table}")
         }
+        "totals_invalidation" if version.is_some() => {
+            "(SELECT 0 AS rev, '' AS kind, 0 AS entity_id WHERE 0)".into()
+        }
         _ => table.into(),
     };
     let tail = match table {

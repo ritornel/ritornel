@@ -13,18 +13,18 @@ use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    AlbumsGet, HistoryRecent, LibraryCreate, LibraryScan, LibrarySetRating, ListClose, ListOpen,
-    PlaybackGet, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSet, PlaybackSkip,
-    PlaybackStop, QueueEdit, QueueWindow, SourcesAdd, SourcesItems,
+    AlbumsGet, HistoryRecent, LibraryCreate, LibraryScan, LibrarySetRating, PlaybackGet,
+    PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSet, PlaybackSkip, PlaybackStop,
+    QueueEdit, QueueWindow, SourcesAdd, SourcesItems, TracksList,
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumRef, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams,
-    HistoryRecentParams, Id, LibraryCreateParams, ListKind, ListOpenParams, OutputProblemReason,
-    PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSetParams,
-    PlaybackSkipParams, PlaybackStatus, Query, QueueAddParams, QueueClearParams, QueueEditParams,
-    QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams, Repeat, Row,
-    ScanStartParams, SkipDirection, SongRow, SourcesAddParams, SourcesItemsParams, TokenRole,
-    Topic, ViewParams, Window, capability,
+    HistoryRecentParams, Id, LibraryCreateParams, ListParams, OutputProblemReason, PlaySource,
+    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSetParams,
+    PlaybackSkipParams, PlaybackStatus, QueryCollection, QueueAddParams, QueueClearParams,
+    QueueEditParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams,
+    Repeat, ScanStartParams, SkipDirection, SongRow, SourcesAddParams, SourcesItemsParams,
+    TokenRole, Topic, capability,
 };
 use ritornel_engine::playback::{AudioRenderer, OutputOpener, RenderError};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -569,35 +569,27 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
         let folder = album(&scratch);
         scanned(&mut client, &folder).await;
 
-        // Play from here: the second row of a view of every song.
-        let opened = client
-            .call::<ListOpen>(&ListOpenParams {
-                kind: ListKind::Songs,
-                query: Query::default(),
-                window: Some(Window {
-                    offset: 0,
-                    limit: 10,
-                }),
-                replaces: None,
+        // Play from here: the last row of a query over every song.
+        let page = client
+            .call::<TracksList>(&ListParams {
+                limit: Some(10),
+                ..ListParams::default()
             })
             .await
             .unwrap();
-        let songs: Vec<SongRow> = opened
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Song(song) => Some(song.clone()),
-                _ => None,
-            })
-            .collect();
+        let songs = page.items;
         assert!(!songs.is_empty());
         let last = songs.len() - 1;
         let played = client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
                 player_id: None,
                 command_id: key().into(),
-                source: PlaySource::View {
-                    view: opened.view.clone(),
+                source: PlaySource::Query {
+                    collection: QueryCollection::Tracks,
+                    sort: None,
+                    filter: None,
+                    text: None,
+                    start_track_id: None,
                 },
                 start: Some(u32::try_from(last).unwrap()),
                 context: None,
@@ -814,28 +806,23 @@ async fn shuffle_repeat_queue_edits_and_stars_go_through_the_contract() {
 }
 
 #[tokio::test]
-async fn a_command_from_a_view_sent_again_after_the_view_ended_is_answered_from_its_receipt() {
+async fn command_from_a_query_sent_again_is_answered_from_its_receipt() {
     tokio::time::timeout(WAIT, async {
         let scratch = scratch();
         let (server, mut client) = server(&scratch).await;
         let folder = album(&scratch);
         scanned(&mut client, &folder).await;
-        let opened = client
-            .call::<ListOpen>(&ListOpenParams {
-                kind: ListKind::Songs,
-                query: Query::default(),
-                window: None,
-                replaces: None,
-            })
-            .await
-            .unwrap();
-        let view = || PlaySource::View {
-            view: opened.view.clone(),
+        let query = || PlaySource::Query {
+            collection: QueryCollection::Tracks,
+            sort: None,
+            filter: None,
+            text: None,
+            start_track_id: None,
         };
         let play = PlaybackPlayParams {
             player_id: None,
             command_id: key().into(),
-            source: view(),
+            source: query(),
             start: Some(0),
             context: None,
             shuffle: None,
@@ -844,7 +831,7 @@ async fn a_command_from_a_view_sent_again_after_the_view_ended_is_answered_from_
         let add = QueueAddParams {
             player_id: None,
             command_id: key().into(),
-            source: view(),
+            source: query(),
             place: QueuePlace::End,
             context: None,
             expected_revision: None,
@@ -854,13 +841,6 @@ async fn a_command_from_a_view_sent_again_after_the_view_ended_is_answered_from_
             .call::<QueueEdit>(&QueueEditParams::Add(add.clone()))
             .await
             .unwrap();
-        client
-            .call::<ListClose>(&ViewParams {
-                view: opened.view.clone(),
-            })
-            .await
-            .unwrap();
-        // The view has ended: what was done with it is still answered.
         assert_eq!(client.call::<PlaybackPlay>(&play).await.unwrap(), played);
         assert_eq!(
             client
@@ -876,26 +856,14 @@ async fn a_command_from_a_view_sent_again_after_the_view_ended_is_answered_from_
 }
 
 async fn songs(client: &Client) -> Vec<SongRow> {
-    let opened = client
-        .call::<ListOpen>(&ListOpenParams {
-            kind: ListKind::Songs,
-            query: Query::default(),
-            window: Some(Window {
-                offset: 0,
-                limit: 100,
-            }),
-            replaces: None,
+    client
+        .call::<TracksList>(&ListParams {
+            limit: Some(100),
+            ..ListParams::default()
         })
         .await
-        .unwrap();
-    opened
-        .rows
-        .into_iter()
-        .filter_map(|row| match row {
-            Row::Song(song) => Some(song),
-            _ => None,
-        })
-        .collect()
+        .unwrap()
+        .items
 }
 
 /// At normal speed this track stays playing past the test deadline.

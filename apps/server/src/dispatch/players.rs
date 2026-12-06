@@ -335,7 +335,9 @@ impl Core {
         session: &Session,
         request: ritornel_contract::Request,
     ) -> ritornel_contract::Response {
-        use ritornel_contract::methods::{LinkHandoff, MethodId, OpsLogsCall, OpsRuntime};
+        use ritornel_contract::methods::{
+            LinkHandoff, MethodId, OpsLogsCall, OpsRuntime, PlayerLoadTracks,
+        };
         let has_field = |field: &str| {
             request
                 .params
@@ -352,11 +354,14 @@ impl Core {
                         "a forwarded call cannot name another player",
                     ))
                 } else {
-                    // Only this authenticated direction may vouch for a resolved track list.
-                    let known = request.params.as_ref().and_then(|p| p.get("tracksKnown"))
-                        == Some(&Value::Bool(true));
-                    self.call_with_known_tracks(session, &request.method, request.params, known)
+                    self.call(session, &request.method, request.params)
                 }
+            }
+            Some(MethodId::PlayerLoadTracks) => {
+                super::run::<PlayerLoadTracks>(request.params, |p| {
+                    let (handles, slot) = self.player_target(None)?;
+                    self.player_load_tracks(&handles, &slot, session, &p)
+                })
             }
             Some(MethodId::LinkHandoff) => {
                 super::run::<LinkHandoff>(request.params, |p| self.local_handoff(self.server_id, p))
@@ -1045,7 +1050,7 @@ mod tests {
         session.greet();
         for (method, params, code) in [
             ("server.status", json!({}), ErrorCode::Forbidden),
-            ("list.open", json!({}), ErrorCode::Forbidden),
+            ("artists.list", json!({}), ErrorCode::Forbidden),
             ("queue.unknown", json!({}), ErrorCode::Forbidden),
             ("queue.window", json!({"playerId":null}), ErrorCode::Invalid),
             (

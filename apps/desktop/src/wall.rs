@@ -3,8 +3,8 @@
 //!
 //! The wall keeps its own scroll position and draws only the lines of
 //! tiles in view, from scratch each frame (`layout.rs`). Rows are read a
-//! page of 100 at a time through a server view; covers come through
-//! `covers.rs`.
+//! page of 100 at a time via stateless `artists.list` / `albums.list`
+//! calls; covers come through `covers.rs`.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -20,11 +20,11 @@ use gpui::{
     linear_gradient, point, prelude::FluentBuilder, px, size,
 };
 use ritornel_contract::methods::{
-    LibraryStats, ListClose, ListLocate, ListOpen, ListSectionsCall, ListWindowCall,
+    AlbumsList, AlbumsLocate, ArtistsList, ArtistsLocate, LibraryStats,
 };
 use ritornel_contract::{
-    AlbumRef, Id, ListKind, ListOpenParams, ListWindowParams, NoParams, Query, Row, ServerRole,
-    Sort, SortKey, ViewParams,
+    AlbumLocateTarget, AlbumRef, AlbumsLocateParams, ArtistLocateTarget, ArtistRow,
+    ArtistsLocateParams, Id, ListParams, Located, NoParams, ServerRole, SortKey,
 };
 use ritornel_ui::InteractiveExt as _;
 use tokio::sync::watch;
@@ -46,10 +46,6 @@ const FOOT: f32 = 48.;
 const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
 const KEEP_PAGES: usize = 200;
-/// How often the wall's view is used while nothing else reads it. The
-/// server lets a view go once it has gone ten minutes unused, and tells the
-/// wall of no more changes; a wall with its rows all read uses it no more.
-const KEEP_VIEW: Duration = Duration::from_secs(4 * 60);
 const PAGES_IN_FLIGHT: usize = 4;
 /// After a read fails, nothing more is read for this long, doubled with each
 /// failure in a row up to `RETRY_MOST`: a server that answers every read with
@@ -71,19 +67,20 @@ fn cover_budget() -> usize {
     })
 }
 
-/// The tile selected: its row's ID, where the row is, and the view it was read in.
+/// The tile selected: its row's ID, subject, index, and epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Selected {
     pub id: Id,
+    pub subject: Subject,
     pub index: usize,
-    pub view: String,
+    pub epoch: u64,
 }
 
 /// How long after a key the next continues the name.
 const TYPING: Duration = Duration::from_millis(1000);
 
 /// What a tile is of.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Subject {
     Album(AlbumRef),
     Artist(Id),
@@ -280,44 +277,131 @@ pub(crate) struct OpenArtist {
 
 impl EventEmitter<OpenArtist> for Wall {}
 
-struct HeldView {
-    id: String,
-    client: Arc<ritornel_client::Client>,
+struct WallPage {
+    total: u64,
+    offset: u64,
+    catalog_revision: u64,
+    rows: Vec<Option<Arc<TileRow>>>,
+    sections: Vec<(String, usize)>,
 }
 
-impl HeldView {
-    async fn open(
-        client: &Arc<ritornel_client::Client>,
-        params: &ListOpenParams,
-    ) -> Result<
-        (
-            Self,
-            ritornel_contract::ListOpened,
-            ritornel_contract::ListSections,
-        ),
-        ritornel_client::Error,
-    > {
-        let opened = client.call::<ListOpen>(params).await?;
-        let held = Self {
-            id: opened.view.clone(),
-            client: Arc::clone(client),
-        };
-        let sections = client
-            .call::<ListSectionsCall>(&ViewParams {
-                view: held.id.clone(),
+async fn list_wall(
+    client: &ritornel_client::Client,
+    kind: WallKind,
+    sort: SortKey,
+    offset: u64,
+    limit: u64,
+    include_sections: bool,
+) -> Result<WallPage, ritornel_client::Error> {
+    let params = ListParams {
+        text: None,
+        filter: None,
+        sort: Some(sort),
+        offset,
+        limit: Some(limit),
+        include_sections: include_sections.then_some(true),
+        as_of_ms: None,
+    };
+    let to_sections = |sections: Option<Vec<ritornel_contract::Section>>| {
+        sections
+            .unwrap_or_default()
+            .into_iter()
+            .map(|section| (section.label, section.index as usize))
+            .collect()
+    };
+    match kind {
+        WallKind::Artists => {
+            let page = client.call::<ArtistsList>(&params).await?;
+            Ok(WallPage {
+                total: page.total,
+                offset: page.offset,
+                catalog_revision: page.catalog_revision,
+                rows: artist_rows(page.items),
+                sections: to_sections(page.sections),
             })
-            .await?;
-        Ok((held, opened, sections))
+        }
+        WallKind::Albums => {
+            let page = client.call::<AlbumsList>(&params).await?;
+            Ok(WallPage {
+                total: page.total,
+                offset: page.offset,
+                catalog_revision: page.catalog_revision,
+                rows: page
+                    .items
+                    .into_iter()
+                    .map(|tile| Some(Arc::new(TileRow::of_album(tile))))
+                    .collect(),
+                sections: to_sections(page.sections),
+            })
+        }
     }
 }
 
-impl Drop for HeldView {
-    fn drop(&mut self) {
-        let id = std::mem::take(&mut self.id);
-        let client = Arc::clone(&self.client);
-        crate::net::rt().spawn(async move {
-            let _ = client.call::<ListClose>(&ViewParams { view: id }).await;
-        });
+async fn locate_subject(
+    client: &ritornel_client::Client,
+    kind: WallKind,
+    sort: SortKey,
+    subject: Subject,
+) -> Result<Option<Located>, ritornel_client::Error> {
+    let located = match (kind, subject) {
+        (WallKind::Artists, Subject::Artist(id)) => {
+            client
+                .call::<ArtistsLocate>(&ArtistsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: Some(sort),
+                    as_of_ms: None,
+                    target: ArtistLocateTarget::Artist {
+                        artist_id: id.into(),
+                    },
+                })
+                .await?
+        }
+        (WallKind::Albums, Subject::Album(album)) => {
+            client
+                .call::<AlbumsLocate>(&AlbumsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: Some(sort),
+                    as_of_ms: None,
+                    target: AlbumLocateTarget::Album { album },
+                })
+                .await?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(located))
+}
+
+async fn locate_prefix(
+    client: &ritornel_client::Client,
+    kind: WallKind,
+    sort: SortKey,
+    prefix: String,
+) -> Result<Located, ritornel_client::Error> {
+    match kind {
+        WallKind::Artists => {
+            client
+                .call::<ArtistsLocate>(&ArtistsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: Some(sort),
+                    as_of_ms: None,
+                    target: ArtistLocateTarget::Prefix { text: prefix },
+                })
+                .await
+        }
+        WallKind::Albums => {
+            client
+                .call::<AlbumsLocate>(&AlbumsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: Some(sort),
+                    as_of_ms: None,
+                    target: AlbumLocateTarget::Prefix { text: prefix },
+                })
+                .await
+        }
     }
 }
 
@@ -330,14 +414,16 @@ pub(crate) struct Wall {
     _looks: gpui::Subscription,
     /// The task that takes covers in for this session.
     arrivals: Option<gpui::Task<()>>,
-    /// Uses the view now and then, so that the server keeps it.
-    keeping: Option<gpui::Task<()>>,
-    /// Whether the view could not be opened.
+    /// Whether the initial list read failed.
     failed: bool,
     /// Whether it could not because the hub did not answer, so that it is
-    /// opened again once the hub does.
+    /// read again once the hub does.
     failed_for_hub: bool,
-    view: Option<HeldView>,
+    /// Whether the initial list page has loaded.
+    open: bool,
+    /// Bumped on every wall/session change or full refresh so stale page
+    /// or locate replies are ignored.
+    epoch: u64,
     total: usize,
     /// How many songs the library has, read when the wall opens empty:
     /// whether the library is empty, or only the wall.
@@ -385,32 +471,28 @@ pub(crate) struct Wall {
     index_at: Option<gpui::Point<Pixels>>,
     /// The page area's height last frame.
     viewport: f32,
-    /// The library revision the view was read at.
+    /// The catalog revision the loaded wall pages match.
     revision: u64,
-    /// A replacement of the view under way, or waiting its turn, and when
+    /// A refresh of the wall under way, or waiting its turn, and when
     /// the last began: at most one a second.
     replacing: Option<gpui::Task<()>>,
     last_replace: Option<Instant>,
     replace_again: bool,
-    /// A replacement that failed, tried again when the wait after it ends.
+    /// A refresh that failed, tried again when the wait after it ends.
     replace_failed: bool,
     /// The wait after a read failed, while it lasts: nothing is read
     /// meanwhile. Its end asks again for what failed.
     retrying: Option<gpui::Task<()>>,
     /// Reads failed in a row, for how long the next wait is.
     failures: u32,
-    /// After a replacement, the row to keep where it was on screen.
+    /// After a refresh, the row to keep where it was on screen.
     pending_anchor: Option<(usize, f32)>,
-    /// Bumped with each open or replacement of the view, and whenever the
-    /// wall or the session changes: an answer to any but the latest is let
-    /// go, and the view it opened is closed.
+    /// Bumped with each open or refresh, and whenever the wall or the
+    /// session changes: an answer to any but the latest is let go.
     opening: u64,
-    /// The newest library revision a list event has named, of any view: one
-    /// newer than a view just opened says it changed while it was opening.
+    /// The newest catalog revision seen in a library event or page response:
+    /// newer than `self.revision` triggers a wall refresh.
     heard_revision: u64,
-    /// The server has let the view go: nothing is read through it until
-    /// another takes its place.
-    lost: bool,
     /// Which wall, in which order, and whether the large letters stand beside it.
     pub kind: WallKind,
     pub order: Order,
@@ -444,9 +526,6 @@ impl Wall {
             LinkEvent::Connected(net) => wall.start(Arc::clone(net), cx),
             LinkEvent::Restated(net) => wall.restated(Arc::clone(net), cx),
             LinkEvent::Away => wall.end(cx),
-            LinkEvent::Server(ritornel_contract::Event::List(event)) => wall.heard(event, cx),
-            // A change made while no view was held names no view, but its
-            // revision says whether a view that opens meanwhile is older.
             LinkEvent::Server(ritornel_contract::Event::Library(event))
                 if event.changed.is_empty()
                     || !event.changed.iter().all(|change| {
@@ -457,7 +536,7 @@ impl Wall {
                         )
                     }) =>
             {
-                wall.heard_revision = wall.heard_revision.max(event.library_revision);
+                wall.heard_library(event.catalog_revision, cx);
             }
             LinkEvent::Server(_) => {}
         });
@@ -483,10 +562,10 @@ impl Wall {
             _link: followed,
             _looks: looks,
             arrivals: None,
-            keeping: None,
             failed: false,
             failed_for_hub: false,
-            view: None,
+            open: false,
+            epoch: 0,
             total: 0,
             songs: None,
             sections: Vec::new(),
@@ -525,7 +604,6 @@ impl Wall {
             pending_anchor: None,
             opening: 0,
             heard_revision: 0,
-            lost: false,
             kind: WallKind::Artists,
             order: BY_NAME,
             letters: true,
@@ -588,16 +666,9 @@ impl Wall {
         self.net = Some(net);
         // Revisions are the server's: another may count from elsewhere.
         self.heard_revision = 0;
-        self.keeping = Some(cx.spawn(async move |wall, cx| {
-            loop {
-                cx.background_executor().timer(KEEP_VIEW).await;
-                if wall.update(cx, |wall, cx| wall.keep_view(cx)).is_err() {
-                    break;
-                }
-            }
-        }));
         self.forget_asks();
-        self.view = None;
+        self.open = false;
+        self.epoch += 1;
         self.pages.clear();
         self.pages_in_flight = 0;
         self.failed = false;
@@ -629,8 +700,8 @@ impl Wall {
     }
 
     /// The hub is back, once: a wall that could not be opened is opened, and
-    /// a view held through the hub, which went with it, is replaced, keeping
-    /// the row at the top where it is. What failed is asked for again.
+    /// an open list held through the hub, which went with it, is refreshed,
+    /// keeping the row at the top where it is. What failed is asked for again.
     fn resume(&mut self, cx: &mut Context<Self>) {
         self.retrying = None;
         self.failures = 0;
@@ -638,18 +709,16 @@ impl Wall {
         // Not opened, or still opening through the hub that went: opened
         // again, and an answer to the open before is let go.
         let holds = self.net.as_ref().is_some_and(|net| net.holds);
-        if self.failed || (self.view.is_none() && holds) {
+        if self.failed || (!self.open && holds) {
             self.try_again(cx);
             return;
         }
-        if self.view.is_some() {
-            // A replacement asked before the hub went is let go: its view,
-            // if it comes, went with the hub too.
+        if self.open {
+            // A refresh asked before the hub went is let go.
             self.opening += 1;
             self.replacing = None;
             self.replace_again = false;
             self.replace_failed = false;
-            self.lost = true;
             self.schedule_replace(cx);
         }
         cx.notify();
@@ -699,21 +768,20 @@ impl Wall {
     /// decoded are kept.
     fn end(&mut self, cx: &mut Context<Self>) {
         self.forget_asks();
-        self.keeping = None;
         self.net = None;
         self.wants = None;
         self.arrivals = None;
-        self.view = None;
+        self.open = false;
+        self.epoch += 1;
         self.pages.clear();
         self.pages_in_flight = 0;
         cx.notify();
     }
 
-    /// Lets go of every open and replacement under way: their answers are
+    /// Lets go of every open and refresh under way: their answers are
     /// for a wall, an order or a session since left.
     fn forget_asks(&mut self) {
         self.opening += 1;
-        self.lost = false;
         self.replacing = None;
         self.locating = None;
         self.selected = None;
@@ -721,7 +789,7 @@ impl Wall {
         self.replace_again = false;
         self.replace_failed = false;
         self.pending_anchor = None;
-        // A wait after failures is the old view's.
+        // A wait after failures is the old wall's.
         self.retrying = None;
         self.failures = 0;
     }
@@ -755,7 +823,8 @@ impl Wall {
         if (kind, order) == (self.kind, self.order) {
             return;
         }
-        self.view = None;
+        self.open = false;
+        self.epoch += 1;
         if kind != WallKind::Artists {
             self.reveal = None;
         }
@@ -840,32 +909,35 @@ impl Wall {
     /// Finds where an artist is on the wall, and scrolls there.
     fn locate(&mut self, artist: Id, cx: &mut Context<Self>) {
         self.mark(artist, cx);
-        let (Some(net), Some(view)) = (self.net.clone(), self.view_id().map(str::to_owned)) else {
+        let Some(net) = self.net.clone() else {
             return;
         };
+        if !self.open {
+            return;
+        }
         let client = Arc::clone(&net.client);
-        let asked_of = view.clone();
+        let asked_epoch = self.epoch;
+        let sort = self.order.key;
+        let kind = self.kind;
         let located = net.rt().spawn(async move {
-            client
-                .call::<ListLocate>(&ritornel_contract::ListLocateParams {
-                    view,
-                    id: Some(artist.to_string()),
-                    prefix: None,
-                })
-                .await
+            locate_subject(&client, kind, sort, Subject::Artist(artist)).await
         });
         self.reveal_at = None;
         self.locating = Some(cx.spawn(async move |wall, cx| {
             let located = located.await;
             crate::debug(format_args!("wall: located {located:?}"));
-            if let Ok(Ok(located)) = located
-                && let Some(index) = located.index
-            {
+            if let Ok(Ok(Some(located))) = located {
                 wall.update(cx, |wall, cx| {
-                    if wall.view_id() != Some(&asked_of) {
+                    if wall.epoch != asked_epoch {
                         return;
                     }
-                    wall.reveal_at = Some(index as usize);
+                    wall.heard_revision = wall.heard_revision.max(located.catalog_revision);
+                    if let Some(index) = located.index {
+                        wall.reveal_at = Some(index as usize);
+                    }
+                    if located.catalog_revision > wall.revision && wall.replacing.is_none() {
+                        wall.schedule_replace(cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -1135,51 +1207,46 @@ impl Wall {
                 cx.notify();
             });
         }));
-        let (Some(net), Some(view)) = (self.net.clone(), self.view_id().map(str::to_owned)) else {
+        let Some(net) = self.net.clone() else {
             return;
         };
+        if !self.open {
+            return;
+        }
         self.asked += 1;
         let asked = self.asked;
         let typed = self.typed.clone();
         let client = Arc::clone(&net.client);
-        let (located_view, prefix) = (view.clone(), typed.clone());
+        let asked_epoch = self.epoch;
+        let kind = self.kind;
+        let sort = self.order.key;
+        let prefix = typed.clone();
         let located = net.rt().spawn(async move {
-            let located = client
-                .call::<ritornel_contract::methods::ListLocate>(
-                    &ritornel_contract::ListLocateParams {
-                        view: located_view.clone(),
-                        id: None,
-                        prefix: Some(prefix),
-                    },
-                )
-                .await?;
-            let Some(index) = located.index else {
-                return Ok(None);
-            };
-            let rows = client
-                .call::<ListWindowCall>(&ListWindowParams {
-                    view: located_view,
-                    offset: index,
-                    limit: 1,
-                })
-                .await?
-                .rows;
-            Ok::<_, ritornel_client::Error>(Some((index as usize, rows)))
+            for _ in 0..3 {
+                let found = locate_prefix(&client, kind, sort, prefix.clone()).await?;
+                let Some(index) = found.index else {
+                    return Ok(None);
+                };
+                let page = list_wall(&client, kind, sort, index, 1, false).await?;
+                if page.catalog_revision == found.catalog_revision {
+                    return Ok(Some((index as usize, page.rows)));
+                }
+            }
+            Ok::<_, ritornel_client::Error>(None)
         });
         cx.spawn(async move |wall, cx| {
             let answer = located.await;
             let _ = wall.update(cx, |wall, cx| {
-                if asked != wall.asked || wall.view_id() != Some(view.as_str()) {
+                if asked != wall.asked || wall.epoch != asked_epoch {
                     return;
                 }
-                // A view that has just been replaced: the next key finds it.
                 let Ok(Ok(found)) = answer else { return };
                 let Some((index, rows)) = found else {
                     wall.shown = Some((typed, None));
                     cx.notify();
                     return;
                 };
-                let Some(row) = rows_of(rows).into_iter().flatten().next() else {
+                let Some(row) = rows.into_iter().flatten().next() else {
                     return;
                 };
                 let names: Vec<String> = if wall.order.key == SortKey::Year {
@@ -1207,8 +1274,9 @@ impl Wall {
                 wall.shown = Some((typed, Some(found)));
                 wall.selected = Some(Selected {
                     id: row.id,
+                    subject: row.subject,
                     index,
-                    view: view.clone(),
+                    epoch: asked_epoch,
                 });
                 wall.jump(index);
                 cx.notify();
@@ -1220,15 +1288,18 @@ impl Wall {
     /// Moves the selection a step, or selects the first tile in view when
     /// there is none, scrolling only as far as keeps it in view.
     fn step(&mut self, step: layout::Step, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(layout), Some(view)) = (self.layout.clone(), self.view_id().map(str::to_owned))
-        else {
+        let Some(layout) = self.layout.clone() else {
             return;
         };
+        if !self.open {
+            return;
+        }
+        let epoch = self.epoch;
         let viewport = viewport_of(window).1;
         let wall_top = self.top - HEADER;
         let index = match &self.selected {
-            // Read in a view since replaced: it is found again in this one.
-            Some(selected) if selected.view != view => return,
+            // Selected in an older epoch: cleared once the refresh completes.
+            Some(selected) if selected.epoch != epoch => return,
             Some(selected) => layout.step_from(selected.index, step),
             None => match layout.first_in_view(wall_top, wall_top + viewport) {
                 Some(index) => index,
@@ -1241,8 +1312,9 @@ impl Wall {
         {
             self.selected = Some(Selected {
                 id: row.id,
+                subject: row.subject,
                 index,
-                view,
+                epoch,
             });
         }
         cx.notify();
@@ -1267,7 +1339,7 @@ impl Wall {
     /// The selection, brought into view: its row, and where its art is.
     fn reach(&mut self, viewport: f32) -> Option<(Arc<TileRow>, usize, Bounds<Pixels>)> {
         let selected = self.selected.clone()?;
-        if self.view_id() != Some(selected.view.as_str()) {
+        if !self.open || self.epoch != selected.epoch {
             return None;
         }
         let row = self
@@ -1297,85 +1369,16 @@ impl Wall {
         }
     }
 
-    /// Called when the server says the view may be out of date: a change
-    /// that leaves the order as it was is read again in place, the old rows
-    /// staying until the new ones come; one that may reorder it is answered
-    /// by a view that replaces this one, at most once a second, keeping the
-    /// row at the top where it was on screen.
-    fn heard(&mut self, event: &ritornel_contract::ListEvent, cx: &mut Context<Self>) {
-        self.heard_revision = self.heard_revision.max(event.library_revision);
-        if self.view_id() != Some(event.view.as_str()) || event.library_revision <= self.revision {
+    /// Called when the server says the catalog may have changed: a refresh
+    /// is scheduled at most once a second, keeping the top row where it was
+    /// on screen.
+    fn heard_library(&mut self, catalog_revision: u64, cx: &mut Context<Self>) {
+        self.heard_revision = self.heard_revision.max(catalog_revision);
+        if !self.open || catalog_revision <= self.revision {
             return;
         }
-        crate::debug(format_args!(
-            "list: revision {}, reorder {}",
-            event.library_revision, event.reorder
-        ));
-        if event.reorder {
-            self.schedule_replace(cx);
-            return;
-        }
-        self.revision = event.library_revision;
-        let pages: Vec<usize> = self
-            .layout
-            .as_ref()
-            .and_then(|layout| {
-                let wall_top = self.top - HEADER;
-                let lines =
-                    layout.lines_between(wall_top - self.viewport, wall_top + 2. * self.viewport);
-                let (first, last) = (lines.first()?, lines.last()?);
-                Some((first.first / PAGE..=(last.first + last.count) / PAGE).collect())
-            })
-            .unwrap_or_default();
-        // Drop offscreen ready pages so scrolling back to them reads fresh rows
-        // (such as newly imported artist portraits), while keeping visible
-        // pages on screen until their in-place reads return.
-        self.pages
-            .retain(|page, entry| pages.contains(page) || !matches!(entry, Page::Ready { .. }));
-        for page in pages {
-            if matches!(self.pages.get(&page), Some(Page::Ready { .. })) {
-                self.read_again(page, cx);
-            }
-        }
-    }
-
-    /// Reads a page again in place: what is on screen stays until it comes.
-    fn read_again(&mut self, page: usize, cx: &mut Context<Self>) {
-        let (Some(view), Some(net)) = (self.view_id().map(str::to_owned), self.net.clone()) else {
-            return;
-        };
-        if self.held_back() {
-            return;
-        }
-        let client = Arc::clone(&net.client);
-        let asked_of = view.clone();
-        let asked_revision = self.revision;
-        let read = net.rt().spawn(async move {
-            client
-                .call::<ListWindowCall>(&ListWindowParams {
-                    view,
-                    offset: (page * PAGE) as u64,
-                    limit: PAGE as u64,
-                })
-                .await
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(window)) = read.await else { return };
-            let _ = this.update(cx, |wall, cx| {
-                if wall.view_id() == Some(asked_of.as_str()) && asked_revision >= wall.revision {
-                    let frame = wall.frame;
-                    wall.pages.insert(
-                        page,
-                        Page::Ready {
-                            rows: rows_of(window.rows),
-                            used: frame,
-                        },
-                    );
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        crate::debug(format_args!("list: catalog revision {catalog_revision}"));
+        self.schedule_replace(cx);
     }
 
     fn schedule_replace(&mut self, cx: &mut Context<Self>) {
@@ -1392,15 +1395,19 @@ impl Wall {
         }));
     }
 
-    /// Opens a view that replaces this one, naming the row at the top to
-    /// keep in place; everything changes at once when its rows are in.
+    /// Refreshes the wall, keeping the top row in place; everything changes at
+    /// once when its rows are in.
     fn replace(&mut self, cx: &mut Context<Self>) {
         self.last_replace = Some(Instant::now());
-        let (Some(net), Some(old)) = (self.net.clone(), self.view_id().map(str::to_owned)) else {
+        let Some(net) = self.net.clone() else {
             self.replacing = None;
             return;
         };
-        // Away, the hub's return replaces the view; after a failure, the
+        if !self.open {
+            self.replacing = None;
+            return;
+        }
+        // Away, the hub's return refreshes the wall; after a failure, the
         // wait's end does.
         if self.held_back() {
             self.replacing = None;
@@ -1408,10 +1415,11 @@ impl Wall {
             return;
         }
         // Not laid out yet, empty or never drawn, there is no row to keep in
-        // place: the view is opened afresh.
+        // place: open afresh.
         let Some(layout) = self.layout.clone() else {
             self.forget_asks();
-            self.view = None;
+            self.open = false;
+            self.epoch += 1;
             self.pages.clear();
             self.pages_in_flight = 0;
             self.open(cx);
@@ -1422,66 +1430,77 @@ impl Wall {
         let anchor = self.row(index);
         let screen = layout.y_of(index) - wall_top;
         let client = Arc::clone(&net.client);
-        let kind = match self.kind {
-            WallKind::Artists => ListKind::Artists,
-            WallKind::Albums => ListKind::Albums,
-        };
+        let kind = self.kind;
         let key = self.order.key;
         self.opening += 1;
         let asked = self.opening;
+        let heard_at_start = self.heard_revision;
         let selected = self.selected.clone();
         let selected_id = selected.as_ref().map(|selected| selected.id);
         let offset = (index / PAGE * PAGE) as u64;
         let replaced = net.rt().spawn(async move {
-            let (held, opened, sections) = HeldView::open(
-                &client,
-                &ListOpenParams {
-                    kind,
-                    query: Query {
-                        sort: Some(vec![Sort { key }]),
-                        ..Query::default()
-                    },
-                    window: Some(ritornel_contract::Window {
-                        offset,
-                        limit: PAGE as u64,
-                    }),
-                    replaces: Some(ritornel_contract::Replaces {
-                        view: old,
-                        anchor: anchor.as_ref().map(|row| row.id.to_string()),
-                    }),
-                },
-            )
-            .await?;
-            // The rows around the anchor, so that what replaces the old ones is there at once.
-            let near = match opened.anchor_index {
-                Some(at) if at / PAGE as u64 * PAGE as u64 != offset => Some(
-                    client
-                        .call::<ListWindowCall>(&ListWindowParams {
-                            view: opened.view.clone(),
-                            offset: at / PAGE as u64 * PAGE as u64,
-                            limit: PAGE as u64,
-                        })
-                        .await?,
-                ),
-                _ => None,
-            };
-            // The selection, found again in the new view.
-            let found = match &selected {
-                Some(selected) => client
-                    .call::<ritornel_contract::methods::ListLocate>(
-                        &ritornel_contract::ListLocateParams {
-                            view: opened.view.clone(),
-                            id: Some(selected.id.to_string()),
-                            prefix: None,
-                        },
-                    )
-                    .await
-                    .ok()
-                    .and_then(|located| located.index),
-                None => None,
-            };
-            let songs = songs_if_empty(&client, opened.total).await;
-            Ok::<_, ritornel_client::Error>((held, opened, sections, near, found, songs))
+            for attempt in 0..3 {
+                let page = list_wall(&client, kind, key, offset, PAGE as u64, true).await?;
+                let rev = page.catalog_revision;
+                let anchor_loc = match anchor.as_ref() {
+                    Some(anchor) => locate_subject(&client, kind, key, anchor.subject)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                let anchor_index = anchor_loc
+                    .filter(|loc| loc.catalog_revision == rev)
+                    .and_then(|loc| loc.index);
+                // The rows around the anchor, so that what replaces the old ones is there at once.
+                let near = match anchor_index {
+                    Some(at) if at / PAGE as u64 * PAGE as u64 != offset => {
+                        let near_offset = at / PAGE as u64 * PAGE as u64;
+                        Some(list_wall(&client, kind, key, near_offset, PAGE as u64, false).await?)
+                    }
+                    _ => None,
+                };
+                // The selection, found again in the refreshed list.
+                let found_loc = match &selected {
+                    Some(selected) => locate_subject(&client, kind, key, selected.subject)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                let mut max_rev = rev;
+                let mut drifted = false;
+                if let Some(loc) = anchor_loc {
+                    max_rev = max_rev.max(loc.catalog_revision);
+                    drifted |= loc.catalog_revision != rev;
+                }
+                if let Some(ref near_page) = near {
+                    max_rev = max_rev.max(near_page.catalog_revision);
+                    drifted |= near_page.catalog_revision != rev;
+                }
+                if let Some(loc) = found_loc {
+                    max_rev = max_rev.max(loc.catalog_revision);
+                    drifted |= loc.catalog_revision != rev;
+                }
+                if drifted && attempt < 2 {
+                    continue;
+                }
+                let near = near.filter(|n| n.catalog_revision == rev);
+                let found = found_loc
+                    .filter(|loc| loc.catalog_revision == rev)
+                    .and_then(|loc| loc.index);
+                let songs = songs_if_empty(&client, page.total).await;
+                return Ok::<_, ritornel_client::Error>((
+                    page,
+                    anchor_index,
+                    near,
+                    found,
+                    songs,
+                    max_rev,
+                    drifted,
+                ));
+            }
+            unreachable!("bounded loop always returns on attempt == 2")
         });
         cx.spawn(async move |wall, cx| {
             let answer = replaced.await;
@@ -1491,23 +1510,21 @@ impl Wall {
                     return;
                 }
                 wall.replacing = None;
-                if let Ok(Ok((held, opened, sections, near, found, songs))) = answer {
-                    wall.total = opened.total as usize;
+                if let Ok(Ok((page, anchor_index, near, found, songs, max_rev, drifted))) = answer {
+                    wall.epoch += 1;
+                    let epoch = wall.epoch;
+                    wall.total = page.total as usize;
                     wall.songs = songs;
-                    wall.sections = sections
-                        .sections
-                        .into_iter()
-                        .map(|section| (section.label, section.index as usize))
-                        .collect();
+                    wall.sections = page.sections;
                     wall.pages.clear();
                     wall.pages_in_flight = 0;
                     // A list grown shorter than the rows asked for answers from
                     // its end, not from the start of a page: those are read anew.
-                    if opened.offset == offset {
+                    if page.offset == offset {
                         wall.pages.insert(
-                            opened.offset as usize / PAGE,
+                            page.offset as usize / PAGE,
                             Page::Ready {
-                                rows: rows_of(opened.rows),
+                                rows: page.rows,
                                 used: wall.frame,
                             },
                         );
@@ -1516,37 +1533,35 @@ impl Wall {
                         wall.pages.insert(
                             near.offset as usize / PAGE,
                             Page::Ready {
-                                rows: rows_of(near.rows),
+                                rows: near.rows,
                                 used: wall.frame,
                             },
                         );
                     }
-                    if let Some(at) = opened.anchor_index {
+                    if let Some(at) = anchor_index {
                         wall.pending_anchor = Some((at as usize, screen));
                     }
-                    // Found again for the row selected when asked, not one
-                    // chosen since, whose place is in the old view.
                     wall.selected = match (wall.selected.take(), found) {
                         (Some(selected), Some(index)) if Some(selected.id) == selected_id => {
                             Some(Selected {
                                 index: index as usize,
-                                view: opened.view.clone(),
+                                epoch,
                                 ..selected
                             })
                         }
                         _ => None,
                     };
-                    crate::debug(format_args!(
-                        "list: replaced, anchor at {:?}",
-                        opened.anchor_index
-                    ));
-                    wall.revision = opened.library_revision;
+                    crate::debug(format_args!("list: refreshed, anchor at {anchor_index:?}"));
+                    wall.revision = page.catalog_revision;
+                    wall.heard_revision = wall.heard_revision.max(max_rev);
                     wall.reveal_at = None;
-                    wall.view = Some(held);
-                    wall.lost = false;
+                    wall.open = true;
                     wall.layout = None;
-                    // The library changed while it was opening.
-                    if wall.heard_revision > wall.revision {
+                    // The library changed while it was refreshing.
+                    if drifted
+                        || (wall.heard_revision > wall.revision
+                            && wall.heard_revision > heard_at_start)
+                    {
                         wall.replace_again = true;
                     }
                     wall.retrying = None;
@@ -1566,46 +1581,7 @@ impl Wall {
         .detach();
     }
 
-    /// Uses the view, reading its first row, so that the server keeps it; one
-    /// the server has let go already is opened again in its place.
-    fn keep_view(&mut self, cx: &mut Context<Self>) {
-        let (Some(view), Some(net)) = (self.view_id().map(str::to_owned), self.net.clone()) else {
-            return;
-        };
-        if self.hub_away() {
-            return;
-        }
-        let asked_of = view.clone();
-        let client = Arc::clone(&net.client);
-        let read = net.rt().spawn(async move {
-            client
-                .call::<ListWindowCall>(&ListWindowParams {
-                    view,
-                    offset: 0,
-                    limit: 1,
-                })
-                .await
-        });
-        cx.spawn(async move |wall, cx| {
-            let answer = read.await;
-            wall.update(cx, |wall, cx| {
-                if wall.view_id() == Some(asked_of.as_str()) && expired(&answer) {
-                    wall.lost = true;
-                    if wall.replacing.is_none() {
-                        wall.schedule_replace(cx);
-                    }
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn view_id(&self) -> Option<&str> {
-        self.view.as_ref().map(|held| held.id.as_str())
-    }
-
-    /// Opens the view again in a moment, if it has still not been read.
+    /// Opens the wall again in a moment, if it has still not been read.
     fn try_again_soon(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1621,7 +1597,7 @@ impl Wall {
         .detach();
     }
 
-    /// Opens the view again, as "Try again" does.
+    /// Opens the wall again, as "Try again" does.
     pub(crate) fn try_again(&mut self, cx: &mut Context<Self>) {
         self.failed = false;
         self.open(cx);
@@ -1639,32 +1615,15 @@ impl Wall {
             return;
         }
         let client = Arc::clone(&net.client);
-        let kind = match self.kind {
-            WallKind::Artists => ListKind::Artists,
-            WallKind::Albums => ListKind::Albums,
-        };
+        let kind = self.kind;
         let key = self.order.key;
         self.opening += 1;
         let asked = self.opening;
+        let heard_at_start = self.heard_revision;
         let opened = net.rt().spawn(async move {
-            let (held, opened, sections) = HeldView::open(
-                &client,
-                &ListOpenParams {
-                    kind,
-                    query: Query {
-                        sort: Some(vec![Sort { key }]),
-                        ..Query::default()
-                    },
-                    window: Some(ritornel_contract::Window {
-                        offset: 0,
-                        limit: PAGE as u64,
-                    }),
-                    replaces: None,
-                },
-            )
-            .await?;
-            let songs = songs_if_empty(&client, opened.total).await;
-            Ok::<_, ritornel_client::Error>((held, opened, sections, songs))
+            let page = list_wall(&client, kind, key, 0, PAGE as u64, true).await?;
+            let songs = songs_if_empty(&client, page.total).await;
+            Ok::<_, ritornel_client::Error>((page, songs))
         });
         cx.spawn(async move |this, cx| {
             let answer = opened.await;
@@ -1676,30 +1635,28 @@ impl Wall {
                     return;
                 }
                 match answer {
-                    Ok(Ok((held, opened, sections, songs))) => {
-                        wall.total = opened.total as usize;
+                    Ok(Ok((page, songs))) => {
+                        wall.epoch += 1;
+                        wall.total = page.total as usize;
                         wall.songs = songs;
-                        wall.sections = sections
-                            .sections
-                            .into_iter()
-                            .map(|section| (section.label, section.index as usize))
-                            .collect();
+                        wall.sections = page.sections;
                         wall.pages.insert(
                             0,
                             Page::Ready {
-                                rows: rows_of(opened.rows),
+                                rows: page.rows,
                                 used: 0,
                             },
                         );
-                        wall.revision = opened.library_revision;
+                        wall.revision = page.catalog_revision;
                         wall.reveal_at = None;
-                        wall.view = Some(held);
-                        wall.lost = false;
+                        wall.open = true;
                         wall.retrying = None;
                         wall.failures = 0;
                         wall.layout = None;
                         // The library changed while it was opening.
-                        if wall.heard_revision > wall.revision {
+                        if wall.heard_revision > wall.revision
+                            && wall.heard_revision > heard_at_start
+                        {
                             wall.schedule_replace(cx);
                         }
                         if let Some(artist) = wall.reveal.take() {
@@ -1740,47 +1697,48 @@ impl Wall {
     }
 
     fn fetch_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        let (Some(view), Some(net)) = (self.view_id().map(str::to_owned), self.net.clone()) else {
+        let Some(net) = self.net.clone() else {
             return;
         };
-        if self.lost || self.held_back() {
+        if !self.open || self.replacing.is_some() || self.held_back() {
             return;
         }
         self.pages.insert(page, Page::Loading);
         self.pages_in_flight += 1;
-        let asked_of = view.clone();
+        let asked_epoch = self.epoch;
         let asked_revision = self.revision;
+        let kind = self.kind;
+        let key = self.order.key;
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
-            client
-                .call::<ListWindowCall>(&ListWindowParams {
-                    view,
-                    offset: (page * PAGE) as u64,
-                    limit: PAGE as u64,
-                })
-                .await
+            list_wall(&client, kind, key, (page * PAGE) as u64, PAGE as u64, false).await
         });
         cx.spawn(async move |this, cx| {
             let answer = read.await;
             this.update(cx, |wall, cx| {
-                // An answer for a view since closed, with its session.
-                if wall.view_id() != Some(asked_of.as_str()) {
+                // An answer for a wall, sort, or refresh since left.
+                if wall.epoch != asked_epoch {
                     return;
                 }
                 wall.pages_in_flight = wall.pages_in_flight.saturating_sub(1);
                 match answer {
-                    Ok(Ok(window)) => {
-                        if wall.revision > asked_revision {
-                            // An in-place update arrived while this page was
-                            // loading: discard the stale rows so it is fetched
-                            // again at the new revision.
+                    Ok(Ok(fetched)) => {
+                        if fetched.catalog_revision != asked_revision
+                            || wall.revision > asked_revision
+                        {
+                            // Catalog moved to a newer revision: discard stale page
+                            // and trigger a full refresh so totals and pages align.
                             wall.pages.remove(&page);
+                            wall.heard_revision = wall.heard_revision.max(fetched.catalog_revision);
+                            if wall.replacing.is_none() {
+                                wall.schedule_replace(cx);
+                            }
                         } else {
                             let frame = wall.frame;
                             wall.pages.insert(
                                 page,
                                 Page::Ready {
-                                    rows: rows_of(window.rows),
+                                    rows: fetched.rows,
                                     used: frame,
                                 },
                             );
@@ -1788,17 +1746,8 @@ impl Wall {
                         wall.failures = 0;
                         wall.evict_pages();
                     }
-                    // Unused for long, the view was let go by the server: one
-                    // opened in its place keeps the row at the top where it is.
-                    answer if expired(&answer) => {
-                        wall.pages.remove(&page);
-                        wall.lost = true;
-                        if wall.replacing.is_none() {
-                            wall.schedule_replace(cx);
-                        }
-                    }
-                    // Any other failure, the hub's absence among them: the
-                    // page waits, and so does every other read.
+                    // Any failure, the hub's absence among them: the page waits,
+                    // and so does every other read.
                     _ => {
                         wall.pages.insert(page, Page::Failed);
                         wall.wait_to_retry(cx);
@@ -1998,51 +1947,48 @@ impl Wall {
     }
 }
 
-fn rows_of(rows: Vec<Row>) -> Vec<Option<Arc<TileRow>>> {
-    rows.into_iter()
-        .map(|row| match row {
-            Row::Artist(artist) => {
-                let name = artist
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Unknown artist".to_owned());
-                let count = artist.album_count as usize;
-                let sub = format!(
-                    "{} {}",
-                    thousands(count),
-                    if count == 1 { "album" } else { "albums" }
-                );
-                let filed = name.trim_start();
-                let filed = ["the ", "a ", "an "]
-                    .iter()
-                    .find_map(|article| {
-                        filed
-                            .get(..article.len())
-                            .filter(|start| start.eq_ignore_ascii_case(article))
-                            .map(|_| filed.get(article.len()..).unwrap_or(filed))
-                    })
-                    .unwrap_or(filed);
-                let initial = filed
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
-                let soft_name = format!("{name}{sub}");
-                Some(Arc::new(TileRow {
-                    subject: Subject::Artist(artist.artist_id.into()),
-                    id: artist.artist_id.into(),
-                    title: name.clone().into(),
-                    artist: sub.into(),
-                    names: (artist.name, artist.sort_name),
-                    initial: initial.into(),
-                    round: true,
-                    art: artist.image_id.map(Into::into),
-                    soft: theme::soft(&soft_name),
-                    no_cover: artist.image_id.is_none().then_some(soft_name),
-                    artist_id: Some(artist.artist_id.into()),
-                }))
-            }
-            Row::Album(tile) => Some(Arc::new(TileRow::of_album(tile))),
-            _ => None,
+fn artist_rows(artists: Vec<ArtistRow>) -> Vec<Option<Arc<TileRow>>> {
+    artists
+        .into_iter()
+        .map(|artist| {
+            let name = artist
+                .name
+                .clone()
+                .unwrap_or_else(|| "Unknown artist".to_owned());
+            let count = artist.album_count as usize;
+            let sub = format!(
+                "{} {}",
+                thousands(count),
+                if count == 1 { "album" } else { "albums" }
+            );
+            let filed = name.trim_start();
+            let filed = ["the ", "a ", "an "]
+                .iter()
+                .find_map(|article| {
+                    filed
+                        .get(..article.len())
+                        .filter(|start| start.eq_ignore_ascii_case(article))
+                        .map(|_| filed.get(article.len()..).unwrap_or(filed))
+                })
+                .unwrap_or(filed);
+            let initial = filed
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+            let soft_name = format!("{name}{sub}");
+            Some(Arc::new(TileRow {
+                subject: Subject::Artist(artist.artist_id.into()),
+                id: artist.artist_id.into(),
+                title: name.clone().into(),
+                artist: sub.into(),
+                names: (artist.name, artist.sort_name),
+                initial: initial.into(),
+                round: true,
+                art: artist.image_id.map(Into::into),
+                soft: theme::soft(&soft_name),
+                no_cover: artist.image_id.is_none().then_some(soft_name),
+                artist_id: Some(artist.artist_id.into()),
+            }))
         })
         .collect()
 }
@@ -2087,7 +2033,7 @@ impl Wall {
         // Nothing to show yet, or nothing to show: the page says why. An
         // empty wall keeps its controls, so that the other can be chosen.
         if let Some(blank) = self.blank(cx) {
-            let controls = self.view.is_some() && self.total == 0 && !self.failed;
+            let controls = self.open && self.total == 0 && !self.failed;
             let (top, header) = if controls {
                 (
                     HEADER,
@@ -2536,15 +2482,6 @@ fn hub_unreachable<T>(
     )
 }
 
-/// Whether a call on a view failed because the server had let the view go.
-fn expired<T>(answer: &Result<Result<T, ritornel_client::Error>, tokio::task::JoinError>) -> bool {
-    matches!(
-        answer,
-        Ok(Err(ritornel_client::Error::Call(error)))
-            if error.data.code == ritornel_contract::ErrorCode::ViewExpired
-    )
-}
-
 /// The letter's ink: faint at rest, full while the wall moves, fading back
 /// over 0.7 s a moment after it stops. The second is whether it is changing.
 fn letter_ink(motion: &Motion, now: Instant) -> (f32, bool) {
@@ -2686,7 +2623,7 @@ impl Wall {
             ));
             return Some(blank);
         }
-        if self.view.is_some() && self.total == 0 {
+        if self.open && self.total == 0 {
             let (title, then) = empty_words(self.songs);
             let mut blank = Blank::new(
                 title,
@@ -2707,10 +2644,10 @@ impl Wall {
     /// under it, which wall at the left and the order at the right, scrolling
     /// away with the wall.
     fn header(&self, gutter: f32, right: f32, y: f32, cx: &mut Context<Self>) -> AnyElement {
-        let count = (self.view.is_some() && self.total > 0).then(|| self.kind.count(self.total));
+        let count = (self.open && self.total > 0).then(|| self.kind.count(self.total));
         let choices = orders(self.kind);
         let order = self.order;
-        let empty = self.view.is_some() && self.total == 0;
+        let empty = self.open && self.total == 0;
         let sort = (choices.len() > 1 && !empty).then(|| {
             div()
                 .flex()
@@ -3047,8 +2984,8 @@ fn empty_words(songs: Option<u64>) -> (&'static str, &'static str) {
 
 #[cfg(test)]
 impl Wall {
-    pub(crate) fn has_open_view(&self) -> bool {
-        self.view.is_some()
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
     }
 
     pub(crate) fn row_total(&self) -> usize {
@@ -3072,58 +3009,6 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
 
-    #[tokio::test]
-    async fn opened_views_close_when_sections_fail_or_the_wall_lets_go()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        for fail_sections in [true, false] {
-            let (send, mut calls) = mpsc::channel(4);
-            let (answers, receive) = mpsc::channel(4);
-            let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
-            let server = tokio::spawn(async move {
-                for method in ["list.open", "list.sections", "list.close"] {
-                    let call: Value =
-                        serde_json::from_str(&calls.recv().await.ok_or("missing call")?)?;
-                    assert_eq!(call.get("method").and_then(Value::as_str), Some(method));
-                    let result = match method {
-                        "list.open" => {
-                            json!({"view":"first","total":0,"libraryRevision":1,"offset":0,"rows":[]})
-                        }
-                        "list.sections" if fail_sections => Value::Null, // A malformed reply.
-                        "list.sections" => json!({"sections":[]}),
-                        _ => {
-                            assert_eq!(
-                                call.pointer("/params/view").and_then(Value::as_str),
-                                Some("first")
-                            );
-                            json!({"closed":true})
-                        }
-                    };
-                    answers
-                        .send(
-                            json!({"jsonrpc":"2.0","id":call.get("id"),"result":result})
-                                .to_string(),
-                        )
-                        .await?;
-                }
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-            });
-            let opened = HeldView::open(
-                &client,
-                &ListOpenParams {
-                    kind: ListKind::Artists,
-                    query: Query::default(),
-                    window: None,
-                    replaces: None,
-                },
-            )
-            .await;
-            assert_eq!(opened.is_err(), fail_sections);
-            drop(opened);
-            tokio::time::timeout(Duration::from_secs(5), server).await???;
-        }
-        Ok(())
-    }
-
     #[test]
     fn a_wall_says_the_library_is_empty_only_when_it_has_no_songs() {
         assert_eq!(empty_words(Some(0)).0, "Your library is empty.");
@@ -3131,26 +3016,29 @@ mod tests {
         assert_eq!(empty_words(Some(12)).0, "No albums yet.");
     }
 
-    /// A server in memory with a list of `ROWS` artists for the wall. It
-    /// counts each call by method, and while `failing` is set it answers
-    /// each window with an error, as a satellite does whose hub has gone.
+    /// A server in memory with a list of `ROWS` artists or albums for the
+    /// wall. It counts initial reads (`offset == 0`) and tail page reads
+    /// (`offset > 0`), and while `failing` is set it answers tail pages
+    /// with an error, as a satellite does whose hub has gone.
     #[derive(Clone, Default)]
     struct Fake {
-        calls: Arc<Mutex<HashMap<String, usize>>>,
+        opens: Arc<Mutex<HashMap<String, usize>>>,
+        pages: Arc<Mutex<HashMap<String, usize>>>,
         /// Calls received and not yet answered.
         unanswered: Arc<std::sync::atomic::AtomicUsize>,
         failing: Arc<std::sync::atomic::AtomicBool>,
+        catalog_revision: Arc<std::sync::atomic::AtomicU64>,
     }
 
     const ROWS: u64 = 1_000;
     const PAGES: usize = ROWS as usize / PAGE;
 
-    fn artists(offset: u64, limit: u64) -> Vec<Row> {
+    fn artists(offset: u64, limit: u64) -> Vec<ArtistRow> {
         (offset..(offset + limit).min(ROWS))
             .map(|index| {
                 let mut id = [0; 16];
                 id[..8].copy_from_slice(&index.to_be_bytes());
-                Row::Artist(ritornel_contract::ArtistRow {
+                ArtistRow {
                     artist_id: Id::from_bytes(id).into(),
                     name: Some(format!("Invented Artist {index:04}")),
                     sort_name: None,
@@ -3158,7 +3046,29 @@ mod tests {
                     track_count: 1,
                     image_id: None,
                     portrait: false,
-                })
+                }
+            })
+            .collect()
+    }
+
+    fn albums(offset: u64, limit: u64) -> Vec<ritornel_contract::AlbumTile> {
+        (offset..(offset + limit).min(ROWS))
+            .map(|index| {
+                let mut id = [0; 16];
+                id[..8].copy_from_slice(&index.to_be_bytes());
+                ritornel_contract::AlbumTile {
+                    album: AlbumRef::ReleaseGroup {
+                        id: Id::from_bytes(id).into(),
+                    },
+                    title: Some(format!("Invented Album {index:04}")),
+                    artist_credit: None,
+                    year: None,
+                    track_count: 1,
+                    duration_ms: 0,
+                    version_count: 1,
+                    image_id: None,
+                    quality: None,
+                }
             })
             .collect()
     }
@@ -3172,7 +3082,6 @@ mod tests {
             let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
             let fake = self.clone();
             crate::net::rt().spawn(async move {
-                let mut views = 0;
                 while let Some(text) = calls.recv().await {
                     fake.unanswered.fetch_add(1, Ordering::SeqCst);
                     let Ok(ritornel_contract::Frame::Request(request)) =
@@ -3180,8 +3089,7 @@ mod tests {
                     else {
                         continue;
                     };
-                    *fake.lock().entry(request.method.clone()).or_default() += 1;
-                    let outcome = fake.answer(&request, &mut views);
+                    let outcome = fake.answer(&request);
                     let frame = ritornel_contract::Frame::Response(ritornel_contract::Response {
                         id: Some(request.id),
                         outcome,
@@ -3195,16 +3103,9 @@ mod tests {
             client
         }
 
-        fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
-            self.calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        }
-
         fn answer(
             &self,
             request: &ritornel_contract::Request,
-            views: &mut usize,
         ) -> Result<Value, ritornel_contract::RpcError> {
             let number = |name: &str| {
                 request
@@ -3214,37 +3115,72 @@ mod tests {
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
             };
-            let answer = match request.method.as_str() {
-                "list.open" => {
-                    *views += 1;
-                    let offset = number("/window/offset");
-                    serde_json::to_value(ritornel_contract::ListOpened {
-                        view: format!("view {views}"),
-                        total: ROWS,
-                        library_revision: 1,
-                        offset,
-                        rows: artists(offset, number("/window/limit")),
-                        anchor_index: None,
-                    })
+            let flag = |name: &str| {
+                request
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.pointer(name))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
+            let method = request.method.as_str();
+            let offset = number("/offset");
+            let limit = number("/limit");
+            let answer = match method {
+                "artists.list" | "albums.list" => {
+                    if offset == 0 && flag("/includeSections") {
+                        *self
+                            .opens
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .entry(method.to_owned())
+                            .or_default() += 1;
+                    } else {
+                        *self
+                            .pages
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .entry(method.to_owned())
+                            .or_default() += 1;
+                    }
+                    if offset > 0 && self.failing.load(Ordering::SeqCst) {
+                        return Err(ritornel_contract::RpcError::new(
+                            ritornel_contract::ErrorCode::Unavailable,
+                            "Studio Mac does not answer",
+                        )
+                        .with_detail("reason", "hub_unreachable"));
+                    }
+                    let sections = flag("/includeSections").then(Vec::new);
+                    let rev = self.catalog_revision.load(Ordering::SeqCst).max(1);
+                    if method == "artists.list" {
+                        serde_json::to_value(ritornel_contract::Page {
+                            items: artists(offset, limit),
+                            total: ROWS,
+                            offset,
+                            catalog_revision: rev,
+                            library_revision: rev,
+                            sections,
+                        })
+                    } else {
+                        serde_json::to_value(ritornel_contract::Page {
+                            items: albums(offset, limit),
+                            total: ROWS,
+                            offset,
+                            catalog_revision: rev,
+                            library_revision: rev,
+                            sections,
+                        })
+                    }
                 }
-                "list.window" if self.failing.load(Ordering::SeqCst) => {
-                    return Err(ritornel_contract::RpcError::new(
-                        ritornel_contract::ErrorCode::Unavailable,
-                        "Studio Mac does not answer",
-                    )
-                    .with_detail("reason", "hub_unreachable"));
+                "artists.locate" | "albums.locate" => {
+                    let rev = self.catalog_revision.load(Ordering::SeqCst).max(1);
+                    Ok(json!({
+                        "index": null,
+                        "total": ROWS,
+                        "catalogRevision": rev,
+                        "libraryRevision": rev,
+                    }))
                 }
-                "list.window" => {
-                    let offset = number("/offset");
-                    serde_json::to_value(ritornel_contract::ListWindow {
-                        view: String::new(),
-                        offset,
-                        rows: artists(offset, number("/limit")),
-                    })
-                }
-                "list.sections" => Ok(json!({ "sections": [] })),
-                "list.close" => Ok(json!({ "closed": true })),
-                "list.locate" => Ok(json!({ "index": null })),
                 _ => {
                     return Err(ritornel_contract::RpcError::new(
                         ritornel_contract::ErrorCode::Unsupported,
@@ -3260,32 +3196,60 @@ mod tests {
             })
         }
 
-        fn asked(&self, method: &str) -> usize {
-            self.lock().get(method).copied().unwrap_or(0)
+        fn asked_opens(&self, method: &str) -> usize {
+            self.opens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(method)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn asked_pages(&self, method: &str) -> usize {
+            self.pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(method)
+                .copied()
+                .unwrap_or(0)
         }
     }
 
     use gpui::AppContext as _;
     use std::sync::atomic::Ordering;
 
+    /// A wall in a window, reading through `net`, alongside its `Link` entity.
+    fn wall_with_link(
+        net: Net,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<Wall>,
+        gpui::Entity<Link>,
+        &mut gpui::VisualTestContext,
+    ) {
+        // The answers come on the app's own network runtime, as they do
+        // when it runs: from another thread. The clock stays the test's.
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        let for_wall = link.clone();
+        let (wall, cx) = cx.add_window_view(|_, cx| {
+            let player = cx.new(|cx| crate::player::Player::unheard(&for_wall, cx));
+            Wall::new(for_wall, player, 1., cx)
+        });
+        wall.update(cx, |wall, cx| wall.start(Arc::new(net), cx));
+        (wall, link, cx)
+    }
+
     /// A wall in a window, reading through `net`.
     fn wall(
         net: Net,
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::Entity<Wall>, &mut gpui::VisualTestContext) {
-        // The answers come on the app's own network runtime, as they do
-        // when it runs: from another thread. The clock stays the test's.
-        cx.executor().allow_parking();
-        let (wall, cx) = cx.add_window_view(|_, cx| {
-            let link = crate::link::unlinked(cx);
-            let player = cx.new(|cx| crate::player::Player::unheard(&link, cx));
-            Wall::new(link, player, 1., cx)
-        });
-        wall.update(cx, |wall, cx| wall.start(Arc::new(net), cx));
+        let (wall, _, cx) = wall_with_link(net, cx);
         (wall, cx)
     }
 
-    /// The most windows a test lets the wall ask for: a wall that asks
+    /// The most pages a test lets the wall ask for: a wall that asks
     /// again and again is caught at this, not waited on for ever.
     const RUNAWAY: usize = 60;
 
@@ -3308,7 +3272,7 @@ mod tests {
             let (settled, held) = wall.read_with(cx, |wall, _| (done(wall), wall.pages_in_flight));
             let quiet = held == 0 && fake.unanswered.load(Ordering::SeqCst) == 0;
             assert!(
-                fake.asked("list.window") <= RUNAWAY,
+                fake.asked_pages("artists.list") + fake.asked_pages("albums.list") <= RUNAWAY,
                 "the wall keeps asking"
             );
             if settled && quiet {
@@ -3347,19 +3311,19 @@ mod tests {
         fake.failing.store(true, Ordering::SeqCst);
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         until(&wall, &fake, cx, |wall| wall.failures > 0);
-        let first = fake.asked("list.window");
+        let first = fake.asked_pages("artists.list");
         assert!((1..=PAGES_IN_FLIGHT).contains(&first), "{first}");
         // Frame after frame, nothing more is asked while the wait lasts.
         draw(&wall, &fake, 60, cx);
-        assert_eq!(fake.asked("list.window"), first);
+        assert_eq!(fake.asked_pages("artists.list"), first);
 
         // A minute: asked again after 1, 2, 4, 8 and 16 seconds, at most
-        // a few windows each time.
+        // a few pages each time.
         for _ in 0..60 {
             cx.executor().advance_clock(Duration::from_secs(1));
             draw(&wall, &fake, 1, cx);
         }
-        let minute = fake.asked("list.window");
+        let minute = fake.asked_pages("artists.list");
         assert!(minute <= first + 5 * PAGES_IN_FLIGHT, "{minute}");
         assert_eq!(wall.read_with(cx, |wall, _| wall.failures), 6);
 
@@ -3367,7 +3331,7 @@ mod tests {
         fake.failing.store(false, Ordering::SeqCst);
         cx.executor().advance_clock(RETRY_MOST);
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
-        assert_eq!(fake.asked("list.open"), 1);
+        assert_eq!(fake.asked_opens("artists.list"), 1);
     }
 
     #[gpui::test]
@@ -3381,30 +3345,29 @@ mod tests {
         wall.update(cx, |wall, cx| {
             wall.restated(Arc::new(Net::satellite(Arc::clone(&client), false)), cx)
         });
-        until(&wall, &fake, cx, |wall| wall.view.is_some());
+        until(&wall, &fake, cx, |wall| wall.open);
         draw(&wall, &fake, 60, cx);
         cx.executor().advance_clock(Duration::from_secs(60));
         draw(&wall, &fake, 1, cx);
-        assert_eq!(fake.asked("list.window"), 0);
-        assert_eq!(fake.asked("list.open"), 1);
+        assert_eq!(fake.asked_pages("artists.list"), 0);
+        assert_eq!(fake.asked_opens("artists.list"), 1);
 
-        // Back: the view, gone with the hub, is replaced once, and the
-        // rest of the wall is read.
+        // Back: refreshed once, and the rest of the wall is read.
         let back = || Arc::new(Net::satellite(Arc::clone(&client), true));
         wall.update(cx, |wall, cx| wall.restated(back(), cx));
         cx.executor().advance_clock(Duration::from_secs(1));
         until(&wall, &fake, cx, |wall| {
             read(wall) == PAGES && wall.replacing.is_none()
         });
-        assert_eq!(fake.asked("list.open"), 2);
-        assert_eq!(fake.asked("list.window"), PAGES - 1);
+        assert_eq!(fake.asked_opens("artists.list"), 2);
+        assert_eq!(fake.asked_pages("artists.list"), PAGES - 1);
 
         // Told again that it answers, the wall asks nothing more.
         wall.update(cx, |wall, cx| wall.restated(back(), cx));
         cx.executor().advance_clock(Duration::from_secs(5));
         draw(&wall, &fake, 10, cx);
-        assert_eq!(fake.asked("list.open"), 2);
-        assert_eq!(fake.asked("list.window"), PAGES - 1);
+        assert_eq!(fake.asked_opens("artists.list"), 2);
+        assert_eq!(fake.asked_pages("artists.list"), PAGES - 1);
     }
 
     #[gpui::test]
@@ -3417,7 +3380,8 @@ mod tests {
         fake.failing.store(false, Ordering::SeqCst);
         wall.update(cx, |wall, cx| wall.choose(WallKind::Albums, None, cx));
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
-        assert_eq!(fake.asked("list.open"), 2);
+        assert_eq!(fake.asked_opens("artists.list"), 1);
+        assert_eq!(fake.asked_opens("albums.list"), 1);
     }
 
     #[gpui::test]
@@ -3428,11 +3392,117 @@ mod tests {
         draw(&wall, &fake, 10, cx);
         let waiting = wall.read_with(cx, |wall, _| wall.failed && wall.failed_for_hub);
         assert!(waiting);
-        assert_eq!(fake.asked("list.open"), 0);
+        assert_eq!(fake.asked_opens("artists.list"), 0);
 
         let back = Arc::new(Net::satellite(Arc::clone(&client), true));
         wall.update(cx, |wall, cx| wall.restated(back, cx));
         until(&wall, &fake, cx, |wall| read(wall) == PAGES);
-        assert_eq!(fake.asked("list.open"), 1);
+        assert_eq!(fake.asked_opens("artists.list"), 1);
+    }
+
+    #[gpui::test]
+    fn library_event_whose_library_revision_leads_catalog_revision_settles_in_one_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(fake.asked_opens("artists.list"), 1);
+        assert_eq!(wall.read_with(cx, |wall, _| wall.revision), 1);
+
+        // Catalog advances to 2 while library_revision is already ahead at 4.
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 4,
+                catalog_revision: 2,
+                changed: vec![LibraryChange::Membership],
+            })));
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |wall| {
+            wall.revision == 2 && wall.replacing.is_none()
+        });
+        assert_eq!(fake.asked_opens("artists.list"), 2);
+
+        // Frame after frame, no refresh loop occurs once catalog_revision matches.
+        draw(&wall, &fake, 10, cx);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        draw(&wall, &fake, 5, cx);
+        assert_eq!(fake.asked_opens("artists.list"), 2);
+    }
+
+    #[gpui::test]
+    fn wall_waits_for_projection_when_durable_write_keeps_catalog_revision_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(fake.asked_opens("artists.list"), 1);
+
+        // Durable write commits at library_revision = 2 while projected
+        // catalog_revision is still 1.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::Membership, LibraryChange::Metadata],
+            })));
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        draw(&wall, &fake, 3, cx);
+        assert_eq!(fake.asked_opens("artists.list"), 1);
+
+        // Background projection commits at catalog_revision = 2 -> single refresh.
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 3,
+                catalog_revision: 2,
+                changed: vec![LibraryChange::Membership, LibraryChange::Metadata],
+            })));
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |wall| {
+            wall.revision == 2 && wall.replacing.is_none()
+        });
+        assert_eq!(fake.asked_opens("artists.list"), 2);
+    }
+
+    #[gpui::test]
+    fn wall_refreshes_once_when_portrait_metadata_advances_catalog_revision(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(fake.asked_opens("artists.list"), 1);
+
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 2,
+                changed: vec![LibraryChange::Metadata],
+            })));
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |wall| {
+            wall.revision == 2 && wall.replacing.is_none()
+        });
+        assert_eq!(fake.asked_opens("artists.list"), 2);
     }
 }

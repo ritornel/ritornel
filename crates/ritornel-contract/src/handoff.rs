@@ -92,3 +92,44 @@ pub enum HandoffResult {
     /// The source handled the release.
     Released,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Id;
+    use serde_json::json;
+
+    #[test]
+    fn taken_response_tolerates_additive_play_context_fields() {
+        let id = |b: u8| Id::from_bytes([b; 16]);
+        let wire = json!({
+            "step": "taken",
+            "snapshot": {
+                "entries": [{
+                    "entryId": QueueEntryId::from(id(1)),
+                    "trackId": TrackId::from(id(2)),
+                    "context": {
+                        "type": "query",
+                        "futureNote": "v17",
+                    },
+                    "shufflePosition": null,
+                }],
+                "entryId": QueueEntryId::from(id(1)),
+                "positionMs": 12_000,
+                "playing": true,
+                "shuffle": false,
+                "repeat": "off",
+                "observationId": null,
+                "listenerId": null,
+                "queueRevision": 3,
+            }
+        });
+        let taken: HandoffResult = serde_json::from_value(wire).unwrap();
+        match taken {
+            HandoffResult::Taken { snapshot } => {
+                assert_eq!(snapshot.entries[0].context, PlayContext::Query);
+            }
+            other => panic!("expected Taken, got {other:?}"),
+        }
+    }
+}

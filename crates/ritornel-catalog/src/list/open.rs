@@ -1,12 +1,14 @@
-//! Resolving a query into the rows of a view, in order, with its sections.
+//! Resolving a query into the rows of a list, in order, with its sections.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use ritornel_contract::{FILTER_VERSION, Id, ListKind, Predicate, Query, Section, Shelf, SortKey};
+use ritornel_contract::{
+    FILTER_VERSION, Filter, Id, ListKind, Predicate, Query, Section, Shelf, SortKey,
+};
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{ListError, View, discography, fold, narrow, reached, reached_release};
+use super::{ListError, Resolved, discography, fold, narrow, reached, reached_release};
 use crate::Error;
 
 /// A query, checked against what its kind of list takes.
@@ -82,21 +84,31 @@ impl Plan {
     pub(super) fn of(kind: ListKind, query: &Query) -> Result<Self, ListError> {
         let sorts = query.sort.as_deref().unwrap_or_default();
         let sort = match sorts {
-            [] => kind.sorts().first().copied().unwrap_or(SortKey::Title),
-            [one] => one.key,
+            [] => None,
+            [one] => Some(one.key),
             _ => {
                 return Err(ListError::Invalid(
                     "a list takes one order in this version".to_owned(),
                 ));
             }
         };
+        Self::from_parts(kind, query.text.as_deref(), query.filter.as_ref(), sort)
+    }
+
+    pub(super) fn from_parts(
+        kind: ListKind,
+        text: Option<&str>,
+        filter: Option<&Filter>,
+        sort: Option<SortKey>,
+    ) -> Result<Self, ListError> {
+        let sort = sort.unwrap_or_else(|| kind.sorts().first().copied().unwrap_or(SortKey::Title));
         if !kind.sorts().contains(&sort) {
             return Err(ListError::Invalid(format!(
                 "a list of {kind:?} cannot be ordered by {sort:?}"
             )));
         }
         let mut conditions = Conditions::default();
-        match &query.filter {
+        match filter {
             None => {}
             Some(filter) if filter.version != FILTER_VERSION => {
                 return Err(ListError::Unsupported(format!(
@@ -110,11 +122,7 @@ impl Plan {
                 "a discography is of one artist: its filter names them".to_owned(),
             ));
         }
-        let text = query
-            .text
-            .as_deref()
-            .map(fold::needle)
-            .filter(|needle| !needle.is_empty());
+        let text = text.map(fold::needle).filter(|needle| !needle.is_empty());
         Ok(Self {
             kind,
             sort,
@@ -128,11 +136,12 @@ impl Plan {
 }
 
 /// Resolves a plan, inside a read transaction the caller holds.
-pub(super) fn resolve(connection: &Connection, plan: &Plan, now_ms: i64) -> Result<View, Error> {
-    let revision: i64 =
-        connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
-            row.get(0)
-        })?;
+pub(super) fn resolve(
+    connection: &Connection,
+    plan: &Plan,
+    now_ms: i64,
+) -> Result<Resolved, Error> {
+    let (library_revision, catalog_revision) = ritornel_store::list_catalog_revisions(connection)?;
     if plan
         .narrow
         .iter()
@@ -145,14 +154,11 @@ pub(super) fn resolve(connection: &Connection, plan: &Plan, now_ms: i64) -> Resu
         ListKind::Albums => albums(connection, plan, now_ms)?,
         ListKind::Songs => songs(connection, plan, now_ms)?,
     };
-    let narrowed = |by: fn(&Predicate) -> bool| plan.narrow.iter().any(by);
-    Ok(View {
+    Ok(Resolved {
         kind: plan.kind,
         sort: plan.sort,
-        by_plays: plan.sort == SortKey::Plays
-            || narrowed(|p| matches!(p, Predicate::PlayedWithin { .. })),
-        by_ratings: narrowed(|p| matches!(p, Predicate::RatedAtLeast { .. })),
-        revision,
+        catalog_revision,
+        library_revision,
         ids,
         sections,
     })
@@ -764,7 +770,7 @@ const MONTHS: [&str; 12] = [
 /// year. Months and years are counted in UTC.
 pub(super) fn period(at_ms: i64, now_ms: i64) -> String {
     const DAY_MS: i64 = 86_400_000;
-    let days = (now_ms - at_ms) / DAY_MS;
+    let days = now_ms.saturating_sub(at_ms) / DAY_MS;
     if days < 7 {
         return "This week".to_owned();
     }
@@ -1074,9 +1080,14 @@ enum Filed {
     Gone,
 }
 
-/// What one row of a view is filed under in its order, for type-to-find.
-fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Filed, Error> {
-    let sql = match (resolved.kind, resolved.sort) {
+/// What one row of a list is filed under in its order, for type-to-find.
+fn filed_under(
+    connection: &Connection,
+    kind: ListKind,
+    sort: SortKey,
+    key: i64,
+) -> Result<Filed, Error> {
+    let sql = match (kind, sort) {
         (ListKind::Artists, _) => {
             return Ok(connection
                 .query_row(
@@ -1130,7 +1141,7 @@ fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Fil
         .optional()?;
     let release = match release {
         Some(Some(key)) => key,
-        Some(None) if resolved.kind == ListKind::Songs => return Ok(Filed::Loose),
+        Some(None) if kind == ListKind::Songs => return Ok(Filed::Loose),
         _ => return Ok(Filed::Gone),
     };
     Ok(connection
@@ -1150,7 +1161,7 @@ fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Fil
                 let credit: Option<String> = row.get(1)?;
                 let sort_name: Option<String> = row.get(2)?;
                 let names: i64 = row.get(3)?;
-                Ok(if resolved.sort == SortKey::Title {
+                Ok(if sort == SortKey::Title {
                     fold::sort_text(title.as_deref().unwrap_or_default(), None)
                 } else {
                     fold::sort_text(
@@ -1167,9 +1178,16 @@ fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Fil
 /// The first row filed at or after `prefix`, found by halving.
 pub(super) fn locate_prefix(
     connection: &Connection,
-    resolved: &View,
+    resolved: &Resolved,
     prefix: &str,
 ) -> Result<Option<u64>, Error> {
+    if matches!(
+        resolved.sort,
+        SortKey::Added | SortKey::Discography | SortKey::Plays
+    ) || resolved.ids.is_empty()
+    {
+        return Ok(None);
+    }
     if resolved.sort == SortKey::Year {
         let typed = prefix.trim();
         // An empty prefix finds nothing, as it does for a name below.
@@ -1192,7 +1210,7 @@ pub(super) fn locate_prefix(
         let middle = low + (high - low) / 2;
         let mut next_name = None;
         for (at, &key) in resolved.ids.iter().enumerate().take(high).skip(middle) {
-            match filed_under(connection, resolved, key)? {
+            match filed_under(connection, resolved.kind, resolved.sort, key)? {
                 Filed::Gone => {}
                 Filed::Name(name) => {
                     next_name = Some((at, name));

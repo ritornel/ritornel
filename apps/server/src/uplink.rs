@@ -6,9 +6,9 @@
 //! Each client session that makes a library call gets a connection of its
 //! own to the hub, opened on its first such call and closed with it. Its
 //! calls go through unchanged, with the client's own request IDs, so the
-//! views it opens are held at the hub for it, and the hub's library, list
-//! and job events come back to it alone. The server keeps one more
-//! connection for its own work: what its player reads, and its listens.
+//! hub's library, players, devices, and job events come back to it alone.
+//! The server keeps one more connection for its own work: what its player
+//! reads, and its listens.
 //!
 //! A session's connection that the hub closes, as it does when it stops,
 //! is let go at once. While the session follows the hub's library or job
@@ -45,13 +45,8 @@ mod media;
 
 /// The topics whose events come from the hub. The rest are this server's
 /// own: its player, its queue, and its status.
-pub(crate) const HUB_TOPICS: [Topic; 5] = [
-    Topic::Library,
-    Topic::List,
-    Topic::Jobs,
-    Topic::Players,
-    Topic::Devices,
-];
+pub(crate) const HUB_TOPICS: [Topic; 4] =
+    [Topic::Library, Topic::Jobs, Topic::Players, Topic::Devices];
 
 /// Whether the hub answers, as the satellite last found.
 #[derive(Debug, Clone, Default)]
@@ -1107,12 +1102,11 @@ impl Cut {
     }
 }
 
-/// Of `topics`, those the hub is asked for: its library, job, player and device events. A
-/// view's list events come on the connection that holds it, unasked.
+/// Of `topics`, those the hub is asked for: its library, job, player and device events.
 fn followed(session: &Session) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {
     let mut groups = session.subscriptions();
     if let Some(local) = groups.get_mut(&None) {
-        local.retain(|topic| HUB_TOPICS.contains(topic) && *topic != Topic::List);
+        local.retain(|topic| HUB_TOPICS.contains(topic));
         if local.is_empty() {
             groups.remove(&None);
         }

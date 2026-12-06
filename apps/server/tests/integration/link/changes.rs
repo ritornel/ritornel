@@ -1,5 +1,5 @@
 use ritornel_client::contract::methods::{
-    LibraryCreate, LinkConfirm, LinkManage, LinkRenew, ListOpen, PlayersListCall, ServerStatus,
+    LibraryCreate, LinkConfirm, LinkManage, LinkRenew, PlayersListCall, ServerStatus, TracksList,
 };
 use ritornel_client::contract::{
     LibraryCreateParams, LinkManageParams, LinkRenewParams, MIN_CONTRACT_VERSION, NoParams,
@@ -222,7 +222,13 @@ async fn a_hub_unlinks_a_satellite_and_keeps_what_it_heard() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {
@@ -347,7 +353,13 @@ async fn linked_to_a_slow_hub(
 
 /// Starts playing, and waits until a master is being pulled for it.
 async fn pulling(scratch: &Scratch, desk_client: &Client) {
-    let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+    let ids = song_ids(
+        &desk_client
+            .call::<TracksList>(&songs())
+            .await
+            .unwrap()
+            .items,
+    );
     desk_client
         .call::<PlaybackPlay>(&PlaybackPlayParams {
             player_id: None,
@@ -388,7 +400,13 @@ async fn a_satellite_unlinks_itself_while_its_hub_is_away_and_joins_again() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {
@@ -687,7 +705,13 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         // Pulled, so that it plays with the hub away.
         play_to_the_end(
             &mut desk_client,
@@ -727,7 +751,13 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
             .unwrap();
         // What is heard there goes there, and the other listen does not: a
         // pass that took the new one had it to send before.
-        let theirs = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let theirs = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {
@@ -768,7 +798,13 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         desk.stop().await.unwrap();
         let desk = start_playing_with(&scratch, "desk", 100, None).await;
         let mut desk_client = client(&scratch, "desk", &desk).await;
-        let theirs = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let theirs = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {

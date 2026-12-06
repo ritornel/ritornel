@@ -744,7 +744,7 @@ pub struct SyncRuleSpec {
     pub role: DeviceRole,
     /// What its query is over: albums or songs.
     pub list: ListKind,
-    /// What it names, in order: a query as `list.open` takes one.
+    /// What it names, in order: a query as catalog list calls take one.
     pub query: Query,
     /// What it is cut by.
     pub unit: DeviceUnit,
@@ -1874,7 +1874,11 @@ pub struct SetDeviceParams {
     #[cfg_attr(test, ts(optional))]
     pub ignored: Option<bool>,
     /// What it holds: the whole list, in order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_rules_opt"
+    )]
     #[cfg_attr(test, ts(optional))]
     pub rules: Option<Vec<SyncRuleSpec>>,
     /// Optimistic concurrency guard for `rules`: if given and `rules` is also
@@ -2108,6 +2112,27 @@ pub struct DevicesEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub run: Option<SyncRun>,
+}
+
+fn strict_rules_opt<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<SyncRuleSpec>>, D::Error> {
+    let opt = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    let Some(list) = opt else {
+        return Ok(None);
+    };
+    for item in &list {
+        crate::list::check_fields(
+            item,
+            &["syncRuleId", "role", "list", "query", "unit", "limit"],
+        )?;
+        if let Some(q) = item.get("query") {
+            crate::list::check_strict_query(q)?;
+        }
+    }
+    serde_json::from_value(serde_json::Value::Array(list))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]
@@ -2544,5 +2569,125 @@ mod tests {
             serde_json::from_value::<DevicePlay>(play_wire).unwrap(),
             play
         );
+
+        // `devices.get` (`DeviceDetail`) tolerates additive fields inside saved rules'
+        // `Query`/`Filter`/`Predicate`/`AlbumRef`, while `SetDeviceParams` rejects them.
+        use crate::{AlbumRef, Filter, Predicate};
+        let rule_id = SyncRuleId::from(Id::from_bytes([0x41; 16]));
+        let group_id = crate::ReleaseGroupId::from(Id::from_bytes([0x42; 16]));
+        let base_detail = DeviceDetail {
+            device: Device {
+                device_id: DeviceId::from(id),
+                kind: DeviceKind::Portable,
+                family: DeviceFamily::Zune,
+                name: "Zune".to_owned(),
+                icon: DeviceIcon {
+                    key: None,
+                    default: "zune".to_owned(),
+                },
+                setup: DeviceSetup::Ready,
+                connection: DeviceConnection {
+                    attached: false,
+                    host_server_id: None,
+                    since_ms: None,
+                    ejected_at_ms: None,
+                    mode: None,
+                    speed: None,
+                    problem: None,
+                },
+                activity: DeviceActivity::Idle,
+                attention: DeviceAttention {
+                    level: DeviceAttentionLevel::None,
+                    reasons: Vec::new(),
+                },
+                to_copy_bytes: None,
+                counts: None,
+                last_sync: None,
+                connect_by_ms: None,
+                device_revision: 5,
+            },
+            facts: DeviceFacts::default(),
+            capabilities: DeviceCapabilities::default(),
+            probe: None,
+            room: None,
+            settings: DeviceSettings {
+                format: DeviceFormat::Lossless {
+                    hi_res: DeviceHiRes::AsIs,
+                },
+                folder_purpose: None,
+                cover_px: Some(300),
+                id3v1: false,
+                reserve_bytes: None,
+                limit_bytes: None,
+                when_full: DeviceWhenFull::Fill,
+                on_connect: None,
+                on_library_change: None,
+                read_plays: false,
+                scrobble_plays: false,
+                log_clock: None,
+                remind_after_days: None,
+            },
+            rules: vec![SyncRule {
+                spec: SyncRuleSpec {
+                    sync_rule_id: rule_id,
+                    role: DeviceRole::InOrder,
+                    list: ListKind::Albums,
+                    query: Query {
+                        text: None,
+                        filter: Some(Filter {
+                            version: 1,
+                            predicate: Predicate::Albums {
+                                albums: vec![AlbumRef::ReleaseGroup { id: group_id }],
+                            },
+                        }),
+                        sort: None,
+                    },
+                    unit: DeviceUnit::Tracks,
+                    limit: None,
+                },
+                amount: DeviceAmount {
+                    albums: 1,
+                    tracks: 10,
+                    bytes: 1000,
+                },
+                cut: DeviceAmount {
+                    albums: 0,
+                    tracks: 0,
+                    bytes: 0,
+                },
+            }],
+            rules_revision: 2,
+            start: DeviceStart::default(),
+            plan: None,
+            run: None,
+            plays: None,
+        };
+        let mut detail_wire = serde_json::to_value(&base_detail).unwrap();
+        let query_obj = detail_wire["rules"][0]["query"].as_object_mut().unwrap();
+        query_obj.insert("futureQueryNote".to_owned(), json!("ok"));
+        let pred_obj = query_obj["filter"]["where"].as_object_mut().unwrap();
+        pred_obj.insert("futurePredNote".to_owned(), json!(true));
+        pred_obj["albums"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("futureRefNote".to_owned(), json!(1));
+        assert_eq!(
+            serde_json::from_value::<DeviceDetail>(detail_wire.clone()).unwrap(),
+            base_detail
+        );
+
+        let req_err = serde_json::from_value::<SetDeviceParams>(json!({
+            "commandId": crate::CommandId::from(Id::from_bytes([0x43; 16])),
+            "deviceId": DeviceId::from(id),
+            "rules": [{
+                "syncRuleId": rule_id,
+                "role": "in_order",
+                "list": "albums",
+                "query": detail_wire["rules"][0]["query"],
+                "unit": "tracks",
+            }],
+        }))
+        .unwrap_err();
+        assert!(req_err.to_string().contains("future"), "{req_err}");
     }
 }

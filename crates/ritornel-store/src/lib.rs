@@ -62,7 +62,8 @@ pub use library_store::{
     AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection,
     CatalogProjectionCommit, Client, Command, CommitHook, Committed, Fingerprint, HistoryInputHook,
     HistoryInputs, HistoryRebuildGuard, LibraryMeta, LibraryStore, OWN_PLAYER, REACHED_RELEASE_R,
-    REACHED_TA, SubjectKind, Write, WriteRequest, Written, add_player_endpoint,
+    REACHED_TA, SubjectKind, TotalsInvalidationKind, Write, WriteRequest, Written,
+    add_player_endpoint, list_catalog_revisions, record_totals_invalidation,
 };
 pub use link_store::{HubLink, LinkSession};
 pub use ops::{

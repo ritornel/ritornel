@@ -7,8 +7,8 @@
 //!   [`SearchResults`].
 //!
 //! It is one call and holds nothing, so that a client can send it at each
-//! pause in typing. A list of everything that matches is `list.open` with
-//! [`Query::text`](crate::Query).
+//! pause in typing. A full list of matches is `{artists,albums,tracks}.list`
+//! with [`ListParams::text`](crate::ListParams::text).
 
 use serde::{Deserialize, Serialize};
 
@@ -23,8 +23,8 @@ pub const MAX_SEARCH_RESULTS: u32 = 20;
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SearchParams {
-    /// What was typed. Case and accents are ignored, as `list.open` ignores
-    /// them, and so is the punctuation between words.
+    /// What was typed. Case and accents are ignored, as catalog list queries
+    /// ignore them, and so is the punctuation between words.
     pub text: String,
     /// How many of each kind, at most [`MAX_SEARCH_RESULTS`]. Left out, 5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +58,8 @@ pub struct SearchResults {
     pub top: Option<ListKind>,
     /// The library revision this was read at.
     pub library_revision: u64,
+    /// The projected catalog revision this was read at.
+    pub catalog_revision: u64,
 }
 
 /// A song that search found: its row, and the cover of the record it is

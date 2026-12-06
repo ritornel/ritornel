@@ -15,7 +15,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use ritornel_contract::{AlbumRef, HistoryOf, Phrase, RecordPlayed, Row, YearPlays, YearSpan};
+use ritornel_contract::{
+    AlbumRef, AlbumTile, HistoryOf, Phrase, RecordPlayed, YearPlays, YearSpan,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::history_heard::{library_artists, only, record_named, records_of};
@@ -307,7 +309,7 @@ pub(crate) fn listener_key(connection: &Connection, listener: Id) -> Result<i64,
     key.ok_or(Error::NotFound("no such listener"))
 }
 
-type AlbumTiles<'a> = &'a dyn Fn(&Connection, &[i64]) -> Result<Vec<Row>, Error>;
+type AlbumTiles<'a> = &'a dyn Fn(&Connection, &[i64]) -> Result<Vec<Option<AlbumTile>>, Error>;
 
 /// Reads the plays `sql` selects (each its instant, its local date and the
 /// release group it was heard from) for the listener `?1`, with `subject`
@@ -423,8 +425,8 @@ fn played_most(
     for chunk in ranked.chunks(RECORDS) {
         let keys: Vec<i64> = chunk.iter().map(|(group, _)| *group).collect();
         let tiles = album_tiles(connection, &keys)?;
-        for ((_, record), row) in chunk.iter().zip(tiles) {
-            if let Row::Album(tile) = row {
+        for ((_, record), tile) in chunk.iter().zip(tiles) {
+            if let Some(tile) = tile {
                 records.push(RecordPlayed {
                     tile,
                     plays: record.plays,
@@ -507,15 +509,16 @@ impl crate::History<'_> {
     /// What an artist's page says of `listener`'s history with them, read
     /// `today`. `None` if the library has no such artist.
     ///
-    /// `album_tiles` must return one [`Row`] per input release-group key, in
-    /// the exact same order, using [`Row::Gone`] for albums no longer in the
-    /// Albums list; results are paired positionally with the requested keys.
+    /// `album_tiles` must return one optional [`AlbumTile`] per input
+    /// release-group key, in the exact same order, using `None` for albums no
+    /// longer in the Albums list; results are paired positionally with the
+    /// requested keys.
     pub fn artist_history(
         &self,
         listener: Id,
         artist: Id,
         today: Today,
-        album_tiles: impl Fn(&Connection, &[i64]) -> Result<Vec<Row>, Error>,
+        album_tiles: impl Fn(&Connection, &[i64]) -> Result<Vec<Option<AlbumTile>>, Error>,
     ) -> Result<Option<HistoryOf>, Error> {
         self.read_snapshot(move |connection| {
             let key: Option<i64> = connection
@@ -587,14 +590,14 @@ impl crate::History<'_> {
     /// play was heard under it.
     ///
     /// `album_tiles` follows the same positional contract as
-    /// [`artist_history`](Self::artist_history): one [`Row`] per input
-    /// release-group key in order, with [`Row::Gone`] for missing albums.
+    /// [`artist_history`](Self::artist_history): one optional [`AlbumTile`] per
+    /// input release-group key in order, with `None` for missing albums.
     pub fn heard_artist_history(
         &self,
         listener: Id,
         key: String,
         today: Today,
-        album_tiles: impl Fn(&Connection, &[i64]) -> Result<Vec<Row>, Error>,
+        album_tiles: impl Fn(&Connection, &[i64]) -> Result<Vec<Option<AlbumTile>>, Error>,
     ) -> Result<Option<HistoryOf>, Error> {
         self.read_snapshot(move |connection| {
             if let Some(artist) = only(library_artists(connection)?.get(&key)) {

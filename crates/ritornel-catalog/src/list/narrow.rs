@@ -119,8 +119,9 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
         }
         Predicate::AddedWithin { days } => found(
             connection,
-            "SELECT id, release_id FROM track WHERE display_added_at_ms >= ?1",
-            &[&since(now_ms, *days)],
+            "SELECT id, release_id FROM track
+             WHERE display_added_at_ms >= ?1 AND display_added_at_ms <= ?2",
+            &[&since(now_ms, *days), &now_ms],
         ),
         Predicate::PlayedWithin { days } => {
             // Never decide from plays a rebuild has half derived.
@@ -131,14 +132,17 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
                     "SELECT ta.id, ta.release_id FROM track ta
                      LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                      WHERE coalesce(sr.successor_id, ta.recording_id) IN (
-                       SELECT recording_id FROM play_event
-                       WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1
-                         AND excluded = 0 AND event_at_utc_ms >= ?1)
+                       SELECT coalesce(sr_pe.successor_id, pe.recording_id)
+                       FROM play_event pe
+                       LEFT JOIN entity_successor sr_pe ON sr_pe.entity_id = pe.recording_id
+                       WHERE pe.listener_id = (SELECT min(id) FROM listener)
+                         AND pe.counts = 1 AND pe.excluded = 0
+                         AND pe.event_at_utc_ms >= ?1 AND pe.event_at_utc_ms <= ?2)
                        AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
                        AND ",
                     reached!("ta")
                 ),
-                &[&since(now_ms, *days)],
+                &[&since(now_ms, *days), &now_ms],
             )
         }
         Predicate::OfKind { kind } => found(
@@ -234,8 +238,8 @@ pub(super) enum Records {
     Set(HashSet<i64>, HashSet<i64>),
     /// It is of this kind.
     Kind(&'static str),
-    /// It came no earlier.
-    Added(i64),
+    /// It came within `[since, until]`.
+    Added(i64, i64),
 }
 
 impl Records {
@@ -246,7 +250,7 @@ impl Records {
     ) -> Result<Self, Error> {
         Ok(match predicate {
             Predicate::OfKind { kind } => Self::Kind(kind_name(*kind)),
-            Predicate::AddedWithin { days } => Self::Added(since(now_ms, *days)),
+            Predicate::AddedWithin { days } => Self::Added(since(now_ms, *days), now_ms),
             Predicate::Albums { albums } => {
                 let (groups, releases) = album_keys(connection, albums)?;
                 Self::Set(
@@ -280,18 +284,26 @@ impl Records {
                     || record.releases.iter().any(|one| releases.contains(one))
             }
             Self::Kind(kind) => record.kind == Some(kind),
-            Self::Added(since) => record.added.is_some_and(|at| at >= *since),
+            Self::Added(since, until) => {
+                record.added.is_some_and(|at| at >= *since && at <= *until)
+            }
         }
     }
 }
 
-/// How many plays of each recording count.
+/// How many plays of each canonical recording count.
 pub(super) fn plays(connection: &Connection) -> Result<HashMap<i64, u64>, Error> {
+    // Never sort from plays a rebuild has half derived.
+    ritornel_store::HistorySnapshotToken::take(connection)?;
     let mut statement = connection.prepare(
-        "SELECT recording_id, count(*) FROM play_event
-         WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1 AND excluded = 0
-           AND recording_id IS NOT NULL
-         GROUP BY recording_id",
+        "SELECT coalesce(sr.successor_id, pe.recording_id) AS rec, count(*)
+         FROM play_event pe
+         LEFT JOIN entity_successor sr ON sr.entity_id = pe.recording_id
+         WHERE pe.listener_id = (SELECT min(id) FROM listener)
+           AND pe.counts = 1
+           AND pe.excluded = 0
+           AND pe.recording_id IS NOT NULL
+         GROUP BY rec",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((

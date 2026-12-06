@@ -27,8 +27,8 @@ use crate::history_store::{INGEST_METHOD, SHIFTED_READ, rebind, record_of, reder
 use crate::history_streams::IN_FORCE;
 use crate::library_store::Write;
 use crate::{Client, Error, Id, WriteRequest};
-use ritornel_store::HistorySnapshotToken;
 use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord, pack_raw};
+use ritornel_store::{HistorySnapshotToken, TotalsInvalidationKind};
 
 /// The services an account can be at.
 pub const SERVICES: &[&str] = &["lastfm"];
@@ -311,7 +311,46 @@ fn settle(write: &Write<'_>, item: i64, wanted: Option<Bound>) -> Result<bool, E
     {
         return Ok(false);
     }
+    if let Some(((old_rec, old_track), _)) = current {
+        write.invalidate_totals(TotalsInvalidationKind::Recording, old_rec)?;
+        if let Some(track_id) = old_track
+            && let Some(release_id) = connection
+                .prepare_cached(
+                    "SELECT coalesce(sr.successor_id, t.release_id)
+                     FROM track t
+                     LEFT JOIN entity_successor sr ON sr.entity_id = t.release_id
+                     WHERE t.id = ?1",
+                )?
+                .query_row([track_id], |row| row.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten()
+        {
+            write.invalidate_totals(TotalsInvalidationKind::Release, release_id)?;
+        }
+    }
+    if let Some(old_cur) = connection
+        .prepare_cached(
+            "SELECT coalesce(sr.successor_id, si.current_recording_id)
+             FROM source_item si
+             LEFT JOIN entity_successor sr ON sr.entity_id = si.current_recording_id
+             WHERE si.id = ?1",
+        )?
+        .query_row([item], |row| row.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten()
+    {
+        write.invalidate_totals(TotalsInvalidationKind::Recording, old_cur)?;
+    }
     if let Some((recording, track)) = wanted {
+        let canonical_new: i64 = connection
+            .prepare_cached(
+                "SELECT coalesce(
+                   (SELECT successor_id FROM entity_successor WHERE entity_id = ?1),
+                   ?1
+                 )",
+            )?
+            .query_row([recording], |row| row.get(0))?;
+        write.invalidate_totals(TotalsInvalidationKind::Recording, canonical_new)?;
         connection
             .prepare_cached(
                 "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)

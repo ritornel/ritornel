@@ -112,7 +112,7 @@ Local calendar fields (`local_date` as `YYYYMMDD`, `month_day` as `MMDD`, `local
 
 ## Queries
 
-History views query `play_event` directly using its partial indexes (`play_event_recent`, `play_event_counted`, `play_event_on_this_day`), and the lists of what was heard read each play's links to it ("History by artist and album"); there is no rollup table to keep in sync:
+History queries read `play_event` directly using its partial indexes (`play_event_recent`, `play_event_counted`, `play_event_on_this_day`)—including `play_totals` and `link.totalsSince` narrowing `pe.recording_id` against canonical recordings and `entity_successor` aliases so SQLite keeps the `play_event_counted (listener_id=?, recording_id=?)` covering index—and the lists of what was heard read each play's links to it ("History by artist and album"); there is no rollup table to keep in sync:
 
 | Query / Module | Behavior |
 |---|---|

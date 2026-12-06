@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use ritornel_domain::payload::{FolderImage, Payload, Picture};
 use rusqlite::OptionalExtension;
 
+use ritornel_store::TotalsInvalidationKind;
+
 use crate::library_store::Write;
 use crate::{Catalog, Error, Id, InvalidationSet, WriteRequest, Written};
 
@@ -229,9 +231,10 @@ impl<'a> Recorder<'a> {
     }
 
     /// Records the payload as the item's current revision, with its asset and
-    /// its pictures. A payload the item has had before is that revision again,
-    /// and none is written twice.
-    fn revision(&self, item: i64, payload: &Payload) -> Result<bool, Error> {
+    /// its pictures, returning `(was_missing, copy_visibility_changed)`. A
+    /// payload the item has had before is that revision again, and none is
+    /// written twice.
+    fn revision(&self, item: i64, payload: &Payload) -> Result<(bool, bool), Error> {
         let (connection, rev) = (self.write.connection(), self.write.rev());
         let asset = self.asset(payload)?;
         let json = serde_json::to_string(payload)?;
@@ -304,11 +307,18 @@ impl<'a> Recorder<'a> {
             crate::replay_gain::from_payload(payload),
             rev,
         )?;
-        let was_missing: bool = connection
-            .prepare_cached("SELECT missing_since_ms IS NOT NULL FROM source_item WHERE id = ?1")?
-            .query_row([item], |row| row.get(0))
+        let (was_missing, had_asset_id, had_placement): (bool, Option<i64>, bool) = connection
+            .prepare_cached(
+                "SELECT si.missing_since_ms IS NOT NULL,
+                        sir.audio_asset_id,
+                        EXISTS (SELECT 1 FROM placement p WHERE p.source_item_id = si.id)
+                 FROM source_item si
+                 LEFT JOIN source_item_revision sir ON sir.id = si.current_revision_id
+                 WHERE si.id = ?1",
+            )?
+            .query_row([item], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()?
-            .unwrap_or(false);
+            .unwrap_or((false, None, false));
         connection
             .prepare_cached(
                 "UPDATE source_item
@@ -324,7 +334,9 @@ impl<'a> Recorder<'a> {
                 payload.mtime_ms,
                 rev,
             ))?;
-        Ok(was_missing)
+        let prev_asset = if was_missing { None } else { had_asset_id };
+        let copy_visibility_changed = had_placement && (prev_asset != asset);
+        Ok((was_missing, copy_visibility_changed))
     }
 
     fn new_item(&self, source: i64, payload: &Payload) -> Result<(), Error> {
@@ -540,12 +552,47 @@ impl Catalog {
         let find_names_again = self.find_names_again;
         self.write_guarded(request, cancel, move |write| {
             let recorder = Recorder::new(write);
-            let retire = |item: &i64| {
+            let retire = |item: &i64| -> Result<bool, Error> {
+                let prev: Option<(Option<i64>, Option<i64>, Option<i64>)> = write
+                    .connection()
+                    .prepare_cached(
+                        "SELECT coalesce(sr.successor_id, p.recording_id),
+                                coalesce(sr_rel.successor_id, t.release_id),
+                                coalesce(sr_cur.successor_id, si.current_recording_id)
+                         FROM source_item si
+                         LEFT JOIN placement p ON p.source_item_id = si.id
+                         LEFT JOIN entity_successor sr ON sr.entity_id = p.recording_id
+                         LEFT JOIN entity_successor st ON st.entity_id = p.track_id
+                         LEFT JOIN track t ON t.id = coalesce(st.successor_id, p.track_id)
+                         LEFT JOIN entity_successor sr_rel ON sr_rel.entity_id = t.release_id
+                         LEFT JOIN entity_successor sr_cur
+                           ON sr_cur.entity_id = si.current_recording_id
+                         WHERE si.id = ?1",
+                    )?
+                    .query_row([item], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .optional()?;
+                let mut had_placement = false;
+                if let Some((rec, rel, cur)) = prev {
+                    had_placement = rec.is_some();
+                    if let Some(r) = rec {
+                        write.invalidate_totals(TotalsInvalidationKind::Recording, r)?;
+                    }
+                    if let Some(c) = cur
+                        && Some(c) != rec
+                    {
+                        write.invalidate_totals(TotalsInvalidationKind::Recording, c)?;
+                    }
+                    if let Some(rel) = rel {
+                        write.invalidate_totals(TotalsInvalidationKind::Release, rel)?;
+                    }
+                }
                 write.connection().execute(
                     "UPDATE source_item SET retired_at_ms = ?2, rev = ?3 WHERE id = ?1",
                     (item, write.now_ms(), write.rev()),
-                )
+                )?;
+                Ok(had_placement)
             };
+            let mut retired_placed = false;
             // Paths are let go before any is taken: an item another's file
             // moved onto is retired, and an item that moves is keyed apart
             // until it is recorded at its new path, a key no path has as
@@ -554,7 +601,7 @@ impl Catalog {
             for op in &ops {
                 match op {
                     RecordOp::Displace(item) => {
-                        retire(item)?;
+                        retired_placed |= retire(item)?;
                     }
                     RecordOp::Move { item, .. } => {
                         write.connection().execute(
@@ -566,21 +613,26 @@ impl Catalog {
                 }
             }
             let mut reclaimed = false;
+            let mut visibility_changed = false;
             for op in &ops {
                 match op {
                     RecordOp::New(payload) => recorder.new_item(source, payload)?,
                     RecordOp::Update { item, payload } | RecordOp::Move { item, payload } => {
-                        reclaimed |= recorder.revision(*item, payload)?;
+                        let (was_missing, copy_changed) = recorder.revision(*item, payload)?;
+                        reclaimed |= was_missing;
+                        visibility_changed |= copy_changed;
                     }
                     RecordOp::Retire { item, payload } => {
-                        retire(item)?;
+                        retired_placed |= retire(item)?;
                         recorder.new_item(source, payload)?;
                     }
                     RecordOp::Displace(_) => {}
                 }
             }
-            let mut touched = if reclaimed {
+            let mut touched = if reclaimed || visibility_changed {
                 InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA
+            } else if retired_placed {
+                InvalidationSet::MEMBERSHIP
             } else {
                 InvalidationSet::NONE
             };
@@ -594,6 +646,9 @@ impl Catalog {
                 && find_names_again(write.connection(), write.rev())?
             {
                 touched |= InvalidationSet::STATS;
+            }
+            if retired_placed || visibility_changed {
+                write.invalidate_totals(TotalsInvalidationKind::Reachability, 0)?;
             }
             if !ops.is_empty() {
                 write.advance_catalog_revision();
@@ -632,6 +687,7 @@ impl Catalog {
             if marked > 0 {
                 write.advance_catalog_revision();
                 write.touch(InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA);
+                write.invalidate_totals(TotalsInvalidationKind::Reachability, 0)?;
             } else {
                 write.changes_nothing_shown();
             }

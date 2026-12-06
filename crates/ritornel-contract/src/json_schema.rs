@@ -245,7 +245,19 @@ pub(super) fn document(backwards: bool) -> Value {
         })
         .collect();
 
-    let input = sides.to_server.take_definitions(true);
+    let mut input = sides.to_server.take_definitions(true);
+    deny_unknown_on_to_server(
+        &mut input,
+        &[
+            "AlbumRef",
+            "Filter",
+            "PlayContext",
+            "Predicate",
+            "Query",
+            "Sort",
+            "SyncRuleSpec",
+        ],
+    );
     in_name_order(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": DESCRIPTION,
@@ -365,7 +377,7 @@ fn the_rows_follow_the_method_table_and_the_topics() {
             "result": { "$ref": "#/$defs/fromServer/$defs/DeviceUpdated" },
         })
     );
-    assert_eq!(methods["list.open"]["onSatellite"], "forward");
+    assert_eq!(methods["albums.list"]["onSatellite"], "forward");
     assert_eq!(methods["link.snapshot"]["onSatellite"], "local");
     assert_eq!(methods["link.snapshot"]["linkOnly"], true);
     let topics: Vec<_> = document["topics"].as_object().unwrap().keys().collect();
@@ -441,4 +453,74 @@ fn a_description_is_its_paragraphs_each_on_one_line() {
             .as_str()
             .unwrap();
     assert!(!described.contains('\n'), "{described}");
+}
+
+fn deny_unknown_on_to_server(defs: &mut Map<String, Value>, names: &[&str]) {
+    fn mark(node: &mut Value) {
+        let Some(obj) = node.as_object_mut() else {
+            return;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("object") {
+            obj.entry("additionalProperties".to_owned())
+                .or_insert(Value::Bool(false));
+        }
+        for key in ["oneOf", "anyOf", "allOf"] {
+            if let Some(Value::Array(items)) = obj.get_mut(key) {
+                for item in items {
+                    mark(item);
+                }
+            }
+        }
+    }
+
+    for &name in names {
+        if let Some(schema) = defs.get_mut(name) {
+            mark(schema);
+        }
+    }
+}
+
+#[test]
+fn to_server_strict_defs_reject_additional_properties_while_from_server_stays_tolerant() {
+    let doc = document(false);
+    for name in [
+        "AlbumGetParams",
+        "AlbumRef",
+        "Filter",
+        "PlayContext",
+        "Predicate",
+        "Query",
+        "Sort",
+        "SyncRuleSpec",
+    ] {
+        let def = definition(&doc, TO_SERVER, name);
+        let obj = def.as_object().unwrap();
+        if let Some(variants) = obj.get("oneOf").and_then(Value::as_array) {
+            for v in variants {
+                assert_eq!(
+                    v.get("additionalProperties"),
+                    Some(&Value::Bool(false)),
+                    "toServer/$defs/{name} variant missing additionalProperties: false: {v}"
+                );
+            }
+        } else {
+            assert_eq!(
+                obj.get("additionalProperties"),
+                Some(&Value::Bool(false)),
+                "toServer/$defs/{name} missing additionalProperties: false: {def}"
+            );
+        }
+    }
+    for name in ["AlbumRef", "PlayContext", "Predicate"] {
+        let def = definition(&doc, FROM_SERVER, name);
+        if let Some(variants) = def.get("oneOf").and_then(Value::as_array) {
+            for v in variants {
+                assert_ne!(
+                    v.get("additionalProperties"),
+                    Some(&Value::Bool(false)),
+                    "fromServer/$defs/{name} must remain tolerant: {v}"
+                );
+            }
+        }
+    }
 }

@@ -909,6 +909,7 @@ mod tests {
         link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
         let plays = LibraryEvent {
             library_revision: 3,
+            catalog_revision: 1,
             changed: vec![LibraryChange::Stats],
         };
         link.update(cx, |_, cx| {

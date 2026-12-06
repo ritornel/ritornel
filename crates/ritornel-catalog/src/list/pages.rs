@@ -1,19 +1,15 @@
 //! The pages about one thing: an album with its parts, and an artist's
-//! row. Their lists (an artist's records and songs) are views like any
-//! other; these are the reads that are one entity each.
+//! row. Their lists (an artist's records and songs) are stateless list
+//! queries like any other; these are the reads that are one entity each.
 
-use ritornel_contract::{AlbumPage, AlbumRef, AlbumVersion, ArtistRow, Id, Row};
+use ritornel_contract::{AlbumPage, AlbumRef, AlbumVersion, ArtistRow, Id};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{discography, for_each_in, reached, reached_release, rows};
 use crate::Error;
 
-fn revision(connection: &Connection) -> Result<u64, Error> {
-    let revision: i64 =
-        connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
-            row.get(0)
-        })?;
-    Ok(u64::try_from(revision).unwrap_or(0))
+fn revisions(connection: &Connection) -> Result<(u64, u64), Error> {
+    ritornel_store::list_catalog_revisions(connection)
 }
 
 /// The artist with this public ID, followed to the one they were merged
@@ -21,17 +17,15 @@ fn revision(connection: &Connection) -> Result<u64, Error> {
 pub(super) fn artist(
     connection: &Connection,
     artist: Id,
-) -> Result<Option<(ArtistRow, u64)>, Error> {
+) -> Result<Option<(ArtistRow, u64, u64)>, Error> {
     let Some(key) = super::canonical_id(connection, "artist", artist)? else {
         return Ok(None);
     };
-    let revision = revision(connection)?;
-    Ok(
-        match rows::read(connection, ritornel_contract::ListKind::Artists, &[key])?.pop() {
-            Some(Row::Artist(row)) => Some((row, revision)),
-            _ => None,
-        },
-    )
+    let (library_revision, catalog_revision) = revisions(connection)?;
+    Ok(rows::artists(connection, &[key])?
+        .pop()
+        .flatten()
+        .map(|row| (row, library_revision, catalog_revision)))
 }
 
 /// What a release group is, as an album's page needs it.
@@ -138,9 +132,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         AlbumRef::ReleaseGroup { .. } => group.key,
         AlbumRef::Release { .. } => -release_key,
     };
-    let Some(Row::Album(mut tile)) =
-        rows::read(connection, ritornel_contract::ListKind::Albums, &[tile_key])?.pop()
-    else {
+    let Some(mut tile) = rows::albums(connection, &[tile_key])?.pop().flatten() else {
         return Ok(None);
     };
     // A release asked for by an ID it was merged from is named by the one
@@ -173,12 +165,9 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
     while let Some(row) = found.next()? {
         keys.push(row.get::<_, i64>(0)?);
     }
-    let tracks = rows::read(connection, ritornel_contract::ListKind::Songs, &keys)?
+    let tracks = rows::songs(connection, &keys)?
         .into_iter()
-        .filter_map(|row| match row {
-            Row::Song(song) => Some(song),
-            _ => None,
-        })
+        .flatten()
         .collect();
 
     // The other versions, each with how many tracks and its best copy.
@@ -225,6 +214,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
 
     let record_type = discography::record_type(group.primary.as_deref());
     let marks = discography::marks(group.marks.as_deref());
+    let (library_revision, catalog_revision) = revisions(connection)?;
     Ok(Some(AlbumPage {
         tile,
         release_id: release_id.into(),
@@ -234,6 +224,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         tracks,
         versions,
         dominant_color: None,
-        library_revision: revision(connection)?,
+        library_revision,
+        catalog_revision,
     }))
 }

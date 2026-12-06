@@ -5,9 +5,9 @@ use ritornel_client::contract::methods::{
     EventsSubscribe, PlaybackGet, PlaybackPause, ServerHello,
 };
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, Event, HelloParams, LibraryChange, LibraryEvent, ListEvent,
+    CONTRACT_VERSION, ClientKind, Event, HelloParams, LibraryChange, LibraryEvent,
     MIN_CONTRACT_VERSION, PlaybackChanged, PlaybackCommandParams, PlaybackGetParams, PlaybackState,
-    PlaybackStatus, Receipt, Subscriptions, Topic,
+    PlaybackStatus, QueueEvent, Receipt, Subscriptions, Topic,
 };
 use ritornel_client::{Client, Error};
 use ritornel_contract::ServerId;
@@ -145,6 +145,7 @@ async fn an_event_merged_from_several_says_all_they_said() {
     let (mut client, mut server) = connect().await;
     let library = Event::Library(LibraryEvent {
         library_revision: 9,
+        catalog_revision: 4,
         changed: vec![
             LibraryChange::Membership,
             LibraryChange::Metadata,
@@ -152,15 +153,14 @@ async fn an_event_merged_from_several_says_all_they_said() {
             LibraryChange::Ratings,
         ],
     });
-    let list = Event::List(ListEvent {
-        view: "v1".to_owned(),
-        library_revision: 9,
-        reorder: true,
+    let queue = Event::Queue(QueueEvent {
+        player_id: None,
+        queue_revision: 9,
     });
     server.event(&library).await;
     server.event(&Event::Players).await;
-    server.event(&list).await;
-    for event in [library, Event::Players, list] {
+    server.event(&queue).await;
+    for event in [library, Event::Players, queue] {
         assert_eq!(next_event(&mut client).await, event);
     }
 }

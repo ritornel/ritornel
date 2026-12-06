@@ -12,8 +12,9 @@ use ritornel_domain::normalize::normalize;
 use ritornel_domain::{EXTRACTOR_VERSION, NORMALIZER_VERSION};
 use ritornel_store::{
     AllocatedEntity, BindingRecord, CatalogDurableDelta, CatalogProjection, HistoryInputs,
-    InvalidationSet,
+    InvalidationSet, TotalsInvalidationKind,
 };
+use rusqlite::OptionalExtension;
 
 use super::resident::{EntityMembers, FactsUpsert, Shown};
 use super::{Resolved, versions};
@@ -44,6 +45,7 @@ pub(crate) struct Plan {
     recordings: Vec<bool>,
     groups: Vec<bool>,
     group_shows: Vec<bool>,
+    group_presentation_flips: Vec<i64>,
     releases: Vec<bool>,
     appearances: Vec<bool>,
     search: Vec<Option<(String, String, String)>>,
@@ -155,9 +157,16 @@ impl Plan {
             })
             .collect();
         let (mut groups, mut group_shows) = (Vec::new(), Vec::new());
+        let mut group_presentation_flips = Vec::new();
         for o in &resolution.groups {
             let marks =
                 serde_json::to_string(&o.secondary_types).unwrap_or_else(|_| "[]".to_owned());
+            if let Some(r) = o.r.row()
+                && let Some((_, _, _, _, _, p)) = shown.groups.get(&r)
+                && *p != o.presentation
+            {
+                group_presentation_flips.push(r.raw());
+            }
             match (!wipe_display)
                 .then(|| o.r.row().and_then(|r| shown.groups.get(&r)))
                 .flatten()
@@ -406,6 +415,7 @@ impl Plan {
             recordings,
             groups,
             group_shows,
+            group_presentation_flips,
             releases,
             appearances,
             search,
@@ -699,10 +709,23 @@ impl Plan {
 
         let mut release_rows = Vec::with_capacity(res.releases.len());
         let mut release_group_of_rel = HashMap::new();
+        let mut totals_invalidations: Vec<(TotalsInvalidationKind, i64)> = self
+            .group_presentation_flips
+            .iter()
+            .map(|&id| (TotalsInvalidationKind::ReleaseGroup, id))
+            .collect();
         for (o, &dirty) in res.releases.iter().zip(&self.releases) {
             let group = group_rows.get(o.group).copied().ok_or_else(missing)?;
             let row = match o.r {
                 Ref::Row(r) => {
+                    if let Some(&old_group) = self.existing_release_groups.get(&r)
+                        && old_group.raw() != group
+                    {
+                        totals_invalidations
+                            .push((TotalsInvalidationKind::ReleaseGroup, old_group.raw()));
+                        totals_invalidations.push((TotalsInvalidationKind::ReleaseGroup, group));
+                        totals_invalidations.push((TotalsInvalidationKind::Release, r.raw()));
+                    }
                     if dirty {
                         conn.prepare_cached(
                             "UPDATE release SET release_group_id = ?2, display_title = ?3,
@@ -866,6 +889,10 @@ impl Plan {
             }
         }
         if self.successors_changed {
+            let mut kind_q =
+                conn.prepare_cached("SELECT kind FROM entity_successor WHERE entity_id = ?1")?;
+            let mut track_q =
+                conn.prepare_cached("SELECT recording_id, release_id FROM track WHERE id = ?1")?;
             let mut del =
                 conn.prepare_cached("DELETE FROM entity_successor WHERE entity_id = ?1")?;
             for (&entity, &old_target) in &self.old_successors {
@@ -873,6 +900,46 @@ impl Plan {
                     .get(&entity.raw())
                     .is_some_and(|&(_, t)| t == old_target.raw());
                 if !keep {
+                    let old_kind: Option<String> =
+                        kind_q.query_row([entity.raw()], |r| r.get(0)).optional()?;
+                    match old_kind.as_deref() {
+                        Some("recording") => {
+                            totals_invalidations
+                                .push((TotalsInvalidationKind::Recording, entity.raw()));
+                            totals_invalidations
+                                .push((TotalsInvalidationKind::Recording, old_target.raw()));
+                        }
+                        Some("release") => {
+                            totals_invalidations
+                                .push((TotalsInvalidationKind::Release, entity.raw()));
+                            totals_invalidations
+                                .push((TotalsInvalidationKind::Release, old_target.raw()));
+                        }
+                        Some("release_group") => {
+                            totals_invalidations
+                                .push((TotalsInvalidationKind::ReleaseGroup, entity.raw()));
+                            totals_invalidations
+                                .push((TotalsInvalidationKind::ReleaseGroup, old_target.raw()));
+                        }
+                        Some("track") => {
+                            for id in [entity.raw(), old_target.raw()] {
+                                if let Some((rec, rel)) = track_q
+                                    .query_row([id], |r| {
+                                        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+                                    })
+                                    .optional()?
+                                {
+                                    totals_invalidations
+                                        .push((TotalsInvalidationKind::Recording, rec));
+                                    if let Some(rel) = rel {
+                                        totals_invalidations
+                                            .push((TotalsInvalidationKind::Release, rel));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     del.execute([entity.raw()])?;
                 }
             }
@@ -888,6 +955,22 @@ impl Plan {
                     .map(EntityKey::raw)
                     != Some(target)
                 {
+                    if kind == "track" {
+                        for id in [entity, target] {
+                            if let Some((rec, rel)) = track_q
+                                .query_row([id], |r| {
+                                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+                                })
+                                .optional()?
+                            {
+                                totals_invalidations.push((TotalsInvalidationKind::Recording, rec));
+                                if let Some(rel) = rel {
+                                    totals_invalidations
+                                        .push((TotalsInvalidationKind::Release, rel));
+                                }
+                            }
+                        }
+                    }
                     ins.execute((entity, kind, target, rev))?;
                 }
             }
@@ -1028,6 +1111,9 @@ impl Plan {
         {
             touched |= InvalidationSet::METADATA;
         }
+        if !touched.is_empty() {
+            totals_invalidations.push((TotalsInvalidationKind::Reachability, 0));
+        }
 
         let stale_artist_key_deletes: Vec<(i64, String)> = self
             .stale_artist_key_deletes
@@ -1038,10 +1124,36 @@ impl Plan {
         // A release a file reaches now and did not, or the other way round.
         let mut history = self.history;
         for key in self.before_live.keys().chain(after_live.keys()) {
-            if key.0 == Kind::Release
-                && self.before_live.contains_key(key) != after_live.contains_key(key)
-            {
-                history.entities.push(key.1.raw());
+            let had = self.before_live.contains_key(key);
+            let has = after_live.contains_key(key);
+            if had == has {
+                continue;
+            }
+            match key.0 {
+                Kind::Release => {
+                    history.entities.push(key.1.raw());
+                    totals_invalidations.push((TotalsInvalidationKind::Release, key.1.raw()));
+                }
+                Kind::ReleaseGroup if had => {
+                    totals_invalidations.push((TotalsInvalidationKind::ReleaseGroup, key.1.raw()));
+                }
+                Kind::Recording if had => {
+                    let has_totals: bool = conn
+                        .prepare_cached(
+                            "SELECT EXISTS (SELECT 1 FROM play_event WHERE recording_id = ?1)
+                                 OR EXISTS (SELECT 1 FROM listener_rating WHERE recording_id = ?1)
+                                 OR EXISTS (
+                                     SELECT 1 FROM listener_rating lr
+                                     JOIN placement p ON p.source_item_id = lr.source_item_id
+                                     WHERE p.recording_id = ?1
+                                 )",
+                        )?
+                        .query_row([key.1.raw()], |r| r.get(0))?;
+                    if has_totals {
+                        totals_invalidations.push((TotalsInvalidationKind::Recording, key.1.raw()));
+                    }
+                }
+                _ => {}
             }
         }
         let delta = CatalogDurableDelta {
@@ -1054,6 +1166,7 @@ impl Plan {
             emptied_memory_inserts,
             versions_json,
             touched,
+            totals_invalidations,
             history,
             result_json: serde_json::to_string(&done)?,
         };

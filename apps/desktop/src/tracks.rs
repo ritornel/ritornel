@@ -100,6 +100,11 @@ impl Tracks {
         self.songs.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Every song in the order shown: what a double-click plays.
     fn ids(&self) -> Vec<Id> {
         self.songs.iter().map(|song| song.track_id.into()).collect()

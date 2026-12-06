@@ -13,9 +13,10 @@ use ritornel_contract::{
     CONTRACT_VERSION, ContractRange, ErrorCode, HubCopy, HubOnly, HubStatus, Id, InviteLink,
     LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkManageParams,
     LinkManaged, LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged, LinkRenewParams,
-    LinkRenewed, LinkRequest, LinkSnapshot, LinkSnapshotParams, LinkStatus, MAX_CLIENT_TEXT,
-    MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, RpcError, SatelliteStatus,
-    SecretString, SecretUrl, ServerRole, hex, link_renew_proof, link_request_proof,
+    LinkRenewed, LinkRequest, LinkSnapshot, LinkSnapshotParams, LinkStatus, LinkTotalsSince,
+    LinkTotalsSinceParams, MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken,
+    Receipt, RpcError, SatelliteStatus, SecretString, SecretUrl, ServerRole, hex, link_renew_proof,
+    link_request_proof,
 };
 use ritornel_engine::playback::{Catalog, Copy, Delivered, Destination, deliver_listens_to};
 use ritornel_engine::{
@@ -1223,6 +1224,23 @@ impl Core {
         })
     }
 
+    /// `link.totalsSince`, on a hub: recording and album totals updated after
+    /// `since_revision`.
+    pub(super) fn link_totals_since(
+        &self,
+        stores: &Stores,
+        params: &LinkTotalsSinceParams,
+    ) -> Result<LinkTotalsSince, RpcError> {
+        let library = stores
+            .library
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let library = library.as_ref().ok_or_else(not_a_hub)?;
+        library
+            .totals_since_page(params)
+            .map_err(super::calls::in_library)
+    }
+
     /// `link.copies`, on a hub: the masters it can serve, best first.
     pub(super) fn link_copies(
         &self,
@@ -1544,13 +1562,14 @@ mod tests {
             ("server.hello", json!({})),
             ("players.list", json!({})),
             ("link.snapshot", json!({})),
+            ("link.totalsSince", json!({})),
             ("link.copies", json!({})),
             ("link.observation", json!({})),
             ("link.event", json!({})),
             ("link.ping", json!({})),
             ("link.renew", json!({})),
             ("link.confirm", json!({})),
-            ("list.open", json!({})),
+            ("artists.list", json!({})),
             ("library.setRating", json!({})),
             ("imports.stage", json!({})),
             ("jobs.cancel", json!({})),
@@ -1559,7 +1578,7 @@ mod tests {
             ("queue.edit", player.clone()),
             (
                 "events.subscribe",
-                json!({ "topics": ["library", "jobs", "players", "list"] }),
+                json!({ "topics": ["library", "jobs", "players"] }),
             ),
             (
                 "events.subscribe",

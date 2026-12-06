@@ -1562,3 +1562,13 @@ BEFORE DELETE ON schema_migration
 BEGIN
   SELECT RAISE(ABORT, 'schema_migration is immutable');
 END;
+
+CREATE TABLE totals_invalidation (
+  rev        INTEGER NOT NULL,
+  kind       TEXT NOT NULL
+               CHECK (kind IN ('recording', 'release', 'release_group', 'reachability')),
+  entity_id  INTEGER NOT NULL,
+  PRIMARY KEY (rev, kind, entity_id)
+) STRICT;
+
+CREATE INDEX totals_invalidation_kind_rev ON totals_invalidation (kind, rev);

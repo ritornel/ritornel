@@ -44,7 +44,7 @@ pub mod record;
 mod testing;
 mod transport;
 
-pub use client::{Client, EventError, EventReceiver};
+pub use client::{Client, EventError, EventReceiver, WholeList};
 pub use command::idempotency_key;
 pub use credential::Credential;
 pub use error::{Error, NotRunning};

@@ -261,7 +261,8 @@ fn commit_batch(
     }
     let mut heard = Linker::new(connection, write.rev());
     heard.unlink(&dropped.iter().chain(kept.values()).copied().collect())?;
-    for play in &dropped {
+    for &play in &dropped {
+        crate::history_store::invalidate_play_totals(write, play)?;
         connection
             .prepare_cached("DELETE FROM play_event_observation WHERE play_event_id = ?1")?
             .execute([play])?;
