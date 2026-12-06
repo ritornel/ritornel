@@ -17,13 +17,13 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use super::decode::OutputSpec;
 use super::output::{Callback, Shared};
 use super::{Ends, Running};
-use crate::playback::renderer::{OpenCancel, OpenGate, OpenScope, RenderError};
+use crate::renderer::{OpenCancel, OpenGate, OpenScope, RenderError};
 
 /// The running device. Dropping it stops the stream.
 #[derive(Debug)]
 pub(super) struct DeviceOutput {
     name: String,
-    stop: Option<mpsc::Sender<()>>,
+    stop: Option<mpsc::SyncSender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -51,8 +51,8 @@ fn output_error(error: impl std::fmt::Display) -> RenderError {
 
 /// The device's default configuration, taken as 32-bit float. CoreAudio's
 /// default is always float, and so is WASAPI's shared-mode mix format and
-/// that of ALSA's `default` device behind PipeWire or PulseAudio. A device whose default is another format
-/// (an ALSA hardware device with no sound server) is asked for float at
+/// that of ALSA's `default` device behind PipeWire or PulseAudio. A device whose default is
+/// another format (an ALSA hardware device with no sound server) is asked for float at
 /// the same rate and channels, and refused if it has none.
 fn float_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, RenderError> {
     let config = device.default_output_config().map_err(output_error)?;
@@ -144,8 +144,9 @@ pub(super) fn start(
         deadline,
         "a previous audio output open is still waiting on the system driver",
     )?;
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(OutputSpec, String, Ends), RenderError>>();
-    let (stop, stopped) = mpsc::channel::<()>();
+    let (ready_tx, ready_rx) =
+        mpsc::sync_channel::<Result<(OutputSpec, String, Ends), RenderError>>(1);
+    let (stop, stopped) = mpsc::sync_channel::<()>(1);
     let errors = Arc::clone(shared);
     let wake = Arc::clone(cancel);
     let thread = std::thread::Builder::new()

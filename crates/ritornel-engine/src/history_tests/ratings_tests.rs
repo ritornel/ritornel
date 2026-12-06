@@ -24,11 +24,13 @@ fn library() -> (LibraryStore, Vec<(i64, Id)>) {
     .unwrap();
     server.claim_library(library.library_id()).unwrap();
     server.add_root("music", "/invented/music").unwrap();
-    let (tracks, _) = crate::playback::tests::catalog(
+    use ritornel_playback::Catalog;
+    let (tracks, _) = ritornel_playback::test_helpers::try_catalog(
         &library,
         identity.server_id,
-        &crate::playback::tests::ALBUM,
-    );
+        &ritornel_playback::test_helpers::ALBUM,
+    )
+    .unwrap();
     let recordings = tracks
         .iter()
         .map(|track| {

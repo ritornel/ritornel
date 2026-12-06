@@ -90,7 +90,7 @@ pub use playback::PlaybackRun;
 /// test can say what the environment holds without changing its own.
 pub use ritornel_contract::local::Env;
 /// The outputs a player can render through.
-pub use ritornel_engine::playback::Output;
+pub use ritornel_playback::Output;
 pub use server::Server;
 pub use watch::WatchRun;
 

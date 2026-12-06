@@ -1,7 +1,7 @@
 //! Capabilities live for a loaded or queued track. Dropping its lease also cuts off ongoing transfers.
 
 use ritornel_contract::{Id, hex};
-use ritornel_engine::playback::FileFacts;
+use ritornel_playback::FileFacts;
 use std::{
     fmt, io,
     net::{IpAddr, SocketAddr, UdpSocket},

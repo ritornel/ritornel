@@ -301,13 +301,13 @@ mod fallback {
 
         pub(crate) fn set_track(
             &mut self,
-            _: &ritornel_engine::playback::PlayerState,
+            _: &ritornel_playback::PlayerState,
             _: Option<&std::path::Path>,
         ) {
             match *self {}
         }
 
-        pub(crate) fn set_state(&mut self, _: &ritornel_engine::playback::PlayerState) {
+        pub(crate) fn set_state(&mut self, _: &ritornel_playback::PlayerState) {
             match *self {}
         }
     }

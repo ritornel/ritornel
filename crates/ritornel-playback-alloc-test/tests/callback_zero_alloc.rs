@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ritornel_engine::playback::{
+use ritornel_playback::{
     End, Event, FileFacts, LocalAudioBackend, Played, Renderer, TrackMeta, VolumeAsked,
 };
 
@@ -101,13 +101,9 @@ fn audio_callback_does_zero_heap_allocations_across_full_lifecycle() {
 
     let (mut backend, driver) = LocalAudioBackend::stepped(48_000, 2);
     let mut buf = [0.0_f32; 512];
-    // Warm up the test driver's `std::sync::Mutex` (on macOS, std lazily
-    // heap-allocates `os_unfair_lock` on first lock; the real cpal callback
-    // owns `Callback` directly with no mutex).
-    assert_eq!(driver.render_into(&mut []), 0);
-    // Arm the allocator around every real `Callback::render` invocation,
-    // including control-driven replacement/clear renders inside `notify_control`,
-    // while leaving decoder/command-side allocations outside the measurement.
+    // Install the scope wrapper (pre-initializing the test driver's `Mutex`
+    // before any callback render runs) so the very first `Callback::render`
+    // invocation and every control-driven render are measured.
     driver.set_render_scope(Some(measure_callback));
 
     // Silent callback before any track is loaded.

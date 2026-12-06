@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
@@ -178,6 +179,10 @@ pub struct ServerStore {
     /// beginning its transaction sees the cancel at once without a second
     /// database read.
     pub(crate) cancels: Arc<Mutex<HashSet<i64>>>,
+    /// Next `queue_entry.id` row number for this server's queues, serialised
+    /// across its players so each player's rows stay distinct and never
+    /// collide even as both write at once.
+    next_entry_row: AtomicI64,
 }
 
 impl ServerStore {
@@ -225,6 +230,7 @@ impl ServerStore {
             entropy,
             migrated,
             cancels: Arc::default(),
+            next_entry_row: AtomicI64::new(1),
         })
     }
 
@@ -255,11 +261,34 @@ impl ServerStore {
             entropy,
             migrated,
             cancels: Arc::default(),
+            next_entry_row: AtomicI64::new(1),
         })
     }
 
     pub(crate) fn location(&self) -> &Location {
         &self.location
+    }
+
+    /// Reserves `count` consecutive `queue_entry.id` row numbers on this store
+    /// so concurrent players never collide on `id`.
+    pub fn reserve_entry_rows(&self, count: usize) -> Result<i64, Error> {
+        let count = i64::try_from(count).map_err(|_| Error::Invalid("too many queue entries"))?;
+        let stored: i64 = self.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT coalesce(max(id), 0) FROM queue_entry",
+                [],
+                crate::sql_row::scalar,
+            )?)
+        })?;
+        let min_first = stored
+            .checked_add(1)
+            .ok_or(Error::Invalid("queue entry row IDs exhausted"))?;
+        self.next_entry_row
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.max(min_first).checked_add(count)
+            })
+            .map(|prev| prev.max(min_first))
+            .map_err(|_| Error::Invalid("queue entry row IDs exhausted"))
     }
 
     /// The schema version the database is at.
@@ -1126,14 +1155,11 @@ mod tests {
                 "{platform:?}"
             );
         }
-        for capture_word in [
-            "'headphones'",
-            "'local'",
-            "'usb'",
-            "'bluetooth'",
-            "'carplay'",
-        ] {
-            assert!(sql.contains(capture_word), "{capture_word}");
+        for kind in crate::history_record::CaptureHardwareKind::ALL {
+            assert!(sql.contains(&format!("'{}'", kind.as_str())), "{kind:?}");
+        }
+        for via in crate::history_record::CapturePlayedVia::ALL {
+            assert!(sql.contains(&format!("'{}'", via.as_str())), "{via:?}");
         }
     }
 

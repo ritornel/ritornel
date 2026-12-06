@@ -17,10 +17,13 @@ use ritornel_contract::{
     MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, RpcError, SatelliteStatus,
     SecretString, SecretUrl, ServerRole, hex, link_renew_proof, link_request_proof,
 };
-use ritornel_engine::playback::{Catalog, Copy, Delivered, Destination, deliver_listens_to};
 use ritornel_engine::{
     Clock, Command, Fingerprint, HubLink, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
     SendStamps, SessionToken,
+};
+use ritornel_playback::{
+    Catalog, Copy, Delivered, DeliveryOutcome, Destination, deliver_listens_to,
+    reschedule_transient_deliveries,
 };
 use tracing::{error, info, warn};
 
@@ -39,7 +42,7 @@ const MAX_TRACKS_ASKED: usize = 1000;
 /// answering again, [`Core::reschedule_deliveries`] reschedules transient rows
 /// at once, so the longer cap avoids hammering a troubled hub without delaying
 /// recovery.
-const HUB_BACKOFF_MS: i64 = ritornel_engine::playback::MAX_BACKOFF_MS;
+const HUB_BACKOFF_MS: i64 = ritornel_playback::MAX_BACKOFF_MS;
 
 /// The largest number a listen from a satellite may hold: about 35,000
 /// years in milliseconds, far beyond any clock or track, and far enough
@@ -742,10 +745,7 @@ impl Core {
             warn!(error = %error.message, "the hub has not yet seen the new link used");
         }
         // Listens that were refused, or waited, go to the hub now.
-        if let Err(error) = stores
-            .server
-            .reschedule_transient_deliveries(self.clock.now_ms())
-        {
+        if let Err(error) = reschedule_transient_deliveries(&stores.server, self.clock.now_ms()) {
             warn!(%error, "could not reschedule outbox deliveries after linking");
         }
         self.deliveries.wake();
@@ -1218,7 +1218,7 @@ impl Core {
         Ok(LinkSnapshot {
             tracks,
             release,
-            listener_id: (Catalog::first_listener(library.as_ref()).map_err(internal)?)
+            listener_id: (Catalog::first_listener(library.store()).map_err(internal)?)
                 .map(Into::into),
         })
     }
@@ -1235,7 +1235,7 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner);
         let library = library.as_ref().ok_or_else(not_a_hub)?;
         let roots = roots(stores)?;
-        let copies = Catalog::copies(library.as_ref(), params.track_id.into(), self.server_id)
+        let copies = Catalog::copies(library.store(), params.track_id.into(), self.server_id)
             .map_err(internal)?
             .into_iter()
             .filter_map(|copy| {
@@ -1274,7 +1274,7 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner);
         let library = library.as_ref()?;
         let roots = roots(stores).ok()?;
-        let copy = Catalog::copies(library.as_ref(), appearance, self.server_id)
+        let copy = Catalog::copies(library.store(), appearance, self.server_id)
             .ok()?
             .into_iter()
             .find(|copy| copy.source_item() == source_item && copy.revision_no() == revision)?;
@@ -1402,9 +1402,8 @@ impl Core {
     }
 
     /// On a satellite, delivers the listens whose turn has come to its hub,
-    /// with `link.observation` on the server's own connection, as
-    /// [`deliver_listens`](ritornel_engine::playback::deliver_listens)
-    /// delivers to a library. `None` on any other server.
+    /// with `link.observation` on the server's own connection, as local
+    /// delivery writes to a library. `None` on any other server.
     pub(crate) fn deliver_to_hub(
         &self,
         clock: &dyn Clock,
@@ -1415,7 +1414,8 @@ impl Core {
         let library = uplink.library_id();
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref()?;
-        let send = |record: &ListenRecord, stamps: SendStamps| {
+        let send = |record: &ListenRecord| {
+            let stamps = stamps();
             let params = LinkObservationParams {
                 command_id: record.listen_id.into(),
                 record: serde_json::to_value(record)?,
@@ -1435,9 +1435,9 @@ impl Core {
             let listened: LinkObserved = serde_json::from_value(answer)?;
             Ok(match listened.taken {
                 // The hub's revision is the hub's: nothing here reads it.
-                ObservationTaken::Stored => Ingested::Stored(0),
-                ObservationTaken::Duplicate => Ingested::Duplicate,
-                ObservationTaken::Conflict => Ingested::Conflict,
+                ObservationTaken::Stored => DeliveryOutcome::Stored,
+                ObservationTaken::Duplicate => DeliveryOutcome::Duplicate,
+                ObservationTaken::Conflict => DeliveryOutcome::Conflict,
             })
         };
         Some(
@@ -1448,7 +1448,6 @@ impl Core {
                     ingest: &send,
                 },
                 clock,
-                stamps,
                 after_ingest,
                 HUB_BACKOFF_MS,
                 &|| uplink.stopped(),

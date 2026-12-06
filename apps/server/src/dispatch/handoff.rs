@@ -8,7 +8,10 @@ use ritornel_contract::{
     ErrorCode, HandoffResult, Id, LinkHandoffParams, PlaybackMoveParams, Receipt, ReceiptStatus,
     RpcError, methods::PlaybackMove,
 };
-use ritornel_engine::{Command, ServerStore, playback::PendingMove};
+use ritornel_engine::{Command, ServerStore};
+use ritornel_playback::{
+    PendingMove, accepted_load, begin_move, expect_load, forget_move, move_receipt, pending_moves,
+};
 use tokio::sync::Notify;
 
 use super::{
@@ -214,7 +217,7 @@ impl Core {
                 Ok::<_, RpcError>((s.handles(), slot))
             })
             .ok_or_else(stopping)??;
-        self.with_player(slot.lock_player(), &handles, &slot, |player, server, _| {
+        self.with_player(slot.lock_player()?, &handles, &slot, |player, server, _| {
             let mut events = Vec::new();
             let result = player.handoff(p, server, &mut events).map_err(refused);
             Ok((result, events))
@@ -263,7 +266,7 @@ impl Core {
             id: m.command_id.into(),
             fingerprint: fingerprint::<PlaybackMove>(&m)?,
         };
-        let receipt = self.move_store(|s| s.begin_move(command))?;
+        let receipt = self.move_store(|s| begin_move(s, command))?;
         if receipt.status == ReceiptStatus::Done {
             return Ok(receipt);
         }
@@ -280,7 +283,7 @@ impl Core {
             .ok_or_else(busy)?;
         // A pending source may still be released. Nor may a late load
         // overwrite another move on a destination whose answer was lost.
-        for pending in self.move_store(ServerStore::pending_moves)? {
+        for pending in self.move_store(|s| pending_moves(s))? {
             let prior = pending.movement;
             if prior.from == m.from || prior.from == m.to || prior.to == m.from || prior.to == m.to
             {
@@ -332,7 +335,7 @@ impl Core {
     }
 
     fn forget_pending(&self, pending: PendingMove) -> Result<(), RpcError> {
-        self.move_store(|s| s.forget_move(pending))?;
+        self.move_store(|s| forget_move(s, pending))?;
         self.moves.forget_seen(pending.attempt);
         Ok(())
     }
@@ -425,7 +428,7 @@ impl Core {
     }
 
     fn move_receipt(&self, m: PlaybackMoveParams) -> Result<Option<Receipt>, RpcError> {
-        self.move_store(|s| s.move_receipt(m))
+        self.move_store(|s| move_receipt(s, m))
     }
 
     fn transfer(&self, m: PlaybackMoveParams, deadline: Instant) -> Result<Receipt, RpcError> {
@@ -449,7 +452,7 @@ impl Core {
             attempt,
             created_at_ms: now,
         };
-        self.move_store(|s| s.expect_load(pending))?;
+        self.move_store(|s| expect_load(s, pending))?;
         self.moves.note_created(pending.attempt);
         let load_wait = match remaining(deadline) {
             Ok(wait) => wait,
@@ -468,7 +471,7 @@ impl Core {
             load_wait,
         );
         match reply {
-            Ok(HandoffResult::Loaded) => self.move_store(|s| s.accepted_load(m)),
+            Ok(HandoffResult::Loaded) => self.move_store(|s| accepted_load(s, m)),
             Ok(HandoffResult::NotLoaded) => {
                 self.forget_pending(pending)?;
                 Err(busy())
@@ -516,7 +519,7 @@ impl Core {
             snapshot: None,
         };
         match self.handoff_step(m.to.into(), check, within)? {
-            HandoffResult::Loaded => self.move_store(|s| s.accepted_load(m)).map(Some),
+            HandoffResult::Loaded => self.move_store(|s| accepted_load(s, m)).map(Some),
             HandoffResult::NotLoaded => {
                 self.forget_pending(journal)?;
                 Ok(None)
@@ -528,7 +531,7 @@ impl Core {
     /// Reconcile lost load answers and retry releases. A receipt probe cannot
     /// install a queue, even if the destination never received the original load.
     fn reconcile_moves(&self) -> bool {
-        let Ok(moves) = self.move_store(ServerStore::pending_moves) else {
+        let Ok(moves) = self.move_store(|s| pending_moves(s)) else {
             return true;
         };
         let mut pending = false;

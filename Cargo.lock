@@ -2362,7 +2362,9 @@ dependencies = [
  "image",
  "opus1",
  "ritornel-domain",
+ "ritornel-windows",
  "rubato",
+ "rustix",
  "serde",
  "symphonia",
  "tempfile",
@@ -2382,9 +2384,7 @@ dependencies = [
  "ritornel-contract",
  "ritornel-domain",
  "ritornel-store",
- "ritornel-windows",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "symphonia",
@@ -2516,10 +2516,7 @@ name = "ritornel-engine"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "cpal",
- "getrandom 0.4.3",
  "image",
- "jiff",
  "lofty",
  "ritornel-audio",
  "ritornel-catalog",
@@ -2529,17 +2526,14 @@ dependencies = [
  "ritornel-domain",
  "ritornel-history",
  "ritornel-migrate",
+ "ritornel-playback",
  "ritornel-source",
  "ritornel-store",
  "ritornel-transcode",
- "ritornel-windows",
- "rtrb",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
- "sysctl",
  "tempfile",
  "tokio",
  "tracing",
@@ -2601,10 +2595,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-playback"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "cpal",
+ "getrandom 0.4.3",
+ "jiff",
+ "ritornel-audio",
+ "ritornel-contract",
+ "ritornel-domain",
+ "ritornel-history",
+ "ritornel-store",
+ "ritornel-windows",
+ "rtrb",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sysctl",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ritornel-playback-alloc-test"
 version = "0.1.0"
 dependencies = [
- "ritornel-engine",
+ "ritornel-playback",
 ]
 
 [[package]]
@@ -2629,6 +2648,7 @@ dependencies = [
  "ritornel-lastfm",
  "ritornel-migrate",
  "ritornel-musicbrainz",
+ "ritornel-playback",
  "ritornel-source",
  "ritornel-store",
  "ritornel-sync",

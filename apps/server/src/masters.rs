@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{HubCopy, Id, route};
-use ritornel_engine::playback::Arriving;
+use ritornel_playback::Arriving;
 use tracing::{info, warn};
 
 use crate::dispatch::lock;
@@ -472,7 +472,11 @@ async fn fetch(master: &Master) -> Result<(), CutOff> {
         .map_err(|error| CutOff::Gone(error.to_string()))?;
     let mut brought = false;
     let mut failing: Option<Instant> = None;
-    while let Some(range) = master.arriving.next() {
+    while let Some(range) = master
+        .arriving
+        .next()
+        .map_err(|error| CutOff::Gone(error.to_string()))?
+    {
         let token = master.through.token();
         let (came, done) = fetch_range(master, &path, range, &mut writer).await;
         if came > 0 {
@@ -862,11 +866,11 @@ mod tests {
             if expect_complete {
                 assert_eq!(bytes, 4);
                 assert!(matches!(result, Ok(true)));
-                assert_eq!(arriving.next(), None);
+                assert_eq!(arriving.next().unwrap(), None);
             } else {
                 assert_eq!(bytes, 0);
                 assert!(matches!(result, Err(Failed::Lost { .. })));
-                assert_eq!(arriving.next(), Some(0..4));
+                assert_eq!(arriving.next().unwrap(), Some(0..4));
             }
         }
     }

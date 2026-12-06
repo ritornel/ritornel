@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use ritornel_domain::history::EndReason;
 
 use crate::Id;
-use crate::playback::renderer::{End, Event, Played, Progress};
-use crate::playback::store::{Ended, Heard, Saved, Started};
+use crate::renderer::{End, Event, Played, Progress};
+use crate::store::{Ended, Heard, Saved, Started};
 
 /// More ranges than this and neighbours are joined, and the record says it
 /// is approximate, which keeps a listen inside one control message.
@@ -541,6 +541,8 @@ mod tests {
             copy_kind: ritornel_domain::history::CopyKind::Master,
             device_kind: None,
             via: None,
+            output_name: None,
+            platform: None,
             appearance: id,
             asset: id,
             source_item: id,

@@ -26,7 +26,7 @@ pub(crate) mod output;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -38,8 +38,8 @@ use self::decode::{Opened, OutputSpec, Source};
 pub use self::null::StepDriver;
 pub use self::output::VolumeCurve;
 use self::output::{Callback, EVENTS, Feed, Gate, Marker, Message, Shared};
-use crate::playback::arriving::{Arriving, GaveUp, Starving, Wait};
-use crate::playback::renderer::{
+use crate::arriving::{Arriving, GaveUp, Starving, Wait};
+use crate::renderer::{
     End, Event, FileFacts, Format, OpenCancel, OpenScope, OutputRuntime, PendingAudioGlitches,
     Played, Progress, RenderError, Renderer, ReplayGain, TrackMeta, ran_on,
 };
@@ -67,15 +67,23 @@ impl std::fmt::Debug for OutputOpener {
 
 impl OutputOpener {
     /// Wraps a closure that opens an [`AudioRenderer`] and observes `OpenScope`.
-    pub fn new<F>(f: F) -> Self
-    where
-        F: Fn(Output, VolumeCurve, &OpenScope<'_>) -> Result<AudioRenderer, RenderError>
-            + Send
-            + Sync
-            + 'static,
-    {
+    pub fn new(
+        f: impl Fn(Output, VolumeCurve, &OpenScope<'_>) -> Result<AudioRenderer, RenderError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self(Arc::new(f))
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "audio callback is lock-free and allocation-free, \
+              so control and decode threads back off briefly while the ring drains"
+)]
+fn wait_audio_step(duration: Duration) {
+    std::thread::sleep(duration);
 }
 
 /// How much audio the ring between the decode thread and the output holds.
@@ -239,35 +247,38 @@ impl std::fmt::Debug for Slot {
 }
 
 impl Handoff {
-    fn lock(&self) -> MutexGuard<'_, Slot> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Option<MutexGuard<'_, Slot>> {
+        self.0.lock().ok()
     }
 
     /// Offers the track to join after the one being decoded. Whether it
     /// was taken: a thread that has finished takes nothing more.
     fn offer(&self, span: u64, source: Source) -> bool {
-        let mut slot = self.lock();
-        if !slot.closed {
-            slot.next = Some((span, source));
-        }
-        !slot.closed
+        self.lock().is_some_and(|mut slot| {
+            if !slot.closed {
+                slot.next = Some((span, source));
+            }
+            !slot.closed
+        })
     }
 
     /// Takes back a track offered, if the thread has not taken it.
     fn withdraw(&self) -> bool {
-        self.lock().next.take().is_some()
+        self.lock().and_then(|mut s| s.next.take()).is_some()
     }
 
     /// The track to join, or none and the handoff closed, at once.
     fn take_or_close(&self) -> Option<(u64, Source)> {
-        let mut slot = self.lock();
+        let mut slot = self.lock()?;
         let next = slot.next.take();
         slot.closed |= next.is_none();
         next
     }
 
     fn close(&self) {
-        self.lock().closed = true;
+        if let Some(mut slot) = self.lock() {
+            slot.closed = true;
+        }
     }
 }
 
@@ -367,7 +378,13 @@ impl Decoder {
     }
 
     fn report_skipped(&self, report: &Report) {
-        let skipped = std::mem::take(&mut self.handoff.lock().skipped);
+        let Some(skipped) = self
+            .handoff
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.skipped))
+        else {
+            return;
+        };
         for (span, bad_packets) in skipped {
             report.emit(AudioDiagnostic::SkippedPackets { span, bad_packets });
         }
@@ -731,7 +748,7 @@ impl AudioRenderer {
                 }
                 Err(rtrb::PushError::Full(back)) if Instant::now() < deadline => {
                     message = back;
-                    std::thread::sleep(Duration::from_millis(1));
+                    wait_audio_step(Duration::from_millis(1));
                 }
                 Err(_) => {
                     self.abandon();
@@ -757,7 +774,7 @@ impl AudioRenderer {
                 self.abandon();
                 return Err(error);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            wait_audio_step(Duration::from_millis(1));
         }
         Ok(())
     }
@@ -1062,11 +1079,41 @@ impl RingStream {
             .wait
             .play(Arc::clone(&self.starving), Arc::clone(&self.stop));
     }
+
+    /// Writes frames into the ring, waiting while it is full, until all are in
+    /// or `stop` is set. Only whole frames are written.
+    fn fill(&mut self, frames: &[f32]) -> bool {
+        let mut rest = frames;
+        while !rest.is_empty() {
+            if self.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let room = self.producer.slots().min(rest.len());
+            let room = room - room % self.channels.max(1);
+            if room == 0 {
+                wait_audio_step(Duration::from_millis(5));
+                continue;
+            }
+            let Ok(mut chunk) = self.producer.write_chunk(room) else {
+                continue;
+            };
+            let (first, second) = chunk.as_mut_slices();
+            let (head, tail) = rest.split_at(room);
+            let (into_first, into_second) = head.split_at(first.len().min(head.len()));
+            first.copy_from_slice(into_first);
+            if let Some(second) = second.get_mut(..into_second.len()) {
+                second.copy_from_slice(into_second);
+            }
+            chunk.commit_all();
+            rest = tail;
+        }
+        true
+    }
 }
 
 impl decode::Stream for RingStream {
     fn write(&mut self, frames: &[f32]) -> bool {
-        let filled = fill(&mut self.producer, frames, self.channels, &self.stop);
+        let filled = self.fill(frames);
         if !frames.is_empty() {
             self.starving.fed();
         }
@@ -1085,7 +1132,9 @@ impl decode::Stream for RingStream {
     }
 
     fn skipped_packets(&mut self, count: u64) {
-        self.handoff.lock().skipped.push((self.span, count));
+        if let Some(mut slot) = self.handoff.lock() {
+            slot.skipped.push((self.span, count));
+        }
     }
 
     fn mark(&mut self, at: u64, span: u64) {
@@ -1093,36 +1142,6 @@ impl decode::Stream for RingStream {
         // One track is queued at a time, so there is always room.
         let _ = self.marks.push(Marker { at, span });
     }
-}
-
-/// Writes frames into the ring, waiting while it is full, until all are in
-/// or `stop` is set. Only whole frames are written.
-fn fill(producer: &mut Producer<f32>, frames: &[f32], channels: usize, stop: &AtomicBool) -> bool {
-    let mut rest = frames;
-    while !rest.is_empty() {
-        if stop.load(Ordering::SeqCst) {
-            return false;
-        }
-        let room = producer.slots().min(rest.len());
-        let room = room - room % channels.max(1);
-        if room == 0 {
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-        let Ok(mut chunk) = producer.write_chunk(room) else {
-            continue;
-        };
-        let (first, second) = chunk.as_mut_slices();
-        let (head, tail) = rest.split_at(room);
-        let (into_first, into_second) = head.split_at(first.len().min(head.len()));
-        first.copy_from_slice(into_first);
-        if let Some(second) = second.get_mut(..into_second.len()) {
-            second.copy_from_slice(into_second);
-        }
-        chunk.commit_all();
-        rest = tail;
-    }
-    true
 }
 
 impl Renderer for AudioRenderer {
@@ -1388,11 +1407,10 @@ impl Renderer for AudioRenderer {
             decoding
                 .decoder
                 .handoff
+                .0
                 .lock()
-                .skipped
-                .iter()
-                .map(|(_, count)| *count)
-                .sum()
+                .map(|slot| slot.skipped.iter().map(|(_, count)| *count).sum())
+                .unwrap_or(0)
         });
         let stream_errors = self
             .shared

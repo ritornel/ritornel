@@ -7,16 +7,15 @@
 //! docs/internals/identity.md.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ritornel_domain::layout;
 
 use crate::Error;
 use crate::media::{MAX_PICTURE_BYTES, folder_image_order, is_folder_image};
-use crate::platform::{Folder, Kind, entry_missing, met_a_link, refused};
+use crate::platform::{Folder, Kind, entry_missing, met_a_link};
 
 /// The extensions of the files a scan takes to be audio. A file Symphonia
 /// cannot demux is here too, so that it is recorded as unreadable rather
@@ -76,14 +75,7 @@ pub fn folder_id(path: &Path) -> Option<FolderId> {
     crate::platform::file_id(path, &metadata)
 }
 
-/// The file at `rel`, a path relative to `root` with `/` between its parts,
-/// as the system names it. Each part is joined in turn: a root in the `\\?\`
-/// form, as `canonicalize` gives on Windows, takes no `/` as a separator.
-pub fn under(root: &Path, rel: &str) -> PathBuf {
-    let mut path = root.to_owned();
-    path.extend(rel.split('/').filter(|part| !part.is_empty()));
-    path
-}
+pub use ritornel_audio::platform::under;
 
 test_helper! {
     /// The folder a file is in, relative to the root: empty at the root.
@@ -319,54 +311,7 @@ fn parts(rel: &str) -> Vec<&str> {
     rel.split('/').filter(|part| !part.is_empty()).collect()
 }
 
-/// Opens the file at `rel` under `root`, a path the walk found, for the
-/// scan to read. Each folder on the way is opened from the last without
-/// following a link (`Folder::open_folder`), so the read stays under the
-/// root however a folder above the file changes during the scan; a link to
-/// a file is followed, as the walk follows it. A path with an empty part,
-/// `.` or `..` is refused, and so is anything but a regular file; a pipe
-/// does not hold the open up.
-pub fn open_under(root: &Path, rel: &str) -> std::io::Result<File> {
-    let (name, dirs) = plain(rel)?;
-    let file = Folder::open_root(root)?
-        .open_folder(&dirs)?
-        .open(name, true)?;
-    if !file.metadata()?.is_file() {
-        return Err(refused("not a regular file"));
-    }
-    Ok(file)
-}
-
-/// The name and the folders of `rel`, a path the walk found: refused if it
-/// has an empty part, `.` or `..`.
-fn plain(rel: &str) -> std::io::Result<(&str, Vec<&str>)> {
-    let mut dirs: Vec<&str> = rel.split('/').collect();
-    if dirs
-        .iter()
-        .any(|part| part.is_empty() || *part == "." || *part == "..")
-    {
-        return Err(refused("not a plain path"));
-    }
-    let name = dirs.pop().ok_or_else(|| refused("no path"))?;
-    Ok((name, dirs))
-}
-
-/// Whether the file at `rel` under `root` is where [`open_under`] would
-/// look for it now, for what opens it by its path, as the player does: a
-/// plain path, none of whose folders below the root is a link. A link
-/// put in place of a folder since the walk, which the scan would not
-/// follow, is refused, and so is a folder that cannot be opened to see
-/// what it is. Only one that is not there is not refused: the open that
-/// follows says it is missing.
-pub fn confined(root: &Path, rel: &str) -> bool {
-    let Ok((_, dirs)) = plain(rel) else {
-        return false;
-    };
-    match Folder::open_root(root).and_then(|root| root.open_folder(&dirs)) {
-        Ok(_) => true,
-        Err(error) => entry_missing(&error),
-    }
-}
+pub use ritornel_audio::platform::{confined, open_under};
 
 /// Reads the file at `rel` under `root` whole, as [`open_under`] opens it,
 /// and of it at most `cap` bytes and one more, so that a file larger than

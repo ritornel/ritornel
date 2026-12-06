@@ -19,25 +19,26 @@
 use std::fmt::Debug;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 pub use ritornel_audio::{FileFacts, decode::Format, gain::ReplayGain};
 use ritornel_contract::{Id, OutputMode, OutputProblemReason};
 
-use crate::playback::arriving::Arriving;
+use crate::arriving::Arriving;
 
 fn output_unreachable(msg: &str) -> RenderError {
     RenderError::output(OutputProblemReason::Unreachable, None, msg)
 }
 
-fn try_lock_recover<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    match mutex.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
+fn open_poisoned(_: OpenPoisoned) -> RenderError {
+    output_unreachable("open cancel state poisoned")
 }
+
+/// Returned when an open-coordination mutex or guarded player mutex was
+/// poisoned by a prior panic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenPoisoned;
 
 #[derive(Debug, Default)]
 struct OpenState {
@@ -69,8 +70,9 @@ pub struct CancelGuard<'a>(&'a OpenCancel);
 
 impl Drop for CancelGuard<'_> {
     fn drop(&mut self) {
-        let mut s = self.0.lock();
-        s.pending_cancels = s.pending_cancels.saturating_sub(1);
+        if let Ok(mut s) = self.0.lock() {
+            s.pending_cancels = s.pending_cancels.saturating_sub(1);
+        }
     }
 }
 
@@ -83,53 +85,57 @@ pub struct OpenScope<'a> {
 
 impl Drop for OpenScope<'_> {
     fn drop(&mut self) {
-        let mut s = self.cancel.lock();
-        if s.active == Some(self.epoch) {
+        if let Ok(mut s) = self.cancel.lock() {
+            if s.active != Some(self.epoch) {
+                return;
+            }
             s.active = None;
             self.cancel.opening.store(false, Ordering::Release);
-            self.cancel.cv.notify_all();
         }
+        self.cancel.cv.notify_all();
     }
 }
 
 impl OpenScope<'_> {
+    fn cancelled_state(&self) -> Result<bool, OpenPoisoned> {
+        Ok(self.cancel.lock()?.cancelled_epoch >= self.epoch)
+    }
+
     /// Whether this open attempt has been cancelled.
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.lock().cancelled_epoch >= self.epoch
+        self.cancelled_state().unwrap_or(false)
     }
 
-    /// Waits up to `timeout` until cancelled, returning `true` if cancelled.
-    pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        self.wait_until(timeout, || None::<()>);
-        self.is_cancelled()
+    /// Waits up to `timeout` until cancelled, returning `Ok(true)` if
+    /// cancelled or `Err(OpenPoisoned)` if coordination state was poisoned.
+    pub fn wait_timeout(&self, timeout: Duration) -> Result<bool, OpenPoisoned> {
+        self.wait_until_checked(timeout, || None::<()>)?;
+        self.cancelled_state()
     }
 
-    /// Waits up to `timeout` until `poll` returns `Some(T)` or cancelled.
-    /// Cancellation is checked before polling so an already-cancelled waiter
-    /// never claims a shared resource or spawns work.
-    pub fn wait_until<T>(
+    pub(crate) fn wait_until_checked<T>(
         &self,
         timeout: Duration,
         mut poll: impl FnMut() -> Option<T>,
-    ) -> Option<T> {
+    ) -> Result<Option<T>, OpenPoisoned> {
         let deadline = Instant::now() + timeout;
-        let mut s = self.cancel.lock();
+        let mut s = self.cancel.lock()?;
         loop {
             if s.cancelled_epoch >= self.epoch {
-                return None;
+                return Ok(None);
             }
             if let Some(value) = poll() {
-                return Some(value);
+                return Ok(Some(value));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return None;
+                return Ok(None);
             }
             s = self
                 .cancel
                 .cv
                 .wait_timeout(s, left)
-                .unwrap_or_else(PoisonError::into_inner)
+                .map_err(|_| OpenPoisoned)?
                 .0;
         }
     }
@@ -143,23 +149,28 @@ impl OpenScope<'_> {
         stopped_msg: &str,
         timeout_msg: &str,
     ) -> Result<T, RenderError> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match self.wait_until(left, || match rx.try_recv() {
-            Ok(res) => Some(Ok(res)),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
-            Err(mpsc::TryRecvError::Empty) => None,
-        }) {
+        let got = self
+            .wait_until_checked(
+                deadline.saturating_duration_since(Instant::now()),
+                || match rx.try_recv() {
+                    Ok(res) => Some(Ok(res)),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                },
+            )
+            .map_err(open_poisoned)?;
+        match got {
             Some(Ok(res)) => res,
             Some(Err(())) => Err(output_unreachable(stopped_msg)),
-            None if self.is_cancelled() => Err(RenderError::cancelled()),
+            None if self.cancelled_state().map_err(open_poisoned)? => Err(RenderError::cancelled()),
             None => Err(output_unreachable(timeout_msg)),
         }
     }
 }
 
 impl OpenCancel {
-    fn lock(&self) -> MutexGuard<'_, OpenState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Result<MutexGuard<'_, OpenState>, OpenPoisoned> {
+        self.state.lock().map_err(|_| OpenPoisoned)
     }
 
     /// Whether an audio output open or file check is actively executing now.
@@ -167,26 +178,42 @@ impl OpenCancel {
         self.opening.load(Ordering::Acquire)
     }
 
+    /// Whether the open-coordination mutex was poisoned by a prior panic.
+    pub fn is_poisoned(&self) -> bool {
+        self.state.is_poisoned()
+    }
+
     /// Epoch of the currently active open attempt, if any.
     pub fn active_epoch(&self) -> Option<u64> {
-        self.lock().active
+        self.lock().ok().and_then(|s| s.active)
+    }
+
+    fn lock_or_wake(&self) -> Option<MutexGuard<'_, OpenState>> {
+        self.lock().map_err(|_| self.cv.notify_all()).ok()
     }
 
     /// Cancels `epoch` (without affecting any newer open epoch) and waits until
     /// `epoch` exits its scope.
     pub fn cancel_and_wait_epoch(&self, epoch: u64) {
-        let mut s = self.lock();
+        let Some(mut s) = self.lock_or_wake() else {
+            return;
+        };
         if s.active == Some(epoch) {
             s.cancelled_epoch = s.cancelled_epoch.max(epoch);
             self.cv.notify_all();
             while s.active == Some(epoch) {
-                s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+                let Ok(next) = self.cv.wait(s) else {
+                    return;
+                };
+                s = next;
             }
         }
     }
 
     fn cancel_pending(&self) {
-        let mut s = self.lock();
+        let Some(mut s) = self.lock_or_wake() else {
+            return;
+        };
         s.pending_cancels = s.pending_cancels.saturating_add(1);
         if let Some(epoch) = s.active {
             s.cancelled_epoch = s.cancelled_epoch.max(epoch);
@@ -208,9 +235,9 @@ impl OpenCancel {
     }
 
     /// Begins an audio output open or file check attempt, failing immediately
-    /// if a cancelling command is waiting for the player.
+    /// if a cancelling command is waiting for the player or if state was poisoned.
     pub fn enter(&self) -> Result<OpenScope<'_>, RenderError> {
-        let mut s = self.lock();
+        let mut s = self.lock().map_err(open_poisoned)?;
         if s.pending_cancels > 0 {
             return Err(RenderError::cancelled());
         }
@@ -227,32 +254,61 @@ impl OpenCancel {
         })
     }
 
+    fn try_healthy<'a, T>(
+        &self,
+        mutex: &'a Mutex<T>,
+    ) -> Result<Option<MutexGuard<'a, T>>, OpenPoisoned> {
+        match mutex.try_lock() {
+            Ok(guard) if !self.state.is_poisoned() => Ok(Some(guard)),
+            Ok(_) | Err(TryLockError::Poisoned(_)) => Err(OpenPoisoned),
+            Err(TryLockError::WouldBlock) => Ok(None),
+        }
+    }
+
     /// Acquires `mutex` unless an open is currently active (or starts while
     /// waiting for a fast command to release `mutex`), eliminating check-then-
-    /// lock races for non-blocking reads.
-    pub fn lock_unless_opening<'a, T>(&self, mutex: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
+    /// lock races for non-blocking reads. Returns `Err(OpenPoisoned)` if
+    /// `mutex` or coordination state is poisoned.
+    pub fn lock_unless_opening<'a, T>(
+        &self,
+        mutex: &'a Mutex<T>,
+    ) -> Result<Option<MutexGuard<'a, T>>, OpenPoisoned> {
         if self.is_opening() {
-            return None;
+            return (!(self.state.is_poisoned() || mutex.is_poisoned()))
+                .then_some(None)
+                .ok_or(OpenPoisoned);
         }
-        if let Some(guard) = try_lock_recover(mutex) {
-            return Some(guard);
+        if let Some(guard) = self.try_healthy(mutex)? {
+            return Ok(Some(guard));
         }
-        let mut s = self.lock();
+        let mut s = self.lock()?;
         loop {
+            if mutex.is_poisoned() {
+                return Err(OpenPoisoned);
+            }
             if s.active.is_some() {
-                return None;
+                return Ok(None);
             }
-            if let Some(guard) = try_lock_recover(mutex) {
-                return Some(guard);
+            if let Some(guard) = self.try_healthy(mutex)? {
+                return Ok(Some(guard));
             }
-            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+            s = self.cv.wait(s).map_err(|_| OpenPoisoned)?;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    /// Runs `f` while holding the internal coordination mutex for test-only
+    /// poison simulation.
+    pub fn with_state_for_test(&self, f: impl FnOnce()) {
+        if let Ok(_guard) = self.state.lock() {
+            f();
         }
     }
 
     /// Wakes waiters (when a detached OS open or blocking file check finishes,
     /// or when a player lock is released).
     pub fn wake(&self) {
-        let _s = self.lock();
+        drop(self.lock());
         self.cv.notify_all();
     }
 }
@@ -261,6 +317,8 @@ impl OpenCancel {
 struct OpenGateState {
     in_flight: bool,
     waiters: Vec<Arc<OpenCancel>>,
+    #[cfg(test)]
+    on_waiter: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 /// Bounds detached off-thread blocking work (OS audio opens, UPnP file checks)
@@ -275,10 +333,13 @@ pub struct OpenGateGuard(Arc<OpenGate>);
 
 impl Drop for OpenGateGuard {
     fn drop(&mut self) {
-        let waiters = {
-            let mut gate = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-            gate.in_flight = false;
-            std::mem::take(&mut gate.waiters)
+        // Drain waiters under the gate lock and wake outside it so we never
+        // invert the `OpenCancel::state` -> `OpenGate` lock order.
+        let waiters = if let Ok(mut g) = self.0.0.lock() {
+            g.in_flight = false;
+            std::mem::take(&mut g.waiters)
+        } else {
+            Vec::new()
         };
         for waiter in waiters {
             waiter.wake();
@@ -287,6 +348,15 @@ impl Drop for OpenGateGuard {
 }
 
 impl OpenGate {
+    #[cfg(test)]
+    pub(crate) fn arm_waiter_signal(&self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if let Ok(mut state) = self.0.lock() {
+            state.on_waiter = Some(tx);
+        }
+        rx
+    }
+
     /// Acquires the single in-flight slot before `deadline`, waking promptly if
     /// `scope` is cancelled or returning an unreachable `RenderError` on timeout.
     pub fn acquire(
@@ -296,29 +366,39 @@ impl OpenGate {
         deadline: Instant,
         busy_msg: &str,
     ) -> Result<OpenGateGuard, RenderError> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if let Some(guard) = scope.wait_until(left, || {
-            let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if !state.in_flight {
-                state.in_flight = true;
-                return Some(OpenGateGuard(Arc::clone(gate)));
-            }
-            if !state.waiters.iter().any(|w| Arc::ptr_eq(w, cancel)) {
-                state.waiters.push(Arc::clone(cancel));
-            }
-            None
-        }) {
-            return Ok(guard);
+        let gate_poisoned = || output_unreachable("open gate mutex poisoned");
+        if let Some(res) = scope
+            .wait_until_checked(deadline.saturating_duration_since(Instant::now()), || {
+                let Ok(mut state) = gate.0.lock() else {
+                    return Some(Err(gate_poisoned()));
+                };
+                if !state.in_flight {
+                    state.in_flight = true;
+                    return Some(Ok(OpenGateGuard(Arc::clone(gate))));
+                }
+                if !state.waiters.iter().any(|w| Arc::ptr_eq(w, cancel)) {
+                    state.waiters.push(Arc::clone(cancel));
+                }
+                #[cfg(test)]
+                if let Some(tx) = state.on_waiter.take() {
+                    let _ = tx.send(());
+                }
+                None
+            })
+            .map_err(open_poisoned)?
+        {
+            return res;
         }
         gate.0
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .map_err(|_| gate_poisoned())?
             .waiters
             .retain(|w| !Arc::ptr_eq(w, cancel));
-        if scope.is_cancelled() {
-            return Err(RenderError::cancelled());
-        }
-        Err(output_unreachable(busy_msg))
+        Err(if scope.cancelled_state().map_err(open_poisoned)? {
+            RenderError::cancelled()
+        } else {
+            output_unreachable(busy_msg)
+        })
     }
 }
 
@@ -995,7 +1075,10 @@ pub(crate) mod fake {
         /// How far into its track a file still arriving has come, if one is,
         /// and why no more of it is coming.
         arrived: Option<u64>,
+        /// Why no more of it is coming.
         cut_off: Option<String>,
+        /// Custom output name when overridden by a test (`"fake"` otherwise).
+        name: Option<String>,
     }
 
     impl std::fmt::Debug for State {
@@ -1201,6 +1284,11 @@ pub(crate) mod fake {
             self.state().direct = true;
         }
 
+        /// Changes the output name reported by [`Renderer::name`].
+        pub(crate) fn set_name(&self, name: &str) {
+            self.state().name = Some(name.to_owned());
+        }
+
         /// The renderer says `event` of its device.
         pub(crate) fn remote(&self, event: Event) {
             self.state().hear(event);
@@ -1284,7 +1372,7 @@ pub(crate) mod fake {
         fn has_arrived(state: &State, at_ms: u64) -> Result<(), RenderError> {
             match state.arrived {
                 Some(arrived) if at_ms >= arrived => Err(RenderError::new(
-                    crate::playback::audio::NOT_ARRIVED,
+                    crate::audio::NOT_ARRIVED,
                     "the fake says so",
                 )),
                 _ => Ok(()),
@@ -1418,7 +1506,10 @@ pub(crate) mod fake {
         }
 
         fn name(&self) -> String {
-            "fake".to_owned()
+            self.state()
+                .name
+                .clone()
+                .unwrap_or_else(|| "fake".to_owned())
         }
 
         fn channels(&self) -> u32 {

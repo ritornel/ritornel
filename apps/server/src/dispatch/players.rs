@@ -441,6 +441,20 @@ impl Core {
         self.players.local.subscribe()
     }
 
+    pub(super) fn idle_summary() -> PlayerSummary {
+        PlayerSummary {
+            status: PlaybackStatus::Stopped,
+            title: None,
+            output: None,
+        }
+    }
+
+    pub(super) fn clear_local_summary(&self) {
+        if self.players.local.send_if_modified(|c| c.take().is_some()) {
+            self.publish(&Event::Players);
+        }
+    }
+
     pub(super) fn player_state_changed(&self, playback: &PlaybackState) {
         let summary = summary_of(playback);
         if self.players.local.send_if_modified(|current| {
@@ -744,14 +758,7 @@ pub(super) fn clean_optional_text(text: &str) -> Option<String> {
 }
 
 fn clean(mut summary: PlayerSummary) -> PlayerSummary {
-    fn display(text: &str) -> String {
-        text.chars()
-            .filter(|c| !c.is_control())
-            .take(512)
-            .collect::<String>()
-            .trim()
-            .to_owned()
-    }
+    let display = |text: &str| clean_optional_text(text).unwrap_or_default();
     summary.title = summary
         .title
         .filter(|_| summary.status != PlaybackStatus::Stopped)

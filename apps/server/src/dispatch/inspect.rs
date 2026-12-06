@@ -13,6 +13,7 @@ use ritornel_contract::{
     RpcError, RuntimeSnapshot, StorageStatus, TablePage,
 };
 use ritornel_engine::{InspectTableError, LibraryQueueDepths};
+use ritornel_playback::outbox_depths;
 
 use super::{Core, Stores, lock};
 
@@ -292,9 +293,7 @@ impl Core {
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let depths = self
             .with_stores(|stores| {
-                stores
-                    .server
-                    .outbox_depths(now_ms)
+                outbox_depths(&stores.server, now_ms)
                     .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))
             })
             .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))??;
@@ -305,11 +304,11 @@ impl Core {
             // actor's lock order) so a concurrent diagnostics flush cannot
             // double-count a pending glitch delta. When a slow open is in
             // flight, serve the cached snapshot with zero pending glitches.
-            let guard = self.own.lock_unless_opening();
+            let guard = self.own.lock_unless_opening()?;
             let (runtime, failing, pending) = if let Some(guard) = guard.as_ref() {
                 guard
                     .as_ref()
-                    .map(ritornel_engine::playback::Player::output_runtime)
+                    .map(ritornel_playback::Player::output_runtime)
                     .unwrap_or_default()
             } else {
                 super::lock(&self.own.live)
@@ -318,7 +317,7 @@ impl Core {
                         (
                             v.output_runtime.clone(),
                             v.output_failing.clone(),
-                            ritornel_engine::playback::PendingAudioGlitches::default(),
+                            ritornel_playback::PendingAudioGlitches::default(),
                         )
                     })
                     .unwrap_or_default()

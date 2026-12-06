@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::playback::store::Entry;
+use crate::store::Entry;
 use crate::{Entropy, Error, Id};
 
 /// The room left between two neighbouring positions written afresh.
@@ -605,7 +605,7 @@ mod tests {
     use ritornel_domain::history::ContextKind;
 
     use super::*;
-    use crate::OsEntropy;
+    use ritornel_store::OsEntropy;
 
     fn entry(row: i64, position: i64) -> Entry {
         Entry {

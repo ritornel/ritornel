@@ -5,8 +5,8 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 
-use ritornel_engine::playback::{Output, VolumeCurve};
 use ritornel_engine::{Clock, Entropy, OsEntropy, ScanSettings, SystemClock, new_id};
+use ritornel_playback::{Output, VolumeCurve};
 use tracing::{error, info};
 
 use crate::cli::ServeArgs;

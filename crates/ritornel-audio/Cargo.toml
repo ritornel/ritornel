@@ -19,8 +19,17 @@ rubato = "=5.1.0"
 serde = { version = "1.0.229", features = ["derive"] }
 symphonia = { workspace = true, features = ["all", "opt-simd"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+ritornel-windows = { workspace = true, optional = true }
+
 [features]
 default = []
+# Link-safe and junction-safe relative directory traversal (`Folder`, `under`,
+# `open_under`, `confined`). Enabled by `ritornel-catalog` and `ritornel-playback`.
+confinement = ["dep:rustix", "dep:ritornel-windows"]
 extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
 # Internal test hooks used by downstream unit and playback tests.
 test-helpers = []

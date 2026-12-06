@@ -22,11 +22,12 @@ use ritornel_contract::{
     QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, Repeat, RpcError,
     SkipDirection, Source, SourceItems, SourcesItemsParams, TrackSummary,
 };
-use ritornel_engine::playback::{
-    self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
-    PlayerEvent, PlayerState, Request, Settings, Status, TrackDisplay,
-};
 use ritornel_engine::{Command, LibraryStore, ServerStore};
+use ritornel_playback::{
+    self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
+    PlayerEvent, PlayerState, Request, Settings, Status, TrackDisplay, folder_tracks,
+    playback_listener, playback_queue_revision, set_listener,
+};
 use tracing::{error, warn};
 
 use crate::hub_catalog::{FetchFailure, HubCatalog, LocalHubCatalog};
@@ -44,7 +45,7 @@ fn local_catalog<'a>(
     hub: Option<&'a LocalHubCatalog>,
 ) -> Option<&'a dyn Catalog> {
     match (library, hub) {
-        (Some(library), _) => Some(library),
+        (Some(library), _) => Some(library.store()),
         (None, Some(hub)) => Some(hub),
         (None, None) => None,
     }
@@ -185,16 +186,20 @@ fn bare(appearance: Id) -> TrackSummary {
 }
 
 /// Closes a player for shutdown and logs any persistence failure.
-pub(super) fn shutdown_and_log(id: Option<Id>, player: &mut Player, server: &ServerStore) {
-    match player.shutdown(server) {
-        Err(error) => error!(%error, player = ?id, "the player could not save where it was"),
-        Ok(_) => {
-            if let Some(error) = player.save_failing() {
-                error!(%error, player = ?id, "the player could not save its listens");
-            }
-        }
+pub(super) fn shutdown_and_log(on: &Slot, player: &mut Player, server: &ServerStore) {
+    let id = on.external.as_ref().map(|_| on.id);
+    if let Err(error) = player.shutdown(server) {
+        error!(%error, player = ?id, "the player could not save where it was");
+    } else if let Some(error) = player.save_failing() {
+        error!(%error, player = ?id, "the player could not save its listens");
     }
 }
+
+/// Snapshot events plus live broadcast feed for one player slot.
+pub(crate) type PlayerFeed = (
+    Vec<LinkPlayerEvent>,
+    tokio::sync::broadcast::Receiver<(Id, LinkPlayerEvent)>,
+);
 
 impl Core {
     /// Gives the server its player.
@@ -206,10 +211,14 @@ impl Core {
         {
             player.show(appearance, track);
         }
+        let Ok(mut guard) = self.own.lock_player() else {
+            return;
+        };
         player.set_open_cancel(Arc::clone(&self.own.open));
         self.player_state_changed(&self.playback_state(&self.own, &player.state()));
         self.refresh_live(&self.own, &player);
-        *self.own.lock_player() = Some(player);
+        *guard = Some(player);
+        drop(guard);
         if let Some(rt) = self.runtime.as_ref() {
             Slot::start_actor(&self.own, rt, std::sync::Weak::clone(&self.me));
         }
@@ -255,7 +264,7 @@ impl Core {
         if !on.rating_dirty.swap(false, Ordering::AcqRel) {
             return false;
         }
-        match player.said_again(library) {
+        match player.said_again(library.store()) {
             Ok(changed) => changed,
             Err(failed) => {
                 warn!(error = %failed, "the playing song's rating could not be read");
@@ -275,13 +284,13 @@ impl Core {
             warn!(error = %failed, "the playing song's rating could not be read");
             return;
         }
-        if let Some(mut guard) = on.try_lock_player() {
+        if let Ok(Some(mut guard)) = on.try_lock_player() {
             if let Some(player) = guard.as_mut()
                 && player.apply_said_again(display.appearance, display.rating, display.loved)
             {
                 self.publish_state(on, player);
             }
-        } else {
+        } else if !on.player.is_poisoned() && !on.open.is_poisoned() {
             on.rating_dirty.store(true, Ordering::Release);
             on.wake.notify_one();
         }
@@ -373,7 +382,7 @@ impl Core {
                     if let Some(state) = &state {
                         let playback = self.playback_state(on, state);
                         if on.external.is_some() {
-                            self.external_state_changed(on, &playback);
+                            self.set_external_summary(on, super::players::summary_of(&playback));
                         } else {
                             self.player_state_changed(&playback);
                         }
@@ -383,7 +392,7 @@ impl Core {
                         })));
                         #[cfg(feature = "media-session")]
                         if on.external.is_none() {
-                            self.show_in_media_session(state);
+                            self.show_in_media_session(Some(state));
                         }
                     }
                 }
@@ -447,27 +456,18 @@ impl Core {
         self.refresh_live(on, player);
         let wake_actor = (player.needs_tick() && !on.ticking.load(Ordering::Acquire))
             || on.rating_dirty.load(Ordering::Acquire);
+        // On a satellite, a master it may have left is let go of too.
+        let wants = worked.is_ok() && (player.wanted().is_some() || hub.is_some());
         let (done, mut events) = match worked {
-            Ok(done) => done,
-            Err(error) => {
-                if rating_changed {
-                    let state = player.state();
-                    self.publish_player(on, vec![PlayerEvent::State], Some(state));
-                }
-                drop(guard);
-                if wake_actor {
-                    on.wake.notify_one();
-                }
-                return Err(refused(error));
-            }
+            Ok((done, events)) => (Ok(done), events),
+            Err(error) => (Err(refused(error)), Vec::new()),
         };
         if rating_changed && !events.contains(&PlayerEvent::State) {
             events.push(PlayerEvent::State);
         }
-        let state = player.state();
-        // On a satellite, a master it may have left is let go of too.
-        let wants = player.wanted().is_some() || hub.is_some();
-        self.publish_player(on, events, Some(state));
+        if !events.is_empty() || done.is_ok() {
+            self.publish_player(on, events, Some(player.state()));
+        }
         drop(guard);
         if wake_actor {
             on.wake.notify_one();
@@ -475,19 +475,19 @@ impl Core {
         if wants {
             self.pulls.wake();
         }
-        Ok(done)
+        done
     }
 
     /// Runs one actor tick on `on` (and drains any deferred rating refresh).
     /// Returns `false` once the slot, server, or stores have shut down.
     pub(super) fn tick_slot(&self, on: &Slot) -> bool {
-        if self.is_stopping() {
-            return false;
-        }
-        let Some(handles) = self.store_handles() else {
+        let Some(handles) = self.store_handles().filter(|_| !self.is_stopping()) else {
             return false;
         };
-        let mut guard = on.lock_player();
+        let Ok(mut guard) = on.lock_player() else {
+            self.dispose_poisoned_slot(on);
+            return false;
+        };
         if self.is_stopping() {
             return false;
         }
@@ -565,7 +565,9 @@ impl Core {
         let Some(handles) = self.store_handles() else {
             return Ok(());
         };
-        let mut guard = on.lock_player();
+        let mut guard = on
+            .lock_player()
+            .map_err(|err| ritornel_engine::Error::Io(std::io::Error::other(err.message)))?;
         let Some(player) = guard.as_mut() else {
             return Ok(());
         };
@@ -602,10 +604,10 @@ impl Core {
         let Some(hub) = self.hub_catalog() else {
             return;
         };
-        let Some(appearance) = self
+        let Ok(Some(appearance)) = self
             .own
             .lock_unless_opening()
-            .and_then(|guard| guard.as_ref().and_then(Player::unshown))
+            .map(|opt| opt.and_then(|guard| guard.as_ref().and_then(Player::unshown)))
         else {
             return;
         };
@@ -618,7 +620,7 @@ impl Core {
                 .and_then(|tracks| tracks.into_iter().flatten().next()),
         };
         let Some(track) = track else { return };
-        let Some(mut player) = self.own.lock_unless_opening() else {
+        let Ok(Some(mut player)) = self.own.lock_unless_opening() else {
             return;
         };
         // Read through a link that has ended or been made again meanwhile.
@@ -663,7 +665,8 @@ impl Core {
     /// let go before the pull, so it answers meanwhile.
     pub(crate) fn wanted_master(&self) -> Option<(Fetch, HubCatalog)> {
         let hub = self.hub_catalog()?;
-        let fetch = self.own.lock_unless_opening()?.as_ref()?.wanted()?;
+        let guard = self.own.lock_unless_opening().ok()??;
+        let fetch = guard.as_ref()?.wanted()?;
         Some((fetch, hub))
     }
 
@@ -672,8 +675,9 @@ impl Core {
     /// in-flight transfers.
     pub(crate) fn awaits(&self, fetch: Fetch) -> bool {
         match self.own.lock_unless_opening() {
-            Some(guard) => guard.as_ref().is_some_and(|player| player.awaits(fetch)),
-            None => true,
+            Ok(Some(guard)) => guard.as_ref().is_some_and(|player| player.awaits(fetch)),
+            Ok(None) => true,
+            Err(_) => false,
         }
     }
 
@@ -687,19 +691,17 @@ impl Core {
     /// it last was: with the player held, so that nothing it is opening can be
     /// let go meanwhile.
     pub(crate) fn tend_masters(&self) {
-        let Some(awaited) = self
-            .own
-            .lock_unless_opening()
-            .map(|guard| guard.as_ref().map_or_else(Vec::new, Player::awaited))
-        else {
+        let Ok(Some(guard)) = self.own.lock_unless_opening() else {
             return;
         };
+        let awaited = guard.as_ref().map_or_else(Vec::new, Player::awaited);
+        drop(guard);
         self.masters.let_go_left(&awaited);
         self.masters.go_on(&self.hub_cache);
         {
             // Acquire the player lock before draining `take_whole` so an open
             // starting concurrently never discards a pending cache trim.
-            let Some(player) = self.own.lock_unless_opening() else {
+            let Ok(Some(player)) = self.own.lock_unless_opening() else {
                 return;
             };
             let mut keep = self.masters.take_whole();
@@ -729,27 +731,32 @@ impl Core {
         let Some(handles) = self.store_handles() else {
             return;
         };
-        let handed = self.with_player(
-            self.own.lock_player(),
-            &handles,
-            &self.own,
-            |player, server, library| match outcome {
-                _ if !self.uplink().is_some_and(|held| through.is_through(&held)) => {
-                    Ok(((), Vec::new()))
-                }
-                Ok(copy) => Ok(((), player.fetched(fetch, Ok(copy), server, library)?)),
-                Err(why) if failure_kind == Some(FetchFailure::Unreachable) => {
-                    Ok(((), player.fetched_unreachable(fetch, why, server)?))
-                }
-                Err(why) => Ok(((), player.fetched(fetch, Err(why), server, library)?)),
-            },
-        );
+        let Ok(guard) = self.own.lock_player() else {
+            return;
+        };
+        let handed =
+            self.with_player(
+                guard,
+                &handles,
+                &self.own,
+                |player, server, library| match outcome {
+                    _ if !self.uplink().is_some_and(|held| through.is_through(&held)) => {
+                        Ok(((), Vec::new()))
+                    }
+                    Ok(copy) => Ok(((), player.fetched(fetch, Ok(copy), server, library)?)),
+                    Err(why) if failure_kind == Some(FetchFailure::Unreachable) => {
+                        Ok(((), player.fetched_unreachable(fetch, why, server)?))
+                    }
+                    Err(why) => Ok(((), player.fetched(fetch, Err(why), server, library)?)),
+                },
+            );
         if let Err(error) = handed {
             error!(%error, "a pulled master could not be handed to the player");
             // What it came to is said all the same.
-            let player = self.own.lock_player();
-            let state = player.as_ref().map(Player::state);
-            self.publish_player(&self.own, vec![PlayerEvent::State], state);
+            if let Ok(player) = self.own.lock_player() {
+                let state = player.as_ref().map(Player::state);
+                self.publish_player(&self.own, vec![PlayerEvent::State], state);
+            }
         }
     }
 
@@ -779,7 +786,7 @@ impl Core {
         if handles.library.is_some() {
             return Ok(());
         }
-        if self.take_known_listener(handles, self.own.lock_player().as_mut())? {
+        if self.take_known_listener(handles, self.own.lock_player()?.as_mut())? {
             return Ok(());
         }
         let Some(uplink) = self.uplink() else {
@@ -792,7 +799,7 @@ impl Core {
         // Re-check under the player lock so a concurrent handoff that set
         // another listener while `first_listener` was in flight is never
         // overwritten on disk or in memory.
-        let mut player = self.own.lock_player();
+        let mut player = self.own.lock_player()?;
         // The link this listener was read through has ended meanwhile, with
         // the player held: it is not the player's to take.
         if !self.follows(&uplink) {
@@ -801,10 +808,7 @@ impl Core {
         if self.take_known_listener(handles, player.as_mut())? {
             return Ok(());
         }
-        handles
-            .server
-            .set_listener(self.server_id, listener)
-            .map_err(refused)?;
+        set_listener(&handles.server, self.server_id, listener).map_err(refused)?;
         if let Some(player) = player.as_mut() {
             player.set_listener(listener);
         }
@@ -818,10 +822,7 @@ impl Core {
         handles: &StoreHandles,
         player: Option<&mut Player>,
     ) -> Result<bool, RpcError> {
-        let Some(known) = handles
-            .server
-            .playback_listener(self.server_id)
-            .map_err(refused)?
+        let Some(known) = playback_listener(&handles.server, self.server_id).map_err(refused)?
         else {
             return Ok(false);
         };
@@ -853,6 +854,18 @@ impl Core {
         Ok(true)
     }
 
+    fn lock_own_if_present(
+        &self,
+    ) -> Result<(std::sync::MutexGuard<'_, ()>, Option<PlayerGuard<'_>>), RpcError> {
+        let disposing = super::lock(&self.own.dispose_gate);
+        let guard = match self.own.cancel_and_lock_player() {
+            Ok(guard) => Some(guard),
+            Err(_) if !self.has_player() => None,
+            Err(err) => return Err(err),
+        };
+        Ok((disposing, guard))
+    }
+
     /// Leaves the hub's library `library`, with `unlink`: the player stops, for
     /// no listener, and is held until it is done, so that nothing plays
     /// meanwhile. Its queue stays.
@@ -862,8 +875,12 @@ impl Core {
         library: Id,
         unlink: impl FnOnce() -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
-        let mut player = self.own.cancel_and_lock_player();
-        self.stop_player(stores, player.as_mut(), Some(library))?;
+        let (_disposing, mut guard) = self.lock_own_if_present()?;
+        self.stop_player(
+            stores,
+            guard.as_deref_mut().and_then(Option::as_mut),
+            Some(library),
+        )?;
         unlink()
     }
 
@@ -877,13 +894,15 @@ impl Core {
         link: impl FnOnce() -> Result<bool, RpcError>,
         follow: impl FnOnce(),
     ) -> Result<bool, RpcError> {
-        let mut player = self.own.cancel_and_lock_player();
+        let (_disposing, mut guard) = self.lock_own_if_present()?;
         if !link()? {
             return Ok(false);
         }
         // The link is made, whatever becomes of this.
-        if let Err(error) = self.stop_player(stores, player.as_mut(), None) {
-            error!(error = %error.message, "the player could not be stopped as its library changed");
+        if let Err(e) =
+            self.stop_player(stores, guard.as_deref_mut().and_then(Option::as_mut), None)
+        {
+            error!(error = %e.message, "the player could not be stopped as its library changed");
         }
         self.forget_hub_library();
         follow();
@@ -904,6 +923,9 @@ impl Core {
             self.note_sounding(&self.own, player);
             self.refresh_live(&self.own, player);
             self.publish_player(&self.own, events, Some(player.state()));
+        } else if library.is_some() || self.own.player.is_poisoned() || self.own.open.is_poisoned()
+        {
+            ritornel_playback::clear_listener(&stores.server, self.server_id).map_err(refused)?;
         }
         Ok(())
     }
@@ -977,26 +999,64 @@ impl Core {
         Ok(ids)
     }
 
+    /// Drains/shuts down `on`, cancels Now Playing, and clears `live` and
+    /// `sounding` state, returning the player's current appearance if any.
+    pub(super) fn drain_slot(&self, on: &Slot) -> Option<Id> {
+        let taken = on.take_player_for_shutdown();
+        #[cfg(feature = "lastfm")]
+        if let Some(lastfm) = self.lastfm() {
+            lastfm.cancel_now_playing(on.id);
+        }
+        let current = match taken {
+            Some(super::external::TakenPlayer::Healthy(mut player)) => {
+                if let Some(server) = self.with_stores(|stores| Arc::clone(&stores.server)) {
+                    shutdown_and_log(on, &mut player, &server);
+                }
+                player.current_appearance()
+            }
+            Some(super::external::TakenPlayer::Poisoned(player)) => {
+                drop(player);
+                None
+            }
+            None => None,
+        };
+        *super::lock(&on.live) = None;
+        if on.sounding.swap(false, Ordering::Relaxed) && on.external.is_some() {
+            self.external_sounds(on.id, false);
+        }
+        current
+    }
+
+    /// Disposes a poisoned slot while the server stays live: signals its
+    /// actor to exit (keeping its join handle intact for shutdown), flushes
+    /// any still-healthy `Player`'s listen/place, and clears `live`,
+    /// `sounding`, and `players.list` / presence summary state.
+    pub(super) fn dispose_poisoned_slot(&self, on: &Slot) {
+        if !on.open.is_poisoned() && !on.player.is_poisoned() {
+            return;
+        }
+        let _disposal = self.enter_disposal();
+        let _disposing = super::lock(&on.dispose_gate);
+        on.signal_stop_actor();
+        let _ = self.drain_slot(on);
+        if on.external.is_some() {
+            self.set_external_summary(on, Self::idle_summary());
+        } else {
+            self.has_player.store(false, Ordering::SeqCst);
+            self.clear_local_summary();
+            #[cfg(feature = "media-session")]
+            self.show_in_media_session(None);
+        }
+    }
+
     /// Stops the player for a clean shutdown: the open listen is closed as
     /// `shutdown` and the position saved. Returns the player actor task handle
     /// so the caller can await its exit before closing stores.
     pub(crate) fn shutdown_player(&self) -> Option<tokio::task::JoinHandle<()>> {
-        #[cfg(feature = "lastfm")]
-        if let Some(lastfm) = self.lastfm() {
-            lastfm.cancel_now_playing(self.server_id);
-        }
+        let _disposing = super::lock(&self.own.dispose_gate);
         let actor = self.own.stop_actor();
-        let mut current = None;
-        if let Some(handles) = self.store_handles() {
-            let mut guard = self.own.cancel_and_lock_player();
-            if let Some(mut player) = guard.take() {
-                drop(guard);
-                shutdown_and_log(None, &mut player, &handles.server);
-                current = player.current_appearance();
-            }
-        }
+        let current = self.drain_slot(&self.own);
         self.own.open.close();
-        *super::lock(&self.own.live) = None;
         self.has_player.store(false, Ordering::SeqCst);
         if self.hub_catalog().is_some() {
             self.hub_cache.keep_shown(current);
@@ -1025,8 +1085,8 @@ impl Core {
         })
     }
 
-    fn answer_of<M: Method>(done: &Done) -> Result<PlaybackChanged, RpcError> {
-        serde_json::from_str(&done.answer).map_err(|error| {
+    fn parse_stored<M: Method>(stored: &str) -> Result<PlaybackChanged, RpcError> {
+        serde_json::from_str(stored).map_err(|error| {
             RpcError::new(
                 ErrorCode::Internal,
                 format!(
@@ -1040,12 +1100,7 @@ impl Core {
     /// Takes a snapshot and opens the live feed under the same player lock
     /// commands and ticks hold while publishing. The first live event is newer
     /// than the snapshot. Historical track starts are never synthesized.
-    pub(crate) fn player_feed(
-        &self,
-    ) -> (
-        Vec<LinkPlayerEvent>,
-        tokio::sync::broadcast::Receiver<(Id, LinkPlayerEvent)>,
-    ) {
+    pub(crate) fn player_feed(&self) -> Result<PlayerFeed, RpcError> {
         // Either read the live state and subscribe under `own.player`, or
         // subscribe while holding `own.live` and observing an active open so
         // `refresh_live` + `publish_player` cannot reorder revisions across the
@@ -1053,7 +1108,10 @@ impl Core {
         // last published state (not synthetic `Buffering`) so a silent
         // same-output reopen cannot strand subscribers in `Buffering`.
         let (snapshot, rx) = loop {
-            if let Some(player) = self.own.lock_unless_opening() {
+            if !self.has_player() {
+                break (None, self.player_events());
+            }
+            if let Some(player) = self.own.lock_unless_opening()? {
                 let s = player.as_ref().map(|p| {
                     (
                         self.playback_state(&self.own, &p.state()),
@@ -1070,7 +1128,7 @@ impl Core {
             break (s, self.player_events());
         };
         let Some((state, playing)) = snapshot else {
-            return (Vec::new(), rx);
+            return Ok((Vec::new(), rx));
         };
         let queue_revision = state.queue_revision;
         let progress = state.entry_id.map(|entry_id| ProgressEvent {
@@ -1090,11 +1148,11 @@ impl Core {
             }),
         ];
         events.extend(progress.map(LinkPlayerEvent::Progress));
-        (events, rx)
+        Ok((events, rx))
     }
 
     pub(super) fn playback_get(&self, on: &Slot) -> Result<PlaybackState, RpcError> {
-        if let Some(player) = on.lock_unless_opening() {
+        if let Some(player) = on.lock_unless_opening()? {
             let player = player.as_ref().ok_or_else(|| on.empty())?;
             return Ok(self.playback_state(on, &player.state()));
         }
@@ -1120,15 +1178,7 @@ impl Core {
         let Some(stored) = handles.server.stored_result(command).map_err(refused)? else {
             return Ok(None);
         };
-        serde_json::from_str(&stored).map(Some).map_err(|error| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!(
-                    "the stored result of {} could not be read: {error}",
-                    M::NAME
-                ),
-            )
-        })
+        Self::parse_stored::<M>(&stored).map(Some)
     }
 
     /// The tracks a source names. A view's rows the library no longer has
@@ -1347,6 +1397,7 @@ impl Core {
             None,
             |player, request, server, _| player.stop(request, server),
         )
+        .inspect_err(|_| self.dispose_poisoned_slot(on))
     }
 
     pub(super) fn playback_seek(
@@ -1404,7 +1455,7 @@ impl Core {
         let limit = usize::try_from(params.limit.unwrap_or(100).min(MAX_WINDOW)).unwrap_or(0);
         let offset = usize::try_from(params.offset).unwrap_or(usize::MAX);
         let (page, revision) = {
-            let player = on.lock_player();
+            let player = on.lock_player()?;
             let player = player.as_ref().ok_or_else(|| on.empty())?;
             (
                 player.window(order, offset, limit),
@@ -1469,12 +1520,13 @@ impl Core {
         ) -> Result<Done, ritornel_engine::Error>,
     ) -> Result<PlaybackChanged, RpcError> {
         let request = self.request::<M>(key, params)?;
-        let done = self.with_player(on.lock_player(), handles, on, |player, server, library| {
-            let done = act(player, request, server, library)?;
-            let events = done.events.clone();
-            Ok((done, events))
-        })?;
-        Self::answer_of::<M>(&done)
+        let done =
+            self.with_player(on.lock_player()?, handles, on, |player, server, library| {
+                let done = act(player, request, server, library)?;
+                let events = done.events.clone();
+                Ok((done, events))
+            })?;
+        Self::parse_stored::<M>(&done.answer)
     }
 
     /// Runs a cancelling command (`pause`, `stop`, `clear`), serializing under
@@ -1504,10 +1556,7 @@ impl Core {
                     return Ok(answer);
                 }
                 let ep = on.open.active_epoch();
-                let current = handles
-                    .server
-                    .playback_queue_revision(on.id)
-                    .map_err(refused)?;
+                let current = playback_queue_revision(&handles.server, on.id).map_err(refused)?;
                 if current != expected {
                     return Err(refused(ritornel_engine::Error::StaleQueue { current }));
                 }
@@ -1515,7 +1564,7 @@ impl Core {
                     on.open.cancel_and_wait_epoch(ep);
                     continue;
                 }
-                if let Some(guard) = on.lock_unless_opening() {
+                if let Some(guard) = on.lock_unless_opening()? {
                     break guard;
                 }
             }
@@ -1523,7 +1572,7 @@ impl Core {
             if let Some(answer) = self.precheck_player::<M>(handles, on, key, params)? {
                 return Ok(answer);
             }
-            on.cancel_and_lock_player()
+            on.cancel_and_lock_player()?
         };
         let request = self.request::<M>(key, params)?;
         let done = self.with_player(guard, handles, on, |player, server, library| {
@@ -1531,7 +1580,7 @@ impl Core {
             let events = done.events.clone();
             Ok((done, events))
         })?;
-        Self::answer_of::<M>(&done)
+        Self::parse_stored::<M>(&done.answer)
     }
 
     /// Refuses a volume for an external player that takes none, before the
@@ -1706,14 +1755,16 @@ impl Core {
         };
         for on in self.players_here() {
             on.rating_dirty.store(true, Ordering::Release);
-            if let Some(mut guard) = on.try_lock_player() {
-                if let Some(player) = guard.as_mut()
-                    && self.drain_rating_dirty(&on, player, Some(&*library))
-                {
-                    self.publish_state(&on, player);
+            match on.try_lock_player() {
+                Ok(Some(mut guard)) => {
+                    if let Some(player) = guard.as_mut()
+                        && self.drain_rating_dirty(&on, player, Some(&*library))
+                    {
+                        self.publish_state(&on, player);
+                    }
                 }
-            } else {
-                on.wake.notify_one();
+                Ok(None) => on.wake.notify_one(),
+                Err(_) => {}
             }
         }
     }
@@ -1744,9 +1795,7 @@ impl Core {
             .join("/");
         let server_id = self.server_id;
         let tracks = Self::library(stores, |library| {
-            library
-                .folder_tracks(root, &rel, server_id)
-                .map_err(refused)
+            folder_tracks(library, root, &rel, server_id).map_err(refused)
         })?;
         Ok(SourceItems {
             tracks: tracks.iter().map(track).collect(),
@@ -1900,5 +1949,310 @@ mod tests {
             let wire = serde_json::to_value(kind).unwrap();
             assert_eq!(wire, context_kind(kind).as_str());
         }
+    }
+
+    #[test]
+    fn leave_library_without_player_creates_no_playback_session() {
+        let (absent, _scratch) = crate::testing::core();
+        absent
+            .with_stores(|s| {
+                absent.leave_library(s, Id::from_bytes([1; 16]), || Ok(()))?;
+                let sessions: i64 = s
+                    .server
+                    .read(|db| {
+                        Ok(db
+                            .query_row("SELECT count(*) FROM playback_session", [], |r| r.get(0))?)
+                    })
+                    .unwrap();
+                assert_eq!(sessions, 0);
+                Ok::<_, RpcError>(())
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn leave_library_clears_listener_after_disposal() {
+        use ritornel_engine::{OsEntropy, SystemClock};
+        use ritornel_playback::{
+            CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, LocalAudioBackend, PlayerSetup,
+            SystemTimekeeper,
+        };
+
+        let (core, _scratch) = crate::testing::core();
+        let server_id = core.server_id();
+        let listener = Id::from_bytes([7; 16]);
+        let entry_id = Id::from_bytes([8; 16]);
+        let appearance_id = Id::from_bytes([9; 16]);
+        let entry_row = core
+            .with_stores(|s| {
+                let setup = PlayerSetup {
+                    server_id,
+                    player_id: server_id,
+                    device: None,
+                    platform: None,
+                    run: Id::from_bytes([0xbc; 16]),
+                    clock: Arc::new(SystemClock),
+                    timekeeper: Arc::new(SystemTimekeeper),
+                    entropy: Arc::new(OsEntropy),
+                    checkpoint_every_ms: CHECKPOINT_EVERY_MS,
+                    close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
+                    fail_at_position_ms: None,
+                    fail_saves_after_ms: None,
+                };
+                let player = Player::restore(
+                    setup,
+                    Box::new(LocalAudioBackend::new(ritornel_playback::Output::Null {
+                        speed: 1,
+                    })),
+                    s.server(),
+                    None,
+                )
+                .unwrap()
+                .0;
+                core.set_player(player);
+                ritornel_playback::set_listener(&s.server, server_id, listener).unwrap();
+                s.server
+                    .transact(move |tx, now_ms, _| {
+                        tx.execute(
+                            "INSERT INTO queue_entry
+                             (id, public_uuid, player_uuid, appearance_uuid, position,
+                              context_kind, added_at_ms)
+                             VALUES (42, ?1, ?2, ?3, 0, 'manual', ?4)",
+                            (
+                                entry_id.as_bytes(),
+                                server_id.as_bytes(),
+                                appearance_id.as_bytes(),
+                                now_ms,
+                            ),
+                        )?;
+                        tx.execute(
+                            "UPDATE playback_session SET current_entry_id = 42, position_ms = 1234
+                             WHERE player_uuid = ?1",
+                            [server_id.as_bytes()],
+                        )?;
+                        Ok(42_i64)
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core.poison_open_for_test();
+        }));
+        core.dispose_poisoned_slot(&core.own);
+        assert!(!core.has_player());
+
+        core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())))
+            .unwrap()
+            .unwrap();
+        let (remaining_listener, remaining_entry, remaining_pos): (
+            Option<Vec<u8>>,
+            Option<i64>,
+            i64,
+        ) = core
+            .with_stores(|s| {
+                s.server
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT listener_uuid, current_entry_id, position_ms
+                             FROM playback_session WHERE player_uuid = ?1",
+                            [core.server_id().as_bytes()],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?)
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(remaining_listener, None);
+        assert_eq!(remaining_entry, Some(entry_row));
+        assert_eq!(remaining_pos, 0);
+    }
+
+    #[tokio::test]
+    async fn wait_disposals_waits_for_active_disposal() {
+        let (core, _scratch) = crate::testing::core();
+        let guard = core.enter_disposal();
+        tokio::select! {
+            biased;
+            () = core.wait_disposals() => panic!("wait_disposals returned while disposal active"),
+            () = std::future::ready(()) => {}
+        }
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(60), core.wait_disposals())
+            .await
+            .expect("wait_disposals must complete once disposal guard drops");
+    }
+
+    #[test]
+    fn lock_own_if_present_waits_for_active_disposal() {
+        use std::sync::atomic::AtomicBool;
+        let (core, _scratch) = crate::testing::core();
+        core.has_player.store(true, Ordering::SeqCst);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core.poison_open_for_test();
+        }));
+        let disposing = crate::dispatch::lock(&core.own.dispose_gate);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired_wait = Arc::clone(&acquired);
+        let core_wait = Arc::clone(&core);
+        let waiter = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let res = core_wait
+                .lock_own_if_present()
+                .map(|(_g, opt)| opt.is_none());
+            acquired_wait.store(true, Ordering::SeqCst);
+            res
+        });
+        entered_rx.recv().unwrap();
+        assert!(!acquired.load(Ordering::SeqCst));
+
+        core.has_player.store(false, Ordering::SeqCst);
+        drop(disposing);
+        assert!(
+            waiter.join().unwrap().unwrap(),
+            "lock_own_if_present must succeed with None after active disposal finishes"
+        );
+        assert!(acquired.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dispose_poisoned_slot_succeeds_while_library_write_lock_held() {
+        use ritornel_playback::{
+            CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, LocalAudioBackend, Output, PlayerSetup,
+            SystemTimekeeper,
+        };
+        let (core, _scratch) = crate::testing::core();
+        core.with_stores(|s| {
+            let setup = PlayerSetup {
+                server_id: core.server_id(),
+                player_id: core.server_id(),
+                device: None,
+                platform: None,
+                run: Id::from_bytes([0x5a; 16]),
+                clock: Arc::clone(&core.clock),
+                timekeeper: Arc::new(SystemTimekeeper),
+                entropy: Arc::clone(&core.entropy),
+                checkpoint_every_ms: CHECKPOINT_EVERY_MS,
+                close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
+                fail_at_position_ms: None,
+                fail_saves_after_ms: None,
+            };
+            let player = Player::restore(
+                setup,
+                Box::new(LocalAudioBackend::new(Output::Null { speed: 1 })),
+                s.server(),
+                None,
+            )
+            .unwrap()
+            .0;
+            core.set_player(player);
+        })
+        .unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core.poison_open_for_test();
+        }));
+
+        let stores_guard = core.stores.read().unwrap();
+        let _lib_write = stores_guard.as_ref().unwrap().library.write().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let core_dispose = Arc::clone(&core);
+        let worker = std::thread::spawn(move || {
+            core_dispose.dispose_poisoned_slot(&core_dispose.own);
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("dispose_poisoned_slot must not acquire Stores.library read lock");
+        worker.join().unwrap();
+        assert!(!core.has_player());
+    }
+
+    #[test]
+    fn leave_library_after_shutdown_clears_listener_state() {
+        use ritornel_playback::{
+            CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, LocalAudioBackend, Output, PlayerSetup,
+            SystemTimekeeper,
+        };
+        let (core, _scratch) = crate::testing::core();
+        let (server_id, listener, entry_id, appearance_id, listen_id) = (
+            core.server_id(),
+            Id::from_bytes([0x12; 16]),
+            Id::from_bytes([0x13; 16]),
+            Id::from_bytes([0x14; 16]),
+            Id::from_bytes([0x15; 16]),
+        );
+        core.with_stores(|s| {
+            let setup = PlayerSetup {
+                server_id,
+                player_id: server_id,
+                device: None,
+                platform: None,
+                run: Id::from_bytes([0x16; 16]),
+                clock: Arc::clone(&core.clock),
+                timekeeper: Arc::new(SystemTimekeeper),
+                entropy: Arc::clone(&core.entropy),
+                checkpoint_every_ms: CHECKPOINT_EVERY_MS,
+                close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
+                fail_at_position_ms: None,
+                fail_saves_after_ms: None,
+            };
+            let player = Player::restore(
+                setup,
+                Box::new(LocalAudioBackend::new(Output::Null { speed: 1 })),
+                s.server(),
+                None,
+            )
+            .unwrap()
+            .0;
+            core.set_player(player);
+            ritornel_playback::set_listener(&s.server, server_id, listener).unwrap();
+            s.server
+                .transact(move |tx, now_ms, _| {
+                    tx.execute(
+                        "INSERT INTO queue_entry
+                         (id, public_uuid, player_uuid, appearance_uuid, position,
+                          context_kind, added_at_ms)
+                         VALUES (7, ?1, ?2, ?3, 0, 'manual', ?4)",
+                        (
+                            entry_id.as_bytes(),
+                            server_id.as_bytes(),
+                            appearance_id.as_bytes(),
+                            now_ms,
+                        ),
+                    )?;
+                    tx.execute(
+                        "UPDATE playback_session
+                         SET current_entry_id = 7, position_ms = 9000, resume_listen_uuid = ?2
+                         WHERE player_uuid = ?1",
+                        (server_id.as_bytes(), listen_id.as_bytes()),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .unwrap();
+
+        let _ = core.shutdown_player();
+        core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())))
+            .unwrap()
+            .unwrap();
+        let row: (Option<Vec<u8>>, i64, Option<Vec<u8>>) = core
+            .with_stores(|s| {
+                s.server
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT listener_uuid, position_ms, resume_listen_uuid
+                             FROM playback_session WHERE player_uuid = ?1",
+                            [server_id.as_bytes()],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?)
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(row, (None, 0, None));
     }
 }

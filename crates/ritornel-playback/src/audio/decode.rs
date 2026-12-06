@@ -8,8 +8,8 @@ use std::sync::atomic::AtomicBool;
 
 use ritornel_audio::decode::{ByteSource, DecodeError};
 
-use crate::playback::arriving::{Arriving, Wait};
-use crate::playback::renderer::{FileFacts, RenderError};
+use crate::arriving::{Arriving, Wait};
+use crate::renderer::{FileFacts, RenderError};
 
 pub(crate) use ritornel_audio::decode::{NOT_ARRIVED, OutputSpec};
 #[cfg(test)]

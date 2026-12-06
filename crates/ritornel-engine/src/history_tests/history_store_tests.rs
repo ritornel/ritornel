@@ -17,7 +17,15 @@ use ritornel_history::test_helpers::{
 };
 
 use crate::Clock;
-use crate::playback::tests::{ALBUM, catalog};
+use ritornel_playback::test_helpers::{ALBUM, Track};
+use ritornel_playback::{
+    DeliveryOutcome, Destination, MAX_BACKOFF_MS, close_crashed_listens, deliver_listens_to,
+    outbox_listens, undelivered_listens,
+};
+
+fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (Vec<Id>, Vec<i64>) {
+    ritornel_playback::test_helpers::try_catalog(library, server, tracks).unwrap()
+}
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{
     CorrectionTargets, Error, Id, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LibraryStore,
@@ -440,6 +448,170 @@ fn a_listen_sent_again_writes_once_and_one_with_another_payload_is_kept_as_a_con
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 1);
     assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 1);
     assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+}
+
+fn insert_legacy_listen(at: &Library, record: &ListenRecord) {
+    let payload = serde_json::to_string(record).unwrap();
+    let rec = record.clone();
+    let server_id = at.server.server_id;
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.legacy_listen",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO history_observation
+                       (endpoint_id, external_key, kind, source_item_id, listener_id,
+                        captured_at_utc_ms, received_at_utc_ms, sent_at_utc_ms, sent_mono_ms,
+                        sent_boot_id, clock_skew_ms, zone_basis, played_at_ms,
+                        record_version, record, rev)
+                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'player'
+                                AND player_uuid = ?1),
+                             ?2, 'listen',
+                             (SELECT id FROM source_item WHERE public_id = ?3),
+                             (SELECT id FROM listener WHERE public_id = ?4),
+                             ?5, ?5, ?5, 0, ?6, 0, 'none', ?7, 1, ?8, ?9)",
+                    rusqlite::params![
+                        server_id.as_bytes(),
+                        rec.listen_id.as_bytes(),
+                        rec.source_item.as_bytes(),
+                        rec.listener.as_bytes(),
+                        rec.ended_at_ms,
+                        rec.boot.as_bytes(),
+                        rec.started_at_ms,
+                        payload,
+                        write.rev(),
+                    ],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn mixed_version_retry_from_pre_upgrade_hub_is_a_duplicate() {
+    use ritornel_contract::Platform;
+    use ritornel_store::history_record::{CaptureHardwareKind, CapturePlayedVia};
+
+    let at = library();
+    let mut listen = at.listen(2, 0, T0, 200_000);
+    listen.device_kind = Some(CaptureHardwareKind::Headphones);
+    listen.via = Some(CapturePlayedVia::Local);
+    listen.output_name = Some("Built-in".to_owned());
+    listen.platform = Some(Platform::Mac);
+
+    let mut pre_upgrade = listen.clone();
+    pre_upgrade.device_kind = Some(CaptureHardwareKind::Other);
+    pre_upgrade.via = Some(CapturePlayedVia::Other);
+    insert_legacy_listen(&at, &pre_upgrade);
+
+    let revision = at.library.meta().unwrap().revision;
+    assert!(!at.library.history().holds_another_record(&listen).unwrap());
+    assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
+    assert_eq!(at.send_unread(&listen), Ingested::Duplicate);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
+}
+
+#[test]
+fn mixed_version_retry_with_omitted_metadata_is_a_duplicate() {
+    use ritornel_contract::Platform;
+    use ritornel_store::history_record::{CaptureHardwareKind, CapturePlayedVia};
+
+    let at = library();
+    let mut listen = at.listen(5, 0, T0, 200_000);
+    listen.device_kind = Some(CaptureHardwareKind::Headphones);
+    listen.via = Some(CapturePlayedVia::Local);
+    listen.output_name = Some("Built-in".to_owned());
+    listen.platform = Some(Platform::Mac);
+
+    let mut legacy = listen.clone();
+    legacy.device_kind = Some(CaptureHardwareKind::Other);
+    legacy.via = Some(CapturePlayedVia::Other);
+    legacy.output_name = None;
+    legacy.platform = None;
+    insert_legacy_listen(&at, &legacy);
+
+    let revision = at.library.meta().unwrap().revision;
+    assert!(!at.library.history().holds_another_record(&listen).unwrap());
+    assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
+}
+
+#[test]
+fn mixed_version_retry_conflicts_on_other_device_or_metadata_mismatch() {
+    use ritornel_contract::Platform;
+    use ritornel_store::history_record::{CaptureHardwareKind, CapturePlayedVia};
+
+    let at = library();
+    let mut pre_upgrade = at.listen(3, 0, T0, 200_000);
+    pre_upgrade.device_kind = Some(CaptureHardwareKind::Other);
+    pre_upgrade.via = Some(CapturePlayedVia::Other);
+    pre_upgrade.output_name = Some("Built-in".to_owned());
+    pre_upgrade.platform = Some(Platform::Mac);
+    insert_legacy_listen(&at, &pre_upgrade);
+
+    let mut non_capture_kind = pre_upgrade.clone();
+    non_capture_kind.device_kind = Some(CaptureHardwareKind::Computer);
+    assert_eq!(
+        at.send(&non_capture_kind, PlayRule::CURRENT),
+        Ingested::Conflict
+    );
+
+    let mut wrong_output = pre_upgrade.clone();
+    wrong_output.via = Some(CapturePlayedVia::Usb);
+    wrong_output.output_name = Some("Other Output".to_owned());
+    assert_eq!(
+        at.send(&wrong_output, PlayRule::CURRENT),
+        Ingested::Conflict
+    );
+
+    let mut wrong_platform = pre_upgrade;
+    wrong_platform.via = Some(CapturePlayedVia::Local);
+    wrong_platform.platform = Some(Platform::Linux);
+    assert_eq!(
+        at.send(&wrong_platform, PlayRule::CURRENT),
+        Ingested::Conflict
+    );
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 3);
+}
+
+#[test]
+fn current_capture_record_version_rejects_other_coercion_on_retry() {
+    use ritornel_contract::Platform;
+    use ritornel_store::history_record::{CaptureHardwareKind, CapturePlayedVia};
+
+    let at = library();
+    let mut stored = at.listen(4, 0, T0, 200_000);
+    stored.device_kind = Some(CaptureHardwareKind::Other);
+    stored.via = Some(CapturePlayedVia::Other);
+    stored.output_name = Some("Built-in".to_owned());
+    stored.platform = Some(Platform::Mac);
+    assert!(matches!(
+        at.send(&stored, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+
+    let mut retry_usb = stored.clone();
+    retry_usb.via = Some(CapturePlayedVia::Usb);
+    assert_eq!(at.send(&retry_usb, PlayRule::CURRENT), Ingested::Conflict);
+
+    let mut retry_bt = stored.clone();
+    retry_bt.via = Some(CapturePlayedVia::Bluetooth);
+    assert_eq!(at.send(&retry_bt, PlayRule::CURRENT), Ingested::Conflict);
+
+    let mut retry_headphones = stored;
+    retry_headphones.device_kind = Some(CaptureHardwareKind::Headphones);
+    assert_eq!(
+        at.send(&retry_headphones, PlayRule::CURRENT),
+        Ingested::Conflict
+    );
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 3);
 }
 
 #[test]
@@ -1045,48 +1217,64 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
     // The next run closes the open one as a crash, where and when its last
     // checkpoint was, with no clock reading to give.
     at.clock.set(T0 + 800_000);
-    assert_eq!(servers.close_crashed_listens().unwrap(), [crash]);
-    let closed = servers.staged_listen(crash).unwrap().unwrap();
-    let ended = closed.ended.unwrap();
+    assert_eq!(close_crashed_listens(&servers).unwrap(), [crash]);
+    let closed = outbox_listens(&servers, false)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.listen_id == Some(crash))
+        .unwrap()
+        .record
+        .unwrap();
+    let checkpoint_mono_ms: Option<i64> = servers
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT checkpoint_mono_ms FROM observation_outbox WHERE listen_uuid = ?1",
+                [crash.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(
         (
-            ended.end_reason,
-            ended.end_position_ms,
-            ended.ended_at_ms,
-            ended.ended_mono_ms
+            &*closed.end_reason,
+            closed.end_position_ms,
+            closed.ended_at_ms,
+            closed.ended_mono_ms
         ),
-        (
-            ritornel_domain::history::EndReason::Crash,
-            155_000,
-            T0 + 155_000,
-            None
-        )
+        ("crash", 155_000, T0 + 155_000, None)
     );
-    assert_eq!(
-        (closed.heard.ms_played, closed.checkpoint_mono_ms),
-        (155_000, None)
-    );
-    assert_eq!(servers.undelivered_listens().unwrap(), 3);
+    assert_eq!((closed.ms_played, checkpoint_mono_ms), (155_000, None));
+    assert_eq!(undelivered_listens(&servers).unwrap(), 3);
 
     let sent_at = T0 + 900_000;
     at.clock.set(sent_at);
-    let delivered = crate::playback::deliver_listens(
+    let stamps = SendStamps {
+        sent_at_ms: sent_at,
+        sent_mono_ms: 50 + (sent_at - (T0 + 240_000)),
+        sent_boot: next_boot,
+    };
+    let history = at.library.history();
+    let delivered = deliver_listens_to(
         &servers,
-        &at.library,
-        &*at.clock,
-        &|| SendStamps {
-            sent_at_ms: sent_at,
-            sent_mono_ms: 50 + (sent_at - (T0 + 240_000)),
-            sent_boot: next_boot,
+        &Destination {
+            library: at.library.library_id(),
+            ingest: &|record| match history.ingest_listen(record, stamps, None)? {
+                Ingested::Stored(_) => Ok(DeliveryOutcome::Stored),
+                Ingested::Duplicate => Ok(DeliveryOutcome::Duplicate),
+                Ingested::Conflict => Ok(DeliveryOutcome::Conflict),
+            },
         },
+        &*at.clock,
         &|| Ok(()),
+        MAX_BACKOFF_MS,
+        &|| false,
     )
     .unwrap();
     assert_eq!(
         (delivered.delivered.len(), delivered.failed),
         (3, Vec::new())
     );
-    assert_eq!(servers.undelivered_listens().unwrap(), 0);
+    assert_eq!(undelivered_listens(&servers).unwrap(), 0);
 
     // Stored as such a build's listens were: no end clock, nothing
     // approximate, and records that say neither.
@@ -5034,17 +5222,27 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
             .unwrap()
             .is_some()
     );
-    assert_eq!(servers.close_crashed_listens().unwrap(), [open_id]);
-    let delivered = crate::playback::deliver_listens(
+    assert_eq!(close_crashed_listens(&servers).unwrap(), [open_id]);
+    let stamps = SendStamps {
+        sent_at_ms: restored_at + 3_000,
+        sent_mono_ms: 5_000,
+        sent_boot: new_boot,
+    };
+    let history = at.library.history();
+    let delivered = deliver_listens_to(
         &servers,
-        &at.library,
-        &*at.clock,
-        &|| SendStamps {
-            sent_at_ms: restored_at + 3_000,
-            sent_mono_ms: 5_000,
-            sent_boot: new_boot,
+        &Destination {
+            library: at.library.library_id(),
+            ingest: &|record| match history.ingest_listen(record, stamps, None)? {
+                Ingested::Stored(_) => Ok(DeliveryOutcome::Stored),
+                Ingested::Duplicate => Ok(DeliveryOutcome::Duplicate),
+                Ingested::Conflict => Ok(DeliveryOutcome::Conflict),
+            },
         },
+        &*at.clock,
         &|| Ok(()),
+        MAX_BACKOFF_MS,
+        &|| false,
     )
     .unwrap();
     assert_eq!(delivered.delivered.len(), 2);

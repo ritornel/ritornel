@@ -9,8 +9,8 @@ use ritornel_contract::{
     MediaTarget, OutputInfo, OutputMode, PlaybackEvent, PlayerSummary, PresenceHello, Repeat,
     Response, ScanStartParams, SourcesAddParams, TokenRole, Topic, TrackSummary,
 };
-use ritornel_engine::playback::{PlayerState, Status};
 use ritornel_engine::{OsEntropy, SystemClock};
+use ritornel_playback::{PlayerState, Status};
 use serde_json::json;
 use tokio::runtime::Handle;
 
@@ -1705,4 +1705,106 @@ async fn satellite_clears_and_releases_target_when_hub_becomes_away_with_open_st
         pair.stop().await;
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disposal_clears_local_media_session_while_preserving_followed() {
+    let (core, _scratch) = crate::testing::core();
+    let system = System::attach(&core);
+    let mut local_track = ritornel_playback::TrackDisplay::new(Id::from_bytes([2; 16]));
+    local_track.title = Some("Local Song".to_owned());
+    let local_state = PlayerState {
+        revision: 1,
+        status: Status::Playing,
+        current: Some(ritornel_playback::NowPlaying {
+            entry_id: Id::from_bytes([1; 16]),
+            index: 0,
+            track: Some(local_track),
+            format: None,
+        }),
+        position_ms: 0,
+        duration_ms: Some(120_000),
+        queue_revision: 1,
+        queue_length: 1,
+        shuffle: false,
+        repeat: ritornel_playback::Repeat::Off,
+        output: Default::default(),
+        output_mode: OutputMode::Shared,
+        output_failing: None,
+        volume: 1.0,
+        muted: false,
+        seeks: 0,
+    };
+    core.show_in_media_session(Some(&local_state));
+    system.until_shows("Local Song", Status::Playing).await;
+
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core.own
+            .open
+            .with_state_for_test(|| panic!("poison open for disposal"));
+    }));
+    core.dispose_poisoned_slot(&core.own);
+    system.until_closed().await;
+
+    let followed = PlaybackState {
+        revision: 1,
+        status: PlaybackStatus::Paused,
+        entry_id: Some(QueueEntryId::from(Id::from_bytes([3; 16]))),
+        index: Some(0),
+        track: Some(TrackSummary {
+            track_id: Id::from_bytes([4; 16]).into(),
+            recording_id: None,
+            release_id: None,
+            title: Some("Remote Song".to_owned()),
+            artist: None,
+            album: None,
+            disc_number: None,
+            track_number: None,
+            duration_ms: Some(120_000),
+            image_id: None,
+            rating: None,
+            loved: false,
+        }),
+        copy: None,
+        position_ms: 500,
+        duration_ms: Some(120_000),
+        volume: 1.0,
+        muted: false,
+        shuffle: false,
+        repeat: Repeat::Off,
+        output: OutputInfo {
+            name: "Remote".to_owned(),
+            mode: OutputMode::Shared,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            problem: None,
+        },
+        queue_revision: 1,
+        queue_length: 1,
+    };
+    let media = core.media_session().unwrap();
+    core.show_in_media_session(Some(&local_state));
+    system.until_shows("Local Song", Status::Playing).await;
+    media.show_followed(Some(followed));
+    system.until_shows("Remote Song", Status::Paused).await;
+
+    let opened_before = lock(&system.0).opened;
+    core.dispose_poisoned_slot(&core.own);
+    // Followed preservation across `Own(None)` is deterministically verified by
+    // `media_session::tests::shows_own_none_preserves_followed_then_closes_on_show_own`;
+    // here we check `dispose_poisoned_slot` clears `own` without closing/reopening it.
+    let shown = system
+        .shown()
+        .expect("followed session closed on local disposal");
+    assert_eq!(shown.title.as_deref(), Some("Remote Song"));
+    assert_eq!(shown.status, Some(Status::Paused));
+    assert_eq!(shown.position_ms, 500);
+    assert_eq!(lock(&system.0).opened, opened_before);
+
+    // Switching back to the disposed local player must close rather than
+    // resurrecting the cleared local state, confirming `Own(None)` ran.
+    media.show_own();
+    system.until_closed().await;
+    assert_eq!(lock(&system.0).opened, opened_before);
+    core.stop_media_session();
 }

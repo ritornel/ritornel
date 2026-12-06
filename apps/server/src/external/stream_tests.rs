@@ -21,7 +21,8 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
-use ritornel_engine::{OsEntropy, playback::FileFacts};
+use ritornel_engine::OsEntropy;
+use ritornel_playback::FileFacts;
 
 async fn request(
     http: &Client<HttpConnector, Body>,

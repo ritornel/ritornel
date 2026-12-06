@@ -13,10 +13,8 @@ use ritornel_contract::{
     RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError, SetTimeZonesParams,
     TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
 };
-use ritornel_engine::{
-    Command, Id, LibraryStore, PlayRow, SystemTimekeeper, Timekeeper, Today, WriteRequest,
-    ZonePeriodRow,
-};
+use ritornel_engine::{Command, Id, LibraryStore, PlayRow, Today, WriteRequest, ZonePeriodRow};
+use ritornel_playback::{SystemTimekeeper, Timekeeper, undelivered_listens};
 
 use super::playback::{refused, signed};
 use super::{Core, Stores, fingerprint};
@@ -139,7 +137,7 @@ impl Core {
         // Counted before the plays are read: a delivery commits to the
         // library before it leaves the outbox, so a closed listen not counted
         // here is in the plays. Counted after, one could be in neither.
-        let undelivered = unsigned(stores.server().undelivered_listens().map_err(refused)?);
+        let undelivered = unsigned(undelivered_listens(stores.server()).map_err(refused)?);
         let plays = Self::library(stores, |library| {
             library
                 .history()

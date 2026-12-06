@@ -10,7 +10,7 @@ use ritornel_contract::{
 use ritornel_domain::history::{CopyKind, EndReason};
 
 use super::*;
-use crate::playback::{AddTracks, Place, PlayerEvent, TrackMeta};
+use crate::{AddTracks, Place, PlayerEvent, TrackMeta};
 
 /// What the external player's queue, session and listens are kept by.
 const KITCHEN: Id = Id::from_bytes([0xe5; 16]);
@@ -35,7 +35,8 @@ impl Device {
         }
         let setup = PlayerSetup {
             player_id: KITCHEN,
-            device: Some((HardwareKind::Speaker, PlayedVia::Upnp)),
+            device: Some((HardwareKind::Speaker.into(), PlayedVia::Upnp.into())),
+            platform: None,
             ..setup(
                 &rig.identity,
                 rig.run,
@@ -167,13 +168,21 @@ fn an_external_player_is_written_with_its_first_change_and_not_when_it_is_found(
         .add(request, None, what, &rig.server, Some(&rig.library))
         .unwrap();
     assert_eq!(kept(&rig), (1, 4, 0));
-    let listener = rig.library.history().default_listener().unwrap();
+    let listener = History::new(&rig.library).default_listener().unwrap();
     assert!(listener.is_some());
-    assert_eq!(rig.server.playback_listener(KITCHEN).unwrap(), listener);
+    assert_eq!(
+        crate::store::playback_listener(&rig.server, KITCHEN).unwrap(),
+        listener
+    );
     // The server's own has what it had.
     let own = rig.identity.server_id;
-    assert!(rig.server.queue(own).unwrap().is_empty());
-    assert_eq!(rig.server.playback_session(own).unwrap().queue_revision, 0);
+    assert!(crate::store::queue(&rig.server, own).unwrap().is_empty());
+    assert_eq!(
+        crate::store::playback_session(&rig.server, own)
+            .unwrap()
+            .queue_revision,
+        0
+    );
 }
 
 #[test]
@@ -195,27 +204,42 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
         (
             here.started.player,
             (here.started.device_kind, here.started.via),
+            here.started.platform,
+            here.started.output_name.as_deref(),
             here.started.copy_kind
         ),
-        (own, (None, None), CopyKind::Master)
+        (
+            own,
+            (None, None),
+            Some(crate::current_platform()),
+            Some("fake"),
+            CopyKind::Master
+        )
     );
     assert_eq!(
         (
             there.started.player,
             there.started.played_on_server,
             (there.started.device_kind, there.started.via),
+            there.started.platform,
+            there.started.output_name.as_deref(),
             there.started.copy_kind,
         ),
         (
             KITCHEN,
             own,
-            (Some(HardwareKind::Speaker), Some(PlayedVia::Upnp)),
+            (
+                Some(HardwareKind::Speaker.into()),
+                Some(PlayedVia::Upnp.into())
+            ),
+            None,
+            Some("fake"),
             CopyKind::StreamMaster,
         )
     );
     // An edit of one queue leaves the other, whose rows are none of its.
-    let here_rows = rig.server.queue(own).unwrap();
-    let there_rows = rig.server.queue(KITCHEN).unwrap();
+    let here_rows = crate::store::queue(&rig.server, own).unwrap();
+    let there_rows = crate::store::queue(&rig.server, KITCHEN).unwrap();
     assert_eq!((here_rows.len(), there_rows.len()), (4, 4));
     assert!(
         here_rows
@@ -223,10 +247,13 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
             .all(|entry| there_rows.iter().all(|other| other.row != entry.row))
     );
     rig.set(Some(true), Some(super::super::Repeat::All));
-    assert_eq!(rig.server.queue(KITCHEN).unwrap(), there_rows);
+    assert_eq!(
+        crate::store::queue(&rig.server, KITCHEN).unwrap(),
+        there_rows
+    );
     let revisions = |rig: &Rig| {
         [own, KITCHEN].map(|player| {
-            let session = rig.server.playback_session(player).unwrap();
+            let session = crate::store::playback_session(&rig.server, player).unwrap();
             (session.queue_revision, session.shuffle)
         })
     };
@@ -244,8 +271,8 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
         .player
         .play(request, what, &rig.server, Some(&rig.library))
         .unwrap();
-    assert_eq!(rig.server.queue(KITCHEN).unwrap().len(), 2);
-    assert_eq!(rig.server.queue(own).unwrap().len(), 4);
+    assert_eq!(crate::store::queue(&rig.server, KITCHEN).unwrap().len(), 2);
+    assert_eq!(crate::store::queue(&rig.server, own).unwrap().len(), 4);
     assert_eq!(revisions(&rig), [(2, true), (2, false)]);
     device.pass(&mut rig, 10_000);
 
@@ -256,20 +283,22 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
         open.0.last().unwrap().started.listen_id,
         open.1.last().unwrap().started.listen_id,
     );
-    let mut closed = rig.server.close_crashed_listens().unwrap();
+    let mut closed = crate::store::close_crashed_listens(&rig.server).unwrap();
     closed.sort_unstable();
     let mut expected = vec![here, there];
     expected.sort_unstable();
     assert_eq!(closed, expected);
     for (player, listen) in [(own, here), (KITCHEN, there)] {
-        let staged = rig.server.staged_listen(listen).unwrap().unwrap();
+        let staged = crate::store::staged_listen(&rig.server, listen)
+            .unwrap()
+            .unwrap();
         assert_eq!(staged.started.player, player);
         let ended = staged.ended.unwrap();
         assert_eq!(
             (ended.end_reason, ended.end_position_ms),
             (EndReason::Crash, staged.checkpoint_position_ms)
         );
-        let session = rig.server.playback_session(player).unwrap();
+        let session = crate::store::playback_session(&rig.server, player).unwrap();
         assert_eq!(session.resume_listen, Some(listen));
     }
     assert!(rig.restart(0xb1).is_empty());
@@ -287,8 +316,7 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
     let device = Device::restore(&rig);
     assert_eq!(device.player.status(), Status::Paused);
     assert!(
-        rig.server
-            .staged_listen(heard)
+        crate::store::staged_listen(&rig.server, heard)
             .unwrap()
             .unwrap()
             .ended
@@ -299,8 +327,7 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
     assert_eq!(still_open.len(), 1);
 
     // Each is taken in at its own endpoint.
-    rig.library
-        .history()
+    History::new(&rig.library)
         .ensure_external_player(own, KITCHEN, "Kitchen")
         .unwrap();
     rig.player.shutdown(&rig.server).unwrap();
@@ -335,7 +362,10 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
         .unwrap();
     assert_eq!(
         heard,
-        ["Kitchen stream_master speaker upnp", "player master - -"]
+        [
+            "Kitchen stream_master speaker upnp".to_owned(),
+            "player master - -".to_owned(),
+        ]
     );
     assert!(rig.staged().is_empty());
 }
@@ -375,8 +405,7 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
     // Until the source is let go, an entry is in both queues, as one entry.
     assert_eq!(rig.queue(), queue);
     assert_eq!(
-        rig.server
-            .queue(KITCHEN)
+        crate::store::queue(&rig.server, KITCHEN)
             .unwrap()
             .iter()
             .map(|entry| entry.entry_id)
@@ -400,10 +429,12 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
         )
         .unwrap();
     assert!(rig.queue().is_empty());
-    assert_eq!(rig.server.queue(KITCHEN).unwrap().len(), 4);
+    assert_eq!(crate::store::queue(&rig.server, KITCHEN).unwrap().len(), 4);
     assert_eq!(device.handoff(&rig, load), HandoffResult::Loaded);
     let onward = device.player.open_listen().unwrap();
-    let staged = rig.server.staged_listen(onward).unwrap().unwrap();
+    let staged = crate::store::staged_listen(&rig.server, onward)
+        .unwrap()
+        .unwrap();
     assert_eq!(staged.started.continues, Some(left));
     assert_eq!(staged.started.entry, Some(entry));
 
@@ -433,12 +464,16 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
     rig.tick();
     device.handoff(&rig, LinkHandoffParams::Release { movement: back });
     device.pass(&mut rig, 60_000);
-    assert!(rig.server.queue(KITCHEN).unwrap().is_empty());
+    assert!(
+        crate::store::queue(&rig.server, KITCHEN)
+            .unwrap()
+            .is_empty()
+    );
     rig.skip(Direction::Next);
     rig.pause();
     rig.deliver();
     // Three listens at two endpoints are one play.
-    let [play] = <[crate::PlayRow; 1]>::try_from(
+    let [play] = <[PlayRow; 1]>::try_from(
         rig.plays()
             .into_iter()
             .filter(|play| play.title.as_deref() == Some("Paper Kites"))
@@ -478,7 +513,9 @@ fn what_is_done_at_the_device_is_followed_and_is_no_fault() {
     device.fake.remote(Event::RemotePaused);
     assert!(!device.tick(&rig).contains(&PlayerEvent::State));
     device.pass(&mut rig, 5_000);
-    let staged = rig.server.staged_listen(listen).unwrap().unwrap();
+    let staged = crate::store::staged_listen(&rig.server, listen)
+        .unwrap()
+        .unwrap();
     assert_eq!((staged.heard.pause_count, staged.ended), (1, None));
 
     device.fake.remote(Event::RemoteResumed);
@@ -500,7 +537,9 @@ fn what_is_done_at_the_device_is_followed_and_is_no_fault() {
     device.fake.remote(Event::RemotePaused);
     device.pause(&mut rig);
     assert_eq!(device.player.status(), Status::Paused);
-    let staged = rig.server.staged_listen(listen).unwrap().unwrap();
+    let staged = crate::store::staged_listen(&rig.server, listen)
+        .unwrap()
+        .unwrap();
     assert_eq!(staged.heard.pause_count, 2);
     device.resume(&mut rig);
 
@@ -550,7 +589,7 @@ fn what_is_done_at_the_device_is_followed_and_is_no_fault() {
             device.fake.output_volume(),
             Some((expected.0 as f32, expected.1))
         );
-        let saved = rig.server.playback_session(KITCHEN).unwrap();
+        let saved = crate::store::playback_session(&rig.server, KITCHEN).unwrap();
         assert_eq!((saved.volume, saved.muted), expected);
     }
 
@@ -566,7 +605,7 @@ fn what_is_done_at_the_device_is_followed_and_is_no_fault() {
 
 #[test]
 fn remote_seeks_move_the_playhead_and_preserve_only_the_heard_ranges() {
-    use crate::playback::Event;
+    use crate::Event;
     let mut rig = Rig::new();
     let mut device = Device::restore(&rig);
     device.play(&mut rig, 0);
@@ -589,7 +628,10 @@ fn remote_seeks_move_the_playhead_and_preserve_only_the_heard_ranges() {
     }
     let request = rig.request("playback.stop");
     device.player.stop(request, &rig.server).unwrap();
-    let heard = rig.server.staged_listen(listen).unwrap().unwrap().heard;
+    let heard = crate::store::staged_listen(&rig.server, listen)
+        .unwrap()
+        .unwrap()
+        .heard;
     assert_eq!((heard.ms_played, heard.seek_count), (10000, 2));
     assert_eq!(device.player.state().seeks, 2);
     assert_eq!(heard.ranges_json, "[[0,5000],[50000,52000]]");
@@ -675,12 +717,13 @@ fn why_a_device_cannot_be_played_through_is_said_until_it_can() {
         (Some(OutputProblemReason::TakenOver), Some("Evening Radio"))
     );
     assert_eq!(device.player.status(), Status::Paused);
-    let staged = rig.server.staged_listen(listen).unwrap().unwrap();
+    let staged = crate::store::staged_listen(&rig.server, listen)
+        .unwrap()
+        .unwrap();
     assert_eq!(staged.ended.unwrap().end_reason, EndReason::OutputLost);
     // No track is to blame.
     assert!(
-        rig.server
-            .queue(KITCHEN)
+        crate::store::queue(&rig.server, KITCHEN)
             .unwrap()
             .iter()
             .all(|entry| entry.failed_reason.is_none())
@@ -706,7 +749,9 @@ fn why_a_device_cannot_be_played_through_is_said_until_it_can() {
     device.pass(&mut rig, 5_000);
     assert_eq!(device.player.state().output_failing, None);
     let onward = device.player.open_listen().unwrap();
-    let staged = rig.server.staged_listen(onward).unwrap().unwrap();
+    let staged = crate::store::staged_listen(&rig.server, onward)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (staged.started.continues, staged.started.start_position_ms),
         (Some(listen), 10_000)

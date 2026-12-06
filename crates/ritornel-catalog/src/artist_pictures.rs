@@ -63,17 +63,7 @@ pub(crate) const PORTRAIT_CAP: u64 = 32 << 20;
 /// even if the folder changes meanwhile (`platform::open_inside`), and the file is
 /// checked by its handle, so a pipe or a device is refused rather than read.
 pub(crate) fn read_inside(root: &Path, rel: &str, cap: u64) -> std::io::Result<Vec<u8>> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts
-        .iter()
-        .any(|part| part.is_empty() || *part == "." || *part == "..")
-    {
-        return Err(refused("not a plain path"));
-    }
-    let Some((name, dirs)) = parts.split_last() else {
-        return Err(refused("no path"));
-    };
-    let file = crate::platform::open_inside(root, dirs, name)?;
+    let file = crate::platform::open_inside(root, rel)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(refused("not a regular file"));

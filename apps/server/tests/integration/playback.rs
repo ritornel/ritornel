@@ -26,8 +26,8 @@ use ritornel_client::contract::{
     ScanStartParams, SkipDirection, SongRow, SourcesAddParams, SourcesItemsParams, TokenRole,
     Topic, ViewParams, Window, capability,
 };
-use ritornel_engine::playback::{AudioRenderer, OutputOpener, RenderError};
 use ritornel_engine::{OsEntropy, SystemClock};
+use ritornel_playback::{AudioRenderer, OutputOpener, RenderError};
 use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server};
 
 use super::support::{Scratch, WAIT, album, key};
@@ -949,7 +949,7 @@ async fn stalled_audio_open_does_not_block_reads_or_library_writes_and_cancels_o
         let opener = OutputOpener::new(move |output, curve, cancel| {
             if hang_op.load(Ordering::SeqCst) {
                 entered_op.notify_waiters();
-                if cancel.wait_timeout(Duration::from_secs(30)) {
+                if cancel.wait_timeout(Duration::from_secs(30)).unwrap() {
                     return Err(RenderError::cancelled());
                 }
                 return Err(RenderError::output(
@@ -1086,7 +1086,7 @@ async fn open_timeout_reports_unreachable_and_recovers_on_resume() {
         let hang_op = Arc::clone(&hang);
         let opener = OutputOpener::new(move |output, curve, cancel| {
             if hang_op.load(Ordering::SeqCst) {
-                if cancel.wait_timeout(Duration::from_millis(80)) {
+                if cancel.wait_timeout(Duration::from_millis(80)).unwrap() {
                     return Err(RenderError::cancelled());
                 }
                 return Err(RenderError::output(
@@ -1160,7 +1160,7 @@ async fn server_stop_cancels_stalled_audio_open_immediately() {
         let entered_op = Arc::clone(&entered);
         let opener = OutputOpener::new(move |_, _, cancel| {
             entered_op.notify_waiters();
-            if cancel.wait_timeout(Duration::from_secs(30)) {
+            if cancel.wait_timeout(Duration::from_secs(30)).unwrap() {
                 return Err(RenderError::cancelled());
             }
             Err(RenderError::output(

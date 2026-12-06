@@ -14,7 +14,11 @@ use ritornel_device::{
     VolumeIdentity,
 };
 
-use crate::playback::tests::{ALBUM, catalog};
+use ritornel_playback::test_helpers::{ALBUM, Track};
+
+fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (Vec<Id>, Vec<i64>) {
+    ritornel_playback::test_helpers::try_catalog(library, server, tracks).unwrap()
+}
 use crate::sync::*;
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::transcode::ProjectionKey;

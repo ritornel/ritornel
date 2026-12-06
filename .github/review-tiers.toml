@@ -52,4 +52,9 @@ patterns = [
     "crates/ritornel-history/**",
     "crates/ritornel-migrate/**",
     "crates/ritornel-diff/**",
+    "crates/ritornel-playback/src/tests.rs",
+    "crates/ritornel-playback/src/tests/external.rs",
+    "apps/server/src/dispatch/external.rs",
+    "apps/server/src/playback.rs",
+    "apps/server/tests/integration/external_players.rs",
 ]

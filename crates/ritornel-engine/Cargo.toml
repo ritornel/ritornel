@@ -1,22 +1,18 @@
 [package]
 name = "ritornel-engine"
-description = "Playback, backups and sync with catalog and history services over the stores."
+description = "Backups and sync with catalog and history services over the stores."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Async notification for arriving streams.
-tokio = { version = "1.54.1", features = ["sync"] }
-# Private staging for backups and test fixtures.
-tempfile = "3.27.0"
 # The public ID type: an ID is what a client sees, so the contract owns it.
 ritornel-contract.workspace = true
 ritornel-domain.workspace = true
-ritornel-audio.workspace = true
 ritornel-catalog.workspace = true
 ritornel-history = { workspace = true, default-features = false }
+ritornel-playback = { workspace = true, default-features = false, optional = true }
 ritornel-store.workspace = true
 ritornel-transcode = { workspace = true, optional = true }
 # What a history source hands over: import records, a cursor and loves.
@@ -26,21 +22,11 @@ ritornel-device = { workspace = true, optional = true }
 # The audio hash, and the hash a payload and a picture are known by. Pinned
 # exactly because the hash is a stored key.
 blake3.workspace = true
-# The zone this server is in, by its IANA name, captured on every listen.
-# The domain reads local dates with the same crate; this side only asks the
-# system for its zone.
-jiff = { version = "=0.2.43", default-features = false, features = ["std", "tz-system"] }
-# The operating system's random numbers, for platform IDs on iOS.
-getrandom = "0.4.3"
 # Pinned exactly, because the SQLite it bundles is the one the server asserts
 # at startup. See "SQLite" in docs/internals/server.md.
 # `cache` is its prepared-statement cache: a scan runs the same few inserts
 # for every file, and without it each would be parsed again every time.
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "cache", "functions"] }
-# The ring between the decode thread and the output, which the output's
-# real-time callback reads without locking or allocating. See "Audio pipeline"
-# in docs/internals/playback.md.
-rtrb = "=0.4.1"
 # A stored payload, a decision's evidence and a job's checkpoint are JSON.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -53,54 +39,21 @@ unicode-normalization = "=0.1.25"
 # What log lines are written through: the server collects them.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
-# The monotonic clock that keeps counting while the machine sleeps, which
-# every listen is stamped with: the standard library's does not on macOS.
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["time"] }
-
-# The interrupt clock that keeps counting on Windows.
-[target.'cfg(windows)'.dependencies]
-ritornel-windows.workspace = true
-# The system's audio output, WASAPI, as on macOS and Linux below; with
-# `realtime`, cpal's own thread, which WASAPI wakes every few milliseconds
-# for the next frames, asks to join the system's audio scheduling (MMCSS):
-# at normal priority it wakes late whenever every core is busy. See
-# docs/internals/platforms.md, "Windows".
-cpal = { version = "=0.18.2", optional = true, features = ["realtime"] }
-
-# The system's audio output: CoreAudio on macOS and iOS, and ALSA on Linux, which
-# reaches PipeWire and PulseAudio through their ALSA plugins, as WASAPI is
-# on Windows above. On Linux cpal links libasound, so a build with the
-# feature needs ALSA's development files (alsa-lib, or libasound2-dev);
-# WASAPI is part of Windows and needs nothing installed. The headless hub is
-# built without it and links no audio library. CoreAudio's threads are
-# real-time already. See docs/internals/platforms.md.
-[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))'.dependencies]
-cpal = { version = "=0.18.2", optional = true }
-
-# The kernel boot time, read inside an iOS app without spawning a program.
-[target.'cfg(target_os = "ios")'.dependencies]
-sysctl = "0.7.1"
-
 [features]
-default = ["audio-output", "extra-image-formats", "portable-sync", "transcode"]
+default = ["extra-image-formats", "portable-sync", "transcode"]
 extra-image-formats = [
     "ritornel-catalog/extra-image-formats",
     "ritornel-transcode?/extra-image-formats",
 ]
-transcode = ["dep:ritornel-transcode"]
+transcode = ["dep:ritornel-playback", "dep:ritornel-transcode"]
 portable-sync = ["dep:ritornel-device", "ritornel-history/portable-sync", "transcode"]
-# Plays through the system's default output where the platform has one
-# (macOS, iOS, Linux and Windows). Without it, a server can still play into the null
-# output, which discards what it is given.
-audio-output = ["dep:cpal"]
-# Exposes the deterministic stepped null output driver for external test crates.
-test-support = []
 
 [dev-dependencies]
 lofty = "=0.25.5"
-ritornel-audio = { workspace = true, features = ["test-helpers"] }
+tempfile = "3.27.0"
+ritornel-audio = { workspace = true, features = ["confinement", "test-helpers"] }
 ritornel-catalog = { workspace = true, features = ["test-helpers"] }
+ritornel-playback = { workspace = true, default-features = false, features = ["test-helpers", "test-support"] }
 ritornel-store = { workspace = true, features = ["test-helpers"] }
 ritornel-history = { workspace = true, features = ["test-helpers"] }
 tokio = { version = "1.54.1", features = ["rt", "time", "macros"] }

@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
 
-use ritornel_contract::{ErrorCode, Id, PlaybackState, PlayerInfo, RpcError};
-use ritornel_engine::playback::{OpenCancel, OutputFailing, OutputRuntime, Player};
+use ritornel_contract::{ErrorCode, Id, PlaybackState, PlayerInfo, PlayerSummary, RpcError};
+use ritornel_playback::{OpenCancel, OutputFailing, OutputRuntime, Player};
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -23,19 +23,20 @@ use super::{Core, Stores, lock};
 
 #[cfg(feature = "upnp")]
 use {
-    super::playback::{refused, shutdown_and_log},
+    super::playback::refused,
     super::players::{clean_optional_text, summary_of, unreachable},
     super::run,
     crate::external::discovery::{Device, Devices},
     crate::external::renderer::stream_endpoint,
     ritornel_contract::methods::{Method, PlaybackGet, QueueWindow},
     ritornel_contract::{
-        Event, HardwareKind, OutputInfo, OutputMode, PlaybackStatus, PlayedVia, PlayerKind,
-        PlayerSummary, Repeat,
+        Event, HardwareKind, OutputInfo, OutputMode, PlaybackStatus, PlayedVia, PlayerKind, Repeat,
     },
     ritornel_engine::Error as EngineError,
-    ritornel_engine::SystemTimekeeper,
-    ritornel_engine::playback::{CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, Catalog, PlayerSetup},
+    ritornel_playback::{
+        CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, Catalog, PlayerSetup, SystemTimekeeper,
+        other_players,
+    },
     std::collections::BTreeMap,
     tokio::sync::watch,
     tracing::{info, warn},
@@ -64,11 +65,19 @@ struct ActorTask {
     handle: JoinHandle<()>,
 }
 
-struct WakeOnDrop<'a>(&'a OpenCancel);
+pub(super) enum TakenPlayer {
+    Healthy(Player),
+    Poisoned(Player),
+}
+
+struct WakeOnDrop<'a>(&'a Slot);
 
 impl Drop for WakeOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.wake();
+        self.0.open.wake();
+        if self.0.player.is_poisoned() || self.0.open.is_poisoned() {
+            self.0.wake.notify_one();
+        }
     }
 }
 
@@ -105,6 +114,7 @@ pub(crate) struct Slot {
     /// receipt/precondition check and receipt commit so neither a stale check
     /// nor a racing duplicate can cancel a newer open.
     pub(super) cancel_gate: Mutex<()>,
+    pub(super) dispose_gate: Mutex<()>,
     pub(super) open: Arc<OpenCancel>,
     pub(super) live: Mutex<Option<LiveView>>,
     /// Whether it plays, or is about to, as the last call or tick left it.
@@ -174,6 +184,7 @@ impl Slot {
             id,
             player: Mutex::new(None),
             cancel_gate: Mutex::new(()),
+            dispose_gate: Mutex::new(()),
             open,
             live: Mutex::new(None),
             sounding: AtomicBool::new(false),
@@ -198,39 +209,77 @@ impl Slot {
     fn guard<'a>(&'a self, guard: MutexGuard<'a, Option<Player>>) -> PlayerGuard<'a> {
         PlayerGuard {
             guard,
-            _wake: WakeOnDrop(&self.open),
+            _wake: WakeOnDrop(self),
         }
     }
 
+    fn player_poisoned(&self) -> RpcError {
+        error!(player = %self.id, "player mutex poisoned");
+        RpcError::new(ErrorCode::Internal, "player state unavailable")
+    }
+
+    fn check_open(&self) -> Result<(), RpcError> {
+        (!self.open.is_poisoned())
+            .then_some(())
+            .ok_or_else(|| self.player_poisoned())
+    }
+
+    fn lock_player_with(&self, before_lock: impl FnOnce()) -> Result<PlayerGuard<'_>, RpcError> {
+        self.check_open()?;
+        before_lock();
+        let guard = self.player.lock().map_err(|_| self.player_poisoned())?;
+        self.check_open()?;
+        Ok(self.guard(guard))
+    }
+
     /// Acquires exclusive access to this slot's player, waking non-blocking
-    /// readers when released.
-    pub(super) fn lock_player(&self) -> PlayerGuard<'_> {
-        self.guard(lock(&self.player))
+    /// readers when released. Fails closed if the player or open coordination
+    /// mutex is poisoned (checking coordination again after acquiring `player`
+    /// in case it poisoned while waiting).
+    pub(super) fn lock_player(&self) -> Result<PlayerGuard<'_>, RpcError> {
+        self.lock_player_with(|| {})
     }
 
     /// Cancels any active open on this slot and acquires exclusive access to
     /// its player.
-    pub(super) fn cancel_and_lock_player(&self) -> PlayerGuard<'_> {
+    pub(super) fn cancel_and_lock_player(&self) -> Result<PlayerGuard<'_>, RpcError> {
+        self.check_open()?;
         let _cancel = self.open.begin_cancel();
         self.lock_player()
     }
 
     /// Acquires the player mutex only if no open is active (or starts while
     /// waiting for a fast holder), returning `None` immediately when opening.
-    pub(super) fn lock_unless_opening(&self) -> Option<PlayerGuard<'_>> {
+    pub(super) fn lock_unless_opening(&self) -> Result<Option<PlayerGuard<'_>>, RpcError> {
         self.open
             .lock_unless_opening(&self.player)
-            .map(|g| self.guard(g))
+            .map(|opt| opt.map(|g| self.guard(g)))
+            .map_err(|_| self.player_poisoned())
     }
 
-    /// Non-blocking `try_lock` over the player mutex (recovering from poison),
-    /// waking waiters on drop.
-    pub(super) fn try_lock_player(&self) -> Option<PlayerGuard<'_>> {
+    /// Non-blocking `try_lock` over the player mutex, failing closed on poison
+    /// and waking waiters on drop.
+    pub(super) fn try_lock_player(&self) -> Result<Option<PlayerGuard<'_>>, RpcError> {
+        self.check_open()?;
         match self.player.try_lock() {
-            Ok(guard) => Some(self.guard(guard)),
-            Err(TryLockError::Poisoned(poisoned)) => Some(self.guard(poisoned.into_inner())),
-            Err(TryLockError::WouldBlock) => None,
+            Ok(guard) => self.check_open().map(|()| Some(self.guard(guard))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(self.player_poisoned()),
         }
+    }
+
+    /// Takes this slot's [`Player`] during shutdown or live disposal even if
+    /// `self.open` or `self.player` was poisoned, waking `lock_unless_opening`
+    /// readers once the mutex unlocks via [`PlayerGuard`] so callers can cancel
+    /// Now Playing before either shutting down or dropping a poisoned player.
+    pub(super) fn take_player_for_shutdown(&self) -> Option<TakenPlayer> {
+        let _cancel = self.open.begin_cancel();
+        let taken = self.guard(lock(&self.player)).take()?;
+        Some(if self.player.is_poisoned() {
+            TakenPlayer::Poisoned(taken)
+        } else {
+            TakenPlayer::Healthy(taken)
+        })
     }
 
     /// Spawns this slot's independent async `PlayerActor` tick task on `runtime`.
@@ -252,12 +301,19 @@ impl Slot {
         *lock(&slot.actor) = Some(ActorTask { stop, handle });
     }
 
+    /// Signals this slot's `PlayerActor` task to exit without detaching its
+    /// join handle so shutdown can still await any in-flight flush.
+    pub(super) fn signal_stop_actor(&self) {
+        if let Some(task) = &*lock(&self.actor) {
+            task.stop.store(true, Ordering::Release);
+            self.wake.notify_one();
+        }
+    }
+
     /// Signals this slot's `PlayerActor` task to exit and returns its handle.
     pub(super) fn stop_actor(&self) -> Option<JoinHandle<()>> {
-        let task = lock(&self.actor).take()?;
-        task.stop.store(true, Ordering::Release);
-        self.wake.notify_one();
-        Some(task.handle)
+        self.signal_stop_actor();
+        lock(&self.actor).take().map(|task| task.handle)
     }
 
     /// Cancels any active open, aborts the actor (and device task), and drops
@@ -268,8 +324,8 @@ impl Slot {
         if let Some(handle) = self.stop_actor() {
             handle.abort();
         }
-        let taken = self.lock_player().take();
-        drop(taken);
+        let _disposing = lock(&self.dispose_gate);
+        drop(self.take_player_for_shutdown());
         *lock(&self.live) = None;
         #[cfg(feature = "upnp")]
         if let Some(task) = self.external.as_ref().and_then(|e| lock(&e.task).take()) {
@@ -305,19 +361,34 @@ async fn run_player_actor(
         let (Some(core_arc), Some(slot_arc)) = (core.upgrade(), slot.upgrade()) else {
             break;
         };
-        let peek = (!slot_arc.open.is_opening())
-            .then(|| slot_arc.try_lock_player())
-            .flatten()
-            .map(|guard| {
-                guard.as_ref().map(|player| {
-                    let needs = player.needs_tick();
-                    slot_arc.ticking.store(needs, Ordering::Release);
-                    (needs, slot_arc.rating_dirty.load(Ordering::Acquire))
+        let peek = if slot_arc.open.is_opening()
+            && !slot_arc.open.is_poisoned()
+            && !slot_arc.player.is_poisoned()
+        {
+            Ok(None)
+        } else {
+            slot_arc.try_lock_player().map(|opt| {
+                opt.map(|g| {
+                    g.as_ref().map(|p| {
+                        let needs = p.needs_tick();
+                        slot_arc.ticking.store(needs, Ordering::Release);
+                        (needs, slot_arc.rating_dirty.load(Ordering::Acquire))
+                    })
                 })
-            });
-        let sleep_for = match peek {
-            Some(None) => break,
-            Some(Some((_, dirty))) if woken || dirty => {
+            })
+        };
+        let (sleep_for, busy) = match peek {
+            Err(_) => {
+                let disposal = core_arc.enter_disposal();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _disposal = disposal;
+                    core_arc.dispose_poisoned_slot(&slot_arc);
+                })
+                .await;
+                break;
+            }
+            Ok(Some(None)) => break,
+            Ok(Some(Some((_, dirty)))) if woken || dirty => {
                 woken = false;
                 let id = slot_arc.id;
                 match tokio::task::spawn_blocking(move || core_arc.tick_slot(&slot_arc)).await {
@@ -329,24 +400,19 @@ async fn run_player_actor(
                     }
                 }
             }
-            Some(Some((needs, _))) => needs.then_some(ACTOR_TICK),
-            None => Some(ACTOR_TICK),
+            Ok(Some(Some((needs, _)))) => (needs.then_some(ACTOR_TICK), false),
+            Ok(None) => (Some(ACTOR_TICK), true),
         };
-        let busy = peek.is_none();
         drop(core_arc);
         drop(slot_arc);
-        tokio::select! {
-            () = wake.notified() => woken = true,
-            () = async {
-                match sleep_for {
-                    Some(d) => tokio::time::sleep(d).await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                if !busy {
-                    woken = true;
-                }
+        if let Some(d) = sleep_for {
+            tokio::select! {
+                () = wake.notified() => woken = true,
+                () = tokio::time::sleep(d) => woken = !busy,
             }
+        } else {
+            wake.notified().await;
+            woken = true;
         }
     }
 }
@@ -361,7 +427,7 @@ pub(super) struct Externals {
     stopped: Mutex<bool>,
 }
 
-fn stopping() -> RpcError {
+pub(super) fn stopping() -> RpcError {
     RpcError::new(ErrorCode::Unavailable, "the server is stopping")
 }
 
@@ -473,7 +539,7 @@ impl Core {
     pub(super) fn require_reachable_device(&self, _id: Id) -> Result<(), RpcError> {
         Err(no_player())
     }
-    pub(super) fn external_state_changed(&self, _slot: &Slot, _playback: &PlaybackState) {}
+    pub(super) fn set_external_summary(&self, _slot: &Slot, _summary: PlayerSummary) {}
     pub(super) fn external_sounds(&self, _id: Id, _sounds: bool) {}
     pub(super) fn external_rows(&self) -> Vec<PlayerInfo> {
         Vec::new()
@@ -493,7 +559,7 @@ impl Core {
             return Ok(());
         }
         self.with_stores(|stores| {
-            for id in stores.server.other_players(self.server_id)? {
+            for id in other_players(&stores.server, self.server_id)? {
                 let named = match stores.library_read().as_ref() {
                     Some(library) => library.history().player_name(id)?,
                     None => None,
@@ -524,7 +590,8 @@ impl Core {
         let setup = PlayerSetup {
             server_id: self.server_id,
             player_id: id,
-            device: Some((HardwareKind::Speaker, PlayedVia::Upnp)),
+            device: Some((HardwareKind::Speaker.into(), PlayedVia::Upnp.into())),
+            platform: None,
             run,
             clock: Arc::clone(&self.clock),
             timekeeper: Arc::new(SystemTimekeeper),
@@ -540,7 +607,9 @@ impl Core {
             setup,
             Box::new(renderer),
             &stores.server,
-            library.as_deref().map(|library| library as &dyn Catalog),
+            library
+                .as_deref()
+                .map(|library| library.store() as &dyn Catalog),
         )?;
         player.set_open_cancel(Arc::clone(&open));
         drop(library);
@@ -552,17 +621,15 @@ impl Core {
             wake,
             Some(External {
                 seen: Mutex::new(seen),
-                summary: Mutex::new(PlayerSummary {
-                    status: PlaybackStatus::Stopped,
-                    title: None,
-                    output: None,
-                }),
+                summary: Mutex::new(Self::idle_summary()),
                 task: Mutex::new(Some(task)),
             }),
         ));
-        self.external_state_changed(&slot, &self.playback_state(&slot, &state));
+        self.set_external_summary(&slot, summary_of(&self.playback_state(&slot, &state)));
         self.refresh_live(&slot, &player);
-        *slot.lock_player() = Some(player);
+        *slot
+            .lock_player()
+            .map_err(|err| EngineError::Playback(err.message))? = Some(player);
         if let Some(rt) = self.runtime.as_ref() {
             Slot::start_actor(&slot, rt, Weak::clone(&self.me));
         }
@@ -670,15 +737,11 @@ impl Core {
         }
     }
 
-    /// Keeps what `players.list` says of an external player, and tells the
-    /// clients when that changed. Called with the player held.
-    pub(super) fn external_state_changed(&self, slot: &Slot, playback: &PlaybackState) {
-        let Some(external) = &slot.external else {
-            return;
-        };
-        let now = summary_of(playback);
-        let before = std::mem::replace(&mut *lock(&external.summary), now.clone());
-        if before != now {
+    /// Updates `slot`'s `players.list` summary and notifies clients when changed.
+    pub(super) fn set_external_summary(&self, slot: &Slot, now: PlayerSummary) {
+        if let Some(external) = &slot.external
+            && std::mem::replace(&mut *lock(&external.summary), now.clone()) != now
+        {
             self.publish(&Event::Players);
         }
     }
@@ -806,26 +869,11 @@ impl Core {
         // the next run.
         let slots = lock(&self.externals.slots).clone();
         let (mut actors, mut devices) = (Vec::new(), Vec::new());
-        for (id, slot) in slots {
+        for (_id, slot) in slots {
             let _cancel = slot.open.begin_cancel();
             actors.extend(slot.stop_actor());
-            let taken = slot.lock_player().take();
+            let _ = self.drain_slot(&slot);
             slot.open.close();
-            if let Some(mut player) = taken {
-                if let Some(handles) = self.store_handles() {
-                    shutdown_and_log(Some(id), &mut player, &handles.server);
-                }
-                drop(player);
-            }
-            *lock(&slot.live) = None;
-            // Emptied, it says nothing more.
-            #[cfg(feature = "lastfm")]
-            if let Some(lastfm) = self.lastfm() {
-                lastfm.cancel_now_playing(id);
-            }
-            if slot.sounding.swap(false, Ordering::Relaxed) {
-                self.external_sounds(id, false);
-            }
             devices.extend(slot.external.as_ref().and_then(|e| lock(&e.task).take()));
         }
         (actors, devices)
@@ -1235,9 +1283,11 @@ mod tests {
             )
         );
         // Nothing was journaled, nor made for the device.
-        let pending = hub
-            .core
-            .with_stores(|stores| stores.server.pending_moves().unwrap().len());
+        let pending = hub.core.with_stores(|stores| {
+            ritornel_playback::pending_moves(&stores.server)
+                .unwrap()
+                .len()
+        });
         assert_eq!(pending, Some(0));
         assert!(hub.core.external_slot(hub.device.player_id).is_none());
         assert_eq!(hub.endpoint(), None);
@@ -1269,15 +1319,910 @@ mod tests {
     }
 
     #[test]
-    fn slot_try_lock_player_recovers_poisoned_mutex() {
+    fn slot_player_locks_fail_closed_on_poisoned_mutexes() {
         let slot = Arc::new(Slot::own(Id::from_bytes([9; 16])));
         let poisoned = Arc::clone(&slot);
         let _ = std::thread::spawn(move || {
-            let _guard = poisoned.lock_player();
+            let _guard = poisoned.lock_player().unwrap();
             panic!("poison slot player mutex");
         })
         .join();
-        assert!(slot.try_lock_player().is_some());
+        assert_eq!(
+            slot.lock_player().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            slot.cancel_and_lock_player().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            slot.try_lock_player().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            slot.lock_unless_opening().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+        // Active open scope must not mask a poisoned player mutex.
+        let _scope = slot.open.enter().unwrap();
+        assert_eq!(
+            slot.lock_unless_opening().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+
+        // Poisoned coordination mutex with a healthy player mutex must also
+        // fail closed across all four lock methods.
+        let coord_slot = Arc::new(Slot::own(Id::from_bytes([10; 16])));
+        let coord = Arc::clone(&coord_slot);
+        let _ = std::thread::spawn(move || {
+            coord
+                .open
+                .with_state_for_test(|| panic!("poison coordination mutex"));
+        })
+        .join();
+        assert_eq!(
+            coord_slot.lock_player().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            coord_slot.cancel_and_lock_player().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            coord_slot.try_lock_player().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            coord_slot.lock_unless_opening().err().unwrap().kind(),
+            ErrorCode::Internal
+        );
+    }
+
+    #[test]
+    fn slot_waiting_locks_fail_when_coordination_poisons_while_blocked() {
+        for cancel in [false, true] {
+            let slot = Arc::new(Slot::own(Id::from_bytes([11; 16])));
+            let held = slot.lock_player().unwrap();
+            let (precheck_tx, precheck_rx) = std::sync::mpsc::sync_channel(1);
+            let waiter_slot = Arc::clone(&slot);
+            let waiter = std::thread::spawn(move || {
+                let signal = || precheck_tx.send(()).unwrap();
+                if cancel {
+                    waiter_slot.check_open()?;
+                    let _cancel = waiter_slot.open.begin_cancel();
+                    waiter_slot.lock_player_with(signal).map(|_| ())
+                } else {
+                    waiter_slot.lock_player_with(signal).map(|_| ())
+                }
+            });
+            // Wait until the waiter has passed its pre-lock `check_open()?`
+            // and is about to block on `slot.player.lock()`.
+            precheck_rx.recv().unwrap();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                slot.open
+                    .with_state_for_test(|| panic!("poison while waiting"));
+            }));
+            drop(held);
+            assert_eq!(
+                waiter.join().unwrap().unwrap_err().kind(),
+                ErrorCode::Internal
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_healthy_players_when_only_coordination_is_poisoned() {
+        let hub = Hub::new().await;
+        let (renderer, _step) = ritornel_playback::LocalAudioBackend::stepped(44_100, 2);
+        let player = hub
+            .core
+            .with_stores(|stores| {
+                let setup = ritornel_playback::PlayerSetup {
+                    server_id: hub.core.server_id(),
+                    player_id: hub.core.server_id(),
+                    device: None,
+                    platform: None,
+                    run: Id::from_bytes([0xb2; 16]),
+                    clock: Arc::new(ritornel_engine::SystemClock),
+                    timekeeper: Arc::new(ritornel_playback::SystemTimekeeper),
+                    entropy: Arc::new(ritornel_engine::OsEntropy),
+                    checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                    close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
+                    fail_at_position_ms: None,
+                    fail_saves_after_ms: None,
+                };
+                Player::restore(setup, Box::new(renderer), stores.server(), None)
+            })
+            .unwrap()
+            .unwrap()
+            .0;
+        hub.core.set_player(player);
+        hub.mute(3).await;
+        let ext_id = hub.device.player_id;
+        let ext_slot = hub.core.external_slot(ext_id).unwrap();
+        assert!(hub.core.has_player());
+        assert!(hub.core.own.try_lock_player().unwrap().unwrap().is_some());
+        assert!(ext_slot.try_lock_player().unwrap().unwrap().is_some());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hub.core
+                .own
+                .open
+                .with_state_for_test(|| panic!("poison own open"));
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ext_slot
+                .open
+                .with_state_for_test(|| panic!("poison external open"));
+        }));
+        assert_eq!(
+            hub.core.playback_get(&hub.core.own).unwrap_err().kind(),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            hub.core.playback_get(&ext_slot).unwrap_err().kind(),
+            ErrorCode::Internal
+        );
+
+        let local_actor = hub.core.shutdown_player();
+        if let Some(task) = local_actor {
+            let _ = task.await;
+        }
+        let (actors, devices) = hub.core.stop_external_players();
+        for task in actors.into_iter().chain(devices) {
+            task.await.unwrap();
+        }
+        assert!(!hub.core.has_player());
+        assert!(hub.core.own.take_player_for_shutdown().is_none());
+        assert!(ext_slot.take_player_for_shutdown().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_drains_poisoned_upnp_slot() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        let track_id = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
+                let tracks = core
+                    .call(
+                        &session,
+                        "sources.items",
+                        Some(json!({ "path": path.join("music").display().to_string() })),
+                    )
+                    .unwrap();
+                tracks["tracks"][0]["trackId"].clone()
+            })
+            .await
+            .unwrap()
+        };
+        let ext_id = hub.device.player_id;
+        hub.call(
+            "playback.play",
+            json!({
+                "playerId": PlayerId::from(ext_id),
+                "commandId": CommandId::from(key(43)),
+                "source": { "type": "tracks", "trackIds": [track_id] },
+            }),
+        )
+        .await;
+        let ext_slot = hub.core.external_slot(ext_id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !lock(&hub.mock.firmware)
+            .calls
+            .iter()
+            .any(|(name, _)| name == "Play")
+        {
+            assert!(Instant::now() < deadline, "UPnP Play was never sent");
+            // sleep: wait for the UPnP device task to deliver `Action::Play`.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        lock(&hub.mock.firmware).calls.clear();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ext_slot.lock_player().unwrap();
+            panic!("poison playing UPnP slot");
+        }));
+        assert!(ext_slot.lock_player().is_err());
+
+        let (actors, devices) = hub.core.stop_external_players();
+        for task in actors.into_iter().chain(devices) {
+            task.await.unwrap();
+        }
+        assert!(lock(&ext_slot.player).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_stops_poisoned_upnp_device() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        let track_id = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
+                let tracks = core
+                    .call(
+                        &session,
+                        "sources.items",
+                        Some(json!({ "path": path.join("music").display().to_string() })),
+                    )
+                    .unwrap();
+                tracks["tracks"][0]["trackId"].clone()
+            })
+            .await
+            .unwrap()
+        };
+        let ext_id = hub.device.player_id;
+        hub.call(
+            "playback.play",
+            json!({
+                "playerId": PlayerId::from(ext_id),
+                "commandId": CommandId::from(key(44)),
+                "source": { "type": "tracks", "trackIds": [track_id] },
+            }),
+        )
+        .await;
+        let ext_slot = hub.core.external_slot(ext_id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !lock(&hub.mock.firmware)
+            .calls
+            .iter()
+            .any(|(name, _)| name == "Play")
+        {
+            assert!(Instant::now() < deadline, "UPnP Play was never sent");
+            // sleep: wait for the UPnP device task to deliver `Action::Play`.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        lock(&hub.mock.firmware).calls.clear();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ext_slot.lock_player().unwrap();
+            panic!("poison playing UPnP slot");
+        }));
+
+        let (actors, devices) = hub.core.stop_external_players();
+        for task in actors.into_iter().chain(devices) {
+            task.await.unwrap();
+        }
+        assert!(
+            lock(&hub.mock.firmware)
+                .calls
+                .iter()
+                .any(|(name, _)| name == "Stop"),
+            "disposing poisoned UPnP player must send Action::Stop"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn actor_exit_disposes_poisoned_upnp_slot_without_shutdown() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        let track_id = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
+                let tracks = core
+                    .call(
+                        &session,
+                        "sources.items",
+                        Some(json!({ "path": path.join("music").display().to_string() })),
+                    )
+                    .unwrap();
+                tracks["tracks"][0]["trackId"].clone()
+            })
+            .await
+            .unwrap()
+        };
+        let ext_id = hub.device.player_id;
+        hub.call(
+            "playback.play",
+            json!({
+                "playerId": PlayerId::from(ext_id),
+                "commandId": CommandId::from(key(44)),
+                "source": { "type": "tracks", "trackIds": [track_id] },
+            }),
+        )
+        .await;
+        let ext_slot = hub.core.external_slot(ext_id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !lock(&hub.mock.firmware)
+            .calls
+            .iter()
+            .any(|(name, _)| name == "Play")
+        {
+            assert!(Instant::now() < deadline, "UPnP Play was never sent");
+            // sleep: wait for the UPnP device task to deliver `Action::Play`.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        lock(&hub.mock.firmware).calls.clear();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ext_slot.lock_player().unwrap();
+            panic!("poison playing UPnP slot while server stays live");
+        }));
+
+        let stop_deadline = Instant::now() + Duration::from_secs(60);
+        while !(lock(&ext_slot.player).is_none()
+            && lock(&hub.mock.firmware)
+                .calls
+                .iter()
+                .any(|(name, _)| name == "Stop"))
+        {
+            assert!(
+                Instant::now() < stop_deadline,
+                "live actor exit must drain poisoned UPnP slot and send Action::Stop"
+            );
+            // sleep: wait for the player actor and UPnP device task to deliver `Action::Stop`.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        hub.core.wait_disposals().await;
+        assert!(!ext_slot.sounding.load(Ordering::Relaxed));
+        assert!(
+            !crate::awake::keeps_awake(
+                ritornel_contract::Awake::WhileActive { minutes: 0 },
+                &lock(&hub.core.awake).activity,
+                hub.core.clock.now_ms(),
+            ),
+            "disposed UPnP slot must clear awake sounding state"
+        );
+        let listed = hub.call("players.list", json!({})).await;
+        let ext_row = listed["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["playerId"] == json!(PlayerId::from(ext_id)))
+            .unwrap();
+        assert_eq!(ext_row["status"], "stopped");
+        assert!(ext_row["title"].is_null());
+        assert!(ext_row["output"].is_null());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playback_stop_disposes_poisoned_upnp_slot_without_shutdown() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        let track_id = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
+                let tracks = core
+                    .call(
+                        &session,
+                        "sources.items",
+                        Some(json!({ "path": path.join("music").display().to_string() })),
+                    )
+                    .unwrap();
+                tracks["tracks"][0]["trackId"].clone()
+            })
+            .await
+            .unwrap()
+        };
+        let ext_id = hub.device.player_id;
+        hub.call(
+            "playback.play",
+            json!({
+                "playerId": PlayerId::from(ext_id),
+                "commandId": CommandId::from(key(45)),
+                "source": { "type": "tracks", "trackIds": [track_id] },
+            }),
+        )
+        .await;
+        let ext_slot = hub.core.external_slot(ext_id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !lock(&hub.mock.firmware)
+            .calls
+            .iter()
+            .any(|(name, _)| name == "Play")
+        {
+            assert!(Instant::now() < deadline, "UPnP Play was never sent");
+            // sleep: wait for the UPnP device task to deliver `Action::Play`.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if let Some(actor) = ext_slot.stop_actor() {
+            actor.await.unwrap();
+        }
+        lock(&hub.mock.firmware).calls.clear();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ext_slot.lock_player().unwrap();
+            panic!("poison playing UPnP slot before playback.stop");
+        }));
+
+        let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+        let err = tokio::task::spawn_blocking(move || {
+            core.call(
+                &session,
+                "playback.stop",
+                Some(json!({
+                    "playerId": PlayerId::from(ext_id),
+                    "commandId": CommandId::from(key(46)),
+                })),
+            )
+            .expect_err("playback.stop on poisoned slot must return Internal")
+        })
+        .await
+        .unwrap();
+        assert_eq!(err.kind(), ErrorCode::Internal);
+        assert!(lock(&ext_slot.player).is_none());
+
+        let stop_deadline = Instant::now() + Duration::from_secs(60);
+        while !lock(&hub.mock.firmware)
+            .calls
+            .iter()
+            .any(|(name, _)| name == "Stop")
+        {
+            assert!(
+                Instant::now() < stop_deadline,
+                "playback.stop on poisoned UPnP slot must send Action::Stop"
+            );
+            // sleep: wait for the UPnP device task to deliver `Action::Stop`.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!ext_slot.sounding.load(Ordering::Relaxed));
+        assert!(
+            !crate::awake::keeps_awake(
+                ritornel_contract::Awake::WhileActive { minutes: 0 },
+                &lock(&hub.core.awake).activity,
+                hub.core.clock.now_ms(),
+            ),
+            "playback.stop on poisoned UPnP slot must clear awake sounding state"
+        );
+        let listed = hub.call("players.list", json!({})).await;
+        let ext_row = listed["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["playerId"] == json!(PlayerId::from(ext_id)))
+            .unwrap();
+        assert_eq!(ext_row["status"], "stopped");
+        assert!(ext_row["title"].is_null());
+        assert!(ext_row["output"].is_null());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_disposal_flushes_healthy_listen_when_only_open_cancel_poisons() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        let (step, track_id) = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
+                let (renderer, step) = ritornel_playback::LocalAudioBackend::stepped(44_100, 2);
+                let player = core
+                    .with_stores(|stores| {
+                        let setup = ritornel_playback::PlayerSetup {
+                            server_id: core.server_id(),
+                            player_id: core.server_id(),
+                            device: None,
+                            platform: None,
+                            run: Id::from_bytes([0xb3; 16]),
+                            clock: Arc::new(ritornel_engine::SystemClock),
+                            timekeeper: Arc::new(ritornel_playback::SystemTimekeeper),
+                            entropy: Arc::new(ritornel_engine::OsEntropy),
+                            checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                            close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
+                            fail_at_position_ms: None,
+                            fail_saves_after_ms: None,
+                        };
+                        Player::restore(setup, Box::new(renderer), stores.server(), None)
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                core.set_player(player);
+                let tracks = core
+                    .call(
+                        &session,
+                        "sources.items",
+                        Some(json!({ "path": path.join("music").display().to_string() })),
+                    )
+                    .unwrap();
+                (step, tracks["tracks"][0]["trackId"].clone())
+            })
+            .await
+            .unwrap()
+        };
+        if let Some(actor) = hub.core.own.stop_actor() {
+            let _ = actor.await;
+        }
+        let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+        tokio::task::spawn_blocking(move || {
+            core.call(
+                &session,
+                "playback.play",
+                Some(json!({
+                    "commandId": CommandId::from(key(47)),
+                    "source": { "type": "tracks", "trackIds": [track_id] },
+                })),
+            )
+            .unwrap();
+            let mut buf = vec![0.0_f32; 4_410 * 2];
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while step.render_into(&mut buf) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "stepped decoder never produced PCM"
+                );
+                std::thread::yield_now();
+            }
+            core.tick_player(&core.own).unwrap();
+            let pos = core.playback_get(&core.own).unwrap().position_ms;
+            assert!(pos > 0, "expected rendered position > 0 before poison");
+
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                core.own
+                    .open
+                    .with_state_for_test(|| panic!("poison only OpenCancel"));
+            }));
+
+            let err = core
+                .call(
+                    &session,
+                    "playback.stop",
+                    Some(json!({ "commandId": CommandId::from(key(48)) })),
+                )
+                .expect_err("playback.stop with poisoned OpenCancel must fail closed");
+            assert_eq!(err.kind(), ErrorCode::Internal);
+            assert!(core.own.take_player_for_shutdown().is_none());
+            assert!(!core.has_player());
+            assert!(lock(&core.own.live).is_none());
+            assert!(!core.own.sounding.load(Ordering::Relaxed));
+
+            let listed = core
+                .call(&session, "players.list", Some(json!({})))
+                .unwrap();
+            assert!(
+                !listed["players"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["isLocal"] == json!(true)),
+                "disposed local player must disappear from players.list: {listed}"
+            );
+            assert!(
+                core.player_updates().borrow().is_none(),
+                "disposed local player must clear satellite presence summary"
+            );
+            assert!(
+                core.player_feed().unwrap().0.is_empty(),
+                "disposed local player must serve an empty feed for reconnect"
+            );
+            assert!(
+                core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())))
+                    .unwrap()
+                    .is_ok(),
+                "leave_library must succeed after local player disposal"
+            );
+            assert!(
+                core.with_stores(|s| core.take_library(s, || Ok(true), || {}))
+                    .unwrap()
+                    .unwrap(),
+                "take_library must succeed after local player disposal"
+            );
+
+            let outbox = core
+                .with_stores(|s| ritornel_playback::outbox_listens(&s.server, false))
+                .unwrap()
+                .unwrap();
+            assert_eq!(outbox.len(), 1);
+            let record = outbox[0].record.as_ref().unwrap();
+            assert_eq!(record.end_reason, "shutdown");
+            assert!(record.end_position_ms >= i64::try_from(pos).unwrap());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_local_actor_wakes_on_poison_to_dispose_slot() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let player = hub
+            .core
+            .with_stores(|stores| {
+                let (renderer, _step) = ritornel_playback::LocalAudioBackend::stepped(44_100, 2);
+                let setup = ritornel_playback::PlayerSetup {
+                    server_id: hub.core.server_id(),
+                    player_id: hub.core.server_id(),
+                    device: None,
+                    platform: None,
+                    run: Id::from_bytes([0xb4; 16]),
+                    clock: Arc::new(ritornel_engine::SystemClock),
+                    timekeeper: Arc::new(ritornel_playback::SystemTimekeeper),
+                    entropy: Arc::new(ritornel_engine::OsEntropy),
+                    checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                    close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
+                    fail_at_position_ms: None,
+                    fail_saves_after_ms: None,
+                };
+                Player::restore(setup, Box::new(renderer), stores.server(), None)
+            })
+            .unwrap()
+            .unwrap()
+            .0;
+        hub.core.set_player(player);
+        assert!(hub.core.has_player());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = hub.core.own.lock_player().unwrap();
+            panic!("poison idle local slot without manual wake");
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while hub.core.has_player() || hub.core.player_updates().borrow().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "idle local actor must wake automatically on guard panic and dispose slot"
+            );
+            // sleep: wait for idle actor wake on PlayerGuard unwind.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        hub.core.wait_disposals().await;
+        assert!(hub.core.player_updates().borrow().is_none());
+        assert!(hub.core.player_feed().unwrap().0.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_local_actor_remains_joinable_after_disposal() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let player = hub
+            .core
+            .with_stores(|stores| {
+                let (renderer, _step) = ritornel_playback::LocalAudioBackend::stepped(44_100, 2);
+                let setup = ritornel_playback::PlayerSetup {
+                    server_id: hub.core.server_id(),
+                    player_id: hub.core.server_id(),
+                    device: None,
+                    platform: None,
+                    run: Id::from_bytes([0xb5; 16]),
+                    clock: Arc::new(ritornel_engine::SystemClock),
+                    timekeeper: Arc::new(ritornel_playback::SystemTimekeeper),
+                    entropy: Arc::new(ritornel_engine::OsEntropy),
+                    checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                    close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
+                    fail_at_position_ms: None,
+                    fail_saves_after_ms: None,
+                };
+                Player::restore(setup, Box::new(renderer), stores.server(), None)
+            })
+            .unwrap()
+            .unwrap()
+            .0;
+        hub.core.set_player(player);
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = hub.core.own.lock_player().unwrap();
+            panic!("poison idle local slot before shutdown join");
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while hub.core.has_player() {
+            assert!(
+                Instant::now() < deadline,
+                "idle local actor did not dispose"
+            );
+            // sleep: wait for idle actor wake on PlayerGuard unwind.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let actor = hub
+            .core
+            .shutdown_player()
+            .expect("disposal must leave actor handle joinable for shutdown");
+        actor.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn actor_disposes_when_coordination_poisons_during_active_open() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        let (step, track_id) = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
+                let (renderer, step) = ritornel_playback::LocalAudioBackend::stepped(44_100, 2);
+                let player = core
+                    .with_stores(|stores| {
+                        let setup = ritornel_playback::PlayerSetup {
+                            server_id: core.server_id(),
+                            player_id: core.server_id(),
+                            device: None,
+                            platform: None,
+                            run: Id::from_bytes([0xbd; 16]),
+                            clock: Arc::new(ritornel_engine::SystemClock),
+                            timekeeper: Arc::new(ritornel_playback::SystemTimekeeper),
+                            entropy: Arc::new(ritornel_engine::OsEntropy),
+                            checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                            close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
+                            fail_at_position_ms: None,
+                            fail_saves_after_ms: None,
+                        };
+                        Player::restore(setup, Box::new(renderer), stores.server(), None)
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                core.set_player(player);
+                let tracks = core
+                    .call(
+                        &session,
+                        "sources.items",
+                        Some(json!({ "path": path.join("music").display().to_string() })),
+                    )
+                    .unwrap();
+                (step, tracks["tracks"][0]["trackId"].clone())
+            })
+            .await
+            .unwrap()
+        };
+        let pos = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                core.call(
+                    &session,
+                    "playback.play",
+                    Some(json!({
+                        "commandId": CommandId::from(key(50)),
+                        "source": { "type": "tracks", "trackIds": [track_id] },
+                    })),
+                )
+                .unwrap();
+                let mut buf = vec![0.0_f32; 4_410 * 2];
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while step.render_into(&mut buf) == 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "stepped decoder never produced PCM"
+                    );
+                    std::thread::yield_now();
+                }
+                core.tick_player(&core.own).unwrap();
+                let pos = core.playback_get(&core.own).unwrap().position_ms;
+                assert!(pos > 0);
+
+                // Poison coordination while an OpenScope is active (`opening = true`):
+                // dropping the scope leaves `opening` set because `OpenScope::drop`
+                // cannot acquire the poisoned mutex, yet `PlayerGuard` drop wakes
+                // the actor which must detect poison before `is_opening()` and
+                // dispose/flush the healthy player.
+                let _guard = core.own.lock_player().unwrap();
+                let _scope = core.own.open.enter().unwrap();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    core.own
+                        .open
+                        .with_state_for_test(|| panic!("poison OpenCancel while scope active"));
+                }));
+                pos
+            })
+            .await
+            .unwrap()
+        };
+        assert!(hub.core.own.open.is_opening());
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while hub.core.has_player() || hub.core.player_updates().borrow().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "actor must dispose poisoned slot even while OpenCancel::is_opening remains true"
+            );
+            // sleep: wait for async actor to dispose poisoned slot.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        hub.core.wait_disposals().await;
+
+        let outbox = hub
+            .core
+            .with_stores(|s| ritornel_playback::outbox_listens(&s.server, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(outbox.len(), 1);
+        let record = outbox[0].record.as_ref().unwrap();
+        assert_eq!(record.end_reason, "shutdown");
+        assert!(record.end_position_ms >= i64::try_from(pos).unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn actor_disposal_remains_joinable_for_shutdown_flush() {
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let path = hub.scratch.path().to_owned();
+        let (step, track_id) = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
+                let (renderer, step) = ritornel_playback::LocalAudioBackend::stepped(44_100, 2);
+                let player = core
+                    .with_stores(|stores| {
+                        let setup = ritornel_playback::PlayerSetup {
+                            server_id: core.server_id(),
+                            player_id: core.server_id(),
+                            device: None,
+                            platform: None,
+                            run: Id::from_bytes([0xb5; 16]),
+                            clock: Arc::new(ritornel_engine::SystemClock),
+                            timekeeper: Arc::new(ritornel_playback::SystemTimekeeper),
+                            entropy: Arc::new(ritornel_engine::OsEntropy),
+                            checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                            close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
+                            fail_at_position_ms: None,
+                            fail_saves_after_ms: None,
+                        };
+                        Player::restore(setup, Box::new(renderer), stores.server(), None)
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                core.set_player(player);
+                let tracks = core
+                    .call(
+                        &session,
+                        "sources.items",
+                        Some(json!({ "path": path.join("music").display().to_string() })),
+                    )
+                    .unwrap();
+                (step, tracks["tracks"][0]["trackId"].clone())
+            })
+            .await
+            .unwrap()
+        };
+        let pos = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || {
+                core.call(
+                    &session,
+                    "playback.play",
+                    Some(json!({
+                        "commandId": CommandId::from(key(49)),
+                        "source": { "type": "tracks", "trackIds": [track_id] },
+                    })),
+                )
+                .unwrap();
+                let mut buf = vec![0.0_f32; 4_410 * 2];
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while step.render_into(&mut buf) == 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "stepped decoder never produced PCM"
+                    );
+                    std::thread::yield_now();
+                }
+                core.tick_player(&core.own).unwrap();
+                let pos = core.playback_get(&core.own).unwrap().position_ms;
+                assert!(pos > 0);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    core.own
+                        .open
+                        .with_state_for_test(|| panic!("poison only OpenCancel for actor"));
+                }));
+                core.own.wake.notify_one();
+                pos
+            })
+            .await
+            .unwrap()
+        };
+
+        let actor = hub
+            .core
+            .shutdown_player()
+            .expect("actor-driven disposal must keep handle joinable for shutdown");
+        actor.await.unwrap();
+        assert!(!hub.core.has_player());
+        let outbox = hub
+            .core
+            .with_stores(|s| ritornel_playback::outbox_listens(&s.server, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(outbox.len(), 1);
+        let record = outbox[0].record.as_ref().unwrap();
+        assert_eq!(record.end_reason, "shutdown");
+        assert!(record.end_position_ms >= i64::try_from(pos).unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1326,7 +2271,7 @@ mod tests {
             // `queue.clear` must wake from `lock_unless_opening`, re-read the new
             // revision, return Conflict, and NEVER cancel the newer open scope.
             let handles = core.store_handles().unwrap();
-            let req = ritornel_engine::playback::Request {
+            let req = ritornel_playback::Request {
                 command: ritornel_engine::Command {
                     id: Id::from_bytes([42; 16]),
                     fingerprint: ritornel_engine::Fingerprint::of("queue.clear", b"{}"),
@@ -1366,20 +2311,20 @@ mod tests {
                 crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
                 // Install a stepped null backend so the 500 ms fixture never
                 // drains on wall-clock time while this test subscribes and pauses.
-                let (renderer, step) =
-                    ritornel_engine::playback::LocalAudioBackend::stepped(44_100, 2);
+                let (renderer, step) = ritornel_playback::LocalAudioBackend::stepped(44_100, 2);
                 let player = core
                     .with_stores(|stores| {
-                        let setup = ritornel_engine::playback::PlayerSetup {
+                        let setup = ritornel_playback::PlayerSetup {
                             server_id: core.server_id(),
                             player_id: core.server_id(),
                             device: None,
+                            platform: None,
                             run: Id::from_bytes([0xb1; 16]),
                             clock: Arc::new(ritornel_engine::SystemClock),
-                            timekeeper: Arc::new(ritornel_engine::SystemTimekeeper),
+                            timekeeper: Arc::new(ritornel_playback::SystemTimekeeper),
                             entropy: Arc::new(ritornel_engine::OsEntropy),
-                            checkpoint_every_ms: ritornel_engine::playback::CHECKPOINT_EVERY_MS,
-                            close_output_after_ms: ritornel_engine::playback::CLOSE_OUTPUT_AFTER_MS,
+                            checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                            close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                             fail_at_position_ms: None,
                             fail_saves_after_ms: None,
                         };
@@ -1430,7 +2375,7 @@ mod tests {
             // `player_feed` serves the last published state (`Playing`) rather
             // than a synthetic `Buffering` that a silent same-output reopen
             // would never overwrite.
-            let (snapshot, mut rx) = core.player_feed();
+            let (snapshot, mut rx) = core.player_feed().unwrap();
             let playback = snapshot.iter().find_map(|ev| match ev {
                 ritornel_contract::LinkPlayerEvent::Playback(pb) => Some(pb),
                 _ => None,

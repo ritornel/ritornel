@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use ritornel_contract::MAX_CLIENT_TEXT;
-use ritornel_engine::playback::VolumeCurve;
+use ritornel_playback::VolumeCurve;
 use serde::Deserialize;
 use tracing::Level;
 

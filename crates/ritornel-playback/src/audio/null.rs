@@ -3,15 +3,35 @@
 //! nothing. It makes no sound and needs no device, so the tests, a server
 //! with no speakers and a silent trial run all use it.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::Running;
 use super::decode::OutputSpec;
 use super::output::Callback;
-use crate::playback::renderer::RenderError;
+use crate::renderer::RenderError;
+
+#[derive(Debug, Default)]
+struct Signal(Mutex<()>, Condvar);
+
+impl Signal {
+    fn sync_notify(&self) {
+        drop(self.0.lock());
+        self.1.notify_all();
+    }
+
+    fn wait(&self, timeout: Option<Duration>, mut pred: impl FnMut() -> bool) {
+        if let Ok(g) = self.0.lock() {
+            if let Some(d) = timeout {
+                let _ = self.1.wait_timeout_while(g, d, |_| pred());
+            } else {
+                drop(self.1.wait_while(g, |_| pred()));
+            }
+        }
+    }
+}
 
 /// How much audio each pass asks for, as a device's buffer would.
 const PERIOD_MS: u32 = 10;
@@ -20,6 +40,8 @@ const PERIOD_MS: u32 = 10;
 #[derive(Debug)]
 pub(super) struct NullOutput {
     stop: Arc<AtomicBool>,
+    stop_wake: Arc<Signal>,
+    hold: Option<Arc<Hold>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -28,6 +50,10 @@ impl Running for NullOutput {}
 impl Drop for NullOutput {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.stop_wake.sync_notify();
+        if let Some(hold) = &self.hold {
+            hold.wake.sync_notify();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -47,6 +73,7 @@ pub(super) type Tap = Arc<std::sync::Mutex<Vec<f32>>>;
 pub(super) struct Hold {
     at: u64,
     let_go: AtomicBool,
+    wake: Signal,
     /// The samples waiting while held; `usize::MAX` until it holds.
     waiting: AtomicUsize,
 }
@@ -57,6 +84,7 @@ impl Hold {
         Arc::new(Self {
             at: frames,
             let_go: AtomicBool::new(false),
+            wake: Signal::default(),
             waiting: AtomicUsize::new(usize::MAX),
         })
     }
@@ -70,6 +98,7 @@ impl Hold {
     #[cfg(test)]
     pub(super) fn let_go(&self) {
         self.let_go.store(true, Ordering::SeqCst);
+        self.wake.sync_notify();
     }
 
     fn holds(&self, handed: u64) -> bool {
@@ -89,8 +118,11 @@ pub(super) fn start(
     hold: Option<Arc<Hold>>,
 ) -> Result<NullOutput, RenderError> {
     let stop = Arc::new(AtomicBool::new(false));
+    let stop_wake = Arc::new(Signal::default());
     let thread = {
         let stop = Arc::clone(&stop);
+        let stop_wake = Arc::clone(&stop_wake);
+        let hold = hold.clone();
         std::thread::Builder::new()
             .name("ritornel-null-output".to_owned())
             .spawn(move || {
@@ -105,7 +137,8 @@ pub(super) fn start(
                         && hold.holds(handed)
                     {
                         hold.waiting.store(callback.waiting(), Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(1));
+                        let held = || hold.holds(handed) && !stop.load(Ordering::SeqCst);
+                        hold.wake.wait(Some(Duration::from_millis(2)), held);
                         // Paced afresh once let go.
                         (started, rendered) = (Instant::now(), 0);
                         continue;
@@ -114,17 +147,16 @@ pub(super) fn start(
                     handed += written as u64;
                     if let Some(tap) = &tap
                         && let Some(frames) = buffer.get(..written * spec.channels)
+                        && let Ok(mut guard) = tap.lock()
                     {
-                        tap.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .extend_from_slice(frames);
+                        guard.extend_from_slice(frames);
                     }
                     rendered += frames as u64;
                     // Paced against the start, so that the rate holds
                     // however long each pass takes.
                     let due = Duration::from_secs_f64(rendered as f64 / per_second);
                     if let Some(wait) = due.checked_sub(started.elapsed()) {
-                        std::thread::sleep(wait);
+                        stop_wake.wait(Some(wait), || !stop.load(Ordering::SeqCst));
                     }
                 }
             })
@@ -132,13 +164,15 @@ pub(super) fn start(
     };
     Ok(NullOutput {
         stop,
+        stop_wake,
+        hold,
         thread: Some(thread),
     })
 }
 
 #[cfg(any(test, feature = "test-support"))]
 mod stepped {
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, Mutex};
 
     use super::{Callback, Running};
 
@@ -158,7 +192,7 @@ mod stepped {
     /// Steady-state audio advances only via [`StepDriver`], while control
     /// messages (and any short replacement fade-out needed to install a new
     /// span) are drained immediately on send so paused commands never stall.
-    pub(in crate::playback::audio) struct SteppedOutput(SharedCb);
+    pub(in crate::audio) struct SteppedOutput(SharedCb);
 
     impl std::fmt::Debug for SteppedOutput {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -168,7 +202,9 @@ mod stepped {
 
     impl Running for SteppedOutput {
         fn notify_control(&self) {
-            let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(mut inner) = self.0.lock() else {
+                return;
+            };
             let (cb, scope) = &mut *inner;
             run_render(cb, *scope, &mut []);
             let mut fade = [0.0_f32; 64];
@@ -200,21 +236,23 @@ mod stepped {
         /// Installs an optional scope wrapper invoked around every
         /// `Callback::render` call, including control-driven renders.
         pub fn set_render_scope(&self, scope: Option<RenderScope>) {
-            self.0.lock().unwrap_or_else(PoisonError::into_inner).1 = scope;
+            if let Ok(mut inner) = self.0.lock() {
+                inner.1 = scope;
+            }
         }
 
         /// Runs the real audio callback directly on the calling thread into
         /// `out` (interleaved channels), returning frames read from the ring.
         pub fn render_into(&self, out: &mut [f32]) -> usize {
-            let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(mut inner) = self.0.lock() else {
+                return 0;
+            };
             let (cb, scope) = &mut *inner;
             run_render(cb, *scope, out)
         }
     }
 
-    pub(in crate::playback::audio) fn start_stepped(
-        callback: Callback,
-    ) -> (SteppedOutput, StepDriver) {
+    pub(in crate::audio) fn start_stepped(callback: Callback) -> (SteppedOutput, StepDriver) {
         let shared = Arc::new(Mutex::new((callback, None)));
         (SteppedOutput(Arc::clone(&shared)), StepDriver(shared))
     }

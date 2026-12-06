@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use ritornel_contract::{PlaybackState, PlaybackStatus};
 use ritornel_engine::Id;
-use ritornel_engine::playback::{NowPlaying, PlayerState, Status, TrackDisplay};
+use ritornel_playback::{NowPlaying, PlayerState, Status, TrackDisplay};
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
 
@@ -90,8 +90,8 @@ pub(crate) enum Key {
 pub(crate) type Keys = Arc<dyn Fn(Key) + Send + Sync>;
 
 enum Message {
-    /// The state of this server's own player.
-    Own(Box<PlayerState>),
+    /// The state of this server's own player (`None` clears local state).
+    Own(Option<Box<PlayerState>>),
     /// The state of the player followed: `None` while it cannot be reached.
     Followed(Option<Box<PlayerState>>),
     /// No other player is followed any more.
@@ -164,10 +164,10 @@ impl MediaSession {
         })
     }
 
-    /// Shows the state of this server's own player, unless another is
+    /// Shows or clears the state of this server's own player, unless another is
     /// followed.
-    pub(crate) fn show(&self, state: &PlayerState) {
-        self.send(Message::Own(Box::new(state.clone())));
+    pub(crate) fn show(&self, state: Option<&PlayerState>) {
+        self.send(Message::Own(state.map(|s| Box::new(s.clone()))));
     }
 
     /// Shows the state of the player followed, or nothing while it cannot
@@ -310,11 +310,12 @@ impl<C: Controls, O: Fn(&Handle) -> Option<C>> Shows<C, O> {
 
     fn take(&mut self, message: Message) {
         match message {
-            Message::Own(state) => {
+            Message::Own(Some(state)) => {
                 if self.own.is_some() || state.status.wants_sound() {
                     self.own = Some(Held::new(state));
                 }
             }
+            Message::Own(None) => self.own = None,
             Message::Followed(state) => self.followed = Some(state.map(Held::new)),
             Message::ShowOwn => self.followed = None,
             Message::Cover(art) => {
@@ -452,7 +453,128 @@ pub(crate) fn file_url(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
+
+    #[derive(Default)]
+    struct StubScreen {
+        opened: AtomicUsize,
+        closed: AtomicUsize,
+        title: Mutex<Option<String>>,
+        status: Mutex<Option<Status>>,
+        position_ms: Mutex<i64>,
+    }
+
+    struct StubControls(Arc<StubScreen>);
+
+    impl Controls for StubControls {
+        fn set_track(&mut self, state: &PlayerState, _cover: Option<&Path>) {
+            *lock(&self.0.title) = state
+                .current
+                .as_ref()
+                .and_then(|now| now.track.as_ref())
+                .and_then(|track| track.title.clone());
+        }
+
+        fn set_state(&mut self, state: &PlayerState) {
+            *lock(&self.0.status) = Some(state.status);
+            *lock(&self.0.position_ms) = state.position_ms;
+        }
+    }
+
+    impl Drop for StubControls {
+        fn drop(&mut self) {
+            self.0.closed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn test_state(title: &str, status: Status, position_ms: i64) -> PlayerState {
+        let mut track = TrackDisplay::new(Id::from_bytes([2; 16]));
+        track.title = Some(title.to_owned());
+        PlayerState {
+            revision: 1,
+            status,
+            current: Some(NowPlaying {
+                entry_id: Id::from_bytes([1; 16]),
+                index: 0,
+                track: Some(track),
+                format: None,
+            }),
+            position_ms,
+            duration_ms: Some(120_000),
+            queue_revision: 1,
+            queue_length: 1,
+            shuffle: false,
+            repeat: ritornel_playback::Repeat::Off,
+            output: Default::default(),
+            output_mode: ritornel_contract::OutputMode::Shared,
+            output_failing: None,
+            volume: 1.0,
+            muted: false,
+            seeks: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn shows_own_none_preserves_followed_then_closes_on_show_own() {
+        let screen = Arc::new(StubScreen::default());
+        let (covers, _rx) = mpsc::channel();
+        let mut shows = Shows {
+            core: Weak::new(),
+            runtime: Handle::current(),
+            open: {
+                let screen = Arc::clone(&screen);
+                move |_: &Handle| {
+                    screen.opened.fetch_add(1, Ordering::Relaxed);
+                    Some(StubControls(Arc::clone(&screen)))
+                }
+            },
+            covers,
+            controls: None,
+            shown: None,
+            own: None,
+            followed: None,
+        };
+
+        shows.take(Message::Own(Some(Box::new(test_state(
+            "Local Song",
+            Status::Playing,
+            100,
+        )))));
+        shows.show();
+        assert_eq!(screen.opened.load(Ordering::Relaxed), 1);
+        assert_eq!(screen.closed.load(Ordering::Relaxed), 0);
+        assert_eq!(lock(&screen.title).as_deref(), Some("Local Song"));
+
+        shows.take(Message::Followed(Some(Box::new(test_state(
+            "Remote Song",
+            Status::Paused,
+            500,
+        )))));
+        shows.show();
+        assert_eq!(screen.opened.load(Ordering::Relaxed), 1);
+        assert_eq!(screen.closed.load(Ordering::Relaxed), 0);
+        assert_eq!(lock(&screen.title).as_deref(), Some("Remote Song"));
+        assert_eq!(*lock(&screen.status), Some(Status::Paused));
+        assert_eq!(*lock(&screen.position_ms), 500);
+
+        // Clearing local state must keep the paused followed session open and selected.
+        shows.take(Message::Own(None));
+        shows.show();
+        assert_eq!(screen.opened.load(Ordering::Relaxed), 1);
+        assert_eq!(screen.closed.load(Ordering::Relaxed), 0);
+        let kept = shows.state().expect("followed state remains active");
+        assert_eq!(kept.status, Status::Paused);
+        assert_eq!(kept.position_ms, 500);
+
+        // Returning to local must close the controls because `own` was cleared.
+        shows.take(Message::ShowOwn);
+        shows.show();
+        assert!(shows.state().is_none());
+        assert_eq!(screen.opened.load(Ordering::Relaxed), 1);
+        assert_eq!(screen.closed.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn a_cover_path_is_escaped_into_a_file_url() {

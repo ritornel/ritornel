@@ -564,6 +564,16 @@ impl Uplink {
     }
 
     #[cfg(test)]
+    pub(crate) fn seed_media_route_for_test(&self, via: &str, addr: SocketAddr, info: HubInfo) {
+        self.answered(Some((via.to_owned(), addr)), Some(info));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn media_pool_emptied_for_test(&self) -> u64 {
+        self.media.emptied_for_test()
+    }
+
+    #[cfg(test)]
     pub(crate) fn lost_for_test(&self, why: &str) {
         self.lost(why);
     }
@@ -1344,16 +1354,32 @@ const PRESENCE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs
 #[derive(Debug, Clone, Copy)]
 struct PresenceBackoff {
     next: std::time::Duration,
+    #[cfg(test)]
+    fixed: Option<std::time::Duration>,
 }
 
 impl PresenceBackoff {
     const fn new() -> Self {
         Self {
             next: PRESENCE_BACKOFF_MIN,
+            #[cfg(test)]
+            fixed: None,
+        }
+    }
+
+    #[cfg(test)]
+    const fn fixed(delay: std::time::Duration) -> Self {
+        Self {
+            next: delay,
+            fixed: Some(delay),
         }
     }
 
     fn delay(&mut self, accepted: bool) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(delay) = self.fixed {
+            return delay;
+        }
         if accepted {
             self.next = PRESENCE_BACKOFF_MIN;
         }
@@ -1392,9 +1418,12 @@ async fn send_player_events_tracked(
     use tokio::sync::broadcast::error::RecvError;
     loop {
         let source = Arc::clone(core);
-        let Ok((snapshot, mut live)) =
-            tokio::task::spawn_blocking(move || source.player_feed()).await
-        else {
+        let feed = tokio::task::spawn_blocking(move || source.player_feed())
+            .await
+            .map_err(|_| "player feed task panicked")?;
+        // An unavailable or poisoned local player is not a hub fault; close
+        // without marking the hub lost.
+        let Ok((snapshot, mut live)) = feed else {
             return Ok(ReportEnd::Closed);
         };
         let mut snapshot = snapshot.into_iter();
@@ -1419,9 +1448,7 @@ async fn send_player_events_tracked(
                         return Ok(ReportEnd::Refused);
                     }
                 }
-                _ => {
-                    return Err("the player report was not answered");
-                }
+                _ => return Err("the player report was not answered"),
             }
         }
     }
@@ -1429,9 +1456,27 @@ async fn send_player_events_tracked(
 
 /// Owns the satellite's presence socket through reconnects. A separate socket
 /// carries library reads so a slow query cannot delay a heartbeat.
+type PresenceRx = tokio::sync::mpsc::Receiver<ritornel_contract::Request>;
+
 async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
+    presence_loop(core, uplink, PresenceBackoff::new(), |hello| async move {
+        let mut client = uplink.connect(Some(hello), true).await?;
+        let requests = client.take_requests().ok_or_else(String::new)?;
+        Ok((client, requests))
+    })
+    .await;
+}
+
+async fn presence_loop<F, Fut>(
+    core: &Arc<crate::dispatch::Core>,
+    uplink: &Uplink,
+    mut backoff: PresenceBackoff,
+    mut connect: F,
+) where
+    F: FnMut(PresenceHello) -> Fut,
+    Fut: std::future::Future<Output = Result<(Client, PresenceRx), String>>,
+{
     let run = async {
-        let mut backoff = PresenceBackoff::new();
         let mut name = uplink.name.subscribe();
         let mut token = uplink.token.subscribe();
         loop {
@@ -1449,9 +1494,7 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
             };
             let mut accepted = false;
             let mut rotated = false;
-            if let Ok(mut client) = uplink.connect(Some(hello), true).await
-                && let Some(requests) = client.take_requests()
-            {
+            if let Ok((mut client, requests)) = connect(hello).await {
                 let mut events = client.take_events();
                 let client = Arc::new(client);
                 let ping_ok = AtomicBool::new(false);
@@ -1463,6 +1506,9 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                             .borrow_and_update()
                             .as_ref()
                             .map(|(_, state)| state.clone());
+                        if has_player && player.is_none() {
+                            break;
+                        }
                         let params = serde_json::to_value(ritornel_contract::LinkPingParams {
                             playing: core.playing(),
                             player,
@@ -1545,9 +1591,10 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                     && events_ok.load(Ordering::Acquire)
                     && !refused.load(Ordering::Acquire);
             }
-            if !rotated {
+            if !rotated && !(has_player && updates.borrow().is_none()) {
                 tokio::select! {
                     () = tokio::time::sleep(backoff.delay(accepted)) => (),
+                    _ = updates.wait_for(Option::is_none), if has_player => (),
                     // There is a new one to try, which may be why.
                     _ = token.changed() => (),
                 }
@@ -1973,5 +2020,240 @@ mod relay_tests {
             .expect("diagnostic response sent")
             .expect("outbound frame present");
         assert!(matches!(Frame::decode(&raw).unwrap(), Frame::Response(_)));
+    }
+
+    async fn start_satellite_with_null_player(
+        run_byte: u8,
+    ) -> (Arc<crate::dispatch::Core>, crate::testing::Scratch) {
+        use ritornel_contract::Id;
+        use ritornel_engine::{OsEntropy, SystemClock};
+        use ritornel_playback::{
+            CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, LocalAudioBackend, Output, Player,
+            PlayerSetup, SystemTimekeeper,
+        };
+
+        let (core, scratch) = crate::testing::core();
+        let core_init = Arc::clone(&core);
+        tokio::task::spawn_blocking(move || {
+            let player = core_init
+                .with_stores(|stores| {
+                    let setup = PlayerSetup {
+                        server_id: core_init.server_id(),
+                        player_id: core_init.server_id(),
+                        device: None,
+                        platform: None,
+                        run: Id::from_bytes([run_byte; 16]),
+                        clock: Arc::new(SystemClock),
+                        timekeeper: Arc::new(SystemTimekeeper),
+                        entropy: Arc::new(OsEntropy),
+                        checkpoint_every_ms: CHECKPOINT_EVERY_MS,
+                        close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
+                        fail_at_position_ms: None,
+                        fail_saves_after_ms: None,
+                    };
+                    Player::restore(
+                        setup,
+                        Box::new(LocalAudioBackend::new(Output::Null { speed: 1 })),
+                        stores.server(),
+                        None,
+                    )
+                })
+                .unwrap()
+                .unwrap()
+                .0;
+            core_init.set_player(player);
+        })
+        .await
+        .unwrap();
+        assert!(core.player_updates().borrow().is_some());
+        (core, scratch)
+    }
+
+    fn spawn_test_presence_loop(
+        core: &Arc<crate::dispatch::Core>,
+        uplink: &Arc<super::Uplink>,
+        hello_tx: mpsc::Sender<ritornel_contract::PresenceHello>,
+        ping_tx: Option<mpsc::Sender<()>>,
+        closed_tx: Option<mpsc::Sender<()>>,
+    ) -> tokio::task::JoinHandle<()> {
+        use ritornel_contract::{Frame, Response};
+
+        let core = Arc::clone(core);
+        let uplink = Arc::clone(uplink);
+        let uplink_conn = Arc::clone(&uplink);
+        tokio::spawn(async move {
+            super::presence_loop(
+                &core,
+                &uplink,
+                super::PresenceBackoff::fixed(Duration::from_secs(300)),
+                move |hello| {
+                    let hello_tx = hello_tx.clone();
+                    let ping_tx = ping_tx.clone();
+                    let closed_tx = closed_tx.clone();
+                    let uplink = Arc::clone(&uplink_conn);
+                    async move {
+                        let first = hello.has_player;
+                        let _ = hello_tx.send(hello).await;
+                        if !first {
+                            uplink.end();
+                            return Err("test complete".to_owned());
+                        }
+                        let (to_hub, mut from_client) = mpsc::channel::<String>(16);
+                        let (to_client, from_hub) = mpsc::channel::<String>(16);
+                        let (req_tx, req_rx) = mpsc::channel(4);
+                        tokio::spawn(async move {
+                            let _keep_req = req_tx;
+                            while let Some(raw) = from_client.recv().await {
+                                if let Ok(Frame::Request(req)) = Frame::decode(&raw)
+                                    && matches!(req.method.as_str(), "link.ping" | "link.event")
+                                {
+                                    let method = req.method;
+                                    let reply = Frame::Response(Response {
+                                        id: Some(req.id),
+                                        outcome: Ok(json!({})),
+                                    });
+                                    let _ = to_client.send(reply.encode()).await;
+                                    if method == "link.ping"
+                                        && let Some(ping_tx) = &ping_tx
+                                    {
+                                        let _ = ping_tx.send(()).await;
+                                    }
+                                }
+                            }
+                            if let Some(closed_tx) = closed_tx {
+                                let _ = closed_tx.send(()).await;
+                            }
+                        });
+                        Ok((Client::over_memory(to_hub, from_hub), req_rx))
+                    }
+                },
+            )
+            .await;
+        })
+    }
+
+    #[tokio::test]
+    async fn connected_satellite_clears_disposed_player_without_backoff() {
+        let (core, _scratch) = start_satellite_with_null_player(0xbb).await;
+        let uplink = Arc::new(super::wait_tests::uplink());
+        uplink.answered_for_test(super::HubInfo {
+            contract_version: ritornel_contract::CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+        });
+
+        let (hello_tx, mut hello_rx) = mpsc::channel(4);
+        let (ping_tx, mut ping_rx) = mpsc::channel(4);
+        let loop_task = spawn_test_presence_loop(&core, &uplink, hello_tx, Some(ping_tx), None);
+
+        let first = tokio::time::timeout(Duration::from_secs(60), hello_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.has_player && first.player.is_some());
+        tokio::time::timeout(Duration::from_secs(60), ping_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Poison OpenCancel and trigger live disposal on the already-connected satellite.
+        let core_poison = Arc::clone(&core);
+        tokio::task::spawn_blocking(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                core_poison.poison_open_for_test();
+            }));
+            core_poison.dispose_local_for_test();
+            assert!(
+                core_poison.player_updates().borrow().is_none(),
+                "disposal must clear local player summary"
+            );
+        })
+        .await
+        .unwrap();
+
+        // Reconnect must happen promptly without waiting for the 300s backoff
+        // and advertise `has_player: false`.
+        let second = tokio::time::timeout(Duration::from_secs(60), hello_rx.recv())
+            .await
+            .expect("satellite presence must reconnect promptly without backoff")
+            .unwrap();
+        assert!(!second.has_player && second.player.is_none());
+        tokio::time::timeout(Duration::from_secs(60), loop_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn poisoned_player_feed_keeps_uplink_reachable_until_disposal() {
+        let (core, _scratch) = start_satellite_with_null_player(0xbc).await;
+        // Stop and join the player actor first so its background poll cannot
+        // auto-dispose the poisoned slot before `dispose_local_for_test()` runs.
+        if let Some(handle) = core.stop_local_actor_for_test() {
+            let _ = handle.await;
+        }
+        let core_poison = Arc::clone(&core);
+        tokio::task::spawn_blocking(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = core_poison.hold_player();
+                panic!("poison player mutex before disposal");
+            }));
+        })
+        .await
+        .unwrap();
+        assert!(core.player_updates().borrow().is_some());
+
+        let uplink = Arc::new(super::wait_tests::uplink());
+        let media_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 48_000));
+        uplink.seed_media_route_for_test(
+            "lan",
+            media_addr,
+            super::HubInfo {
+                contract_version: ritornel_contract::CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+                capabilities: Vec::new(),
+                permissions: Vec::new(),
+            },
+        );
+        let emptied_before = uplink.media_pool_emptied_for_test();
+        assert_eq!(uplink.route(), Some(media_addr));
+
+        let (hello_tx, mut hello_rx) = mpsc::channel(4);
+        let (closed_tx, mut closed_rx) = mpsc::channel(4);
+        let loop_task = spawn_test_presence_loop(&core, &uplink, hello_tx, None, Some(closed_tx));
+
+        let first = tokio::time::timeout(Duration::from_secs(60), hello_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.has_player && first.player.is_some());
+        tokio::time::timeout(Duration::from_secs(60), closed_rx.recv())
+            .await
+            .expect("poisoned player_feed must close report without stalling")
+            .unwrap();
+
+        // While own.player is poisoned and before disposal, the hub stays
+        // reachable and the seeded media route / pool remain intact.
+        assert_eq!(uplink.route(), Some(media_addr));
+        assert_eq!(uplink.media_pool_emptied_for_test(), emptied_before);
+        assert_eq!(uplink.status().answers, Some(true));
+        assert_eq!(uplink.status().problem, None);
+        assert!(uplink.snapshot().1.is_some());
+
+        let core_dispose = Arc::clone(&core);
+        tokio::task::spawn_blocking(move || core_dispose.dispose_local_for_test())
+            .await
+            .unwrap();
+
+        let second = tokio::time::timeout(Duration::from_secs(60), hello_rx.recv())
+            .await
+            .expect("disposal clearing updates must wake presence immediately")
+            .unwrap();
+        assert!(!second.has_player && second.player.is_none());
+        tokio::time::timeout(Duration::from_secs(60), loop_task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
