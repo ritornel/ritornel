@@ -24,8 +24,8 @@ use ritornel_domain::key::{
 };
 use ritornel_domain::layout::LAYOUT_VERSION;
 use ritornel_domain::library::{
-    Candidate, Decision, Evidence, Item, ItemOut, Join, Kind, Library, MetadataEdit, Penalties,
-    Ref, Resolution, WithheldCause, follow_merge,
+    Candidate, Decision, Evidence, ExistingRelease, Item, ItemOut, Join, Kind, Library,
+    MetadataEdit, Penalties, Ref, Resolution, WithheldCause, follow_merge,
 };
 use ritornel_domain::normalize::{NORMALIZER_VERSION, normalize};
 use ritornel_domain::propose::PROPOSER_VERSION;
@@ -280,12 +280,16 @@ pub(crate) fn apply_active_decision_rows(
                 let rec: GroupChoiceRecord = serde_json::from_str(&record)?;
                 match kind.as_str() {
                     "release_group_choice" => {
-                        if let Some(rel_id) = rec.release_id
-                            && let Some(rel) =
-                                library.releases.get_mut(&ReleaseKey::from_raw(rel_id))
-                        {
+                        if let Some(rel_id) = rec.release_id {
                             let grp = ReleaseGroupKey::from_raw(rec.release_group_id);
-                            rel.chosen_group = Some(grp);
+                            library
+                                .releases
+                                .entry(ReleaseKey::from_raw(rel_id))
+                                .or_insert(ExistingRelease {
+                                    chosen_group: None,
+                                    group: grp,
+                                })
+                                .chosen_group = Some(grp);
                             library.groups.entry(grp).or_default();
                         }
                     }

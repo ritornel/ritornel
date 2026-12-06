@@ -367,6 +367,16 @@ fn restore_accepts_protected_backup() {
 }
 
 #[test]
+fn restore_accepts_durable_only_backup() {
+    let r = Restore::new();
+    Connection::open(r.backup.join("library.db"))
+        .unwrap()
+        .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE track;")
+        .unwrap();
+    output(r.check(None), true);
+}
+
+#[test]
 fn restore_requires_per_account_hold() {
     let r = Restore::new();
     Connection::open(r.backup.join("library.db"))

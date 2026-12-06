@@ -1240,7 +1240,8 @@ impl ResidentCatalog {
             };
             self.library
                 .appearances
-                .insert(tid, (rec_id, release_key(o.release)));
+                .entry(tid)
+                .or_insert_with(|| (rec_id, release_key(o.release)));
             self.shown.appearances.insert(
                 tid,
                 (
@@ -1285,31 +1286,19 @@ impl ResidentCatalog {
                 });
             }
         }
-        for &(from_raw, to_raw, grp_raw) in &delta.release_link_updates {
-            let (from_k, to_k, grp_k) = (
-                ReleaseKey::from_raw(from_raw),
-                ReleaseKey::from_raw(to_raw),
-                ReleaseGroupKey::from_raw(grp_raw),
-            );
-            self.shown.disagreed_releases.remove(&from_k);
-            self.shown.disagreed_releases.remove(&to_k);
+        for &(rel_raw, grp_raw) in &delta.release_group_updates {
+            let rel = ReleaseKey::from_raw(rel_raw);
+            let grp = ReleaseGroupKey::from_raw(grp_raw);
+            self.shown.disagreed_releases.remove(&rel);
             for item in &mut self.library.items {
                 if let Some(current) = &mut item.current
-                    && current.release == Some(from_k)
+                    && current.release == Some(rel)
                 {
-                    current.release = Some(to_k);
-                    current.release_group = Some(grp_k);
+                    current.release_group = Some(grp);
                 }
             }
-            for (_, rel) in self.library.appearances.values_mut() {
-                if *rel == Some(from_k) {
-                    *rel = Some(to_k);
-                }
-            }
-            if from_k == to_k
-                && let Some(ex) = self.library.releases.get_mut(&from_k)
-            {
-                ex.group = grp_k;
+            if let Some(ex) = self.library.releases.get_mut(&rel) {
+                ex.group = grp;
             }
         }
 

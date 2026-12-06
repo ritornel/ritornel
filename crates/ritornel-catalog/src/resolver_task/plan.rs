@@ -7,9 +7,7 @@ use ritornel_domain::key::{
     ArtistIdKey, EntityKey, ImageKey, RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey,
     TrackKey,
 };
-use ritornel_domain::library::{
-    ArtistKeyKind, Kind, Library, Ref, Resolution, Successor, follow_merge,
-};
+use ritornel_domain::library::{ArtistKeyKind, Kind, Library, Ref, Resolution, Successor};
 use ritornel_domain::normalize::normalize;
 use ritornel_domain::{EXTRACTOR_VERSION, NORMALIZER_VERSION};
 use ritornel_store::{
@@ -41,7 +39,6 @@ pub(crate) struct Plan {
     existing_appearances: HashMap<TrackKey, (RecordingKey, Option<ReleaseKey>)>,
     existing_release_groups: HashMap<ReleaseKey, ReleaseGroupKey>,
     disagreed_releases: HashSet<ReleaseKey>,
-    merged_releases: Vec<(i64, i64)>,
     facts_upserts: Vec<FactsUpsert>,
     wipe_display: bool,
     artists: Vec<bool>,
@@ -243,14 +240,8 @@ impl Plan {
             {
                 history.entities.push(r.raw());
             }
-            let rel_moved = o.r.row().is_some_and(|r| {
-                library.appearances.get(&r).and_then(|a| a.1).map(Ref::Row)
-                    != o.release
-                        .and_then(|i| resolution.releases.get(i).map(|x| x.r))
-            });
             appearances.push(
                 wipe_display
-                    || rel_moved
                     || match held {
                         Some((t, c, d, tr, dur, add)) => {
                             *t != o.title
@@ -429,18 +420,6 @@ impl Plan {
             .iter()
             .map(|(&r, e)| (r, e.group))
             .collect();
-        let merged_releases = library
-            .release_merges
-            .keys()
-            .filter_map(|&from| {
-                let to = follow_merge(&library.release_merges, from);
-                (to != from
-                    && (successors_changed
-                        || wipe_display
-                        || shown.disagreed_releases.contains(&from)))
-                .then_some((from.raw(), to.raw()))
-            })
-            .collect();
 
         let after_artists: HashSet<_> = resolution
             .artists
@@ -461,7 +440,6 @@ impl Plan {
             existing_appearances,
             existing_release_groups,
             disagreed_releases: shown.disagreed_releases.clone(),
-            merged_releases,
             facts_upserts,
             wipe_display,
             artists,
@@ -785,6 +763,20 @@ impl Plan {
             }
         }
 
+        let mut emitted_groups: HashSet<i64> = group_rows.iter().copied().collect();
+        let mut emitted_releases: HashSet<i64> = release_rows.iter().copied().collect();
+        let mut ensure_group = |gid: i64| -> Result<(), Error> {
+            if emitted_groups.insert(gid) {
+                conn.prepare_cached(
+                    "INSERT INTO release_group (id, public_uuid, rev)
+                     VALUES (?1, (SELECT public_uuid FROM entity WHERE id = ?1), ?2)
+                     ON CONFLICT(id) DO NOTHING",
+                )?
+                .execute((gid, rev))?;
+            }
+            Ok(())
+        };
+
         let mut track_stmt = conn.prepare_cached(
             "INSERT INTO track (id, public_uuid, recording_id, release_id, display_title,
                     display_artist_credit_id, display_disc_number, display_track_number,
@@ -792,7 +784,6 @@ impl Plan {
              VALUES (?1, coalesce(?2, (SELECT public_uuid FROM entity WHERE id = ?1)),
                      ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
-               release_id = excluded.release_id,
                display_title = excluded.display_title,
                display_artist_credit_id = excluded.display_artist_credit_id,
                display_disc_number = excluded.display_disc_number,
@@ -824,11 +815,35 @@ impl Plan {
             let (row, write, uuid) =
                 slot(Kind::TrackAppearance, o.r.row().map(TrackKey::raw), dirty)?;
             if write {
+                let track_rel =
+                    o.r.row()
+                        .and_then(|r| {
+                            self.existing_appearances
+                                .get(&r)
+                                .and_then(|&(_, rel)| rel.map(ReleaseKey::raw))
+                        })
+                        .or(rel_id);
+                if let Some(rid) = track_rel
+                    && emitted_releases.insert(rid)
+                    && let Some(gid) = self
+                        .existing_release_groups
+                        .get(&ReleaseKey::from_raw(rid))
+                        .map(|g| g.raw())
+                        .or_else(|| rel_id.and_then(|r| release_group_of_rel.get(&r).copied()))
+                {
+                    ensure_group(gid)?;
+                    conn.prepare_cached(
+                        "INSERT INTO release (id, public_uuid, release_group_id, rev)
+                         VALUES (?1, (SELECT public_uuid FROM entity WHERE id = ?1), ?2, ?3)
+                         ON CONFLICT(id) DO NOTHING",
+                    )?
+                    .execute((rid, gid, rev))?;
+                }
                 track_stmt.execute((
                     row,
                     uuid,
                     recording(o.recording)?,
-                    rel_id,
+                    track_rel,
                     &o.title,
                     credit(o.credit)?,
                     o.disc,
@@ -919,20 +934,20 @@ impl Plan {
             }
         }
 
-        let rel_and_group = |app_id: i64| -> (Option<i64>, Option<i64>) {
-            let rel_id = release_of_app.get(&app_id).copied().unwrap_or_else(|| {
-                self.existing_appearances
-                    .get(&TrackKey::from_raw(app_id))
-                    .and_then(|(_, r)| r.map(ReleaseKey::raw))
-            });
-            let grp_id = rel_id.and_then(|rid| {
-                release_group_of_rel.get(&rid).copied().or_else(|| {
-                    self.existing_release_groups
-                        .get(&ReleaseKey::from_raw(rid))
-                        .copied()
-                        .map(ReleaseGroupKey::raw)
-                })
-            });
+        let group_of_rel = |rid: i64| -> Option<i64> {
+            release_group_of_rel.get(&rid).copied().or_else(|| {
+                self.existing_release_groups
+                    .get(&ReleaseKey::from_raw(rid))
+                    .map(|g| g.raw())
+            })
+        };
+        let binding_rel_and_group = |app_id: i64| -> (Option<i64>, Option<i64>) {
+            let rel_id = self
+                .existing_appearances
+                .get(&TrackKey::from_raw(app_id))
+                .and_then(|&(_, r)| r.map(ReleaseKey::raw))
+                .or_else(|| release_of_app.get(&app_id).copied().flatten());
+            let grp_id = rel_id.and_then(group_of_rel);
             (rel_id, grp_id)
         };
         let mut bindings = Vec::new();
@@ -946,7 +961,8 @@ impl Plan {
                 Some(Ref::New(at)) => Some(appearance_rows.get(at).copied().ok_or_else(missing)?),
                 None => None,
             };
-            let (release_id, release_group_id) = appearance_id.map_or((None, None), rel_and_group);
+            let (release_id, release_group_id) =
+                appearance_id.map_or((None, None), binding_rel_and_group);
             if release_id.is_some() && release_group_id.is_none() {
                 return Err(missing());
             }
@@ -964,7 +980,7 @@ impl Plan {
             });
             done.assignments += 1;
         }
-        let mut release_link_updates: Vec<(i64, i64, i64)> = res
+        let mut release_group_updates: Vec<(i64, i64)> = res
             .releases
             .iter()
             .zip(&release_rows)
@@ -975,28 +991,20 @@ impl Plan {
                 let &gid = release_group_of_rel.get(&rid)?;
                 (self.existing_release_groups.get(&rel_key).map(|g| g.raw()) != Some(gid)
                     || self.disagreed_releases.contains(&rel_key))
-                .then_some((rid, rid, gid))
+                .then_some((rid, gid))
             })
             .collect();
-        for &(from_rel, to_rel) in &self.merged_releases {
-            conn.prepare_cached(
-                "UPDATE track SET release_id = ?2, rev = ?3
-                 WHERE release_id = ?1 AND release_id IS NOT ?2",
-            )?
-            .execute((from_rel, to_rel, rev))?;
-            if let Some(gid) = release_group_of_rel.get(&to_rel).copied().or_else(|| {
-                self.existing_release_groups
-                    .get(&ReleaseKey::from_raw(to_rel))
-                    .map(|g| g.raw())
-            }) {
-                release_link_updates.push((from_rel, to_rel, gid));
-            }
-        }
         for &rel in &self.disagreed_releases {
-            if !release_link_updates.iter().any(|&(f, _, _)| f == rel.raw())
+            if !release_group_updates.iter().any(|&(r, _)| r == rel.raw())
                 && let Some(&gid) = self.existing_release_groups.get(&rel)
             {
-                release_link_updates.push((rel.raw(), rel.raw(), gid.raw()));
+                ensure_group(gid.raw())?;
+                conn.prepare_cached(
+                    "UPDATE release SET release_group_id = ?2, rev = ?3
+                     WHERE id = ?1 AND release_group_id IS NOT ?2",
+                )?
+                .execute((rel.raw(), gid.raw(), rev))?;
+                release_group_updates.push((rel.raw(), gid.raw()));
             }
         }
 
@@ -1020,18 +1028,22 @@ impl Plan {
                     .entry((Kind::TrackAppearance, EntityKey::from_raw(app_id)))
                     .or_default()
                     .insert(out.item);
-                let (rel_id, grp_id) = rel_and_group(app_id);
+                let rel_id = release_of_app.get(&app_id).copied().unwrap_or_else(|| {
+                    self.existing_appearances
+                        .get(&TrackKey::from_raw(app_id))
+                        .and_then(|(_, r)| r.map(ReleaseKey::raw))
+                });
                 if let Some(rel_id) = rel_id {
                     after_live
                         .entry((Kind::Release, EntityKey::from_raw(rel_id)))
                         .or_default()
                         .insert(out.item);
-                }
-                if let Some(grp_id) = grp_id {
-                    after_live
-                        .entry((Kind::ReleaseGroup, EntityKey::from_raw(grp_id)))
-                        .or_default()
-                        .insert(out.item);
+                    if let Some(grp_id) = group_of_rel(rel_id) {
+                        after_live
+                            .entry((Kind::ReleaseGroup, EntityKey::from_raw(grp_id)))
+                            .or_default()
+                            .insert(out.item);
+                    }
                 }
             }
         }
@@ -1244,7 +1256,7 @@ impl Plan {
             stale_artist_key_deletes,
             artist_key_inserts,
             bindings,
-            release_link_updates,
+            release_group_updates,
             align_source_items: self.successors_changed,
             origin_memory_inserts,
             emptied_memory_deletes,

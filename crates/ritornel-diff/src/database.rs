@@ -171,6 +171,7 @@ impl Database {
         );
         let prefix = format!("{label} {}", self.name());
         if matches!(self, Self::Library) {
+            let has_track = actual.iter().any(|o| o.0 == "table" && o.1 == "track");
             for (name, sql) in [
                 (
                     "MTP keys assigned or NULL",
@@ -196,14 +197,15 @@ impl Database {
                             OR count(release_group_id) < count(*)
                     )",
                 ),
-                (
-                    "placements with track_id agree with track.release_id",
-                    "SELECT NOT EXISTS (
-                        SELECT 1 FROM placement p JOIN track t ON t.id = p.track_id
-                        WHERE p.release_id IS NOT t.release_id
-                    )",
-                ),
-            ] {
+            ]
+            .into_iter()
+            .chain(has_track.then_some((
+                "placements with track_id agree with track.release_id",
+                "SELECT NOT EXISTS (
+                    SELECT 1 FROM placement p JOIN track t ON t.id = p.track_id
+                    WHERE p.release_id IS NOT t.release_id
+                )",
+            ))) {
                 let ok: bool = db.query_row(sql, [], |r| r.get(0))?;
                 report.checks.insert(format!("{prefix} {name}"), ok);
             }
