@@ -439,13 +439,14 @@ fn changes(connection: &Connection, scope: Scope) -> Result<Vec<Change>, Error> 
 /// by source instance.
 pub(crate) fn match_in(write: &Write<'_>, scope: Scope) -> Result<BTreeMap<i64, usize>, Error> {
     let bound = bind_scope(write, scope)?;
-    if !bound.items.is_empty() {
-        sync_bound(write, bound.items, bound.recs)?;
-    }
+    sync_bound(write, bound.items, bound.recs)?;
     Ok(bound.summary)
 }
 
 fn sync_bound(write: &Write<'_>, items: Vec<i64>, recs: Vec<i64>) -> Result<(), Error> {
+    if items.is_empty() {
+        return Ok(());
+    }
     crate::history_store::rebind_items(write, Some(&items))?;
     let inputs = ritornel_store::HistoryInputs {
         source_items: items,
@@ -1942,9 +1943,7 @@ pub fn match_account_in_write(write: &Write<'_>, account: Id) -> Result<usize, E
         .collect();
     let catalog = catalog(connection)?;
     let bound = match_items_scoped(write, &catalog, &subjects)?;
-    if !bound.items.is_empty() {
-        sync_bound(write, bound.items, bound.recs)?;
-    }
+    sync_bound(write, bound.items, bound.recs)?;
     Ok(bound.summary)
 }
 
@@ -1955,9 +1954,7 @@ pub fn match_subjects_in_write(
 ) -> Result<usize, Error> {
     let catalog = catalog(write.connection())?;
     let bound = match_items_scoped(write, &catalog, items)?;
-    if !bound.items.is_empty() {
-        sync_bound(write, bound.items, bound.recs)?;
-    }
+    sync_bound(write, bound.items, bound.recs)?;
     Ok(bound.summary)
 }
 
@@ -1982,8 +1979,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lastfm_bind_and_spotify_apply_undo_skip_full_commit_hook_sync_all() {
+    fn seed_test_store() -> (LibraryStore, Arc<AtomicUsize>) {
         let clock = Arc::new(FixedClock::at(1_794_776_400_000));
         let entropy = Arc::new(CountingEntropy::default());
         let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
@@ -2005,9 +2001,7 @@ mod tests {
 
         store
             .write(req("test.seedCatalog"), |write| {
-                let conn = write.connection();
-                let rev = write.rev();
-                conn.execute_batch(
+                write.connection().execute_batch(
                     "INSERT INTO entity (id, kind, public_uuid, rev)
                      VALUES (100, 'artist', randomblob(16), 2),
                             (102, 'release_group', randomblob(16), 2),
@@ -2050,11 +2044,15 @@ mod tests {
                        (listener_id, recording_id, plays, loved_sources, updated_at_revision, rev)
                      VALUES (1, 106, 5, 0, 2, 2);",
                 )?;
-                let _ = rev;
                 Ok(String::new())
             })
             .unwrap();
+        (store, hook_calls)
+    }
 
+    #[test]
+    fn lastfm_bind_updates_old_and_new_recording_totals_without_commit_hook_sync_all() {
+        let (store, hook_calls) = seed_test_store();
         let history = History::new(&store);
         let account = history
             .ensure_service_account("lastfm", "tester", None)
@@ -2086,49 +2084,106 @@ mod tests {
             .unwrap();
         assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
 
-        // Force an unbind then re-bind via `match_library_for` and verify scoped sync.
+        // Add replacement recording 107 + exclude old recording 104 for this scrobble subject.
         store
-            .write(req("test.unbind"), |write| {
-                write.connection().execute(
-                    "DELETE FROM placement WHERE source_item_id IN (
-                       SELECT id FROM source_item WHERE item_kind = 'scrobble_subject'
-                     )",
-                    [],
+            .write(req("test.moveTarget"), |write| {
+                let conn = write.connection();
+                conn.execute_batch(
+                    "INSERT INTO entity (id, kind, public_uuid, rev)
+                     VALUES (107, 'recording', randomblob(16), 4),
+                            (108, 'track', randomblob(16), 4),
+                            (109, 'release_group', randomblob(16), 4),
+                            (110, 'release', randomblob(16), 4);
+                     INSERT INTO release_group (id, public_uuid, rev)
+                     VALUES (109, randomblob(16), 4);
+                     INSERT INTO release
+                       (id, public_uuid, release_group_id, display_title,
+                        display_artist_credit_id, tile_key, listed, plays, rev)
+                     VALUES (110, randomblob(16), 109, 'Tin Weather', 101, 109, 1, 0, 4);
+                     INSERT INTO recording
+                       (id, public_uuid, display_title, display_artist_credit_id, rev)
+                     VALUES (107, randomblob(16), 'Paper Kites', 101, 4);
+                     INSERT INTO track
+                       (id, public_uuid, recording_id, release_id, display_title,
+                        display_artist_credit_id, listed, filed_title, plays, rev)
+                     VALUES (108, randomblob(16), 107, 110, 'Paper Kites', 101, 1,
+                             'paper kites', 0, 4);
+                     INSERT INTO source_item
+                       (id, public_uuid, source_instance_id, item_kind, provider_key,
+                        first_seen_at_ms, current_recording_id, rev)
+                     VALUES (50, randomblob(16), 1, 'file', 'b.flac', 1, 107, 4);
+                     INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                     VALUES (50, 107, 108, 'new', 4);",
                 )?;
-                write.connection().execute(
-                    "UPDATE source_item SET current_recording_id = NULL
-                     WHERE item_kind = 'scrobble_subject'",
+                let subject_id: i64 = conn.query_row(
+                    "SELECT id FROM source_item WHERE item_kind = 'scrobble_subject'",
                     [],
+                    |r| r.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                     VALUES (?1, 'exclude', 'actor', 'person',
+                             json_object('sourceItemId', ?2, 'recordingId', 104, 'reason', NULL),
+                             ?3, ?4)",
+                    (
+                        write.new_id()?.as_bytes(),
+                        subject_id,
+                        write.now_ms(),
+                        write.rev(),
+                    ),
                 )?;
                 Ok(String::new())
             })
             .unwrap();
+
         assert_eq!(history.match_library_for(account).unwrap(), 1);
         assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
-        let (matched_plays, unrelated_rev): (i64, i64) = store
+        let (old_plays, old_track_plays, new_plays, new_track_plays, unrelated_rev): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = store
             .read(|conn| {
-                let p: i64 = conn.query_row(
-                    "SELECT plays FROM listener_recording_state WHERE recording_id = 104",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let u: i64 = conn.query_row(
-                    "SELECT updated_at_revision FROM listener_recording_state
-                     WHERE recording_id = 106",
-                    [],
-                    |r| r.get(0),
-                )?;
-                Ok((p, u))
+                Ok((
+                    conn.query_row(
+                        "SELECT plays FROM listener_recording_state WHERE recording_id = 104",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row("SELECT plays FROM track WHERE id = 105", [], |r| r.get(0))?,
+                    conn.query_row(
+                        "SELECT plays FROM listener_recording_state WHERE recording_id = 107",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row("SELECT plays FROM track WHERE id = 108", [], |r| r.get(0))?,
+                    conn.query_row(
+                        "SELECT updated_at_revision FROM listener_recording_state
+                         WHERE recording_id = 106",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
             })
             .unwrap();
-        assert_eq!(matched_plays, 1);
+        assert_eq!(old_plays, 0);
+        assert_eq!(old_track_plays, 0);
+        assert_eq!(new_plays, 1);
+        assert_eq!(new_track_plays, 1);
         assert_eq!(unrelated_rev, 2);
+    }
 
-        // Spotify apply + undo should run `derive_every_play` without invoking commit hook.
+    #[test]
+    fn spotify_apply_undo_skips_commit_hook_sync_all() {
+        let (store, hook_calls) = seed_test_store();
+        let history = History::new(&store);
         let run = crate::Id::from_bytes([7_u8; 16]);
         let streams = vec![SpotifyStream {
-            ended_at: 1_794_771_180_000,
-            ms_played: 180_000,
+            ended_at: 1_794_771_250_000,
+            ms_played: 250_000,
             track_uri: "spotify:track:123".to_owned(),
             title: "Paper Kites".to_owned(),
             artist: "Moss Arcade".to_owned(),
@@ -2147,7 +2202,28 @@ mod tests {
         history
             .apply_streams(req("test.apply"), run, streams, "test".to_owned())
             .unwrap();
+        let after_apply: i64 = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT plays FROM listener_recording_state WHERE recording_id = 104",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(after_apply, 1);
+
         history.undo_streams(req("test.undo"), run).unwrap();
+        let after_undo: i64 = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT plays FROM listener_recording_state WHERE recording_id = 104",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(after_undo, 0);
         assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
     }
 }

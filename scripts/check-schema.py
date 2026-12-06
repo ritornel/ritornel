@@ -79,7 +79,10 @@ SEARCH_TEXT_SHADOW_TABLES = frozenset({
     "search_text_idx",
 })
 SHADOW_TABLE_DDL_RE = re.compile(
-    r"\bCREATE\s+TABLE\s+['\"]?(?:search_text_(?:config|content|data|docsize|idx))['\"]?\s*[^;]+;",
+    r"\bCREATE\s+TABLE\s+"
+    r"(?:\"search_text_(?:config|content|data|docsize|idx)\""
+    r"|'search_text_(?:config|content|data|docsize|idx)'"
+    r"|search_text_(?:config|content|data|docsize|idx)\b)\s*\([^;]+;",
     re.IGNORECASE,
 )
 FTS_TOKENIZE_RE = re.compile(
@@ -326,7 +329,8 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
                             f"schema/replica.sql: search_text tokenizer mismatch library.sql "
                             f"(replica={rep_tok!r}, library={lib_tok!r})"
                         )
-                    elif "trigram" not in rep_tok.lower().split():
+                    tok_args = rep_tok.lower().split()
+                    if not tok_args or tok_args[0] != "trigram":
                         errors.append(
                             f"schema/replica.sql: search_text must use trigram tokenizer, "
                             f"got {rep_tok!r}"
