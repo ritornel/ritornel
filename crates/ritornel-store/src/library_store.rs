@@ -122,6 +122,11 @@ impl Fingerprint {
         Self(hash.finalize().into())
     }
 
+    /// Reconstructs a fingerprint from its 32 SHA-256 bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// The fingerprint as it is stored.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -232,6 +237,8 @@ pub struct Committed {
     /// `catalog_revision` from `rev`, migration backfills this field with the
     /// receipt's `rev` as a conservative upper-bound fence.
     pub catalog_revision: i64,
+    /// The library's `projected_catalog_revision` after this write committed.
+    pub projected_catalog_revision: i64,
     /// The contract call or the internal writer it was, as its
     /// [`WriteRequest`] names it.
     pub method: &'static str,
@@ -326,10 +333,79 @@ pub struct CatalogDurableDelta {
     pub versions_json: Option<String>,
     /// Library invalidation domains touched by this projection.
     pub touched: InvalidationSet,
+    /// Catalog entity invalidations (`kind`, `entity_id`) written to `totals_invalidation`.
+    pub totals_invalidations: Vec<(TotalsInvalidationKind, i64)>,
     /// What changed of the catalog that history derivation reads.
     pub history: HistoryInputs,
     /// Optional serialized result JSON (recorded when `request.command` is `Some`).
     pub result_json: String,
+}
+
+/// Entity kind recorded in the derived `totals_invalidation` ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TotalsInvalidationKind {
+    Recording,
+    Release,
+    ReleaseGroup,
+    Reachability,
+}
+
+impl TotalsInvalidationKind {
+    /// SQLite `totals_invalidation.kind` tag.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recording => "recording",
+            Self::Release => "release",
+            Self::ReleaseGroup => "release_group",
+            Self::Reachability => "reachability",
+        }
+    }
+}
+
+/// Reads `(library_revision, catalog_revision)` for stateless list and search
+/// snapshots, advancing `catalog_revision` when file reachability changed
+/// ahead of catalog projection.
+pub fn list_catalog_revisions(connection: &Connection) -> Result<(u64, u64), Error> {
+    let row: RevisionPairRow = connection.query_row(
+        "SELECT rev,
+                max(
+                  projected_catalog_revision,
+                  coalesce(
+                    (SELECT max(rev) FROM totals_invalidation WHERE kind = 'reachability'),
+                    0
+                  )
+                ) AS catalog_rev
+         FROM library_meta WHERE id = 1",
+        [],
+        RevisionPairRow::decode,
+    )?;
+    Ok((
+        u64::try_from(row.rev).unwrap_or(0),
+        u64::try_from(row.catalog_rev).unwrap_or(0),
+    ))
+}
+
+sql_row! {
+    struct RevisionPairRow {
+        rev: i64,
+        catalog_rev: i64,
+    }
+}
+
+/// Appends an invalidation row to `totals_invalidation` at `rev`.
+pub fn record_totals_invalidation(
+    connection: &Connection,
+    rev: i64,
+    kind: TotalsInvalidationKind,
+    entity_id: i64,
+) -> Result<(), Error> {
+    connection
+        .prepare_cached(
+            "INSERT OR IGNORE INTO totals_invalidation (rev, kind, entity_id)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .execute((rev, kind.as_str(), entity_id))?;
+    Ok(())
 }
 
 /// What a catalog projection changed that history derivation reads: plays'
@@ -455,6 +531,8 @@ pub struct Write<'a> {
     touched: Cell<Option<InvalidationSet>>,
     /// Set when durable catalog inputs changed (`library_meta.catalog_revision`).
     catalog_changed: Cell<bool>,
+    /// Set when projected catalog tables changed (`library_meta.projected_catalog_revision`).
+    projected_catalog_changed: Cell<bool>,
     /// Set when catalog or identity inputs to history derivation changed.
     history_input_changed: Cell<bool>,
     /// Narrow mutation scope so `ResolverTask` can skip full-table sync scans.
@@ -521,6 +599,19 @@ impl Write<'_> {
         self.catalog_changed.set(true);
     }
 
+    /// Marks that this write changed durable inputs to catalog projection
+    /// (scanned source files or curation decisions) *and* updated projected
+    /// catalog tables directly (e.g. artist portraits or test fixtures).
+    ///
+    /// Advances `catalog_revision` to `rev`, and advances
+    /// `projected_catalog_revision` to `rev` only when projection was already
+    /// caught up (`projected_catalog_revision == old_catalog_revision`), so a
+    /// pending catalog projection lag is never masked.
+    pub fn advance_catalog_and_projection(&self) {
+        self.catalog_changed.set(true);
+        self.projected_catalog_changed.set(true);
+    }
+
     /// Marks that this write changed catalog or identity inputs to history
     /// derivation (bindings, display projection, or entity successors):
     /// advances `library_meta.history_input_revision` to `rev` and invokes
@@ -550,6 +641,15 @@ impl Write<'_> {
     /// Declares that this write mutates no catalog inputs or projections.
     pub fn mark_non_catalog(&self) {
         self.scope.set(WriteScope::NonCatalog);
+    }
+
+    /// Appends a `(rev, kind, entity_id)` entry to `totals_invalidation`.
+    pub fn invalidate_totals(
+        &self,
+        kind: TotalsInvalidationKind,
+        entity_id: i64,
+    ) -> Result<(), Error> {
+        record_totals_invalidation(self.connection, self.rev, kind, entity_id)
     }
 }
 
@@ -734,7 +834,7 @@ impl LibraryStore {
                      VALUES (1, ?1, ?2, 1, 0, ?3)",
                     (library_id.as_bytes(), hub_row, now_ms),
                 )?;
-                let (written, _, _) =
+                let (written, _, _, _) =
                     write_in(&transaction, hub, &request, now_ms, &*entropy, None, |write| {
                         first_rows(write, hub_row)?;
                         Ok(receipt(&LibraryMeta {
@@ -922,7 +1022,7 @@ impl LibraryStore {
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
-            let (written, shown, scope) = write_in(
+            let (written, shown, scope, projected_catalog_revision) = write_in(
                 &transaction,
                 hub,
                 &request,
@@ -949,6 +1049,7 @@ impl LibraryStore {
                     Committed {
                         revision: written.revision,
                         catalog_revision: written.catalog_revision,
+                        projected_catalog_revision,
                         method: request.method,
                         shown,
                         touched: written.touched,
@@ -1021,7 +1122,7 @@ impl LibraryStore {
                 });
             }
 
-            let (rev, current_catalog_rev) = take_revision(tx.conn, hub)?;
+            let (rev, current_catalog_rev, _) = take_revision(tx.conn, hub)?;
             if current_catalog_rev != expected_catalog_revision {
                 return Err(Error::PlanStale);
             }
@@ -1067,6 +1168,7 @@ impl LibraryStore {
                 nothing_shown: Cell::new(false),
                 touched: Cell::new(Some(delta.touched)),
                 catalog_changed: Cell::new(false),
+                projected_catalog_changed: Cell::new(false),
                 history_input_changed: Cell::new(!delta.history.is_empty()),
                 scope: Cell::new(WriteScope::NonCatalog),
             };
@@ -1086,6 +1188,13 @@ impl LibraryStore {
                 &request,
                 &result_json,
             )?;
+            let reachability_rev: i64 = tx.conn.query_row(
+                "SELECT coalesce(max(rev), 0)
+                 FROM totals_invalidation WHERE kind = 'reachability'",
+                [],
+                sql_row::scalar,
+            )?;
+            let visible_catalog_rev = current_catalog_rev.max(reachability_rev);
             tx.commit()?;
 
             let written = Written {
@@ -1101,6 +1210,7 @@ impl LibraryStore {
                     Committed {
                         revision: written.revision,
                         catalog_revision: written.catalog_revision,
+                        projected_catalog_revision: visible_catalog_rev,
                         method: request.method,
                         shown,
                         touched: written.touched,
@@ -1129,7 +1239,7 @@ impl LibraryStore {
         self.writer.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (rev, _) = take_revision(&transaction, hub)?;
+            let (rev, _, _) = take_revision(&transaction, hub)?;
             let result = {
                 let write = Write {
                     connection: &transaction,
@@ -1139,6 +1249,7 @@ impl LibraryStore {
                     nothing_shown: Cell::new(false),
                     touched: Cell::new(None),
                     catalog_changed: Cell::new(false),
+                    projected_catalog_changed: Cell::new(false),
                     history_input_changed: Cell::new(false),
                     scope: Cell::new(WriteScope::NonCatalog),
                 };
@@ -1403,6 +1514,61 @@ fn apply_catalog_durable_delta(
     for binding in &delta.bindings {
         connection
             .prepare_cached(
+                "INSERT OR IGNORE INTO totals_invalidation (rev, kind, entity_id)
+                 SELECT ?2, 'recording', coalesce(sr.successor_id, p.recording_id)
+                 FROM placement p
+                 LEFT JOIN entity_successor sr ON sr.entity_id = p.recording_id
+                 WHERE p.source_item_id = ?1
+                   AND p.recording_id IS NOT ?3
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM play_event pe
+                           WHERE pe.recording_id = coalesce(sr.successor_id, p.recording_id)
+                              OR pe.source_item_id = ?1
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM listener_rating lr
+                           WHERE lr.recording_id = coalesce(sr.successor_id, p.recording_id)
+                              OR lr.source_item_id = ?1
+                       )
+                   )
+                 UNION ALL
+                 SELECT ?2, 'recording', coalesce(sr_cur.successor_id, si.current_recording_id)
+                 FROM source_item si
+                 LEFT JOIN entity_successor sr_cur ON sr_cur.entity_id = si.current_recording_id
+                 WHERE si.id = ?1
+                   AND si.current_recording_id IS NOT NULL
+                   AND si.current_recording_id IS NOT ?4
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM play_event pe
+                           WHERE pe.recording_id =
+                                 coalesce(sr_cur.successor_id, si.current_recording_id)
+                              OR pe.source_item_id = ?1
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM listener_rating lr
+                           WHERE lr.recording_id =
+                                 coalesce(sr_cur.successor_id, si.current_recording_id)
+                              OR lr.source_item_id = ?1
+                       )
+                   )
+                 UNION ALL
+                 SELECT ?2, 'release', coalesce(sr_rel.successor_id, t.release_id)
+                 FROM placement p
+                 LEFT JOIN entity_successor st ON st.entity_id = p.track_id
+                 JOIN track t ON t.id = coalesce(st.successor_id, p.track_id)
+                 LEFT JOIN entity_successor sr_rel ON sr_rel.entity_id = t.release_id
+                 WHERE p.source_item_id = ?1 AND t.release_id IS NOT NULL",
+            )?
+            .execute((
+                binding.source_item_id,
+                rev,
+                binding.recording_id,
+                binding.effective_recording_id,
+            ))?;
+        connection
+            .prepare_cached(
                 "INSERT INTO placement
                    (source_item_id, recording_id, track_id, method, needs_review,
                     across_albums, rev)
@@ -1428,6 +1594,25 @@ fn apply_catalog_durable_delta(
             .execute((binding.source_item_id, binding.effective_recording_id, rev))?;
     }
     if delta.align_source_items {
+        connection.execute(
+            "INSERT OR IGNORE INTO totals_invalidation (rev, kind, entity_id)
+             SELECT ?1, 'recording', source_item.current_recording_id
+             FROM source_item
+             JOIN placement a ON a.source_item_id = source_item.id
+             LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+             WHERE source_item.current_recording_id IS NOT NULL
+               AND source_item.current_recording_id
+                   IS NOT coalesce(s.successor_id, a.recording_id)
+             UNION ALL
+             SELECT ?1, 'recording', coalesce(s.successor_id, a.recording_id)
+             FROM source_item
+             JOIN placement a ON a.source_item_id = source_item.id
+             LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+             WHERE coalesce(s.successor_id, a.recording_id) IS NOT NULL
+               AND source_item.current_recording_id
+                   IS NOT coalesce(s.successor_id, a.recording_id)",
+            [rev],
+        )?;
         connection.execute(
             "UPDATE source_item
              SET current_recording_id = (
@@ -1473,6 +1658,9 @@ fn apply_catalog_durable_delta(
              ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
             (versions_json, rev),
         )?;
+    }
+    for &(kind, entity_id) in &delta.totals_invalidations {
+        record_totals_invalidation(connection, rev, kind, entity_id)?;
     }
     Ok(())
 }
@@ -1552,23 +1740,28 @@ sql_row! {
     struct RevisionStepRow {
         rev: i64,
         catalog_revision: i64,
+        projected_catalog_revision: i64,
     }
 }
 
-fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64), Error> {
+fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64, i64), Error> {
     // The counter moves only while the pointer names this server, so no
     // write gets as far as a row in a library that is not this server's.
     let step: Option<RevisionStepRow> = connection
         .query_row(
             "UPDATE library_meta SET rev = rev + 1
              WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_id = ?1)
-             RETURNING rev, catalog_revision",
+             RETURNING rev, catalog_revision, projected_catalog_revision",
             [hub.as_bytes()],
             RevisionStepRow::decode,
         )
         .optional()?;
     match step {
-        Some(step) => Ok((step.rev, step.catalog_revision)),
+        Some(step) => Ok((
+            step.rev,
+            step.catalog_revision,
+            step.projected_catalog_revision,
+        )),
         None => Err(match read_meta(connection)? {
             Some(meta) => not_the_hub(&meta, hub),
             None => Error::NoLibrary,
@@ -1602,14 +1795,15 @@ fn write_in(
     entropy: &dyn Entropy,
     on_history_input_change: Option<&HistoryInputHook>,
     work: impl FnOnce(&Write<'_>) -> Result<String, Error>,
-) -> Result<(Written, bool, WriteScope), Error> {
+) -> Result<(Written, bool, WriteScope, i64), Error> {
     if let Some(command) = &request.command
         && let Some(written) = stored_receipt(transaction, command)?
     {
-        return Ok((written, false, WriteScope::NonCatalog));
+        return Ok((written, false, WriteScope::NonCatalog, 0));
     }
 
-    let (rev, mut catalog_revision) = take_revision(transaction, hub)?;
+    let (rev, mut catalog_revision, mut projected_catalog_revision) =
+        take_revision(transaction, hub)?;
     let write = Write {
         connection: transaction,
         rev,
@@ -1618,16 +1812,25 @@ fn write_in(
         nothing_shown: Cell::new(false),
         touched: Cell::new(None),
         catalog_changed: Cell::new(false),
+        projected_catalog_changed: Cell::new(false),
         history_input_changed: Cell::new(false),
         scope: Cell::new(WriteScope::Arbitrary),
     };
     let result_json = work(&write)?;
+    let was_synced = projected_catalog_revision == catalog_revision;
     if write.catalog_changed.get() {
         transaction.execute(
             "UPDATE library_meta SET catalog_revision = ?1 WHERE id = 1",
             [rev],
         )?;
         catalog_revision = rev;
+    }
+    if write.projected_catalog_changed.get() && was_synced {
+        transaction.execute(
+            "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
+            [rev],
+        )?;
+        projected_catalog_revision = rev;
     }
     flush_history_input(&write, on_history_input_change, None)?;
     let touched = write.touched();
@@ -1641,6 +1844,11 @@ fn write_in(
         request,
         &result_json,
     )?;
+    let reachability_rev: i64 = transaction.query_row(
+        "SELECT coalesce(max(rev), 0) FROM totals_invalidation WHERE kind = 'reachability'",
+        [],
+        sql_row::scalar,
+    )?;
     Ok((
         Written {
             revision: rev,
@@ -1651,6 +1859,7 @@ fn write_in(
         },
         shown,
         write.scope.get(),
+        projected_catalog_revision.max(reachability_rev),
     ))
 }
 
@@ -2558,6 +2767,7 @@ mod tests {
                 [Committed {
                     revision: 2,
                     catalog_revision: 0,
+                    projected_catalog_revision: 0,
                     method: "test.touch",
                     shown: true,
                     touched: InvalidationSet::METADATA | InvalidationSet::RATINGS,
@@ -2589,6 +2799,7 @@ mod tests {
                 Some(&Committed {
                     revision: 4,
                     catalog_revision: 0,
+                    projected_catalog_revision: 0,
                     method: "test.silent",
                     shown: false,
                     touched: InvalidationSet::NONE,

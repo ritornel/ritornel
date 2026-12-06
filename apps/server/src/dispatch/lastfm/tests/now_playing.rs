@@ -60,14 +60,8 @@ impl Hub {
             server.finish_job(row, JobState::Succeeded, None).unwrap();
         })
         .unwrap();
-        let list = call(
-            &core,
-            &cli,
-            "list.open",
-            json!({"kind":"songs","window":{"offset":0,"limit":2}}),
-        )
-        .unwrap();
-        let mut songs = list["rows"].as_array().unwrap().clone();
+        let list = call(&core, &cli, "tracks.list", json!({"offset":0,"limit":2})).unwrap();
+        let mut songs = list["items"].as_array().unwrap().clone();
         songs.sort_by_key(|row| row["title"] != "Paper Kites");
         assert_eq!(songs.len(), 2, "{list}");
         Self {

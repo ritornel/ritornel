@@ -499,3 +499,9 @@ role = "durable_immutable"
 layer = "evidence"
 backup = true
 replica = false
+
+[library.totals_invalidation]
+role = "derived_history"
+layer = "bookkeeping"
+backup = false
+replica = false

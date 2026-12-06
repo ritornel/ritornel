@@ -2583,10 +2583,12 @@ fn check_rules(library: &LibraryStore, rules: &[SyncRuleSpec]) -> Result<(), Rpc
             return Err(invalid("rules", "a limit is at least one row"));
         }
         library
-            .list_open(rule.list, &rule.query)
+            .validate_query(rule.list, &rule.query)
             .map_err(|error| match error {
                 ritornel_engine::ListError::Invalid(why)
+                | ritornel_engine::ListError::NotFound(why)
                 | ritornel_engine::ListError::Unsupported(why) => invalid("rules", why),
+                ritornel_engine::ListError::PageTooLarge => invalid("rules", error.to_string()),
                 ritornel_engine::ListError::Engine(error) => in_library(error),
             })?;
     }

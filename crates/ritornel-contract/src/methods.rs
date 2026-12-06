@@ -242,13 +242,31 @@ macro_rules! opt_link_access {
     };
 }
 
-macro_rules! check_kind_result {
-    (Command, $result:ident) => {
-        const _: fn(&crate::$result) -> &crate::Receipt =
-            <crate::$result as crate::CommandResult>::receipt;
+macro_rules! resolve_ty {
+    ($name:ident) => {
+        crate::$name
     };
-    (Session, $result:ident) => {};
-    (Query, $result:ident) => {};
+    ($outer:ident < $inner:ident >) => {
+        crate::$outer<crate::$inner>
+    };
+}
+
+macro_rules! ty_name {
+    ($name:ident) => {
+        stringify!($name)
+    };
+    ($outer:ident < $inner:ident >) => {
+        concat!(stringify!($outer), "<", stringify!($inner), ">")
+    };
+}
+
+macro_rules! check_kind_result {
+    (Command, $outer:ident $(< $inner:ident >)?) => {
+        const _: fn(&resolve_ty!($outer $(< $inner >)?)) -> &crate::Receipt =
+            <resolve_ty!($outer $(< $inner >)?) as crate::CommandResult>::receipt;
+    };
+    (Session, $outer:ident $(< $inner:ident >)?) => {};
+    (Query, $outer:ident $(< $inner:ident >)?) => {};
 }
 
 /// Defines the table: a type for each method, [`METHODS`] and
@@ -257,7 +275,7 @@ macro_rules! methods {
     ($(
         $(#[$doc:meta])*
         $marker:ident: $name:literal, $kind:ident, needs: [$($perm:ident),* $(,)?],
-        $params:ident => $result:ident,
+        $params:ident => $result:ident $(<$arg:ident>)?,
         on_satellite: $place:ident $(($hub_only:ident))?
         $(, since: $since:literal)?
         $(, link_only: $link_only:literal)?
@@ -271,7 +289,7 @@ macro_rules! methods {
             #[derive(Debug, Clone, Copy)]
             pub struct $marker;
 
-            check_kind_result!($kind, $result);
+            check_kind_result!($kind, $result $(<$arg>)?);
 
             impl Method for $marker {
                 const NAME: &'static str = $name;
@@ -291,7 +309,7 @@ macro_rules! methods {
                 );
                 const SINCE: u32 = opt_since!($($since)?);
                 type Params = crate::$params;
-                type Result = crate::$result;
+                type Result = resolve_ty!($result $(<$arg>)?);
             }
 
             impl $marker {
@@ -307,7 +325,7 @@ macro_rules! methods {
                     on_satellite: <Self as Method>::ON_SATELLITE,
                     since: <Self as Method>::SINCE,
                     params: stringify!($params),
-                    result: stringify!($result),
+                    result: ty_name!($result $(<$arg>)?),
                 };
             }
         )*
@@ -434,30 +452,29 @@ methods! {
     OpsIdentityReview: "ops.identityReview", Query, needs: [FoldersManage],
     NoParams => ReviewList, on_satellite: Refused(Folders);
 
-    /// `list.open`: resolves a query into a view this session holds, and
-    /// answers with its ID, its exact total and, if asked, its first rows.
-    /// With `replaces` it closes that view and says where its anchor row
-    /// is in this one.
-    ListOpen: "list.open", Session, needs: [LibraryRead],
-    ListOpenParams => ListOpened, on_satellite: Forward, capability: Lists;
+    /// `artists.list`: stateless page of artists matching a query.
+    ArtistsList: "artists.list", Query, needs: [LibraryRead],
+    ListParams => Page<ArtistRow>, on_satellite: Forward;
 
-    /// `list.window`: rows of a view, read as the library has them now.
-    ListWindowCall: "list.window", Query, needs: [LibraryRead],
-    ListWindowParams => ListWindow, on_satellite: Forward, capability: Lists;
+    /// `albums.list`: stateless page of albums matching a query.
+    AlbumsList: "albums.list", Query, needs: [LibraryRead],
+    ListParams => Page<AlbumTile>, on_satellite: Forward;
 
-    /// `list.sections`: where each letter, year or stretch of time begins
-    /// in a view.
-    ListSectionsCall: "list.sections", Query, needs: [LibraryRead],
-    ViewParams => ListSections, on_satellite: Forward, capability: Lists;
+    /// `tracks.list`: stateless page of track appearances matching a query.
+    TracksList: "tracks.list", Query, needs: [LibraryRead],
+    ListParams => Page<SongRow>, on_satellite: Forward;
 
-    /// `list.locate`: the index of a row in a view, by its ID or by the
-    /// start of its name.
-    ListLocate: "list.locate", Query, needs: [LibraryRead],
-    ListLocateParams => ListLocated, on_satellite: Forward, capability: Lists;
+    /// `artists.locate`: locates an artist by ID or prefix in `artists.list` order.
+    ArtistsLocate: "artists.locate", Query, needs: [LibraryRead],
+    ArtistsLocateParams => Located, on_satellite: Forward;
 
-    /// `list.close`: ends a view.
-    ListClose: "list.close", Session, needs: [LibraryRead],
-    ViewParams => ListClosed, on_satellite: Forward, capability: Lists;
+    /// `albums.locate`: locates an album by ref or prefix in `albums.list` order.
+    AlbumsLocate: "albums.locate", Query, needs: [LibraryRead],
+    AlbumsLocateParams => Located, on_satellite: Forward;
+
+    /// `tracks.locate`: locates a track by ID or prefix in `tracks.list` order.
+    TracksLocate: "tracks.locate", Query, needs: [LibraryRead],
+    TracksLocateParams => Located, on_satellite: Forward;
 
     /// `library.search`: the few artists, records and songs whose names
     /// match what was typed, best first, for the results under the search
@@ -541,14 +558,20 @@ methods! {
     QueueEditParams => PlaybackChanged, on_satellite: Local, player_routed: true,
     capability: Playback;
 
+    /// `player.loadTracks`: hub-resolved track list for remote play or queue
+    /// addition on a linked satellite player.
+    PlayerLoadTracks: "player.loadTracks", Command, needs: [PlaybackControl],
+    PlayerLoadTracksParams => PlaybackChanged, on_satellite: Local, link_only: true,
+    link_access: HubToSatellite, capability: Playback;
+
     /// `sources.items`: the tracks of the files in a folder of one of this
     /// server's roots, in the order they are played. It takes a path, so
     /// it needs `folders:manage`.
     SourcesItems: "sources.items", Query, needs: [FoldersManage],
     SourcesItemsParams => SourceItems, on_satellite: Refused(Folders);
 
-    /// `history.recent`: the newest plays, newest first. Until list views
-    /// arrive, this is how history is read.
+    /// `history.recent`: the newest plays, newest first. For unpaginated
+    /// recent listening, this is how history is read.
     HistoryRecent: "history.recent", Query, needs: [LibraryRead],
     HistoryRecentParams => RecentPlays, on_satellite: Forward;
 
@@ -754,6 +777,11 @@ methods! {
     /// player plays for.
     LinkSnapshotCall: "link.snapshot", Query, needs: [LibraryRead],
     LinkSnapshotParams => LinkSnapshot, on_satellite: Local, link_only: true;
+
+    /// `link.totalsSince`: on a hub, recording and album play/rating totals
+    /// updated since a given library revision.
+    LinkTotalsSinceCall: "link.totalsSince", Query, needs: [LibraryRead],
+    LinkTotalsSinceParams => LinkTotalsSince, on_satellite: Local, link_only: true;
 
     /// `link.copies`: on a hub, the masters of a track, best first, for a
     /// satellite to fetch and play.
@@ -1011,11 +1039,12 @@ mod tests {
                 "jobs.cancel",
                 "library.stats",
                 "ops.identityReview",
-                "list.open",
-                "list.window",
-                "list.sections",
-                "list.locate",
-                "list.close",
+                "artists.list",
+                "albums.list",
+                "tracks.list",
+                "artists.locate",
+                "albums.locate",
+                "tracks.locate",
                 "library.search",
                 "albums.get",
                 "artists.get",
@@ -1033,6 +1062,7 @@ mod tests {
                 "playback.set",
                 "queue.window",
                 "queue.edit",
+                "player.loadTracks",
                 "sources.items",
                 "history.recent",
                 "history.onThisDay",
@@ -1071,6 +1101,7 @@ mod tests {
                 "link.manage",
                 "link.status",
                 "link.snapshot",
+                "link.totalsSince",
                 "link.copies",
                 "link.observation",
                 "link.event",
@@ -1152,13 +1183,38 @@ mod tests {
 
     #[test]
     fn a_visitor_sees_every_row_as_a_type() {
+        struct VisitedRow {
+            name: &'static str,
+            kind: MethodKind,
+            needs: &'static [Permission],
+            link_only: bool,
+            link_access: LinkAccess,
+            player_routed: bool,
+            requires_hub: bool,
+            requires_capability: Option<Capability>,
+            on_satellite: OnSatellite,
+            since: u32,
+            params: String,
+            result: String,
+        }
+
         #[derive(Default)]
-        struct Rows(Vec<MethodInfo>);
+        struct Rows(Vec<VisitedRow>);
+
+        fn short_type(name: &str) -> String {
+            match name.split_once('<') {
+                Some((outer, inner)) => {
+                    let outer = outer.rsplit("::").next().unwrap();
+                    let inner = inner.strip_suffix('>').unwrap_or(inner);
+                    format!("{outer}<{}>", short_type(inner))
+                }
+                None => name.rsplit("::").next().unwrap().to_owned(),
+            }
+        }
 
         impl MethodVisitor for Rows {
             fn visit<M: Method>(&mut self) {
-                let short = |name: &'static str| name.rsplit("::").next().unwrap();
-                self.0.push(MethodInfo {
+                self.0.push(VisitedRow {
                     name: M::NAME,
                     kind: M::KIND,
                     needs: M::NEEDS,
@@ -1169,14 +1225,28 @@ mod tests {
                     requires_capability: M::REQUIRES_CAPABILITY,
                     on_satellite: M::ON_SATELLITE,
                     since: M::SINCE,
-                    params: short(std::any::type_name::<M::Params>()),
-                    result: short(std::any::type_name::<M::Result>()),
+                    params: short_type(std::any::type_name::<M::Params>()),
+                    result: short_type(std::any::type_name::<M::Result>()),
                 });
             }
         }
 
         let mut rows = Rows::default();
         visit_methods(&mut rows);
-        assert_eq!(rows.0, METHODS);
+        assert_eq!(rows.0.len(), METHODS.len());
+        for (actual, expected) in rows.0.iter().zip(METHODS.iter()) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(actual.needs, expected.needs);
+            assert_eq!(actual.link_only, expected.link_only);
+            assert_eq!(actual.link_access, expected.link_access);
+            assert_eq!(actual.player_routed, expected.player_routed);
+            assert_eq!(actual.requires_hub, expected.requires_hub);
+            assert_eq!(actual.requires_capability, expected.requires_capability);
+            assert_eq!(actual.on_satellite, expected.on_satellite);
+            assert_eq!(actual.since, expected.since);
+            assert_eq!(actual.params, expected.params);
+            assert_eq!(actual.result, expected.result);
+        }
     }
 }

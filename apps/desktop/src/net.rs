@@ -128,7 +128,6 @@ impl Net {
             // Scans and imports as they run, for Settings.
             Topic::Jobs,
             Topic::Library,
-            Topic::List,
             Topic::Playback,
             Topic::Progress,
             Topic::Queue,

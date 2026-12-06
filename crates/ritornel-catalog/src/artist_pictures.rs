@@ -26,6 +26,7 @@ use crate::platform::refused;
 use crate::resolver_task::{artist_mbids, rows};
 use crate::{Catalog, Error, Id, WriteRequest, Written};
 use ritornel_audio::{image_size, mime_of};
+use ritornel_store::TotalsInvalidationKind;
 
 /// What an import of a picture folder found and did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -647,6 +648,14 @@ impl Catalog {
             counts.dropped = dropped as u64;
             if only_if_changed && !changed && dropped == 0 {
                 return Err(Error::Unchanged);
+            }
+            if changed || dropped > 0 {
+                // `artist_image` writes directly to a projected artist display
+                // column; advance both watermarks when caught up, and bump
+                // the list reachability stamp so open artist and wall views
+                // still refresh when catalog projection is behind.
+                write.advance_catalog_and_projection();
+                write.invalidate_totals(TotalsInvalidationKind::Reachability, 0)?;
             }
             Ok(receipt(&counts, rev))
         })

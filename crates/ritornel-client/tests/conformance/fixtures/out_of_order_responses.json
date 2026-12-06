@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 15,
+  "contractVersion": 16,
   "name": "out_of_order_responses",
   "description": "Real ritornel-server responses delivered out of request order for concurrent players.list and jobs.list calls.",
   "sessions": [
@@ -13,9 +13,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 15,
+              "contractVersion": 16,
               "kind": "cli",
-              "minContractVersion": 15,
+              "minContractVersion": 16,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -41,7 +41,6 @@
               "capabilities": [
                 "events.servers",
                 "events.library",
-                "lists",
                 "media.art",
                 "link",
                 "players",
@@ -50,12 +49,10 @@
                 "curation.lookup",
                 "lastfm"
               ],
-              "contractVersion": 15,
+              "contractVersion": 16,
               "limits": {
                 "maxMessageBytes": 1048576,
-                "maxViews": 16,
-                "maxWindowRows": 500,
-                "viewIdleMs": 600000
+                "maxPageRows": 500
               },
               "lists": [
                 {
@@ -108,7 +105,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 15,
+              "minContractVersion": 16,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",

@@ -3,7 +3,7 @@
 //! a scanned root: a picture embedded in a file and a folder image, each
 //! read only while it is still the picture the scan recorded.
 
-use ritornel_contract::{Id, ListKind, Query, Row};
+use ritornel_contract::{Id, ListParams};
 
 use crate::WriteRequest;
 use crate::covers::{CoverError, Covers};
@@ -17,19 +17,13 @@ fn covers(library: &Library) -> Covers {
 
 /// The art of the first tiles that have some.
 fn arts(library: &Library) -> Vec<Id> {
-    let albums = library
-        .store
-        .list_open(ListKind::Albums, &Query::default())
-        .unwrap();
     library
         .store
-        .list_rows(ListKind::Albums, &albums.ids)
+        .list_albums(&ListParams::default())
         .unwrap()
+        .items
         .into_iter()
-        .filter_map(|row| match row {
-            Row::Album(album) => album.image_id.map(Into::into),
-            _ => None,
-        })
+        .filter_map(|album| album.image_id.map(Into::into))
         .collect()
 }
 

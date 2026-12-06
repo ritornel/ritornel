@@ -1077,7 +1077,14 @@ impl LibraryStore {
         })?;
         let found = match found {
             Ok(rules) => rules,
-            Err(ListError::Invalid(_) | ListError::Unsupported(_)) => return Ok(HashMap::new()),
+            Err(
+                ListError::Invalid(_)
+                | ListError::PageTooLarge
+                | ListError::NotFound(_)
+                | ListError::Unsupported(_),
+            ) => {
+                return Ok(HashMap::new());
+            }
             Err(ListError::Engine(error)) => return Err(error),
         };
         let units = claim(&found);

@@ -562,6 +562,9 @@ fn normalize_refs(node: &mut Value, visit: &mut impl FnMut(&mut Value)) {
         for annotation in ["description", "title", "$comment", "examples"] {
             fields.remove(annotation);
         }
+        if fields.get("additionalProperties") == Some(&Value::Bool(false)) {
+            fields.remove("additionalProperties");
+        }
     }
     if let Some(reference) = node.get_mut("$ref") {
         visit(reference);

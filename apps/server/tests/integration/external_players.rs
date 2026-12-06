@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ritornel_client::contract::methods::{
-    LibraryCreate, LibraryScan, LibrarySetRating, ListOpen, PlaybackGet, PlaybackMove,
-    PlayersListCall, QueueWindow, SourcesAdd,
+    LibraryCreate, LibraryScan, LibrarySetRating, PlaybackGet, PlaybackMove, PlayersListCall,
+    QueueWindow, SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, Event, HelloParams, Id, LibraryCreateParams, ListKind,
-    ListOpenParams, NoParams, OutputMode, OutputProblemReason, PlaybackGetParams,
-    PlaybackMoveParams, PlaybackState, PlaybackStatus, PlayerInfo, PlayerKind, Query,
-    QueueWindowParams, RatingSetParams, Row, ScanStartParams, SourcesAddParams, Topic, Window,
+    CONTRACT_VERSION, ClientKind, Event, HelloParams, Id, LibraryCreateParams, ListParams,
+    NoParams, OutputMode, OutputProblemReason, PlaybackGetParams, PlaybackMoveParams,
+    PlaybackState, PlaybackStatus, PlayerInfo, PlayerKind, QueueWindowParams, RatingSetParams,
+    ScanStartParams, SourcesAddParams, Topic,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::playback::{AudioRenderer, OutputOpener, RenderError};
@@ -140,22 +140,17 @@ async fn library(client: &mut Client, scratch: &Scratch) -> [Id; 2] {
     }
     client.unsubscribe(&[Topic::Jobs]).await.unwrap();
     let songs = client
-        .call::<ListOpen>(&ListOpenParams {
-            kind: ListKind::Songs,
-            query: Query::default(),
-            window: Some(Window {
-                offset: 0,
-                limit: 10,
-            }),
-            replaces: None,
+        .call::<TracksList>(&ListParams {
+            limit: Some(10),
+            ..ListParams::default()
         })
         .await
         .unwrap();
     [FIRST, SECOND].map(|title| {
-        let of = songs.rows.iter().find_map(|row| match row {
-            Row::Song(song) if song.title.as_deref() == Some(title) => Some(song.track_id.into()),
-            _ => None,
-        });
+        let of = songs
+            .items
+            .iter()
+            .find_map(|song| (song.title.as_deref() == Some(title)).then(|| song.track_id.into()));
         of.unwrap()
     })
 }
@@ -430,9 +425,6 @@ async fn the_speaker_fetches_each_track_and_runs_on_into_the_next() {
         hub.play(PLAYER).await;
         loop {
             let event = hub.client.next_event().await.unwrap().unwrap();
-            if matches!(event, Event::List(_)) {
-                continue;
-            }
             assert_eq!(event.player(), Some(PLAYER), "{event:?}");
             if let Event::Progress(progress) = event
                 && progress.playing

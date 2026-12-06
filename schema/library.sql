@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  3d148cf6ba1e5cad39f2752c4c93d3cb63c15094c060ad4ea2e09a636c1d2ed5
+--   0001_initial  e5966d34194cfb1f70738d45a1086bb08bbae8014ce9a8dbb94f5baf19e6f252
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1577,3 +1577,13 @@ BEFORE DELETE ON schema_migration
 BEGIN
   SELECT RAISE(ABORT, 'schema_migration is immutable');
 END;
+
+CREATE TABLE totals_invalidation (
+  rev        INTEGER NOT NULL,
+  kind       TEXT NOT NULL
+               CHECK (kind IN ('recording', 'release', 'release_group', 'reachability')),
+  entity_id  INTEGER NOT NULL,
+  PRIMARY KEY (rev, kind, entity_id)
+) STRICT;
+
+CREATE INDEX totals_invalidation_kind_rev ON totals_invalidation (kind, rev);

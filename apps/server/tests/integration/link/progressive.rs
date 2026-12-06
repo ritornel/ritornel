@@ -1,5 +1,5 @@
 use ritornel_client::contract::methods::{
-    LibraryCreate, ListOpen, PlaybackSeek, PlaybackStop, ServerStatus,
+    LibraryCreate, PlaybackSeek, PlaybackStop, ServerStatus, TracksList,
 };
 use ritornel_client::contract::{LibraryCreateParams, NoParams, PlaybackSeekParams};
 
@@ -56,7 +56,7 @@ async fn hub_of_one_track(
 
 /// The one track there is.
 async fn track(client: &Client) -> ritornel_client::contract::Id {
-    (song_ids(&client.call::<ListOpen>(&songs()).await.unwrap().rows)[0]).into()
+    (song_ids(&client.call::<TracksList>(&songs()).await.unwrap().items)[0]).into()
 }
 
 async fn stop(client: &Client) {
@@ -254,16 +254,13 @@ async fn a_track_left_as_it_comes_is_not_pulled_any_further() {
         join(&desk_client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let listed = desk_client.call::<ListOpen>(&songs()).await.unwrap();
+        let listed = desk_client.call::<TracksList>(&songs()).await.unwrap();
         let of_seconds = |wanted: u32| {
             listed
-                .rows
+                .items
                 .iter()
-                .find_map(|row| match row {
-                    Row::Song(song) if song.duration_ms == Some(i64::from(wanted) * 1000) => {
-                        Some(song.track_id)
-                    }
-                    _ => None,
+                .find_map(|song| {
+                    (song.duration_ms == Some(i64::from(wanted) * 1000)).then_some(song.track_id)
                 })
                 .unwrap()
         };

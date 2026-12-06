@@ -22,8 +22,6 @@ pub enum ErrorCode {
     Conflict,
     /// The plan is no longer valid. The client plans again.
     PlanStale,
-    /// The view is no longer valid. The client opens it again.
-    ViewExpired,
     /// The thing exists but cannot be reached now. The client shows a calm
     /// state and tries later.
     Unavailable,
@@ -46,7 +44,6 @@ impl ErrorCode {
         Self::NotFound,
         Self::Conflict,
         Self::PlanStale,
-        Self::ViewExpired,
         Self::Unavailable,
         Self::Forbidden,
         Self::Unsupported,
@@ -61,7 +58,6 @@ impl ErrorCode {
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
             Self::PlanStale => "plan_stale",
-            Self::ViewExpired => "view_expired",
             Self::Unavailable => "unavailable",
             Self::Forbidden => "forbidden",
             Self::Unsupported => "unsupported",
@@ -210,7 +206,6 @@ mod tests {
                 "not_found",
                 "conflict",
                 "plan_stale",
-                "view_expired",
                 "unavailable",
                 "forbidden",
                 "unsupported",

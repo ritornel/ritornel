@@ -146,7 +146,6 @@ impl PeerConfig {
             capabilities: vec![
                 capability::EVENTS_SERVERS.to_owned(),
                 capability::EVENTS_LIBRARY.to_owned(),
-                capability::LISTS.to_owned(),
                 capability::MEDIA_ART.to_owned(),
                 capability::LINK.to_owned(),
             ],
@@ -434,9 +433,7 @@ impl PeerCore {
             capabilities: state.capabilities.clone(),
             limits: Limits {
                 max_message_bytes: 1 << 20,
-                max_views: 16,
-                max_window_rows: 500,
-                view_idle_ms: 600_000,
+                max_page_rows: 500,
             },
             lists: ListSupport::all(),
             art_sizes: ART_SIZES.to_vec(),

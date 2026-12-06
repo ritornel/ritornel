@@ -209,7 +209,7 @@ mod tests {
             assert!(!is_activity(kept), "{kept}");
         }
         for used in [
-            "list.open",
+            "artists.list",
             "link.copies",
             "link.observation",
             "servers.list",

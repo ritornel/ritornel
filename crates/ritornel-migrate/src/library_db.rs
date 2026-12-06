@@ -568,6 +568,7 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
     for (table, kind, without_rowid) in tables {
         match table.as_str() {
             table if library_history::TABLES.contains(&table) => {}
+            "totals_invalidation" => {}
             "placement" => copy_placements(transaction)?,
             "source" => {} // Already copied so artist pictures can find their folders.
             "artist_image" => transaction.execute_batch(

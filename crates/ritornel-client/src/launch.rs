@@ -586,9 +586,7 @@ mod tests {
                 capabilities: Vec::new(),
                 limits: Limits {
                     max_message_bytes: 1 << 20,
-                    max_views: 0,
-                    max_window_rows: 0,
-                    view_idle_ms: 0,
+                    max_page_rows: 500,
                 },
                 lists: Vec::new(),
                 art_sizes: Vec::new(),

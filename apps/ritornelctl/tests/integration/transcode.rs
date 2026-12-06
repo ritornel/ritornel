@@ -5,10 +5,9 @@ use std::path::Path;
 
 #[test]
 fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
-    use ritornel_client::contract::methods::ListOpen;
+    use ritornel_client::contract::methods::TracksList;
     use ritornel_client::contract::{
-        CONTRACT_VERSION, ClientKind, HelloParams, ListKind, ListOpenParams, MIN_CONTRACT_VERSION,
-        Row,
+        CONTRACT_VERSION, ClientKind, HelloParams, ListParams, MIN_CONTRACT_VERSION,
     };
 
     let scratch = Scratch::new("ritornelctl-transcode-");
@@ -57,26 +56,18 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
             .await
             .unwrap();
             let songs = c
-                .call::<ListOpen>(&ListOpenParams {
-                    kind: ListKind::Songs,
-                    query: Default::default(),
-                    window: Some(ritornel_client::contract::Window {
-                        offset: 0,
-                        limit: 10,
-                    }),
-                    replaces: None,
+                .call::<TracksList>(&ListParams {
+                    limit: Some(10),
+                    ..ListParams::default()
                 })
                 .await
                 .unwrap();
             songs
-                .rows
+                .items
                 .into_iter()
-                .filter_map(|row| match row {
-                    Row::Song(s) => {
-                        let codec = s.copies.first().map(|copy| copy.format.codec.clone());
-                        Some((codec.unwrap(), s.track_id.to_string()))
-                    }
-                    _ => None,
+                .map(|s| {
+                    let codec = s.copies.first().map(|copy| copy.format.codec.clone());
+                    (codec.unwrap(), s.track_id.to_string())
                 })
                 .collect::<Vec<_>>()
         });

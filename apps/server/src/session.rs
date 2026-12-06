@@ -10,16 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
 
 use ritornel_contract::{
     EVENT_METHOD, Event, Frame, Id, Notification, Permission, PermissionSet, TokenRole, Topic,
 };
-use ritornel_engine::{Client, View};
+use ritornel_engine::Client;
 use tokio::sync::{Notify, watch};
 use tracing::error;
-
-use crate::views::Views;
 
 /// What a verified credential or socket ticket grants a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +78,6 @@ pub(crate) struct Session {
     shut: watch::Sender<bool>,
     /// Last input on a presence connection, or None on any other session.
     last_heard: watch::Sender<Option<tokio::time::Instant>>,
-    /// The views it holds.
-    views: Mutex<Views>,
-    pub(crate) rewrites: Mutex<crate::dispatch::routed_source::Rewrites>,
     /// Only the uplink takes this lock, to order connection and subscription changes for this session.
     pub(crate) upstream: Mutex<()>,
 }
@@ -157,7 +151,6 @@ fn key(event: &Event) -> String {
         | Event::Playback(_)
         | Event::Progress(_)
         | Event::Queue(_) => String::new(),
-        Event::List(event) => event.view.clone(),
         Event::Devices(event) => event.device_id.to_string(),
     }
 }
@@ -188,6 +181,7 @@ fn merge(unsent: &mut Event, newer: Event) {
         }
         (Event::Library(held), Event::Library(new)) => {
             held.library_revision = held.library_revision.max(new.library_revision);
+            held.catalog_revision = held.catalog_revision.max(new.catalog_revision);
             held.changed.extend(new.changed);
             held.changed.sort_unstable();
             held.changed.dedup();
@@ -202,10 +196,6 @@ fn merge(unsent: &mut Event, newer: Event) {
             } else {
                 held.changed = new.changed;
             }
-        }
-        (Event::List(held), Event::List(new)) => {
-            held.library_revision = held.library_revision.max(new.library_revision);
-            held.reorder |= new.reorder;
         }
         // The key is per topic, so the two are always of one topic.
         _ => {}
@@ -229,8 +219,6 @@ impl Session {
             state: Mutex::default(),
             wake: Notify::new(),
             shut: watch::Sender::new(false),
-            views: Mutex::default(),
-            rewrites: Mutex::default(),
             upstream: Mutex::default(),
         }
     }
@@ -377,19 +365,16 @@ impl Session {
         self.change_topics(None, topics, false).unwrap()
     }
 
-    /// Queues an event, if the session is subscribed to its topic. A
-    /// session that holds a view needs no subscription for the `list`
-    /// topic: holding the view is the subscription.
+    /// Queues an event, if the session is subscribed to its topic.
     pub(crate) fn publish(&self, event: Event) {
         let mut state = self.state();
         let topic = event.topic();
         let player = event.player();
         if state.closed
-            || (topic != Topic::List
-                && !state
-                    .topics
-                    .get(&player)
-                    .is_some_and(|topics| topics.contains(&topic)))
+            || !state
+                .topics
+                .get(&player)
+                .is_some_and(|topics| topics.contains(&topic))
         {
             return;
         }
@@ -454,42 +439,9 @@ impl Session {
         self.wake.notify_one();
     }
 
-    fn views(&self) -> MutexGuard<'_, Views> {
-        // Nothing here can leave the views half changed.
-        self.views.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Holds a view under `id`, ending one the session holds if it holds
-    /// as many as it may.
-    pub(crate) fn hold_view(&self, id: String, resolved: Arc<View>) {
-        self.views().hold(id, resolved, Instant::now());
-    }
-
-    /// The view held under `id`, if it has not ended.
-    pub(crate) fn view(&self, id: &str) -> Option<Arc<View>> {
-        self.views().get(id, Instant::now())
-    }
-
-    /// Ends the view held under `id`. Whether there was one.
-    pub(crate) fn close_view(&self, id: &str) -> bool {
-        self.views().close(id)
-    }
-
-    /// The views the session holds, by their IDs, as they were resolved.
-    /// Asking is not a use: it keeps none of them from ending.
-    pub(crate) fn held_views(&self) -> Vec<(String, Arc<View>)> {
-        self.views().all()
-    }
-
-    /// What the session's views cost to hold, in bytes, near enough.
-    pub(crate) fn view_bytes(&self) -> usize {
-        self.views().bytes()
-    }
-
     /// Ends the session: what is unsent is dropped, and [`next`](Self::next)
     /// says so.
     pub(crate) fn close(&self) {
-        *self.views() = Views::default();
         let mut state = self.state();
         state.closed = true;
         state.topics.clear();
@@ -802,18 +754,15 @@ mod tests {
         session.closed().await;
     }
 
-    fn library(revision: u64, changed: &[ritornel_contract::LibraryChange]) -> Event {
+    fn library(
+        revision: u64,
+        catalog_revision: u64,
+        changed: &[ritornel_contract::LibraryChange],
+    ) -> Event {
         Event::Library(ritornel_contract::LibraryEvent {
             library_revision: revision,
+            catalog_revision,
             changed: changed.to_vec(),
-        })
-    }
-
-    fn list(view: &str, revision: u64, reorder: bool) -> Event {
-        Event::List(ritornel_contract::ListEvent {
-            view: view.to_owned(),
-            library_revision: revision,
-            reorder,
         })
     }
 
@@ -829,15 +778,18 @@ mod tests {
         use ritornel_contract::LibraryChange::{Membership, Metadata, Stats};
         let session = Session::new(1, SessionGrant::OWNER);
         // Not subscribed: nothing.
-        session.publish(library(2, &[Metadata]));
+        session.publish(library(2, 1, &[Metadata]));
         assert_eq!(drain(&session), []);
         session.subscribe(&[Topic::Library]);
-        session.publish(library(3, &[Stats]));
-        session.publish(library(5, &[Metadata]));
-        session.publish(library(4, &[Membership]));
+        session.publish(library(3, 1, &[Stats]));
+        session.publish(library(5, 3, &[Metadata]));
+        session.publish(library(4, 2, &[Membership]));
         let sent = drain(&session);
         assert_eq!(sent.len(), 1);
-        assert_eq!(params(&sent[0]), library(5, &[Membership, Metadata, Stats]));
+        assert_eq!(
+            params(&sent[0]),
+            library(5, 3, &[Membership, Metadata, Stats])
+        );
     }
 
     fn device(id: u8, revision: u64, changed: &[ritornel_contract::DeviceChange]) -> Event {
@@ -868,37 +820,6 @@ mod tests {
                 device(2, 9, &[State])
             ]
         );
-    }
-
-    #[test]
-    fn a_list_event_needs_no_subscription_and_a_reorder_is_never_lost_in_a_merge() {
-        let session = Session::new(1, SessionGrant::OWNER);
-        session.publish(list("a", 2, true));
-        session.publish(list("b", 2, false));
-        session.publish(list("a", 3, false));
-        let sent: Vec<Event> = drain(&session).iter().map(params).collect();
-        assert_eq!(sent, [list("a", 3, true), list("b", 2, false)]);
-    }
-
-    #[test]
-    fn a_session_holds_views_until_it_closes() {
-        let session = Session::new(1, SessionGrant::OWNER);
-        let resolved = std::sync::Arc::new(ritornel_engine::View {
-            kind: ritornel_contract::ListKind::Artists,
-            sort: ritornel_contract::SortKey::Name,
-            by_plays: false,
-            by_ratings: false,
-            revision: 1,
-            ids: vec![1, 2, 3],
-            sections: Vec::new(),
-        });
-        session.hold_view("v".to_owned(), resolved);
-        let held: Vec<String> = session.held_views().into_iter().map(|(id, _)| id).collect();
-        assert_eq!(held, ["v"]);
-        assert!(session.view_bytes() >= 24);
-        assert!(session.view("v").is_some());
-        session.close();
-        assert!(session.view("v").is_none());
     }
 
     #[test]

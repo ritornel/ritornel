@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use ritornel_contract::{
-    AutoTrigger, CONTRACT_VERSION, Frame, Id, ListKind, Query, Request, RequestId, Row,
-    ScanSummary, WatchState, WatchedKind,
+    AutoTrigger, CONTRACT_VERSION, Frame, Id, ListParams, Request, RequestId, ScanSummary,
+    WatchState, WatchedKind,
 };
 use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, scan_summary};
 use serde_json::{Value, json};
@@ -1043,11 +1043,7 @@ fn a_picture_added_to_a_picture_folder_is_imported() {
     rig.call("images.import", import);
     rig.look();
     let folders = rig.status()["folders"].clone();
-    // Walls of artists and records and a list of songs are open, and the
-    // library's changes are followed.
-    let artists = rig.call("list.open", json!({ "kind": "artists" }))["view"].clone();
-    rig.call("list.open", json!({ "kind": "albums" }));
-    rig.call("list.open", json!({ "kind": "songs" }));
+    // Subscribe to library change notifications.
     rig.call("events.subscribe", json!({ "topics": ["library"] }));
     rig.session.drain();
     assert_eq!(folders[1]["name"], "pictures");
@@ -1074,22 +1070,16 @@ fn a_picture_added_to_a_picture_folder_is_imported() {
         rig.stats()["libraryRevision"],
         json!(revision.as_u64().unwrap() + 1)
     );
-    let portrait = rig
+    let (portrait, catalog_revision) = rig
         .core
         .with_library(|_, library| {
-            let view = library
-                .list_open(ListKind::Artists, &Query::default())
-                .unwrap();
-            library
-                .list_rows(ListKind::Artists, &view.ids)
-                .unwrap()
-                .into_iter()
-                .any(|row| matches!(row, Row::Artist(artist) if artist.portrait))
+            let page = library.list_artists(&ListParams::default()).unwrap();
+            let portrait = page.items.into_iter().any(|artist| artist.portrait);
+            (portrait, page.catalog_revision)
         })
         .unwrap();
     assert!(portrait);
-    // Only what artists show changed: the artists' wall reads its rows
-    // again in place, and the records and songs are left be.
+    // Only metadata changed: library event notifies clients to refresh.
     let events: Vec<Value> = rig
         .session
         .drain()
@@ -1101,10 +1091,12 @@ fn a_picture_added_to_a_picture_folder_is_imported() {
         .collect();
     assert_eq!(
         events,
-        [
-            json!({ "topic": "library", "libraryRevision": revision.as_u64().unwrap() + 1, "changed": ["metadata"] }),
-            json!({ "topic": "list", "libraryRevision": revision.as_u64().unwrap() + 1, "view": artists, "reorder": false }),
-        ]
+        [json!({
+            "topic": "library",
+            "libraryRevision": revision.as_u64().unwrap() + 1,
+            "catalogRevision": catalog_revision,
+            "changed": ["metadata"],
+        })]
     );
     let shown = &rig.status()["folders"][1]["lastAuto"];
     assert_eq!(

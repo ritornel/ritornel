@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use ritornel_contract::{ArtistRow, Id, ListKind, Query, Row};
+use ritornel_contract::{ArtistRow, Id, ListParams};
 
 use crate::artist_pictures::ImagesImported;
 use crate::covers::Covers;
@@ -96,19 +96,10 @@ fn import_checked(
 }
 
 fn artists(rig: &Rig) -> Vec<ArtistRow> {
-    let view = rig
-        .library
-        .list_open(ListKind::Artists, &Query::default())
-        .unwrap();
     rig.library
-        .list_rows(ListKind::Artists, &view.ids)
+        .list_artists(&ListParams::default())
         .unwrap()
-        .into_iter()
-        .filter_map(|row| match row {
-            Row::Artist(artist) => Some(artist),
-            _ => None,
-        })
-        .collect()
+        .items
 }
 
 fn named<'a>(rows: &'a [ArtistRow], name: &str) -> &'a ArtistRow {
@@ -659,4 +650,115 @@ fn artist_portraits_by_name_returns_unique_portraits_and_drops_collisions() {
         !after.contains_key("Moss Arcade"),
         "ambiguous display name is omitted so callers fall back to album art"
     );
+}
+
+#[test]
+fn portrait_import_advances_projected_catalog_revision() {
+    let (rig, folder) = rig();
+    let before = rig
+        .library
+        .list_artists(&ListParams::default())
+        .unwrap()
+        .catalog_revision;
+    portrait(
+        folder.path(),
+        MOSS_ARCADE,
+        "face.jpg",
+        &jpeg(16, 16, [10, 20, 30]),
+    );
+    assert_eq!(import(&rig, folder.path(), 0xb1).unwrap().by_mbid, 1);
+    let after = rig
+        .library
+        .list_artists(&ListParams::default())
+        .unwrap()
+        .catalog_revision;
+    assert!(after > before);
+}
+
+#[test]
+fn portrait_import_preserves_pending_catalog_projection_lag() {
+    let (rig, folder) = rig();
+    let initial_proj: i64 = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    // Simulate a prior metadata/scan write that left catalog_revision ahead of
+    // projected_catalog_revision.
+    let lagged_cat = rig
+        .library
+        .write(
+            WriteRequest {
+                method: "test.lag",
+                command: None,
+                client: None,
+            },
+            |write| {
+                write.advance_catalog_revision();
+                Ok(String::new())
+            },
+        )
+        .unwrap()
+        .catalog_revision;
+    assert!(lagged_cat > initial_proj);
+
+    portrait(
+        folder.path(),
+        MOSS_ARCADE,
+        "face.jpg",
+        &jpeg(16, 16, [10, 20, 30]),
+    );
+    assert_eq!(import(&rig, folder.path(), 0xb2).unwrap().by_mbid, 1);
+
+    let (cat_after, proj_after): (i64, i64) = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT catalog_revision, projected_catalog_revision
+                 FROM library_meta WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(cat_after > lagged_cat);
+    assert_eq!(
+        proj_after, initial_proj,
+        "portrait write must not mark a lagged catalog projection caught up"
+    );
+
+    // Even while catalog projection stays behind, visible list stamps and
+    // commit notifications advance to match the committed portrait revision.
+    let list_during_lag = rig
+        .library
+        .list_artists(&ListParams::default())
+        .unwrap()
+        .catalog_revision;
+    assert_eq!(list_during_lag, cat_after as u64);
+
+    let committed_proj = Arc::new(Mutex::new(None));
+    let hook_slot = Arc::clone(&committed_proj);
+    rig.library.on_commit(Arc::new(move |committed| {
+        *hook_slot.lock().unwrap() = Some(committed.projected_catalog_revision);
+    }));
+    portrait(
+        folder.path(),
+        MOSS_ARCADE,
+        "face2.jpg",
+        &jpeg(16, 16, [40, 50, 60]),
+    );
+    assert_eq!(import(&rig, folder.path(), 0xb3).unwrap().by_mbid, 1);
+    let event_stamp = committed_proj.lock().unwrap().unwrap() as u64;
+    let list_after = rig
+        .library
+        .list_artists(&ListParams::default())
+        .unwrap()
+        .catalog_revision;
+    assert!(event_stamp > list_during_lag);
+    assert_eq!(list_after, event_stamp);
 }

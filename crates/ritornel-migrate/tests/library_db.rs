@@ -313,7 +313,7 @@ fn schema(db: &Connection) -> Vec<String> {
              WHERE tbl_name NOT IN ('assignment', 'identity_decision', 'placement', 'source',
                'library_root', 'picture_folder', 'source_instance', 'sidecar', 'sidecar_revision',
                'lookup_response', 'source_item_revision', 'source_item_facts',
-               'revision_replay_gain', 'asset_location')
+               'revision_replay_gain', 'asset_location', 'totals_invalidation')
              ORDER BY rowid",
         )
         .unwrap()

@@ -30,7 +30,7 @@ use ritornel_domain::scrobble::same_track;
 use ritornel_store::history_record::{CorrectionRecord, RECORD_VERSION, ScrobbleRecord};
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
 pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
-use ritornel_store::{HistoryInputs, HistorySnapshotToken};
+use ritornel_store::{HistoryInputs, HistorySnapshotToken, TotalsInvalidationKind};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
@@ -919,6 +919,34 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
     Ok(near)
 }
 
+/// Records the recording and release of `play` in `totals_invalidation` before
+/// the `play_event` row is deleted.
+pub(crate) fn invalidate_play_totals(write: &Write<'_>, play: i64) -> Result<(), Error> {
+    let connection = write.connection();
+    let prev: Option<(Option<i64>, Option<i64>)> = connection
+        .prepare_cached(
+            "SELECT coalesce(sr.successor_id, pe.recording_id),
+                    coalesce(sr_rel.successor_id, t.release_id)
+             FROM play_event pe
+             LEFT JOIN entity_successor sr ON sr.entity_id = pe.recording_id
+             LEFT JOIN entity_successor st ON st.entity_id = pe.track_id
+             LEFT JOIN track t ON t.id = coalesce(st.successor_id, pe.track_id)
+             LEFT JOIN entity_successor sr_rel ON sr_rel.entity_id = t.release_id
+             WHERE pe.id = ?1",
+        )?
+        .query_row([play], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    if let Some((rec, rel)) = prev {
+        if let Some(rec) = rec {
+            write.invalidate_totals(TotalsInvalidationKind::Recording, rec)?;
+        }
+        if let Some(rel) = rel {
+            write.invalidate_totals(TotalsInvalidationKind::Release, rel)?;
+        }
+    }
+    Ok(())
+}
+
 /// Drops the plays these observations support, and every link to them,
 /// which `heard` tidies when it finishes.
 fn drop_plays_of(
@@ -939,6 +967,7 @@ fn drop_plays_of(
     }
     heard.unlink(&plays)?;
     for play in plays {
+        invalidate_play_totals(write, play)?;
         connection
             .prepare_cached("DELETE FROM play_event_observation WHERE play_event_id = ?1")?
             .execute([play])?;
@@ -1314,10 +1343,42 @@ pub(crate) fn derive_every_play(write: &Write<'_>) -> Result<(), Error> {
 pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
     inputs_changed(write)?;
     let connection = write.connection();
+    let prev_recs: Vec<i64> = {
+        let mut stmt = connection.prepare(
+            "SELECT DISTINCT coalesce(sr.successor_id, pe.recording_id)
+             FROM play_event pe
+             LEFT JOIN entity_successor sr ON sr.entity_id = pe.recording_id
+             WHERE pe.recording_id IS NOT NULL",
+        )?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    };
     crate::history_heard::clear(connection)?;
     connection.execute("DELETE FROM play_event_observation", [])?;
     connection.execute("DELETE FROM play_event", [])?;
-    insert_plays(write, &derive_all(connection, rule)?)
+    insert_plays(write, &derive_all(connection, rule)?)?;
+    if !prev_recs.is_empty() {
+        let remaining: std::collections::HashSet<i64> = {
+            let mut stmt = connection.prepare(
+                "SELECT DISTINCT coalesce(sr.successor_id, pe.recording_id)
+                 FROM play_event pe
+                 LEFT JOIN entity_successor sr ON sr.entity_id = pe.recording_id
+                 WHERE pe.recording_id IS NOT NULL",
+            )?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut ins = connection.prepare_cached(
+            "INSERT OR IGNORE INTO totals_invalidation (rev, kind, entity_id)
+             VALUES (?1, 'recording', ?2)",
+        )?;
+        for rec in prev_recs {
+            if !remaining.contains(&rec) {
+                ins.execute((write.rev(), rec))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The derived tables, one line per play with its observations and links,

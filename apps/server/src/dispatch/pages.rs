@@ -1,7 +1,7 @@
 //! `artists.get` and `albums.get`: the reads of an artist's page and an
-//! album's that are one entity each. Their lists are views. See
-//! `ritornel_contract`'s `pages` module. And `library.search`, which holds
-//! no view either.
+//! album's that are one entity each. Their lists are stateless list
+//! queries. See `ritornel_contract`'s `pages` module, and `library.search`,
+//! which is stateless as well.
 
 use std::sync::Arc;
 
@@ -64,7 +64,7 @@ impl Core {
         params: &ArtistGetParams,
     ) -> Result<ArtistPage, RpcError> {
         Self::library(stores, |library| {
-            let (artist, revision) = library
+            let (artist, library_revision, catalog_revision) = library
                 .artist_row(params.artist_id.into())
                 .map_err(failed)?
                 .ok_or_else(|| not_found("artist"))?;
@@ -73,7 +73,8 @@ impl Core {
             Ok(ArtistPage {
                 artist,
                 dominant_color,
-                library_revision: revision,
+                library_revision,
+                catalog_revision,
             })
         })
     }
